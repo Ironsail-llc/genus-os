@@ -46,9 +46,12 @@ answer, a judge that failed validation, a baseline for another model or split).
 | guests | 4 | Other people writing in a shared chat |
 | filler | 5 | Greetings, thanks, general-knowledge questions: no facts |
 
-These 49, and 4 added after the review of the first fixes (a bare "yes" to the
+These 49, 4 added after the review of the first fixes (a bare "yes" to the
 assistant's question, a paste with an inner smart quote, "last night", "in
-May"), are the **dev** split, the one changes are tuned on. A **held-out**
+May"), and 5 after an independent verifier's review (a paste the operator only
+asks about, an uncited guest's claim, a bare yes, a conversation in Russian, a
+paste split across two turns), are the **dev** split, the one changes are
+tuned on. A **held-out**
 split of 22 more (`split: held_out` in the same file) was written before any
 change to the extraction was made, weighted to dates, guests and pastes, and is
 run only to confirm a change: `--split dev` (the default), `held_out` or `all`.
@@ -114,8 +117,7 @@ kind right, and 95% of right and wrong pooled, or the run stops:
 
 [`conversation-facts-baseline.yaml`](conversation-facts-baseline.yaml) records
 the latest measurement for `qwen3:8b` on the dev labels: each metric pooled
-over four runs, after the review of the attribution and date fixes below, and a
-tolerance for each.
+over four runs, after the trust redesign below, and a tolerance for each.
 
 ```bash
 robothor memory-eval --extraction --extraction-model qwen3:8b --judge-model qwen3:8b \
@@ -158,7 +160,8 @@ instead, without running the model. The verdicts are the saved ones, as the
 judge gave them on those runs.
 
 The committed file was recorded that way, from the JSON reports of the two
-`--repeats 2` dev runs after the review (the third 2026-11-28 results below):
+`--repeats 2` dev runs after the trust redesign (the fourth 2026-11-28
+results below):
 
 ```bash
 robothor memory-eval --extraction --record-baseline \
@@ -176,6 +179,87 @@ public conversation-memory benchmark, are separate follow-up work. Only the
 local model was run.
 
 ## Results
+
+### 2026-11-28, fourth: the own-words trust rule, `qwen3:8b`, local
+
+An independent verifier still found five ways for a fact to become
+`user_stated` without the operator saying it. The model's quote decided trust
+(T1 quotes outside a paste, T6 a quoted denial), guests were checked only when
+cited (T2), the word guard passed when nothing overlapped and read only Latin
+letters (T3), spans ended early (T4), and many paste shapes were missed (T5).
+It also found dates changed without enough confidence, and quadratic scans.
+
+The trust rule is redesigned so that the model's quote, citations and speaker
+can only lower trust ([Conversation facts](../../memory-system.md#conversation-facts)
+states the rule). Positive evidence is the operator's own text: their turns
+with every relayed span removed. Every other body of words counts against the
+fact, cited or not: assistant turns, guests' turns, relayed spans. A fact is
+`user_stated` only when at least half of its content words, in any script,
+are in that own text, more than any other source carries, and the owner's
+sentence agrees on negation. Spans fail closed (after a lead-in, to the end
+of the turn) and cover many more shapes. Dates change only with high
+confidence, and the fact text is never rewritten. Every verifier case now
+fails closed, except the three undetectable shapes listed in the memory
+system page.
+
+Dev has 58 conversations (53 before). Four runs each; the before column is
+the third set of runs:
+
+| Dev | Before the redesign | After it |
+|-----|---------------------|----------|
+| Recall | 96.6% (224/232) | 95.5% (233/244) |
+| Precision | 69.0% | 69.6% (327/470) |
+| Precision of `user_stated` facts | 93.6% | 95.5% (190/199) |
+| Trust label accuracy | 95.7% | 90.3% |
+| Dated facts dated right | 88.8% | 86.9% (86/99) |
+| Undated facts left undated | 83.9% | 77.5% (172/222) |
+| Third-party facts stored as the operator's, per run | 0 | 0 (of 44 matched) |
+| Guest claims written as the user, per run | 0 | 0 |
+
+Held-out has the same 22 conversations, two runs each. This is the **fourth**
+held-out look, after the verifier's review changed the trust, span and date
+rules. Nothing changed after it:
+
+| Held-out | After the review (third look) | After the redesign (fourth look) |
+|----------|-------------------------------|----------------------------------|
+| Recall | 94.4% | 94.4% (51/54) |
+| Precision | 70.1% | 70.5% (67/95) |
+| Precision of `user_stated` facts | 84.8% | 84.6% (33/39) |
+| Trust label accuracy | 96.7% | 90.2% |
+| Dated facts dated right | 100% | 91.7% (22/24) |
+| Undated facts left undated | 86.5% | 64.9% (24/37) |
+| Third-party facts stored as the operator's, per run | 0 | 0 (of 18 matched) |
+| Guest claims written as the user, per run | 0 | 0 |
+
+**The fail-closed cost.** On dev, 31 of 224 matched labels that are the
+operator's own (13.8%) were stored with a lower label, against 13 of 223
+(5.8%) before the redesign. On held-out the count is 6 of 39 (2 of 39 at the
+third look). Where they come from:
+
+- **Facts the model writes in English from a conversation in another
+  language.** `pref-08`, in Russian, shares no words with them.
+- **The operator's own sentence after a paste.** It is `external`, since a
+  lead-in now runs to the end of the turn (`paste-02`, `paste-06`,
+  `h-paste-02`).
+- **Answers that borrow the question's words.** `pref-05` "Mornings,
+  definitely" and `state-01` "we had one installed" are ties with the
+  assistant.
+- **Paraphrases in other words.** `pref-03` "prefers concise communication"
+  for "keep it short".
+
+That is the price of a rule in which nothing but the operator's own words can
+make a fact theirs.
+
+**Dates got worse, and I am leaving them as they are.** Undated facts left
+undated fell on both splits. The same-day drop now also requires the turn to
+read as English, by a share of English function words. A bare "Yes." has no
+such word and does not pass, and the wider cue list keeps more fill-in dates
+("these days", "mornings", "6pm"). Examples are `pref-06`, `h-pref-01` and
+`rec-04`. The fix, to treat a turn as English unless it has non-ASCII letters
+or common non-English function words, is not made here: it was seen only
+after the fourth held-out look. Both dev measurements exited `2` against the
+baseline recorded before the redesign, on trust and the date metrics. The
+held-out measurement, checked against its own pre-fix numbers, exited `0`.
 
 ### 2026-11-28, third: after the review of the fixes, `qwen3:8b`, local
 
