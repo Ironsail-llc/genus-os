@@ -220,24 +220,31 @@ _LEAD_IN = re.compile(
 #: A quotation long enough to be someone else's message rather than a title
 #: or a word or two ("The Day After Tomorrow", "no way").
 QUOTATION_MIN_WORDS = 6
-_QUOTATION = re.compile(r'"[^"\n]+"|“[^”]+”')
+#: From the first opening mark of a line to its last closing mark, so an inner
+#: mark (a nested “new”, an inch mark) never cuts a quotation short.
+_QUOTATION = re.compile(r'"[^\n]*"|“[^\n]*”')
 
 
 def _after_lead_in(text: str, at: int) -> tuple[int, int] | None:
     """The relayed span a lead-in ending at ``at`` introduces.
 
-    A block of ``>`` lines is already its own span, and a quotation ends at its
-    closing mark: the user's own words after either stay theirs. Anything else
-    runs to the end of the turn, since where it stops cannot be told.
+    A block of ``>`` lines is already its own span. A quotation ends at a
+    closing mark that ends its line or the turn: an inner mark (a nested
+    “new”, 27" as inches) does not end it, and the user's own words on the
+    lines after a closed quotation stay theirs. Anything else, an unclosed
+    quotation included, runs to the end of the turn, since where it stops
+    cannot be told.
     """
     rest = text[at:]
     start = at + len(rest) - len(rest.lstrip())
     if text.startswith(">", start):
         return None
     if text.startswith(('"', "“"), start):
-        close = text.find("”" if text[start] == "“" else '"', start + 1)
-        if close != -1:
-            return (start, close + 1)
+        close = "”" if text[start] == "“" else '"'
+        for m in re.finditer(re.escape(close), text[start + 1 :]):
+            end = start + 1 + m.end()
+            if re.match(r"[ \t]*(\n|$)", text[end:]):
+                return (start, end)
     return (at, len(text))
 
 
