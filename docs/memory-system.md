@@ -1255,18 +1255,21 @@ taken from, and the `quote` of the turn the fact is drawn from.
 
 | The fact cites | Origin |
 |---|---|
-| only user turns of the window, written by the owner, the model says the user said it, and no content word of the fact comes from assistant text alone | `user_stated` |
+| only user turns of the window, written by the owner, the model says the user said it, and the fact is carried by the owner's words | `user_stated` |
 | an assistant turn beside the owner's own turn, when, besides the above, the fact's quote is the owner's whole words in that turn, has two content words or more, carries a word of the fact, and is in no cited assistant turn (an answer in the user's own words to the assistant's question) | `user_stated` |
-| any assistant turn, any context turn, or any number that points nowhere, otherwise; or any fact with a content word only an assistant turn says | `agent_generated` |
+| any assistant turn, any context turn, or any number that points nowhere, otherwise; or any fact carried by the assistant's words | `agent_generated` |
 | a user turn written by someone other than the owner, or one relaying someone else's words | `external` |
 | no turn of the window at all | dropped |
 
-A content word only an assistant turn says keeps a fact the assistant's: a
-"Yes." to "Do you live in Lakeside?" affirms the assistant's words but says
-none of its own, so "The user lives in Lakeside" is `agent_generated`, and
-so is "The user has high cholesterol" after "Ok, thanks". Function words,
-"the user" and acknowledgements ("ok", "yes", "thanks") are not content
-words.
+A fact is carried by the owner's words when more of its content words are
+said by a cited owner turn than are said only by an assistant turn; a tie is
+the assistant's. A "Yes." to "Do you live in Lakeside?" affirms the
+assistant's words but says none of its own, so "The user lives in Lakeside"
+is `agent_generated`, and so is "The user has high cholesterol" after "Ok,
+thanks". "No, I stopped that in spring and count calories" to "Still on the
+keto diet?" stays `user_stated`: the user's words carry it, borrowing only
+what "that" refers to. Function words, "the user" and acknowledgements ("ok",
+"yes", "thanks") are not content words, and words are compared by stem.
 
 Who wrote a user turn is taken from what the turn records, never assumed.
 Telegram stores each turn's sender id (`sender_telegram_id`) and webchat the
