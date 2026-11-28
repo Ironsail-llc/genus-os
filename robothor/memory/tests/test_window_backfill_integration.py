@@ -37,8 +37,8 @@ async def _indexed_before_windows(pg, tenant: str, key: str, pairs=BIKE + DENTIS
     _say(pg.cur, sid, pairs, _recent())
     await segments.index_conversation(key, tenant_id=tenant, embed_batch=pg.embed)
     pg.cur.execute(
-        "DELETE FROM memory_segment_windows WHERE tenant_id = %s AND segment_id IN "
-        "(SELECT id FROM memory_segments WHERE source_ref = %s)",
+        "DELETE FROM memory_segment_windows WHERE segment_id IN "
+        "(SELECT id FROM memory_segments WHERE tenant_id = %s AND source_ref = %s)",
         (tenant, key),
     )
 
@@ -135,7 +135,9 @@ async def test_an_existing_window_keeps_its_vector(pg) -> None:
     _say(pg.cur, sid, BIKE + DENTIST, _recent())
     await segments.index_conversation(MAIN, tenant_id=A, embed_batch=pg.embed)
     pg.cur.execute(
-        "DELETE FROM memory_segment_windows WHERE conversation_seq < 3 AND tenant_id = %s", (A,)
+        "DELETE FROM memory_segment_windows WHERE conversation_seq < 3 AND segment_id IN "
+        "(SELECT id FROM memory_segments WHERE tenant_id = %s)",
+        (A,),
     )
     [kept] = _texts(pg)
     pg.seen.clear()

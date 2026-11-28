@@ -152,11 +152,11 @@ def _segment(db: Any, tenant: str, session_key: str, text: str, scope_id: str) -
     return int(
         _one(
             db,
-            "INSERT INTO memory_segment_windows (tenant_id, segment_id, conversation_seq, "
+            "INSERT INTO memory_segment_windows (segment_id, conversation_seq, "
             "exchange_ref, start_ref, end_ref, start_char, end_char, speakers, started_at, "
-            "ended_at, text, embedding) VALUES (%s, %s, 0, 1, 1, 2, 0, %s, "
+            "ended_at, text, embedding) VALUES (%s, 0, 1, 1, 2, 0, %s, "
             "ARRAY['user', 'assistant'], %s, %s, %s, %s::vector) RETURNING id",
-            (tenant, seg, len(text), now - timedelta(days=1), now, text, _vec(text)),
+            (seg, len(text), now - timedelta(days=1), now, text, _vec(text)),
         )
     )
 
@@ -428,7 +428,12 @@ async def test_only_the_given_tenant_is_read(world, pg) -> None:
     }
     a_segs = {
         f"segment:{i}"
-        for (i,) in _sql(pg, "SELECT id FROM memory_segment_windows WHERE tenant_id=%s", (A,))
+        for (i,) in _sql(
+            pg,
+            "SELECT w.id FROM memory_segment_windows w "
+            "JOIN memory_segments s ON s.id = w.segment_id WHERE s.tenant_id = %s",
+            (A,),
+        )
     }
     assert found and found <= a_facts | a_segs
     assert f"fact:{world['shared_b']}" not in found

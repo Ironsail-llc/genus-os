@@ -142,7 +142,9 @@ async def test_a_search_never_returns_another_tenants_window(pg) -> None:
         ids = [h["id"] for h in hits]
         if ids:
             pg.cur.execute(
-                "SELECT DISTINCT tenant_id FROM memory_segment_windows WHERE id = ANY(%s)", (ids,)
+                "SELECT DISTINCT s.tenant_id FROM memory_segment_windows w "
+                "JOIN memory_segments s ON s.id = w.segment_id WHERE w.id = ANY(%s)",
+                (ids,),
             )
             assert {r["tenant_id"] for r in pg.cur.fetchall()} == {B}
 
@@ -206,25 +208,28 @@ async def test_windows_move_with_their_conversation(pg, monkeypatch) -> None:
         actor="test",
     )
 
-    assert report.counts["memory_segment_windows"] == moving > 0
+    # They follow their segments, which the move re-tenants, and are counted.
+    assert report.followed["memory_segment_windows"] == moving > 0
     assert {w["source_ref"] for w in _windows(pg.cur, child)} == {"agent:alice-agent:primary"}
     assert {w["source_ref"] for w in _windows(pg.cur, A)} == {"agent:bob-agent:primary"}
 
 
 @pytest.mark.integration
-async def test_a_segment_moved_without_its_windows_is_refused(pg) -> None:
-    import psycopg2
-
+async def test_a_window_is_found_only_in_its_segments_tenant(pg) -> None:
+    """A window has no tenant to fall out of step: re-tenant the segment and
+    its windows are found in the new tenant only."""
     await _index(pg, A, MAIN)
-    conn = psycopg2.connect(pg.dsn)
-    try:
-        cur = conn.cursor()
-        cur.execute("UPDATE memory_segments SET tenant_id = %s WHERE tenant_id = %s", (B, A))
-        with pytest.raises(psycopg2.errors.ForeignKeyViolation):
-            conn.commit()
-    finally:
-        conn.close()
-    assert _windows(pg.cur, A)
+    pg.cur.execute("SELECT id FROM memory_segments WHERE tenant_id = %s", (A,))
+    seg_ids = [r["id"] for r in pg.cur.fetchall()]
+    pg.cur.execute("UPDATE memory_segments SET tenant_id = %s WHERE id = ANY(%s)", (B, seg_ids))
+
+    assert await _refs(turn_windows.search_windows, A, reader_person_id=pg.owner[A]) == set()
+    assert MAIN not in await _refs(turn_windows.search_windows, B, reader_person_id=pg.owner[B])
+    pg.cur.execute(
+        "UPDATE memory_segments SET scope_id = %s WHERE id = ANY(%s)",
+        (f"person:{pg.owner[B]}", seg_ids),
+    )
+    assert MAIN in await _refs(turn_windows.search_windows, B, reader_person_id=pg.owner[B])
 
 
 @pytest.mark.integration

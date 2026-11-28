@@ -138,7 +138,7 @@ def _windows(cur: Any, tenant: str = A) -> list[dict[str, Any]]:
         "SELECT w.*, w.embedding IS NOT NULL AS embedded, s.start_ref AS segment_start, "
         "s.part AS segment_part, s.source_ref "
         "FROM memory_segment_windows w JOIN memory_segments s ON s.id = w.segment_id "
-        "WHERE w.tenant_id = %s ORDER BY w.conversation_seq",
+        "WHERE s.tenant_id = %s ORDER BY w.conversation_seq",
         (tenant,),
     )
     return [dict(r) for r in cur.fetchall()]
@@ -182,35 +182,54 @@ def test_the_table_is_tenant_policied_and_forced(pg) -> None:
 
 
 @pytest.mark.integration
-def test_the_tenant_is_required_and_has_no_default(pg) -> None:
+def test_a_window_has_no_tenant_of_its_own(pg) -> None:
+    """Its tenant is its segment's: one source of truth, nothing to disagree,
+    and a workload move re-tenants the segment alone (as chat messages follow
+    their session)."""
     pg.cur.execute(
-        "SELECT is_nullable, column_default FROM information_schema.columns "
-        "WHERE table_name = 'memory_segment_windows' AND column_name = 'tenant_id'"
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'memory_segment_windows'"
     )
-    row = pg.cur.fetchone()
-    assert row["is_nullable"] == "NO" and row["column_default"] is None
+    columns = {r["column_name"] for r in pg.cur.fetchall()}
+    assert "segment_id" in columns
+    assert "tenant_id" not in columns
+    pg.cur.execute(
+        "SELECT confdeltype, cardinality(conkey) AS n FROM pg_constraint "
+        "WHERE conrelid = 'memory_segment_windows'::regclass AND contype = 'f'"
+    )
+    [fk] = pg.cur.fetchall()
+    assert (fk["confdeltype"], fk["n"]) == ("c", 1)  # ON DELETE CASCADE, one column
 
 
 @pytest.mark.integration
-async def test_a_window_cannot_carry_another_tenant_than_its_segment(pg) -> None:
-    sid = _session(pg.cur, A, MAIN)
-    _say(pg.cur, sid, BIKE, _recent())
-    await segments.index_conversation(MAIN, tenant_id=A, embed_batch=pg.embed)
-    [seg_id] = {w["segment_id"] for w in _windows(pg.cur)}
+async def test_under_rls_a_window_is_seen_only_through_its_tenants_segment(pg) -> None:
+    for tenant in (A, B):
+        sid = _session(pg.cur, tenant, MAIN)
+        _say(pg.cur, sid, BIKE, _recent())
+        await segments.index_conversation(MAIN, tenant_id=tenant, embed_batch=pg.embed)
+    role = "window_reader_test"
+    pg.cur.execute(f"DROP ROLE IF EXISTS {role}")
+    pg.cur.execute(f"CREATE ROLE {role} NOSUPERUSER NOBYPASSRLS")
+    pg.cur.execute(f"GRANT SELECT ON memory_segment_windows, memory_segments TO {role}")
 
     conn = psycopg2.connect(pg.dsn)
     try:
         cur = conn.cursor()
-        cur.execute(
-            "INSERT INTO memory_segment_windows (tenant_id, segment_id, conversation_seq, "
-            "exchange_ref, exchange_part, start_ref, end_ref, start_char, end_char, speakers, "
-            "text) VALUES (%s, %s, 99, 999999, 0, 1, 1, 0, 1, ARRAY['user'], 'x')",
-            (B, seg_id),
-        )
-        with pytest.raises(psycopg2.errors.ForeignKeyViolation):
-            conn.commit()
+        cur.execute(f"SET ROLE {role}")
+        seen = {}
+        for tenant in (A, B):
+            cur.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
+            cur.execute(
+                "SELECT s.tenant_id, count(*) FROM memory_segment_windows w "
+                "LEFT JOIN memory_segments s ON s.id = w.segment_id GROUP BY 1"
+            )
+            seen[tenant] = dict(cur.fetchall())
     finally:
         conn.close()
+        pg.cur.execute(f"REVOKE ALL ON memory_segment_windows, memory_segments FROM {role}")
+        pg.cur.execute(f"DROP ROLE {role}")
+
+    assert set(seen[A]) == {A} and set(seen[B]) == {B}
 
 
 # ── indexing ───────────────────────────────────────────────────────────────
