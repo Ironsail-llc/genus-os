@@ -61,11 +61,19 @@ def test_a_row_that_only_restates_a_head_fact_is_not_judged() -> None:
 
 
 def test_none_is_judged_when_no_row_adds_evidence() -> None:
-    restates = _conv(
-        1, "User: Heads up: Wendy Larkmore prefers short weekly one-to-ones. | Assistant: Noted."
-    )
+    restating = [
+        _conv(
+            1,
+            "User: Heads up: Wendy Larkmore prefers short weekly one-to-ones. | Assistant: Noted.",
+        ),
+        _conv(
+            2,
+            "User: Heads up: Wendy Larkmore's work email is wendy.larkmore@example.com. | "
+            "Assistant: Noted.",
+        ),
+    ]
 
-    assert _segment_to_judge([*_head(), restates, *OTHERS], HEAD) is None
+    assert _segment_to_judge([*_head(), *restating], HEAD) is None
 
 
 def test_a_row_that_holds_a_head_fact_and_a_new_value_is_still_judged() -> None:

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -1638,16 +1639,45 @@ def _segment_to_judge(pool: list[dict[str, Any]], head: int) -> dict[str, Any] |
     The reranker scores only the first ``head`` rows of the fused pool. A
     question about a subject many extracted facts name fills that head with
     facts found by both fact legs, and the segment that holds the answer
-    fuses below it and is never judged. Then the first segment of the pool
-    (the one its own legs rank best) is judged beside the head; it is kept
-    only when the reranker scores it relevant (``_rank_pool``). ``None`` when
-    the head already holds a segment, or no segment fused past it.
+    fuses below it and is never judged. Then the first conversation row of the
+    pool that adds evidence (the one its own legs rank best) is judged beside
+    the head; it is kept only when the reranker scores it relevant
+    (``_rank_pool``). A row adds evidence when its words, less the pool's
+    framing words (:func:`_framing_tokens`), are not all in the head's rows:
+    one that only restates head facts would take a place and, through the
+    near-duplicate rule, evict the very fact it restates. ``None`` when the
+    head already holds a conversation row, or no row past it adds evidence.
     """
     if head <= 0 or len(pool) <= head:
         return None
     if any(r.get("kind") == "segment" for r in pool[:head]):
         return None
-    return next((r for r in pool[head:] if r.get("kind") == "segment"), None)
+    conversation = [r for r in pool if r.get("kind") == "segment"]
+    framing = _framing_tokens(conversation)
+    known: set[str] = set().union(*(_row_tokens(r) for r in pool[:head]))
+    return next(
+        (r for r in pool[head:] if r.get("kind") == "segment" and _row_tokens(r) - framing - known),
+        None,
+    )
+
+
+#: Share of a pool's conversation rows a word must appear in to count as
+#: framing (role labels, acknowledgements) rather than evidence.
+FRAMING_SHARE = 0.25
+
+
+def _framing_tokens(rows: list[dict[str, Any]]) -> frozenset[str]:
+    """Words in at least :data:`FRAMING_SHARE` of ``rows`` (and in two of them).
+
+    Found from the pool itself, so it holds the labels and the acknowledgements
+    of whatever conversations the tenant has, with no word list to keep.
+    """
+    counts: dict[str, int] = {}
+    for r in rows:
+        for tok in _row_tokens(r):
+            counts[tok] = counts.get(tok, 0) + 1
+    need = max(2, math.ceil(FRAMING_SHARE * len(rows)))
+    return frozenset(t for t, n in counts.items() if n >= need)
 
 
 def _last_in_head(
