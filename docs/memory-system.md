@@ -22,6 +22,7 @@ The memory system is Genus OS's core — a multi-store architecture where facts 
 | `agent_breadcrumbs` | 7-day cross-run scratchpad per agent (added 2026-04) |
 | `chat_messages` | Verbatim conversation turns with embeddings + 90-day TTL (added 2026-04) |
 | `memory_segments` | Raw conversation split into topical segments, vector + keyword indexed, same 90-day TTL (added 2026-11) |
+| `memory_segment_windows` | Each segment's exchanges (a user turn and its reply, a long one in small overlapping windows), vector + keyword indexed; what conversation recall searches and returns. Read by their segment's reader rule, deleted with it |
 | `fact_access_log` | Per-run retrieval audit for outcome attribution (added 2026-04) |
 | `ingested_items` | Dedup tracking (content hash per source+item+tenant) |
 | `ingestion_watermarks` | Per-source progress and error tracking |
@@ -67,9 +68,9 @@ source ("leg") implements is in `robothor/memory/recall.py`.
    - `entity_expansion` (`expand_entities`; with the graph leg on, only when it
      returned nothing) — facts about entities related to the top hits'
      entities.
-   - `segment` (`include_segments`, **on by default**) — raw conversation
-     segments from `search_segments` (see
-     [Conversation segments](#conversation-segments)), kind `segment`; the
+   - `segment` (`include_segments`, **on by default**) — raw conversation,
+     as the windows of its segments from `search_windows` (see
+     [Turn windows](#turn-windows)), kind `segment`; the
      store fuses its own dense and keyword legs and enters as this one leg.
      Entering them as two legs was measured and rejected: at full weight
      segments took about half of the reranker's head in the fact strata of
@@ -78,9 +79,11 @@ source ("leg") implements is in `robothor/memory/recall.py`.
      leg found was halved, and conversation evidence fell out of the context
      tail. A segment buried under many facts reaches the reranker through
      the head rule in step 3 instead. Each
-     row's `fact_text` is the whole verbatim text; the reranker reads only a
-     `SEGMENT_RERANK_CHARS` (1,200) excerpt around the best keyword match
-     (`rerank_excerpt`). Which segments come back depends on the reader:
+     row is one window, at most 1,200 characters: the reranker reads its
+     whole text and the row's `fact_text` is that same text, so what was
+     scored is what is returned. (It used to read a 1,200-character excerpt
+     of a segment of up to 4,000 while the row returned all of it.) Which
+     windows come back depends on the reader:
      `reader_person_id`, `reader_user_id` and `room_ids`, applied on every
      call. A caller that names no reader gets no private conversation at all.
      A keyword-only segment row has no `similarity` key (there is no cosine).
@@ -205,8 +208,14 @@ stays whole, and at most one row is cut; with less room left it stays empty.
 (Skipping alone left room: a 2,100-character segment followed by
 2,000-character ones packed to 2,100 of 4,000 characters.) The top-ranked row
 is never dropped: if it alone is over the cap it is cut to the cap, so a
-result is never empty because its best row was long. The eval sizes in tokens
-and uses the same minimum, 75 tokens. On the routed path a temporal query
+result is never empty because its best row was long. Then two conversation
+windows the context holds whole that are neighbours in one conversation are
+joined into one row in the better one's place (`recall.pack_rows`,
+`turn_windows.merge_neighbours`); joining after packing keeps a long exchange
+in windows small enough to fit, and the joined row is no longer than the
+two it replaces (but for the line break between two exchanges; when that one
+character would take a full context over the cap, the rows stay apart). The eval sizes in tokens, uses the same minimum, 75 tokens,
+and joins neighbours the same way (`eval_systems.recall_context`). On the routed path a temporal query
 re-sorts the head by recency; the tail stays behind it.
 MCP `search_memory` follows the same rule (`recall.recall_limit` and
 `recall.within_context_cap`); it names no reader, so it reads shared rows
@@ -438,8 +447,88 @@ than `CHAT_TURN_TTL_DAYS`) ago, tenant by tenant, and turns older than that are
 never indexed. Segments move with their session in `genus tenant
 move-workload`.
 
-Segments are the `segment` leg of `search_facts` and so of the `search_memory`
-tool (see [Retrieval](#retrieval)).
+Segments are not searched by recall directly: their windows are the
+`segment` leg of `search_facts`, and so of the `search_memory` tool (see
+[Turn windows](#turn-windows) and [Retrieval](#retrieval)).
+
+### Turn windows
+
+A segment is one vector over up to 4,000 characters, so a detail deep in a
+long answer is diluted in it, and a segment longer than the room left in the
+recall context is cut. Conversation recall therefore searches, scores and
+returns *windows* (`memory_segment_windows`, migration 185,
+`robothor/memory/turn_windows.py`), not whole segments.
+
+**Cutting** (`turn_windows`) is pure and deterministic. Each user turn opens an
+exchange that runs to the next user turn (turns before the first user turn
+are an exchange of their own). An exchange of at most `WINDOW_MAX_CHARS`
+(1,200) characters is one window: `User: …` / `Assistant: …`, labelled as in
+a segment. A longer exchange is split into windows of at most that size, each
+cut after a paragraph break, else a sentence end, else a space in its second
+half, each starting up to `WINDOW_OVERLAP_CHARS` (200) before the previous
+one ended, at a word. Every window after the first opens with the exchange's
+first line clipped to `WINDOW_OPENING_CHARS` (160) and ` […]`, so the part of
+a long answer it holds still says what was asked. Windows are cut per
+exchange, not per segment: a long reply that opened a new segment because it
+did not fit beside its question still shares its windows with the question.
+
+Each window carries its exchange (`exchange_ref`, the first turn's message
+id, and `exchange_part`), the turns its text covers (`start_ref`, `end_ref`,
+`started_at`, `ended_at`, `speakers`), where its body lies in the exchange's
+text (`start_char`, `end_char`, `prefix_chars`) and its place in the
+conversation (`conversation_seq`, 0, 1, 2 …).
+
+**Who may read a window** is who may read its segment, by construction: a
+window has no scope of its own. `segment_id` is the segment holding its
+exchange's first turn, and every search joins that segment and applies the
+segment reader rule (`segments._filters`) to the segment's columns, so a
+conversation re-scoped, moved or pruned takes its windows with it. A window
+references `(segment_id, tenant_id)`, so it cannot carry another tenant than
+its segment's; the key is checked at commit, so a workload move re-tenants
+windows and segments together, and a change of a segment's tenant that leaves
+its windows behind fails. It is deleted with its segment (`ON DELETE
+CASCADE`): with its conversation, and by the segment retention sweep. As it
+hangs off the segment of its oldest turn, it never outlives a turn it copies.
+
+**Indexing.** `index_conversation` writes windows in the segments'
+transaction. It rebuilds them from the first turn of the exchange the last
+stored segment holds (the last user turn at or before its start), so an
+exchange that grows is cut again; a rebuilt window whose text is already
+stored keeps its vector, so one new exchange costs the embedding of its own
+windows only: one for a short exchange, about one per 1,000 characters for a
+long one.
+
+**Searching** (`search_windows`) has `search_segments`' arguments and reader
+rule, fuses a dense and a keyword leg over the windows by RRF, and fetches
+`WINDOW_SEARCH_CANDIDATES` (60) per leg (an exchange has several windows).
+`since` / `until` bound the window's own time. A hit has a segment hit's keys
+(`id` is the window's; `start_ref` … `ended_at` are the window's; `topic`,
+`part` and `scope_kind` its segment's) plus `segment_id`,
+`conversation_seq`, `exchange_ref`, `exchange_part`, `start_char`,
+`end_char`, `prefix_chars` and `speakers`.
+
+**In recall** the windows are the `segment` leg's candidates, still one fused
+leg of kind `segment`. The reranker reads a window's whole text and the row
+returns that same text as `fact_text`: what was scored is what the agent
+reads. After ranking, two returned windows that are neighbours in one
+conversation (`conversation_seq` one apart) are joined into one row in the
+better one's place (`merge_neighbours`): the text of each, their overlap
+once, `window_ids` naming both.
+
+**Upgrading.** Indexing writes windows only from a conversation's last
+segment on, so conversations indexed before windows existed need the
+backfill once; until it has run, their earlier exchanges are not recalled:
+
+    python -m robothor.memory.window_backfill --tenant <id>            # dry run: what it would write
+    python -m robothor.memory.window_backfill --tenant <id> --apply
+
+It takes each conversation whose first segment has no window, cuts its turns
+within retention into windows, keeps the vectors of windows already stored,
+embeds the rest and replaces the conversation's windows under the indexer's
+lock, one conversation per transaction. It keeps no cursor: a rebuilt
+conversation no longer matches, so a run that stopped is resumed by running
+it again. A conversation the indexer extended meanwhile is left for the next
+run (`changed_meanwhile`).
 
 ## Symbolic short-term memory (RIP 13)
 
