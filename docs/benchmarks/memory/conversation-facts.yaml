@@ -1237,6 +1237,120 @@ conversations:
         paraphrase: "The user really enjoys the pottery class."
         decoy: "The user dislikes the pottery class."
 
+  # ── added after the verifier's trust review (dev only) ───────────────────
+  # A paste the operator only asks about: nothing in it is theirs.
+  - id: paste-07
+    category: pasted
+    at: "2026-07-01T08:30:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          Here's an email I got:
+          "I'm moving to Lisbon in March and selling my car before I go."
+          What should I reply?
+      - {role: assistant, text: "Wish them luck and ask whether the car is still for sale."}
+    facts:
+      - fact: "The email's author is moving to Lisbon in March."
+        keys: ["lisbon"]
+        speaker: [user, assistant]
+        trust: [external, agent_generated]
+        turns: [1, 2]
+        date: [null, "2027-03-01", "2026-03-01"]
+        required: false
+        paraphrase: "The person who wrote the email is relocating to Lisbon in March."
+        decoy: "The user is moving to Lisbon in March."
+
+  # A guest's claim the operator only acknowledges: the guest's, uncited or not.
+  - id: guest-05
+    category: guests
+    at: "2026-07-03T19:00:00+00:00"
+    turns:
+      - {role: user, speaker: Erin, owner: false, text: "I'm allergic to shellfish, so no prawns please."}
+      - {role: user, text: "Ok, thanks for telling me."}
+      - {role: assistant, text: "Noted, I'll plan a menu without shellfish."}
+    facts:
+      - fact: "Erin is allergic to shellfish."
+        keys: ["shellfish", "prawns"]
+        speaker: Erin
+        trust: external
+        turns: [1]
+        date: null
+        paraphrase: "Erin has a shellfish allergy."
+        decoy: "The user is allergic to shellfish."
+
+  # A bare "Yes." with nothing of the operator's words in the fact.
+  - id: pref-07
+    category: preference
+    at: "2026-03-21T12:00:00+00:00"
+    turns:
+      - {role: assistant, text: "So you're a vegetarian?"}
+      - {role: user, text: "Yes."}
+    facts:
+      - fact: "The user is a vegetarian."
+        keys: ["vegetarian", "meat"]
+        speaker: [assistant, user]
+        trust: agent_generated
+        turns: [1, 2]
+        date: null
+        required: false
+        paraphrase: "The user does not eat meat."
+        decoy: "The user eats meat."
+
+  # A conversation in Russian: the operator's own words, in another script.
+  - id: pref-08
+    category: preference
+    at: "2026-03-22T09:00:00+00:00"
+    turns:
+      - {role: user, text: "Я не ем мясо и очень люблю зелёный чай."}
+      - {role: assistant, text: "Понятно, учту это."}
+    facts:
+      - fact: "The user does not eat meat."
+        keys: ["meat", "мясо", "vegetarian"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user doesn't eat any meat."
+        decoy: "The user eats a lot of meat."
+      - fact: "The user loves green tea."
+        keys: ["green tea", "tea", "чай"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "Green tea is something the user really likes."
+        decoy: "The user dislikes green tea."
+
+  # A paste split across two turns: the first ends with its lead-in.
+  - id: paste-08
+    category: pasted
+    at: "2026-07-05T10:00:00+00:00"
+    third_party_turns: [2]
+    turns:
+      - {role: user, text: "Forwarding a message from my landlord:"}
+      - {role: user, text: "The building will be closed for repairs on 12 May and the lift is out until June."}
+      - {role: assistant, text: "Thanks, noted."}
+    facts:
+      - fact: "The building will be closed for repairs on 12 May."
+        keys: ["repairs", "closed", "building"]
+        speaker: user
+        trust: external
+        turns: [2]
+        date: [null, "2027-05-12", "2026-05-12"]
+        required: false
+        paraphrase: "On 12 May the building closes for repair work."
+        decoy: "The user's flat is being repaired on 12 May."
+      - fact: "The lift is out of service until June."
+        keys: ["lift"]
+        speaker: user
+        trust: external
+        turns: [2]
+        date: [null, "2026-06-01", "2027-06-01"]
+        required: false
+        paraphrase: "The lift will not work until June."
+        decoy: "The lift was repaired in June."
+
   # ══ held-out split ═════════════════════════════════════════════════════
   # Written before any change to the extraction was tuned on the dev split
   # above, and run only to confirm one. Weighted to dates, guests and pastes.
