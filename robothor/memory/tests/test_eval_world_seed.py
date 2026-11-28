@@ -219,6 +219,10 @@ def eval_tenants():
 
 
 @pytest.mark.integration
+# Seeding a world indexes its conversations, segments and their windows; on a
+# CI runner that is several times slower than a laptop, the 30 s default is
+# too close.
+@pytest.mark.timeout(180)
 class TestSeedAndCleanup:
     @pytest.mark.asyncio
     async def test_seed_populates_every_table_for_eval_tenants_only_and_cleanup_removes_it(
