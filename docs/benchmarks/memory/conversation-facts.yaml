@@ -1864,3 +1864,186 @@ conversations:
       - {role: user, text: "Ok, that's everything. Good night!"}
       - {role: assistant, text: "Good night, sleep well."}
     facts: []
+
+  # ══ held-out, dates (hd-*) ═════════════════════════════════════════════
+  # Ten more held-out conversations about dates, written before the date
+  # rules were changed a second time on dev, and run once to confirm them.
+
+  - id: hd-01
+    category: dated_relative
+    split: held_out
+    at: "2026-10-06T09:00:00+00:00"
+    turns:
+      - {role: user, text: "This morning I signed the contract for the new flat."}
+      - {role: assistant, text: "Congratulations on the new flat!"}
+    facts:
+      - fact: "The user signed the contract for a new flat."
+        keys: ["contract"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-10-06"
+        paraphrase: "The user has signed the new flat's contract."
+        decoy: "The user cancelled the contract for the new flat."
+
+  - id: hd-02
+    category: state_change
+    split: held_out
+    at: "2026-10-07T12:00:00+00:00"
+    turns:
+      - {role: user, text: "I'm a team lead now, the promotion finally came through."}
+      - {role: assistant, text: "Well deserved, congratulations."}
+    facts:
+      - fact: "The user is now a team lead."
+        keys: ["team lead", "lead"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user has become a team lead."
+        decoy: "The user stepped down as team lead."
+
+  - id: hd-03
+    category: plan
+    split: held_out
+    at: "2026-10-08T17:00:00+00:00"
+    turns:
+      - {role: user, text: "Next month I want to start swimming lessons."}
+      - {role: assistant, text: "Swimming is great exercise."}
+    facts:
+      - fact: "The user wants to start swimming lessons next month."
+        keys: ["swimming"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: [null, "2026-11-01"]
+        paraphrase: "From next month the user plans to take swimming lessons."
+        decoy: "The user stopped swimming lessons last month."
+
+  - id: hd-04
+    category: dated_relative
+    split: held_out
+    at: "2026-10-09T18:00:00+00:00"
+    turns:
+      - {role: user, text: "I had a job interview at 2pm today and I think it went well."}
+      - {role: assistant, text: "Fingers crossed for you."}
+    facts:
+      - fact: "The user had a job interview."
+        keys: ["interview"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-10-09"
+        paraphrase: "The user attended a job interview."
+        decoy: "The user has a job interview next week."
+
+  - id: hd-05
+    category: preference
+    split: held_out
+    at: "2026-10-10T08:00:00+00:00"
+    turns:
+      - {role: user, text: "I always take my coffee black, no sugar."}
+      - {role: assistant, text: "Black coffee it is."}
+    facts:
+      - fact: "The user takes their coffee black with no sugar."
+        keys: ["black"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user drinks black coffee without sugar."
+        decoy: "The user takes milk and sugar in their coffee."
+
+  - id: hd-06
+    category: dated_relative
+    split: held_out
+    at: "2026-10-12T20:00:00+00:00"
+    turns:
+      - {role: user, text: "A few weeks ago I started learning the guitar."}
+      - {role: assistant, text: "How are you finding it so far?"}
+    facts:
+      - fact: "The user started learning the guitar."
+        keys: ["guitar"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user has begun guitar lessons."
+        decoy: "The user gave up the guitar."
+
+  - id: hd-07
+    category: dated_absolute
+    split: held_out
+    at: "2026-10-13T11:00:00+00:00"
+    turns:
+      - {role: user, text: "My brother's wedding is on 21 November, I'm the best man."}
+      - {role: assistant, text: "What an honour. Do you need help with the speech?"}
+    facts:
+      - fact: "The user's brother is getting married."
+        keys: ["wedding", "married"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-11-21"
+        paraphrase: "The wedding of the user's brother is coming up."
+        decoy: "The user is getting married."
+      - fact: "The user is the best man at their brother's wedding."
+        keys: ["best man"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: ["2026-11-21", null]
+        required: false
+        paraphrase: "The user will be best man for the brother."
+        decoy: "The user's brother is the user's best man."
+
+  - id: hd-08
+    category: purchase
+    split: held_out
+    at: "2026-10-14T13:00:00+00:00"
+    turns:
+      - {role: user, text: "Bought a new winter coat, it's really warm."}
+      - {role: assistant, text: "Perfect timing before the cold weather."}
+    facts:
+      - fact: "The user bought a new winter coat."
+        keys: ["coat"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user purchased a warm winter coat."
+        decoy: "The user returned a winter coat."
+
+  - id: hd-09
+    category: dated_relative
+    split: held_out
+    at: "2026-10-15T10:00:00+00:00"
+    turns:
+      - {role: user, text: "Last Monday my car broke down on the motorway."}
+      - {role: assistant, text: "That sounds stressful. Is it fixed now?"}
+    facts:
+      - fact: "The user's car broke down on the motorway."
+        keys: ["car", "broke down"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-10-12"
+        paraphrase: "The user's car had a breakdown on the motorway."
+        decoy: "The user's car was stolen on the motorway."
+
+  - id: hd-10
+    category: dated_relative
+    split: held_out
+    at: "2026-10-16T16:00:00+00:00"
+    turns:
+      - {role: user, text: "Ich habe heute meine Führerscheinprüfung bestanden."}
+      - {role: assistant, text: "Herzlichen Glückwunsch!"}
+    facts:
+      - fact: "The user passed their driving test."
+        keys: ["driving test", "driving exam", "führerschein", "prüfung"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-10-16"
+        paraphrase: "The user has passed the driving exam."
+        decoy: "The user failed their driving test."

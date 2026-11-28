@@ -665,7 +665,8 @@ def test_the_shipped_held_out_split_is_new_and_weighted_to_the_hard_cases() -> N
     # 49, 4 added after review (pref-06, paste-06, rel-07, abs-05) and 5 after the
     # verifier (paste-07, guest-05, pref-07, pref-08, paste-08)
     assert len(dev) == 58
-    assert 18 <= len(held) <= 25
+    # 22, and 10 about dates (hd-*) added before the second change to the date rules
+    assert len(held) == 32
     hard = {"dated_absolute", "dated_relative", "guests", "pasted"}
     assert sum(c.category in hard for c in held) * 2 > len(held)
     assert {c.category for c in held} >= {"dated_relative", "guests", "pasted", "filler"}
