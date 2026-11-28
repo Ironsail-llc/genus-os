@@ -1357,7 +1357,15 @@ def _asserted(fact_text: str, fact: frozenset[str], own_texts: list[str]) -> boo
         best, best_overlap = None, 0
         for clause in own_clauses:
             overlap = len(words & _content(clause.text))
-            if overlap > best_overlap:
+            # On a tie a clause that asserts wins over a question or a report:
+            # the fact is carried as well by something the owner states.
+            better = overlap > best_overlap or (
+                overlap == best_overlap
+                and best is not None
+                and (best.question or best.reported)
+                and not (clause.question or clause.reported)
+            )
+            if overlap and better:
                 best, best_overlap = clause, overlap
         if best is None:
             continue  # this clause of the fact is carried by no own clause
@@ -1532,11 +1540,10 @@ _DATE_WORDS = re.compile(
 #: with one of them, or with any letter outside ASCII, is not read as English.
 _NOT_ENGLISH = frozenset(
     [
+        # Only words no English sentence uses: short ones shared with English
+        # ("he", "die", "hat", "mon", "ben") would make English read as foreign.
         "ich",
         "und",
-        "der",
-        "die",
-        "das",
         "nicht",
         "ist",
         "mein",
@@ -1544,65 +1551,28 @@ _NOT_ENGLISH = frozenset(
         "heute",
         "habe",
         "hast",
-        "hat",
         "wir",
-        "sie",
-        "ein",
         "eine",
-        "je",
-        "j",
-        "le",
-        "la",
-        "les",
-        "et",
-        "est",
-        "mon",
-        "ma",
-        "mes",
-        "pas",
         "aujourd",
-        "une",
-        "des",
-        "du",
-        "ce",
-        "cette",
         "suis",
-        "ai",
-        "el",
-        "los",
-        "las",
-        "y",
-        "es",
-        "mi",
+        "cette",
+        "jamais",
         "hoy",
-        "un",
-        "una",
-        "que",
-        "por",
-        "para",
         "estoy",
-        "he",
-        "il",
-        "lo",
-        "gli",
-        "di",
-        "che",
-        "sono",
         "oggi",
-        "ho",
-        "non",
-        "ik",
-        "het",
-        "een",
+        "sono",
         "niet",
         "vandaag",
-        "heb",
-        "ben",
-        "eu",
-        "não",
         "hoje",
         "estou",
         "tenho",
+        "que",
+        "por",
+        "het",
+        "een",
+        "ik",
+        "gli",
+        "pas",
     ]
 )
 
@@ -1613,9 +1583,14 @@ _SAME_DAY = re.compile(
     r"\b(today|tonight|this\s+(morning|afternoon|evening)|just|earlier|later|soon|shortly"
     r"|noon|midnight|o'?clock|right\s+now|an?\s+hour|hours?|minutes?|lunch|lunchtime"
     r"|bedtime)\b"
-    r"|\b\d{1,2}(:\d{2})?\s*(am|pm)\b|\bat\s+\d",
+    # A clock time only with a word fixing the event to it ("at 3pm", "by
+    # noon"): "I'm useless after 6pm" is a habit, not an event time.
+    r"|\b(at|by|before|until)\s+\d{1,2}(:\d{2})?\s*(am|pm)?\b",
     re.IGNORECASE,
 )
+
+
+_ELISION = re.compile(r"\b(j|qu|n|c|s|t)['’][a-z]", re.IGNORECASE)
 
 
 def _reads_as_english(text: str) -> bool:
@@ -1624,6 +1599,8 @@ def _reads_as_english(text: str) -> bool:
     language a same-day date is kept."""
     if any(c.isalpha() and not c.isascii() for c in text):
         return False
+    if _ELISION.search(text):
+        return False  # j'ai, qu'il, n'est: French, Italian
     return not any(w in _NOT_ENGLISH for w in re.findall(r"[a-z]+", text.casefold()))
 
 
