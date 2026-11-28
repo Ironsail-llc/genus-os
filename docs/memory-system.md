@@ -1395,18 +1395,19 @@ only for turns no earlier run extracted.
 | 40 | 78 | ~177,600 | 40 | ~56,500 |
 
 **How accurate it is.** `robothor memory-eval --extraction` runs this
-extraction on 49 labelled generic conversations and scores it with the memory
-eval's judge, validated on every run
+extraction on labelled generic conversations (49 dev and 22 held-out) and
+scores it with the memory eval's judge, validated on every run
 ([EXTRACTION.md](benchmarks/memory/EXTRACTION.md)). On a local `qwen3:8b`,
-over two runs, the results were:
+on the dev conversations (held-out in brackets):
 
-* recall 82.7% and precision 61.1%, which is about 91% once true but unlabelled
-  facts are counted;
-* trust label 95.7%, speaker 100% and source turns 99.1% on matched facts.
+* recall 95.9% (90.7%), trust label 97.9% (96.6%);
+* dates right on 90.2% (100%) of dated facts, and 93.5% (94.3%) of undated
+  facts left undated;
+* no third-party fact stored as the operator's own, and no guest's claim
+  written as the user.
 
-Dates are the weak point. 74% of dated facts get the right day, and only 50% of
-undated facts are left undated. A text pasted in quotation marks with no
-marker is still stored as the operator's own.
+Precision is 71.0% (67.4%), mostly because the labels hold little of the
+assistant's advice; the precision of `user_stated` facts is 94.9% (81.8%).
 
 `--baseline docs/benchmarks/memory/conversation-facts-baseline.yaml` compares a
 run against these recorded numbers and exits 2 when a metric regressed beyond

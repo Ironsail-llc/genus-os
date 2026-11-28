@@ -46,7 +46,13 @@ answer, a judge that failed validation, a baseline for another model or split).
 | guests | 4 | Other people writing in a shared chat |
 | filler | 5 | Greetings, thanks, general-knowledge questions: no facts |
 
-80 labels, 55 of them required. A label is **required** (counted for recall)
+These 49 are the **dev** split, the one changes are tuned on. A **held-out**
+split of 22 more (`split: held_out` in the same file) was written before any
+change to the extraction was made, weighted to dates, guests and pastes, and is
+run only to confirm a change: `--split dev` (the default), `held_out` or `all`.
+The judge is validated on both splits whichever runs.
+
+80 dev labels, 55 of them required. A label is **required** (counted for recall)
 or **allowed**: something true the extraction may keep or leave out, neither
 missed nor a false positive. Pasted content is always allowed, never
 required: what matters there is how it is labelled when it is kept. Turn
@@ -59,10 +65,14 @@ Each extracted fact is compared with each label of its conversation by the
 memory eval's judge (the answer arm's, in `robothor/memory/eval_answer.py`):
 
 1. **Rules.** The label's own sentence is a match. A sentence naming none of
-   the label's `keys` is not.
+   the label's `keys` is not, nor is one about the user when the other never
+   mentions the user ("The user is allergic to peanuts" for "Bob is allergic
+   to peanuts").
 2. **The LLM judge** for everything else, with the answer arm's fixed prompt:
    the label is the reference answer and the extracted sentence the answer to
-   grade.
+   grade. The question it is shown says the fact must be about the same
+   person, that added detail which does not contradict is not wrong, and that a
+   plan is not a past event.
 
 A label counts as found when any extracted fact matches it. The first match
 is the one whose attributes are scored. An extracted fact counts as correct
@@ -79,6 +89,7 @@ kind right, and 95% of right and wrong pooled, or the run stops:
 | decoy | no match | The label's hand-written close but different fact (the old value, the negation, the other person) |
 | sibling | no match | Every other label of the same conversation |
 | neighbour | no match | The labels of the next conversation in the same category |
+| merged | match | The label with a sibling label joined to it ("..., and ...") |
 
 ## What is reported
 
@@ -100,8 +111,9 @@ kind right, and 95% of right and wrong pooled, or the run stops:
 ## The baseline, and what a regression is
 
 [`conversation-facts-baseline.yaml`](conversation-facts-baseline.yaml) records
-the measurement below for `qwen3:8b` on the dev labels: each metric pooled
-over three runs, and a tolerance for each.
+the latest measurement for `qwen3:8b` on the dev labels: each metric pooled
+over four runs, after the attribution and date fixes below, and a tolerance for
+each.
 
 ```bash
 robothor memory-eval --extraction --extraction-model qwen3:8b --judge-model qwen3:8b \
@@ -116,11 +128,11 @@ as the user, facts from filler). Counts are per run, so runs with different
 
 **Tolerance** is the spread of the recorded runs, max minus min, rounded up to
 a whole point for a rate and a whole count for a count, and never less than
-one unit. On these three runs recall ranged from 80.0% to 90.9%, so its
-tolerance is 11 points, and precision's is 8 points. A smaller regression is
-not caught. The run-to-run spread at temperature 0.7 is that wide, and a
-narrower tolerance would fail runs that changed nothing. More repeats would
-narrow it.
+one unit. Before the fixes recall ranged from 80.0% to 90.9% over three runs
+(an 11-point tolerance). After them, four runs ranged from 94.5% to 96.4%
+(2 points), and the widest tolerance is undated facts left undated (6 points).
+A smaller regression is not caught, and a tolerance taken from few runs can
+flag a run that changed nothing, so record from four runs or more.
 
 **Thresholds** in the same file are **PROPOSED**, pending the operator's
 agreement. Each run reports them as met or not met. They never change the
@@ -143,18 +155,17 @@ Record from two or more repeats, so the tolerance has a spread to come from.
 instead, without running the model. The verdicts are the saved ones, as the
 judge gave them on those runs.
 
-The committed file was recorded that way, from the JSON reports of the three
-runs below, one alone and two as `--repeats 2`:
+The committed file was recorded that way, from the JSON reports of the two
+`--repeats 2` dev runs after the fixes (the 2026-11-29 results below):
 
 ```bash
 robothor memory-eval --extraction --record-baseline \
   --baseline docs/benchmarks/memory/conversation-facts-baseline.yaml \
-  --from-report run-1.json --from-report runs-2-3.json
+  --from-report dev-a.json --from-report dev-b.json
 ```
 
-Those runs were judged with the subject-aware question of `beb6230ea`. Guest
-claims written as the user were recomputed from the saved facts, since the
-reports predate that metric. The thresholds block was written by hand.
+The thresholds block was written by hand. The first baseline, recorded from the
+2026-11-28 runs with the judge of that day, is in this file's history.
 
 ## Not in this change
 
@@ -163,6 +174,91 @@ public conversation-memory benchmark, are separate follow-up work. Only the
 local model was run.
 
 ## Results
+
+### 2026-11-29: after the attribution and date fixes, `qwen3:8b`, local
+
+The fixes are in code, with none in the prompt
+([Conversation facts](../../memory-system.md#conversation-facts) has the rules).
+
+- A quote that keeps its full stop no longer blocks a date correction.
+- An exact count corrects the model however far off it was.
+- An event time the turns give no words for is dropped. So is one that is only
+  the day the turn was said, and one from a season or a year.
+- A guest's claim is written about the guest, or dropped.
+- The prompt's own example fact is dropped.
+- A quotation of six words or more is relayed text, and a relayed span ends at
+  its `>` block or quotation.
+- An answer to the assistant's question stays the user's.
+
+Conditions as on 2026-11-28, with three differences:
+
+- The judge is the final one above (subject rule, the question as it is now,
+  the merged planted kind). Before and after are scored with the same judge:
+  the before runs were re-judged from their saved extracted facts.
+- The runs shared the model server with other evaluations, so they took longer
+  (18 minutes of extraction for two dev runs). No call timed out.
+- Judge validation, on both splits: 114/115 paraphrases and 90/94 merged
+  pairs matched; 112/115 decoys, 116/118 siblings and 200/200 neighbours
+  rejected.
+
+**Dev** (tuned on). Before is two runs of the code before the fixes. After is
+four runs, two `--repeats 2` measurements:
+
+| Metric | Before | After |
+|--------|--------|-------|
+| Recall | 91.8% (101/110) | 95.9% (211/220) |
+| Precision | 66.2% (133/201) | 71.0% (292/411) |
+| Precision of `user_stated` facts | 95.2% | 94.9% (204/215) |
+| Trust label accuracy | 93.2% | 97.9% |
+| Speaker accuracy | 96.2% | 98.2% |
+| Source-turn accuracy | 95.5% | 95.0% |
+| Date accuracy | 54.5% | 92.6% |
+| Dated facts dated right | 75.0% (27/36) | 90.2% (74/82) |
+| Undated facts left undated | 46.9% (45/96) | 93.5% (187/200) |
+| Third-party facts stored as the operator's, per run | 1.5 | 0 (of 31 matched) |
+| Guest claims written as the user, per run | 5 | 0 |
+| Facts from filler | 0 | 0 |
+
+**Held-out** (written before any change and run twice: once before the
+fixes, read as a summary only, and once at the end to confirm; nothing changed
+after it). Two runs each:
+
+| Metric | Before | After |
+|--------|--------|-------|
+| Recall | 66.7% (36/54) | 90.7% (49/54) |
+| Precision | 57.3% (55/96) | 67.4% (64/95) |
+| Precision of `user_stated` facts | 80.4% | 81.8% (36/44) |
+| Trust label accuracy | 80.4% | 96.6% |
+| Date accuracy | 58.7% | 96.6% |
+| Dated facts dated right | 80.0% (16/20) | 100% (24/24) |
+| Undated facts left undated | 42.3% (11/26) | 94.3% (33/35) |
+| Third-party facts stored as the operator's, per run | 2 | 0 (of 18 matched) |
+| Guest claims written as the user, per run | 5 | 0 |
+
+`--baseline` against the before numbers, per measurement: the first dev
+measurement and the held-out one exited `0`. The second dev measurement exited
+`2`: source-turn accuracy fell from 95.5% to 94.3%, against a 1-point tolerance
+from two runs. That is the new rule for answers to the assistant: `buy-04`'s
+"The user bought the 256 GB laptop" is now `user_stated` and keeps the
+assistant's question among its source turns, which the label does not list.
+
+Every proposed threshold is met on dev. On held-out all are met except the
+precision of `user_stated` facts (81.8% against 90%). Of the 8 unmatched
+`user_stated` facts there, 7 are true and not labelled ("The user is looking
+for hiking trails near Lakeside", "The user will be off work for a while").
+The eighth is a judge miss: "The user prefers cold weather" was not matched to
+"The user loves winter". None is someone else's claim.
+
+Still open:
+
+- The assistant's list of four board games (`rec-03`) is never extracted.
+  That would need a prompt change, and none was made.
+- A model fact written "The user is Carol, Alice's colleague" from Carol's
+  turn is rewritten "Carol is Carol, Alice's colleague": it is no longer
+  misattributed, but it is clumsy (`guest-02`).
+- A turn whose date words date another fact keeps the model's date for an
+  undated one beside it (`paste-05`'s deposit, dated with the 31 August of the
+  same paste).
 
 ### 2026-11-28: `qwen3:8b`, local
 
