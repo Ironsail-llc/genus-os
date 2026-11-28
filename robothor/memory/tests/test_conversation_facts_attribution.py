@@ -163,7 +163,7 @@ def test_an_event_time_with_no_date_words_behind_it_is_dropped(phrase: str | Non
     [
         ("I renewed my driving licence on March 3rd.", "on March 3rd", "2026-03-03"),
         ("We moved into the new flat on 2026-01-15.", "on 2026-01-15", "2026-01-15"),
-        ("I switched to an electric car last month.", "last month", "2026-06-01"),
+        # "last month" names no day: see test_a_week_or_month_span_names_no_day.
         ("I bought a road bike yesterday.", "yesterday", "2026-07-01"),
         ("My sister's wedding is on 14 June.", "on 14 June", "2026-06-14"),
         ("I'm moving in September.", "in September", "2026-09-01"),

@@ -1011,40 +1011,102 @@ _DATE_WORDS = re.compile(
     r"|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}(st|nd|rd|th)\b|\b\d{1,2}/\d{1,2}\b|\b(19|20)\d{2}\b",
     re.IGNORECASE,
 )
-_ENGLISH = frozenset(
+#: Common function words of other languages written in Latin letters: a turn
+#: with one of them, or with any letter outside ASCII, is not read as English.
+_NOT_ENGLISH = frozenset(
     [
-        "i",
-        "the",
-        "a",
-        "an",
-        "my",
-        "to",
-        "and",
-        "is",
-        "am",
-        "are",
-        "was",
-        "it",
-        "of",
-        "in",
-        "on",
-        "for",
-        "this",
-        "that",
-        "we",
-        "you",
-        "me",
-        "have",
-        "had",
+        "ich",
+        "und",
+        "der",
+        "die",
+        "das",
+        "nicht",
+        "ist",
+        "mein",
+        "meine",
+        "heute",
+        "habe",
+        "hast",
+        "hat",
+        "wir",
+        "sie",
+        "ein",
+        "eine",
+        "je",
+        "j",
+        "le",
+        "la",
+        "les",
+        "et",
+        "est",
+        "mon",
+        "ma",
+        "mes",
+        "pas",
+        "aujourd",
+        "une",
+        "des",
+        "du",
+        "ce",
+        "cette",
+        "suis",
+        "ai",
+        "el",
+        "los",
+        "las",
+        "y",
+        "es",
+        "mi",
+        "hoy",
+        "un",
+        "una",
+        "que",
+        "por",
+        "para",
+        "estoy",
+        "he",
+        "il",
+        "lo",
+        "gli",
+        "di",
+        "che",
+        "sono",
+        "oggi",
+        "ho",
+        "non",
+        "ik",
+        "het",
+        "een",
+        "niet",
+        "vandaag",
+        "heb",
+        "ben",
+        "eu",
+        "não",
+        "hoje",
+        "estou",
+        "tenho",
     ]
+)
+
+#: Words that put the event on the day it was said: "today", "this morning",
+#: "at 3pm", "just", "in an hour", "later". Only these keep an event time that
+#: is the turn's own day.
+_SAME_DAY = re.compile(
+    r"\b(today|tonight|this\s+(morning|afternoon|evening)|just|earlier|later|soon|shortly"
+    r"|noon|midnight|o'?clock|right\s+now|an?\s+hour|hours?|minutes?)\b"
+    r"|\b\d{1,2}(:\d{2})?\s*(am|pm)\b|\bat\s+\d",
+    re.IGNORECASE,
 )
 
 
 def _reads_as_english(text: str) -> bool:
-    """Whether the cue list can be trusted for ``text``: in any other
-    language a word dating the event ("heute") is not on it."""
-    words = re.findall(r"\w+", text.casefold())
-    return bool(words) and sum(w in _ENGLISH for w in words) / len(words) >= 0.2
+    """English unless ``text`` has a letter outside ASCII or a common function
+    word of another language: the cue list is English, so for any other
+    language a same-day date is kept."""
+    if any(c.isalpha() and not c.isascii() for c in text):
+        return False
+    return not any(w in _NOT_ENGLISH for w in re.findall(r"[a-z]+", text.casefold()))
 
 
 def _undated(model_time: str | None, cited: list[ConversationTurn]) -> bool:
@@ -1052,10 +1114,13 @@ def _undated(model_time: str | None, cited: list[ConversationTurn]) -> bool:
 
     A model asked for an event time fills in the day a thing was said ("I
     bought a standing desk", said on 2 April, becomes "bought it on 2 April").
-    Only that case loses its event time: the day a cited turn was said, in
-    turns that read as English and have no cue in :data:`_DATE_WORDS` at all
-    (a time of day, "just", "later" included). Anything unsure keeps it. The
-    fact text is never changed.
+    That event time is dropped unless a cited turn names that day: a word
+    putting the event on it (:data:`_SAME_DAY`: "today", "at 3pm", "just"),
+    the date written out, or a relative expression counting to it. A cue
+    dating another day ("last night", "in May") does not keep it. Turns that
+    do not read as English keep it (:func:`_reads_as_english`). The fact text
+    is never changed, and the turn's own time still records the day, so
+    nothing is lost.
     """
     if model_time is None:
         return False
@@ -1064,20 +1129,22 @@ def _undated(model_time: str | None, cited: list[ConversationTurn]) -> bool:
     except ValueError:
         return False
     said_then = any(t.at is not None and t.at.date() == day for t in cited)
-    return (
-        said_then
-        and all(_reads_as_english(t.text) for t in cited)
-        and not any(
-            _DATE_WORDS.search(t.text) or (t.at is not None and relative_days(t.text, t.at))
-            for t in cited
-        )
+    if not said_then or not all(_reads_as_english(t.text) for t in cited):
+        return False
+    return not any(
+        _SAME_DAY.search(t.text)
+        or states_day(t.text, day)
+        or (t.at is not None and day in relative_days(t.text, t.at))
+        for t in cited
     )
 
 
-#: A phrase that is a season, a quarter or a year and nothing else.
+#: A phrase that is a season, a quarter, a year, a month or a week and nothing
+#: else, or a vague count ("a few weeks ago").
 _SPAN_ONLY = re.compile(
-    r"\s*((in|during|over|this|next|last|the|of)\s+)*(the\s+)?"
-    r"(spring|summer|autumn|fall|winter|quarter|year)\s*",
+    r"\s*((in|during|over|this|next|last|the|of|early|late|mid)\s+)*(the\s+)?"
+    r"(spring|summer|autumn|fall|winter|quarter|year|month|week|fortnight)\s*"
+    r"|\s*(a\s+)?(few|couple(\s+of)?|several)\s+(days|weeks|months|years)(\s+ago)?\s*",
     re.IGNORECASE,
 )
 
@@ -1206,15 +1273,17 @@ def parse_conversation_response(
         kind = item.get("kind") if item.get("kind") in CONVERSATION_KINDS else "other"
         mentions = _mentions(item)
         model_time = _event_time(item.get("event_time"))
-        # Only the event time changes; the fact text is never rewritten.
-        if model_time is not None and _undated(model_time, cited):
-            model_time = None
         event_time, corrected = _dated(
             model_time, item.get("date_phrase"), cited, item.get("quote")
         )
         # Only after the count had its chance: a miscount the phrase corrects
         # is a real date; one it does not, on a day nothing names, is not.
-        if model_time is not None and not corrected and _no_day(item.get("date_phrase"), cited):
+        # Only the event time changes; the fact text is never rewritten.
+        if (
+            model_time is not None
+            and not corrected
+            and (_undated(model_time, cited) or _no_day(item.get("date_phrase"), cited))
+        ):
             model_time = event_time = None
         guest_only = all(t.role == "user" and not t.author_is_owner for t in cited)
         last = max(cited, key=lambda t: t.ref)
