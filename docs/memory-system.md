@@ -22,7 +22,7 @@ The memory system is Genus OS's core — a multi-store architecture where facts 
 | `agent_breadcrumbs` | 7-day cross-run scratchpad per agent (added 2026-04) |
 | `chat_messages` | Verbatim conversation turns with embeddings + 90-day TTL (added 2026-04) |
 | `memory_segments` | Raw conversation split into topical segments, vector + keyword indexed, same 90-day TTL (added 2026-11) |
-| `memory_segment_windows` | Each segment's exchanges (a user turn and its reply, a long one in small overlapping windows), vector + keyword indexed; what conversation recall searches and returns. Read by their segment's reader rule, deleted with it |
+| `memory_segment_windows` | Each segment's exchanges (a user turn and its reply, a long one in small overlapping windows), vector + keyword indexed; what conversation recall searches and returns. No tenant or scope of their own: read by their segment's, deleted with it |
 | `fact_access_log` | Per-run retrieval audit for outcome attribution (added 2026-04) |
 | `ingested_items` | Dedup tracking (content hash per source+item+tenant) |
 | `ingestion_watermarks` | Per-source progress and error tracking |
@@ -479,16 +479,17 @@ text (`start_char`, `end_char`, `prefix_chars`) and its place in the
 conversation (`conversation_seq`, 0, 1, 2 …).
 
 **Who may read a window** is who may read its segment, by construction: a
-window has no scope of its own. `segment_id` is the segment holding its
-exchange's first turn, and every search joins that segment and applies the
-segment reader rule (`segments._filters`) to the segment's columns, so a
-conversation re-scoped, moved or pruned takes its windows with it. A window
-references `(segment_id, tenant_id)`, so it cannot carry another tenant than
-its segment's; the key is checked at commit, so a workload move re-tenants
-windows and segments together, and a change of a segment's tenant that leaves
-its windows behind fails. It is deleted with its segment (`ON DELETE
-CASCADE`): with its conversation, and by the segment retention sweep. As it
-hangs off the segment of its oldest turn, it never outlives a turn it copies.
+window has no scope and no tenant of its own. `segment_id` is the segment
+holding its exchange's first turn, and every search joins that segment and
+applies the segment's tenant and reader rule (`segments._filters`) to the
+segment's columns, so a conversation re-scoped, moved or pruned takes its
+windows with it. A workload move re-tenants the segment and its windows follow
+it, as chat messages follow their session (`move_workload.FOLLOWS_PARENT`,
+which counts them). Row security reaches a window through its segment: under
+a tenant, a window is visible only when that tenant's policy shows its
+segment. A window is deleted with its segment (`ON DELETE CASCADE`): with its
+conversation, and by the segment retention sweep. As it hangs off the segment
+of its oldest turn, it never outlives a turn it copies.
 
 **Indexing.** `index_conversation` writes windows in the segments'
 transaction. It rebuilds them from the first turn of the exchange the last
