@@ -445,16 +445,18 @@ def test_a_date_cue_keeps_the_models_date_on_the_day_it_was_said(text: str) -> N
     assert out["event_time"] == "2026-07-02", text
 
 
-def test_last_night_is_yesterday() -> None:
+def test_last_night_keeps_the_models_date_but_is_not_counted() -> None:
+    """ "Last night" names no day (said after midnight it can be the same
+    date), so it corrects nothing; as a date cue it keeps the model's date."""
     from robothor.memory.relative_dates import relative_days
 
-    assert [d.isoformat() for d in relative_days("Last night I went out.", THU)] == ["2026-07-01"]
+    assert relative_days("Last night I went out.", THU) == set()
     (out,) = _parse(
         [_user("Last night I went to a jazz concert downtown.")],
         _fact(
             "The user went to a jazz concert.",
             [1],
-            event_time="2026-07-02",
+            event_time="2026-07-01",
             date_phrase="Last night",
             quote="Last night I went to a jazz concert downtown.",
         ),

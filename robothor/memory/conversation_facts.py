@@ -659,30 +659,46 @@ def _dated(
     return model_time, False
 
 
-#: Words that can date something: a month, a weekday, a relative day, a
-#: season, a written date. "May" counts only beside a number ("I may go").
+#: Anything that may date something: a month (``May`` only beside a number or
+#: after a word like "in" or "last", since "I may go" dates nothing), a weekday
+#: or its short form, a relative day or night, a span, a season, a holiday or
+#: personal occasion, a written date or year. Wide on purpose: a cue here keeps
+#: the model's date, and keeping is the safe side (see :func:`_undated`).
 _DATE_WORDS = re.compile(
     r"\b(january|february|march|april|june|july|august|september|october|november|december"
     r"|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
-    r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend"
-    r"|yesterday|today|tonight|tomorrow|ago|week|weeks|month|months|year|years|quarter"
-    r"|spring|summer|autumn|fall|winter|christmas|easter"
-    r"|this\s+(morning|afternoon|evening))\b"
-    r"|\bmay\s+\d|\d\s+may\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}(st|nd|rd|th)\b"
-    r"|\b\d{1,2}/\d{1,2}\b|\b(19|20)\d{2}\b",
+    r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+    r"|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|weekend|weekday|weeknight"
+    r"|yesterday|today|tonight|tomorrow|night|morning|afternoon|evening|noon|midnight"
+    r"|ago|week|weeks|month|months|year|years|quarter|fortnight"
+    r"|spring|summer|autumn|fall|winter"
+    r"|christmas|easter|thanksgiving|halloween|hanukkah|diwali|ramadan|eid|holiday|holidays"
+    r"|new\s+year|birthday|anniversary|wedding|graduation)\b"
+    r"|\b(in|last|next|this|since|until|till|by|early|late|mid|of|on)\s+may\b"
+    r"|\bmay\s+\d|\d(st|nd|rd|th)?\s+(of\s+)?may\b"
+    r"|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}(st|nd|rd|th)\b|\b\d{1,2}/\d{1,2}\b|\b(19|20)\d{2}\b",
     re.IGNORECASE,
 )
 
 
 def _undated(model_time: str | None, cited: list[ConversationTurn]) -> bool:
-    """The model gave an event time that no cited turn has any words for.
+    """The model's event time is the day a cited turn was said, and no cited
+    turn has a single word that could date anything.
 
     A model asked for an event time fills in the day a thing was said ("I
-    bought a standing desk" said on 2 April becomes "bought it on 2 April").
-    When no cited turn has a single word that could date anything, the time
-    is the model's own and is dropped.
+    bought a standing desk", said on 2 April, becomes "bought it on 2 April").
+    Only that case is dropped: dropping is final (the date also leaves the
+    fact text), so a date on any other day, or with any cue in
+    :data:`_DATE_WORDS` behind it, even one this module cannot read, is kept.
     """
-    return model_time is not None and not any(
+    if model_time is None:
+        return False
+    try:
+        day = date.fromisoformat(model_time[:10])
+    except ValueError:
+        return False
+    said_then = any(t.at is not None and t.at.date() == day for t in cited)
+    return said_then and not any(
         _DATE_WORDS.search(t.text) or (t.at is not None and relative_days(t.text, t.at))
         for t in cited
     )
@@ -693,31 +709,15 @@ _SPAN_ONLY = re.compile(r"\b(spring|summer|autumn|fall|winter|quarter|year)\b", 
 _NAMES_A_DAY = re.compile(
     r"\d|\b(january|february|march|april|may|june|july|august|september|october|november"
     r"|december|monday|tuesday|wednesday|thursday|friday|saturday|sunday|yesterday|today"
-    r"|tonight|tomorrow|ago|day|days|week|weeks|month|months|christmas|easter)\b",
+    r"|tonight|tomorrow|night|ago|day|days|week|weeks|month|months|christmas|easter"
+    r"|thanksgiving|halloween|birthday|anniversary)\b",
     re.IGNORECASE,
 )
 
 
-def _no_day(model_time: str, phrase: Any, cited: list[ConversationTurn]) -> bool:
-    """The model's event time names no day the turns give.
-
-    * It is the day a cited turn was said, and no cited turn names that day
-      ("today", "this morning", the date written out): "I'm managing two
-      leads now", said on 12 June, did not happen on 12 June.
-    * Its phrase is only a season, a quarter or a year ("in spring", "next
-      year"): the model picked a day inside it.
-    """
-    try:
-        day = date.fromisoformat(model_time[:10])
-    except ValueError:
-        return False
-    said_then = any(t.at is not None and t.at.date() == day for t in cited)
-    named = any(
-        states_day(t.text, day) or (t.at is not None and day in relative_days(t.text, t.at))
-        for t in cited
-    )
-    if said_then and not named:
-        return True
+def _no_day(phrase: Any) -> bool:
+    """The model dated the fact from a phrase that is only a season, a quarter
+    or a year ("in spring", "next year"): it picked a day inside the span."""
     return (
         isinstance(phrase, str)
         and _SPAN_ONLY.search(phrase) is not None
@@ -860,11 +860,7 @@ def parse_conversation_response(
         )
         # Only after the count had its chance: a miscount the phrase corrects
         # is a real date; one it does not, on a day nothing names, is not.
-        if (
-            model_time is not None
-            and not corrected
-            and _no_day(model_time, item.get("date_phrase"), cited)
-        ):
+        if model_time is not None and not corrected and _no_day(item.get("date_phrase")):
             text, model_time, event_time = _without_date(text, model_time), None, None
         guest_only = all(t.role == "user" and not t.author_is_owner for t in cited)
         last = max(cited, key=lambda t: t.ref)
