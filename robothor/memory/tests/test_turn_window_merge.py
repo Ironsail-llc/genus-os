@@ -167,3 +167,21 @@ def test_packing_joins_neighbours_the_cap_holds() -> None:
     [joined] = pack_rows(rows, 4000)
 
     assert joined["window_ids"] == [rows[0]["id"], rows[1]["id"]]
+
+
+def test_a_judged_window_cut_where_reached_stays_apart_from_its_neighbour() -> None:
+    """The base rule cuts a judged-in row to the room left where it is reached;
+    a window cut so no longer holds its whole body and is never joined."""
+    from robothor.memory.recall import TRUNCATION_MARKER, pack_rows, row_chars
+
+    windows = _rows([("user", "Lay out the fit-out plan."), ("assistant", _answer())])
+    first, second = windows[0], windows[1]
+    filler = [_fact(i) | {"fact_text": "f" * 700} for i in range(5)]
+    judged = dict(second, judged_in=True)
+
+    packed = pack_rows([*filler, judged, first], 4000)
+
+    cut = [r for r in packed if r.get("id") == second["id"]]
+    assert cut and cut[0]["fact_text"].endswith(TRUNCATION_MARKER)
+    assert "window_ids" not in cut[0]
+    assert sum(row_chars(r) for r in packed) <= 4000
