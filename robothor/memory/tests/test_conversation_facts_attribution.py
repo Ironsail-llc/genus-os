@@ -377,3 +377,68 @@ def test_a_quote_inside_a_relayed_span_is_never_promoted() -> None:
         _fact("The user must leave by 31 August.", [1, 2], quote="You must leave by 31 August."),
     )
     assert fact["speaker_role"] == "external"
+
+
+# ═══ the day a thing was said is not when it happened ════════════════════
+
+
+@pytest.mark.parametrize(
+    ("text", "fact"),
+    [
+        ("Our team grew from four to nine people this quarter.", "The user's team grew to nine."),
+        ("I left the bank. I'm now a product manager.", "The user is now a product manager."),
+        (
+            "We moved into the new flat on 2026-01-15 and the boiler has broken twice.",
+            "The boiler in the user's flat broke twice.",
+        ),
+    ],
+)
+def test_an_event_time_on_the_day_it_was_said_with_no_today_is_dropped(
+    text: str, fact: str
+) -> None:
+    (out,) = _parse([_user(text)], _fact(fact, [1], event_time="2026-07-02", date_phrase=None))
+    assert out["event_time"] is None
+
+
+@pytest.mark.parametrize(
+    ("text", "phrase"),
+    [
+        ("I ran 5k this morning before work.", "this morning"),
+        ("I finally finished the course today!", "today"),
+        ("On 2 July I passed my exam.", "On 2 July"),
+    ],
+)
+def test_the_day_it_was_said_is_kept_when_the_turn_names_it(text: str, phrase: str) -> None:
+    (out,) = _parse(
+        [_user(text)],
+        _fact(
+            "The user did a thing worth noting.", [1], event_time="2026-07-02", date_phrase=phrase
+        ),
+    )
+    assert out["event_time"] == "2026-07-02"
+
+
+@pytest.mark.parametrize(
+    ("text", "phrase", "model_said"),
+    [
+        ("I stopped the keto diet in spring.", "in spring", "2026-05-01"),
+        ("I'll sign up for the city 10k in the autumn.", "in the autumn", "2026-10-01"),
+        ("We hope to move next year.", "next year", "2027-01-01"),
+    ],
+)
+def test_a_season_or_a_year_names_no_day(text: str, phrase: str, model_said: str) -> None:
+    (out,) = _parse(
+        [_user(text)],
+        _fact("The user did a thing worth noting.", [1], event_time=model_said, date_phrase=phrase),
+    )
+    assert out["event_time"] is None
+
+
+def test_a_month_still_dates_a_fact() -> None:
+    (out,) = _parse(
+        [_user("I'm moving in September.")],
+        _fact(
+            "The user is moving house.", [1], event_time="2026-09-01", date_phrase="in September"
+        ),
+    )
+    assert out["event_time"] == "2026-09-01"
