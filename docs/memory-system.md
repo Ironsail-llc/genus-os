@@ -82,7 +82,12 @@ source ("leg") implements is in `robothor/memory/recall.py`.
      row is one window, at most 1,200 characters: the reranker reads its
      whole text and the row's `fact_text` is that same text, so what was
      scored is what is returned. (It used to read a 1,200-character excerpt
-     of a segment of up to 4,000 while the row returned all of it.) Which
+     of a segment of up to 4,000 while the row returned all of it.) The
+     shared formatter (`recall.row_text`) opens a conversation row with the
+     day it was said, `(said 2024-08-12) ` (`recall.said_label`), so two
+     windows of one subject show which is the later; packing counts it.
+     Fact rows carry no date in their text: a date on fact rows made the
+     answer model prefer the latest-dated row whatever it was about. Which
      windows come back depends on the reader:
      `reader_person_id`, `reader_user_id` and `room_ids`, applied on every
      call. A caller that names no reader gets no private conversation at all.
@@ -111,8 +116,16 @@ source ("leg") implements is in `robothor/memory/recall.py`.
    score alone, whichever leg found them. A question about a subject that
    many extracted facts name fills the scored head with facts both fact legs
    found, and the segment that holds the answer fuses below it. So when the
-   head holds no segment at all, the best one (the first segment of the
-   fused list) is scored as one more pair (`facts._segment_to_judge`). It
+   head holds no segment at all, the best one that adds evidence (the first
+   conversation row of the fused list whose words, less the pool's framing
+   words, are not all in the head's rows) is scored as one more pair
+   (`facts._segment_to_judge`). Framing words are those in at least a
+   quarter of the pool's conversation rows (`facts.FRAMING_SHARE`): role
+   labels and acknowledgements, found from the pool itself. A one-line
+   exchange that only restates a head fact is skipped: judged in, it took a
+   place and the near-duplicate rule then dropped the fact it restates. A row
+   that holds a head fact and says more (an old value and the new one) is
+   still judged. It
    takes a place only when judged relevant (score at least
    `reranker.RELEVANT_SCORE`, 0.5), and that place is the head's last
    (`facts._last_in_head`), whatever its score: read first, it made the
