@@ -1079,7 +1079,7 @@ def _is_conversation(row: dict[str, Any]) -> bool:
 
 
 def _is_fact(row: dict[str, Any]) -> bool:
-    return row.get("kind", "fact") == "fact"
+    return bool(row.get("kind", "fact") == "fact")
 
 
 #: Words of a conversation row's format, not of what was said.
@@ -1846,7 +1846,7 @@ async def _rank_pool(
                         if (r.get("kind"), r.get("id")) not in keys or _judged_relevant(r)
                     ][:rerank_topk]
                     kept = [
-                        (r.get("kind"), r.get("id"))
+                        ("segment", r.get("id"))
                         for r in reranked
                         if (r.get("kind"), r.get("id")) in keys
                     ]
