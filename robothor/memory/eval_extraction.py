@@ -84,11 +84,15 @@ TRUST_OF_ROLE = {"user": "user_stated", "assistant": "agent_generated", "externa
 #: The question the LLM judge is shown for every pair (its prompt is fixed). It
 #: names the subject: without that the local judge matched "The user is allergic
 #: to peanuts" to "Bob is allergic to peanuts" and failed validation on decoys.
+#: It says added detail is not wrong: without that the judge rejected "The user
+#: is not vegan but will cook vegan for Dana" for "The user is not vegan".
 MATCH_QUESTION = (
-    "What fact does the conversation record? The answer is correct only if it is about "
-    "the same person (the user, the assistant, or the named person) as the reference and "
-    "says the same thing about them; the same claim about a different person is wrong. "
-    "A plan or a future event is not the same as one that already happened."
+    "What fact does the conversation record? The answer is correct if it states the "
+    "reference's fact about the same person (the user, the assistant, or the named "
+    "person), even when it adds details or context that do not contradict it, or leaves "
+    "out a minor detail. It is wrong if it says that thing about a different person, says "
+    "the opposite, gives a different value, or turns a plan or a future event into one "
+    "that already happened (or the reverse)."
 )
 
 #: At most this many planted matches per kind.
@@ -382,7 +386,7 @@ class PlantedMatch:
     fact: ExpectedFact
     text: str
     expect_match: bool
-    #: paraphrase (must match) | decoy | sibling | neighbour (must not)
+    #: paraphrase, merged (must match) | decoy | sibling | neighbour (must not)
     kind: str
 
 
@@ -405,6 +409,13 @@ def planted_matches(conversations: Sequence[Conversation]) -> list[PlantedMatch]
                     out.setdefault("sibling", []).append(
                         PlantedMatch(fact, other.fact, False, "sibling")
                     )
+            # One extracted fact often carries two: the label with a sibling
+            # beside it still states the label's fact.
+            others = [o for o in conv.facts if o.id != fact.id]
+            if others:
+                tail = others[0].fact.rstrip(".")
+                merged = f"{fact.fact.rstrip('.')}, and {tail[:1].lower()}{tail[1:]}."
+                out.setdefault("merged", []).append(PlantedMatch(fact, merged, True, "merged"))
             if later is not conv:
                 for other in later.facts:
                     out.setdefault("neighbour", []).append(

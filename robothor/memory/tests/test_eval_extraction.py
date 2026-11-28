@@ -252,7 +252,7 @@ def test_planted_matches_cover_right_and_wrong_kinds(fixtures) -> None:
     kinds = {p.kind for p in planted}
     assert {"paraphrase", "decoy", "sibling"} <= kinds
     assert all(p.expect_match for p in planted if p.kind == "paraphrase")
-    assert not any(p.expect_match for p in planted if p.kind != "paraphrase")
+    assert not any(p.expect_match for p in planted if p.kind not in ("paraphrase", "merged"))
     # A sibling is another fact of the same conversation.
     sib = next(p for p in planted if p.kind == "sibling")
     assert sib.text != sib.fact.fact and sib.fact.id.split("#")[0] == "pref-a"
