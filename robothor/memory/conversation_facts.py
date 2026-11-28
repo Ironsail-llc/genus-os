@@ -228,8 +228,8 @@ _SEPARATOR_LINE = re.compile(
     re.IGNORECASE,
 )
 _MESSAGE_NOUN = (
-    r"(e-?mail|message|text|letter|post|article|note|thread|reply|response|chat|dm|sms"
-    r"|voicemail|memo|announcement|notice|statement|review|comment)"
+    r"(e-?mail|message|text|letter|post|article|note|notes|thread|reply|response|chat|dm|sms"
+    r"|voicemail|memo|announcement|notice|statement|review|comment|diary|journal)"
 )
 _LEAD_PHRASE = re.compile(
     r"\b(here'?s|here\s+is|below\s+is|this\s+is|i\s+got|i\s+received|forwarding|forwarded"
@@ -240,8 +240,95 @@ _LEAD_PHRASE = re.compile(
 #: told me:", and the attribution line of a mail reply ("On Tue ... wrote:").
 _REPORTING = re.compile(
     r"\b(?!i\b)([a-z]+)[ \t]+(wrote|writes|says|said|sent|texted|replied|messaged|emailed"
-    r"|told[ \t]+me|texts|replies)([ \t]+me)?[ \t]*:",
+    r"|told[ \t]+me|texts|replies|goes|went|mentioned|(was|is)[ \t]+like)([ \t]+me)?[ \t]*:",
     re.IGNORECASE,
+)
+_MESSAGE_WORD = (
+    r"(e-?mail|message|msg|text|letter|note|notes|reply|response|dm|sms|voicemail|memo|notice"
+    r"|review|draft|quote|diary|journal|post|comment|announcement|statement)"
+)
+#: Lead-ins naming where the words come from, a request about them, or a
+#: transcript's speaker. Each ends at its colon (or the dash or question
+#: mark that closes it).
+_LEAD_FORMS = re.compile(
+    r"\b" + _MESSAGE_WORD + r"[ \t]+from\b[^:\n]{0,60}?[:–—-]"
+    r"|\bthis[ \t]+from\b[^:\n]{0,40}?:"
+    r"|\b\w+'s[ \t]+" + _MESSAGE_WORD + r"[ \t]*[:–—-]"
+    r"|\bsent[ \t]+(me[ \t]+)?(this|the[ \t]+following)\b[^\n:]{0,20}:"
+    r"|^[ \t]*((can|could|would)[ \t]+you[ \t]+|please[ \t]+)?(summari[sz]e|translate|read|reply[ \t]+to"
+    r"|respond[ \t]+to|answer|proofread|rewrite|explain|check)\b[^\n?:]{0,40}?\b(this|below|the"
+    r"[ \t]+following)\b[^\n?:]{0,30}?[:?]"
+    r"|\bwhat[ \t]+do[ \t]+you[ \t]+(think|make)[ \t]+of[ \t]+this\b[^\n?:]{0,20}[:?]"
+    r"|^[ \t]*(see[ \t]+below|fyi|quote|for[ \t]+reference|this[ \t]+came[ \t]+in(\s+\w+)?)[ \t]*:",
+    re.IGNORECASE,
+)
+#: A transcript line: "Bob:", "[10:32] Bob:", "Bob (10:32):".
+_SPEAKER_LABEL = re.compile(
+    r"^[ \t]*(\[\d{1,2}:\d{2}(:\d{2})?\][ \t]*)?([A-Z][\w'.-]{0,30})"
+    r"([ \t]+\(\d{1,2}:\d{2}\))?[ \t]*:([ \t]|\r?\n|$)"
+)
+#: Labels people write before their own words.
+_OWN_LABELS = frozenset(
+    [
+        "update",
+        "note",
+        "notes",
+        "ps",
+        "edit",
+        "me",
+        "todo",
+        "reminder",
+        "question",
+        "answer",
+        "summary",
+        "re",
+        "btw",
+        "tldr",
+        "ok",
+        "yes",
+        "no",
+        "also",
+        "context",
+        "background",
+        "goal",
+        "goals",
+        "plan",
+        "idea",
+        "problem",
+        "issue",
+        "status",
+        "result",
+        "results",
+        "step",
+        "steps",
+        "warning",
+        "tip",
+        "important",
+        "today",
+        "tomorrow",
+        "yesterday",
+        "morning",
+        "evening",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ]
 )
 #: A mail reply's attribution line: "On Tue, 3 Mar 2026 Bob <bob@example.com> wrote:".
 _ATTRIBUTION = re.compile(r"\bwrote[ \t]*:[ \t]*$", re.IGNORECASE)
@@ -282,9 +369,17 @@ def _lead_in_end(line: str) -> int | None:
         r"\s*(like\s+)?i\s+wrote", probe, re.IGNORECASE
     ):
         return len(line.rstrip("\r\n"))
+    # Whoever the line starts with: "I asked my wife and she said: ..." relays
+    # what follows; only "I said:" and "Like I said:" are the owner's own.
     reporting = _REPORTING.search(probe)
-    if reporting is not None and not re.match(r"\s*(like\s+)?i\b", probe, re.IGNORECASE):
+    if reporting is not None:
         return reporting.end()
+    form = _LEAD_FORMS.search(probe)
+    if form is not None:
+        return form.end()
+    label = _SPEAKER_LABEL.match(probe)
+    if label is not None and label.group(3).casefold().strip(".") not in _OWN_LABELS:
+        return label.end()
     phrase = _LEAD_PHRASE.search(probe)
     if phrase is None:
         return None
@@ -336,7 +431,8 @@ def _quotation_spans(text: str) -> list[tuple[int, int]]:
 
 @functools.lru_cache(maxsize=512)
 def _spans(text: str) -> tuple[tuple[tuple[int, int], ...], bool]:
-    """The relayed spans of ``text``, and whether it ends with a lead-in."""
+    """The relayed spans of ``text``, and whether it ends with a lead-in that
+    introduces the next turn (a colon or a dash closing it)."""
     norm = _normalised(text)
     spans: list[tuple[int, int]] = []
     to_end: int | None = None
@@ -366,7 +462,8 @@ def _spans(text: str) -> tuple[tuple[tuple[int, int], ...], bool]:
             if norm[pos + end :].strip():
                 to_end = pos + end
                 break
-            if n == len(lines) - 1 or not "".join(rest for _, rest in lines[n + 1 :]).strip():
+            last = n == len(lines) - 1 or not "".join(r for _, r in lines[n + 1 :]).strip()
+            if last and line.rstrip().endswith((":", "-", "–", "—")):
                 ends_with_lead_in = True
     if to_end is not None:
         spans.append((to_end, len(text)))
@@ -393,6 +490,13 @@ def relayed_spans(text: str) -> list[tuple[int, int]]:
       to the end of the turn.
     """
     return list(_spans(text)[0])
+
+
+def relayed_to_end(text: str) -> bool:
+    """Whether a relayed span of ``text`` runs to its end: the paste may go
+    on in the owner's next message."""
+    end = len(text.rstrip())
+    return any(hi >= end and lo < end for lo, hi in relayed_spans(text))
 
 
 def ends_with_lead_in(text: str) -> bool:
@@ -763,22 +867,39 @@ class _Turns:
     relaying: frozenset[int]  # owner turns with a relayed span, or relayed whole
 
 
+#: How soon the owner's next message must follow one that ended inside relayed
+#: text to be taken for the rest of that paste.
+CHUNK_SECONDS = 10
+
+
 def _read_turns(turns: list[ConversationTurn]) -> _Turns:
     own_text: list[str] = []
     sources: list[_Source] = []
     relaying: set[int] = set()
     relay_next = False
+    # The owner's previous turn ran to its end in relayed text, and when.
+    open_paste: datetime | None = None
     for i, t in enumerate(turns):
         if t.role == "assistant":
             sources.append(_Source("assistant", i, frozenset(_content(t.text))))
             own_text.append("")
+            relay_next, open_paste = False, None
             continue
         if not t.author_is_owner:
             sources.append(_Source("external", i, frozenset(_content(t.text))))
             own_text.append("")
             continue
-        spans = [(0, len(t.text))] if relay_next else relayed_spans(t.text)
-        relay_next = ends_with_lead_in(t.text)
+        # A paste the channel split into messages: the owner's next message,
+        # seconds after one that ended inside relayed text, goes on with it.
+        chunk = (
+            open_paste is not None
+            and t.at is not None
+            and abs((t.at - open_paste).total_seconds()) <= CHUNK_SECONDS
+        )
+        whole = relay_next or chunk
+        spans = [(0, len(t.text))] if whole else relayed_spans(t.text)
+        relay_next = ends_with_lead_in(t.text) or (relay_next and not t.text.strip())
+        open_paste = t.at if (whole or relayed_to_end(t.text) or relay_next) else None
         kept, last = [], 0
         for lo, hi in sorted(spans):
             kept.append(t.text[last : max(last, lo)])
