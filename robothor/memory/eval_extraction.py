@@ -84,7 +84,8 @@ TRUST_OF_ROLE = {"user": "user_stated", "assistant": "agent_generated", "externa
 MATCH_QUESTION = (
     "What fact does the conversation record? The answer is correct only if it is about "
     "the same person (the user, the assistant, or the named person) as the reference and "
-    "says the same thing about them; the same claim about a different person is wrong."
+    "says the same thing about them; the same claim about a different person is wrong. "
+    "A plan or a future event is not the same as one that already happened."
 )
 
 #: At most this many planted matches per kind.
@@ -273,11 +274,31 @@ def trust_of(fact: dict[str, Any]) -> str:
 def rule_match(expected: ExpectedFact, text: str) -> Verdict | None:
     """Settle a pair without a model when it can be; ``None`` otherwise."""
     norm = normalise(text)
-    if norm == normalise(expected.fact):
+    gold = normalise(expected.fact)
+    if norm == gold:
         return Verdict(True, False, False, "the expected sentence itself")
     if not any(_contains(norm, k) for k in expected.keys):
         return Verdict(False, False, True, "names none of the fact's keys")
+    if _moved_subject(gold, norm):
+        return Verdict(False, False, True, "the same claim about a different person")
     return None
+
+
+def _moved_subject(gold: str, text: str) -> bool:
+    """One sentence is about the user and the other never mentions the user.
+
+    "The user is allergic to peanuts" for "Bob is allergic to peanuts" is the
+    same claim about a different person. The local LLM judge accepted it when
+    left to it, so it is settled here. A sentence that mentions the user
+    anywhere (the user's neighbour, the user's ankle) goes to the model.
+    """
+
+    def about_user(s: str) -> bool:  # "the user is", not "the user's deposit"
+        return s.startswith("the user ") and not s.startswith("the user s ")
+
+    return (about_user(text) and "user" not in gold.split()) or (
+        about_user(gold) and "user" not in text.split()
+    )
 
 
 def _case(expected: ExpectedFact) -> Any:
