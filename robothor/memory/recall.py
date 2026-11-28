@@ -183,11 +183,17 @@ def pack_rows(rows: Sequence[dict[str, Any]], cap: int | None) -> list[dict[str,
     context holds that are neighbours in one conversation become one row
     (``turn_windows.merge_neighbours``). Joining after packing, not before,
     keeps a long exchange in the small windows the packer can fit, and the
-    joined row is never longer than the two it replaces, so the cap holds.
+    joined row is no longer than the two it replaces, except for the line
+    break between two exchanges: if that one character would take a full
+    context over ``cap``, the rows stay apart.
     """
     from robothor.memory.turn_windows import merge_neighbours
 
-    return merge_neighbours(pack_within(rows, cap, row_chars, truncate_row))
+    packed = pack_within(rows, cap, row_chars, truncate_row)
+    joined = merge_neighbours(packed)
+    if cap is not None and sum(row_chars(r) for r in joined) > cap:
+        return packed
+    return joined
 
 
 def within_context_cap(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
