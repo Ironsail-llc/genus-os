@@ -94,6 +94,8 @@ def pg(scratch_db, monkeypatch):
         )
     # Segment ids far from fact ids, so an id list cannot confuse the two.
     cur.execute("SELECT setval('memory_segments_id_seq', 100000)")
+    # Conversation rows are windows: their ids too.
+    cur.execute("SELECT setval('memory_segment_windows_id_seq', 200000)")
 
     async def embed_batch(texts: list[str]) -> list[list[float] | None]:
         return [fake_embed(t) for t in texts]
@@ -223,7 +225,8 @@ async def test_a_detail_said_only_in_conversation_is_recalled_by_search_facts(pg
     assert "4417" in top["fact_text"]
     assert top["source"] == "segment"
     assert top["source_ref"] == MEMBER
-    assert (top["start_ref"], top["end_ref"]) == (ids[0], ids[3])
+    # The row is the exchange that holds the answer: the question and its reply.
+    assert (top["start_ref"], top["end_ref"]) == (ids[0], ids[1])
     assert top["started_at"] <= top["ended_at"]
     assert top["topic"]
     assert "segment" in top["leg_ranks"]
@@ -314,7 +317,10 @@ async def test_a_restricted_scope_narrows_the_reader_and_never_creates_one(pg) -
 
 
 @pytest.mark.integration
-async def test_the_reranker_reads_a_bounded_excerpt_not_the_stored_text(pg, monkeypatch) -> None:
+async def test_the_reranker_reads_a_windows_whole_text(pg, monkeypatch) -> None:
+    """It used to read a 1,200-character excerpt of a segment while the row
+    returned all of it; now it reads exactly the window the row returns."""
+    from robothor.memory import turn_windows
     from robothor.rag import reranker
 
     long_topic = [
@@ -329,20 +335,21 @@ async def test_the_reranker_reads_a_bounded_excerpt_not_the_stored_text(pg, monk
     await _conversation(pg, MEMBER, long_topic)
     seen: list[dict[str, Any]] = []
 
-    async def capture(query: str, pool: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
+    async def capture(query: str, pool: list[dict[str, Any]], **kw: Any) -> list[dict[str, Any]]:
         seen.extend(pool)
         for r in pool:
             r["rerank_score"] = 0.9
-        return pool[:top_k]
+        return pool[: kw.get("top_k", 10)]
 
     monkeypatch.setattr(reranker, "rerank_with_fallback", capture)
 
-    rows = await _search_facts(use_reranker=True)
+    await _search_facts(use_reranker=True)
 
     pooled = _segments(seen)
     assert pooled
-    assert all(len(r["content"]) <= segments.SEGMENT_RERANK_CHARS for r in pooled)
-    assert any(len(r["fact_text"]) > segments.SEGMENT_RERANK_CHARS for r in _segments(rows))
+    for r in pooled:
+        assert r["content"] == r["fact_text"]
+        assert len(r["content"]) <= turn_windows.WINDOW_MAX_CHARS
 
 
 # ── the search_memory tool ─────────────────────────────────────────────────
@@ -360,7 +367,9 @@ async def test_a_detail_said_only_in_conversation_is_recalled_by_search_memory(p
     assert "4417" in top["fact"]
     assert top["source"] == "segment"
     assert top["source_ref"] == MEMBER
-    assert (top["start_ref"], top["end_ref"]) == (ids[0], ids[3])
+    # The exchange that holds the answer, joined with the neighbouring
+    # exchanges the context also holds.
+    assert top["start_ref"] == ids[0] and top["end_ref"] >= ids[1]
     assert top["topic"] and top["started_at"] and top["ended_at"]
 
 
@@ -586,7 +595,9 @@ async def test_a_restricted_scope_keeps_a_user_id_that_is_its_persons(pg) -> Non
 
     rows = await _search_facts(scope=scope, reader_person_id=p, reader_user_id=MEMBER_UID)
 
-    assert [r["source_ref"] for r in _segments(rows)] == [MEMBER]
+    # One conversation, returned as its windows (one per exchange).
+    assert _segments(rows)
+    assert {r["source_ref"] for r in _segments(rows)} == {MEMBER}
 
 
 # ── a restricted scope narrows, never creates, the reader ──────────────────

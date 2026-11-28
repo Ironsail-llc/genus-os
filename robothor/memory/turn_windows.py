@@ -132,7 +132,9 @@ def _exchange_windows(turns: list[Turn]) -> list[Window]:
     out: list[Window] = []
     for part, (lo, hi) in enumerate(_spans(text, len(prefix))):
         covered = [
-            t for t, s, line in zip(turns, starts, lines, strict=True) if s < hi and s + len(line) > lo
+            t
+            for t, s, line in zip(turns, starts, lines, strict=True)
+            if s < hi and s + len(line) > lo
         ]
         speakers = tuple(dict.fromkeys(t.role for t in covered))
         out.append(
@@ -294,7 +296,9 @@ def _query_windows(
     from robothor.memory.vector_tuning import apply_hnsw_session
 
     dense: list[dict[str, Any]] = []
-    with segments.get_connection() as conn:
+    # The segment store's connection, the one its tests point at a scratch database.
+    connect = segments.get_connection  # type: ignore[attr-defined]
+    with connect() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         apply_hnsw_session(cur)
         if embedding is not None:
@@ -442,3 +446,89 @@ async def search_windows(
         params=params,
     )
     return _fuse(dense, keyword, limit)
+
+
+# ── Neighbours ──────────────────────────────────────────────────────────────
+
+
+def _is_window(row: dict[str, Any]) -> bool:
+    # A window the packer cut no longer holds its whole body: it stays apart.
+    return (
+        row.get("kind") == "segment"
+        and row.get("conversation_seq") is not None
+        and not row.get("truncated")
+    )
+
+
+def _text_of(row: dict[str, Any]) -> str:
+    """A row's text, under whichever key its surface uses (``recall.row_chars``)."""
+    return str(row.get("fact_text") or row.get("text") or "")
+
+
+def _joined(text: str, prev: dict[str, Any], nxt: dict[str, Any]) -> str:
+    """``text`` (which ends with window ``prev``) followed by its next window
+    ``nxt``: within one exchange, ``nxt``'s body past the overlap; across two,
+    a new line and ``nxt``'s whole text."""
+    text_n = _text_of(nxt)
+    if prev.get("exchange_ref") == nxt.get("exchange_ref"):
+        body = text_n[int(nxt.get("prefix_chars") or 0) :]
+        overlap = max(0, int(prev["end_char"]) - int(nxt["start_char"]))
+        return text + body[overlap:]
+    return f"{text}\n{text_n}"
+
+
+def merge_neighbours(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``rows`` with each run of neighbouring windows of one conversation joined.
+
+    Two window rows are neighbours when they come from the same conversation
+    (``source_kind`` / ``source_ref``) and their ``conversation_seq`` differ
+    by one. A run of neighbours becomes one row in the place of its
+    best-ranked member (the first of them in ``rows``), keeping that member's
+    identity and scores. Its text is the members' texts in conversation order,
+    each overlap once (:func:`_joined`): it holds every word each member was
+    scored on, and nothing else. ``window_ids`` lists the members;
+    ``start_ref`` / ``started_at`` are the first's, ``end_ref`` /
+    ``ended_at`` the last's. Every other row passes through in its place.
+    """
+    place = {id(r): i for i, r in enumerate(rows)}
+    by_conv: dict[tuple[Any, Any], dict[int, dict[str, Any]]] = {}
+    for row in rows:
+        if _is_window(row):
+            key = (row.get("source_kind"), row.get("source_ref"))
+            by_conv.setdefault(key, {}).setdefault(int(row["conversation_seq"]), row)
+    replace: dict[int, dict[str, Any] | None] = {}
+    for members in by_conv.values():
+        runs: list[list[int]] = []
+        for seq in sorted(members):
+            if runs and seq == runs[-1][-1] + 1:
+                runs[-1].append(seq)
+            else:
+                runs.append([seq])
+        for run in runs:
+            if len(run) < 2:
+                continue
+            ordered = [members[s] for s in run]
+            best = min(ordered, key=lambda r: place[id(r)])
+            text = _text_of(ordered[0])
+            for prev, nxt in zip(ordered, ordered[1:], strict=False):
+                text = _joined(text, prev, nxt)
+            merged = dict(best)
+            for field in ("fact_text", "text", "content"):
+                if field in merged:
+                    merged[field] = text
+            merged.update(
+                window_ids=[r["id"] for r in ordered],
+                start_ref=ordered[0].get("start_ref"),
+                end_ref=ordered[-1].get("end_ref"),
+                started_at=ordered[0].get("started_at"),
+                ended_at=ordered[-1].get("ended_at"),
+            )
+            for r in ordered:
+                replace[id(r)] = merged if r is best else None
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if id(row) not in replace:
+            out.append(row)
+        elif (merged_row := replace[id(row)]) is not None:
+            out.append(merged_row)
+    return out

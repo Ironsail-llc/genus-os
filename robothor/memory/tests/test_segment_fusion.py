@@ -63,6 +63,15 @@ def _segment_row(sid: int, text: str, **extra: Any) -> dict[str, Any]:
         "started_at": now,
         "ended_at": now,
         "scope_kind": "shared",
+        # The conversation leg's rows are windows (turn_windows.search_windows).
+        "segment_id": sid,
+        "conversation_seq": sid,
+        "exchange_ref": 1,
+        "exchange_part": 0,
+        "start_char": 0,
+        "end_char": len(text),
+        "prefix_chars": 0,
+        "speakers": ["user", "assistant"],
     }
     row.update(extra)
     return row
@@ -261,8 +270,11 @@ async def test_the_segment_legs_read_with_the_same_visibility_filter(
         since=None,
         until=None,
         room_ids=["11111111-1111-1111-1111-111111111111"],
+        # The leg searches windows, read by their joined segment's rule.
+        segment="s.",
+        timed="w.",
     )
-    queries = [(s, p) for s, p in seg_cur.executed if "memory_segments" in s]
+    queries = [(s, p) for s, p in seg_cur.executed if "memory_segment_windows" in s]
     assert len(queries) == 2, "one dense and one keyword query, no more"
     for sql, sent in queries:
         assert where in sql

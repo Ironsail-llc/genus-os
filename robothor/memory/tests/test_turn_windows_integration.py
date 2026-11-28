@@ -119,7 +119,11 @@ def _say(cur: Any, session_id: int, pairs, start_at: datetime) -> list[int]:
         cur.execute(
             "INSERT INTO chat_messages (session_id, message, created_at) "
             "VALUES (%s, %s::jsonb, %s) RETURNING id",
-            (session_id, json.dumps({"role": role, "content": text}), start_at + timedelta(minutes=i)),
+            (
+                session_id,
+                json.dumps({"role": role, "content": text}),
+                start_at + timedelta(minutes=i),
+            ),
         )
         ids.append(int(cur.fetchone()["id"]))
     return ids

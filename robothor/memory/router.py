@@ -97,6 +97,16 @@ SEGMENT_FIELDS = (
     "part",
     "started_at",
     "ended_at",
+    # A conversation row is a window: where it sits, so that packing can
+    # join it with a neighbour (``turn_windows.merge_neighbours``).
+    "segment_id",
+    "conversation_seq",
+    "exchange_ref",
+    "exchange_part",
+    "start_char",
+    "end_char",
+    "prefix_chars",
+    "speakers",
 )
 
 
@@ -270,9 +280,9 @@ async def recall(
         fused = head + related + tail
 
     # Budget cap: the one packing rule (recall.pack_within), then the limit.
-    from robothor.memory.recall import pack_within, recall_context_chars, row_chars, truncate_row
+    from robothor.memory.recall import pack_rows, recall_context_chars
 
     cap = recall_context_chars() if budget_chars is None else budget_chars
-    capped = pack_within(fused, cap, row_chars, truncate_row)[:limit]
+    capped = pack_rows(fused, cap)[:limit]
 
     return {"query_class": cls, "results": capped}

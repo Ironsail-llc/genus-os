@@ -879,7 +879,9 @@ async def _index_conversation(
 
     # Windows of the exchanges from the rebuild's start; only the turns the
     # segments cover, and a window whose text is already stored keeps its vector.
-    windows = [w for w in turn_windows([*conversation.lead, *turns]) if w.end_ref <= segs[-1].end_ref]
+    windows = [
+        w for w in turn_windows([*conversation.lead, *turns]) if w.end_ref <= segs[-1].end_ref
+    ]
     known = conversation.known_windows
     fresh = list(dict.fromkeys(w.text for w in windows if w.text not in known))
     fresh_vectors = dict(zip(fresh, await embed(fresh), strict=True)) if fresh else {}

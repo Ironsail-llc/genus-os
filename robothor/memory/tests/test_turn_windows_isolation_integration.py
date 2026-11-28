@@ -1,3 +1,4 @@
+# ruff: noqa: F811 - pytest fixtures are imported and requested by name
 """Who may read a window: exactly who may read its segment, never anyone else.
 
 A window is a verbatim copy of conversation turns, as a segment is. It has no

@@ -139,15 +139,24 @@ def _fact(db: Any, tenant: str, text: str, scope_id: str | None = None) -> int:
 
 
 def _segment(db: Any, tenant: str, session_key: str, text: str, scope_id: str) -> int:
+    """A segment and the one window recall returns for it: the window's id."""
     now = datetime.now(UTC)
+    seg = _one(
+        db,
+        "INSERT INTO memory_segments (tenant_id, source_kind, source_ref, start_ref, "
+        "end_ref, started_at, ended_at, topic, text, embedding, scope_kind, scope_id) "
+        "VALUES (%s, 'conversation', %s, 1, 2, %s, %s, 'locker', %s, %s::vector, "
+        "'user', %s) RETURNING id",
+        (tenant, session_key, now - timedelta(days=1), now, text, _vec(text), scope_id),
+    )
     return int(
         _one(
             db,
-            "INSERT INTO memory_segments (tenant_id, source_kind, source_ref, start_ref, "
-            "end_ref, started_at, ended_at, topic, text, embedding, scope_kind, scope_id) "
-            "VALUES (%s, 'conversation', %s, 1, 2, %s, %s, 'locker', %s, %s::vector, "
-            "'user', %s) RETURNING id",
-            (tenant, session_key, now - timedelta(days=1), now, text, _vec(text), scope_id),
+            "INSERT INTO memory_segment_windows (tenant_id, segment_id, conversation_seq, "
+            "exchange_ref, start_ref, end_ref, start_char, end_char, speakers, started_at, "
+            "ended_at, text, embedding) VALUES (%s, %s, 0, 1, 1, 2, 0, %s, "
+            "ARRAY['user', 'assistant'], %s, %s, %s, %s::vector) RETURNING id",
+            (tenant, seg, len(text), now - timedelta(days=1), now, text, _vec(text)),
         )
     )
 
@@ -419,7 +428,7 @@ async def test_only_the_given_tenant_is_read(world, pg) -> None:
     }
     a_segs = {
         f"segment:{i}"
-        for (i,) in _sql(pg, "SELECT id FROM memory_segments WHERE tenant_id=%s", (A,))
+        for (i,) in _sql(pg, "SELECT id FROM memory_segment_windows WHERE tenant_id=%s", (A,))
     }
     assert found and found <= a_facts | a_segs
     assert f"fact:{world['shared_b']}" not in found

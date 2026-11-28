@@ -1,3 +1,4 @@
+# ruff: noqa: F811 - pytest fixtures are imported and requested by name
 """Conversation recall returns the window it ranked: ``search_facts`` and ``search_memory``.
 
 The conversation leg's candidates are windows (``turn_windows``): the
@@ -41,7 +42,7 @@ def _long_answer(n_chars: int, at_fraction: float) -> str:
         )
         k += 1
     sentences.insert(
-        int(len(sentences) * at_fraction), f"The counters for the shop come from {ITEM}."
+        int(len(sentences) * at_fraction), f"The counters for the shop are supplied by {ITEM}."
     )
     return " ".join(sentences)
 

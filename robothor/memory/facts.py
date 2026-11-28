@@ -1514,17 +1514,16 @@ def _aux_candidates(rows: list[dict[str, Any]], kind: str, text_key: str) -> lis
     ]
 
 
-def _segment_candidates(hits: list[dict[str, Any]], query: str) -> list[Candidate]:
-    """Conversation segments as candidates of kind ``segment``.
+def _segment_candidates(hits: list[dict[str, Any]]) -> list[Candidate]:
+    """Conversation windows as candidates of kind ``segment``.
 
-    The reranker reads a bounded excerpt (``Candidate.text`` becomes the row's
-    ``content``); the row keeps the whole verbatim text as ``fact_text`` so
-    the tool output and the eval scorers see all of it. ``age_seconds`` is from
-    the segment's last turn, so the blend's recency treats it like a fact's.
+    The reranker reads the window's whole text (``Candidate.text`` becomes
+    the row's ``content``) and the row returns that same text as
+    ``fact_text``: what was scored is what the agent reads. ``age_seconds``
+    is from the window's last turn, so the blend's recency treats it like a
+    fact's.
     """
     from datetime import UTC, datetime
-
-    from robothor.memory.segments import rerank_excerpt
 
     now = datetime.now(UTC)
     out: list[Candidate] = []
@@ -1544,7 +1543,7 @@ def _segment_candidates(hits: list[dict[str, Any]], query: str) -> list[Candidat
             Candidate(
                 id=h["id"],
                 kind="segment",
-                text=rerank_excerpt(h["text"], query),
+                text=h["text"],
                 similarity=h.get("similarity"),
                 leg_scores={"segment": float(h.get("rrf_score") or 0.0)},
                 payload=payload,
@@ -1575,7 +1574,8 @@ async def _auxiliary_legs(
     episode leg dropped whenever the reranker ran); they are now fused and
     reranked with the facts.
 
-    The ``segment`` leg (dense + keyword over ``memory_segments``) supersedes
+    The ``segment`` leg (dense + keyword over conversation windows,
+    ``memory_segment_windows``, read by their segments' reader rule) supersedes
     the dense-only ``chat_turn`` leg: when segments are on, chat turns are not
     searched for the same query, so one conversation is not returned twice
     in two shapes. ``reader_person_id`` / ``room_ids`` decide which segments
@@ -1584,9 +1584,9 @@ async def _auxiliary_legs(
     legs: dict[str, list[Candidate]] = {}
     if include_segments:
         try:
-            from robothor.memory.segments import search_segments
+            from robothor.memory.turn_windows import search_windows
 
-            hits = await search_segments(
+            hits = await search_windows(
                 query,
                 tenant_id=_tenant,
                 limit=max(SEGMENT_LEG_MIN, limit),
@@ -1596,7 +1596,7 @@ async def _auxiliary_legs(
                 query_embedding=embedding,
                 embed_missing=False,
             )
-            legs["segment"] = _segment_candidates(hits, query)
+            legs["segment"] = _segment_candidates(hits)
         except Exception as e:  # noqa: BLE001 - best-effort leg; the facts still return
             logger.warning("search_facts: segment leg failed: %s: %s", type(e).__name__, e)
         include_chat_turns = False

@@ -176,9 +176,23 @@ def truncate_row(row: dict[str, Any], limit: int) -> dict[str, Any]:
     return out
 
 
+def pack_rows(rows: Sequence[dict[str, Any]], cap: int | None) -> list[dict[str, Any]]:
+    """Recall rows packed into ``cap`` characters, then neighbours joined.
+
+    :func:`pack_within` chooses the rows; then two conversation windows the
+    context holds that are neighbours in one conversation become one row
+    (``turn_windows.merge_neighbours``). Joining after packing, not before,
+    keeps a long exchange in the small windows the packer can fit, and the
+    joined row is never longer than the two it replaces, so the cap holds.
+    """
+    from robothor.memory.turn_windows import merge_neighbours
+
+    return merge_neighbours(pack_within(rows, cap, row_chars, truncate_row))
+
+
 def within_context_cap(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Rows in order packed into :func:`recall_context_chars` by :func:`pack_within`."""
-    return pack_within(rows, recall_context_chars(), row_chars, truncate_row)
+    """Rows in order packed into :func:`recall_context_chars` by :func:`pack_rows`."""
+    return pack_rows(rows, recall_context_chars())
 
 
 @dataclass
