@@ -112,7 +112,12 @@ def test_a_counted_phrase_in_the_facts_own_statement_sets_the_day(
 def test_without_the_facts_own_words_a_far_date_is_still_left_alone() -> None:
     (fact,) = _parse(
         [_user("Two weeks ago I ran my first half marathon.", datetime(2026, 6, 11, tzinfo=UTC))],
-        _fact("The user ran a half marathon.", [1], event_time="2026-06-07", date_phrase="Two weeks ago"),
+        _fact(
+            "The user ran a half marathon.",
+            [1],
+            event_time="2026-06-07",
+            date_phrase="Two weeks ago",
+        ),
     )
     assert fact["event_time"] == "2026-06-07"
 
@@ -193,7 +198,7 @@ def _guest(text: str, name: str | None = "Dana") -> ConversationTurn:
 @pytest.mark.parametrize(
     ("written", "expected"),
     [
-        ("The user is vegan.", "Dana is vegan."),
+        ("The user is vegan and eats no dairy.", "Dana is vegan and eats no dairy."),
         ("The user's favourite food is pasta.", "Dana's favourite food is pasta."),
         (
             "the user sold their motorbike on 2026-07-01.",

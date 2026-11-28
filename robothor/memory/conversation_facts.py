@@ -56,7 +56,12 @@ from robothor.memory.facts import (
     _relations,
     passes_quality_filter,
 )
-from robothor.memory.relative_dates import days_in_phrase, same_statement, states_day
+from robothor.memory.relative_dates import (
+    days_in_phrase,
+    relative_days,
+    same_statement,
+    states_day,
+)
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -200,15 +205,42 @@ _LEAD_IN = re.compile(
 )
 
 
+#: A quotation long enough to be someone else's message rather than a title
+#: or a word or two ("The Day After Tomorrow", "no way").
+QUOTATION_MIN_WORDS = 6
+_QUOTATION = re.compile(r'"[^"\n]+"|“[^”]+”')
+
+
+def _after_lead_in(text: str, at: int) -> tuple[int, int] | None:
+    """The relayed span a lead-in ending at ``at`` introduces.
+
+    A block of ``>`` lines is already its own span, and a quotation ends at its
+    closing mark: the user's own words after either stay theirs. Anything else
+    runs to the end of the turn, since where it stops cannot be told.
+    """
+    rest = text[at:]
+    start = at + len(rest) - len(rest.lstrip())
+    if text.startswith(">", start):
+        return None
+    if text.startswith(('"', "“"), start):
+        close = text.find("”" if text[start] == "“" else '"', start + 1)
+        if close != -1:
+            return (start, close + 1)
+    return (at, len(text))
+
+
 def relayed_spans(text: str) -> list[tuple[int, int]]:
     """``(start, end)`` character spans of ``text`` that carry someone else's words.
 
     * each quoted line (``>``);
+    * each quotation in double quotes of :data:`QUOTATION_MIN_WORDS` words or
+      more, whether or not anything introduces it;
     * from the first of two or more consecutive email header lines (From:, To:,
       Cc:, Subject:, Sent:, Date:, Reply-To:) to the end;
     * from a forwarded or original-message separator to the end;
     * after a line introducing a paste ("here's an email I got:", "my wife
-      wrote:"; not "I said:") to the end.
+      wrote:"; not "I said:"): the ``>`` block or quotation that follows it,
+      or else everything to the end.
     """
     spans = [(m.start(), m.end()) for m in _QUOTE_LINE.finditer(text)]
     lines = text.splitlines(keepends=True)
@@ -224,8 +256,15 @@ def relayed_spans(text: str) -> list[tuple[int, int]]:
             run = 0
         pos += len(line)
     spans += [(m.start(), len(text)) for m in _SEPARATOR.finditer(text)]
-    spans += [(m.end(), len(text)) for m in _LEAD_IN.finditer(text) if m.end() < len(text)]
-    return sorted(spans)
+    spans += [
+        (m.start(), m.end())
+        for m in _QUOTATION.finditer(text)
+        if len(m.group(0).split()) >= QUOTATION_MIN_WORDS
+    ]
+    for m in _LEAD_IN.finditer(text):
+        if m.end() < len(text) and (span := _after_lead_in(text, m.end())) is not None:
+            spans.append(span)
+    return sorted(set(spans))
 
 
 def is_relayed(text: str) -> bool:
@@ -357,6 +396,9 @@ class _Citations:
 
     positions: list[int]
     all_user: bool
+    #: Every cited number is a turn of the window (none a context turn, none
+    #: pointing nowhere).
+    in_window: bool = False
 
 
 def _citations(item: dict[str, Any], window: list[ConversationTurn], offset: int) -> _Citations:
@@ -364,18 +406,35 @@ def _citations(item: dict[str, Any], window: list[ConversationTurn], offset: int
     raw = item.get("turns")
     numbers = raw if isinstance(raw, list) else []
     positions: set[int] = set()
-    all_user = bool(numbers)
+    all_user = in_window = bool(numbers)
     for n in numbers:
         if isinstance(n, bool) or not isinstance(n, int):
-            all_user = False
+            all_user = in_window = False
             continue
         pos = n - offset - 1
         if 0 <= pos < len(window):
             positions.add(pos)
             all_user = all_user and window[pos].role == "user"
         else:
-            all_user = False
-    return _Citations(sorted(positions), all_user and bool(positions))
+            all_user = in_window = False
+    found = bool(positions)
+    return _Citations(sorted(positions), all_user and found, in_window and found)
+
+
+def _occurs(quote: Any, text: str) -> bool:
+    if not isinstance(quote, str) or not quote.strip(" .,;:!?\"'"):
+        return False
+    words = [re.escape(w) for w in quote.strip(" .,;:!?\"'").split()]
+    return re.search(r"\s+".join(words), text, re.IGNORECASE) is not None
+
+
+def _quoted_from_owner(cited: list[ConversationTurn], quote: Any) -> bool:
+    """The fact's quote is the owner's own words in a cited turn, and no cited
+    assistant turn says it: an assistant turn cited beside it was context
+    (the question the user answered), not the source."""
+    if any(t.role == "assistant" and _occurs(quote, t.text) for t in cited):
+        return False
+    return any(t.role == "user" and t.author_is_owner and _occurs(quote, t.text) for t in cited)
 
 
 #: How far the model's date may be from the day its phrase names and still be
@@ -412,19 +471,66 @@ def _dated(
         days = days_in_phrase(turn.text, phrase, turn.at)
         if days is None:
             continue
-        if (
-            isinstance(quote, str)
-            and quote.strip()
-            and same_statement(turn.text, quote, phrase) is False
-        ):
+        tied = (
+            same_statement(turn.text, quote, phrase)
+            if isinstance(quote, str) and quote.strip()
+            else None
+        )
+        if tied is False:
             return model_time, False  # the phrase dates another statement
         if len(days) != 1:
             return model_time, False
         (day,) = days
-        if day != model_day and abs(day - model_day) <= CORRECTION_TOLERANCE:
+        if day == model_day:
+            return model_time, False
+        counted = days_in_phrase(turn.text, phrase, turn.at, counted_only=True) == {day}
+        if (counted and tied) or abs(day - model_day) <= CORRECTION_TOLERANCE:
             return day.isoformat(), True
         return model_time, False
     return model_time, False
+
+
+#: Words that can date something: a month, a weekday, a relative day, a
+#: season, a written date. "May" counts only beside a number ("I may go").
+_DATE_WORDS = re.compile(
+    r"\b(january|february|march|april|june|july|august|september|october|november|december"
+    r"|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
+    r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend"
+    r"|yesterday|today|tonight|tomorrow|ago|week|weeks|month|months|year|years|quarter"
+    r"|spring|summer|autumn|fall|winter|christmas|easter"
+    r"|this\s+(morning|afternoon|evening))\b"
+    r"|\bmay\s+\d|\d\s+may\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}(st|nd|rd|th)\b"
+    r"|\b\d{1,2}/\d{1,2}\b|\b(19|20)\d{2}\b",
+    re.IGNORECASE,
+)
+
+
+def _undated(model_time: str | None, cited: list[ConversationTurn]) -> bool:
+    """The model gave an event time that no cited turn has any words for.
+
+    A model asked for an event time fills in the day a thing was said ("I
+    bought a standing desk" said on 2 April becomes "bought it on 2 April").
+    When no cited turn has a single word that could date anything, the time
+    is the model's own and is dropped.
+    """
+    return model_time is not None and not any(
+        _DATE_WORDS.search(t.text) or (t.at is not None and relative_days(t.text, t.at))
+        for t in cited
+    )
+
+
+def _without_date(text: str, model_time: str) -> str:
+    """The fact text with the dropped date taken out of it."""
+    day = re.escape(model_time[:10])
+    out = re.sub(rf"^\s*(?:on|as of)\s+{day}(?:T\S*)?\s*,\s*", "", text, flags=re.IGNORECASE)
+    out = re.sub(
+        rf",?\s*(?:\b(?:on|as of|since)\s+)?\(?{day}(?:T[\d:.+-]*)?\)?",
+        "",
+        out,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(r"\s+([.,;!?])", r"\1", out).strip()
+    return out[:1].upper() + out[1:] if out else text
 
 
 def _redated(
@@ -440,6 +546,45 @@ def _redated(
     if any(model_time[:10] in t.text for t in cited):
         return text
     return text.replace(model_time[:10], event_time[:10])
+
+
+_THE_USER = re.compile(r"\bthe\s+user\b", re.IGNORECASE)
+_LEADING_USER = re.compile(r"^the\s+user(?P<poss>'s|’s)?\b", re.IGNORECASE)
+
+
+def _as_guests(text: str, cited: list[ConversationTurn]) -> str | None:
+    """A fact drawn only from guests' turns, written about the guest.
+
+    The model writes a guest's "I'm vegan" as "The user is vegan" although the
+    turn is labelled with the guest's name. When every cited turn is one named
+    guest's, a leading "The user" becomes their name; a fact that still says
+    "the user" anywhere else, or whose guest has no name, is dropped: it would
+    read as the owner's. ``None`` means drop.
+    """
+    if not cited or not all(t.role == "user" and not t.author_is_owner for t in cited):
+        return text
+    if not _THE_USER.search(text):
+        return text
+    names = {t.speaker for t in cited}
+    if len(names) != 1 or None in names:
+        return None
+    (name,) = names
+    match = _LEADING_USER.match(text)
+    if match is None:
+        return None
+    out = f"{name}{match.group('poss') or ''}{text[match.end() :]}"
+    return None if _THE_USER.search(out) else out
+
+
+#: The example facts the prompt itself gives, each with a word that must be
+#: in a cited turn for the fact to be the conversation's and not the prompt's.
+_PROMPT_EXAMPLES = {"the user prefers dark roast coffee": "roast"}
+
+
+def _is_prompt_example(text: str, cited: list[ConversationTurn]) -> bool:
+    norm = re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+    needed = _PROMPT_EXAMPLES.get(norm)
+    return needed is not None and not any(needed in t.text.lower() for t in cited)
 
 
 def parse_conversation_response(
@@ -477,10 +622,15 @@ def parse_conversation_response(
             for t in cited
         ):
             speaker_role = "external"  # someone else's words, whoever relayed them
-        elif item.get("speaker") == "user" and cites.all_user:
+        elif item.get("speaker") == "user" and (
+            cites.all_user or (cites.in_window and _quoted_from_owner(cited, item.get("quote")))
+        ):
             speaker_role = "user"
         else:
             speaker_role = "assistant"
+        text = _as_guests(text.strip(), cited)
+        if text is None or _is_prompt_example(text, cited):
+            continue
         category = str(item.get("category", "personal")).lower().strip()
         if category not in VALID_CATEGORIES:
             category = "personal"
@@ -491,12 +641,15 @@ def parse_conversation_response(
         kind = item.get("kind") if item.get("kind") in CONVERSATION_KINDS else "other"
         mentions = _mentions(item)
         model_time = _event_time(item.get("event_time"))
+        if model_time is not None and _undated(model_time, cited):
+            text, model_time = _without_date(text, model_time), None
         event_time, _corrected = _dated(
             model_time, item.get("date_phrase"), cited, item.get("quote")
         )
+        guest_only = all(t.role == "user" and not t.author_is_owner for t in cited)
         last = max(cited, key=lambda t: t.ref)
         fact: dict[str, Any] = {
-            "fact_text": _redated(text.strip(), model_time, event_time, cited),
+            "fact_text": _redated(text, model_time, event_time, cited),
             "category": category,
             "entities": [m["surface_form"] for m in mentions],
             "confidence": confidence,
@@ -504,7 +657,7 @@ def parse_conversation_response(
             "relations": _relations(item),
             "event_time": event_time,
             "speaker_role": speaker_role,
-            "about_user": item.get("about_user") is True,
+            "about_user": item.get("about_user") is True and not guest_only,
             "kind": kind,
             "turn_refs": sorted(t.ref for t in cited),
             "mentioned_at": last.at.isoformat() if last.at is not None else None,

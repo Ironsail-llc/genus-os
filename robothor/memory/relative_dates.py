@@ -98,6 +98,7 @@ def _days(unit: str) -> int:
 
 #: Where one statement ends and the next begins, for telling whether a date
 #: phrase belongs to the same statement as a fact's own words.
+_EDGE_PUNCT = " \t\n.,;:!?\"'“”‘’()"
 _STATEMENT_END = re.compile(r"[.;!?\n]|,\s+|\s+(?:and|but|while|whereas)\s+", re.IGNORECASE)
 
 
@@ -105,11 +106,13 @@ def same_statement(text: str, a: str, b: str) -> bool | None:
     """Whether phrases ``a`` and ``b`` occur in one statement of ``text``.
 
     ``None`` when either is not in the text. Statements end at sentence
-    punctuation, a comma, or "and" / "but" / "while" / "whereas".
+    punctuation, a comma, or "and" / "but" / "while" / "whereas". A phrase's
+    own leading and trailing punctuation is not part of it: a quote copied
+    with its full stop ends where its statement ends, not in the next one.
     """
     found = []
     for phrase in (a, b):
-        words = [re.escape(w) for w in phrase.split()]
+        words = [re.escape(w) for w in phrase.strip(_EDGE_PUNCT).split()]
         match = re.search(r"\s+".join(words), text, re.IGNORECASE) if words else None
         if match is None:
             return None
@@ -159,18 +162,18 @@ def _resolve(kind: str, match: re.Match[str], day: date, text: str) -> date | No
     return day - timedelta(days=back)
 
 
-def _matches(text: str, at: datetime) -> list[tuple[int, int, date]]:
-    """``(start, end, day)`` of every expression in ``text`` that names a day."""
+def _matches(text: str, at: datetime) -> list[tuple[int, int, date, str]]:
+    """``(start, end, day, kind)`` of every expression in ``text`` that names a day."""
     day = at.date()
     rest = _QUOTED.sub(lambda m: " " * len(m.group(0)), text)
-    out: list[tuple[int, int, date]] = []
+    out: list[tuple[int, int, date, str]] = []
     for pattern, kind in _PATTERNS:
         for match in pattern.finditer(rest):
             if _is_title(text, match):
                 continue
             resolved = _resolve(kind, match, day, rest)
             if resolved is not None:
-                out.append((match.start(), match.end(), resolved))
+                out.append((match.start(), match.end(), resolved, kind))
         rest = pattern.sub(lambda m: " " * len(m.group(0)), rest)
     return out
 
@@ -179,16 +182,21 @@ def relative_days(text: str, at: datetime | None) -> set[date]:
     """Every day the relative expressions in ``text`` name, counted from ``at``."""
     if at is None or not text:
         return set()
-    return {d for _s, _e, d in _matches(text, at)}
+    return {d for _s, _e, d, _k in _matches(text, at)}
 
 
-def days_in_phrase(text: str, phrase: str, at: datetime | None) -> set[date] | None:
+def days_in_phrase(
+    text: str, phrase: str, at: datetime | None, *, counted_only: bool = False
+) -> set[date] | None:
     """The days named inside ``phrase`` where it occurs in ``text``.
 
     ``None`` when the phrase does not occur in the text (case and spacing
     ignored). Expressions are read in their own clause of ``text`` (so "in two
     weeks" knows whether "I'm flying" precedes it), but only those overlapping
-    the phrase count.
+    the phrase count. ``counted_only`` keeps only the expressions whose day is
+    plain arithmetic (yesterday, today, tomorrow, N days or weeks ago, in N
+    days or weeks), leaving out "last <weekday>", whose week the speaker may
+    mean otherwise.
     """
     if at is None or not text or not phrase or not phrase.strip():
         return None
@@ -196,7 +204,11 @@ def days_in_phrase(text: str, phrase: str, at: datetime | None) -> set[date] | N
     found = re.search(r"\s+".join(words), text, re.IGNORECASE)
     if found is None:
         return None
-    return {d for s, e, d in _matches(text, at) if s < found.end() and e > found.start()}
+    return {
+        d
+        for s, e, d, kind in _matches(text, at)
+        if s < found.end() and e > found.start() and not (counted_only and kind == "last_wd")
+    }
 
 
 _MONTHS = [
