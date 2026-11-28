@@ -1255,11 +1255,18 @@ taken from, and the `quote` of the turn the fact is drawn from.
 
 | The fact cites | Origin |
 |---|---|
-| only user turns of the window, written by the owner, and the model says the user said it | `user_stated` |
-| an assistant turn beside the owner's own turn, when the fact's quote is the owner's words in that turn and in no cited assistant turn (an answer to the assistant's question) | `user_stated` |
-| any assistant turn, any context turn, or any number that points nowhere | `agent_generated` |
+| only user turns of the window, written by the owner, the model says the user said it, and no content word of the fact comes from assistant text alone | `user_stated` |
+| an assistant turn beside the owner's own turn, when, besides the above, the fact's quote is the owner's whole words in that turn, has two content words or more, carries a word of the fact, and is in no cited assistant turn (an answer in the user's own words to the assistant's question) | `user_stated` |
+| any assistant turn, any context turn, or any number that points nowhere, otherwise; or any fact with a content word only an assistant turn says | `agent_generated` |
 | a user turn written by someone other than the owner, or one relaying someone else's words | `external` |
 | no turn of the window at all | dropped |
+
+A content word only an assistant turn says keeps a fact the assistant's: a
+"Yes." to "Do you live in Lakeside?" affirms the assistant's words but says
+none of its own, so "The user lives in Lakeside" is `agent_generated`, and
+so is "The user has high cholesterol" after "Ok, thanks". Function words,
+"the user" and acknowledgements ("ok", "yes", "thanks") are not content
+words.
 
 Who wrote a user turn is taken from what the turn records, never assumed.
 Telegram stores each turn's sender id (`sender_telegram_id`) and webchat the
@@ -1282,9 +1289,12 @@ else's words: a quoted line (`>`), a quotation in double quotes of six words
 or more, a block of two or more email header lines (From:, To:, Cc:,
 Subject:, Sent:, Date:), a forwarded or original-message separator, or what
 follows a line introducing a paste ("here's an email I got:", "my wife
-wrote:", not "I said:"). After such a line the span is the `>` block or the
-quotation that follows, when there is one, so the user's own words after it
-stay theirs; otherwise it runs to the end of the turn. In a turn that has such a span, a
+wrote:", not "I said:"). After such a line the span is the `>` block that
+follows, or the quotation that follows when it closes with a mark that ends
+its line or the turn, so the user's own lines after it stay theirs; an inner
+mark (a nested “new”, 27" as inches) does not close it. Otherwise it runs to
+the end of the turn. A quotation without a lead-in runs from a line's first
+opening mark to its last closing mark. In a turn that has such a span, a
 fact is external whenever its quote is missing, is not in the turn, overlaps a
 span at all (a quote straddling its edge included), or occurs more than once
 with any occurrence touching a span. The user's
@@ -1303,12 +1313,14 @@ model's: a week apart is a different reading (a speaker correcting themselves,
 "last Tuesday" meant as the week before) and is left alone. A quote's own
 leading and trailing punctuation does not end its statement early.
 
-The model's event time is dropped, and taken out of the fact text, when no
-cited turn has a single word that could date anything; when, after any
-correction, it is the day a cited turn was said and no cited turn names that
-day ("I'm managing two leads now" did not happen on the day it was said); or
+The model's event time is dropped, and taken out of the fact text, only when
+it is the day a cited turn was said and no cited turn has any date cue at all
+("I'm now a product manager", said on 3 June, did not happen on 3 June), or
 when its phrase is only a season, a quarter or a year ("in spring", "next
-year"). It never fills an empty
+year"). Dropping is final, so any cue keeps it: a month (May after "in",
+"last" and the like, or beside a number), a weekday or its short form, a night
+or a time of day, a span, a season, a holiday or occasion (Thanksgiving, New
+Year, a birthday), a written date or year. It never fills an empty
 event time, never replaces a date the cited turn writes out itself
 (2026-11-22, November 22), never uses a phrase from another statement than
 the fact's own quoted words (statements end at sentence punctuation, a comma,
