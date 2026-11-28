@@ -516,8 +516,11 @@ def _headache() -> list[ConversationTurn]:
 def test_any_citation_that_is_not_a_user_turn_makes_the_fact_the_assistants(
     turns: list[int], expected: str
 ) -> None:
+    # A fact in the user's own words ("headache" is theirs): which turns it
+    # cites decides. "The user is allergic to penicillin" would be the
+    # assistant's whatever it cites, since only the assistant said it.
     (fact,) = parse_conversation_response(
-        _answer(_fact("The user is allergic to penicillin.", turns)), _headache()
+        _answer(_fact("The user has a headache today.", turns)), _headache()
     )
     assert fact["speaker_role"] == expected
     assert fact["turn_refs"] == sorted({10 + n - 1 for n in turns if n in (1, 2)})

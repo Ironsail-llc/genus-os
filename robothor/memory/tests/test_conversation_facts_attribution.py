@@ -345,7 +345,7 @@ def _asked() -> list[ConversationTurn]:
 def test_a_user_fact_quoting_the_users_turn_is_user_stated_with_the_question_cited() -> None:
     (fact,) = _parse(
         _asked(),
-        _fact("The user prefers morning workouts.", [1, 2], quote="Mornings, definitely"),
+        _fact("The user prefers mornings.", [1, 2], quote="Mornings, definitely"),
     )
     assert fact["speaker_role"] == "user"
     assert fact["turn_refs"] == [1, 2]

@@ -14,17 +14,29 @@ exchange as it happened:
 * the model returns, per fact, the speaker and the turn numbers it came from
   (:data:`CONVERSATION_EXTRACTION_SCHEMA`); a first-person statement becomes a
   fact about "the user" (``about_user``), with no named entity needed;
-* trust is decided here, not by the model (:func:`parse_conversation_response`):
-  a fact is the user's (``speaker_role == "user"``, stored ``user_stated``) only
-  when the model says so AND every number it cites is a user turn of the
-  window. A fact citing an assistant turn, a context turn or a number that
-  points nowhere is the assistant's (``agent_generated``); one citing no window
-  turn at all is dropped. A fact citing a user turn written by someone other
-  than the owner is ``external``, and so is one whose supporting quote lies
-  inside a span relaying someone else's words (a paste, a quotation, a
-  forwarded message: :func:`relayed_spans`); the user's own words beside such
-  a span stay theirs. Assistant text
-  never becomes a user-stated fact;
+* trust is decided here, not by the model (:func:`parse_conversation_response`).
+  A fact citing no window turn at all is dropped. A fact citing a user turn
+  written by someone other than the owner is ``external``, and so is one whose
+  supporting quote lies inside a span relaying someone else's words (a paste,
+  a quotation, a forwarded message: :func:`relayed_spans`); the user's own
+  words beside such a span stay theirs. Otherwise a fact is the user's
+  (``speaker_role == "user"``, stored ``user_stated``) only when all of these
+  hold, and else the assistant's (``agent_generated``):
+
+  - the model says the user said it;
+  - no content word of the fact comes only from assistant text: a word of
+    the fact that an assistant turn of the window or its context says is said
+    by a cited owner turn too (:func:`_borrowed_from_assistant`). A "yes" to
+    "Do you live in Lakeside?" does not make "The user lives in Lakeside" the
+    user's own words, and neither does "Ok, thanks" after the assistant's
+    inference;
+  - either every number it cites is a user turn of the window, or every
+    number is a turn of the window and its quote is the owner's own words
+    carrying the fact (:func:`_quoted_from_owner`): the assistant turn cited
+    beside it is the question the user answered.
+
+  Assistant text never becomes a user-stated fact: a fact whose words come
+  from an assistant turn and not from the owner's is the assistant's;
 * each fact keeps the chat message ids it came from (``turn_refs``) and when it
   was said (``mentioned_at``), so it can be linked back to its source turns;
 * the model dates each fact and quotes the phrase it dated from; a relative
@@ -421,20 +433,170 @@ def _citations(item: dict[str, Any], window: list[ConversationTurn], offset: int
     return _Citations(sorted(positions), all_user and found, in_window and found)
 
 
+_EDGES = " \t\n.,;:!?\"'“”‘’()"
+
+#: Words that carry no content of their own: function words, the subject
+#: "the user", and acknowledgements ("ok", "thanks", "yes"), which affirm but
+#: say nothing.
+_NO_CONTENT = frozenset(
+    [
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "but",
+        "if",
+        "then",
+        "so",
+        "of",
+        "to",
+        "in",
+        "on",
+        "at",
+        "by",
+        "for",
+        "with",
+        "from",
+        "into",
+        "about",
+        "as",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "am",
+        "do",
+        "does",
+        "did",
+        "done",
+        "has",
+        "have",
+        "had",
+        "having",
+        "will",
+        "would",
+        "shall",
+        "should",
+        "can",
+        "could",
+        "may",
+        "might",
+        "must",
+        "not",
+        "no",
+        "nor",
+        "yes",
+        "yeah",
+        "yep",
+        "ok",
+        "okay",
+        "sure",
+        "fine",
+        "thanks",
+        "thank",
+        "please",
+        "great",
+        "cool",
+        "right",
+        "well",
+        "just",
+        "really",
+        "very",
+        "also",
+        "too",
+        "there",
+        "here",
+        "this",
+        "that",
+        "these",
+        "those",
+        "it",
+        "its",
+        "i",
+        "im",
+        "me",
+        "my",
+        "mine",
+        "we",
+        "us",
+        "our",
+        "you",
+        "your",
+        "he",
+        "she",
+        "him",
+        "her",
+        "his",
+        "they",
+        "them",
+        "their",
+        "theirs",
+        "user",
+        "users",
+        "one",
+        "now",
+    ]
+)
+
+
+def _content(text: str) -> set[str]:
+    """The content words of ``text``, lower-cased, a plural or possessive ``s``
+    trimmed so "mornings" meets "morning"."""
+    out = set()
+    for word in re.findall(r"[a-z0-9]+", text.lower().replace("'s", "").replace("’s", "")):
+        if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        if word not in _NO_CONTENT:
+            out.add(word)
+    return out
+
+
 def _occurs(quote: Any, text: str) -> bool:
-    if not isinstance(quote, str) or not quote.strip(" .,;:!?\"'"):
+    """``quote`` occurs in ``text`` as whole words (case and spacing ignored)."""
+    if not isinstance(quote, str) or not quote.strip(_EDGES):
         return False
-    words = [re.escape(w) for w in quote.strip(" .,;:!?\"'").split()]
-    return re.search(r"\s+".join(words), text, re.IGNORECASE) is not None
+    words = [re.escape(w) for w in quote.strip(_EDGES).split()]
+    pattern = r"(?<![\w])" + r"\s+".join(words) + r"(?![\w])"
+    return re.search(pattern, text, re.IGNORECASE) is not None
 
 
-def _quoted_from_owner(cited: list[ConversationTurn], quote: Any) -> bool:
-    """The fact's quote is the owner's own words in a cited turn, and no cited
-    assistant turn says it: an assistant turn cited beside it was context
-    (the question the user answered), not the source."""
+#: Content words a quote needs before it can carry a fact on its own.
+QUOTE_MIN_CONTENT = 2
+
+
+def _quoted_from_owner(cited: list[ConversationTurn], quote: Any, fact_text: str) -> bool:
+    """The fact's quote is the owner's own words and carries the fact.
+
+    All of: the quote has at least :data:`QUOTE_MIN_CONTENT` content words; it
+    occurs, as whole words, in a cited turn the owner wrote; no cited assistant
+    turn says it; and at least one content word of the fact is among the
+    quote's. An assistant turn cited beside it is then the question the user
+    answered, not the source. Anything less fails closed.
+    """
+    if not isinstance(quote, str) or len(_content(quote)) < QUOTE_MIN_CONTENT:
+        return False
     if any(t.role == "assistant" and _occurs(quote, t.text) for t in cited):
         return False
-    return any(t.role == "user" and t.author_is_owner and _occurs(quote, t.text) for t in cited)
+    if not any(t.role == "user" and t.author_is_owner and _occurs(quote, t.text) for t in cited):
+        return False
+    return bool(_content(fact_text) & _content(quote))
+
+
+def _borrowed_from_assistant(
+    fact_text: str, cited: list[ConversationTurn], assistant_turns: list[ConversationTurn]
+) -> bool:
+    """A content word of the fact is said by an assistant turn and by no cited
+    turn the owner wrote: the fact carries the assistant's words, not the
+    user's ("Yes." to "Do you live in Lakeside?")."""
+    owner = set().union(
+        *(_content(t.text) for t in cited if t.role == "user" and t.author_is_owner)
+    )
+    said = set().union(*(_content(t.text) for t in assistant_turns))
+    return bool((_content(fact_text) & said) - owner)
 
 
 #: How far the model's date may be from the day its phrase names and still be
@@ -645,6 +807,7 @@ def parse_conversation_response(
     that no named entity is required.
     """
     offset = len(context)
+    assistant_turns = [t for t in (*context, *window) if t.role == "assistant"]
     out: list[dict[str, Any]] = []
     for item in _parse(raw) or []:
         text = item.get("fact_text")
@@ -659,8 +822,13 @@ def parse_conversation_response(
             for t in cited
         ):
             speaker_role = "external"  # someone else's words, whoever relayed them
-        elif item.get("speaker") == "user" and (
-            cites.all_user or (cites.in_window and _quoted_from_owner(cited, item.get("quote")))
+        elif (
+            item.get("speaker") == "user"
+            and not _borrowed_from_assistant(text, cited, assistant_turns)
+            and (
+                cites.all_user
+                or (cites.in_window and _quoted_from_owner(cited, item.get("quote"), text))
+            )
         ):
             speaker_role = "user"
         else:
