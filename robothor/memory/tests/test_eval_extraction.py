@@ -1117,3 +1117,27 @@ def test_a_baseline_without_its_parts_is_refused(tmp_path: Path) -> None:
     path.write_text("version: 1\nmodel: m\n", encoding="utf-8")
     with pytest.raises(ValueError, match="b.yaml"):
         ex.load_baseline(path)
+
+
+# ═══ the judge must also accept a fact with more beside it ═══════════════
+
+
+def test_a_label_merged_with_its_sibling_is_planted_as_a_match(fixtures) -> None:
+    merged = [p for p in ex.planted_matches(fixtures) if p.kind == "merged"]
+    assert merged and all(p.expect_match for p in merged)
+    first = merged[0]
+    assert first.text.startswith(first.fact.fact.rstrip("."))
+    assert first.text != first.fact.fact
+
+
+@pytest.mark.asyncio
+async def test_the_model_judge_is_told_added_detail_is_not_wrong(fixtures) -> None:
+    questions: list[str] = []
+
+    async def llm(case: Any, ans: Any) -> tuple[bool, str]:
+        questions.append(case.question)
+        return False, "llm: no"
+
+    await ex.make_fact_judge(llm)(fixtures[0].facts[0], "The user drinks dark roast daily.")
+    assert "adds details" in questions[0]
+    assert "different person" in questions[0] and "already happened" in questions[0]
