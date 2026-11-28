@@ -296,7 +296,7 @@ def test_a_short_quotation_is_still_the_users_own_words(text: str) -> None:
     assert relayed_spans(text) == []
 
 
-def test_the_users_own_words_after_a_quoted_block_stay_theirs() -> None:
+def test_the_users_words_after_a_lead_in_quoted_block_are_external() -> None:
     text = (
         "My neighbour wrote:\n> I'm selling my lawnmower for 80.\n"
         "I already have a mower, but I'm tempted."
@@ -311,15 +311,17 @@ def test_the_users_own_words_after_a_quoted_block_stay_theirs() -> None:
             quote="I'm selling my lawnmower for 80.",
         ),
     )
-    assert [f["speaker_role"] for f in facts] == ["user", "external"]
+    # A lead-in runs to the end of the turn: where the paste stops cannot be
+    # told, so the owner's own sentence after it is external too.
+    assert [f["speaker_role"] for f in facts] == ["external", "external"]
 
 
-def test_the_users_own_words_after_a_closed_quotation_stay_theirs() -> None:
+def test_the_users_words_after_a_lead_in_quotation_are_external() -> None:
     text = (
         'My brother wrote: "We bought a house in Lakeside, moving in next spring!"\nI am so happy.'
     )
     (fact,) = _parse([_user(text)], _fact("The user is happy.", [1], quote="I am so happy"))
-    assert fact["speaker_role"] == "user"
+    assert fact["speaker_role"] == "external"  # after a lead-in, to the end
 
 
 def test_plain_text_after_a_lead_in_still_runs_to_the_end_of_the_turn() -> None:
@@ -587,14 +589,17 @@ def test_an_inner_smart_quote_does_not_end_the_paste() -> None:
         "“The “new” lease starts in May and the rent rises to 900.”\n"
         "I think that is fair."
     )
-    assert _roles(text, "the rent rises to 900", "I think that is fair") == ["external", "user"]
+    assert _roles(text, "the rent rises to 900", "I think that is fair") == [
+        "external",
+        "external",  # after a lead-in, to the end of the turn
+    ]
 
 
 def test_an_inch_mark_does_not_end_the_paste() -> None:
     text = 'Seller wrote:\n"The TV is 27" wide and the stand is included in the price."\nI want it.'
     assert _roles(text, "the stand is included in the price", "I want it") == [
         "external",
-        "user",
+        "external",  # after a lead-in, to the end of the turn
     ]
 
 
@@ -603,11 +608,14 @@ def test_an_unclosed_quotation_after_a_lead_in_runs_to_the_end() -> None:
     assert _roles(text, "I own a tablet already") == ["external"]
 
 
-def test_the_users_own_line_after_a_closed_quotation_stays_theirs() -> None:
+def test_the_users_line_after_a_lead_in_quotation_is_external() -> None:
     text = (
         'My brother wrote:\n"We bought a house in Lakeside, moving in next spring!"\nI am so happy.'
     )
-    assert _roles(text, "We bought a house in Lakeside", "I am so happy") == ["external", "user"]
+    assert _roles(text, "We bought a house in Lakeside", "I am so happy") == [
+        "external",
+        "external",  # after a lead-in, to the end of the turn
+    ]
 
 
 def test_an_inner_smart_quote_does_not_shorten_a_quotation() -> None:

@@ -699,7 +699,9 @@ def test_a_fact_is_external_only_when_its_quote_lies_in_a_relayed_span(
     ("text", "relayed"),
     [
         ("```", False),
-        ("I'm vegetarian.\n```\nprint(1)\n```", False),
+        # A code block is relayed text (it is not the owner's claim); the
+        # owner's sentence beside it stays theirs.
+        ("I'm vegetarian.\n```\nprint(1)\n```", True),
         ("Date: any day works for me", False),
         ("To: be honest I prefer tea", False),
         ("Like I said:\nI prefer tea", False),

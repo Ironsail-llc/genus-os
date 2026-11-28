@@ -52,6 +52,7 @@ is final (it is not asked again).
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import re
 from dataclasses import dataclass
@@ -196,95 +197,199 @@ def _label(turn: ConversationTurn) -> str:
 
 # ── relayed text ────────────────────────────────────────────────────────────
 # A user turn may carry someone else's words (a pasted email, a forwarded
-# message, a quotation). What lies inside such a span is the other author's
-# claim, not the user's; the user's own words around it stay the user's. A span
-# is recognised only when the turn marks it; a paste with no marker reads as the
-# user's own. A code fence is not a marker: it is how people share code.
+# message, a quotation, a code block). What lies inside such a span is never
+# the owner's own text (``own_text``). Spans fail closed: when where a paste
+# stops cannot be told, it runs to the end of the turn. A paste with no marker
+# at all reads as the owner's own words: that is a documented limit.
 
-_QUOTE_LINE = re.compile(r"^[ \t]*>.*$", re.MULTILINE)
-_HEADER_LINE = re.compile(
-    r"^[ \t]*(from|to|cc|bcc|subject|sent|date|reply-to)[ \t]*:", re.IGNORECASE
-)
-_SEPARATOR = re.compile(
-    r"^[ \t]*(-{3,}[ \t]*(original|forwarded)[^\n]*|begin forwarded message[^\n]*)$",
-    re.IGNORECASE | re.MULTILINE,
-)
-_LEAD_IN = re.compile(
-    r"^[^\n]*?(\b(here'?s|here\s+is|below\s+is|this\s+is|i\s+got|i\s+received|forwarding"
-    r"|forwarded|i'?m\s+pasting|pasting|pasted|copied|copy\s+of)\b[^\n]{0,40}?"
-    r"\b(e-?mail|message|text|letter|post|article|note|thread|reply|response|chat)\b[^\n]*"
-    r"|\b(?!i\b)[a-z]+[ \t]+(wrote|writes|says|said))[ \t]*:[ \t]*$",
-    re.IGNORECASE | re.MULTILINE,
-)
+#: Characters that look like a space or nothing, and the full-width and
+#: entity forms of ``>``: replaced, keeping every offset, before matching.
+_INVISIBLE = dict.fromkeys(map(ord, "   ​‌‍⁠﻿"), " ")
+_INVISIBLE[ord("＞")] = ">"
 
+_HEADER_NAMES = (
+    "from|to|cc|bcc|subject|sent|date|reply-to|von|an|betreff|gesendet|datum|de|para"
+    "|asunto|enviado|objet|envoyé|à"
+)
+_HEADER = re.compile(rf"^[ \t*_]*({_HEADER_NAMES})[ \t*_]*:", re.IGNORECASE)
+_FROM_HEADER = re.compile(r"^[ \t*_]*(from|von|de)[ \t*_]*:", re.IGNORECASE)
+_SEPARATOR_LINE = re.compile(
+    r"forwarded message|original message|begin forwarded|^[ \t]*[_=*—–-]{8,}[ \t]*$"
+    r"|^[ \t]*(fwd?|fw)[ \t]*:",
+    re.IGNORECASE,
+)
+_MESSAGE_NOUN = (
+    r"(e-?mail|message|text|letter|post|article|note|thread|reply|response|chat|dm|sms"
+    r"|voicemail|memo|announcement|notice|statement|review|comment)"
+)
+_LEAD_PHRASE = re.compile(
+    r"\b(here'?s|here\s+is|below\s+is|this\s+is|i\s+got|i\s+received|forwarding|forwarded"
+    r"|i'?m\s+pasting|pasting|pasted|copied|copy\s+of|from)\b.{0,60}?\b" + _MESSAGE_NOUN + r"\b",
+    re.IGNORECASE,
+)
+#: Someone other than "I" reporting: "Bob wrote:", "my wife texted me:", "She
+#: told me:", and the attribution line of a mail reply ("On Tue ... wrote:").
+_REPORTING = re.compile(
+    r"\b(?!i\b)([a-z]+)[ \t]+(wrote|writes|says|said|sent|texted|replied|messaged|emailed"
+    r"|told[ \t]+me|texts|replies)([ \t]+me)?[ \t]*:",
+    re.IGNORECASE,
+)
+#: A mail reply's attribution line: "On Tue, 3 Mar 2026 Bob <bob@example.com> wrote:".
+_ATTRIBUTION = re.compile(r"\bwrote[ \t]*:[ \t]*$", re.IGNORECASE)
+#: How much of a line is read for a lead-in or a header: they are short, and a
+#: bound keeps every scan linear in the turn's length.
+_LINE_PROBE = 240
 
-#: A quotation long enough to be someone else's message rather than a title
-#: or a word or two ("The Day After Tomorrow", "no way").
 QUOTATION_MIN_WORDS = 6
-#: From the first opening mark of a line to its last closing mark, so an inner
-#: mark (a nested “new”, an inch mark) never cuts a quotation short.
-_QUOTATION = re.compile(r'"[^\n]*"|“[^\n]*”')
+_DOUBLE_MARKS = '"“”„«»'
+_REPORTED_BEFORE_QUOTE = re.compile(
+    r"\b(wrote|writes|says|said|texted|replied|messaged|emailed|told[ \t]+me)[ \t]*:?[ \t]*$",
+    re.IGNORECASE,
+)
+_SINGLE_QUOTED = re.compile(r"(?:(?<=\s)|^)'(?:[^'\n]|'(?=\w))*'(?=[\s.,;:!?)]|$)")
+_CJK_QUOTED = re.compile(r"「[^」]*」|『[^』]*』")
+_BACKTICKED = re.compile(r"`[^`\n]+`")
 
 
-def _after_lead_in(text: str, at: int) -> tuple[int, int] | None:
-    """The relayed span a lead-in ending at ``at`` introduces.
+def _normalised(text: str) -> str:
+    """``text`` with invisible spaces, ``＞`` and ``&gt;`` read as plain, every
+    offset kept (the spans index the original)."""
+    return text.translate(_INVISIBLE).replace("&gt;", ">   ")
 
-    A block of ``>`` lines is already its own span. A quotation ends at a
-    closing mark that ends its line or the turn: an inner mark (a nested
-    “new”, 27" as inches) does not end it, and the user's own words on the
-    lines after a closed quotation stay theirs. Anything else, an unclosed
-    quotation included, runs to the end of the turn, since where it stops
-    cannot be told.
-    """
-    rest = text[at:]
-    start = at + len(rest) - len(rest.lstrip())
-    if text.startswith(">", start):
+
+def _lines(text: str) -> list[tuple[int, str]]:
+    out, pos = [], 0
+    for line in text.splitlines(keepends=True):
+        out.append((pos, line))
+        pos += len(line)
+    return out
+
+
+def _lead_in_end(line: str) -> int | None:
+    """Where a lead-in introducing someone else's words ends in ``line``, or
+    ``None``. A line is probed only at its start (:data:`_LINE_PROBE`)."""
+    probe = line[:_LINE_PROBE]
+    if _ATTRIBUTION.search(line[-_LINE_PROBE:]) and not re.match(
+        r"\s*(like\s+)?i\s+wrote", probe, re.IGNORECASE
+    ):
+        return len(line.rstrip("\r\n"))
+    reporting = _REPORTING.search(probe)
+    if reporting is not None and not re.match(r"\s*(like\s+)?i\b", probe, re.IGNORECASE):
+        return reporting.end()
+    phrase = _LEAD_PHRASE.search(probe)
+    if phrase is None:
         return None
-    if text.startswith(('"', "“"), start):
-        close = "”" if text[start] == "“" else '"'
-        for m in re.finditer(re.escape(close), text[start + 1 :]):
-            end = start + 1 + m.end()
-            if re.match(r"[ \t]*(\n|$)", text[end:]):
-                return (start, end)
-    return (at, len(text))
+    colon = probe.find(":", phrase.end())
+    if colon != -1:
+        return colon + 1
+    rest = probe[phrase.end() :].rstrip()
+    # "Here's the email I got", "here's the email I got -": a short lead line
+    # with no sentence of its own after it.
+    if len(probe.rstrip()) <= 80 and not rest.endswith((".", "?", "!")) and len(rest) <= 30:
+        return len(line.rstrip("\r\n"))
+    return None
+
+
+def _quotation_spans(text: str) -> list[tuple[int, int]]:
+    """Quotations: from the first double mark of the turn to its last, one
+    unclosed opening mark to the end, single quotes, 「」, backticks and code
+    fences. Long enough to be a message (:data:`QUOTATION_MIN_WORDS`), or
+    introduced by a reporting verb ("Bob texted \\"...\\"")."""
+    out: list[tuple[int, int]] = []
+    marks = [i for i, c in enumerate(text) if c in _DOUBLE_MARKS]
+    if len(marks) >= 2:
+        lo, hi = marks[0], marks[-1] + 1
+        reported = _REPORTED_BEFORE_QUOTE.search(text[max(0, lo - 40) : lo])
+        if reported or len(text[lo:hi].split()) >= QUOTATION_MIN_WORDS:
+            out.append((lo, hi))
+    elif len(marks) == 1:
+        lo = marks[0]
+        if (lo == 0 or text[lo - 1].isspace()) and len(text[lo:].split()) >= QUOTATION_MIN_WORDS:
+            out.append((lo, len(text)))
+    for pattern in (_SINGLE_QUOTED, _CJK_QUOTED, _BACKTICKED):
+        out += [
+            (m.start(), m.end())
+            for m in pattern.finditer(text)
+            if pattern is _CJK_QUOTED or len(m.group(0).split()) >= QUOTATION_MIN_WORDS
+        ]
+    fence_open = None
+    for pos, line in _lines(text):
+        if line.lstrip().startswith("```"):
+            if fence_open is None:
+                fence_open = pos
+            else:
+                out.append((fence_open, pos + len(line)))
+                fence_open = None
+    if fence_open is not None and text[fence_open:].strip().strip("`").strip():
+        out.append((fence_open, len(text)))
+    return out
+
+
+@functools.lru_cache(maxsize=512)
+def _spans(text: str) -> tuple[tuple[tuple[int, int], ...], bool]:
+    """The relayed spans of ``text``, and whether it ends with a lead-in."""
+    norm = _normalised(text)
+    spans: list[tuple[int, int]] = []
+    to_end: int | None = None
+    headers = 0
+    first_header = 0
+    ends_with_lead_in = False
+    lines = _lines(norm)
+    for n, (pos, line) in enumerate(lines):
+        body = line.strip()
+        if body.startswith(">"):
+            spans.append((pos, pos + len(line)))
+            continue
+        probe = line[:_LINE_PROBE]
+        if _FROM_HEADER.match(probe) or _SEPARATOR_LINE.search(probe):
+            to_end = pos if to_end is None else min(to_end, pos)
+            break
+        if _HEADER.match(probe):
+            headers += 1
+            if headers == 1:
+                first_header = pos
+            if headers == 2:
+                to_end = first_header
+                break
+            continue
+        end = _lead_in_end(line)
+        if end is not None:
+            if norm[pos + end :].strip():
+                to_end = pos + end
+                break
+            if n == len(lines) - 1 or not "".join(rest for _, rest in lines[n + 1 :]).strip():
+                ends_with_lead_in = True
+    if to_end is not None:
+        spans.append((to_end, len(text)))
+    spans += _quotation_spans(norm)
+    return tuple(sorted(set(spans))), ends_with_lead_in
 
 
 def relayed_spans(text: str) -> list[tuple[int, int]]:
     """``(start, end)`` character spans of ``text`` that carry someone else's words.
 
-    * each quoted line (``>``);
-    * each quotation in double quotes of :data:`QUOTATION_MIN_WORDS` words or
-      more, whether or not anything introduces it;
-    * from the first of two or more consecutive email header lines (From:, To:,
-      Cc:, Subject:, Sent:, Date:, Reply-To:) to the end;
-    * from a forwarded or original-message separator to the end;
-    * after a line introducing a paste ("here's an email I got:", "my wife
-      wrote:"; not "I said:"): the ``>`` block or quotation that follows it,
-      or else everything to the end.
+    * each quoted line (``>``, with invisible spaces, ``＞`` or ``&gt;`` before
+      it). A line after it is not: "> question" then the owner's answer is
+      how replies are written;
+    * a quotation in any common mark (double, single, guillemets, low-high,
+      「」, backticks) of :data:`QUOTATION_MIN_WORDS` words or more, or after a
+      reporting verb; a double-marked one from the turn's first mark to its
+      last, an unclosed one to the end; a fenced code block;
+    * from a ``From:`` header (bold or not, and its German, Spanish and French
+      forms), or the first of two other header lines, to the end;
+    * from a forwarded or original-message line, a rule of eight or more
+      ``_``, ``-``, ``=`` or ``*``, or a ``Fwd:`` line, to the end;
+    * after a lead-in ("here's an email I got", "my wife wrote:", "Bob texted
+      me:", "On Tue ... Bob wrote:"; not "I said:"), on its line or the next,
+      to the end of the turn.
     """
-    spans = [(m.start(), m.end()) for m in _QUOTE_LINE.finditer(text)]
-    lines = text.splitlines(keepends=True)
-    pos, run_start, run = 0, 0, 0
-    for line in lines:
-        if _HEADER_LINE.match(line):
-            if run == 0:
-                run_start = pos
-            run += 1
-            if run == 2:
-                spans.append((run_start, len(text)))
-        else:
-            run = 0
-        pos += len(line)
-    spans += [(m.start(), len(text)) for m in _SEPARATOR.finditer(text)]
-    spans += [
-        (m.start(), m.end())
-        for m in _QUOTATION.finditer(text)
-        if len(m.group(0).split()) >= QUOTATION_MIN_WORDS
-    ]
-    for m in _LEAD_IN.finditer(text):
-        if m.end() < len(text) and (span := _after_lead_in(text, m.end())) is not None:
-            spans.append(span)
-    return sorted(set(spans))
+    return list(_spans(text)[0])
+
+
+def ends_with_lead_in(text: str) -> bool:
+    """Whether the turn's last line introduces someone else's words that are
+    not in it: the owner's next turn is then relayed as a whole."""
+    return _spans(text)[1]
 
 
 def is_relayed(text: str) -> bool:
@@ -293,19 +398,18 @@ def is_relayed(text: str) -> bool:
 
 
 def _from_relayed_span(turn: ConversationTurn, quote: Any) -> bool:
-    """Whether a fact drawn from ``turn`` may come from one of its relayed spans.
+    """Whether the fact's quote lies in, or touches, a relayed span of ``turn``.
 
-    Fails closed. True when the turn has a span and the fact's supporting quote
-    is missing, is not in the turn, overlaps a span anywhere (a quote straddling
-    the boundary included), or occurs more than once with any occurrence
-    touching a span (which one the model meant is unknown).
+    Only ever lowers trust: a quote found inside a span makes the fact
+    external. A missing or unfound quote decides nothing here; what the fact
+    says is weighed against the turn's own text instead (:func:`_trust`).
     """
     spans = relayed_spans(turn.text)
     if not spans:
         return False
     if not isinstance(quote, str) or not quote.strip():
         return True
-    words = [re.escape(w) for w in quote.split()]
+    words = [re.escape(w) for w in quote.split()[:40]]
     found = list(re.finditer(r"\s+".join(words), turn.text, re.IGNORECASE))
     if not found:
         return True

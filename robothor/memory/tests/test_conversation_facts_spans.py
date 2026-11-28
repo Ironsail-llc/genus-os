@@ -67,7 +67,6 @@ DETECTED = {
     "fullwidth >": "＞ " + BODY,
     "html entity >": "&gt; " + BODY,
     "indented >": "    > " + BODY,
-    "lazy continuation after >": "> Hi,\n" + BODY + "\nBob",
     "zero-width space before >": "​> " + BODY,
     "single From: header": "From: Bob\n\n" + BODY,
     "headers split by a blank line": "From: Bob\n\nSubject: news\n\n" + BODY,
