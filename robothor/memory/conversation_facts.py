@@ -519,6 +519,43 @@ def _undated(model_time: str | None, cited: list[ConversationTurn]) -> bool:
     )
 
 
+#: A span that names no day: a season, a quarter, a year.
+_SPAN_ONLY = re.compile(r"\b(spring|summer|autumn|fall|winter|quarter|year)\b", re.IGNORECASE)
+_NAMES_A_DAY = re.compile(
+    r"\d|\b(january|february|march|april|may|june|july|august|september|october|november"
+    r"|december|monday|tuesday|wednesday|thursday|friday|saturday|sunday|yesterday|today"
+    r"|tonight|tomorrow|ago|day|days|week|weeks|month|months|christmas|easter)\b",
+    re.IGNORECASE,
+)
+
+
+def _no_day(model_time: str, phrase: Any, cited: list[ConversationTurn]) -> bool:
+    """The model's event time names no day the turns give.
+
+    * It is the day a cited turn was said, and no cited turn names that day
+      ("today", "this morning", the date written out): "I'm managing two
+      leads now", said on 12 June, did not happen on 12 June.
+    * Its phrase is only a season, a quarter or a year ("in spring", "next
+      year"): the model picked a day inside it.
+    """
+    try:
+        day = date.fromisoformat(model_time[:10])
+    except ValueError:
+        return False
+    said_then = any(t.at is not None and t.at.date() == day for t in cited)
+    named = any(
+        states_day(t.text, day) or (t.at is not None and day in relative_days(t.text, t.at))
+        for t in cited
+    )
+    if said_then and not named:
+        return True
+    return (
+        isinstance(phrase, str)
+        and _SPAN_ONLY.search(phrase) is not None
+        and _NAMES_A_DAY.search(phrase) is None
+    )
+
+
 def _without_date(text: str, model_time: str) -> str:
     """The fact text with the dropped date taken out of it."""
     day = re.escape(model_time[:10])
@@ -643,9 +680,17 @@ def parse_conversation_response(
         model_time = _event_time(item.get("event_time"))
         if model_time is not None and _undated(model_time, cited):
             text, model_time = _without_date(text, model_time), None
-        event_time, _corrected = _dated(
+        event_time, corrected = _dated(
             model_time, item.get("date_phrase"), cited, item.get("quote")
         )
+        # Only after the count had its chance: a miscount the phrase corrects
+        # is a real date; one it does not, on a day nothing names, is not.
+        if (
+            model_time is not None
+            and not corrected
+            and _no_day(model_time, item.get("date_phrase"), cited)
+        ):
+            text, model_time, event_time = _without_date(text, model_time), None, None
         guest_only = all(t.role == "user" and not t.author_is_owner for t in cited)
         last = max(cited, key=lambda t: t.ref)
         fact: dict[str, Any] = {
