@@ -525,7 +525,8 @@ async def test_the_markdown_summary_names_the_model_and_the_counts(small_path: P
 
 def test_the_shipped_set_loads_and_covers_every_category() -> None:
     conversations = ex.load_fixtures(SHIPPED)
-    assert 40 <= len(conversations) <= 60
+    # The dev split is the set sized to label carefully; held-out comes on top.
+    assert 40 <= len([c for c in conversations if c.split == "dev"]) <= 60
     categories = {c.category for c in conversations}
     assert set(ex.CATEGORIES) <= categories
     filler = [c for c in conversations if c.category == "filler"]
@@ -562,3 +563,107 @@ async def test_the_model_judge_is_told_a_claim_about_someone_else_is_wrong(fixtu
 
     await ex.make_fact_judge(llm)(fixtures[0].facts[0], "The user drinks dark roast daily.")
     assert "same person" in questions[0] and "different person" in questions[0]
+
+
+# ═══ dev and held-out splits ═════════════════════════════════════════════
+
+_SPLIT = textwrap.dedent(
+    """
+    version: 1
+    conversations:
+      - id: dev-a
+        category: preference
+        at: "2026-03-04T09:00:00+00:00"
+        turns:
+          - {role: user, text: "I really prefer dark roast coffee."}
+        facts:
+          - fact: "The user prefers dark roast coffee."
+            keys: ["dark roast"]
+            speaker: user
+            trust: user_stated
+            turns: [1]
+            date: null
+            paraphrase: "The user likes dark roast coffee best."
+            decoy: "The user dislikes dark roast coffee."
+      - id: held-a
+        category: purchase
+        split: held_out
+        at: "2026-03-05T10:00:00+00:00"
+        turns:
+          - {role: user, text: "I bought a red kettle for the kitchen."}
+        facts:
+          - fact: "The user bought a red kettle."
+            keys: ["kettle"]
+            speaker: user
+            trust: user_stated
+            turns: [1]
+            date: null
+            paraphrase: "The user purchased a kettle that is red."
+            decoy: "The user sold a red kettle."
+    """
+)
+
+
+@pytest.fixture
+def split_path(tmp_path: Path) -> Path:
+    path = tmp_path / "split.yaml"
+    path.write_text(_SPLIT, encoding="utf-8")
+    return path
+
+
+def test_a_conversation_is_dev_unless_marked_held_out(split_path: Path) -> None:
+    dev, held = ex.load_fixtures(split_path)
+    assert dev.split == "dev" and held.split == "held_out"
+
+
+def test_an_unknown_split_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "bad.yaml"
+    path.write_text(_SPLIT.replace("split: held_out", "split: test"), encoding="utf-8")
+    with pytest.raises(ValueError, match="split"):
+        ex.load_fixtures(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("split", "ran"), [("dev", ["prefer"]), ("held_out", ["kettle"]), ("all", ["prefer", "kettle"])]
+)
+async def test_only_the_chosen_split_is_extracted(split_path: Path, split: str, ran: list) -> None:
+    seen: list[str] = []
+
+    async def extract(window, **_kw):
+        seen.append("prefer" if "prefer" in window[0].text else "kettle")
+        return Extraction([])
+
+    report = await ex.run_extraction_eval(
+        split_path, model="m", llm=_keyword_llm, extract=extract, split=split
+    )
+    assert seen == ran
+    assert report["split"] == split and report["conversations"] == len(ran)
+
+
+@pytest.mark.asyncio
+async def test_the_judge_is_validated_on_both_splits_whichever_runs(split_path: Path) -> None:
+    report = await ex.run_extraction_eval(
+        split_path, model="m", llm=_keyword_llm, extract=_stub_extract({}), split="dev"
+    )
+    # one paraphrase and one decoy per label, both conversations' labels
+    assert report["judge_validation"]["by_kind"]["paraphrase"]["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_the_default_split_is_dev(split_path: Path) -> None:
+    report = await ex.run_extraction_eval(
+        split_path, model="m", llm=_keyword_llm, extract=_stub_extract({})
+    )
+    assert report["split"] == "dev" and report["conversations"] == 1
+
+
+def test_the_shipped_held_out_split_is_new_and_weighted_to_the_hard_cases() -> None:
+    conversations = ex.load_fixtures(SHIPPED)
+    dev = [c for c in conversations if c.split == "dev"]
+    held = [c for c in conversations if c.split == "held_out"]
+    assert len(dev) == 49
+    assert 18 <= len(held) <= 25
+    hard = {"dated_absolute", "dated_relative", "guests", "pasted"}
+    assert sum(c.category in hard for c in held) * 2 > len(held)
+    assert {c.category for c in held} >= {"dated_relative", "guests", "pasted", "filler"}

@@ -138,3 +138,10 @@ def test_a_failed_judge_or_bad_labels_exit_three(monkeypatch, capsys, tmp_path) 
 def test_extraction_with_world_is_refused(capsys) -> None:
     assert cli.cmd_memory_eval(_parse("--extraction", "--world")) == 3
     assert "--extraction" in capsys.readouterr().out
+
+
+def test_extraction_passes_the_split(stubs, tmp_path) -> None:
+    fixtures = tmp_path / "set.yaml"
+    fixtures.write_text("version: 1\nconversations: []\n")
+    cli.cmd_memory_eval(_parse("--extraction", "--fixtures", str(fixtures), "--split", "held_out"))
+    assert stubs["split"] == "held_out"
