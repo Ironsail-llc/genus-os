@@ -262,3 +262,17 @@ async def test_the_answer_is_parsed_off_the_event_loop(monkeypatch) -> None:
     with patch("robothor.memory.generation.generate", new=gen):
         await cf.extract_conversation_facts([ConversationTurn(1, "user", "hello there", AT)])
     assert seen == [False]
+
+
+def test_a_day_word_said_in_the_small_hours_is_not_recounted() -> None:
+    """At 00:40 "tonight" may be the night that began the day before."""
+    at = datetime(2026, 4, 2, 0, 40, tzinfo=Z)
+    out = _parse(
+        "I'm going out tonight",
+        "The user is going out.",
+        "2026-04-01",
+        "tonight",
+        "going out tonight",
+        at,
+    )
+    assert out["event_time"] == "2026-04-01"

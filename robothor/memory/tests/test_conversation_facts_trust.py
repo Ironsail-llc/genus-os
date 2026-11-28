@@ -338,3 +338,11 @@ def test_odd_citations_never_raise(turns: Any) -> None:
     window = [A(1, "Do you live in Lakeside?"), U(2, "I live in Lakeside and love it there.")]
     out = roles(window, fact("The user lives in Lakeside.", turns, "I live in Lakeside"))
     assert out in ([], ["user"], ["assistant"], ["external"])
+
+
+def test_the_models_absolute_date_and_time_do_not_count_against_the_operator() -> None:
+    """The prompt asks the model to write dates as ISO days; those digits are
+    the model's, not words the owner left out."""
+    window = [U(1, "I have my driving test at 3pm, wish me luck")]
+    f = fact("The user has a driving test on 2026-04-02 at 15:00.", [1])
+    assert roles(window, f) == ["user"]
