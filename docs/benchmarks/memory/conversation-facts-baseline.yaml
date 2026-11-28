@@ -14,32 +14,32 @@ suite_id: conversation-facts-v1
 model: qwen3:8b
 judge_model: qwen3:8b
 split: dev
-runs: 3
+runs: 4
 metrics:
-  recall: 0.8545
-  precision: 0.625
-  trust_accuracy: 0.9396
-  speaker_accuracy: 0.9835
-  turn_accuracy: 0.978
-  date_accuracy: 0.5659
-  dated_correct_rate: 0.7358
-  undated_left_undated_rate: 0.4961
-  user_stated_precision: 0.879
-  misattributed_to_operator: 1.6667
-  guest_as_user: 5.0
+  recall: 0.9591
+  precision: 0.7105
+  trust_accuracy: 0.9787
+  speaker_accuracy: 0.9823
+  turn_accuracy: 0.9504
+  date_accuracy: 0.9255
+  dated_correct_rate: 0.9024
+  undated_left_undated_rate: 0.935
+  user_stated_precision: 0.9488
+  misattributed_to_operator: 0.0
+  guest_as_user: 0.0
   filler_facts: 0.0
 tolerance:
-  recall: 0.11
-  precision: 0.08
-  trust_accuracy: 0.06
+  recall: 0.02
+  precision: 0.02
+  trust_accuracy: 0.03
   speaker_accuracy: 0.05
-  turn_accuracy: 0.05
-  date_accuracy: 0.09
-  dated_correct_rate: 0.05
-  undated_left_undated_rate: 0.1
-  user_stated_precision: 0.03
+  turn_accuracy: 0.03
+  date_accuracy: 0.05
+  dated_correct_rate: 0.01
+  undated_left_undated_rate: 0.06
+  user_stated_precision: 0.02
   misattributed_to_operator: 1.0
-  guest_as_user: 3.0
+  guest_as_user: 1.0
   filler_facts: 1.0
 thresholds:
   status: PROPOSED
