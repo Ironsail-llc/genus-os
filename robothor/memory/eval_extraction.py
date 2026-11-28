@@ -1122,16 +1122,22 @@ def report_from_saved(paths: Sequence[str | Path], fixtures: str | Path) -> dict
     scores: list[ConversationScore] = []
     first: dict[str, Any] | None = None
     for path in paths:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if first is None:
-            first = data
-        for key in ("model", "split"):
-            if data.get(key, DEFAULT_SPLIT if key == "split" else None) != first.get(
-                key, DEFAULT_SPLIT if key == "split" else None
-            ):
-                raise ValueError(f"{path}: {key} differs from {paths[0]}: they cannot be pooled")
-        offset = 1 + max((s.repeat for s in scores), default=-1)
-        scores += _saved_scores(data, conversations, offset)
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("the top level is not an object")
+            if first is None:
+                first = data
+            for key in ("model", "split"):
+                if data.get(key, DEFAULT_SPLIT if key == "split" else None) != first.get(
+                    key, DEFAULT_SPLIT if key == "split" else None
+                ):
+                    raise ValueError(f"{key} differs from {paths[0]}: they cannot be pooled")
+            offset = 1 + max((s.repeat for s in scores), default=-1)
+            scores += _saved_scores(data, conversations, offset)
+        except (ValueError, TypeError, AttributeError, KeyError) as exc:
+            # json.JSONDecodeError is a ValueError. Anything malformed names the file.
+            raise ValueError(f"{path}: not a saved extraction report ({exc})") from exc
     if first is None:
         raise ValueError("no saved reports given")
     repeats = sorted({s.repeat for s in scores})
