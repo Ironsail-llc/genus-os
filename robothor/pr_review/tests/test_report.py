@@ -572,3 +572,81 @@ async def test_a_dismissed_peer_review_is_not_a_silent_peer():
     assert report["alerts"] == []
     summary = report["paired"]["summary"][PEER]
     assert summary["heads_compared"] == 0 and summary["agreement_rate"] is None
+
+
+# ── Chat coverage ───────────────────────────────────────────────────────
+
+_LISTED = "spaces/AAAAlisted"
+_D1 = "spaces/AAAAexample1"
+_D2 = "spaces/AAAAexample2"
+
+
+async def _discovery(store, at: datetime) -> None:
+    import json
+
+    await store.set_cursor(
+        TENANT,
+        "chat-spaces",
+        json.dumps(
+            {
+                "at": at.isoformat(),
+                "spaces": [
+                    {"name": _LISTED, "displayName": "Reviews"},
+                    {"name": _D1, "displayName": "Team"},
+                    {"name": _D2, "displayName": "Noisy"},
+                ],
+            }
+        ),
+    )
+
+
+async def test_chat_coverage_lists_listed_and_discovered_spaces():
+    store = MemoryStore()
+    await _discovery(store, NOW - timedelta(minutes=5))
+    await store.set_cursor(TENANT, "chat", "2026-10-13T11:50:00.000000Z")
+    await store.set_cursor(TENANT, f"chat:{_D1}", "2026-10-13T11:55:00.000000Z")
+    cfg = ReviewerConfig(
+        repos=(REPO,), chat_space=_LISTED, chat_all_spaces=True, chat_exclude_spaces=(_D2,)
+    )
+    report = await _report(store, cfg=cfg)
+    chat = report["coverage"]["chat"]
+    assert chat["mode"] == "all"
+    assert chat["discovered_at"] == (NOW - timedelta(minutes=5)).isoformat()
+    assert chat["excluded"] == [_D2]
+    assert chat["spaces"] == [
+        {
+            "name": _LISTED,
+            "display_name": "Reviews",
+            "origin": "listed",
+            "last_message_at": "2026-10-13T11:50:00.000000Z",
+        },
+        {
+            "name": _D1,
+            "display_name": "Team",
+            "origin": "discovered",
+            "last_message_at": "2026-10-13T11:55:00.000000Z",
+        },
+    ]
+    assert not [a for a in report["alerts"] if "discovery" in a]
+
+
+async def test_stale_space_discovery_is_an_alert():
+    store = MemoryStore()
+    await _discovery(store, NOW - timedelta(minutes=31))
+    cfg = ReviewerConfig(repos=(REPO,), chat_all_spaces=True)
+    report = await _report(store, cfg=cfg)
+    assert [a for a in report["alerts"] if "discovery" in a]
+
+
+async def test_a_listed_only_reviewer_reports_its_spaces_and_no_discovery_alert():
+    store = MemoryStore()
+    cfg = ReviewerConfig(repos=(REPO,), chat_space=f"{_LISTED}, {_D1}")
+    await store.set_cursor(TENANT, f"chat:{_D1}", "2026-10-13T11:55:00.000000Z")
+    report = await _report(store, cfg=cfg)
+    chat = report["coverage"]["chat"]
+    assert chat["mode"] == "listed" and chat["discovered_at"] is None
+    assert [(s["name"], s["origin"], s["last_message_at"]) for s in chat["spaces"]] == [
+        (_LISTED, "listed", None),
+        (_D1, "listed", "2026-10-13T11:55:00.000000Z"),
+    ]
+    assert report["alerts"] == []

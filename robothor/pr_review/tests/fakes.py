@@ -88,6 +88,14 @@ class FakeChat:
         self.unreactions: list[tuple[str, str]] = []
         self.replies: list[tuple[str, str, str]] = []
         self.list_calls: list[str] = []
+        #: ``(space, since)`` for every message list, in call order.
+        self.polled: list[tuple[str, str]] = []
+        #: The spaces the signed-in account is a member of, as Chat lists them.
+        self.spaces: list[dict[str, Any]] = []
+        self.list_spaces_calls = 0
+        self.fail_list_spaces = False
+        #: Spaces whose message list raises.
+        self.fail_spaces: set[str] = set()
         self._n = 0
 
     def post(
@@ -115,8 +123,23 @@ class FakeChat:
         self.messages.append(msg)
         return msg
 
+    def join(self, name: str, display_name: str = "", space_type: str = "SPACE") -> None:
+        """Make the signed-in account a member of ``name``."""
+        self.spaces.append(
+            {"name": name, "displayName": display_name or name, "spaceType": space_type}
+        )
+
+    async def list_spaces(self) -> list[dict[str, Any]]:
+        self.list_spaces_calls += 1
+        if self.fail_list_spaces:
+            raise RuntimeError("gws chat spaces list failed: boom")
+        return [dict(s) for s in self.spaces]
+
     async def list_messages(self, space: str, since: str) -> list[dict[str, Any]]:
         self.list_calls.append(since)
+        self.polled.append((space, since))
+        if space in self.fail_spaces:
+            raise RuntimeError("gws chat list failed: boom")
         return [
             m
             for m in self.messages

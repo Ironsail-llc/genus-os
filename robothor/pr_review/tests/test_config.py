@@ -73,3 +73,36 @@ def test_requires_ticket_only_where_there_are_prefixes_to_match():
     assert cfg.requires_ticket("other/tools")  # its own prefixes
     assert not cfg.requires_ticket("other/gadgets")  # neither: nothing to match
     assert not ReviewerConfig(repos=("acme/widgets",)).requires_ticket("acme/widgets")
+
+
+def test_all_spaces_alone_turns_the_reviewer_and_chat_on():
+    from robothor.pr_review.config import ReviewerConfig
+    from robothor.settings.model import PrReviewSettings
+
+    default = ReviewerConfig()
+    assert default.chat_all_spaces is False and default.chat_exclude_spaces == ()
+    assert default.chat_enabled is False and default.configured is False
+    assert PrReviewSettings().chat_all_spaces is False
+    assert PrReviewSettings().chat_exclude_spaces == ""
+    assert ReviewerConfig(chat_space="spaces/AAAAexample1").chat_enabled is True
+    cfg = ReviewerConfig(chat_all_spaces=True)
+    assert cfg.chat_enabled is True and cfg.configured is True
+
+
+def test_all_spaces_and_the_exclude_list_are_read_from_settings(monkeypatch):
+    from robothor.pr_review.config import load_config
+    from robothor.settings import reset_settings
+
+    monkeypatch.setenv("ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES", "true")
+    monkeypatch.setenv(
+        "ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES", "spaces/AAAAexample1, spaces/AAAAexample2"
+    )
+    reset_settings()
+    try:
+        cfg = load_config()
+        assert cfg.chat_all_spaces is True
+        assert cfg.chat_exclude_spaces == ("spaces/AAAAexample1", "spaces/AAAAexample2")
+    finally:
+        monkeypatch.delenv("ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES")
+        monkeypatch.delenv("ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES")
+        reset_settings()

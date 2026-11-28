@@ -63,6 +63,48 @@ async def test_intake_wires_the_factories():
     assert result["tasks_created"] == 1 and result["open_tasks"] == 1
 
 
+async def test_all_spaces_alone_gives_the_intake_a_chat_client():
+    store, github, chat, tasks = MemoryStore(), FakeGitHub(), FakeChat(), FakeTasks()
+    github.add(make_pr(7, "1" * 40))
+    chat.join("spaces/AAAAexample1")
+    chat.post(
+        f"https://github.com/{REPO}/pull/7",
+        space="spaces/AAAAexample1",
+        time="2099-01-01T00:00:00.000000Z",
+    )
+    cfg = ReviewerConfig(repos=(REPO,), chat_all_spaces=True)
+    with (
+        patch("robothor.pr_review.config.load_config", return_value=cfg),
+        patch.object(pr_review, "_store", return_value=store),
+        patch.object(pr_review, "_github", return_value=github),
+        patch.object(pr_review, "_chat", return_value=chat),
+        patch.object(pr_review, "_tasks", return_value=tasks),
+    ):
+        result = await pr_review._intake({}, _CTX)
+    assert result["tasks_created"] == 1
+
+
+async def test_all_spaces_alone_gives_finalize_a_chat_client():
+    chat = FakeChat()
+    manager = SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(mode="review")))
+    finalize = AsyncMock(return_value={"ok": True})
+    with (
+        patch("robothor.engine.coding.jobs.get_manager", return_value=manager),
+        patch(
+            "robothor.pr_review.config.load_config",
+            return_value=ReviewerConfig(repos=(REPO,), chat_all_spaces=True),
+        ),
+        patch.object(pr_review, "_github", return_value=FakeGitHub()),
+        patch.object(pr_review, "_store", return_value=MemoryStore()),
+        patch.object(pr_review, "_chat", return_value=chat),
+        patch("robothor.pr_review.review.finalize", finalize),
+    ):
+        await pr_review._finalize(
+            {"repo": REPO, "number": 7, "job_id": "00000000-0000-4000-8000-000000000001"}, _CTX
+        )
+    assert finalize.await_args.kwargs["chat"] is chat
+
+
 async def test_finalize_requires_a_job_or_dismiss():
     result = await pr_review._finalize({"repo": REPO, "number": 7}, _CTX)
     assert "job_id is required" in result["error"]

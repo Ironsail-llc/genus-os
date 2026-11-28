@@ -52,3 +52,65 @@ async def test_a_chat_reply_never_starts_a_new_top_level_thread(monkeypatch):
     assert params["messageReplyOption"] == "REPLY_MESSAGE_OR_FAIL"
     body = json.loads(calls[0][calls[0].index("--json") + 1])
     assert body["thread"] == {"name": "spaces/S/threads/t1"}
+
+
+async def test_list_spaces_asks_for_named_spaces_and_follows_every_page(monkeypatch):
+    """Only real spaces (``SPACE``): direct messages and group chats are never
+    watched, even if the API returns one despite the filter."""
+    import json
+
+    from robothor.pr_review.clients import GwsChat
+
+    calls: list[list[str]] = []
+    pages = [
+        {
+            "spaces": [
+                {"name": "spaces/AAAAexample1", "displayName": "One", "spaceType": "SPACE"},
+                {"name": "spaces/AAAAdirect", "spaceType": "DIRECT_MESSAGE"},
+            ],
+            "nextPageToken": "page-2",
+        },
+        {
+            "spaces": [
+                {
+                    "name": "spaces/AAAAexample2",
+                    "displayName": "Two",
+                    "spaceType": "SPACE",
+                    "externalUserAllowed": True,
+                },
+                {"name": "spaces/AAAAgroup", "spaceType": "GROUP_CHAT"},
+            ]
+        },
+    ]
+
+    async def fake_run(self, args):
+        calls.append(args)
+        return pages[len(calls) - 1]
+
+    monkeypatch.setattr(GwsChat, "_run", fake_run)
+    spaces = await GwsChat().list_spaces()
+    assert [(s["name"], s["displayName"]) for s in spaces] == [
+        ("spaces/AAAAexample1", "One"),
+        ("spaces/AAAAexample2", "Two"),
+    ]
+    assert len(calls) == 2
+    assert calls[0][:3] == ["chat", "spaces", "list"]
+    first = json.loads(calls[0][calls[0].index("--params") + 1])
+    assert first["filter"] == 'spaceType = "SPACE"'
+    assert "pageToken" not in first
+    second = json.loads(calls[1][calls[1].index("--params") + 1])
+    assert second["pageToken"] == "page-2"
+    assert second["filter"] == 'spaceType = "SPACE"'
+
+
+async def test_list_spaces_raises_on_an_error_payload(monkeypatch):
+    import pytest
+
+    from robothor.pr_review.clients import GwsChat
+
+    async def fake_run(self, args):
+        return {"error": "permission denied"}
+
+    monkeypatch.setattr(GwsChat, "_run", fake_run)
+    with pytest.raises(RuntimeError, match="permission denied"):
+        await GwsChat().list_spaces()
