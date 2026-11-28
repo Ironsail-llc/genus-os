@@ -1,3 +1,9 @@
+## [1.141.0](https://github.com/Ironsail-llc/genus-os/compare/v1.140.0...v1.141.0) (2026-11-28)
+
+### Features
+
+* **engine:** let a parent tenant's agent run a child's tools (GEN-925) ([#949](https://github.com/Ironsail-llc/genus-os/issues/949)) ([28a4321](https://github.com/Ironsail-llc/genus-os/commit/28a4321d02c84dbb29d5f3ff57435ecc329c3a89))
+
 ## [1.140.0](https://github.com/Ironsail-llc/genus-os/compare/v1.139.0...v1.140.0) (2026-11-26)
 
 ### Features
