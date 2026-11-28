@@ -698,7 +698,8 @@ def _stem(word: str) -> str:
     return word[:-1] if len(word) > 3 and word.endswith("e") else word
 
 
-def _content(text: str) -> set[str]:
+@functools.lru_cache(maxsize=4096)
+def _content(text: str) -> frozenset[str]:
     """The content words of ``text``, in any script: Unicode words, case
     folded and stemmed, Han and kana as character pairs, the words in
     :data:`_NO_CONTENT` and single letters left out."""
@@ -715,7 +716,7 @@ def _content(text: str) -> set[str]:
         stem = _stem(word)
         if stem not in _NO_CONTENT:
             out.add(stem)
-    return out
+    return frozenset(out)
 
 
 #: The share of a fact's content words the owner's own text must carry for the
@@ -796,6 +797,11 @@ def _read_turns(turns: list[ConversationTurn]) -> _Turns:
     )
 
 
+_MODEL_DATES = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?)?\b|\b\d{1,2}:\d{2}\b"
+)
+
+
 def _trust(
     fact_text: str,
     cited: list[int],
@@ -809,7 +815,9 @@ def _trust(
     docstring for the rule). ``cited`` are positions in context + window;
     ``lowered_external`` is the model's own evidence that it is someone
     else's (a cited guest turn, a quote inside a relayed span)."""
-    fact = _content(fact_text)
+    # The model writes dates as ISO days and times as hh:mm, as the prompt
+    # asks: those digits are its normalisation, not the owner's words.
+    fact = _content(_MODEL_DATES.sub(" ", fact_text))
     cited_set = set(cited)
     own_turns = [i for i in cited if read.own_words[i]]
     own = fact & frozenset().union(*(read.own_words[i] for i in own_turns))
@@ -855,7 +863,7 @@ def _trust(
     return "assistant"
 
 
-def _polarity_agrees(fact_text: str, fact: set[str], own_texts: list[str]) -> bool:
+def _polarity_agrees(fact_text: str, fact: frozenset[str], own_texts: list[str]) -> bool:
     """The owner's sentence that carries the fact best says it the same way
     round: "No, I don't have diabetes" never carries "The user has diabetes"."""
     best, best_overlap = None, 0
@@ -872,6 +880,61 @@ def _polarity_agrees(fact_text: str, fact: set[str], own_texts: list[str]) -> bo
 #: apart, the model may have meant something else (a speaker correcting
 #: themselves, "last Tuesday" meant as the week before): it is left alone.
 CORRECTION_TOLERANCE = timedelta(days=3)
+#: The furthest an exact count ("two weeks ago", "in three weeks") may move
+#: the model's date. Beyond a month the model is reading something else.
+COUNTED_LIMIT = timedelta(days=31)
+
+#: A day written out: an ISO date, a month and its day either way round, a
+#: numeric day/month, an ordinal ("the 3rd").
+_WRITTEN_DATE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}\b|\b\d{1,2}(st|nd|rd|th)\b"
+    r"|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b"
+    r"|\b\d{1,2}(st|nd|rd|th)?\s+(of\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)",
+    re.IGNORECASE,
+)
+#: Someone else's account, or the speaker taking a date back.
+_REPORTED = re.compile(
+    r"\b(told|tells|said|says|wrote|writes|texted|claims?|claimed|according\s+to|heard)\b",
+    re.IGNORECASE,
+)
+_SELF_CORRECTION = re.compile(
+    r"\b(sorry|i\s+mean|i\s+meant|no\s+wait|wait\s+no|actually|rather|correction|scratch\s+that)\b",
+    re.IGNORECASE,
+)
+
+
+#: Before this local hour, a word naming a day by the clock ("tonight",
+#: "yesterday") may count from the night before: it is not recounted.
+SMALL_HOURS_END = 5
+_DAY_WORD = re.compile(
+    r"\b(tonight|today|yesterday|tomorrow|this\s+(morning|afternoon|evening))\b", re.IGNORECASE
+)
+
+
+def _sentence_around(text: str, start: int) -> str:
+    lo = max(text.rfind(c, 0, start) for c in ".!?\n")
+    ends = [i for i in (text.find(c, start) for c in ".!?\n") if i != -1]
+    return text[lo + 1 : min(ends) if ends else len(text)]
+
+
+def _may_recount(turn: ConversationTurn, phrase: str) -> bool:
+    """Whether a phrase of ``turn`` may correct the model's date at all.
+
+    Not when the phrase lies in a relayed span (someone else's "yesterday" is
+    counted from a day this turn does not give), sits in reported speech, the
+    turn writes another date out (the phrase may count from it), or the turn
+    takes a date back ("yesterday, sorry, I mean Monday").
+    """
+    found = re.search(re.escape(phrase.strip()), turn.text, re.IGNORECASE)
+    if found is None:
+        return False
+    if turn.at is not None and turn.at.hour < SMALL_HOURS_END and _DAY_WORD.search(phrase):
+        return False  # at 00:40 "tonight" may be the night that began the day before
+    if any(lo < found.end() and hi > found.start() for lo, hi in relayed_spans(turn.text)):
+        return False
+    if _WRITTEN_DATE.search(turn.text) or _SELF_CORRECTION.search(turn.text):
+        return False
+    return _REPORTED.search(_sentence_around(turn.text, found.start())) is None
 
 
 def _dated(
@@ -879,15 +942,18 @@ def _dated(
 ) -> tuple[str | None, bool]:
     """The fact's event time, and whether it was corrected.
 
-    The computed date only ever corrects the model's: the model must have
-    returned a date and the phrase it dated from (``date_phrase``); the phrase
-    must occur in a cited turn and name exactly one day there, read in its own
-    clause and counted from that turn's local day (:func:`days_in_phrase`); the
-    model's date must be within :data:`CORRECTION_TOLERANCE` of it; and no cited
-    turn may state the model's date itself (``states_day``: the speaker's own
-    date always wins); and when the model quoted the fact's own words, the
-    phrase must be in the same statement as them (``same_statement``). Never fills an empty event time; anything else leaves
-    the model's answer alone.
+    The computed date only ever corrects the model's, and only with high
+    confidence: the model must have returned a date and the phrase it dated
+    from (``date_phrase``); the phrase must occur in a cited turn that may be
+    recounted (:func:`_may_recount`), and name exactly one day there, read in
+    its own clause and counted from that turn's local day
+    (:func:`days_in_phrase`); no cited turn may state the model's date itself
+    (the speaker's own date always wins); when the model quoted the fact's own
+    words, the phrase must be in the same statement as them. A "last
+    <weekday>" corrects only a date within :data:`CORRECTION_TOLERANCE`; an
+    exact count in the fact's own statement corrects one within
+    :data:`COUNTED_LIMIT`. A time of day the model gave is kept. Never fills
+    an empty event time; anything else leaves the model's answer alone.
     """
     if model_time is None or not isinstance(phrase, str) or not phrase.strip():
         return model_time, False
@@ -901,6 +967,8 @@ def _dated(
         days = days_in_phrase(turn.text, phrase, turn.at)
         if days is None:
             continue
+        if not _may_recount(turn, phrase):
+            return model_time, False
         tied = (
             same_statement(turn.text, quote, phrase)
             if isinstance(quote, str) and quote.strip()
@@ -914,43 +982,80 @@ def _dated(
         if day == model_day:
             return model_time, False
         counted = days_in_phrase(turn.text, phrase, turn.at, counted_only=True) == {day}
-        if (counted and tied) or abs(day - model_day) <= CORRECTION_TOLERANCE:
-            return day.isoformat(), True
+        near = abs(day - model_day) <= CORRECTION_TOLERANCE
+        if near or (counted and tied and abs(day - model_day) <= COUNTED_LIMIT):
+            return day.isoformat() + model_time[10:], True
         return model_time, False
     return model_time, False
 
 
-#: Anything that may date something: a month (``May`` only beside a number or
-#: after a word like "in" or "last", since "I may go" dates nothing), a weekday
-#: or its short form, a relative day or night, a span, a season, a holiday or
-#: personal occasion, a written date or year. Wide on purpose: a cue here keeps
-#: the model's date, and keeping is the safe side (see :func:`_undated`).
+#: Anything that may date something, or place it on the day it was said: a
+#: month (``May`` only beside a number or after a word like "in" or "last",
+#: since "I may go" dates nothing), a weekday or its short form, a relative day
+#: or night, a time of day, a span, a season, a holiday or occasion, a written
+#: date or year. Wide on purpose: a cue here keeps the model's date, and
+#: keeping is the safe side (see :func:`_undated`).
 _DATE_WORDS = re.compile(
     r"\b(january|february|march|april|june|july|august|september|october|november|december"
     r"|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
     r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
     r"|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|weekend|weekday|weeknight"
     r"|yesterday|today|tonight|tomorrow|night|morning|afternoon|evening|noon|midnight"
+    r"|hour|hours|minute|minutes|just|later|earlier|soon|shortly|o'?clock"
     r"|ago|week|weeks|month|months|year|years|quarter|fortnight"
     r"|spring|summer|autumn|fall|winter"
     r"|christmas|easter|thanksgiving|halloween|hanukkah|diwali|ramadan|eid|holiday|holidays"
     r"|new\s+year|birthday|anniversary|wedding|graduation)\b"
     r"|\b(in|last|next|this|since|until|till|by|early|late|mid|of|on)\s+may\b"
-    r"|\bmay\s+\d|\d(st|nd|rd|th)?\s+(of\s+)?may\b"
+    r"|\bmay\s+\d|\d(st|nd|rd|th)?\s+(of\s+)?may\b|\b\d{1,2}(:\d{2})?\s*(am|pm)\b|\bat\s+\d"
     r"|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}(st|nd|rd|th)\b|\b\d{1,2}/\d{1,2}\b|\b(19|20)\d{2}\b",
     re.IGNORECASE,
 )
+_ENGLISH = frozenset(
+    [
+        "i",
+        "the",
+        "a",
+        "an",
+        "my",
+        "to",
+        "and",
+        "is",
+        "am",
+        "are",
+        "was",
+        "it",
+        "of",
+        "in",
+        "on",
+        "for",
+        "this",
+        "that",
+        "we",
+        "you",
+        "me",
+        "have",
+        "had",
+    ]
+)
+
+
+def _reads_as_english(text: str) -> bool:
+    """Whether the cue list can be trusted for ``text``: in any other
+    language a word dating the event ("heute") is not on it."""
+    words = re.findall(r"\w+", text.casefold())
+    return bool(words) and sum(w in _ENGLISH for w in words) / len(words) >= 0.2
 
 
 def _undated(model_time: str | None, cited: list[ConversationTurn]) -> bool:
-    """The model's event time is the day a cited turn was said, and no cited
-    turn has a single word that could date anything.
+    """The model's event time is only the day a cited turn was said.
 
     A model asked for an event time fills in the day a thing was said ("I
     bought a standing desk", said on 2 April, becomes "bought it on 2 April").
-    Only that case is dropped: dropping is final (the date also leaves the
-    fact text), so a date on any other day, or with any cue in
-    :data:`_DATE_WORDS` behind it, even one this module cannot read, is kept.
+    Only that case loses its event time: the day a cited turn was said, in
+    turns that read as English and have no cue in :data:`_DATE_WORDS` at all
+    (a time of day, "just", "later" included). Anything unsure keeps it. The
+    fact text is never changed.
     """
     if model_time is None:
         return False
@@ -959,45 +1064,34 @@ def _undated(model_time: str | None, cited: list[ConversationTurn]) -> bool:
     except ValueError:
         return False
     said_then = any(t.at is not None and t.at.date() == day for t in cited)
-    return said_then and not any(
-        _DATE_WORDS.search(t.text) or (t.at is not None and relative_days(t.text, t.at))
-        for t in cited
+    return (
+        said_then
+        and all(_reads_as_english(t.text) for t in cited)
+        and not any(
+            _DATE_WORDS.search(t.text) or (t.at is not None and relative_days(t.text, t.at))
+            for t in cited
+        )
     )
 
 
-#: A span that names no day: a season, a quarter, a year.
-_SPAN_ONLY = re.compile(r"\b(spring|summer|autumn|fall|winter|quarter|year)\b", re.IGNORECASE)
-_NAMES_A_DAY = re.compile(
-    r"\d|\b(january|february|march|april|may|june|july|august|september|october|november"
-    r"|december|monday|tuesday|wednesday|thursday|friday|saturday|sunday|yesterday|today"
-    r"|tonight|tomorrow|night|ago|day|days|week|weeks|month|months|christmas|easter"
-    r"|thanksgiving|halloween|birthday|anniversary)\b",
+#: A phrase that is a season, a quarter or a year and nothing else.
+_SPAN_ONLY = re.compile(
+    r"\s*((in|during|over|this|next|last|the|of)\s+)*(the\s+)?"
+    r"(spring|summer|autumn|fall|winter|quarter|year)\s*",
     re.IGNORECASE,
 )
 
 
-def _no_day(phrase: Any) -> bool:
+def _no_day(phrase: Any, cited: list[ConversationTurn]) -> bool:
     """The model dated the fact from a phrase that is only a season, a quarter
-    or a year ("in spring", "next year"): it picked a day inside the span."""
+    or a year ("in spring", "next year"): it picked a day inside the span.
+    Never when a cited turn writes a date out, and never for a phrase that
+    names a day ("New Year's Eve", "the end of the quarter")."""
     return (
         isinstance(phrase, str)
-        and _SPAN_ONLY.search(phrase) is not None
-        and _NAMES_A_DAY.search(phrase) is None
+        and _SPAN_ONLY.fullmatch(phrase) is not None
+        and not any(_WRITTEN_DATE.search(t.text) for t in cited)
     )
-
-
-def _without_date(text: str, model_time: str) -> str:
-    """The fact text with the dropped date taken out of it."""
-    day = re.escape(model_time[:10])
-    out = re.sub(rf"^\s*(?:on|as of)\s+{day}(?:T\S*)?\s*,\s*", "", text, flags=re.IGNORECASE)
-    out = re.sub(
-        rf",?\s*(?:\b(?:on|as of|since)\s+)?\(?{day}(?:T[\d:.+-]*)?\)?",
-        "",
-        out,
-        flags=re.IGNORECASE,
-    )
-    out = re.sub(r"\s+([.,;!?])", r"\1", out).strip()
-    return out[:1].upper() + out[1:] if out else text
 
 
 def _redated(
@@ -1112,15 +1206,16 @@ def parse_conversation_response(
         kind = item.get("kind") if item.get("kind") in CONVERSATION_KINDS else "other"
         mentions = _mentions(item)
         model_time = _event_time(item.get("event_time"))
+        # Only the event time changes; the fact text is never rewritten.
         if model_time is not None and _undated(model_time, cited):
-            text, model_time = _without_date(text, model_time), None
+            model_time = None
         event_time, corrected = _dated(
             model_time, item.get("date_phrase"), cited, item.get("quote")
         )
         # Only after the count had its chance: a miscount the phrase corrects
         # is a real date; one it does not, on a day nothing names, is not.
-        if model_time is not None and not corrected and _no_day(item.get("date_phrase")):
-            text, model_time, event_time = _without_date(text, model_time), None, None
+        if model_time is not None and not corrected and _no_day(item.get("date_phrase"), cited):
+            model_time = event_time = None
         guest_only = all(t.role == "user" and not t.author_is_owner for t in cited)
         last = max(cited, key=lambda t: t.ref)
         fact: dict[str, Any] = {
@@ -1193,7 +1288,11 @@ async def extract_conversation_facts(
             if _parse(raw) is None:
                 error = "unparseable"
                 continue
-            return Extraction(parse_conversation_response(raw, window, context=context))
+            # Off the event loop: the parse reads every turn of the window.
+            facts = await asyncio.to_thread(
+                parse_conversation_response, raw, window, context=context
+            )
+            return Extraction(facts)
         return Extraction([], error)
 
     try:

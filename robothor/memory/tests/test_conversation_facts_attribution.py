@@ -154,8 +154,8 @@ def test_an_event_time_with_no_date_words_behind_it_is_dropped(phrase: str | Non
         ),
     )
     assert fact["event_time"] is None
-    assert "2026-07-02" not in fact["fact_text"]
-    assert fact["fact_text"].startswith("The user bought a standing desk")
+    # The fact text is never rewritten: dropping a date there is irreversible.
+    assert fact["fact_text"] == "The user bought a standing desk on 2026-07-02."
 
 
 @pytest.mark.parametrize(

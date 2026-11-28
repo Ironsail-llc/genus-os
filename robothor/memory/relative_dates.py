@@ -25,6 +25,8 @@ fact drawn from another. Deterministic; no model call.
 
 from __future__ import annotations
 
+import bisect
+import functools
 import re
 from datetime import date, datetime, timedelta
 
@@ -81,7 +83,7 @@ _FORWARD = re.compile(
 )
 #: "in a week long course", "in ten days cycles": a duration describing a noun.
 _DURATION_NOUN = re.compile(
-    r"^[\s'-]*(long|old|cycles?|periods?|stints?|programmes?|programs?|courses?|trials?)\b",
+    r"[\s'-]*(long|old|cycles?|periods?|stints?|programmes?|programs?|courses?|trials?)\b",
     re.IGNORECASE,
 )
 _CLAUSE_END = re.compile(r"[.;!?\n]|,\s+(?:but|and\s+then|no\s+wait)\b", re.IGNORECASE)
@@ -122,14 +124,29 @@ def same_statement(text: str, a: str, b: str) -> bool | None:
     return not any(lo < m.start() and m.end() <= hi for m in _STATEMENT_END.finditer(text))
 
 
+@functools.lru_cache(maxsize=256)
+def _clause_bounds(text: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Where each clause ends in ``text``: the starts and ends of every
+    clause-ending match, found once per text."""
+    found = [(m.start(), m.end()) for m in _CLAUSE_END.finditer(text)]
+    return tuple(s for s, _ in found), tuple(e for _, e in found)
+
+
+#: How far a clause reaches either side of the expression read in it. A clause
+#: without punctuation can be a whole turn; the words that matter are near.
+_CLAUSE_REACH = 160
+
+
 def _clause(text: str, start: int, end: int) -> str:
-    lo = 0
-    for m in _CLAUSE_END.finditer(text):
-        if m.end() <= start:
-            lo = m.end()
-        elif m.start() >= end:
-            return text[lo : m.start()]
-    return text[lo:]
+    """The clause of ``text`` around ``start:end``, at most
+    :data:`_CLAUSE_REACH` characters either side (linear: bisects the clause
+    ends found once per text)."""
+    starts, ends = _clause_bounds(text)
+    i = bisect.bisect_right(ends, start)
+    lo = max(ends[i - 1] if i else 0, start - _CLAUSE_REACH)
+    j = bisect.bisect_left(starts, end)
+    hi = min(starts[j] if j < len(starts) else len(text), end + _CLAUSE_REACH)
+    return text[lo:hi]
 
 
 def _is_title(original: str, match: re.Match[str]) -> bool:
@@ -138,7 +155,7 @@ def _is_title(original: str, match: re.Match[str]) -> bool:
     inner = [w for w in words[1:] if w.lower().strip(",.") not in _WEEKDAYS]
     if any(w[:1].isupper() for w in inner):
         return True
-    after = original[match.end() :]
+    after = original[match.end() : match.end() + 40]
     return words[:1] == ["Yesterday"] and re.match(r"\s+by\s+(the\s+)?[A-Z]", after) is not None
 
 
@@ -153,7 +170,7 @@ def _resolve(kind: str, match: re.Match[str], day: date, text: str) -> date | No
             return None
         if kind == "in":
             clause = _clause(text, match.start(), match.end())
-            if _DURATION_NOUN.match(text[match.end() :]) or not _FORWARD.search(clause):
+            if _DURATION_NOUN.match(text, match.end()) or not _FORWARD.search(clause):
                 return None
             return day + timedelta(days=n * _days(match.group(2)))
         return day - timedelta(days=n * _days(match.group(2)))
@@ -162,7 +179,8 @@ def _resolve(kind: str, match: re.Match[str], day: date, text: str) -> date | No
     return day - timedelta(days=back)
 
 
-def _matches(text: str, at: datetime) -> list[tuple[int, int, date, str]]:
+@functools.lru_cache(maxsize=256)
+def _matches(text: str, at: datetime) -> tuple[tuple[int, int, date, str], ...]:
     """``(start, end, day, kind)`` of every expression in ``text`` that names a day."""
     day = at.date()
     rest = _QUOTED.sub(lambda m: " " * len(m.group(0)), text)
@@ -175,7 +193,7 @@ def _matches(text: str, at: datetime) -> list[tuple[int, int, date, str]]:
             if resolved is not None:
                 out.append((match.start(), match.end(), resolved, kind))
         rest = pattern.sub(lambda m: " " * len(m.group(0)), rest)
-    return out
+    return tuple(out)
 
 
 def relative_days(text: str, at: datetime | None) -> set[date]:
