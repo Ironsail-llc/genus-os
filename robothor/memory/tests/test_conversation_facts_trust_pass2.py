@@ -469,3 +469,35 @@ def test_each_clause_of_a_fact_is_matched_with_its_own() -> None:
     window = [U(1, "I'm not vegan myself but happy to cook vegan for Dana.")]
     f = fact("The user is not vegan but is happy to cook vegan for Dana.", [1])
     assert role(window, f) == "user"
+
+
+def test_a_statement_carrying_the_fact_as_well_as_a_question_decides() -> None:
+    window = [
+        U(1, "Should I get the 256 GB or 512 GB laptop?"),
+        A(2, "If you edit video, take the 512 GB."),
+        U(3, "I don't edit video. Done, I just bought the 256 GB one."),
+    ]
+    assert role(window, fact("The user bought a 256 GB laptop.", [1, 3])) == "user"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Bob and I are planning a dinner party. I'll cook, he's doing dessert.",
+        "Ben and I hate it when the hat blows off on Mon mornings.",
+    ],
+)
+def test_english_with_short_words_shared_with_other_languages_is_english(text: str) -> None:
+    out = _dated(text, "The user is planning a dinner party.", "2026-04-02", None, text[:12])
+    assert out["event_time"] is None
+
+
+def test_a_habitual_time_is_not_a_same_day_cue() -> None:
+    out = _dated(
+        "Mornings, definitely. I'm useless after 6pm.",
+        "The user prefers mornings.",
+        "2026-04-02",
+        None,
+        "Mornings, definitely",
+    )
+    assert out["event_time"] is None
