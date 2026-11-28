@@ -32,6 +32,7 @@ No database: the extraction is a model call and a parse.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, field
@@ -52,6 +53,8 @@ from robothor.memory.eval_answer import (
     normalise,
 )
 from robothor.memory.facts import Extraction
+
+logger = logging.getLogger(__name__)
 
 SUITE_ID = "conversation-facts-v1"
 DEFAULT_FIXTURES = "docs/benchmarks/memory/conversation-facts.yaml"
@@ -163,10 +166,12 @@ def _fact(raw: dict[str, Any], where: str, n_turns: int, speakers: set[str]) -> 
         raise ValueError(f"{where}: keys must name at least one term")
     raw_trust = raw.get("trust")
     trusts = tuple(raw_trust) if isinstance(raw_trust, list) else (raw_trust,)
-    if not all(t in TRUST_LABELS for t in trusts):
+    if not trusts or not all(t in TRUST_LABELS for t in trusts):
         raise ValueError(f"{where}: trust {raw_trust!r} is not one of {TRUST_LABELS}")
     raw_speaker = raw.get("speaker")
     who = tuple(str(w) for w in (raw_speaker if isinstance(raw_speaker, list) else [raw_speaker]))
+    if not who:
+        raise ValueError(f"{where}: speaker must name at least one speaker")
     for w in who:
         if w not in speakers:
             raise ValueError(f"{where}: speaker {w!r} says none of this conversation's turns")
@@ -208,21 +213,38 @@ def turn_speaker(turn: ConversationTurn) -> str:
     return "user"
 
 
-def _conversation(raw: dict[str, Any]) -> Conversation:
+def _time(value: Any, where: str) -> datetime:
+    try:
+        at = datetime.fromisoformat(str(value))
+    except ValueError as exc:
+        raise ValueError(f"{where}: at {value!r} is not an ISO date-time") from exc
+    if at.tzinfo is None:
+        raise ValueError(f"{where}: at must carry a UTC offset")
+    return at
+
+
+def _conversation(raw: Any, n: int) -> Conversation:
+    if not isinstance(raw, dict):
+        raise ValueError(f"conversation {n} is not a mapping: {raw!r}")
     cid = str(raw.get("id") or "")
     if not cid:
-        raise ValueError("a conversation has no id")
+        raise ValueError(f"conversation {n} has no id")
     category = raw.get("category")
     if category not in CATEGORIES:
         raise ValueError(f"{cid}: category {category!r} is not one of {CATEGORIES}")
-    start = datetime.fromisoformat(str(raw["at"]))
-    if start.tzinfo is None:
-        raise ValueError(f"{cid}: at must carry a UTC offset")
+    if "at" not in raw:
+        raise ValueError(f"{cid}: at (when the conversation starts) is required")
+    start = _time(raw["at"], cid)
+    raw_turns = raw.get("turns") or []
+    if not isinstance(raw_turns, list):
+        raise ValueError(f"{cid}: turns must be a list")
     turns: list[ConversationTurn] = []
-    for n, t in enumerate(raw.get("turns") or [], start=1):
+    for n, t in enumerate(raw_turns, start=1):
+        if not isinstance(t, dict):
+            raise ValueError(f"{cid} turn {n}: not a mapping: {t!r}")
         if t.get("role") not in ("user", "assistant") or not str(t.get("text") or "").strip():
             raise ValueError(f"{cid} turn {n}: role user/assistant and text are required")
-        at = datetime.fromisoformat(str(t["at"])) if t.get("at") else start + timedelta(minutes=n)
+        at = _time(t["at"], f"{cid} turn {n}") if t.get("at") else start + timedelta(minutes=n)
         owner = t.get("owner", True) is not False
         turns.append(
             ConversationTurn(
@@ -237,11 +259,18 @@ def _conversation(raw: dict[str, Any]) -> Conversation:
     if not turns:
         raise ValueError(f"{cid}: no turns")
     speakers = {turn_speaker(t) for t in turns}
+    raw_facts = raw.get("facts") or []
+    if not isinstance(raw_facts, list) or not all(isinstance(f, dict) for f in raw_facts):
+        raise ValueError(f"{cid}: facts must be a list of mappings")
     facts = tuple(
-        _fact(f, f"{cid}#{i}", len(turns), speakers)
-        for i, f in enumerate(raw.get("facts") or [], start=1)
+        _fact(f, f"{cid}#{i}", len(turns), speakers) for i, f in enumerate(raw_facts, start=1)
     )
-    third = tuple(int(n) for n in raw.get("third_party_turns") or [])
+    raw_third = raw.get("third_party_turns") or []
+    if not isinstance(raw_third, list) or not all(
+        isinstance(t, int) and not isinstance(t, bool) and 1 <= t <= len(turns) for t in raw_third
+    ):
+        raise ValueError(f"{cid}: third_party_turns must be turn numbers 1..{len(turns)}")
+    third = tuple(raw_third)
     split = raw.get("split", "dev")
     if split not in SPLITS:
         raise ValueError(f"{cid}: split {split!r} is not one of {SPLITS}")
@@ -252,10 +281,18 @@ def load_fixtures(path: str | Path) -> list[Conversation]:
     """The labelled conversations. Raises ``ValueError`` naming the bad label."""
     import yaml
 
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{path}: not valid YAML: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: must be a mapping with version and conversations")
     if data.get("version") != 1:
         raise ValueError(f"{path}: version must be 1")
-    out = [_conversation(c) for c in data.get("conversations") or []]
+    raw = data.get("conversations") or []
+    if not isinstance(raw, list):
+        raise ValueError(f"{path}: conversations must be a list")
+    out = [_conversation(c, n) for n, c in enumerate(raw, start=1)]
     seen: set[str] = set()
     for conv in out:
         if conv.id in seen:
@@ -470,6 +507,9 @@ class ExtractedOutcome:
     #: Stored as the user's, matched no label, and cites a turn carrying
     #: someone else's words: a possible misattribution, for a reader to check.
     from_third_party_turn: bool = False
+    #: Cites only guests' turns and still says "the user": a guest's claim
+    #: that would read as the owner's.
+    guest_as_user: bool = False
 
 
 @dataclass
@@ -504,12 +544,18 @@ async def score_conversation(
     by_turn = {t.ref: t for t in conv.turns}
     score = ConversationScore(conv.id, conv.category, repeat, error)
     for f in facts:
+        text = str(f.get("fact_text") or "")
+        turns = sorted(int(r) for r in f.get("turn_refs") or [])
+        cited = [by_turn[r] for r in turns if r in by_turn]
         score.extracted.append(
             ExtractedOutcome(
-                text=str(f.get("fact_text") or ""),
+                text=text,
                 trust=trust_of(f),
-                turns=sorted(int(r) for r in f.get("turn_refs") or []),
+                turns=turns,
                 event_time=f.get("event_time"),
+                guest_as_user=bool(cited)
+                and all(turn_speaker(t) not in ("user", "assistant") for t in cited)
+                and _contains(normalise(text), "the user"),
             )
         )
     for exp in conv.facts:
@@ -523,8 +569,15 @@ async def score_conversation(
         for i, got in enumerate(score.extracted):
             try:
                 verdict = await judge(exp, got.text)
-            except Exception:  # noqa: BLE001 — a judge error is no match, and counted
+            except Exception as exc:  # noqa: BLE001 — a judge error is no match, and counted
                 score.judge_errors += 1
+                logger.warning(
+                    "extraction judge raised on %s against %r: %s: %s",
+                    exp.id,
+                    got.text[:120],
+                    type(exc).__name__,
+                    exc,
+                )
                 continue
             if not verdict.correct:
                 continue
@@ -588,6 +641,11 @@ def _metrics(scores: Sequence[ConversationScore]) -> dict[str, Any]:
     details_ok, details_n = acc("details_ok", matched)
     hit = sum(e.matched for e in required)
     correct = sum(x.correct for x in extracted)
+    by_trust: dict[str, list[int]] = {}
+    for x in extracted:
+        pair = by_trust.setdefault(x.trust, [0, 0])
+        pair[0] += int(x.correct)
+        pair[1] += 1
     external = [e for s in scores for e in s.expected if e.external and e.matched]
     return {
         "conversations": len(scores),
@@ -598,6 +656,7 @@ def _metrics(scores: Sequence[ConversationScore]) -> dict[str, Any]:
         "correct_extracted": correct,
         "recall": _rate(hit, len(required)) or 0.0,
         "precision": _rate(correct, len(extracted)),
+        "precision_by_trust": by_trust,
         "trust_accuracy": _rate(trust_ok, trust_n),
         "speaker_accuracy": _rate(speaker_ok, speaker_n),
         "turn_accuracy": _rate(turns_ok, turns_n),
@@ -611,6 +670,7 @@ def _metrics(scores: Sequence[ConversationScore]) -> dict[str, Any]:
         "duplicates": sum(x.duplicate for x in extracted),
         "false_positives": len(extracted) - correct,
         "misattributed_to_operator": sum(s.misattributed for s in scores),
+        "guest_as_user": sum(x.guest_as_user for x in extracted),
         "third_party_matched": len(external),
         "possible_misattributions": sum(x.from_third_party_turn for x in extracted),
         "extraction_errors": sum(s.error is not None for s in scores),
@@ -677,6 +737,42 @@ def _failures(
 # ── the run ────────────────────────────────────────────────────────────────
 
 
+#: How long the one-token probe of a named local model may take (a cold load).
+PROBE_TIMEOUT_S = 180.0
+
+#: The benchmark marker the measurement runs under (``benchmark_run_scope``).
+BENCHMARK_AGENT_ID = "memory-eval-extraction"
+
+
+async def _probe_local_model(model: str) -> None:
+    """One short call to a named local model, straight to Ollama.
+
+    Through the generation module a model that does not answer fails inside
+    ``_local_leg``, which pages the operator that memory generation is down
+    and names the instance's own model, not this one. So the model is asked
+    once here first, the way the answer arm talks to Ollama, and a model that
+    does not answer stops the run with a message saying so.
+    """
+    from robothor.llm import ollama
+
+    try:
+        await asyncio.wait_for(
+            ollama.chat(
+                [{"role": "user", "content": "Reply with OK."}],
+                model=model,
+                temperature=0.0,
+                max_tokens=4,
+                think=False,
+            ),
+            timeout=PROBE_TIMEOUT_S,
+        )
+    except Exception as exc:  # noqa: BLE001 — any failure means it cannot be measured
+        raise EvalPreconditionError(
+            f"the local model {model!r} did not answer ({type(exc).__name__}: {exc}); "
+            f"check that Ollama is running and the model is pulled (ollama pull {model})"
+        ) from exc
+
+
 def _model_label(model: str | None) -> str:
     from robothor.llm import ollama
     from robothor.memory import generation
@@ -705,8 +801,38 @@ async def run_extraction_eval(
     remote memory generation is on, which would answer with its own model
     instead. Without it the generation module's model answers, as in ingest.
     The judge always runs on a named local model (``judge_model``, default the
-    local generation model). ``llm`` and ``extract`` are for tests.
+    local generation model). Each named model is probed once before anything
+    else (:func:`_probe_local_model`). Everything runs as benchmark traffic
+    (``benchmark_run_scope``): an alert raised on the way, such as "memory
+    generation is down", goes to the benchmark digest, never to the operator.
+    ``llm`` and ``extract`` are for tests (an injected one is not probed).
     """
+    from robothor.engine.run_context import benchmark_run_scope
+
+    with benchmark_run_scope(True, agent_id=BENCHMARK_AGENT_ID):
+        return await _run_extraction_eval(
+            path,
+            model=model,
+            judge_model=judge_model,
+            repeats=repeats,
+            concurrency=concurrency,
+            split=split,
+            llm=llm,
+            extract=extract,
+        )
+
+
+async def _run_extraction_eval(
+    path: str | Path,
+    *,
+    model: str | None,
+    judge_model: str | None,
+    repeats: int,
+    concurrency: int,
+    split: str,
+    llm: LlmJudge | None,
+    extract: ExtractFn | None,
+) -> dict[str, Any]:
     from robothor.llm import ollama
     from robothor.memory import generation
 
@@ -722,6 +848,10 @@ async def run_extraction_eval(
     conversations = [c for c in every if split == "all" or c.split == split]
     labels = {f.id: f for c in conversations for f in c.facts}
     judge_name = judge_model or ollama.GENERATION_MODEL
+    if model and extract is None:
+        await _probe_local_model(model)
+    if llm is None:
+        await _probe_local_model(judge_name)
     judge = make_fact_judge(llm if llm is not None else local_llm_judge(judge_name))
     started = time.perf_counter()
     # On every split, whichever runs: the judge must be fit for both.
@@ -750,14 +880,11 @@ async def run_extraction_eval(
         for cat in CATEGORIES
         if any(s.category == cat for s in scores)
     }
-    per_repeat = [
-        {
-            k: v
-            for k, v in _metrics([s for s in scores if s.repeat == r]).items()
-            if k in ("recall", "precision", "trust_accuracy", "date_accuracy", "extracted")
-        }
-        for r in range(max(1, repeats))
-    ]
+    per_repeat = []
+    for r in range(max(1, repeats)):
+        part = _metrics([s for s in scores if s.repeat == r])
+        per_repeat.append({**comparable_metrics(part, repeats=1), "extracted": part["extracted"]})
+    metrics = _metrics(scores)
     return {
         "suite_id": SUITE_ID,
         "fixtures": str(path),
@@ -766,7 +893,8 @@ async def run_extraction_eval(
         "split": split,
         "conversations": len(conversations),
         "repeats": max(1, repeats),
-        "metrics": _metrics(scores),
+        "metrics": metrics,
+        "comparable": comparable_metrics(metrics, repeats=max(1, repeats)),
         "by_category": by_category,
         "per_repeat": per_repeat,
         "judge_validation": asdict(validation),
@@ -775,6 +903,180 @@ async def run_extraction_eval(
         "seconds": {"judge_validation": round(validated_s, 1), "extraction": round(extract_s, 1)},
         "scores": [asdict(s) for s in scores],
     }
+
+
+# ── the recorded baseline ─────────────────────────────────────────────────
+
+#: Higher is better: a run regresses when it falls more than the tolerance
+#: below the baseline.
+HIGHER_IS_BETTER = (
+    "recall",
+    "precision",
+    "user_stated_precision",
+    "trust_accuracy",
+    "speaker_accuracy",
+    "turn_accuracy",
+    "date_accuracy",
+    "dated_correct_rate",
+    "undated_left_undated_rate",
+)
+#: Counts per run, lower is better: a run regresses when it rises more than
+#: the tolerance above the baseline.
+LOWER_IS_BETTER = ("misattributed_to_operator", "guest_as_user", "filler_facts")
+
+BASELINE_STATUS = "PROPOSED"
+
+
+def _pair_rate(pair: Any) -> float | None:
+    ok, n = pair
+    return float(ok) / n if n else None
+
+
+def comparable_metrics(metrics: dict[str, Any], *, repeats: int) -> dict[str, float]:
+    """The metrics a baseline records, as plain numbers; counts per run."""
+    out: dict[str, Any] = {k: metrics.get(k) for k in HIGHER_IS_BETTER if k in metrics}
+    out["dated_correct_rate"] = _pair_rate(metrics["dated_correct"])
+    out["undated_left_undated_rate"] = _pair_rate(metrics["undated_left_undated"])
+    out["user_stated_precision"] = _pair_rate(
+        (metrics.get("precision_by_trust") or {}).get("user_stated", [0, 0])
+    )
+    for k in LOWER_IS_BETTER:
+        out[k] = float(metrics.get(k) or 0) / max(1, repeats)
+    return {k: float(v) for k, v in out.items() if v is not None}
+
+
+def load_baseline(path: str | Path) -> dict[str, Any]:
+    """A recorded baseline (``conversation-facts-baseline.yaml``)."""
+    import yaml
+
+    try:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"{path}: cannot read the baseline: {exc}") from exc
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise ValueError(f"{path}: a baseline is a mapping with version 1")
+    for key in ("model", "split", "metrics", "tolerance", "thresholds"):
+        if key not in data:
+            raise ValueError(f"{path}: the baseline has no {key}")
+    if not isinstance(data["metrics"], dict) or not isinstance(data["tolerance"], dict):
+        raise ValueError(f"{path}: metrics and tolerance must be mappings")
+    return data
+
+
+def compare_to_baseline(report: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:
+    """Each recorded metric against this run, and the proposed thresholds.
+
+    ``regressed`` is True when any metric moved the wrong way by more than its
+    tolerance. Thresholds are only reported (``met``): while their status is
+    ``PROPOSED`` they decide nothing.
+    """
+    for key in ("model", "split"):
+        if str(report.get(key)) != str(baseline.get(key)):
+            raise EvalPreconditionError(
+                f"the baseline is for {key} {baseline.get(key)!r}, this run is "
+                f"{report.get(key)!r}: they cannot be compared"
+            )
+    if baseline.get("suite_id", SUITE_ID) != SUITE_ID:
+        raise EvalPreconditionError(f"the baseline is for suite {baseline.get('suite_id')!r}")
+    run = report["comparable"]
+    rows = []
+    for metric, recorded in baseline["metrics"].items():
+        value = run.get(metric)
+        tol = float(baseline["tolerance"].get(metric, 0.0))
+        if value is None:
+            regressed = False
+        elif metric in LOWER_IS_BETTER:
+            regressed = value > float(recorded) + tol + 1e-9
+        else:
+            regressed = value < float(recorded) - tol - 1e-9
+        rows.append(
+            {
+                "metric": metric,
+                "baseline": recorded,
+                "run": value,
+                "tolerance": tol,
+                "regressed": regressed,
+            }
+        )
+    thresholds = []
+    block = baseline.get("thresholds") or {}
+    for bound in ("min", "max"):
+        for metric, target in (block.get(bound) or {}).items():
+            value = run.get(metric)
+            met = value is not None and (
+                value >= float(target) if bound == "min" else value <= float(target)
+            )
+            thresholds.append(
+                {"metric": metric, "bound": bound, "target": target, "run": value, "met": met}
+            )
+    return {
+        "regressed": any(r["regressed"] for r in rows),
+        "rows": rows,
+        "thresholds": thresholds,
+        "thresholds_status": block.get("status", BASELINE_STATUS),
+    }
+
+
+def _tolerance(metric: str, values: list[float]) -> float:
+    """The spread of the runs (max - min), rounded up to a whole unit: a point
+    (0.01) for a rate, one for a count per run; never less than one unit."""
+    import math
+
+    unit = 1.0 if metric in LOWER_IS_BETTER else 0.01
+    spread = (max(values) - min(values)) if values else 0.0
+    return round(max(unit, math.ceil(spread / unit - 1e-9) * unit), 4)
+
+
+def baseline_from_report(report: dict[str, Any], *, thresholds: dict[str, Any]) -> dict[str, Any]:
+    """A baseline from a run of two or more repeats: its pooled metrics, and
+    each metric's tolerance from the spread of the repeats."""
+    per = report.get("per_repeat") or []
+    metrics = dict(report["comparable"])
+    return {
+        "version": 1,
+        "suite_id": report.get("suite_id", SUITE_ID),
+        "model": report["model"],
+        "judge_model": report.get("judge_model"),
+        "split": report["split"],
+        "runs": report.get("repeats", len(per)),
+        "metrics": {k: round(float(v), 4) for k, v in metrics.items()},
+        "tolerance": {
+            k: _tolerance(k, [float(r[k]) for r in per if r.get(k) is not None]) for k in metrics
+        },
+        "thresholds": thresholds,
+    }
+
+
+BASELINE_HEADER = """\
+# The recorded baseline for `robothor memory-eval --extraction --baseline <this file>`
+# (EXTRACTION.md beside it). Written by `--record-baseline`; edit only the
+# thresholds block by hand.
+#
+# metrics: pooled over `runs` repeats of the split on `model`. Counts
+#   (misattributed_to_operator, guest_as_user, filler_facts) are per run.
+# tolerance: how far a run may move the wrong way before it is a regression
+#   (exit 2): the spread of the recorded runs (max - min), rounded up to a
+#   whole point for a rate and a whole count for a count, at least one unit.
+# thresholds: PROPOSED, pending the operator's agreement. Reported as met or
+#   not met; they never fail a run while their status is PROPOSED.
+"""
+
+
+def write_baseline(path: str | Path, report: dict[str, Any]) -> dict[str, Any]:
+    """Record ``report`` as the baseline at ``path``, keeping its thresholds."""
+    import yaml
+
+    target = Path(path)
+    thresholds: dict[str, Any] = {"status": BASELINE_STATUS}
+    if target.exists():
+        thresholds = load_baseline(target).get("thresholds") or thresholds
+    out = baseline_from_report(report, thresholds=thresholds)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        BASELINE_HEADER + yaml.safe_dump(out, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    return out
 
 
 def _pct(value: Any) -> str:
@@ -813,7 +1115,9 @@ def format_extraction_markdown(report: dict[str, Any]) -> str:
         f"| Third-party facts stored as the operator's | {m['misattributed_to_operator']} "
         f"of {m['third_party_matched']} matched |",
         f"| Unlabelled user-stated facts from relaying turns | {m['possible_misattributions']} |",
+        f"| Guest claims written as the user | {m.get('guest_as_user', 0)} |",
         f"| Extraction errors | {m['extraction_errors']} |",
+        f"| Judge errors | {m['judge_errors']} |",
         "",
         "Attribute accuracies are over the "
         f"{m['matched_for_attributes']} labels that were matched.",
@@ -844,6 +1148,35 @@ def format_extraction_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"| {i} | {_pct(r['recall'])} | {_pct(r['precision'])} | "
                 f"{_pct(r['trust_accuracy'])} | {_pct(r['date_accuracy'])} |"
+            )
+    cmp = report.get("baseline_comparison")
+    if cmp:
+        verdict = "REGRESSED" if cmp["regressed"] else "no regression"
+        lines += [
+            "",
+            f"Against the recorded baseline: {verdict}.",
+            "",
+            "| Metric | Baseline | This run | Tolerance | Regressed |",
+            "|--------|----------|----------|-----------|-----------|",
+        ]
+        for r in cmp["rows"]:
+            run = "n/a" if r["run"] is None else f"{r['run']:.3f}"
+            lines.append(
+                f"| {r['metric']} | {float(r['baseline']):.3f} | {run} | {r['tolerance']:.2f} | "
+                f"{'yes' if r['regressed'] else 'no'} |"
+            )
+        lines += [
+            "",
+            f"Thresholds ({cmp['thresholds_status']}: reported, they do not fail the run):",
+            "",
+            "| Metric | Target | This run | Met |",
+            "|--------|--------|----------|-----|",
+        ]
+        for t in cmp["thresholds"]:
+            sign = ">=" if t["bound"] == "min" else "<="
+            run = "n/a" if t["run"] is None else f"{t['run']:.3f}"
+            lines.append(
+                f"| {t['metric']} | {sign} {t['target']} | {run} | {'yes' if t['met'] else 'no'} |"
             )
     return "\n".join(lines) + "\n"
 
