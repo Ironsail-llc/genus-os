@@ -115,7 +115,7 @@ def _normalize_fact(r: dict[str, Any]) -> dict[str, Any]:
     # A row the graph leg found keeps its labels: who asserted it, the path of
     # entities that reached it, and which legs found it (the shared formatter,
     # ``recall.row_text``, labels a row only the graph found).
-    for key in ("origin", "graph_hops", "graph_path", "leg_ranks", "budget_tail"):
+    for key in ("origin", "graph_hops", "graph_path", "leg_ranks", "budget_tail", "judged_in"):
         if key in r:
             row[key] = r[key]
     return row

@@ -118,8 +118,9 @@ source ("leg") implements is in `robothor/memory/recall.py`.
    (`facts._last_in_head`), whatever its score: read first, it made the
    answer model abstain, and its fused rank is past what the context holds.
    Otherwise it is dropped and the result is exactly what it is without it. A segment the head already holds costs
-   nothing extra. On any reranker error, or with the reranker unavailable,
-   the judged segment is dropped and the fused order stands.
+   nothing extra. With the reranker unavailable, or every pair failing,
+   nothing is judged and the fused order stands exactly as without the rule:
+   the segment stays at its fused place.
 4. **Blend** — `relevance` (the rerank score, or `10 / (10 + fused rank)` when
    there is none — one 0..1 scale for every leg; cosine similarity is not used)
    + recency + importance + access count, with supersession demotion; then
@@ -206,7 +207,13 @@ exactly that room, ends with ` [truncated]` (the row carries
 `truncated: true`) and keeps its rank position. Every row the skipping kept
 stays whole, and at most one row is cut; with less room left it stays empty.
 (Skipping alone left room: a 2,100-character segment followed by
-2,000-character ones packed to 2,100 of 4,000 characters.) The top-ranked row
+2,000-character ones packed to 2,100 of 4,000 characters.) A segment judged
+in beside a head of facts (`judged_in`, see step 3) that does not fit whole is
+cut to fit at the point it is reached, when at least the minimum remains,
+instead of being skipped: skipped, the short facts after it took the room, and
+a segment judged relevant never reached the context (16 head facts of 150
+characters left 1,600; the fill used it). The eval packs it the same way, its
+minimum in tokens. The top-ranked row
 is never dropped: if it alone is over the cap it is cut to the cap, so a
 result is never empty because its best row was long. Then two conversation
 windows the context holds whole that are neighbours in one conversation are
