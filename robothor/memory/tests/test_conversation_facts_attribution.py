@@ -405,8 +405,9 @@ def test_an_event_time_on_the_day_it_was_said_with_no_date_cue_is_dropped(
 @pytest.mark.parametrize(
     ("text", "fact"),
     [
-        # A date cue in the turn, even one dating something else: unsure, so
-        # the model's date stays. Dropping is final; keeping can be corrected.
+        # A cue that dates something else does not make the day the turn was
+        # said the event's day: with the text never rewritten, dropping that
+        # event time loses nothing the turn's own time does not record.
         ("Our team grew from four to nine people this quarter.", "The user's team grew to nine."),
         (
             "We moved into the new flat on 2026-01-15 and the boiler has broken twice.",
@@ -414,9 +415,10 @@ def test_an_event_time_on_the_day_it_was_said_with_no_date_cue_is_dropped(
         ),
     ],
 )
-def test_a_turn_with_any_date_cue_keeps_the_models_date(text: str, fact: str) -> None:
+def test_a_same_day_date_is_dropped_whatever_other_cues_the_turn_has(text: str, fact: str) -> None:
     (out,) = _parse([_user(text)], _fact(fact, [1], event_time="2026-07-02", date_phrase=None))
-    assert out["event_time"] == "2026-07-02"
+    assert out["event_time"] is None
+    assert out["fact_text"] == fact
 
 
 def test_a_date_that_is_not_the_day_it_was_said_is_never_dropped_for_lack_of_cues() -> None:
@@ -430,25 +432,74 @@ def test_a_date_that_is_not_the_day_it_was_said_is_never_dropped_for_lack_of_cue
 @pytest.mark.parametrize(
     "text",
     [
-        "Last night I went to a jazz concert downtown.",
-        "We had a big dinner at night with the whole family.",
-        "I started a new yoga class in May.",
-        "Last May I ran my first marathon in the city.",
-        "The appointment is on Fri at the clinic.",
-        "We hosted Thanksgiving dinner for the whole family.",
-        "We threw a Halloween party at the flat.",
-        "We celebrated New Year with friends in the city.",
-        "I got a new bike for my birthday.",
-        "We went out for our anniversary dinner.",
-        "I booked a table for 7 May at the bistro.",
+        "I have my driving test at 3pm, wish me luck.",
+        "I just signed the lease on the new flat.",
+        "My flight leaves in an hour.",
+        "I'm seeing the cardiologist later.",
+        "This morning I signed the contract.",
+        "I finished the marathon today!",
+        "We're going out tonight.",
+        "I booked a table for 2 July at the bistro.",
     ],
 )
-def test_a_date_cue_keeps_the_models_date_on_the_day_it_was_said(text: str) -> None:
+def test_a_cue_naming_the_day_it_was_said_keeps_that_date(text: str) -> None:
     (out,) = _parse(
         [_user(text)],
         _fact("The user did a thing worth noting.", [1], event_time="2026-07-02", date_phrase=None),
     )
     assert out["event_time"] == "2026-07-02", text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Last night I went to a jazz concert downtown.",
+        "We hosted Thanksgiving dinner for the whole family.",
+        "I started a new yoga class in May.",
+        "The appointment is on Fri at the clinic.",
+        "I got a new bike for my birthday.",
+        "Yes.",
+    ],
+)
+def test_a_cue_dating_another_day_does_not_keep_a_same_day_date(text: str) -> None:
+    (out,) = _parse(
+        [_user(text)],
+        _fact("The user did a thing worth noting.", [1], event_time="2026-07-02", date_phrase=None),
+    )
+    assert out["event_time"] is None, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Ich habe heute meinen Job verloren",
+        "J'ai perdu mon travail ce matin",
+        "Hoy perdí el trabajo",
+    ],
+)
+def test_a_turn_in_another_language_keeps_a_same_day_date(text: str) -> None:
+    (out,) = _parse(
+        [_user(text)],
+        _fact("The user lost their job.", [1], event_time="2026-07-02", date_phrase=None),
+    )
+    assert out["event_time"] == "2026-07-02"
+
+
+@pytest.mark.parametrize(
+    ("text", "phrase", "model_said"),
+    [
+        ("Next month I'm starting a pottery class.", "Next month", "2026-07-20"),
+        ("I moved to Riverton last week.", "last week", "2026-06-27"),
+        ("A few weeks ago I started the guitar.", "A few weeks ago", "2026-06-10"),
+        ("This month has been busy, I changed jobs.", "This month", "2026-07-01"),
+    ],
+)
+def test_a_week_or_month_span_names_no_day(text: str, phrase: str, model_said: str) -> None:
+    (out,) = _parse(
+        [_user(text)],
+        _fact("The user did a thing worth noting.", [1], event_time=model_said, date_phrase=phrase),
+    )
+    assert out["event_time"] is None
 
 
 def test_last_night_keeps_the_models_date_but_is_not_counted() -> None:
