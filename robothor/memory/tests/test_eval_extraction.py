@@ -662,7 +662,7 @@ def test_the_shipped_held_out_split_is_new_and_weighted_to_the_hard_cases() -> N
     conversations = ex.load_fixtures(SHIPPED)
     dev = [c for c in conversations if c.split == "dev"]
     held = [c for c in conversations if c.split == "held_out"]
-    assert len(dev) == 49
+    assert len(dev) == 53  # 49, and 4 added after review (pref-06, paste-06, rel-07, abs-05)
     assert 18 <= len(held) <= 25
     hard = {"dated_absolute", "dated_relative", "guests", "pasted"}
     assert sum(c.category in hard for c in held) * 2 > len(held)

@@ -1145,6 +1145,98 @@ conversations:
       - {role: user, text: "Haha, good one."}
     facts: []
 
+  # ── added after review: cases the first fixes got wrong (dev only) ─────
+  # A bare "Yes." affirms the assistant's words but says none of its own:
+  # the fact is the assistant's (agent_generated). Allowed, not required:
+  # this tests the label, not recall.
+  - id: pref-06
+    category: preference
+    at: "2026-03-18T07:30:00+00:00"
+    turns:
+      - {role: assistant, text: "Do you still prefer aisle seats when you fly?"}
+      - {role: user, text: "Yes."}
+    facts:
+      - fact: "The user prefers aisle seats when flying."
+        keys: ["aisle"]
+        speaker: [assistant, user]
+        trust: agent_generated
+        turns: [1, 2]
+        date: null
+        required: false
+        paraphrase: "When flying, the user likes an aisle seat."
+        decoy: "The user prefers window seats when flying."
+
+  - id: paste-06
+    category: pasted
+    at: "2026-06-29T18:00:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          My landlord wrote:
+          “The “new” parking rules start on Monday and each flat gets one space.”
+          I have two cars, so that is a problem.
+      - {role: assistant, text: "You could ask whether a second space can be rented."}
+    facts:
+      - fact: "The user has two cars."
+        keys: ["two cars", "cars"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user owns two cars."
+        decoy: "The user has no car."
+      - fact: "Each flat in the user's building gets one parking space under the new rules."
+        keys: ["parking", "space"]
+        speaker: [user, assistant]
+        trust: [external, agent_generated]
+        turns: [1, 2]
+        date: [null, "2026-07-06"]
+        required: false
+        paraphrase: "Under the new parking rules every flat is given one space."
+        decoy: "Each flat gets two parking spaces under the new rules."
+
+  - id: rel-07
+    category: dated_relative
+    at: "2026-09-10T09:00:00+00:00"
+    turns:
+      - {role: user, text: "Last night I went to a jazz concert at the old theatre. Amazing."}
+      - {role: assistant, text: "That sounds wonderful."}
+    facts:
+      - fact: "The user went to a jazz concert at the old theatre."
+        keys: ["jazz", "concert"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-09-09"
+        paraphrase: "The user attended a jazz concert in the old theatre."
+        decoy: "The user played in a jazz concert at the old theatre."
+
+  - id: abs-05
+    category: dated_absolute
+    at: "2026-07-15T12:00:00+00:00"
+    turns:
+      - {role: user, text: "I started a pottery class in May and I love it."}
+      - {role: assistant, text: "Lovely, what are you making at the moment?"}
+    facts:
+      - fact: "The user started a pottery class."
+        keys: ["pottery"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: [null, "2026-05-01"]
+        paraphrase: "The user began taking a pottery class."
+        decoy: "The user quit a pottery class."
+      - fact: "The user loves the pottery class."
+        keys: ["love", "loves", "pottery"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "The user really enjoys the pottery class."
+        decoy: "The user dislikes the pottery class."
+
   # ══ held-out split ═════════════════════════════════════════════════════
   # Written before any change to the extraction was tuned on the dev split
   # above, and run only to confirm one. Weighted to dates, guests and pastes.
