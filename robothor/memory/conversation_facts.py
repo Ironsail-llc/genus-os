@@ -1387,6 +1387,20 @@ _DAY_WORD = re.compile(
 )
 
 
+#: Another time in the same sentence, or a correction: a weekday, a month, a
+#: day word, a count, a "last/next/this" span, an anchor ("from", "since",
+#: "until"), "or", or "- no," / "no,".
+_OTHER_TIME = re.compile(
+    r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur"
+    r"|thurs|fri|sat|sun|january|february|march|april|june|july|august|september|october"
+    r"|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|yesterday|today"
+    r"|tomorrow|tonight|ago|from|since|until|till|or)\b"
+    r"|\b(last|next|this)\s+(week|month|year|weekend|night|morning|afternoon|evening|time)\b"
+    r"|\b(in|on)\s+may\b|\bno\s*,|[-–—]\s*no\b|\b\d+\s+(days?|weeks?|months?|years?)\b",
+    re.IGNORECASE,
+)
+
+
 def _sentence_around(text: str, start: int) -> str:
     lo = max(text.rfind(c, 0, start) for c in ".!?\n")
     ends = [i for i in (text.find(c, start) for c in ".!?\n") if i != -1]
@@ -1410,7 +1424,14 @@ def _may_recount(turn: ConversationTurn, phrase: str) -> bool:
         return False
     if _WRITTEN_DATE.search(turn.text) or _SELF_CORRECTION.search(turn.text):
         return False
-    return _REPORTED.search(_sentence_around(turn.text, found.start())) is None
+    sentence = _sentence_around(turn.text, found.start())
+    if _REPORTED.search(sentence):
+        return False
+    # Only when the counted phrase is the one time its sentence names:
+    # "in 2 weeks from Monday", "On Monday ... two days ago", "yesterday, or
+    # was it Monday" all count from, or take back to, something else.
+    rest = re.sub(re.escape(phrase.strip()), " ", sentence, count=1, flags=re.IGNORECASE)
+    return _OTHER_TIME.search(rest) is None
 
 
 def _dated(
@@ -1570,7 +1591,8 @@ _NOT_ENGLISH = frozenset(
 #: is the turn's own day.
 _SAME_DAY = re.compile(
     r"\b(today|tonight|this\s+(morning|afternoon|evening)|just|earlier|later|soon|shortly"
-    r"|noon|midnight|o'?clock|right\s+now|an?\s+hour|hours?|minutes?)\b"
+    r"|noon|midnight|o'?clock|right\s+now|an?\s+hour|hours?|minutes?|lunch|lunchtime"
+    r"|bedtime)\b"
     r"|\b\d{1,2}(:\d{2})?\s*(am|pm)\b|\bat\s+\d",
     re.IGNORECASE,
 )
@@ -1618,11 +1640,33 @@ def _undated(model_time: str | None, cited: list[ConversationTurn]) -> bool:
 #: A phrase that is a season, a quarter, a year, a month or a week and nothing
 #: else, or a vague count ("a few weeks ago").
 _SPAN_ONLY = re.compile(
-    r"\s*((in|during|over|this|next|last|the|of|early|late|mid)\s+)*(the\s+)?"
+    r"\s*((in|during|over|this|next|last|the|of|early|late|mid)\s+)+(the\s+)?"
     r"(spring|summer|autumn|fall|winter|quarter|year|month|week|fortnight)\s*"
     r"|\s*(a\s+)?(few|couple(\s+of)?|several)\s+(days|weeks|months|years)(\s+ago)?\s*",
     re.IGNORECASE,
 )
+
+
+def _with_phrase(text: str, model_time: str, phrase: Any, cited: list[ConversationTurn]) -> str:
+    """``text`` with the model's ISO day for a season replaced by the owner's
+    own phrase ("moving on 2026-09-22" becomes "moving this fall"), only when
+    a cited owner turn says that phrase; otherwise unchanged."""
+    if not isinstance(phrase, str) or not phrase.strip():
+        return text
+    said = next(
+        (
+            m.group(0)
+            for t in cited
+            if t.role == "user" and t.author_is_owner
+            for m in [re.search(re.escape(phrase.strip()), t.text, re.IGNORECASE)]
+            if m is not None
+        ),
+        None,
+    )
+    if said is None:
+        return text
+    day = re.escape(model_time[:10])
+    return re.sub(rf"\b(on|by|in)?\s*{day}(T[\d:.+-]+)?\b", f"{said.lower()}", text, count=1)
 
 
 def _no_day(phrase: Any, cited: list[ConversationTurn]) -> bool:
@@ -1755,12 +1799,15 @@ def parse_conversation_response(
         # Only after the count had its chance: a miscount the phrase corrects
         # is a real date; one it does not, on a day nothing names, is not.
         # Only the event time changes; the fact text is never rewritten.
-        if (
-            model_time is not None
-            and not corrected
-            and (_undated(model_time, cited) or _no_day(item.get("date_phrase"), cited))
-        ):
-            model_time = event_time = None
+        if model_time is not None and not corrected:
+            phrase = item.get("date_phrase")
+            if _no_day(phrase, cited):
+                # The one rewrite of the fact text: the model's invented day
+                # becomes the owner's own phrase, when a cited owner turn says it.
+                text = _with_phrase(text, model_time, phrase, cited)
+                model_time = event_time = None
+            elif _undated(model_time, cited):
+                model_time = event_time = None
         guest_only = all(t.role == "user" and not t.author_is_owner for t in cited)
         last = max(cited, key=lambda t: t.ref)
         fact: dict[str, Any] = {
