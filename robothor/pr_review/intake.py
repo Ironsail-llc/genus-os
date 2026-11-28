@@ -96,6 +96,7 @@ __all__ = [
     "CHAT_SPACES_SOURCE",
     "MAX_ATTEMPTS",
     "Intake",
+    "chat_targets",
     "listed_chat_sources",
     "parse_chat_time",
     "parse_pr_ref",
@@ -196,6 +197,18 @@ def listed_chat_sources(cfg: ReviewerConfig) -> list[tuple[str, str]]:
         (space, _CHAT_SOURCE if n == 0 else f"chat:{space}")
         for n, space in enumerate(cfg.chat_spaces)
     ]
+
+
+def chat_targets(cfg: ReviewerConfig, discovered: list[str]) -> list[tuple[str, str, bool]]:
+    """``(space, cursor source, listed)`` for every watched space: the listed
+    spaces first, in order, then (with ``chat_all_spaces``) the ``discovered``
+    ones that are neither listed nor excluded, each on its own cursor."""
+    targets = [(space, source, True) for space, source in listed_chat_sources(cfg)]
+    if not cfg.chat_all_spaces:
+        return targets
+    skip = {space for space, _, _ in targets} | set(cfg.chat_exclude_spaces)
+    targets += [(space, f"chat:{space}", False) for space in discovered if space not in skip]
+    return targets
 
 
 def parse_space_cache(text: str) -> dict[str, Any] | None:
@@ -577,19 +590,10 @@ class Intake:
 
     # ── Google Chat ─────────────────────────────────────────────────
 
-    async def _chat_targets(self) -> list[tuple[str, str]]:
-        """Every space to poll, with its cursor source: the listed spaces
-        first, in order, then (with ``chat_all_spaces``) the discovered ones
-        that are neither listed nor excluded."""
-        targets = listed_chat_sources(self.cfg)
-        if not self.cfg.chat_all_spaces:
-            return targets
-        listed = {space for space, _ in targets}
-        excluded = set(self.cfg.chat_exclude_spaces)
-        for space in await self._discovered_spaces():
-            if space not in listed and space not in excluded:
-                targets.append((space, f"chat:{space}"))
-        return targets
+    async def _chat_targets(self) -> list[tuple[str, str, bool]]:
+        """Every space to poll: see :func:`chat_targets`."""
+        discovered = await self._discovered_spaces() if self.cfg.chat_all_spaces else []
+        return chat_targets(self.cfg, discovered)
 
     async def _discovered_spaces(self) -> list[str]:
         """The spaces the account is a member of: the cached list, listed
@@ -611,12 +615,13 @@ class Intake:
         self, previous: dict[str, Any] | None, found: list[dict[str, Any]]
     ) -> dict[str, Any]:
         spaces: list[dict[str, str]] = []
+        seen: set[str] = set()
         for item in found:
             name = str(item.get("name") or "")
-            if not name or item.get("spaceType", "SPACE") != "SPACE":
+            if not name or name in seen or item.get("spaceType", "SPACE") != "SPACE":
                 continue  # a direct message or a group chat is never watched
-            if name not in {s["name"] for s in spaces}:
-                spaces.append({"name": name, "displayName": str(item.get("displayName") or "")})
+            seen.add(name)
+            spaces.append({"name": name, "displayName": str(item.get("displayName") or "")})
         if previous is not None:
             # Newly joined, or rejoined after leaving: start at the lookback,
             # not at a cursor from before the account left.
@@ -641,14 +646,13 @@ class Intake:
             targets = await self._chat_targets()
         except Exception as exc:  # noqa: BLE001 - the listed spaces and dispatch still run
             self._error("chat spaces", exc)
-            targets = listed_chat_sources(self.cfg)
-        listed = set(self.cfg.chat_spaces)
-        for space, source in targets:
-            if space in listed:
+            targets = chat_targets(self.cfg, [])
+        for space, source, listed in targets:
+            if listed:
                 await self._poll_chat(space, source)
         if not self.cfg.chat_all_spaces:
             return
-        discovered = [t for t in targets if t[0] not in listed]
+        discovered = [(space, source) for space, source, listed in targets if not listed]
         resume = await self.store.get_cursor(self.tenant_id, _CHAT_RESUME_SOURCE)
         names = [space for space, _ in discovered]
         if resume in names:

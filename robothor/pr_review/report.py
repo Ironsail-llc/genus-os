@@ -46,7 +46,7 @@ from robothor.pr_review.intake import (
     CHAT_SPACES_SOURCE,
     MAX_ATTEMPTS,
     NO_CHANGES_REPLY,
-    listed_chat_sources,
+    chat_targets,
     parse_pr_ref,
     parse_space_cache,
 )
@@ -508,23 +508,14 @@ async def _chat_coverage(
     with the time of the newest message its cursor has reached."""
     cache = parse_space_cache(await store.get_cursor(tenant_id, CHAT_SPACES_SOURCE))
     names = {s["name"]: s["displayName"] for s in (cache or {}).get("spaces") or []}
-    targets = [(space, source, "listed") for space, source in listed_chat_sources(cfg)]
-    if cfg.chat_all_spaces:
-        listed = {space for space, _, _ in targets}
-        excluded = set(cfg.chat_exclude_spaces)
-        targets += [
-            (space, f"chat:{space}", "discovered")
-            for space in names
-            if space not in listed and space not in excluded
-        ]
     spaces = [
         {
             "name": space,
             "display_name": names.get(space, ""),
-            "origin": origin,
+            "origin": "listed" if listed else "discovered",
             "last_message_at": await store.get_cursor(tenant_id, source) or None,
         }
-        for space, source, origin in targets
+        for space, source, listed in chat_targets(cfg, list(names))
     ]
     at = cache["at"] if cache else None
     alerts: list[str] = []
