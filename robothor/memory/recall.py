@@ -168,9 +168,40 @@ def pack_within(
     return [item for _, item in kept]
 
 
-def row_chars(row: dict[str, Any]) -> int:
-    """Characters of a recall row's text, as the context counts them."""
-    return len(row.get("fact_text") or row.get("insight_text") or row.get("text") or "")
+def row_chars(row: Mapping[str, Any]) -> int:
+    """Characters of a recall row's text, as the context counts them: with the
+    day a conversation row was said (:func:`said_label`)."""
+    text = row.get("fact_text") or row.get("insight_text") or row.get("text") or ""
+    return len(said_label(row)) + len(text)
+
+
+def _day(value: Any) -> str | None:
+    """``YYYY-MM-DD`` of a datetime or an ISO 8601 string; None otherwise."""
+    if value is None:
+        return None
+    if hasattr(value, "strftime"):
+        return str(value.strftime("%Y-%m-%d"))
+    text = str(value)
+    return text[:10] if len(text) >= 10 and text[4] == "-" and text[7] == "-" else None
+
+
+def said_label(row: Mapping[str, Any]) -> str:
+    """``(said 2024-08-12) `` for a conversation row, the day or days it was
+    said; empty for every other row.
+
+    Conversation only: two windows of one subject said on different days
+    then show which is the later. Fact rows are not dated here: a date on
+    fact rows made the answer model prefer the latest-dated row, whatever it
+    was about.
+    """
+    if row.get("kind") != "segment":
+        return ""
+    first, last = _day(row.get("started_at")), _day(row.get("ended_at"))
+    if first is None:
+        return ""
+    if last is None or last == first:
+        return f"(said {first}) "
+    return f"(said {first} to {last}) "
 
 
 def truncate_text(text: str, limit: int) -> str:
@@ -186,11 +217,13 @@ def truncate_text(text: str, limit: int) -> str:
 
 
 def truncate_row(row: dict[str, Any], limit: int) -> dict[str, Any]:
-    """A copy of ``row`` whose text is cut to ``limit`` characters, marked."""
+    """A copy of ``row`` cut to ``limit`` characters as the context counts
+    them (:func:`row_chars`, the said-day label included), marked."""
     out = dict(row)
+    room = max(0, limit - len(said_label(row)))
     for key in ("fact_text", "insight_text", "text"):
         if out.get(key):
-            out[key] = truncate_text(str(out[key]), limit)
+            out[key] = truncate_text(str(out[key]), room)
             break
     out["truncated"] = True
     return out
@@ -344,6 +377,7 @@ def row_text(row: Mapping[str, Any]) -> str:
     reader. Any row another leg also found keeps its plain text.
     """
     text = str(row.get("fact_text") or row.get("insight_text") or row.get("text") or "")
+    text = said_label(row) + text
     path = [str(n) for n in (row.get("graph_path") or []) if n]
     if path and graph_only(row):
         return f"Related via {' → '.join(path)}: {text}"

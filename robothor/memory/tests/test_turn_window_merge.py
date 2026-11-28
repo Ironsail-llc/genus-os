@@ -151,6 +151,10 @@ def test_packing_never_joins_two_exchanges_past_the_cap() -> None:
     from robothor.memory.recall import pack_rows, row_chars
 
     rows = _rows([("user", "a?"), ("assistant", "A."), ("user", "b?"), ("assistant", "B.")])
+    # Undated rows: dated ones joined share one said-day label, which saves
+    # more than the line break adds.
+    for r in rows:
+        r.update(started_at=None, ended_at=None)
     cap = sum(row_chars(r) for r in rows)
 
     packed = pack_rows(rows, cap)

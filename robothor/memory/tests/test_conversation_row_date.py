@@ -63,7 +63,8 @@ def test_a_fact_row_carries_no_date() -> None:
 
 
 def test_packing_counts_the_date_so_the_cap_holds() -> None:
-    rows = [_window("x" * 900, id=i, conversation_seq=i * 2) for i in range(6)]
+    # Four fit undated (3,960 of 4,000); dated, only three do.
+    rows = [_window("x" * 990, id=i, conversation_seq=i * 2) for i in range(6)]
 
     packed = recall.within_context_cap(rows)
 

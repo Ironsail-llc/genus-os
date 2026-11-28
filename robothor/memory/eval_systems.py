@@ -322,7 +322,8 @@ def _fact_candidates(
         if row.get("kind") == "segment":
             turn = _window_item_id(row, world_handle)
             if turn:
-                cands.append((turn, "turn", str(row.get("fact_text", ""))))
+                # As the model reads it in production: with the day it was said.
+                cands.append((turn, "turn", row_text(row)))
             continue
         fid = world_handle.fact_id(row.get("id", -1))
         if fid is None:
@@ -364,14 +365,14 @@ def recall_context(
     seq: list[dict[str, Any]] = []
     for item in items:
         window = windows.get(item.id) if item.kind == "turn" else None
-        if window is not None and item.text == str(window.get("fact_text", "")):
+        if window is not None and item.text == row_text(window):
             seq.append({**window, "_item": item})
         else:
             seq.append({"kind": "context", "id": item.id, "_item": item})
     out: list[ContextItem] = []
     for joined in merge_neighbours(seq):
         item = joined["_item"]
-        text = str(joined.get("fact_text", item.text))
+        text = row_text(joined) if "window_ids" in joined else item.text
         if text != item.text:
             item = ContextItem(item.id, item.kind, text, estimate_tokens(text), item.rank)
         out.append(item)
