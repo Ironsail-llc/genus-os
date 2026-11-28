@@ -95,6 +95,15 @@ def _operator(cur: Any, tenant: str) -> str:
     return person
 
 
+def _person(cur: Any, first_name: str, tenant: str = A) -> str:
+    cur.execute(
+        "INSERT INTO crm_people (tenant_id, first_name, last_name) "
+        "VALUES (%s, %s, 'Example') RETURNING id",
+        (tenant, first_name),
+    )
+    return str(cur.fetchone()["id"])
+
+
 def _session(cur: Any, tenant: str, key: str, person_id: str | None = None) -> int:
     cur.execute(
         "INSERT INTO chat_sessions (tenant_id, session_key, channel, person_id) "
