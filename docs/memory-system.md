@@ -116,10 +116,14 @@ source ("leg") implements is in `robothor/memory/recall.py`.
    score alone, whichever leg found them. A question about a subject that
    many extracted facts name fills the scored head with facts both fact legs
    found, and the segment that holds the answer fuses below it. So when the
-   head holds no segment at all, the best one that adds evidence (the first
-   conversation row of the fused list whose words, less the pool's framing
-   words, are not all in the head's rows) is scored as one more pair
-   (`facts._segment_to_judge`). Framing words are those in at least a
+   head holds no segment at all, the first `facts.JUDGED_ROWS` (3)
+   conversation rows that add evidence (rows of the fused list whose words,
+   less the pool's framing words, are not all in the head's rows) are scored
+   as more pairs (`facts._segments_to_judge`): a window is one exchange, and
+   look-alike conversations (another company's note of the same shape)
+   rank beside the right one, so the first window past the head was often
+   the wrong one. Each judged relevant takes one of the head's last places,
+   best score first. Framing words are those in at least a
    quarter of the pool's conversation rows (`facts.FRAMING_SHARE`): role
    labels and acknowledgements, found from the pool itself. A one-line
    exchange that only restates a head fact is skipped: judged in, it took a
@@ -145,9 +149,16 @@ source ("leg") implements is in `robothor/memory/recall.py`.
    and dropping only the contained row across kinds, were both measured and
    rejected: the duplicates they kept pushed the conversation evidence for
    point-in-time and multi-hop questions out of the context (held-out
-   point_in_time 31 to 26 and 25 of 40). The cost is the `update` shape: a
-   fact that still states an old value is inside the newer segment that
-   changes it, and when the fact ranks first the segment is dropped.
+   point_in_time 31 to 26 and 25 of 40). Which of the pair survives: the
+   higher-ranked one, except between a fact and a conversation row, where
+   the fact survives in the better place (`facts._survivor`), the curated
+   form, which a one-line window restating it and scoring a little higher
+   used to remove. The conversation row survives instead when it is newer
+   than the fact (the day it was said against the day the fact was
+   recorded) and holds words the fact lacks: the `update` shape, an old
+   value restated beside a new one, where the fact is the older value. With
+   a date missing, the fact survives. The budget fill's tail keeps the
+   earlier rule: a tail row never replaces a head row.
 5. **Reserved places** — a leg named in `RESERVED_PLACES` (`facts.py`) keeps
    reserved rows whenever it returned anything, chosen by its own score:
    `graph` 2, `entity_expansion` 1. A related-but-not-similar fact is exactly
