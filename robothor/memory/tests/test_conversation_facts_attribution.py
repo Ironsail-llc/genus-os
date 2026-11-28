@@ -1,0 +1,374 @@
+"""Conversation facts: who a fact belongs to, and when it happened.
+
+Each case here is a defect the extraction measurement found on a real local
+model (``docs/benchmarks/memory/EXTRACTION.md``), reduced to the model's answer
+given as JSON. No database and no model.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from robothor.memory.conversation_facts import (
+    ConversationTurn,
+    parse_conversation_response,
+    relayed_spans,
+)
+from robothor.memory.relative_dates import same_statement
+
+THU = datetime(2026, 7, 2, 10, 15, tzinfo=UTC)  # a Thursday
+
+
+def _fact(text: str, turns: list[int], speaker: str = "user", **kw: Any) -> dict[str, Any]:
+    return {
+        "fact_text": text,
+        "category": "personal",
+        "kind": kw.get("kind", "event"),
+        "confidence": 0.9,
+        "event_time": kw.get("event_time"),
+        "date_phrase": kw.get("date_phrase"),
+        "quote": kw.get("quote"),
+        "about_user": kw.get("about_user", True),
+        "speaker": speaker,
+        "turns": turns,
+        "mentions": [],
+        "relations": [],
+    }
+
+
+def _parse(window: list[ConversationTurn], *facts: dict[str, Any]) -> list[dict[str, Any]]:
+    return parse_conversation_response(json.dumps({"facts": list(facts)}), window)
+
+
+def _user(text: str, at: datetime = THU, ref: int = 1) -> ConversationTurn:
+    return ConversationTurn(ref=ref, role="user", text=text, at=at)
+
+
+# ═══ a quote that keeps its full stop is still one statement ═════════════
+
+
+@pytest.mark.parametrize("quote", ["Last Tuesday I had my wisdom tooth out.", "had my tooth out!"])
+def test_a_quote_ending_in_its_own_punctuation_is_one_statement(quote: str) -> None:
+    text = "Last Tuesday I had my wisdom tooth out. Can I eat solid food yet?"
+    q = quote if "wisdom" in quote else "I had my wisdom tooth out."
+    assert same_statement(text, q, "Last Tuesday") is True
+
+
+def test_two_sentences_are_still_two_statements() -> None:
+    text = "I met Sam on Tuesday. Yesterday I met Bob."
+    assert same_statement(text, "I met Sam on Tuesday.", "Yesterday") is False
+
+
+def test_a_miscounted_last_weekday_is_corrected_when_the_quote_keeps_its_full_stop() -> None:
+    (fact,) = _parse(
+        [_user("Last Tuesday I had my wisdom tooth out. Can I eat solid food yet?")],
+        _fact(
+            "The user had a wisdom tooth removed.",
+            [1],
+            event_time="2026-07-02",
+            date_phrase="Last Tuesday",
+            quote="Last Tuesday I had my wisdom tooth out.",
+        ),
+    )
+    assert fact["event_time"] == "2026-06-30"
+
+
+# ═══ an exact count is corrected however far off the model was ═══════════
+
+
+@pytest.mark.parametrize(
+    ("text", "at", "phrase", "model_said", "expected"),
+    [
+        (
+            "Two weeks ago I ran my first half marathon.",
+            datetime(2026, 6, 11, 9, 0, tzinfo=UTC),
+            "Two weeks ago",
+            "2026-06-07",
+            "2026-05-28",
+        ),
+        (
+            "I'm flying to Kyoto in three weeks for a conference.",
+            datetime(2026, 9, 17, 16, 0, tzinfo=UTC),
+            "in three weeks",
+            "2026-09-24",
+            "2026-10-08",
+        ),
+    ],
+)
+def test_a_counted_phrase_in_the_facts_own_statement_sets_the_day(
+    text: str, at: datetime, phrase: str, model_said: str, expected: str
+) -> None:
+    (fact,) = _parse(
+        [_user(text, at)],
+        _fact("The user did it.", [1], event_time=model_said, date_phrase=phrase, quote=text),
+    )
+    assert fact["event_time"] == expected
+
+
+def test_without_the_facts_own_words_a_far_date_is_still_left_alone() -> None:
+    (fact,) = _parse(
+        [_user("Two weeks ago I ran my first half marathon.", datetime(2026, 6, 11, tzinfo=UTC))],
+        _fact("The user ran a half marathon.", [1], event_time="2026-06-07", date_phrase="Two weeks ago"),
+    )
+    assert fact["event_time"] == "2026-06-07"
+
+
+def test_a_last_weekday_a_week_out_is_still_the_speakers_to_mean() -> None:
+    text = "Last Tuesday I had my wisdom tooth out."
+    (fact,) = _parse(
+        [_user(text)],
+        _fact(
+            "The user had a tooth out.",
+            [1],
+            event_time="2026-06-23",
+            date_phrase="Last Tuesday",
+            quote=text,
+        ),
+    )
+    assert fact["event_time"] == "2026-06-23"
+
+
+# ═══ a date the turn gives no words for is not kept ══════════════════════
+
+
+@pytest.mark.parametrize("phrase", [None, "", "I finally bought a standing desk"])
+def test_an_event_time_with_no_date_words_behind_it_is_dropped(phrase: str | None) -> None:
+    text = "I finally bought a standing desk for my home office."
+    (fact,) = _parse(
+        [_user(text)],
+        _fact(
+            "The user bought a standing desk on 2026-07-02.",
+            [1],
+            event_time="2026-07-02",
+            date_phrase=phrase,
+            quote=text,
+        ),
+    )
+    assert fact["event_time"] is None
+    assert "2026-07-02" not in fact["fact_text"]
+    assert fact["fact_text"].startswith("The user bought a standing desk")
+
+
+@pytest.mark.parametrize(
+    ("text", "phrase", "model_said"),
+    [
+        ("I renewed my driving licence on March 3rd.", "on March 3rd", "2026-03-03"),
+        ("We moved into the new flat on 2026-01-15.", "on 2026-01-15", "2026-01-15"),
+        ("I switched to an electric car last month.", "last month", "2026-06-01"),
+        ("I bought a road bike yesterday.", "yesterday", "2026-07-01"),
+        ("My sister's wedding is on 14 June.", "on 14 June", "2026-06-14"),
+        ("I'm moving in September.", "in September", "2026-09-01"),
+    ],
+)
+def test_an_event_time_from_date_words_in_the_turn_is_kept(
+    text: str, phrase: str, model_said: str
+) -> None:
+    (fact,) = _parse(
+        [_user(text)], _fact("The user did it.", [1], event_time=model_said, date_phrase=phrase)
+    )
+    assert fact["event_time"] == model_said
+
+
+def test_a_date_the_turn_writes_out_is_kept_whatever_the_phrase() -> None:
+    (fact,) = _parse(
+        [_user("My passport expires on September 30, 2027.")],
+        _fact("The user's passport expires.", [1], event_time="2027-09-30", date_phrase=None),
+    )
+    assert fact["event_time"] == "2027-09-30"
+
+
+# ═══ a guest's claim is never written as the user's ══════════════════════
+
+
+def _guest(text: str, name: str | None = "Dana") -> ConversationTurn:
+    return ConversationTurn(
+        ref=2, role="user", text=text, at=THU, speaker=name, author_is_owner=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ("The user is vegan.", "Dana is vegan."),
+        ("The user's favourite food is pasta.", "Dana's favourite food is pasta."),
+        (
+            "the user sold their motorbike on 2026-07-01.",
+            "Dana sold their motorbike on 2026-07-01.",
+        ),
+    ],
+)
+def test_a_fact_from_a_guests_turn_names_the_guest(written: str, expected: str) -> None:
+    window = [_user("Hi, I'm here with a friend."), _guest("I'm vegan, no dairy please.")]
+    (fact,) = _parse(window, _fact(written, [2]))
+    assert fact["fact_text"] == expected
+    assert fact["speaker_role"] == "external"
+    assert fact["about_user"] is False
+
+
+def test_a_guest_fact_that_still_names_the_user_is_dropped() -> None:
+    window = [_user("Hi."), _guest("I'm Carol, Alice's colleague.", "Carol")]
+    facts = _parse(window, _fact("The user is Carol, the user's colleague.", [2]))
+    assert facts == []
+
+
+def test_an_unnamed_guests_fact_written_as_the_users_is_dropped() -> None:
+    window = [_user("Hi."), _guest("I'm vegan.", None)]
+    assert _parse(window, _fact("The user is vegan.", [2])) == []
+
+
+def test_the_owners_fact_beside_a_guests_turn_is_left_alone() -> None:
+    window = [_user("I'm not vegan myself."), _guest("I'm vegan.")]
+    (fact,) = _parse(window, _fact("The user is not vegan.", [1]))
+    assert fact["fact_text"] == "The user is not vegan." and fact["speaker_role"] == "user"
+
+
+def test_a_fact_citing_the_owner_and_a_guest_is_not_rewritten() -> None:
+    window = [_user("We both love jazz."), _guest("Yes, we do.")]
+    (fact,) = _parse(window, _fact("The user and Dana love jazz.", [1, 2]))
+    assert fact["fact_text"] == "The user and Dana love jazz."
+    assert fact["speaker_role"] == "external"
+
+
+# ═══ the prompt's own example is not a fact ══════════════════════════════
+
+
+def test_the_prompts_example_fact_is_dropped_when_the_turns_do_not_say_it() -> None:
+    window = [_user("I play the cello in a community orchestra.")]
+    assert _parse(window, _fact("The user prefers dark roast coffee.", [1])) == []
+
+
+def test_the_prompts_example_fact_is_kept_when_the_user_said_it() -> None:
+    window = [_user("I really prefer dark roast coffee.")]
+    (fact,) = _parse(window, _fact("The user prefers dark roast coffee.", [1]))
+    assert fact["speaker_role"] == "user"
+
+
+# ═══ a quotation, and where a relayed span ends ══════════════════════════
+
+MANAGER = (
+    'My manager sent me this: "Your annual review has moved to 3 December, and the '
+    'team offsite is cancelled."\nShould I prepare slides?'
+)
+
+
+def test_a_long_quotation_is_someone_elses_words() -> None:
+    (fact,) = _parse(
+        [_user(MANAGER)],
+        _fact(
+            "The user's annual review has moved to 3 December.",
+            [1],
+            quote="Your annual review has moved to 3 December",
+        ),
+    )
+    assert fact["speaker_role"] == "external"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Translate this text from my landlord please:\n"Tenant must vacate premises by 31 '
+        'August for renovation works."',
+        "He texted “we are moving to Lakeside next spring with the kids” this morning.",
+    ],
+)
+def test_any_quotation_of_six_words_or_more_is_relayed(text: str) -> None:
+    assert relayed_spans(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'I watched "The Day After Tomorrow" last night.',
+        'I told him "no way" and left.',
+        "I'm vegan and I don't eat honey.",
+    ],
+)
+def test_a_short_quotation_is_still_the_users_own_words(text: str) -> None:
+    assert relayed_spans(text) == []
+
+
+def test_the_users_own_words_after_a_quoted_block_stay_theirs() -> None:
+    text = (
+        "My neighbour wrote:\n> I'm selling my lawnmower for 80.\n"
+        "I already have a mower, but I'm tempted."
+    )
+    facts = _parse(
+        [_user(text)],
+        _fact("The user already has a lawnmower.", [1], quote="I already have a mower"),
+        _fact(
+            "The neighbour is selling a lawnmower for 80.",
+            [1],
+            about_user=False,
+            quote="I'm selling my lawnmower for 80.",
+        ),
+    )
+    assert [f["speaker_role"] for f in facts] == ["user", "external"]
+
+
+def test_the_users_own_words_after_a_closed_quotation_stay_theirs() -> None:
+    text = (
+        'My brother wrote: "We bought a house in Lakeside, moving in next spring!"\nI am so happy.'
+    )
+    (fact,) = _parse([_user(text)], _fact("The user is happy.", [1], quote="I am so happy"))
+    assert fact["speaker_role"] == "user"
+
+
+def test_plain_text_after_a_lead_in_still_runs_to_the_end_of_the_turn() -> None:
+    text = "My wife wrote:\nplease buy milk\nI'm out of coffee too"
+    (fact,) = _parse(
+        [_user(text)], _fact("The user is out of coffee.", [1], quote="I'm out of coffee")
+    )
+    assert fact["speaker_role"] == "external"
+
+
+# ═══ an answer to the assistant's question is the user's own ═════════════
+
+
+def _asked() -> list[ConversationTurn]:
+    return [
+        ConversationTurn(
+            ref=1, role="assistant", text="Mornings or evenings for workouts?", at=THU
+        ),
+        _user("Mornings, definitely. I'm useless after 6pm.", ref=2),
+    ]
+
+
+def test_a_user_fact_quoting_the_users_turn_is_user_stated_with_the_question_cited() -> None:
+    (fact,) = _parse(
+        _asked(),
+        _fact("The user prefers morning workouts.", [1, 2], quote="Mornings, definitely"),
+    )
+    assert fact["speaker_role"] == "user"
+    assert fact["turn_refs"] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("speaker", "quote"),
+    [
+        ("user", "Mornings or evenings for workouts?"),  # the words are the assistant's
+        ("user", None),  # no words to show it
+        ("user", "something nobody said"),
+        ("assistant", "Mornings, definitely"),  # the model says it is the assistant's
+    ],
+)
+def test_otherwise_a_cited_assistant_turn_still_makes_it_the_assistants(
+    speaker: str, quote: str | None
+) -> None:
+    (fact,) = _parse(_asked(), _fact("The user prefers mornings.", [1, 2], speaker, quote=quote))
+    assert fact["speaker_role"] == "assistant"
+
+
+def test_a_quote_inside_a_relayed_span_is_never_promoted() -> None:
+    window = [
+        ConversationTurn(ref=1, role="assistant", text="What did your landlord say?", at=THU),
+        _user("He wrote:\n> You must leave by 31 August.", ref=2),
+    ]
+    (fact,) = _parse(
+        window,
+        _fact("The user must leave by 31 August.", [1, 2], quote="You must leave by 31 August."),
+    )
+    assert fact["speaker_role"] == "external"
