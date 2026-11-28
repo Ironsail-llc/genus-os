@@ -85,6 +85,13 @@ MOVED_TABLES: dict[str, str] = {
     "workflow_approvals": f"run_id IN {_WF_RUNS}",
     "chat_sessions": "id IN (SELECT id FROM _mw_sessions)",
     "chat_approval_receipts": f"session_key IN {_SESSION_KEYS}",
+    # A segment's windows are verbatim copies of the same turns. Before their
+    # segments: their (segment_id, tenant_id) foreign key is checked at
+    # commit, by when both have moved.
+    "memory_segment_windows": (
+        "segment_id IN (SELECT id FROM memory_segments "
+        "WHERE chat_session_id IN (SELECT id FROM _mw_sessions))"
+    ),
     # A conversation segment is a verbatim copy of a moved session's turns;
     # leaving it behind would leave that conversation readable in the source.
     "memory_segments": "chat_session_id IN (SELECT id FROM _mw_sessions)",

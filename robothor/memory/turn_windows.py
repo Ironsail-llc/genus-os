@@ -15,7 +15,7 @@ scored is the text the agent reads.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from robothor.memory.segments import _ROLE_LABELS, Turn, _cut, _line
 
@@ -168,3 +168,93 @@ def turn_windows(turns: Sequence[Turn]) -> list[Window]:
     """
     kept = [t for t in turns if t.role in _ROLE_LABELS and t.text and t.text.strip()]
     return [w for exchange in _exchanges(kept) for w in _exchange_windows(exchange)]
+
+
+# ── Storage ─────────────────────────────────────────────────────────────────
+
+#: A window's segment: the one holding its exchange's first turn (the last
+#: segment starting at or before it; part 0 of a long turn split in parts).
+_INSERT_WINDOW = """
+    INSERT INTO memory_segment_windows (
+        tenant_id, segment_id, conversation_seq, exchange_ref, exchange_part,
+        start_ref, end_ref, start_char, end_char, prefix_chars, speakers,
+        started_at, ended_at, text, embedding
+    )
+    SELECT s.tenant_id, s.id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector
+    FROM memory_segments s
+    WHERE s.tenant_id = %s AND s.source_kind = 'conversation' AND s.source_ref = %s
+      AND s.start_ref <= %s
+    ORDER BY s.start_ref DESC, s.part ASC
+    LIMIT 1
+"""
+
+_OF_CONVERSATION = """
+    memory_segments s
+    WHERE w.segment_id = s.id AND s.tenant_id = w.tenant_id
+      AND s.tenant_id = %s AND s.source_kind = 'conversation' AND s.source_ref = %s
+"""
+
+
+def write_windows(
+    cur: Any,
+    tenant_id: str,
+    session_key: str,
+    exchange_start: int | None,
+    windows: Sequence[Window],
+    vectors: Sequence[Sequence[float] | None],
+) -> int:
+    """Replace a conversation's windows from ``exchange_start`` on (None: all).
+
+    Runs on the caller's cursor, inside its transaction and under its
+    per-conversation lock (``segments._write_segments``, the backfill).
+    The windows before ``exchange_start`` keep their positions; the new ones
+    take the positions after them, in order. A window with no segment at or
+    before its exchange (a turn no segment covers) is not stored. Returns the
+    windows stored.
+    """
+    if exchange_start is None:
+        cur.execute(
+            f"DELETE FROM memory_segment_windows w USING {_OF_CONVERSATION}",  # noqa: S608
+            (tenant_id, session_key),
+        )
+    else:
+        cur.execute(
+            f"DELETE FROM memory_segment_windows w USING {_OF_CONVERSATION} "  # noqa: S608
+            "AND w.exchange_ref >= %s",
+            (tenant_id, session_key, exchange_start),
+        )
+    cur.execute(
+        "SELECT COALESCE(MAX(w.conversation_seq) + 1, 0) FROM memory_segment_windows w "
+        "JOIN memory_segments s ON s.id = w.segment_id AND s.tenant_id = w.tenant_id "
+        "WHERE s.tenant_id = %s AND s.source_kind = 'conversation' AND s.source_ref = %s",
+        (tenant_id, session_key),
+    )
+    row = cur.fetchone()
+    seq = int(row[0] if not isinstance(row, dict) else next(iter(row.values())))
+    stored = 0
+    for w, vec in zip(windows, vectors, strict=True):
+        cur.execute(
+            _INSERT_WINDOW,
+            (
+                seq,
+                w.exchange_ref,
+                w.exchange_part,
+                w.start_ref,
+                w.end_ref,
+                w.start_char,
+                w.end_char,
+                w.prefix_chars,
+                list(w.speakers),
+                w.started_at,
+                w.ended_at,
+                w.text,
+                list(vec) if vec is not None else None,
+                tenant_id,
+                session_key,
+                w.exchange_ref,
+            ),
+        )
+        if cur.rowcount:
+            seq += 1
+            stored += 1
+    return stored

@@ -191,7 +191,7 @@ async def test_a_window_cannot_carry_another_tenant_than_its_segment(pg) -> None
         cur.execute(
             "INSERT INTO memory_segment_windows (tenant_id, segment_id, conversation_seq, "
             "exchange_ref, exchange_part, start_ref, end_ref, start_char, end_char, speakers, "
-            "text) VALUES (%s, %s, 99, 1, 0, 1, 1, 0, 1, ARRAY['user'], 'x')",
+            "text) VALUES (%s, %s, 99, 999999, 0, 1, 1, 0, 1, ARRAY['user'], 'x')",
             (B, seg_id),
         )
         with pytest.raises(psycopg2.errors.ForeignKeyViolation):
