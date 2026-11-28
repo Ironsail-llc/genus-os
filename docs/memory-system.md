@@ -1251,25 +1251,53 @@ the turn numbers it comes from, a `kind` (preference, possession, plan, state,
 event, recommendation, other), an `event_time`, the `date_phrase` it was
 taken from, and the `quote` of the turn the fact is drawn from.
 
-**Trust.** Decided from the turns a fact cites, never from the model alone:
+**Trust.** Decided from the words of the turns, never by the model
+(`_trust` in `robothor/memory/conversation_facts.py`). The owner's own text
+is what the owner's turns say with every relayed span (below) removed; a turn
+that follows one ending with a lead-in ("Here's the email I got:") is relayed
+as a whole. Every other body of words in the window and its context is
+another source: an assistant turn, a guest's turn, a relayed span. A fact is
+`user_stated` only when:
 
-| The fact cites | Origin |
-|---|---|
-| only user turns of the window, written by the owner, the model says the user said it, and the fact is carried by the owner's words | `user_stated` |
-| an assistant turn beside the owner's own turn, when, besides the above, the fact's quote is the owner's whole words in that turn, has two content words or more, carries a word of the fact, and is in no cited assistant turn (an answer in the user's own words to the assistant's question) | `user_stated` |
-| any assistant turn, any context turn, or any number that points nowhere, otherwise; or any fact carried by the assistant's words | `agent_generated` |
-| a user turn written by someone other than the owner, or one relaying someone else's words | `external` |
-| no turn of the window at all | dropped |
+- the model says the user said it, every number it cites is a turn of the
+  window, no cited user turn is a guest's, and its quote is not inside a span;
+- at least half of its content words are in the own text of the owner turns
+  it cites. Content words are Unicode words in any script, stemmed; Han and
+  kana are read in character pairs. Function words, "the user", greetings
+  and acknowledgements ("ok", "yes", "да", "好的") are not content words, nor
+  are the ISO dates and times the model writes. A fact with no content words
+  is never `user_stated`;
+- that share is greater than any other source's. A source counts the fact's
+  words that the cited own text lacks, plus those it said first or in a turn
+  the fact cites; a relayed span counts all of them. A tie is not the user's;
+- the owner's sentence that carries the fact best is negated exactly when the
+  fact is ("No, I don't have diabetes" never carries "has diabetes"). A reply
+  particle opening the sentence ("No, I stopped that in spring") is not a
+  negation.
 
-A fact is carried by the owner's words when more of its content words are
-said by a cited owner turn than are said only by an assistant turn; a tie is
-the assistant's. A "Yes." to "Do you live in Lakeside?" affirms the
-assistant's words but says none of its own, so "The user lives in Lakeside"
-is `agent_generated`, and so is "The user has high cholesterol" after "Ok,
-thanks". "No, I stopped that in spring and count calories" to "Still on the
-keto diet?" stays `user_stated`: the user's words carry it, borrowing only
-what "that" refers to. Function words, "the user" and acknowledgements ("ok",
-"yes", "thanks") are not content words, and words are compared by stem.
+Otherwise the fact takes the lowest label the evidence points to. It is
+`external` when a cited turn is a guest's, its quote lies in a span, a cited
+owner turn relays someone else's words, or another person's words carry it at
+least as well as the assistant's. Otherwise it is `agent_generated`.
+
+| What the owner wrote | Fact | Origin |
+|---|---|---|
+| "I really prefer dark roast coffee" | prefers dark roast coffee | `user_stated` |
+| "Yes." to "Do you live in Lakeside?" | lives in Lakeside | `agent_generated` |
+| "Ok, thanks" after "you probably have diabetes" | has diabetes | `agent_generated` |
+| "Ok, thanks" after a guest's "I'm vegan" | is vegan | `external` |
+| "What should I reply?" below a pasted email | anything from the email | `external` |
+
+So the model's speaker, quote and citations can only ever lower trust. A
+quote, citation or speaker cannot make a fact `user_stated` when the owner's
+words do not carry it.
+
+The cost is that some genuine statements fall to a lower label. An answer that
+only repeats the question's word ("Mornings, definitely" to "Mornings or
+evenings?") is a tie. A fact paraphrased in other words ("purchased a
+bicycle" for "bought a road bike") is carried by none of the owner's words.
+A fact written in English from a conversation in another language is carried
+by none either.
 
 Who wrote a user turn is taken from what the turn records, never assumed.
 Telegram stores each turn's sender id (`sender_telegram_id`) and webchat the
@@ -1287,53 +1315,74 @@ One that still says "the user" anywhere else, or whose guest has no name, is
 dropped, since it would read as the owner's. The prompt's own example fact
 ("The user prefers dark roast coffee") is dropped unless a cited turn says it.
 
-A fact is external, too, when its quote lies inside a span relaying someone
-else's words: a quoted line (`>`), a quotation in double quotes of six words
-or more, a block of two or more email header lines (From:, To:, Cc:,
-Subject:, Sent:, Date:), a forwarded or original-message separator, or what
-follows a line introducing a paste ("here's an email I got:", "my wife
-wrote:", not "I said:"). After such a line the span is the `>` block that
-follows, or the quotation that follows when it closes with a mark that ends
-its line or the turn, so the user's own lines after it stay theirs; an inner
-mark (a nested “new”, 27" as inches) does not close it. Otherwise it runs to
-the end of the turn. A quotation without a lead-in runs from a line's first
-opening mark to its last closing mark. In a turn that has such a span, a
-fact is external whenever its quote is missing, is not in the turn, overlaps a
-span at all (a quote straddling its edge included), or occurs more than once
-with any occurrence touching a span. The user's
-own words beside the span stay theirs; a code fence is not a marker. Not
-caught: a paste with no marker, and a model citing a user turn for a claim that
-turn does not make.
+**Relayed spans** (`relayed_spans`) mark someone else's words inside an
+owner turn, and fail closed:
 
-**Dates.** The computed date only corrects the model's: when the model returned
-a date and the phrase it dated from, and that phrase, read in its own clause of
-a cited turn and counted from that turn's local day, names exactly one day
-(`robothor/memory/relative_dates.py`). An exact count (yesterday, today,
-tomorrow, N days or weeks ago, in N days or weeks) sets the day however far
-off the model was, when the fact's own quoted words are in the same statement
-as the phrase. A last <weekday> corrects only a date within three days of the
-model's: a week apart is a different reading (a speaker correcting themselves,
-"last Tuesday" meant as the week before) and is left alone. A quote's own
-leading and trailing punctuation does not end its statement early.
+- a `>` line, even with invisible spaces, a full-width `＞` or `&gt;` before
+  it. The line after it is not part of the span: "> question" followed by the
+  owner's answer is how replies are written;
+- a quotation in any common mark: double, single, guillemets, „“, 「」 or
+  backticks. It counts at six words or more, or at any length after a
+  reporting verb ("Bob texted \"..."). A double-marked one runs from the
+  turn's first mark to its last; an unclosed one runs to the end;
+- a fenced code block;
+- from a `From:` header to the end: plain, bold, or as `Von:`, `De:` and the
+  like. Two other header lines also mark the rest of the turn;
+- from a forwarded or original-message line, a rule of eight or more `_`,
+  `-`, `=` or `*`, or a `Fwd:` line, to the end;
+- after a lead-in, to the end of the turn. A lead-in is "here's an email I
+  got", with or without a colon, "my wife wrote:", "Bob texted me:", "She told
+  me:", or a mail reply's "On ... Bob wrote:". It may be inline. "I said:"
+  and "Like I said:" are not lead-ins. Where a paste stops cannot be told,
+  so the owner's own sentence after one is `external` too.
 
-The model's event time is dropped, and taken out of the fact text, only when
-it is the day a cited turn was said and no cited turn has any date cue at all
-("I'm now a product manager", said on 3 June, did not happen on 3 June), or
-when its phrase is only a season, a quarter or a year ("in spring", "next
-year"). Dropping is final, so any cue keeps it: a month (May after "in",
-"last" and the like, or beside a number), a weekday or its short form, a night
-or a time of day, a span, a season, a holiday or occasion (Thanksgiving, New
-Year, a birthday), a written date or year. It never fills an empty
-event time, never replaces a date the cited turn writes out itself
-(2026-11-22, November 22), never uses a phrase from another statement than
-the fact's own quoted words (statements end at sentence punctuation, a comma,
-"and" or "but"), and never rewrites a stated date in the fact text. "Last
-<weekday>" is the most recent such day before the turn's. Named:
-yesterday, today, tomorrow, the day before or after, N days or weeks ago, last
-<weekday>, and "in N days or weeks" only when the clause points forward ("I'm
-flying in two weeks", "due in 3 weeks", "in 2 days' time"). Not named: vague
-spans, "next/this <weekday>", durations ("finished it in two days"), quotations
-and titles.
+Not caught, and so read as the owner's own words:
+
+- a paste with no marker at all (a signature like "-- Bob" is not one);
+- a line continuing a `>` quote without its own `>`;
+- a forward the channel split into several messages after the first;
+- a quotation shorter than six words with no reporting verb.
+
+The scan reads each line once, and reads at most 240 characters of a line
+for a lead-in or a header.
+
+**Dates.** The computed date only corrects the model's, and only with high
+confidence (`robothor/memory/relative_dates.py`). The model must have
+returned a date and the phrase it dated from. That phrase, read in its own
+clause of a cited turn and counted from that turn's local day, must name
+exactly one day. It is never recounted when it:
+
+- lies in a relayed span;
+- sits in reported speech ("my landlord told me he sold it yesterday");
+- is in a turn that writes another date out, or that takes a date back
+  ("yesterday, sorry, I mean Monday");
+- is a word like "tonight" or "yesterday" said before 05:00.
+
+An exact count corrects the model by up to 31 days, when the fact's own
+quoted words are in the same statement as the phrase. Exact counts are
+yesterday, today, tomorrow, N days or weeks ago, and in N days or weeks. A
+"last <weekday>" corrects only a date within three days: a week apart is a
+different reading. A corrected date-time keeps its time. A date a cited turn
+writes out itself always stands.
+
+The model's event time is dropped in two cases, and the fact text is never
+changed:
+
+- when it is only the day a cited turn was said, the turn reads as English,
+  and no cited turn has any date or time cue at all ("I'm now a product
+  manager", said on 3 June, did not happen on 3 June). Cues are a month, a
+  weekday, a night or a time of day, "just", "later", an hour, a span, a
+  season, a holiday or occasion, or a written date or year;
+- when its phrase is only a season, a quarter or a year ("in spring", "next
+  year"), and no cited turn writes a date out.
+
+"New Year's Eve" and "the end of the quarter" name a day, so they keep it.
+Anything unsure keeps the model's date: a date wrongly kept can be
+corrected, one wrongly dropped is gone. "Last <weekday>" is the most recent
+such day before the turn's. Named: yesterday, today, tomorrow, the day before
+or after, N days or weeks ago, last <weekday>, and "in N days or weeks" only
+when the clause points forward. Not named: vague spans, "next/this
+<weekday>", durations ("finished it in two days"), quotations and titles.
 
 **Who it belongs to.** A conversation's facts take its own scope (see
 [Write path](#write-path)). A fact the owner said about themselves is anchored
