@@ -1267,13 +1267,26 @@ another source: an assistant turn, a guest's turn, a relayed span. A fact is
   and acknowledgements ("ok", "yes", "да", "好的") are not content words, nor
   are the ISO dates and times the model writes. A fact with no content words
   is never `user_stated`;
-- that share is greater than any other source's. A source counts the fact's
-  words that the cited own text lacks, plus those it said first or in a turn
-  the fact cites; a relayed span counts all of them. A tie is not the user's;
-- the owner's sentence that carries the fact best is negated exactly when the
-  fact is ("No, I don't have diabetes" never carries "has diabetes"). A reply
-  particle opening the sentence ("No, I stopped that in spring") is not a
-  negation.
+- that share is greater than any other source's. Every source counts all
+  the fact words it says. The one exception is an uncited assistant turn that
+  only repeats what the owner said first and adds no fact word of its own: it
+  is an echo. Guests and relayed spans are never echoes. A tie is not the
+  user's;
+- no fact word is said by a guest or a relayed span, anywhere in the window
+  or its context, while missing from the cited own text. "I am moving to
+  Berlin" beside a pasted "I am quitting my job" never makes "moving and
+  quitting" the operator's;
+- every number, name and rare word of the fact is somewhere in the owner's
+  own text. "Warfarin" for "I take vitamins" disqualifies, and so does "Rex"
+  for "my dog";
+- the owner's clause that carries the fact best asserts it. It is not a
+  question ("Do I have diabetes?") and not someone else's account ("Bob says",
+  "my doctor thinks", "according to"). It is not a wish, doubt or condition
+  ("I wish", "if I had") unless the fact hedges too. It is negated exactly
+  when the fact is. Negation includes "stopped", "no longer", "used to",
+  "hardly", and "not" in German, French, Spanish, Russian and Chinese. A reply
+  particle opening it ("No, I stopped that in spring") is not a negation.
+  Clauses split at commas and "but".
 
 Otherwise the fact takes the lowest label the evidence points to. It is
 `external` when a cited turn is a guest's, its quote lies in a span, a cited
@@ -1330,18 +1343,41 @@ owner turn, and fail closed:
   like. Two other header lines also mark the rest of the turn;
 - from a forwarded or original-message line, a rule of eight or more `_`,
   `-`, `=` or `*`, or a `Fwd:` line, to the end;
-- after a lead-in, to the end of the turn. A lead-in is "here's an email I
-  got", with or without a colon, "my wife wrote:", "Bob texted me:", "She told
-  me:", or a mail reply's "On ... Bob wrote:". It may be inline. "I said:"
-  and "Like I said:" are not lead-ins. Where a paste stops cannot be told,
-  so the owner's own sentence after one is `external` too.
+- after a lead-in, to the end of the turn. A lead-in is one of:
+  - "here's an email I got", with or without a colon;
+  - a reporting verb and a colon ("my wife wrote:", "Bob texted me:", "she
+    said:", "She goes:"), whoever the line starts with;
+  - a mail reply's "On ... Bob wrote:";
+  - "Email from Bob:", "Bob's email:", "HR sent me this:", "Got this from
+    HR:";
+  - a request about it ("Summarise this:", "What do you think of this?");
+  - "See below:", "FYI:", "Quote:";
+  - a transcript's speaker label ("Bob:", "[10:32] Bob:"), but not labels
+    people put before their own words ("Update:", "Note:").
 
-Not caught, and so read as the owner's own words:
+  "I said:" and "Like I said:" are not lead-ins. Where a paste stops cannot
+  be told, so the owner's own sentence after one is `external` too;
+- a turn that ends with a lead-in closed by a colon or a dash relays the
+  owner's next turn. A message within ten seconds of one that ended inside
+  relayed text relays as well: a paste the channel split.
+
+Not caught, and so read as the owner's own words when the words otherwise
+qualify:
 
 - a paste with no marker at all (a signature like "-- Bob" is not one);
+- a lead-in without a colon ("From Bob", "My wife just texted", "Check out
+  this review", "the letter says"), or one that has fallen out of the
+  window's context;
 - a line continuing a `>` quote without its own `>`;
-- a forward the channel split into several messages after the first;
-- a quotation shorter than six words with no reporting verb.
+- a quotation shorter than six words with no reporting verb;
+- a forward split into messages more than ten seconds apart;
+- a double negation ("I can't say I don't like Berlin"), sarcasm, and a
+  vague reply that echoes the assistant's summary ("moving, leaving... who
+  knows").
+
+A model check that the owner's words assert the fact was tried and not
+shipped: on the local model it did not pass its validation (see
+EXTRACTION.md).
 
 The scan reads each line once, and reads at most 240 characters of a line
 for a lead-in or a header.
@@ -1350,39 +1386,42 @@ for a lead-in or a header.
 confidence (`robothor/memory/relative_dates.py`). The model must have
 returned a date and the phrase it dated from. That phrase, read in its own
 clause of a cited turn and counted from that turn's local day, must name
-exactly one day. It is never recounted when it:
+exactly one day. The phrase must also be the only time its sentence names:
+"in 2 weeks from Monday", "On Monday ... two days ago" and "yesterday, or was
+it Monday" all leave the model's date. It is never recounted when it:
 
 - lies in a relayed span;
-- sits in reported speech ("my landlord told me he sold it yesterday");
+- sits in reported speech;
 - is in a turn that writes another date out, or that takes a date back
-  ("yesterday, sorry, I mean Monday");
-- is a word like "tonight" or "yesterday" said before 05:00.
+  ("sorry, I mean");
+- is a word like "tonight" said before 05:00.
 
 An exact count corrects the model by up to 31 days, when the fact's own
-quoted words are in the same statement as the phrase. Exact counts are
-yesterday, today, tomorrow, N days or weeks ago, and in N days or weeks. A
-"last <weekday>" corrects only a date within three days: a week apart is a
-different reading. A corrected date-time keeps its time. A date a cited turn
-writes out itself always stands.
+quoted words are in the same statement. A "last <weekday>" corrects only a
+date within three days. A corrected date-time keeps its time. A date a cited
+turn writes out itself always stands.
 
-The model's event time is dropped in two cases, and the fact text is never
-changed:
+The model's event time is dropped in two cases:
 
-- when it is only the day a cited turn was said, the turn reads as English,
-  and no cited turn has any date or time cue at all ("I'm now a product
-  manager", said on 3 June, did not happen on 3 June). Cues are a month, a
-  weekday, a night or a time of day, "just", "later", an hour, a span, a
-  season, a holiday or occasion, or a written date or year;
-- when its phrase is only a season, a quarter or a year ("in spring", "next
-  year"), and no cited turn writes a date out.
+- **It is only the day a cited turn was said, and no cited turn names that
+  day.** Naming it means a word putting the event on it ("today", "this
+  morning", "at 3pm", "just", "later", "lunchtime"), the date written out, or
+  a count to it. A cue dating another day ("last night", "in May") does not
+  keep it. A turn that does not read as English keeps it: one with a letter
+  outside ASCII, or a common function word of another language.
+- **Its phrase is a season, a quarter, a year, a month or a week with a word
+  before it, or a vague count.** Examples: "in spring", "next month", "a few
+  weeks ago". The drop is skipped when a cited turn writes a date out. "A bad
+  fall" and "New Year's Eve" are not spans.
 
-"New Year's Eve" and "the end of the quarter" name a day, so they keep it.
-Anything unsure keeps the model's date: a date wrongly kept can be
-corrected, one wrongly dropped is gone. "Last <weekday>" is the most recent
-such day before the turn's. Named: yesterday, today, tomorrow, the day before
-or after, N days or weeks ago, last <weekday>, and "in N days or weeks" only
+The fact text is never changed, with one exception: when a season's date is
+dropped, the model's invented day in the text becomes the owner's own phrase
+("moving on 2026-09-22" becomes "moving this fall"), and only when a cited
+owner turn says that phrase. "Last <weekday>" is the most recent such day
+before the turn's. Named: yesterday, today, tomorrow, the day before or
+after, N days or weeks ago, last <weekday>, and "in N days or weeks" only
 when the clause points forward. Not named: vague spans, "next/this
-<weekday>", durations ("finished it in two days"), quotations and titles.
+<weekday>", durations, quotations and titles.
 
 **Who it belongs to.** A conversation's facts take its own scope (see
 [Write path](#write-path)). A fact the owner said about themselves is anchored
