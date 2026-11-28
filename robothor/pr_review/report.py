@@ -15,6 +15,9 @@ Read-only. It answers from the review rows (``pr_reviews``), the review tasks
   over an hour), a failure out of retries, and the age of the oldest queued
   request. ``alerts`` says each in one line and is empty when all is well —
   what a heartbeat reports on.
+* **coverage.chat** — the watched Chat spaces (listed, then discovered with
+  ``chat_all_spaces``), each with the newest message time its cursor reached;
+  an alert when discovery has not refreshed for :data:`DISCOVERY_STALE`.
 * **pr** — one pull request's state and its review history.
 * **paired** (only with ``peer_logins``) — for each head reviewed in the
   window (newest :data:`MAX_PAIRED_HEADS`), each peer's verdict at that
@@ -38,7 +41,15 @@ import statistics
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from robothor.pr_review.intake import ASK_REPLY, MAX_ATTEMPTS, NO_CHANGES_REPLY, parse_pr_ref
+from robothor.pr_review.intake import (
+    ASK_REPLY,
+    CHAT_SPACES_SOURCE,
+    MAX_ATTEMPTS,
+    NO_CHANGES_REPLY,
+    listed_chat_sources,
+    parse_pr_ref,
+    parse_space_cache,
+)
 from robothor.pr_review.store import ACTIVE_STATUSES, FINAL_STATUSES
 
 if TYPE_CHECKING:
@@ -52,6 +63,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_WINDOW",
+    "DISCOVERY_STALE",
     "MATCH_LINES",
     "MAX_PAIRED_HEADS",
     "MAX_STATE_CHECKS",
@@ -68,6 +80,9 @@ DEFAULT_WINDOW = timedelta(hours=24)
 STUCK_AFTER = timedelta(hours=1)
 #: The oldest queued request waiting longer than this is worth a word.
 QUEUE_ALERT = timedelta(minutes=30)
+#: With every space watched, a space list older than this means newly joined
+#: spaces are not being picked up (the intake refreshes it every 10 minutes).
+DISCOVERY_STALE = timedelta(minutes=30)
 #: GitHub look-ups of dropped-request candidates per report.
 MAX_STATE_CHECKS = 20
 _VERDICT_RE = re.compile(r"^(APPROVE|REQUEST_CHANGES|COMMENT):\s")
@@ -486,6 +501,51 @@ def _one_pr(rows: list[PrReviewRow], tasks: list[dict[str, Any]], pr: str) -> di
     }
 
 
+async def _chat_coverage(
+    cfg: ReviewerConfig, store: PrReviewStore, tenant_id: str, now: datetime
+) -> tuple[dict[str, Any], list[str]]:
+    """Which Chat spaces are watched: listed ones, then discovered ones, each
+    with the time of the newest message its cursor has reached."""
+    cache = parse_space_cache(await store.get_cursor(tenant_id, CHAT_SPACES_SOURCE))
+    names = {s["name"]: s["displayName"] for s in (cache or {}).get("spaces") or []}
+    targets = [(space, source, "listed") for space, source in listed_chat_sources(cfg)]
+    if cfg.chat_all_spaces:
+        listed = {space for space, _, _ in targets}
+        excluded = set(cfg.chat_exclude_spaces)
+        targets += [
+            (space, f"chat:{space}", "discovered")
+            for space in names
+            if space not in listed and space not in excluded
+        ]
+    spaces = [
+        {
+            "name": space,
+            "display_name": names.get(space, ""),
+            "origin": origin,
+            "last_message_at": await store.get_cursor(tenant_id, source) or None,
+        }
+        for space, source, origin in targets
+    ]
+    at = cache["at"] if cache else None
+    alerts: list[str] = []
+    if cfg.chat_all_spaces:
+        if at is None:
+            alerts.append("Chat space discovery has not completed yet")
+        elif now - at > DISCOVERY_STALE:
+            alerts.append(
+                f"Chat space discovery has not refreshed for {_minutes(now - at):.0f} min"
+            )
+    return (
+        {
+            "mode": "all" if cfg.chat_all_spaces else "listed",
+            "discovered_at": at.isoformat() if at else None,
+            "excluded": list(cfg.chat_exclude_spaces),
+            "spaces": spaces,
+        },
+        alerts,
+    )
+
+
 async def status_report(
     cfg: ReviewerConfig,
     store: PrReviewStore,
@@ -536,7 +596,11 @@ async def status_report(
         paired, paired_alerts = await _paired(cfg, rows, reviewed_at, github, now)
         alerts += paired_alerts
 
+    chat, chat_alerts = await _chat_coverage(cfg, store, tenant_id, now)
+    alerts += chat_alerts
+
     report: dict[str, Any] = {
+        "coverage": {"chat": chat},
         "now": {
             "in_flight": in_flight,
             "queued": queued,

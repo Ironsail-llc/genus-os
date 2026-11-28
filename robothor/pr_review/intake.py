@@ -30,6 +30,17 @@ anywhere in here; every decision is a rule.
    handled once; one that raises is recorded with its error and skipped —
    never retried forever.
 
+   The spaces are the listed ones (``chat_space``), and with
+   ``chat_all_spaces`` every named space the account is a member of (not
+   direct messages or group chats, and not ``chat_exclude_spaces``). The
+   account's spaces are listed at most every :data:`CHAT_DISCOVERY_TTL` and
+   cached in the ``chat-spaces`` cursor; a failed listing uses the cache. A
+   space that appears in a fresh listing starts at the lookback. Listed
+   spaces are always polled first and keep their cursors; discovered spaces
+   are polled until :data:`CHAT_PHASE_BUDGET_S` is spent and the rest start
+   the next tick. A discovered space never takes over a pull request already
+   answered in another space's thread.
+
 **Dispatch.** Each pending trigger becomes at most ONE CRM task for the pull
 request's current head, deduplicated by repo+number+sha, up to
 ``max_concurrent`` open review tasks. :func:`decide_review` decides full,
@@ -50,8 +61,10 @@ on the same head after ``retry_cooldown_minutes``, at most
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
@@ -77,7 +90,17 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["MAX_ATTEMPTS", "Intake", "parse_chat_time", "parse_pr_ref"]
+__all__ = [
+    "CHAT_DISCOVERY_TTL",
+    "CHAT_PHASE_BUDGET_S",
+    "CHAT_SPACES_SOURCE",
+    "MAX_ATTEMPTS",
+    "Intake",
+    "listed_chat_sources",
+    "parse_chat_time",
+    "parse_pr_ref",
+    "parse_space_cache",
+]
 
 #: Strongest first. A weaker trigger never replaces a stronger pending one.
 _TRIGGER_RANK = {"initial": 4, "rereview": 3, "new_head": 2, "retry": 2, "": 0}
@@ -97,6 +120,17 @@ _DRAFT_NOTE = "draft: waiting until it is ready for review"
 #: clocks are not; per-message dedupe makes the overlap free.
 _CURSOR_OVERLAP = timedelta(seconds=60)
 _CHAT_SOURCE = "chat"
+#: The cursor row holding the discovered spaces, as JSON:
+#: ``{"at": <iso8601>, "spaces": [{"name", "displayName"}]}``.
+CHAT_SPACES_SOURCE = "chat-spaces"
+#: The cursor row naming the discovered space the next tick starts from, when
+#: the last one ran out of time before polling them all.
+_CHAT_RESUME_SOURCE = "chat-spaces-next"
+#: How long the discovered space list is used before it is listed again.
+CHAT_DISCOVERY_TTL = timedelta(minutes=10)
+#: Seconds the Chat half of one intake may spend. Listed spaces are always
+#: polled; discovered spaces past the budget wait for the next tick.
+CHAT_PHASE_BUDGET_S = 90.0
 _ERROR_MAX = 500
 #: Thread replies, in the wording of the review bot teams already know.
 NO_CHANGES_REPLY = "No changes?"
@@ -152,6 +186,44 @@ def parse_chat_time(value: str) -> datetime | None:
 
 def _format_chat_time(value: datetime) -> str:
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def listed_chat_sources(cfg: ReviewerConfig) -> list[tuple[str, str]]:
+    """The listed spaces in order, each with its cursor source. The first
+    keeps the cursor it always had (``chat``), so adding a space never
+    replays the existing one."""
+    return [
+        (space, _CHAT_SOURCE if n == 0 else f"chat:{space}")
+        for n, space in enumerate(cfg.chat_spaces)
+    ]
+
+
+def parse_space_cache(text: str) -> dict[str, Any] | None:
+    """The discovered-space cache as ``{"at": datetime | None, "spaces": [...]}``,
+    or None when there is none (or it cannot be read)."""
+    try:
+        data = json.loads(text) if text else None
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    spaces = [
+        {"name": str(s["name"]), "displayName": str(s.get("displayName") or "")}
+        for s in data.get("spaces") or []
+        if isinstance(s, dict) and s.get("name")
+    ]
+    try:
+        at: datetime | None = datetime.fromisoformat(str(data.get("at") or ""))
+    except ValueError:
+        at = None
+    if at is not None and at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    return {"at": at, "spaces": spaces}
+
+
+def _thread_space(row: PrReviewRow) -> str:
+    """The space a row's Chat thread is in."""
+    return row.chat_space or row.chat_thread.split("/threads/", 1)[0]
 
 
 def trigger_is_retry(row: PrReviewRow) -> bool:
@@ -215,8 +287,11 @@ class Intake:
         now: datetime | None = None,
         depth_policy: DepthPolicy | None = None,
         job_state: JobStateLookup | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.job_state = job_state
+        #: Seconds, for the Chat time budget only (``time.monotonic``).
+        self.clock = clock or time.monotonic
         self.cfg = cfg
         self.store = store
         self.tenant_id = tenant_id
@@ -229,6 +304,7 @@ class Intake:
             "discovered": 0,
             "chat_messages": 0,
             "chat_errors": 0,
+            "chat_spaces_deferred": 0,
             "triggers": 0,
             "tasks_created": 0,
             "deferred": 0,
@@ -292,10 +368,7 @@ class Intake:
                 elif self.github is not None:
                     await self._poll_github()
                 if self.chat is not None:
-                    for n, space in enumerate(self.cfg.chat_spaces):
-                        # The first space keeps the cursor it always had, so
-                        # adding a space never replays the existing one.
-                        await self._poll_chat(space, _CHAT_SOURCE if n == 0 else f"chat:{space}")
+                    await self._poll_chat_spaces()
                 if self.github is not None and self.now.minute % 10 < 2:
                     await self._poll_replies()
             await self._expire_stale()
@@ -504,6 +577,94 @@ class Intake:
 
     # ── Google Chat ─────────────────────────────────────────────────
 
+    async def _chat_targets(self) -> list[tuple[str, str]]:
+        """Every space to poll, with its cursor source: the listed spaces
+        first, in order, then (with ``chat_all_spaces``) the discovered ones
+        that are neither listed nor excluded."""
+        targets = listed_chat_sources(self.cfg)
+        if not self.cfg.chat_all_spaces:
+            return targets
+        listed = {space for space, _ in targets}
+        excluded = set(self.cfg.chat_exclude_spaces)
+        for space in await self._discovered_spaces():
+            if space not in listed and space not in excluded:
+                targets.append((space, f"chat:{space}"))
+        return targets
+
+    async def _discovered_spaces(self) -> list[str]:
+        """The spaces the account is a member of: the cached list, listed
+        again when older than :data:`CHAT_DISCOVERY_TTL`. A failed listing is
+        recorded and the cache (or nothing) is used."""
+        assert self.chat is not None
+        cache = parse_space_cache(await self.store.get_cursor(self.tenant_id, CHAT_SPACES_SOURCE))
+        at = cache["at"] if cache else None
+        if cache is None or at is None or self.now - at >= CHAT_DISCOVERY_TTL:
+            try:
+                found = await self.chat.list_spaces()
+            except Exception as exc:  # noqa: BLE001 - the cache and the listed spaces still run
+                self._error("chat spaces list", exc)
+            else:
+                cache = await self._save_spaces(cache, found)
+        return [s["name"] for s in (cache or {}).get("spaces") or []]
+
+    async def _save_spaces(
+        self, previous: dict[str, Any] | None, found: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        spaces: list[dict[str, str]] = []
+        for item in found:
+            name = str(item.get("name") or "")
+            if not name or item.get("spaceType", "SPACE") != "SPACE":
+                continue  # a direct message or a group chat is never watched
+            if name not in {s["name"] for s in spaces}:
+                spaces.append({"name": name, "displayName": str(item.get("displayName") or "")})
+        if previous is not None:
+            # Newly joined, or rejoined after leaving: start at the lookback,
+            # not at a cursor from before the account left.
+            known = {s["name"] for s in previous["spaces"]}
+            listed = set(self.cfg.chat_spaces)
+            for space in spaces:
+                if space["name"] not in known and space["name"] not in listed:
+                    await self.store.set_cursor(self.tenant_id, f"chat:{space['name']}", "")
+        await self.store.set_cursor(
+            self.tenant_id,
+            CHAT_SPACES_SOURCE,
+            json.dumps({"at": self.now.isoformat(), "spaces": spaces}),
+        )
+        return {"at": self.now, "spaces": spaces}
+
+    async def _poll_chat_spaces(self) -> None:
+        """Poll every target: listed spaces always, discovered ones until
+        :data:`CHAT_PHASE_BUDGET_S` is spent. The rest are counted in
+        ``chat_spaces_deferred`` and the next tick starts with them."""
+        started = self.clock()
+        try:
+            targets = await self._chat_targets()
+        except Exception as exc:  # noqa: BLE001 - the listed spaces and dispatch still run
+            self._error("chat spaces", exc)
+            targets = listed_chat_sources(self.cfg)
+        listed = set(self.cfg.chat_spaces)
+        for space, source in targets:
+            if space in listed:
+                await self._poll_chat(space, source)
+        if not self.cfg.chat_all_spaces:
+            return
+        discovered = [t for t in targets if t[0] not in listed]
+        resume = await self.store.get_cursor(self.tenant_id, _CHAT_RESUME_SOURCE)
+        names = [space for space, _ in discovered]
+        if resume in names:
+            at = names.index(resume)
+            discovered = discovered[at:] + discovered[:at]
+        deferred: list[tuple[str, str]] = []
+        for n, (space, source) in enumerate(discovered):
+            if self.clock() - started >= CHAT_PHASE_BUDGET_S:
+                deferred = discovered[n:]
+                break
+            await self._poll_chat(space, source)
+        self.summary["chat_spaces_deferred"] = len(deferred)
+        following = deferred[0][0] if deferred else ""
+        if following != resume:
+            await self.store.set_cursor(self.tenant_id, _CHAT_RESUME_SOURCE, following)
+
     async def _poll_chat(self, space: str, source: str) -> None:
         assert self.chat is not None
         cursor = await self.store.get_cursor(self.tenant_id, source)
@@ -560,8 +721,9 @@ class Intake:
         found = await self._chat_prs(message_search_text(message))
         if not found:
             return "ignored", "no allowed pull-request link"
-        claimed = 0
+        claimed = elsewhere = 0
         unclear: list[PrReviewRow] = []
+        discovered_space = space not in self.cfg.chat_spaces
         for pr in found:
             row = await self.store.get(self.tenant_id, pr.repo_full, pr.number)
             if row is None:
@@ -569,6 +731,11 @@ class Intake:
                 self.summary["discovered"] += 1
             elif row.status == "closed" and row.error == OPERATOR_SKIP_NOTE:
                 continue  # the operator stopped reviews of this pull request
+            elif discovered_space and row.chat_thread and _thread_space(row) != space:
+                # Only a listed space takes a conversation over: a space the
+                # account merely belongs to never moves it out of another.
+                elsewhere += 1
+                continue
             # A new message about a tracked pull request is a request, not a
             # duplicate: it moves the conversation to this thread, where the
             # person is now looking (2026-10-07: "re-review <links>" posted
@@ -593,7 +760,11 @@ class Intake:
         await self._ask(unclear)
         if claimed and self.chat is not None and self.cfg.claim_reaction:
             await self.chat.react(str(message.get("name") or ""), self.cfg.claim_reaction)
-        return ("pr", f"claimed {claimed}") if claimed else ("ignored", "already tracked")
+        if claimed:
+            return "pr", f"claimed {claimed}"
+        if elsewhere:
+            return "ignored", "answered in another space"
+        return "ignored", "already tracked"
 
     async def _chat_prs(self, text: str) -> list[MatchedPr]:
         """The pull-request links in a review-space message that ask for a review.

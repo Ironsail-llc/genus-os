@@ -58,6 +58,10 @@ class ReviewerConfig:
     peer_logins: tuple[str, ...] = ()
     chat_space: str = ""
     chat_self_users: tuple[str, ...] = ()
+    #: Also watch every space the signed-in Google account is a member of.
+    chat_all_spaces: bool = False
+    #: Spaces discovery never watches (an explicitly listed one still is).
+    chat_exclude_spaces: tuple[str, ...] = ()
     chat_lookback_minutes: int = 60
     claim_reaction: str = "\U0001f440"
     approved_reaction: str = "\U0001f44d"
@@ -98,8 +102,13 @@ class ReviewerConfig:
         return _csv(self.chat_space)
 
     @property
+    def chat_enabled(self) -> bool:
+        """Whether there is any Chat space to watch: listed, or discovered."""
+        return bool(self.chat_space or self.chat_all_spaces)
+
+    @property
     def configured(self) -> bool:
-        return bool(self.repos or self.bot_login or self.chat_space)
+        return bool(self.repos or self.bot_login or self.chat_enabled)
 
     def allows_repo(self, repo: str) -> bool:
         """Whether ``repo`` is listed: watched proactively, with its prefixes.
@@ -165,6 +174,8 @@ def load_config() -> ReviewerConfig:
         peer_logins=tuple(login.lower() for login in _csv(s.peer_logins)),
         chat_space=s.chat_space.strip(),
         chat_self_users=_csv(s.chat_self_users),
+        chat_all_spaces=bool(s.chat_all_spaces),
+        chat_exclude_spaces=_csv(s.chat_exclude_spaces),
         chat_lookback_minutes=max(1, int(s.chat_lookback_minutes)),
         claim_reaction=s.claim_reaction.strip(),
         telegram_digest=bool(s.telegram_digest),

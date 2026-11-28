@@ -4,8 +4,9 @@
   review-requested search. HTTP through ``github_api._client`` and the
   vault-first token, the same path every GitHub tool uses.
 * :class:`GwsChat` — Google Chat through the ``gws`` CLI wrapper
-  (``robothor.engine.tools.handlers.gws.run_gws``): list a space's messages
-  since a time, react, reply in a thread. No model is involved.
+  (``robothor.engine.tools.handlers.gws.run_gws``): list the spaces the
+  account is a member of, list a space's messages since a time, react, reply
+  in a thread. No model is involved.
 
 Tests replace both with fakes; nothing here is called from a test.
 """
@@ -30,6 +31,7 @@ class GitHubPort(Protocol):
 
 
 class ChatClient(Protocol):
+    async def list_spaces(self) -> list[dict[str, Any]]: ...
     async def list_messages(self, space: str, since: str) -> list[dict[str, Any]]: ...
     async def react(self, message: str, emoji: str) -> bool: ...
     async def unreact(self, message: str, emoji: str, self_users: tuple[str, ...] = ()) -> bool: ...
@@ -170,6 +172,28 @@ class GwsChat:
 
         result = await asyncio.to_thread(run_gws, args)
         return result if isinstance(result, dict) else {"output": result}
+
+    async def list_spaces(self) -> list[dict[str, Any]]:
+        """The named spaces (``spaceType`` ``SPACE``) the signed-in account is a
+        member of; never a direct message or a group chat."""
+        spaces: list[dict[str, Any]] = []
+        token = ""
+        for _ in range(20):
+            params: dict[str, Any] = {"pageSize": 1000, "filter": 'spaceType = "SPACE"'}
+            if token:
+                params["pageToken"] = token
+            data = await self._run(["chat", "spaces", "list", "--params", json.dumps(params)])
+            if data.get("error"):
+                raise RuntimeError(f"gws chat spaces list failed: {data['error']}")
+            spaces.extend(
+                s
+                for s in data.get("spaces") or []
+                if isinstance(s, dict) and s.get("name") and s.get("spaceType") == "SPACE"
+            )
+            token = str(data.get("nextPageToken") or "")
+            if not token:
+                break
+        return spaces
 
     async def list_messages(self, space: str, since: str) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
