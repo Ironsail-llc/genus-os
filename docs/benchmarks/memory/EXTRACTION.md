@@ -158,7 +158,7 @@ instead, without running the model. The verdicts are the saved ones, as the
 judge gave them on those runs.
 
 The committed file was recorded that way, from the JSON reports of the two
-`--repeats 2` dev runs after the review (the 2026-11-30 results below):
+`--repeats 2` dev runs after the review (the third 2026-11-28 results below):
 
 ```bash
 robothor memory-eval --extraction --record-baseline \
@@ -177,7 +177,7 @@ local model was run.
 
 ## Results
 
-### 2026-11-30: after the review of the fixes, `qwen3:8b`, local
+### 2026-11-28, third: after the review of the fixes, `qwen3:8b`, local
 
 The review found two trust regressions and one date regression in the first
 fixes. All three are fixed in code
@@ -201,7 +201,7 @@ fixes. All three are fixed in code
   cue at all, or when its phrase is only a season, a quarter or a year. Any
   cue keeps the model's date, because dropping is final.
 
-Before the review (the 2026-11-29 runs) against after it. Dev has 53
+Before the review (the second set of runs) against after it. Dev has 53
 conversations after the review against 49 before, so the dev sets differ by
 those four. Four runs each:
 
@@ -250,7 +250,7 @@ trails near Lakeside", "will be off work for a while", "worried about the new
 office policy", which is the user's own sentence beside a paste). The seventh
 is the judge's miss of "prefers cold weather" for "loves winter".
 
-### 2026-11-29: after the attribution and date fixes, `qwen3:8b`, local
+### 2026-11-28, second: after the attribution and date fixes, `qwen3:8b`, local
 
 The fixes are in code, with none in the prompt
 ([Conversation facts](../../memory-system.md#conversation-facts) has the rules).
@@ -335,7 +335,7 @@ Still open:
   undated one beside it (`paste-05`'s deposit, dated with the 31 August of the
   same paste).
 
-### 2026-11-28: `qwen3:8b`, local
+### 2026-11-28, first: `qwen3:8b`, local
 
 Conditions: `qwen3:8b` extracts and `qwen3:8b` judges, both on a local Ollama
 with remote memory generation off (0 remote calls, 0 fallbacks). The
