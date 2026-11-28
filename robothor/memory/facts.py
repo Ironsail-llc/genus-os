@@ -1050,21 +1050,83 @@ def _norm_tokens(text: str) -> frozenset[str]:
 
 
 def _dedupe(results: list[dict[str, Any]], threshold: float = 0.75) -> list[dict[str, Any]]:
-    """Drop near-duplicate rows, keeping the higher-ranked one.
+    """Drop near-duplicate rows, keeping one of each pair in the better place.
 
     Catches exact dups, subsets, and lexical near-dups (Jaccard token overlap
     >= threshold) — e.g. the camera-detection spam and reworded restatements
     that otherwise fill the top of a result set. Conservative: only suppresses
     clear textual overlap, not merely topically-related facts.
+
+    Which row survives: the higher-ranked one, except between a fact and a
+    conversation row, where it is :func:`_survivor`'s (the fact, unless the
+    conversation row is newer and says more), in the higher-ranked place.
     """
     kept: list[dict[str, Any]] = []
     kept_tokens: list[frozenset[str]] = []
     for r in results:
         toks = _row_tokens(r)
-        if not _is_near_duplicate(toks, kept_tokens, threshold):
+        j = _near_duplicate_index(toks, kept_tokens, threshold)
+        if j is None:
             kept.append(r)
             kept_tokens.append(toks)
+        elif _survivor(kept[j], kept_tokens[j], r, toks) is r:
+            kept[j], kept_tokens[j] = r, toks
     return kept
+
+
+def _is_conversation(row: dict[str, Any]) -> bool:
+    return row.get("kind") == "segment"
+
+
+def _is_fact(row: dict[str, Any]) -> bool:
+    return row.get("kind", "fact") == "fact"
+
+
+#: Words of a conversation row's format, not of what was said.
+_ROLE_TOKENS = frozenset({"user", "assistant"})
+
+
+def _survivor(
+    first: dict[str, Any],
+    first_tokens: frozenset[str],
+    later: dict[str, Any],
+    later_tokens: frozenset[str],
+) -> dict[str, Any]:
+    """Which of two near-duplicate rows to keep; ``first`` is the higher-ranked.
+
+    Between a fact and a conversation row the fact survives: it is the
+    curated, trust-labelled form, and a one-line window that restates it and
+    scores a little higher used to remove it. The conversation row survives
+    instead only when it is newer than the fact (the day it was said against
+    the day the fact was recorded) and holds words the fact lacks: the update
+    shape, the old value restated beside a new one, where the fact is the
+    older value. Keeping both would bring back the very pair this rule
+    removes. A date missing on either side keeps the fact. Any other pair
+    keeps ``first``.
+    """
+    pair = (first, later)
+    fact = next((r for r in pair if _is_fact(r)), None)
+    conv = next((r for r in pair if _is_conversation(r)), None)
+    if fact is None or conv is None:
+        return first
+    fact_tokens = first_tokens if fact is first else later_tokens
+    conv_tokens = first_tokens if conv is first else later_tokens
+    said, recorded = conv.get("ended_at"), fact.get("created_at")
+    newer = said is not None and recorded is not None and _as_time(said) > _as_time(recorded)
+    if newer and conv_tokens - fact_tokens - _ROLE_TOKENS:
+        return conv
+    return fact
+
+
+def _as_time(value: Any) -> Any:
+    """A datetime from a datetime or an ISO 8601 string (UTC when naive)."""
+    from datetime import UTC, datetime
+
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if isinstance(value, datetime) and value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value
 
 
 def _row_tokens(r: dict[str, Any]) -> frozenset[str]:
@@ -1075,14 +1137,21 @@ def _is_near_duplicate(
     toks: frozenset[str], kept_tokens: list[frozenset[str]], threshold: float = 0.75
 ) -> bool:
     """``_dedupe``'s test of one row against rows already kept."""
-    for kt in kept_tokens:
+    return _near_duplicate_index(toks, kept_tokens, threshold) is not None
+
+
+def _near_duplicate_index(
+    toks: frozenset[str], kept_tokens: list[frozenset[str]], threshold: float = 0.75
+) -> int | None:
+    """The first kept row ``toks`` near-duplicates, or None."""
+    for i, kt in enumerate(kept_tokens):
         if not toks or not kt:
             continue
         union = len(toks | kt)
         jac = len(toks & kt) / union if union else 0.0
         if jac >= threshold or toks <= kt or kt <= toks:
-            return True
-    return False
+            return i
+    return None
 
 
 def _assign_relevance(results: list[dict[str, Any]]) -> None:

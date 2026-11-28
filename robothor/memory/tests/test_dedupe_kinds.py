@@ -65,16 +65,25 @@ def _ids(rows: list[dict[str, Any]]) -> list[tuple[str, Any]]:
     return [(r["kind"], r["id"]) for r in rows]
 
 
-@pytest.mark.parametrize("created_at", [OLDER, NEWER, None])
-def test_a_segment_after_a_fact_it_contains_is_dropped(created_at: datetime | None) -> None:
+# Between a fact and a conversation row the fact survives, unless the
+# conversation is newer and says more (it does here: SEGMENT holds FACT and
+# more); with no date on the fact, the fact survives. In the better place.
+@pytest.mark.parametrize(
+    ("created_at", "survivor"),
+    [(OLDER, ("segment", 2)), (NEWER, ("fact", 1)), (None, ("fact", 1))],
+)
+def test_a_segment_after_a_fact_it_contains(created_at: datetime | None, survivor) -> None:
     kept = facts._dedupe([_fact(1, FACT, created_at), _seg(2, SEGMENT)])
-    assert _ids(kept) == [("fact", 1)]
+    assert _ids(kept) == [survivor]
 
 
-@pytest.mark.parametrize("created_at", [OLDER, NEWER, None])
-def test_a_fact_after_a_segment_that_contains_it_is_dropped(created_at: datetime | None) -> None:
+@pytest.mark.parametrize(
+    ("created_at", "survivor"),
+    [(OLDER, ("segment", 2)), (NEWER, ("fact", 1)), (None, ("fact", 1))],
+)
+def test_a_fact_after_a_segment_that_contains_it(created_at: datetime | None, survivor) -> None:
     kept = facts._dedupe([_seg(2, SEGMENT), _fact(1, FACT, created_at)])
-    assert _ids(kept) == [("segment", 2)]
+    assert _ids(kept) == [survivor]
 
 
 def test_a_fact_inside_another_fact_is_still_a_duplicate() -> None:
