@@ -507,3 +507,45 @@ def test_the_users_own_statement_citing_only_their_turn_is_unchanged() -> None:
         _fact("The user purchased a bicycle.", [1], quote="I bought a road bike yesterday"),
     )
     assert fact["speaker_role"] == "user"
+
+
+# ═══ a relayed span closes only where its quotation really ends ══════════
+
+
+def _roles(text: str, *quotes: str) -> list[str]:
+    facts = [_fact(f"The user said something about {q[:20]}.", [1], quote=q) for q in quotes]
+    return [f["speaker_role"] for f in _parse([_user(text)], *facts)]
+
+
+def test_an_inner_smart_quote_does_not_end_the_paste() -> None:
+    text = (
+        "My landlord wrote:\n"
+        "“The “new” lease starts in May and the rent rises to 900.”\n"
+        "I think that is fair."
+    )
+    assert _roles(text, "the rent rises to 900", "I think that is fair") == ["external", "user"]
+
+
+def test_an_inch_mark_does_not_end_the_paste() -> None:
+    text = 'Seller wrote:\n"The TV is 27" wide and the stand is included in the price."\nI want it.'
+    assert _roles(text, "the stand is included in the price", "I want it") == [
+        "external",
+        "user",
+    ]
+
+
+def test_an_unclosed_quotation_after_a_lead_in_runs_to_the_end() -> None:
+    text = 'Seller wrote:\n"The TV is 27" wide and works fine.\nI own a tablet already.'
+    assert _roles(text, "I own a tablet already") == ["external"]
+
+
+def test_the_users_own_line_after_a_closed_quotation_stays_theirs() -> None:
+    text = (
+        'My brother wrote:\n"We bought a house in Lakeside, moving in next spring!"\nI am so happy.'
+    )
+    assert _roles(text, "We bought a house in Lakeside", "I am so happy") == ["external", "user"]
+
+
+def test_an_inner_smart_quote_does_not_shorten_a_quotation() -> None:
+    text = "He texted “we are moving, the “new” house is in Lakeside near the lake” today."
+    assert _roles(text, "house is in Lakeside near the lake") == ["external"]
