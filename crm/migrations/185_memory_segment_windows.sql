@@ -7,17 +7,16 @@
 -- Recall searches, scores and returns windows; the reranker reads the whole
 -- window text, and that text is the row returned.
 --
--- Visibility is the segment's, by construction: a window has no scope of its
--- own. Every read joins its segment and applies the segment's reader rule to
--- the segment's columns. segment_id is the segment that holds the window's
--- exchange's first turn, so a window never outlives the oldest turn it copies:
--- it is deleted with that segment (ON DELETE CASCADE), and so with its
--- conversation and by the segment retention sweep. (segment_id, tenant_id)
--- references the segment's (id, tenant_id), so a window cannot carry another
--- tenant than its segment's. The constraint is DEFERRABLE INITIALLY DEFERRED
--- so a workload move re-tenants windows and then their segments in one
--- transaction; it is checked at commit, and any other change of a segment's
--- tenant that leaves its windows behind fails there.
+-- Visibility is the segment's, by construction: a window has no scope and no
+-- tenant of its own. Every read joins its segment and applies the segment's
+-- tenant and reader rule to the segment's columns. segment_id is the segment
+-- that holds the window's exchange's first turn, so a window never outlives
+-- the oldest turn it copies: it is deleted with that segment (ON DELETE
+-- CASCADE), and so with its conversation and by the segment retention sweep.
+-- With no tenant_id, a workload move re-tenants the segment and its windows
+-- follow it, as chat_messages follow chat_sessions. Row security reaches a
+-- window through its segment: under a tenant, only windows whose segment that
+-- tenant's policy shows are visible.
 --
 -- conversation_seq: the window's position among its conversation's windows
 --   (0, 1, 2 ...), so two windows of one conversation are neighbours when
@@ -32,14 +31,9 @@
 --
 -- Idempotent: every statement can run twice.
 
--- The pair a window references; id alone is already unique.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_segments_id_tenant
-    ON memory_segments (id, tenant_id);
-
 CREATE TABLE IF NOT EXISTS memory_segment_windows (
     id BIGSERIAL PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES crm_tenants(id),
-    segment_id BIGINT NOT NULL,
+    segment_id BIGINT NOT NULL REFERENCES memory_segments(id) ON DELETE CASCADE,
     conversation_seq INTEGER NOT NULL CHECK (conversation_seq >= 0),
     exchange_ref BIGINT NOT NULL,
     exchange_part SMALLINT NOT NULL DEFAULT 0 CHECK (exchange_part >= 0),
@@ -57,8 +51,6 @@ CREATE TABLE IF NOT EXISTS memory_segment_windows (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (start_ref <= end_ref),
     CHECK (0 <= start_char AND start_char < end_char),
-    FOREIGN KEY (segment_id, tenant_id) REFERENCES memory_segments (id, tenant_id)
-        ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
     UNIQUE (segment_id, exchange_ref, exchange_part)
 );
 
@@ -69,18 +61,14 @@ CREATE INDEX IF NOT EXISTS idx_memory_segment_windows_embedding ON memory_segmen
 -- The join to the segment, and the cascade from it.
 CREATE INDEX IF NOT EXISTS idx_memory_segment_windows_segment
     ON memory_segment_windows (segment_id);
-CREATE INDEX IF NOT EXISTS idx_memory_segment_windows_tenant_started
-    ON memory_segment_windows (tenant_id, started_at);
 
 ALTER TABLE memory_segment_windows ENABLE ROW LEVEL SECURITY;
 ALTER TABLE memory_segment_windows FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON memory_segment_windows;
+-- The segment subquery is itself under memory_segments' tenant policy.
 CREATE POLICY tenant_isolation ON memory_segment_windows
-    USING (current_setting('app.tenant_id', true) IS NULL OR current_setting('app.tenant_id', true) = ''
-           OR tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (current_setting('app.tenant_id', true) IS NULL OR current_setting('app.tenant_id', true) = ''
-           OR tenant_id = current_setting('app.tenant_id', true));
+    USING (EXISTS (SELECT 1 FROM memory_segments s WHERE s.id = segment_id))
+    WITH CHECK (EXISTS (SELECT 1 FROM memory_segments s WHERE s.id = segment_id));
 
 -- Rollback:
 --   DROP TABLE IF EXISTS memory_segment_windows;
---   DROP INDEX IF EXISTS idx_memory_segments_id_tenant;

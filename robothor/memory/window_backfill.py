@@ -108,7 +108,7 @@ def _plan(tenant_id: str, session_key: str, retention_days: int) -> _Plan | None
             """
             SELECT w.text, w.embedding::text AS embedding
             FROM memory_segment_windows w
-            JOIN memory_segments s ON s.id = w.segment_id AND s.tenant_id = w.tenant_id
+            JOIN memory_segments s ON s.id = w.segment_id
             WHERE s.tenant_id = %s AND s.source_kind = 'conversation' AND s.source_ref = %s
               AND w.embedding IS NOT NULL
             """,

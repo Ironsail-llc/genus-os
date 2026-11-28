@@ -85,13 +85,6 @@ MOVED_TABLES: dict[str, str] = {
     "workflow_approvals": f"run_id IN {_WF_RUNS}",
     "chat_sessions": "id IN (SELECT id FROM _mw_sessions)",
     "chat_approval_receipts": f"session_key IN {_SESSION_KEYS}",
-    # A segment's windows are verbatim copies of the same turns. Before their
-    # segments: their (segment_id, tenant_id) foreign key is checked at
-    # commit, by when both have moved.
-    "memory_segment_windows": (
-        "segment_id IN (SELECT id FROM memory_segments "
-        "WHERE chat_session_id IN (SELECT id FROM _mw_sessions))"
-    ),
     # A conversation segment is a verbatim copy of a moved session's turns;
     # leaving it behind would leave that conversation readable in the source.
     "memory_segments": "chat_session_id IN (SELECT id FROM _mw_sessions)",
@@ -120,6 +113,8 @@ FOLLOWS_PARENT: dict[str, tuple[str, str]] = {
     "agent_tool_events": ("agent_runs", "run_id"),
     "workflow_run_steps": ("workflow_runs", "run_id"),
     "chat_messages": ("chat_sessions", "session_id"),
+    # A segment's windows: copies of the same turns, with no tenant of their own.
+    "memory_segment_windows": ("memory_segments", "segment_id"),
 }
 
 #: table -> (the workload's rows in it, why their presence refuses the move).

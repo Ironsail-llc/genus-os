@@ -178,11 +178,11 @@ def turn_windows(turns: Sequence[Turn]) -> list[Window]:
 #: segment starting at or before it; part 0 of a long turn split in parts).
 _INSERT_WINDOW = """
     INSERT INTO memory_segment_windows (
-        tenant_id, segment_id, conversation_seq, exchange_ref, exchange_part,
+        segment_id, conversation_seq, exchange_ref, exchange_part,
         start_ref, end_ref, start_char, end_char, prefix_chars, speakers,
         started_at, ended_at, text, embedding
     )
-    SELECT s.tenant_id, s.id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector
+    SELECT s.id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector
     FROM memory_segments s
     WHERE s.tenant_id = %s AND s.source_kind = 'conversation' AND s.source_ref = %s
       AND s.start_ref <= %s
@@ -192,7 +192,7 @@ _INSERT_WINDOW = """
 
 _OF_CONVERSATION = """
     memory_segments s
-    WHERE w.segment_id = s.id AND s.tenant_id = w.tenant_id
+    WHERE w.segment_id = s.id
       AND s.tenant_id = %s AND s.source_kind = 'conversation' AND s.source_ref = %s
 """
 
@@ -227,7 +227,7 @@ def write_windows(
         )
     cur.execute(
         "SELECT COALESCE(MAX(w.conversation_seq) + 1, 0) FROM memory_segment_windows w "
-        "JOIN memory_segments s ON s.id = w.segment_id AND s.tenant_id = w.tenant_id "
+        "JOIN memory_segments s ON s.id = w.segment_id "
         "WHERE s.tenant_id = %s AND s.source_kind = 'conversation' AND s.source_ref = %s",
         (tenant_id, session_key),
     )
@@ -273,11 +273,9 @@ _WINDOW_COLUMNS = (
     "w.start_ref, w.end_ref, w.start_char, w.end_char, w.prefix_chars, w.speakers, "
     "w.started_at, w.ended_at, s.topic, s.source_kind, s.source_ref, s.part, s.scope_kind"
 )
-#: Every window read joins its segment: the reader rule is the segment's.
-_JOINED = (
-    "memory_segment_windows w JOIN memory_segments s "
-    "ON s.id = w.segment_id AND s.tenant_id = w.tenant_id"
-)
+#: Every window read joins its segment: the tenant and the reader rule are
+#: the segment's (a window has neither of its own).
+_JOINED = "memory_segment_windows w JOIN memory_segments s ON s.id = w.segment_id"
 
 
 def _query_windows(
@@ -307,11 +305,11 @@ def _query_windows(
                 f"""
                 SELECT {_WINDOW_COLUMNS}, 1 - (w.embedding <=> %s::vector) AS similarity
                 FROM {_JOINED}
-                WHERE w.tenant_id = %s AND s.tenant_id = %s AND w.embedding IS NOT NULL {where}
+                WHERE s.tenant_id = %s AND w.embedding IS NOT NULL {where}
                 ORDER BY w.embedding <=> %s::vector
                 LIMIT %s
                 """,  # noqa: S608 - fixed fragments; values are parameters
-                (vec, tenant_id, tenant_id, *params, vec, fetch),
+                (vec, tenant_id, *params, vec, fetch),
             )
             dense = sorted(
                 (dict(r) for r in cur.fetchall()),
@@ -321,12 +319,12 @@ def _query_windows(
             f"""
             SELECT {_WINDOW_COLUMNS}, ts_rank_cd(w.tsv, q.q, 1 | 32) AS keyword_rank
             FROM {_JOINED}, (SELECT {segments._OR_TSQUERY} AS q) q
-            WHERE w.tenant_id = %s AND s.tenant_id = %s AND q.q IS NOT NULL
+            WHERE s.tenant_id = %s AND q.q IS NOT NULL
               AND w.tsv @@ q.q {where}
             ORDER BY keyword_rank DESC, w.id
             LIMIT %s
             """,  # noqa: S608 - fixed fragments; values are parameters
-            (query, tenant_id, tenant_id, *params, fetch),
+            (query, tenant_id, *params, fetch),
         )
         keyword = [dict(r) for r in cur.fetchall()]
         conn.commit()
