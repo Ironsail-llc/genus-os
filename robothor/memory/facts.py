@@ -1217,7 +1217,7 @@ RESERVED_PLACES: dict[str, int] = {"graph": 2, "entity_expansion": 1}
 
 _AUX_LIMITS = {"insight": 3, "episode": 3, "chat_turn": 5}
 
-# Conversation segments fetched for fusion: at least this many, else the limit.
+# Conversation windows fetched for fusion: at least this many, else the limit.
 SEGMENT_LEG_MIN = 5
 
 

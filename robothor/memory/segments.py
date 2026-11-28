@@ -19,6 +19,11 @@ Three parts:
 - :func:`search_segments` — dense + keyword search fused by reciprocal rank
   (``robothor.memory.fusion``), always scoped to one tenant.
 
+Recall does not return segments whole: it searches their windows (one
+exchange each, a long one in small parts; ``robothor.memory.turn_windows``),
+written in the same transaction as the segments and read by the same reader
+rule (:func:`_filters`).
+
 Text is redacted (``robothor.secrets.redaction.redact``) before it is
 segmented, so neither the stored row nor the embedding request carries a
 credential, including from rows written before chat_store redacted at the door.
@@ -87,8 +92,10 @@ SEGMENT_RETENTION_DAYS = 90
 SEGMENT_INDEX_MAX_TURNS = 200
 #: Candidates fetched per search leg before fusion (at least 3x the limit).
 SEARCH_CANDIDATES = 30
-#: Characters of a segment the cross-encoder reads: an excerpt around the best
-#: keyword match (else the head). The stored and returned text stay whole.
+#: Size of a :func:`rerank_excerpt`. Recall no longer reranks excerpts of a
+#: segment (it scores whole windows, ``robothor.memory.turn_windows``); the
+#: memory evaluation's world uses the excerpt to place a ``far`` answer outside
+#: the 1,200 characters around the question's words.
 SEGMENT_RERANK_CHARS = 1200
 
 _ROLE_LABELS = {"user": "User", "assistant": "Assistant"}
@@ -1078,11 +1085,11 @@ async def _embed_query(query: str) -> list[float]:
 
 
 def rerank_excerpt(text: str, query: str, size: int = SEGMENT_RERANK_CHARS) -> str:
-    """At most ``size`` characters of ``text`` for the cross-encoder to read.
+    """At most ``size`` characters of ``text`` around the query's words.
 
     The window holding the most distinct query terms (three letters or more,
-    common words dropped), else the head. Only what the reranker reads; the
-    stored and returned text stay whole.
+    common words dropped), else the head. What the reranker once read of a
+    segment; now only the memory evaluation's world checks its cases with it.
     """
     if len(text) <= size:
         return text
