@@ -613,3 +613,41 @@ def test_the_users_own_line_after_a_closed_quotation_stays_theirs() -> None:
 def test_an_inner_smart_quote_does_not_shorten_a_quotation() -> None:
     text = "He texted “we are moving, the “new” house is in Lakeside near the lake” today."
     assert _roles(text, "house is in Lakeside near the lake") == ["external"]
+
+
+# ═══ the user's own words carrying most of the fact keep it theirs ═══════
+
+
+@pytest.mark.parametrize(
+    ("assistant", "user", "fact"),
+    [
+        (
+            "Are you still doing the keto diet?",
+            "No, I stopped that in spring. These days I just count calories.",
+            "The user stopped the keto diet in spring and now counts calories.",
+        ),
+        (
+            "Do you have a charger at home?",
+            "Yes, we had one installed in the garage.",
+            "The user has a charger installed in the garage.",
+        ),
+        (
+            "Nice, cycling is a great way to start the day.",
+            "Remember I was on the 7:40 train? I now cycle to work instead.",
+            "The user switched from the 7:40 train to cycling to work.",
+        ),
+    ],
+)
+def test_an_answer_that_borrows_a_word_of_the_question_stays_the_users(
+    assistant: str, user: str, fact: str
+) -> None:
+    (out,) = _parse(_exchange(assistant, user), _fact(fact, [2]))
+    assert out["speaker_role"] == "user"
+
+
+def test_a_fact_mostly_in_the_assistants_words_stays_the_assistants() -> None:
+    window = _exchange(
+        "Your results show high cholesterol, so cut down on eggs.", "Ok, I eat eggs every day."
+    )
+    (out,) = _parse(window, _fact("The user has high cholesterol and eats eggs.", [2]))
+    assert out["speaker_role"] == "assistant"
