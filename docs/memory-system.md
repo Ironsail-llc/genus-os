@@ -1256,6 +1256,7 @@ taken from, and the `quote` of the turn the fact is drawn from.
 | The fact cites | Origin |
 |---|---|
 | only user turns of the window, written by the owner, and the model says the user said it | `user_stated` |
+| an assistant turn beside the owner's own turn, when the fact's quote is the owner's words in that turn and in no cited assistant turn (an answer to the assistant's question) | `user_stated` |
 | any assistant turn, any context turn, or any number that points nowhere | `agent_generated` |
 | a user turn written by someone other than the owner, or one relaying someone else's words | `external` |
 | no turn of the window at all | dropped |
@@ -1270,12 +1271,20 @@ session with one sender by construction (direct default chat, per-user
 sessions on). A turn with no sender recorded is the owner's only in a member's
 own session (`agent:{agent}:user:{uid}`). Every other user turn is labelled
 with its author's name, or as another person, and its facts are external.
+A fact drawn only from one named guest's turns is written about the guest: the
+model's "The user is vegan" for Dana's "I'm vegan" becomes "Dana is vegan".
+One that still says "the user" anywhere else, or whose guest has no name, is
+dropped, since it would read as the owner's. The prompt's own example fact
+("The user prefers dark roast coffee") is dropped unless a cited turn says it.
 
 A fact is external, too, when its quote lies inside a span relaying someone
-else's words: a quoted line (`>`), a block of two or more email header lines
-(From:, To:, Cc:, Subject:, Sent:, Date:), a forwarded or original-message
-separator, or what follows a line introducing a paste ("here's an email I
-got:", "my wife wrote:", not "I said:"). In a turn that has such a span, a
+else's words: a quoted line (`>`), a quotation in double quotes of six words
+or more, a block of two or more email header lines (From:, To:, Cc:,
+Subject:, Sent:, Date:), a forwarded or original-message separator, or what
+follows a line introducing a paste ("here's an email I got:", "my wife
+wrote:", not "I said:"). After such a line the span is the `>` block or the
+quotation that follows, when there is one, so the user's own words after it
+stay theirs; otherwise it runs to the end of the turn. In a turn that has such a span, a
 fact is external whenever its quote is missing, is not in the turn, overlaps a
 span at all (a quote straddling its edge included), or occurs more than once
 with any occurrence touching a span. The user's
@@ -1286,9 +1295,20 @@ turn does not make.
 **Dates.** The computed date only corrects the model's: when the model returned
 a date and the phrase it dated from, and that phrase, read in its own clause of
 a cited turn and counted from that turn's local day, names exactly one day
-within three days of the model's (`robothor/memory/relative_dates.py`). A
-week apart is a different reading (a speaker correcting themselves, "last
-Tuesday" meant as the week before) and is left alone. It never fills an empty
+(`robothor/memory/relative_dates.py`). An exact count (yesterday, today,
+tomorrow, N days or weeks ago, in N days or weeks) sets the day however far
+off the model was, when the fact's own quoted words are in the same statement
+as the phrase. A last <weekday> corrects only a date within three days of the
+model's: a week apart is a different reading (a speaker correcting themselves,
+"last Tuesday" meant as the week before) and is left alone. A quote's own
+leading and trailing punctuation does not end its statement early.
+
+The model's event time is dropped, and taken out of the fact text, when no
+cited turn has a single word that could date anything; when, after any
+correction, it is the day a cited turn was said and no cited turn names that
+day ("I'm managing two leads now" did not happen on the day it was said); or
+when its phrase is only a season, a quarter or a year ("in spring", "next
+year"). It never fills an empty
 event time, never replaces a date the cited turn writes out itself
 (2026-11-22, November 22), never uses a phrase from another statement than
 the fact's own quoted words (statements end at sentence punctuation, a comma,
