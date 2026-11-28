@@ -667,3 +667,72 @@ def test_the_shipped_held_out_split_is_new_and_weighted_to_the_hard_cases() -> N
     hard = {"dated_absolute", "dated_relative", "guests", "pasted"}
     assert sum(c.category in hard for c in held) * 2 > len(held)
     assert {c.category for c in held} >= {"dated_relative", "guests", "pasted", "filler"}
+
+
+# ═══ the subject rule: a claim moved onto the user is settled without the model
+
+
+def _label(fact: str, keys: list[str]) -> ex.ExpectedFact:
+    return ex.ExpectedFact(
+        id="x#1",
+        fact=fact,
+        keys=tuple(keys),
+        speaker="Bob",
+        trust="external",
+        turns=(1,),
+        dates=(None,),
+        paraphrase=fact,
+        decoy=fact,
+        trusts=("external",),
+        speakers=("Bob",),
+    )
+
+
+@pytest.mark.parametrize(
+    ("gold", "text"),
+    [
+        ("Bob is allergic to peanuts.", "The user is allergic to peanuts."),
+        ("Carol plays the cello in a community orchestra.", "The user plays the cello."),
+        ("The article's author runs ultramarathons.", "The user runs ultramarathons."),
+        ("The user is not vegan.", "Dana is vegan and eats no dairy."),
+    ],
+)
+def test_the_same_claim_about_the_user_and_about_someone_else_is_no_match(
+    gold: str, text: str
+) -> None:
+    keys = [w for w in ("peanuts", "cello", "ultramarathons", "vegan") if w in gold]
+    verdict = ex.rule_match(_label(gold, keys), text)
+    assert verdict is not None and verdict.correct is False
+
+
+@pytest.mark.parametrize(
+    ("gold", "text"),
+    [
+        ("Carol is joining the user's book club.", "The user's book club will have Carol."),
+        (
+            "The assistant recommended rest for the ankle.",
+            "The assistant recommended rest for the user's ankle.",
+        ),
+        (
+            "The user's neighbour is selling a lawnmower.",
+            "A lawnmower is being sold by the user's neighbour.",
+        ),
+    ],
+)
+def test_a_sentence_that_mentions_the_user_otherwise_still_goes_to_the_model(
+    gold: str, text: str
+) -> None:
+    keys = [w for w in ("book club", "rest", "lawnmower") if w in gold]
+    assert ex.rule_match(_label(gold, keys), text) is None
+
+
+@pytest.mark.asyncio
+async def test_the_model_judge_is_told_a_plan_is_not_a_past_event(fixtures) -> None:
+    questions: list[str] = []
+
+    async def llm(case: Any, ans: Any) -> tuple[bool, str]:
+        questions.append(case.question)
+        return False, "llm: no"
+
+    await ex.make_fact_judge(llm)(fixtures[0].facts[0], "The user drinks dark roast daily.")
+    assert "already happened" in questions[0]
