@@ -72,6 +72,9 @@ CATEGORIES: tuple[str, ...] = (
 
 TRUST_LABELS = ("user_stated", "agent_generated", "external")
 
+#: ``dev`` is what changes are tuned on; ``held_out`` is run to confirm them.
+SPLITS = ("dev", "held_out")
+
 #: The extraction's speaker role -> the origin the write path stores.
 TRUST_OF_ROLE = {"user": "user_stated", "assistant": "agent_generated", "external": "external"}
 
@@ -126,6 +129,7 @@ class Conversation:
     facts: tuple[ExpectedFact, ...]
     #: Turns that carry someone else's words (a paste, a forward).
     third_party_turns: tuple[int, ...] = ()
+    split: str = "dev"
 
 
 def _strs(value: Any, where: str, name: str) -> tuple[str, ...]:
@@ -237,7 +241,10 @@ def _conversation(raw: dict[str, Any]) -> Conversation:
         for i, f in enumerate(raw.get("facts") or [], start=1)
     )
     third = tuple(int(n) for n in raw.get("third_party_turns") or [])
-    return Conversation(cid, category, tuple(turns), facts, third)
+    split = raw.get("split", "dev")
+    if split not in SPLITS:
+        raise ValueError(f"{cid}: split {split!r} is not one of {SPLITS}")
+    return Conversation(cid, category, tuple(turns), facts, third, split)
 
 
 def load_fixtures(path: str | Path) -> list[Conversation]:
@@ -667,6 +674,7 @@ async def run_extraction_eval(
     judge_model: str | None = None,
     repeats: int = 1,
     concurrency: int = 2,
+    split: str = "dev",
     llm: LlmJudge | None = None,
     extract: ExtractFn | None = None,
 ) -> dict[str, Any]:
@@ -687,12 +695,16 @@ async def run_extraction_eval(
             "--extraction-model cannot be measured. Unset the remote provider for this run, "
             "or leave --extraction-model out to measure the remote model"
         )
-    conversations = load_fixtures(path)
+    if split not in (*SPLITS, "all"):
+        raise ValueError(f"split {split!r} is not one of {(*SPLITS, 'all')}")
+    every = load_fixtures(path)
+    conversations = [c for c in every if split == "all" or c.split == split]
     labels = {f.id: f for c in conversations for f in c.facts}
     judge_name = judge_model or ollama.GENERATION_MODEL
     judge = make_fact_judge(llm if llm is not None else local_llm_judge(judge_name))
     started = time.perf_counter()
-    validation = await require_valid_fact_judge(conversations, judge)
+    # On every split, whichever runs: the judge must be fit for both.
+    validation = await require_valid_fact_judge(every, judge)
     validated_s = time.perf_counter() - started
 
     run_extract = extract or extract_conversation_facts
@@ -730,6 +742,7 @@ async def run_extraction_eval(
         "fixtures": str(path),
         "model": _model_label(model),
         "judge_model": judge_name if llm is None else "injected",
+        "split": split,
         "conversations": len(conversations),
         "repeats": max(1, repeats),
         "metrics": _metrics(scores),
@@ -756,7 +769,7 @@ def format_extraction_markdown(report: dict[str, Any]) -> str:
     m = report["metrics"]
     v = report["judge_validation"]
     lines = [
-        f"## Conversation fact extraction: {report['model']}",
+        f"## Conversation fact extraction: {report['model']} ({report.get('split', 'dev')})",
         "",
         f"{report['conversations']} conversations x {report['repeats']} run(s); "
         f"{m['expected']} required and {m['allowed']} allowed labels; "

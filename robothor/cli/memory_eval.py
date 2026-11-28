@@ -271,6 +271,7 @@ def _cmd_extraction(args: argparse.Namespace) -> int:
                 judge_model=args.judge_model,
                 repeats=args.repeats,
                 concurrency=args.concurrency,
+                split=args.split,
             )
         )
     except (EvalPreconditionError, ValueError) as e:

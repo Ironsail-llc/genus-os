@@ -844,7 +844,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--split",
         choices=["dev", "held_out", "all"],
         default="dev",
-        help="Which world cases to score",
+        help="Which world cases, or with --extraction which labelled conversations, to score",
     )
     memeval_parser.add_argument(
         "--answers",
