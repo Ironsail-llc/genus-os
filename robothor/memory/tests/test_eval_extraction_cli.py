@@ -380,3 +380,38 @@ def test_record_baseline_from_saved_reports_needs_no_model(models, tmp_path, mon
     assert rc == 0
     loaded = ex.load_baseline(base)
     assert loaded["runs"] == 4 and loaded["model"] == "m"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[1, 2, 3]",
+        '{"model": "m", "scores": [{"id": "pref-a", "category": "preference", "repeat": 0,'
+        ' "error": null, "expected": [{"surprise": 1}], "extracted": [], "judge_errors": 0}]}',
+        '{"model": "m", "scores": [{"id": "pref-a", "category": "preference", "repeat": 0,'
+        ' "error": null, "expected": [], "extracted": [{"text": "x", "odd": 1}],'
+        ' "judge_errors": 0}]}',
+        '{"model": "m", "scores": "nope"}',
+        "{not json",
+    ],
+)
+def test_a_malformed_saved_report_exits_three_naming_it(tmp_path, capsys, content: str) -> None:
+    fixtures = tmp_path / "set.yaml"
+    fixtures.write_text(_SET, encoding="utf-8")
+    bad = tmp_path / "bad.json"
+    bad.write_text(content, encoding="utf-8")
+    rc = cli.cmd_memory_eval(
+        _parse(
+            "--extraction",
+            "--fixtures",
+            str(fixtures),
+            "--record-baseline",
+            "--baseline",
+            str(tmp_path / "b.yaml"),
+            "--from-report",
+            str(bad),
+        )
+    )
+    assert rc == 3
+    out = capsys.readouterr().out
+    assert "cannot record the baseline" in out and str(bad) in out
