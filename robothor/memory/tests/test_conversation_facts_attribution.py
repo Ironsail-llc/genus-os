@@ -442,3 +442,68 @@ def test_a_month_still_dates_a_fact() -> None:
         ),
     )
     assert out["event_time"] == "2026-09-01"
+
+
+# ═══ a quote must carry the fact before it makes the fact the user's ═════
+
+
+def _exchange(assistant: str, user: str) -> list[ConversationTurn]:
+    return [
+        ConversationTurn(ref=1, role="assistant", text=assistant, at=THU),
+        _user(user, ref=2),
+    ]
+
+
+def test_an_acknowledgement_never_makes_the_assistants_inference_the_users() -> None:
+    window = _exchange("Your results show you have high cholesterol.", "Ok, thanks.")
+    (fact,) = _parse(window, _fact("The user has high cholesterol.", [1, 2], quote="Ok, thanks"))
+    assert fact["speaker_role"] == "assistant"
+
+
+def test_a_yes_to_the_assistants_question_is_not_the_users_own_words() -> None:
+    """The user affirmed it, but every word of the fact is the assistant's."""
+    window = _exchange("Do you live in Lakeside?", "Yes.")
+    for turns, quote in (([1, 2], "Yes."), ([2], "Yes."), ([2], None)):
+        (fact,) = _parse(window, _fact("The user lives in Lakeside.", turns, quote=quote))
+        assert fact["speaker_role"] == "assistant", (turns, quote)
+
+
+def test_an_answer_in_the_users_own_words_is_still_the_users() -> None:
+    window = [
+        _user("Should I get the 256 GB or 512 GB laptop?", ref=1),
+        ConversationTurn(
+            ref=2, role="assistant", text="If you edit video, take the 512 GB.", at=THU
+        ),
+        _user("I don't edit video. Done, I just bought the 256 GB one.", ref=3),
+    ]
+    (fact,) = _parse(
+        window,
+        _fact("The user bought the 256 GB laptop.", [2, 3], quote="I just bought the 256 GB one"),
+    )
+    assert fact["speaker_role"] == "user"
+
+
+def test_a_fact_word_only_the_assistant_said_keeps_it_the_assistants() -> None:
+    window = _exchange(
+        "Would you like your workouts in the morning or the evening?", "Mornings, definitely."
+    )
+    (fact,) = _parse(
+        window,
+        _fact("The user prefers morning workouts.", [1, 2], quote="Mornings, definitely"),
+    )
+    assert fact["speaker_role"] == "assistant"
+
+
+@pytest.mark.parametrize("quote", ["ok", "yes", "Lakeside"])
+def test_a_quote_matches_whole_words_only(quote: str) -> None:
+    window = _exchange("Shall I book it?", "I'm looking forward to the trip to Lakesidetown.")
+    (fact,) = _parse(window, _fact("The user is looking forward to a trip.", [1, 2], quote=quote))
+    assert fact["speaker_role"] == "assistant"
+
+
+def test_the_users_own_statement_citing_only_their_turn_is_unchanged() -> None:
+    (fact,) = _parse(
+        [_user("I bought a road bike yesterday.")],
+        _fact("The user purchased a bicycle.", [1], quote="I bought a road bike yesterday"),
+    )
+    assert fact["speaker_role"] == "user"
