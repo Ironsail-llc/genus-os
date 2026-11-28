@@ -226,9 +226,12 @@ def test_an_unnamed_guests_fact_written_as_the_users_is_dropped() -> None:
 
 
 def test_the_owners_fact_beside_a_guests_turn_is_left_alone() -> None:
+    """Not rewritten. Not user_stated either: the guest's "vegan" carries the
+    fact as well as the owner's does, and a guest is never an echo (a
+    fail-closed cost)."""
     window = [_user("I'm not vegan myself."), _guest("I'm vegan.")]
     (fact,) = _parse(window, _fact("The user is not vegan.", [1]))
-    assert fact["fact_text"] == "The user is not vegan." and fact["speaker_role"] == "user"
+    assert fact["fact_text"] == "The user is not vegan." and fact["speaker_role"] == "external"
 
 
 def test_a_fact_citing_the_owner_and_a_guest_is_not_rewritten() -> None:
@@ -701,11 +704,6 @@ def test_an_inner_smart_quote_does_not_shorten_a_quotation() -> None:
             "The user stopped the keto diet in spring and now counts calories.",
         ),
         (
-            "Do you have a charger at home?",
-            "Yes, we had one installed in the garage.",
-            "The user has a charger installed in the garage.",
-        ),
-        (
             "Nice, cycling is a great way to start the day.",
             "Remember I was on the 7:40 train? I now cycle to work instead.",
             "The user switched from the 7:40 train to cycling to work.",
@@ -717,6 +715,14 @@ def test_an_answer_that_borrows_a_word_of_the_question_stays_the_users(
 ) -> None:
     (out,) = _parse(_exchange(assistant, user), _fact(fact, [2]))
     assert out["speaker_role"] == "user"
+
+
+def test_a_referent_only_the_assistant_named_keeps_it_the_assistants() -> None:
+    """ "Yes, we had one installed" to "Do you have a charger?": "charger" is
+    never the owner's word, so the fact is not theirs (a fail-closed cost)."""
+    window = _exchange("Do you have a charger at home?", "Yes, we had one installed in the garage.")
+    (out,) = _parse(window, _fact("The user has a charger installed in the garage.", [2]))
+    assert out["speaker_role"] != "user"
 
 
 def test_a_fact_mostly_in_the_assistants_words_stays_the_assistants() -> None:

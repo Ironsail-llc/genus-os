@@ -516,11 +516,16 @@ def _headache() -> list[ConversationTurn]:
 def test_any_citation_that_is_not_a_user_turn_makes_the_fact_the_assistants(
     turns: list[int], expected: str
 ) -> None:
-    # A fact in the user's own words ("headache" is theirs): which turns it
-    # cites decides. "The user is allergic to penicillin" would be the
-    # assistant's whatever it cites, since only the assistant said it.
+    # A fact in the user's own words ("headache" is theirs, said as a
+    # statement, not the question _headache asks): which turns it cites
+    # decides. "The user is allergic to penicillin" would be the assistant's
+    # whatever it cites, since only the assistant said it.
+    window = [
+        ConversationTurn(ref=10, role="user", text="I have a headache today.", at=FRI),
+        ConversationTurn(ref=11, role="assistant", text="You are allergic to penicillin.", at=FRI),
+    ]
     (fact,) = parse_conversation_response(
-        _answer(_fact("The user has a headache today.", turns)), _headache()
+        _answer(_fact("The user has a headache today.", turns)), window
     )
     assert fact["speaker_role"] == expected
     assert fact["turn_refs"] == sorted({10 + n - 1 for n in turns if n in (1, 2)})
@@ -649,7 +654,10 @@ def test_an_ordinary_turn_is_not_taken_for_a_paste(text: str) -> None:
         _answer(_fact(f"The user said: {text}", [1])),
         window,
     )
-    assert fact["speaker_role"] == "user"
+    # Never external (no paste). "My manager said ..." is the manager's
+    # account in the owner's typing, so it is not user_stated either.
+    expected = "assistant" if "manager said" in text else "user"
+    assert fact["speaker_role"] == expected
 
 
 # ═══ only what lies inside a relayed span is someone else's ══════════════

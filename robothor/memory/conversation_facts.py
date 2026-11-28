@@ -32,12 +32,20 @@ exchange as it happened:
     any script, stemmed; :func:`_content`) are in the own text of the owner
     turns it cites, and a fact with no content words is never the user's;
   - that share is greater than the share any other source carries. A source
-    counts every fact word it says that the cited own text does not, and, of
-    the words both say, those it said first (in an earlier turn) or in a turn
-    the fact cites; a relayed span counts all of them. A tie is not the
-    user's;
-  - the owner's sentence that carries the fact best is negated exactly when
-    the fact is (a reply particle such as "No," opening it does not count).
+    counts every fact word it says; only an assistant turn that is not cited,
+    comes after the owner said those words and adds no fact word the own text
+    lacks is an echo, and its words are not counted. A tie is not the user's;
+  - no fact word is said by a guest or a relayed span (anywhere in the window
+    or its context) and missing from the cited own text: a minority of
+    someone else's words riding in disqualifies;
+  - every number, name and rare word of the fact (:func:`_unsaid_specific`)
+    is in the owner's own text, cited or not;
+  - the owner's clause that carries the fact best asserts it
+    (:func:`_asserted`). It is not a question, not someone else's account
+    ("Bob says", "my doctor thinks"), not a wish, doubt or condition the fact
+    does not hedge too, and it is negated exactly when the fact is. Negation
+    includes cessation ("stopped", "no longer", "used to") and other
+    languages; a reply particle such as "No," opening it does not count.
 
   Otherwise the fact takes the lowest label the evidence points to:
   ``external`` when a cited user turn is a guest's, the quote lies in a span,
@@ -762,6 +770,7 @@ _NO_CONTENT = frozenset(
         "now",
         "noted",
         "got",
+        "longer",
         "да",
         "нет",
         "ок",
@@ -830,19 +839,353 @@ def _content(text: str) -> frozenset[str]:
 #: fact says is someone else's or the model's.
 OWN_SHARE = 0.5
 
+#: Negation and cessation, in the languages seen: a clause with one of these
+#: says something is not, or no longer, so. "Stopped", "quit", "used to" and
+#: "no longer" count, so "I don't drink any more" and "The user stopped
+#: drinking" agree. Han characters for "not" match anywhere.
 _NEGATION = re.compile(
-    r"\b(not|no|never|nothing|none|nobody|neither|nor|cannot|without)\b|n['’]t\b", re.IGNORECASE
+    r"\b(not|no|never|nothing|none|nobody|neither|nor|cannot|without|anymore|stopped|stop"
+    r"|stops|quit|quits|hardly|rarely|barely|seldom|nicht|kein|keine|keinen|keiner|nie"
+    r"|niemals|ne|pas|jamais|nunca|nada|non|não|не|нет|никогда)\b"
+    r"|\bno\s+longer\b|\bused\s+to\b|n['’]t\b|[不没沒無无未]",
+    re.IGNORECASE,
 )
-#: A reply particle opening a sentence ("No, I stopped that in spring") answers
-#: the question; it does not negate the sentence after it.
+#: Wishes, doubts, conditions and maybes: the clause does not assert.
+_IRREALIS = re.compile(
+    r"\b(wish|wished|wishes|doubt|doubts|if|would|could|might|maybe|perhaps|imagine|suppose"
+    r"|pretend)\b",
+    re.IGNORECASE,
+)
+#: What lets a fact carry a clause that does not assert: it hedges too.
+_HEDGED_FACT = re.compile(
+    r"\b(wish|wishes|doubt|doubts|if|would|could|might|maybe|perhaps|may|hope|hopes|plan"
+    r"|plans|consider|considering|thinking|wants?|possibly|unsure)\b",
+    re.IGNORECASE,
+)
+#: Someone other than the speaker as the source: "Bob says", "my doctor
+#: thinks", "according to".
+_REPORTED_SPEECH = re.compile(
+    r"\b(?!i\b|we\b)(\w+)\s+(says|said|thinks|thought|believes|reckons|claims|insists"
+    r"|wrote|writes|texted|mentioned|told\s+me|tells\s+me)\b|\baccording\s+to\b",
+    re.IGNORECASE,
+)
+#: A reply particle opening a sentence ("No, I stopped that in spring")
+#: answers the question; it does not negate what follows. Only with a comma,
+#: full stop or "!" after it: "No way I'm moving" is a negation.
 _PARTICLE = re.compile(
-    r"^\s*(no|nope|nah|yes|yeah|yep|ok|okay|sure|well)\b[\s,.!:-]*", re.IGNORECASE
+    r"^\s*(no|nope|nah|yes|yeah|yep|ok|okay|sure|well)\s*[,.!]+\s*", re.IGNORECASE
 )
-_SENTENCES = re.compile(r"[^.!?;\n]+")
+_SENTENCE = re.compile(r"[^.!?;\n]+[.!?;\n]?")
+_CLAUSE_SPLIT = re.compile(r",\s+|\s+but\s+|\s+-\s+", re.IGNORECASE)
 
 
 def _negated(text: str) -> bool:
     return _NEGATION.search(_PARTICLE.sub("", text)) is not None
+
+
+@dataclass(frozen=True)
+class _Clause:
+    text: str
+    question: bool  # its sentence ends in "?"
+    reported: bool  # its sentence gives someone else's account
+
+
+def _clauses(text: str) -> list[_Clause]:
+    out: list[_Clause] = []
+    for m in _SENTENCE.finditer(text):
+        sentence = m.group(0)
+        question = sentence.rstrip().endswith("?")
+        reported = _REPORTED_SPEECH.search(sentence) is not None
+        out.extend(
+            _Clause(part, question, reported)
+            for part in _CLAUSE_SPLIT.split(sentence)
+            if part.strip()
+        )
+    return out
+
+
+#: Words the model uses to paraphrase: a fact may use them without the owner
+#: having written them. Any other word of five letters or more that the
+#: owner's own text lacks is taken as carrying a claim (a drug, a place, a
+#: thing): see :func:`_unsaid_specific`.
+_COMMON_WORDS = frozenset(
+    [
+        "about",
+        "above",
+        "across",
+        "after",
+        "again",
+        "against",
+        "along",
+        "already",
+        "also",
+        "although",
+        "always",
+        "among",
+        "another",
+        "anyone",
+        "anything",
+        "around",
+        "because",
+        "become",
+        "becomes",
+        "before",
+        "begin",
+        "begins",
+        "behind",
+        "being",
+        "below",
+        "between",
+        "both",
+        "bought",
+        "brought",
+        "cannot",
+        "carry",
+        "change",
+        "changed",
+        "changes",
+        "choose",
+        "chose",
+        "chosen",
+        "close",
+        "comes",
+        "consider",
+        "considering",
+        "continue",
+        "continues",
+        "could",
+        "currently",
+        "daily",
+        "decide",
+        "decided",
+        "describe",
+        "described",
+        "dislike",
+        "dislikes",
+        "doing",
+        "during",
+        "early",
+        "either",
+        "enjoy",
+        "enjoys",
+        "enough",
+        "every",
+        "everyone",
+        "everything",
+        "experience",
+        "experiences",
+        "family",
+        "feels",
+        "finally",
+        "finish",
+        "finished",
+        "first",
+        "following",
+        "friend",
+        "friends",
+        "front",
+        "getting",
+        "given",
+        "gives",
+        "going",
+        "great",
+        "happy",
+        "having",
+        "heard",
+        "house",
+        "instead",
+        "intend",
+        "intends",
+        "interested",
+        "later",
+        "least",
+        "leave",
+        "leaves",
+        "leaving",
+        "likes",
+        "little",
+        "lives",
+        "living",
+        "local",
+        "looking",
+        "loves",
+        "making",
+        "maybe",
+        "means",
+        "mention",
+        "mentioned",
+        "might",
+        "months",
+        "morning",
+        "mostly",
+        "moved",
+        "moves",
+        "moving",
+        "never",
+        "night",
+        "often",
+        "other",
+        "others",
+        "owner",
+        "owns",
+        "people",
+        "perhaps",
+        "person",
+        "place",
+        "plans",
+        "planning",
+        "plenty",
+        "prefer",
+        "prefers",
+        "preferred",
+        "previously",
+        "probably",
+        "purchased",
+        "quite",
+        "rather",
+        "really",
+        "reason",
+        "recent",
+        "recently",
+        "regular",
+        "regularly",
+        "remember",
+        "right",
+        "said",
+        "second",
+        "seems",
+        "several",
+        "should",
+        "since",
+        "small",
+        "someone",
+        "something",
+        "sometimes",
+        "soon",
+        "start",
+        "started",
+        "starting",
+        "starts",
+        "still",
+        "stopped",
+        "stops",
+        "stated",
+        "states",
+        "such",
+        "suggest",
+        "suggested",
+        "taking",
+        "tells",
+        "their",
+        "theirs",
+        "them",
+        "themselves",
+        "then",
+        "there",
+        "these",
+        "thing",
+        "things",
+        "think",
+        "thinks",
+        "those",
+        "though",
+        "three",
+        "through",
+        "times",
+        "today",
+        "together",
+        "tomorrow",
+        "towards",
+        "trying",
+        "under",
+        "until",
+        "usually",
+        "various",
+        "very",
+        "wants",
+        "week",
+        "weekly",
+        "weeks",
+        "where",
+        "whether",
+        "which",
+        "while",
+        "whole",
+        "would",
+        "years",
+        "yesterday",
+        "young",
+        "their",
+        "current",
+        "attended",
+        "attends",
+        "attending",
+        "purchase",
+        "purchases",
+        "buying",
+        "selling",
+        "owned",
+        "owning",
+        "received",
+        "receives",
+        "recommended",
+        "recommends",
+        "recommend",
+        "considering",
+        "wants",
+        "wanted",
+        "visiting",
+        "visited",
+        "works",
+        "working",
+        "worked",
+        "studying",
+        "studied",
+        "learning",
+        "learned",
+        "learns",
+        "playing",
+        "played",
+        "travelling",
+        "traveling",
+        "travelled",
+        "traveled",
+        "returned",
+        "returns",
+        "spends",
+        "spending",
+        "spent",
+        "switched",
+        "switches",
+        "switching",
+        "changing",
+        "moving",
+    ]
+)
+
+
+def _unsaid_specific(fact_text: str, own: frozenset[str], own_text: str) -> bool:
+    """A number, a name or a rare word of the fact that the owner's own text
+    (any of their turns) never has: "warfarin" for "I take vitamins", "Rex"
+    for "my dog". A rare word is one of five letters or more outside
+    :data:`_COMMON_WORDS`; words in other scripts are left to the share."""
+    owned = own | _content(own_text)
+    common = {_stem(w) for w in _COMMON_WORDS}
+    words = re.findall(r"[^\W_]+", _MODEL_DATES.sub(" ", fact_text))
+    for n, word in enumerate(words):
+        folded = word.casefold()
+        if folded in _NO_CONTENT:
+            continue
+        stem = _stem(folded)
+        if stem in owned:
+            continue
+        if word.isdigit():
+            return True
+        if n > 0 and word[:1].isupper() and word.isascii():
+            return True  # a name the owner never wrote
+        if word.isascii() and len(word) >= 5 and stem not in common:
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -944,24 +1287,28 @@ def _trust(
     own = fact & frozenset().union(*(read.own_words[i] for i in own_turns))
     first_own = {w: min(i for i in own_turns if w in read.own_words[i]) for w in own}
 
+    # A specific word may come from any turn of the owner's own text, cited
+    # or not ("laptop" from the question they asked first).
+    all_own_text = " ".join(read.own_text)
+
     def share(source: _Source) -> float:
         if not fact:
             return 0.0
-        counted = {
-            w
-            for w in fact & source.words
-            # An echo of the owner's own words by a later, uncited turn is
-            # not another source of them.
-            if w not in own
-            or source.span
-            or source.index in cited_set
-            or source.index < first_own[w]
-        }
+        said = fact & source.words
+        # An assistant turn that only repeats words the owner said first is an
+        # echo, not another source of them. A guest's turn or a relayed span
+        # is never an echo, and nor is an assistant turn adding any fact word
+        # the owner did not say.
+        echo = source.label == "assistant" and source.index not in cited_set and said <= own
+        counted = {w for w in said if not (echo and source.index > first_own[w])}
         return len(counted) / len(fact)
 
     best = {"assistant": 0.0, "external": 0.0}
     for source in read.sources:
         best[source.label] = max(best[source.label], share(source))
+    # Any fact word a guest or a relayed span says, and the owner's own text
+    # does not, is someone else's claim riding in: never the owner's.
+    foreign = frozenset().union(*(s.words for s in read.sources if s.label == "external"))
     own_share = len(own) / len(fact) if fact else 0.0
     if (
         model_says_user
@@ -969,7 +1316,9 @@ def _trust(
         and not lowered_external
         and own_share >= OWN_SHARE
         and own_share > max(best.values())
-        and _polarity_agrees(fact_text, fact, [read.own_text[i] for i in own_turns])
+        and not (fact & foreign) - own
+        and not _unsaid_specific(fact_text, own, all_own_text)
+        and _asserted(fact_text, fact, [read.own_text[i] for i in own_turns])
     ):
         return "user"
     # Not the owner's: the lowest label any evidence points to. A fact drawn
@@ -984,16 +1333,22 @@ def _trust(
     return "assistant"
 
 
-def _polarity_agrees(fact_text: str, fact: frozenset[str], own_texts: list[str]) -> bool:
-    """The owner's sentence that carries the fact best says it the same way
-    round: "No, I don't have diabetes" never carries "The user has diabetes"."""
+def _asserted(fact_text: str, fact: frozenset[str], own_texts: list[str]) -> bool:
+    """The owner's clause that carries the fact best asserts it, the same way
+    round: not a question, not someone else's account, not a wish, doubt or
+    condition the fact does not hedge too, and negated exactly when the fact
+    is ("No, I don't have diabetes" never carries "The user has diabetes")."""
     best, best_overlap = None, 0
     for text in own_texts:
-        for m in _SENTENCES.finditer(text):
-            overlap = len(fact & _content(m.group(0)))
+        for clause in _clauses(text):
+            overlap = len(fact & _content(clause.text))
             if overlap > best_overlap:
-                best, best_overlap = m.group(0), overlap
-    return best is not None and _negated(best) == _negated(fact_text)
+                best, best_overlap = clause, overlap
+    if best is None or best.question or best.reported:
+        return False
+    if _IRREALIS.search(best.text) and not _HEDGED_FACT.search(fact_text):
+        return False
+    return _negated(best.text) == _negated(fact_text)
 
 
 #: How far the model's date may be from the day its phrase names and still be
