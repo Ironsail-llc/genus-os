@@ -1721,13 +1721,32 @@ def _segment_to_judge(pool: list[dict[str, Any]], head: int) -> dict[str, Any] |
         return None
     if any(r.get("kind") == "segment" for r in pool[:head]):
         return None
+    picked = _segments_to_judge(pool, head, 1)
+    return picked[0] if picked else None
+
+
+#: Conversation rows judged beside a head of facts that holds none. A window
+#: is a single exchange, and look-alike conversations (another company's note
+#: of the same shape) rank beside the right one, so the first row past the
+#: head is often the wrong one: the reranker judges the first three.
+JUDGED_ROWS = 3
+
+
+def _segments_to_judge(
+    pool: list[dict[str, Any]], head: int, n: int = JUDGED_ROWS
+) -> list[dict[str, Any]]:
+    """The first ``n`` conversation rows past the head that add evidence
+    (:func:`_segment_to_judge`'s rule); none when the head holds one."""
+    if head <= 0 or len(pool) <= head:
+        return []
+    if any(r.get("kind") == "segment" for r in pool[:head]):
+        return []
     conversation = [r for r in pool if r.get("kind") == "segment"]
     framing = _framing_tokens(conversation)
     known: set[str] = set().union(*(_row_tokens(r) for r in pool[:head]))
-    return next(
-        (r for r in pool[head:] if r.get("kind") == "segment" and _row_tokens(r) - framing - known),
-        None,
-    )
+    return [
+        r for r in pool[head:] if r.get("kind") == "segment" and _row_tokens(r) - framing - known
+    ][:n]
 
 
 #: Share of a pool's conversation rows a word must appear in to count as
@@ -1750,9 +1769,11 @@ def _framing_tokens(rows: list[dict[str, Any]]) -> frozenset[str]:
 
 
 def _last_in_head(
-    ranked: list[dict[str, Any]], key: tuple[str, Any] | None
+    ranked: list[dict[str, Any]],
+    key: tuple[str, Any] | list[tuple[str, Any]] | None,
 ) -> list[dict[str, Any]]:
-    """``ranked`` with the judged segment ``key`` moved to its last place.
+    """``ranked`` with the judged segment ``key`` (or each of several keys,
+    in their order in ``ranked``) moved to its last places.
 
     A segment judged in beside a head of facts takes the head's last place,
     whatever its score: read first, it made the answer model abstain on the
@@ -1761,10 +1782,11 @@ def _last_in_head(
     what the context can hold. The row is marked ``judged_in`` so that
     ``apply_reserved`` does not hand its place to a reserved pick.
     """
-    if key is None:
+    if not key:
         return ranked
-    rows = [r for r in ranked if (r.get("kind"), r.get("id")) != key]
-    moved = [r for r in ranked if (r.get("kind"), r.get("id")) == key]
+    keys = {key} if isinstance(key, tuple) else set(key)
+    rows = [r for r in ranked if (r.get("kind"), r.get("id")) not in keys]
+    moved = [r for r in ranked if (r.get("kind"), r.get("id")) in keys]
     for r in moved:
         r["judged_in"] = True
     return [*rows, *moved]
@@ -1793,20 +1815,25 @@ async def _rank_pool(
             # pool and the blend makes the final cut.
             rerank_topk = max(limit * 4, 24) if _rerank_wide_enabled() else limit
             head = scored_head_size()
-            judge = _segment_to_judge(pool, head)
-            kept: tuple[str, Any] | None = None
-            if judge is None:
+            judges = _segments_to_judge(pool, head)
+            kept: list[tuple[str, Any]] = []
+            if not judges:
                 reranked: list[dict[str, Any]] = await rerank_with_fallback(
                     query, pool, top_k=rerank_topk
                 )
             else:
-                # One more pair: the head as always, then the segment. Judged
-                # relevant, it takes one of the head's places; otherwise it
-                # is dropped and the result is what it is without it.
-                key = ("segment", judge.get("id"))
-                ordered = [*pool[:head], judge, *(r for r in pool[head:] if r is not judge)]
+                # A few more pairs: the head as always, then the conversation
+                # rows. Each judged relevant takes one of the head's places;
+                # the others are dropped, and the result is what it is
+                # without them.
+                keys = [("segment", j.get("id")) for j in judges]
+                ids = {id(j) for j in judges}
+                ordered = [*pool[:head], *judges, *(r for r in pool[head:] if id(r) not in ids)]
                 scored = await rerank_with_fallback(
-                    query, ordered, top_k=rerank_topk + 1, max_candidates=head + 1
+                    query,
+                    ordered,
+                    top_k=rerank_topk + len(judges),
+                    max_candidates=head + len(judges),
                 )
                 if not any(r.get("rerank_score") is not None for r in scored):
                     # Unavailable, or every pair failed: nothing was judged,
@@ -1816,10 +1843,13 @@ async def _rank_pool(
                     reranked = [
                         r
                         for r in scored
-                        if (r.get("kind"), r.get("id")) != key or _judged_relevant(r)
+                        if (r.get("kind"), r.get("id")) not in keys or _judged_relevant(r)
                     ][:rerank_topk]
-                    if any((r.get("kind"), r.get("id")) == key for r in reranked):
-                        kept = key
+                    kept = [
+                        (r.get("kind"), r.get("id"))
+                        for r in reranked
+                        if (r.get("kind"), r.get("id")) in keys
+                    ]
             logger.info(
                 "search_facts rerank: %d candidates → %d survivors (top_k=%d) in %dms",
                 len(pool),

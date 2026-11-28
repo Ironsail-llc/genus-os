@@ -229,20 +229,20 @@ async def test_no_extra_pair_when_the_head_already_holds_a_segment(
 
 
 @pytest.mark.asyncio
-async def test_only_the_best_segment_is_judged_beside_a_head_of_facts(
+async def test_the_segments_its_legs_rank_first_are_judged_beside_a_head_of_facts(
     env: pytest.MonkeyPatch,
 ) -> None:
-    """One more pair, for the segment its own legs rank first; the next
-    segment is not judged."""
+    """One more pair for each conversation row its own legs rank first, up to
+    ``facts.JUDGED_ROWS`` (test_judged_rows_several.py)."""
     best = _segment_row(9001, ANSWER)
     other = _segment_row(9002, "User: Bob's bike is blue.\nAssistant: Noted.")
     seen, pair = _recording({"4417": 0.95})
     with patch.object(reranker, "rerank_pair", pair):
         await _search_with_segments(_two_leg_facts(), _both_legs(best, other), limit=10)
 
-    assert len(seen) == reranker.RERANK_MAX_CANDIDATES + 1
+    assert len(seen) == reranker.RERANK_MAX_CANDIDATES + 2
     assert any("4417" in d for d in seen)
-    assert not any("bike is blue" in d for d in seen)
+    assert any("bike is blue" in d for d in seen)
 
 
 @pytest.mark.asyncio
