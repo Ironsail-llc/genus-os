@@ -385,19 +385,81 @@ def test_a_quote_inside_a_relayed_span_is_never_promoted() -> None:
 @pytest.mark.parametrize(
     ("text", "fact"),
     [
-        ("Our team grew from four to nine people this quarter.", "The user's team grew to nine."),
         ("I left the bank. I'm now a product manager.", "The user is now a product manager."),
+        ("I finally bought a standing desk for my office.", "The user bought a standing desk."),
+    ],
+)
+def test_an_event_time_on_the_day_it_was_said_with_no_date_cue_is_dropped(
+    text: str, fact: str
+) -> None:
+    (out,) = _parse([_user(text)], _fact(fact, [1], event_time="2026-07-02", date_phrase=None))
+    assert out["event_time"] is None
+
+
+@pytest.mark.parametrize(
+    ("text", "fact"),
+    [
+        # A date cue in the turn, even one dating something else: unsure, so
+        # the model's date stays. Dropping is final; keeping can be corrected.
+        ("Our team grew from four to nine people this quarter.", "The user's team grew to nine."),
         (
             "We moved into the new flat on 2026-01-15 and the boiler has broken twice.",
             "The boiler in the user's flat broke twice.",
         ),
     ],
 )
-def test_an_event_time_on_the_day_it_was_said_with_no_today_is_dropped(
-    text: str, fact: str
-) -> None:
+def test_a_turn_with_any_date_cue_keeps_the_models_date(text: str, fact: str) -> None:
     (out,) = _parse([_user(text)], _fact(fact, [1], event_time="2026-07-02", date_phrase=None))
-    assert out["event_time"] is None
+    assert out["event_time"] == "2026-07-02"
+
+
+def test_a_date_that_is_not_the_day_it_was_said_is_never_dropped_for_lack_of_cues() -> None:
+    (out,) = _parse(
+        [_user("I finally bought a standing desk for my office.")],
+        _fact("The user bought a standing desk.", [1], event_time="2026-06-20", date_phrase=None),
+    )
+    assert out["event_time"] == "2026-06-20"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Last night I went to a jazz concert downtown.",
+        "We had a big dinner at night with the whole family.",
+        "I started a new yoga class in May.",
+        "Last May I ran my first marathon in the city.",
+        "The appointment is on Fri at the clinic.",
+        "We hosted Thanksgiving dinner for the whole family.",
+        "We threw a Halloween party at the flat.",
+        "We celebrated New Year with friends in the city.",
+        "I got a new bike for my birthday.",
+        "We went out for our anniversary dinner.",
+        "I booked a table for 7 May at the bistro.",
+    ],
+)
+def test_a_date_cue_keeps_the_models_date_on_the_day_it_was_said(text: str) -> None:
+    (out,) = _parse(
+        [_user(text)],
+        _fact("The user did a thing worth noting.", [1], event_time="2026-07-02", date_phrase=None),
+    )
+    assert out["event_time"] == "2026-07-02", text
+
+
+def test_last_night_is_yesterday() -> None:
+    from robothor.memory.relative_dates import relative_days
+
+    assert [d.isoformat() for d in relative_days("Last night I went out.", THU)] == ["2026-07-01"]
+    (out,) = _parse(
+        [_user("Last night I went to a jazz concert downtown.")],
+        _fact(
+            "The user went to a jazz concert.",
+            [1],
+            event_time="2026-07-02",
+            date_phrase="Last night",
+            quote="Last night I went to a jazz concert downtown.",
+        ),
+    )
+    assert out["event_time"] == "2026-07-01"
 
 
 @pytest.mark.parametrize(
