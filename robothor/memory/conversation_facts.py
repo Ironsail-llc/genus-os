@@ -24,9 +24,10 @@ exchange as it happened:
   hold, and else the assistant's (``agent_generated``):
 
   - the model says the user said it;
-  - no content word of the fact comes only from assistant text: a word of
-    the fact that an assistant turn of the window or its context says is said
-    by a cited owner turn too (:func:`_borrowed_from_assistant`). A "yes" to
+  - the fact is carried by the owner's words, not the assistant's: of its
+    content words, more are said by a cited owner turn than are said only by
+    an assistant turn of the window or its context
+    (:func:`_borrowed_from_assistant`; a tie is the assistant's). A "yes" to
     "Do you live in Lakeside?" does not make "The user lives in Lakeside" the
     user's own words, and neither does "Ok, thanks" after the assistant's
     inference;
@@ -36,7 +37,7 @@ exchange as it happened:
     beside it is the question the user answered.
 
   Assistant text never becomes a user-stated fact: a fact whose words come
-  from an assistant turn and not from the owner's is the assistant's;
+  mostly, or only, from an assistant turn is the assistant's;
 * each fact keeps the chat message ids it came from (``turn_refs``) and when it
   was said (``mentioned_at``), so it can be linked back to its source turns;
 * the model dates each fact and quotes the phrase it dated from; a relative
@@ -550,15 +551,22 @@ _NO_CONTENT = frozenset(
 )
 
 
+def _stem(word: str) -> str:
+    """A crude stem, the same on both sides of a comparison: "cycling",
+    "cycles" and "cycle" all meet, and so do "lives" and "living"."""
+    for suffix in ("ing", "ed", "es", "s"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3 and not word.endswith("ss"):
+            word = word[: -len(suffix)]
+            break
+    return word[:-1] if len(word) > 3 and word.endswith("e") else word
+
+
 def _content(text: str) -> set[str]:
-    """The content words of ``text``, lower-cased, a plural or possessive ``s``
-    trimmed so "mornings" meets "morning"."""
+    """The content words of ``text``, lower-cased and stemmed (:func:`_stem`)."""
     out = set()
     for word in re.findall(r"[a-z0-9]+", text.lower().replace("'s", "").replace("’s", "")):
-        if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
-            word = word[:-1]
         if word not in _NO_CONTENT:
-            out.add(word)
+            out.add(_stem(word))
     return out
 
 
@@ -596,14 +604,23 @@ def _quoted_from_owner(cited: list[ConversationTurn], quote: Any, fact_text: str
 def _borrowed_from_assistant(
     fact_text: str, cited: list[ConversationTurn], assistant_turns: list[ConversationTurn]
 ) -> bool:
-    """A content word of the fact is said by an assistant turn and by no cited
-    turn the owner wrote: the fact carries the assistant's words, not the
-    user's ("Yes." to "Do you live in Lakeside?")."""
-    owner = set().union(
+    """The fact is carried by the assistant's words rather than the owner's.
+
+    Its content words found in an assistant turn and in no cited owner turn
+    are counted against those found in a cited owner turn; unless the owner's
+    are more, the fact is the assistant's. A "Yes." to "Do you live in
+    Lakeside?" has nothing of the owner's and stays the assistant's; "No, I
+    stopped that in spring and count calories" to "Still on the keto diet?"
+    carries the fact in the owner's words, borrowing only what "that" refers
+    to. A tie fails closed.
+    """
+    fact = _content(fact_text)
+    owner = fact & set().union(
         *(_content(t.text) for t in cited if t.role == "user" and t.author_is_owner)
     )
     said = set().union(*(_content(t.text) for t in assistant_turns))
-    return bool((_content(fact_text) & said) - owner)
+    assistant_only = (fact & said) - owner
+    return bool(assistant_only) and len(owner) <= len(assistant_only)
 
 
 #: How far the model's date may be from the day its phrase names and still be
@@ -807,8 +824,8 @@ def parse_conversation_response(
     is someone else's, or the fact's quote lies in a span relaying someone
     else's words (:func:`relayed_spans`); else ``user`` only under every
     condition of the module docstring's trust rule: the model says the user
-    said it, no content word of the fact comes from assistant text alone
-    (:func:`_borrowed_from_assistant`), and either every number cited is a
+    said it, the fact is carried by the owner's words rather than the
+    assistant's (:func:`_borrowed_from_assistant`), and either every number cited is a
     user turn of the window, or every number is a window turn and the quote is
     the owner's own words carrying the fact (:func:`_quoted_from_owner`); else
     ``assistant``), ``about_user``, ``kind``, ``turn_refs`` (the chat message
