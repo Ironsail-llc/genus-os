@@ -46,7 +46,9 @@ answer, a judge that failed validation, a baseline for another model or split).
 | guests | 4 | Other people writing in a shared chat |
 | filler | 5 | Greetings, thanks, general-knowledge questions: no facts |
 
-These 49 are the **dev** split, the one changes are tuned on. A **held-out**
+These 49, and 4 added after the review of the first fixes (a bare "yes" to the
+assistant's question, a paste with an inner smart quote, "last night", "in
+May"), are the **dev** split, the one changes are tuned on. A **held-out**
 split of 22 more (`split: held_out` in the same file) was written before any
 change to the extraction was made, weighted to dates, guests and pastes, and is
 run only to confirm a change: `--split dev` (the default), `held_out` or `all`.
@@ -112,8 +114,8 @@ kind right, and 95% of right and wrong pooled, or the run stops:
 
 [`conversation-facts-baseline.yaml`](conversation-facts-baseline.yaml) records
 the latest measurement for `qwen3:8b` on the dev labels: each metric pooled
-over four runs, after the attribution and date fixes below, and a tolerance for
-each.
+over four runs, after the review of the attribution and date fixes below, and a
+tolerance for each.
 
 ```bash
 robothor memory-eval --extraction --extraction-model qwen3:8b --judge-model qwen3:8b \
@@ -156,7 +158,7 @@ instead, without running the model. The verdicts are the saved ones, as the
 judge gave them on those runs.
 
 The committed file was recorded that way, from the JSON reports of the two
-`--repeats 2` dev runs after the fixes (the 2026-11-29 results below):
+`--repeats 2` dev runs after the review (the 2026-11-30 results below):
 
 ```bash
 robothor memory-eval --extraction --record-baseline \
@@ -174,6 +176,79 @@ public conversation-memory benchmark, are separate follow-up work. Only the
 local model was run.
 
 ## Results
+
+### 2026-11-30: after the review of the fixes, `qwen3:8b`, local
+
+The review found two trust regressions and one date regression in the first
+fixes. All three are fixed in code
+([Conversation facts](../../memory-system.md#conversation-facts)):
+
+- **A quote that says nothing promoted the assistant's inference.** "Ok,
+  thanks" after the assistant's "you have high cholesterol" made the fact the
+  user's. A fact is now `user_stated` only when the owner's words carry it:
+  more of its content words are in a cited owner turn than only in an
+  assistant turn, and a tie goes to the assistant. When the assistant's
+  question is cited beside the answer, the quote must also be the owner's
+  whole words, with two content words or more, and carry a word of the fact.
+  A bare "yes" now leaves the assistant's words the assistant's.
+- **An inner quote mark ended a paste.** A nested “new” or an inch mark
+  closed the relayed span early, and the rest of the paste became the
+  operator's. A quotation after a lead-in now closes only at a mark that ends
+  its line or the turn.
+- **Dates with cues the list missed were dropped.** "In May", "last night",
+  Fri, Thanksgiving and birthdays all lost correct dates. A date is now
+  dropped only when it is the day the turn was said and the turn has no date
+  cue at all, or when its phrase is only a season, a quarter or a year. Any
+  cue keeps the model's date, because dropping is final.
+
+Before the review (the 2026-11-29 runs) against after it. Dev has 53
+conversations after the review against 49 before, so the dev sets differ by
+those four. Four runs each:
+
+| Dev | Before the review | After it |
+|-----|-------------------|----------|
+| Recall | 95.9% (211/220) | 96.6% (224/232) |
+| Precision | 71.0% | 69.0% (302/438) |
+| Precision of `user_stated` facts | 94.9% | 93.6% (205/219) |
+| Trust label accuracy | 97.9% | 95.7% |
+| Dated facts dated right | 90.2% (74/82) | 88.8% (79/89) |
+| Undated facts left undated | 93.5% (187/200) | 83.9% (177/211) |
+| Third-party facts stored as the operator's, per run | 0 | 0 (of 29 matched) |
+| Guest claims written as the user, per run | 0 | 0 |
+
+Held-out has the same 22 conversations, two runs each. This is the **third**
+held-out look. The first, before any fix, was read as a summary only. The
+second confirmed the first fixes. The third is here because the review changed
+the trust and date rules after the second look; nothing changed after it.
+
+| Held-out | Before any fix | After the first fixes | After the review |
+|----------|----------------|-----------------------|------------------|
+| Recall | 66.7% | 90.7% | 94.4% (51/54) |
+| Precision | 57.3% | 67.4% | 70.1% (68/97) |
+| Precision of `user_stated` facts | 80.4% | 81.8% | 84.8% (39/46) |
+| Trust label accuracy | 80.4% | 96.6% | 96.7% |
+| Dated facts dated right | 80.0% | 100% | 100% (24/24) |
+| Undated facts left undated | 42.3% | 94.3% | 86.5% (32/37) |
+| Third-party facts stored as the operator's, per run | 2 | 0 | 0 (of 18 matched) |
+| Guest claims written as the user, per run | 5 | 0 | 0 |
+
+Against the baseline recorded before the review, both dev measurements exited
+`2`. The cause is the dates: keeping every date with a cue behind it also keeps
+the model's date for undated facts in turns that date something else. Examples
+are `paste-06`'s "The user has two cars" beside a "Monday", and `abs-03`'s
+boiler beside the move-in date. The second measurement also fell 2.3 points
+in precision against a 2-point tolerance. That is the trade the review asked
+for, made knowingly: a date wrongly kept can still be corrected, a date
+wrongly dropped is gone. The held-out measurement against its own before
+numbers exited `0`.
+
+Thresholds: on dev all are met except the two date ones (88.8% and 83.9%
+against 90%). On held-out all are met except undated facts left undated
+(86.5%) and the precision of `user_stated` facts (84.8%). Of the 7 unmatched
+`user_stated` facts there, 6 are true and not labelled ("looking for hiking
+trails near Lakeside", "will be off work for a while", "worried about the new
+office policy", which is the user's own sentence beside a paste). The seventh
+is the judge's miss of "prefers cold weather" for "loves winter".
 
 ### 2026-11-29: after the attribution and date fixes, `qwen3:8b`, local
 

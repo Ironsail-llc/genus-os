@@ -1415,14 +1415,15 @@ scores it with the memory eval's judge, validated on every run
 ([EXTRACTION.md](benchmarks/memory/EXTRACTION.md)). On a local `qwen3:8b`,
 on the dev conversations (held-out in brackets):
 
-* recall 95.9% (90.7%), trust label 97.9% (96.6%);
-* dates right on 90.2% (100%) of dated facts, and 93.5% (94.3%) of undated
-  facts left undated;
+* recall 96.6% (94.4%), trust label 95.7% (96.7%);
+* dates right on 88.8% (100%) of dated facts, and 83.9% (86.5%) of undated
+  facts left undated. Any date cue in a turn keeps the model's date, because
+  dropping a date is final;
 * no third-party fact stored as the operator's own, and no guest's claim
   written as the user.
 
-Precision is 71.0% (67.4%), mostly because the labels hold little of the
-assistant's advice; the precision of `user_stated` facts is 94.9% (81.8%).
+Precision is 69.0% (70.1%), mostly because the labels hold little of the
+assistant's advice; the precision of `user_stated` facts is 93.6% (84.8%).
 
 `--baseline docs/benchmarks/memory/conversation-facts-baseline.yaml` compares a
 run against these recorded numbers and exits 2 when a metric regressed beyond
