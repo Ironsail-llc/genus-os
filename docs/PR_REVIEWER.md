@@ -42,6 +42,23 @@ result, never dropped silently. A row and its clone directory use the
 repository's casing as configured, or GitHub's own (`base.repo.full_name`)
 for one not listed — never how someone typed it.
 
+**Which Chat spaces it reads.** The spaces in
+`ROBOTHOR_PR_REVIEW_CHAT_SPACE`, and with `ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES`
+also every named space the reviewer's Google account is a member of, so adding
+the account to a space is all it takes. Direct messages and group chats are
+never read, and `ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES` keeps a space out of
+discovery (a space listed explicitly is still read). The account's spaces are
+listed at most every 10 minutes and the list is cached; if listing fails the
+cached list is used and the failure is in the intake's `errors`. A space the
+account has just joined, or rejoined, is read back
+`ROBOTHOR_PR_REVIEW_CHAT_LOOKBACK_MINUTES` on its first poll. Listed spaces
+keep their cursors and are always polled first; discovered spaces share a
+90-second budget per run, and any left over (`chat_spaces_deferred` in the
+result) are polled first on the next run. A pull request already answered in
+one space's thread stays there: a link to it posted in a discovered space is
+recorded and otherwise ignored, while one posted in a listed space moves the
+conversation, as before.
+
 **Intake is deterministic.** `pr_review_intake` never calls a model. A
 top-level Chat message linking a pull request claims it with a reaction and
 queues an initial review when the link is to a listed repository, another
@@ -292,8 +309,10 @@ never left running.
    |---|---|
    | `ROBOTHOR_PR_REVIEW_REPOS` | `owner/repo,owner/other` — the repositories it watches and their ticket prefixes (`owner/repo:PREFIX`); requested reviews are done in any repository the token can read |
    | `ROBOTHOR_PR_REVIEW_WATCH_REPOS` | `false` (default) reviews only pull requests posted in Chat or requesting the bot; `true` reviews every open pull request in the repos |
-   | `ROBOTHOR_PR_REVIEW_CHAT_SPACE` | `spaces/…` to watch and announce in — comma-separated for several review channels, each watched the same way, every answer going back to the space the PR was posted in; empty for GitHub only |
-   | `ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS` | the `users/…` the gws CLI posts as, so its own messages are never requests |
+   | `ROBOTHOR_PR_REVIEW_CHAT_SPACE` | `spaces/…` to watch and announce in — comma-separated for several review channels, each watched the same way, every answer going back to the space the PR was posted in; empty, with `_CHAT_ALL_SPACES` off, for GitHub only |
+   | `ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES` | `true` also watches every named space the gws account is a member of (not direct messages or group chats); `false` (default) watches only the listed spaces |
+   | `ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES` | `spaces/…` (comma-separated) the all-spaces setting never watches; a space in `_CHAT_SPACE` is still watched |
+   | `ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS` | the `users/…` the gws CLI posts as, so its own messages are never requests. Required with `_CHAT_ALL_SPACES`: every space the account is in is read |
    | `ROBOTHOR_PR_REVIEW_BOT_LOGIN` | GitHub login whose requested reviews it picks up — requests naming that login directly (`user-review-requested:`); a review requested from a team the login belongs to is ignored |
    | `ROBOTHOR_PR_REVIEW_PEER_LOGINS` | logins of other automated reviewers paired with this one: they are kept out of the prompt and their replies queue nothing (see [Paired reviewers](#paired-reviewers)) |
    | `ROBOTHOR_PR_REVIEW_REQUIRE_TICKET` / `_TICKET_PREFIXES` | the optional ticket rule; prefixes as `owner/repo:PREFIX` or bare `PREFIX` |
@@ -339,9 +358,14 @@ requests. Each one runs under its own GitHub account and names the other in
   author and head commit, and threads are resolved by the review that opened
   them, so neither touches the other's.
 
-Give only one of the pair a Chat space (`ROBOTHOR_PR_REVIEW_CHAT_SPACE`): a
-link is claimed and announced once. The other picks its pull requests up from
-`ROBOTHOR_PR_REVIEW_WATCH_REPOS` or from a review requested of its login.
+**Chat spaces.** A space both reviewers read — listed for both, or one both
+accounts are members of with `ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES` — gets a claim
+and a result from each, which is the point of a blind pair. Put each
+reviewer's Chat user in the other's `ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS`
+(beside its own), so neither treats the other's messages as requests. To have
+a link claimed and announced only once, give only one of the pair the space;
+the other picks its pull requests up from `ROBOTHOR_PR_REVIEW_WATCH_REPOS` or
+from a review requested of its login.
 
 ### Comparing a pair
 
@@ -548,6 +572,12 @@ coding jobs in flight:
   to 20 per call): one that is merged or closed is left out and its row
   closed, so it is never checked again; one that could not be checked is
   listed with `verified: false` and raises no alert;
+- **coverage.chat** — which Chat spaces are watched: `mode` (`listed` or
+  `all`), when the account's spaces were last listed (`discovered_at`), the
+  `excluded` spaces, and each watched space's `name`, `display_name`,
+  `origin` (`listed` or `discovered`) and `last_message_at` (how far its
+  cursor has read). With all spaces on, a space list not refreshed for 30
+  minutes is an alert: newly joined spaces are not being picked up;
 - **`pr=`** — one pull request's state, links and review history;
 - **paired** — only with [paired reviewers](#paired-reviewers) configured:
   how this reviewer compares with each peer. See

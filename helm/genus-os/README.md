@@ -692,6 +692,23 @@ engine, give that cell's `tenants[]` entry its own `coding` block with the same
 keys; the paths land on the cell's own workspace volume, and
 `sandbox.relaxPodSecurity` then applies to that cell's engine alone.
 
+The reviewer's own settings go in that entry's `env`. To have it watch every
+Google Chat space its Google account is a member of, rather than a hand-kept
+list, set the all-spaces flag and name the account's Chat user so its own
+messages are never requests:
+
+```yaml
+tenants:
+  - id: child-a
+    coding: {enabled: true}
+    googleWorkspace: {enabled: true}
+    env:
+      ROBOTHOR_PR_REVIEW_REPOS: "example-org/app"
+      ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES: "true"
+      ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS: "users/000000000000000000000"
+      # ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES: "spaces/AAAAexample1"
+```
+
 **Credentials.** Both go in the `engine-providers` class, never in `engine.env`:
 `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`; the chart selects token
 auth, because there is no interactive login in a pod) and `GITHUB_TOKEN` for
