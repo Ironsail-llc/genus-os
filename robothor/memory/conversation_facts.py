@@ -1164,11 +1164,17 @@ _COMMON_WORDS = frozenset(
 )
 
 
-def _unsaid_specific(fact_text: str, own: frozenset[str], own_text: str) -> bool:
-    """A number, a name or a rare word of the fact that the owner's own text
-    (any of their turns) never has: "warfarin" for "I take vitamins", "Rex"
-    for "my dog". A rare word is one of five letters or more outside
-    :data:`_COMMON_WORDS`; words in other scripts are left to the share."""
+def _unsaid_specific(
+    fact_text: str, own: frozenset[str], own_text: str, others: frozenset[str] = frozenset()
+) -> bool:
+    """A specific word of the fact that the owner's own text (any of their
+    turns) never has: a number, a name ("Rex" for "my dog"), or a rare word
+    that another source says ("warfarin" from "Are you on warfarin?" for "I
+    take vitamins"). A rare word is one of five letters or more outside
+    :data:`_COMMON_WORDS`; ``others`` are the words of every assistant turn,
+    guest turn and relayed span. A rare word no turn says at all is the
+    model's paraphrase as often as an invention, and is left to the share
+    (a documented limit)."""
     owned = own | _content(own_text)
     common = {_stem(w) for w in _COMMON_WORDS}
     words = re.findall(r"[^\W_]+", _MODEL_DATES.sub(" ", fact_text))
@@ -1183,7 +1189,7 @@ def _unsaid_specific(fact_text: str, own: frozenset[str], own_text: str) -> bool
             return True
         if n > 0 and word[:1].isupper() and word.isascii():
             return True  # a name the owner never wrote
-        if word.isascii() and len(word) >= 5 and stem not in common:
+        if word.isascii() and len(word) >= 5 and stem not in common and stem in others:
             return True
     return False
 
@@ -1317,7 +1323,9 @@ def _trust(
         and own_share >= OWN_SHARE
         and own_share > max(best.values())
         and not (fact & foreign) - own
-        and not _unsaid_specific(fact_text, own, all_own_text)
+        and not _unsaid_specific(
+            fact_text, own, all_own_text, frozenset().union(*(s.words for s in read.sources))
+        )
         and _asserted(fact_text, fact, [read.own_text[i] for i in own_turns])
     ):
         return "user"
@@ -1334,21 +1342,33 @@ def _trust(
 
 
 def _asserted(fact_text: str, fact: frozenset[str], own_texts: list[str]) -> bool:
-    """The owner's clause that carries the fact best asserts it, the same way
-    round: not a question, not someone else's account, not a wish, doubt or
-    condition the fact does not hedge too, and negated exactly when the fact
-    is ("No, I don't have diabetes" never carries "The user has diabetes")."""
-    best, best_overlap = None, 0
-    for text in own_texts:
-        for clause in _clauses(text):
-            overlap = len(fact & _content(clause.text))
+    """Each clause of the fact is asserted by the owner's clause that carries
+    it best (the first on a tie): not a question, not someone else's account,
+    not a wish, doubt or condition the fact does not hedge too, and negated
+    exactly when that clause of the fact is ("No, I don't have diabetes" never
+    carries "The user has diabetes"; "not vegan but happy to cook vegan" is
+    two clauses, each matched with its own)."""
+    own_clauses = [c for text in own_texts for c in _clauses(text)]
+    plain = _MODEL_DATES.sub(" ", fact_text)
+    fact_parts = [p for p in _CLAUSE_SPLIT.split(plain) if _content(p)] or [plain]
+    carried_any = False
+    for part in fact_parts:
+        words = _content(part)
+        best, best_overlap = None, 0
+        for clause in own_clauses:
+            overlap = len(words & _content(clause.text))
             if overlap > best_overlap:
                 best, best_overlap = clause, overlap
-    if best is None or best.question or best.reported:
-        return False
-    if _IRREALIS.search(best.text) and not _HEDGED_FACT.search(fact_text):
-        return False
-    return _negated(best.text) == _negated(fact_text)
+        if best is None:
+            continue  # this clause of the fact is carried by no own clause
+        carried_any = True
+        if best.question or best.reported:
+            return False
+        if _IRREALIS.search(best.text) and not _HEDGED_FACT.search(part):
+            return False
+        if _negated(best.text) != _negated(part):
+            return False
+    return carried_any
 
 
 #: How far the model's date may be from the day its phrase names and still be
