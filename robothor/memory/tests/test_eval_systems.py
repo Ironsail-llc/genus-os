@@ -230,8 +230,10 @@ def _check_bundle(bundle: es.ContextBundle, world: ew.World, budget: int | None)
     for item in bundle.items:
         assert DECOY_TEXT not in item.text
         assert not item.id.startswith("sh-"), item.id
-        if item.kind == "document":
-            assert item.id.split("#", 1)[0] in ids["document"], item.id
+        # A document section, and a conversation window past its exchange's
+        # first, are their source's id, "#" and their part.
+        if item.kind in ("document", "turn"):
+            assert item.id.split("#", 1)[0] in ids[item.kind], item.id
         else:
             assert item.id in ids[item.kind], item.id
     ranks = [i.rank for i in bundle.items]

@@ -243,8 +243,8 @@ class RecallSystem:
         extra = {k: v for k, v in options.items() if k in accepted}
         with tenant_scope(tenant):
             rows = await search_facts(case.question, limit=_CANDIDATES, tenant_id=tenant, **extra)
-        cands = _fact_candidates(rows, world_handle)
-        return _bundle(self.name, fill_budget(cands, token_budget), token_budget, True, started)
+        items = recall_context(rows, world_handle, token_budget)
+        return _bundle(self.name, items, token_budget, True, started)
 
 
 class RecallBudgetSystem:
@@ -283,20 +283,29 @@ class RecallBudgetSystem:
                 use_reranker=False,
                 reader_person_id=reader,
             )
-        cands = _fact_candidates([*head, *tail], world_handle)
-        return _bundle(self.name, fill_budget(cands, token_budget), token_budget, True, started)
+        items = recall_context([*head, *tail], world_handle, token_budget)
+        return _bundle(self.name, items, token_budget, True, started)
+
+
+def _window_item_id(row: dict[str, Any], world_handle: WorldHandle) -> str | None:
+    """A conversation window's context id: the transcript turn it starts with,
+    and for a window past an exchange's first, ``#`` and its part, so two
+    windows of one long turn are two items."""
+    turn = world_handle.turn_id(int(row.get("start_ref") or -1))
+    part = int(row.get("exchange_part") or 0)
+    return f"{turn}#{part}" if turn and part else turn
 
 
 def _fact_candidates(
     rows: Sequence[dict[str, Any]], world_handle: WorldHandle
 ) -> list[tuple[str, str, str]]:
     """World ids for ``search_facts`` rows: a fact as its fact, a conversation
-    segment as the transcript turn it starts with (a segment's ``id`` is from
-    another table and is never read as a fact id)."""
+    window as the transcript turn it starts with (:func:`_window_item_id`; a
+    window's ``id`` is from another table and is never read as a fact id)."""
     cands: list[tuple[str, str, str]] = []
     for row in rows:
         if row.get("kind") == "segment":
-            turn = world_handle.turn_id(int(row.get("start_ref") or -1))
+            turn = _window_item_id(row, world_handle)
             if turn:
                 cands.append((turn, "turn", str(row.get("fact_text", ""))))
             continue
@@ -311,6 +320,46 @@ def _fact_candidates(
             # names the path that relates it to the question).
             cands.append((fid, "fact", row_text(row)))
     return cands
+
+
+def recall_context(
+    rows: Sequence[dict[str, Any]], world_handle: WorldHandle, budget: int | None
+) -> tuple[ContextItem, ...]:
+    """The context the product builds from ``search_facts`` rows, as world items.
+
+    Packed by :func:`fill_budget` (the product's packing rule), then two
+    conversation windows the context holds whole that are neighbours in one
+    conversation become one item, as ``recall.pack_rows`` joins them
+    (``turn_windows.merge_neighbours``), in the better one's place.
+    """
+    from robothor.memory.turn_windows import merge_neighbours
+
+    windows: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row.get("kind") == "segment":
+            item_id = _window_item_id(row, world_handle)
+            if item_id:
+                windows.setdefault(item_id, row)
+    items = fill_budget(_fact_candidates(rows, world_handle), budget)
+    seq: list[dict[str, Any]] = []
+    for item in items:
+        row = windows.get(item.id) if item.kind == "turn" else None
+        if row is not None and item.text == str(row.get("fact_text", "")):
+            seq.append({**row, "_item": item})
+        else:
+            seq.append({"kind": "context", "id": item.id, "_item": item})
+    out: list[ContextItem] = []
+    for joined in merge_neighbours(seq):
+        item = joined["_item"]
+        text = str(joined.get("fact_text", item.text))
+        if text != item.text:
+            item = ContextItem(item.id, item.kind, text, estimate_tokens(text), item.rank)
+        out.append(item)
+    # As recall.pack_rows: a join that would take a full context over its
+    # budget is not made.
+    if budget is not None and sum(i.tokens for i in out) > budget:
+        return items
+    return tuple(out)
 
 
 class KeywordOnlySystem:
