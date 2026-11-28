@@ -294,9 +294,7 @@ def _query_windows(
     from robothor.memory.vector_tuning import apply_hnsw_session
 
     dense: list[dict[str, Any]] = []
-    # The segment store's connection, the one its tests point at a scratch database.
-    connect = segments.get_connection  # type: ignore[attr-defined]
-    with connect() as conn:
+    with segments.get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         apply_hnsw_session(cur)
         if embedding is not None:

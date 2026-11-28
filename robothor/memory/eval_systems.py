@@ -343,9 +343,9 @@ def recall_context(
     items = fill_budget(_fact_candidates(rows, world_handle), budget)
     seq: list[dict[str, Any]] = []
     for item in items:
-        row = windows.get(item.id) if item.kind == "turn" else None
-        if row is not None and item.text == str(row.get("fact_text", "")):
-            seq.append({**row, "_item": item})
+        window = windows.get(item.id) if item.kind == "turn" else None
+        if window is not None and item.text == str(window.get("fact_text", "")):
+            seq.append({**window, "_item": item})
         else:
             seq.append({"kind": "context", "id": item.id, "_item": item})
     out: list[ContextItem] = []

@@ -47,7 +47,9 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from psycopg2.extras import RealDictCursor
 
-from robothor.db.connection import get_connection
+# Re-exported: the turn-window store and its backfill read through this one
+# name, the connection the segment store's tests point at a scratch database.
+from robothor.db.connection import get_connection as get_connection
 from robothor.memory.fusion import rrf_fuse
 from robothor.memory.vector_tuning import apply_hnsw_session
 
