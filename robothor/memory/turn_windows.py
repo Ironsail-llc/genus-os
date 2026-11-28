@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 from robothor.memory.segments import _ROLE_LABELS, Turn, _cut, _line
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
     from datetime import datetime
 
 #: Most characters of one window's text, its opening line included. Short
@@ -258,3 +258,187 @@ def write_windows(
             seq += 1
             stored += 1
     return stored
+
+
+# ── Search ──────────────────────────────────────────────────────────────────
+
+#: Candidates fetched per search leg before fusion (at least 3x the limit).
+#: Wider than the segment store's 30: one long exchange has several windows.
+WINDOW_SEARCH_CANDIDATES = 60
+
+_WINDOW_COLUMNS = (
+    "w.id, w.segment_id, w.text, w.conversation_seq, w.exchange_ref, w.exchange_part, "
+    "w.start_ref, w.end_ref, w.start_char, w.end_char, w.prefix_chars, w.speakers, "
+    "w.started_at, w.ended_at, s.topic, s.source_kind, s.source_ref, s.part, s.scope_kind"
+)
+#: Every window read joins its segment: the reader rule is the segment's.
+_JOINED = (
+    "memory_segment_windows w JOIN memory_segments s "
+    "ON s.id = w.segment_id AND s.tenant_id = w.tenant_id"
+)
+
+
+def _query_windows(
+    query: str,
+    embedding: Sequence[float] | None,
+    *,
+    tenant_id: str,
+    fetch: int,
+    where: str,
+    params: list[Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Run both legs (sync; worker thread). Returns (dense rows, keyword rows)."""
+    from psycopg2.extras import RealDictCursor
+
+    from robothor.memory import segments
+    from robothor.memory.vector_tuning import apply_hnsw_session
+
+    dense: list[dict[str, Any]] = []
+    with segments.get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        apply_hnsw_session(cur)
+        if embedding is not None:
+            vec = list(embedding)
+            cur.execute(
+                f"""
+                SELECT {_WINDOW_COLUMNS}, 1 - (w.embedding <=> %s::vector) AS similarity
+                FROM {_JOINED}
+                WHERE w.tenant_id = %s AND s.tenant_id = %s AND w.embedding IS NOT NULL {where}
+                ORDER BY w.embedding <=> %s::vector
+                LIMIT %s
+                """,  # noqa: S608 - fixed fragments; values are parameters
+                (vec, tenant_id, tenant_id, *params, vec, fetch),
+            )
+            dense = sorted(
+                (dict(r) for r in cur.fetchall()),
+                key=lambda r: (-float(r["similarity"]), r["id"]),
+            )
+        cur.execute(
+            f"""
+            SELECT {_WINDOW_COLUMNS}, ts_rank_cd(w.tsv, q.q, 1 | 32) AS keyword_rank
+            FROM {_JOINED}, (SELECT {segments._OR_TSQUERY} AS q) q
+            WHERE w.tenant_id = %s AND s.tenant_id = %s AND q.q IS NOT NULL
+              AND w.tsv @@ q.q {where}
+            ORDER BY keyword_rank DESC, w.id
+            LIMIT %s
+            """,  # noqa: S608 - fixed fragments; values are parameters
+            (query, tenant_id, tenant_id, *params, fetch),
+        )
+        keyword = [dict(r) for r in cur.fetchall()]
+        conn.commit()
+    return dense, keyword
+
+
+def _hit(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "kind": "segment",
+        "source": "segment",
+        "text": row["text"],
+        "topic": row["topic"],
+        "source_kind": row["source_kind"],
+        "source_ref": row["source_ref"],
+        "start_ref": int(row["start_ref"]),
+        "end_ref": int(row["end_ref"]),
+        "part": int(row["part"]),
+        "started_at": row["started_at"],
+        "ended_at": row["ended_at"],
+        "scope_kind": row["scope_kind"],
+        "segment_id": int(row["segment_id"]),
+        "conversation_seq": int(row["conversation_seq"]),
+        "exchange_ref": int(row["exchange_ref"]),
+        "exchange_part": int(row["exchange_part"]),
+        "start_char": int(row["start_char"]),
+        "end_char": int(row["end_char"]),
+        "prefix_chars": int(row["prefix_chars"]),
+        "speakers": list(row["speakers"] or []),
+        "similarity": None,
+        "keyword_rank": None,
+        "rrf_score": 0.0,
+    }
+
+
+def _fuse(
+    dense: list[dict[str, Any]], keyword: list[dict[str, Any]], limit: int
+) -> list[dict[str, Any]]:
+    from robothor.memory.fusion import rrf_fuse
+
+    hits: dict[int, dict[str, Any]] = {}
+    for row in dense:
+        hit = hits.setdefault(int(row["id"]), _hit(row))
+        hit["similarity"] = round(float(row["similarity"]), 6)
+    for row in keyword:
+        hit = hits.setdefault(int(row["id"]), _hit(row))
+        hit["keyword_rank"] = round(float(row["keyword_rank"]), 6)
+    ranked = [
+        [hits[int(r["id"])] for r in dense],
+        [hits[int(r["id"])] for r in keyword],
+    ]
+    return rrf_fuse(ranked, key=lambda h: h["id"])[:limit]
+
+
+async def search_windows(
+    query: str,
+    *,
+    tenant_id: str,
+    limit: int = 10,
+    reader_person_id: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    query_embedding: Sequence[float] | None = None,
+    room_ids: Iterable[str] | None = None,
+    embed_missing: bool = True,
+    reader_user_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Search one tenant's conversation windows: dense + keyword, fused by RRF.
+
+    The arguments and the reader rule are ``segments.search_segments``'s: the
+    rule is applied to each window's segment, joined on every read, so a
+    window is returned to exactly the readers its segment is returned to.
+    ``since`` / ``until`` bound the window's own event time.
+
+    Each hit has a segment hit's keys (``id`` is the window's, ``kind`` and
+    ``source`` "segment", ``text`` the window's whole text, ``start_ref`` /
+    ``end_ref`` / ``started_at`` / ``ended_at`` the window's, ``topic`` /
+    ``part`` / ``scope_kind`` its segment's), plus ``segment_id``,
+    ``conversation_seq``, ``exchange_ref``, ``exchange_part``, ``start_char``,
+    ``end_char``, ``prefix_chars`` and ``speakers``. Best first.
+    """
+    import asyncio
+
+    import httpx
+
+    from robothor.memory import segments
+
+    if not tenant_id:
+        raise ValueError("search_windows needs a tenant_id")
+    if limit <= 0:
+        return []
+    embedding = query_embedding
+    if embedding is None and embed_missing:
+        try:
+            embedding = await segments._embed_query(query)
+        except httpx.HTTPError as e:
+            segments.logger.warning(
+                "search_windows: embedding failed (%s); keyword leg only", type(e).__name__
+            )
+            embedding = None
+    where, params = segments._filters(
+        reader_person_id=reader_person_id,
+        reader_user_id=reader_user_id,
+        since=since,
+        until=until,
+        room_ids=room_ids,
+        segment="s.",
+        timed="w.",
+    )
+    dense, keyword = await asyncio.to_thread(
+        _query_windows,
+        query,
+        embedding,
+        tenant_id=tenant_id,
+        fetch=max(WINDOW_SEARCH_CANDIDATES, limit * 3),
+        where=where,
+        params=params,
+    )
+    return _fuse(dense, keyword, limit)

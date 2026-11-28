@@ -945,8 +945,14 @@ def _filters(
     since: datetime | None,
     until: datetime | None,
     room_ids: Iterable[str] | None,
+    segment: str = "",
+    timed: str = "",
 ) -> tuple[str, list[Any]]:
     """The visibility rule and the time window, as SQL.
+
+    ``segment`` qualifies the columns the reader rule reads (``"s."`` when the
+    segment is joined, as ``turn_windows.search_windows`` does: a window is
+    read by its segment's rule), ``timed`` those the time window reads.
 
     Visibility — applied on every search, whatever the data-scoping rollout
     says, because verbatim conversation is more sensitive than an extracted
@@ -960,18 +966,19 @@ def _filters(
     from robothor.rooms.keys import canonical_uuid
 
     allowed = sorted({c for c in (canonical_uuid(r) for r in room_ids or ()) if c})
+    s = segment
     clauses = [
-        "((scope_kind = 'shared' AND (source_kind <> 'conversation' "
-        "OR split_part(source_ref, ':', 3) <> 'room' "
-        "OR split_part(source_ref, ':', 4) = ANY(%s::text[]))) "
-        "OR (scope_kind = 'user' AND scope_id = ANY(%s::text[])))"
+        f"(({s}scope_kind = 'shared' AND ({s}source_kind <> 'conversation' "
+        f"OR split_part({s}source_ref, ':', 3) <> 'room' "
+        f"OR split_part({s}source_ref, ':', 4) = ANY(%s::text[]))) "
+        f"OR ({s}scope_kind = 'user' AND {s}scope_id = ANY(%s::text[])))"
     ]
     params: list[Any] = [allowed, reader_principals(reader_person_id, reader_user_id)]
     if since is not None:
-        clauses.append("ended_at >= %s")
+        clauses.append(f"{timed}ended_at >= %s")
         params.append(since)
     if until is not None:
-        clauses.append("started_at <= %s")
+        clauses.append(f"{timed}started_at <= %s")
         params.append(until)
     return "".join(f" AND {c}" for c in clauses), params
 
