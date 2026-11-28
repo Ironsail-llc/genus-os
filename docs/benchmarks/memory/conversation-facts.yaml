@@ -229,12 +229,14 @@ conversations:
       - {role: assistant, text: "If you edit video, take the 512 GB; otherwise 256 GB is plenty."}
       - {role: user, text: "I don't edit video. Done, I just bought the 256 GB one."}
     facts:
+      # "Done, I just bought the 256 GB one", said that day, dates the
+      # purchase to the turn's own day: that date is right, not invented.
       - fact: "The user bought the 256 GB laptop."
         keys: ["256"]
         speaker: user
         trust: user_stated
         turns: [3]
-        date: null
+        date: [null, "2026-04-14"]
         paraphrase: "The user purchased the laptop with 256 GB of storage."
         decoy: "The user bought the 512 GB laptop."
       - fact: "The user does not edit video."
