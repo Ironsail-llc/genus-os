@@ -803,10 +803,14 @@ def parse_conversation_response(
 
     Every fact carries the write path's keys (``fact_text``, ``category``,
     ``confidence``, ``mentions``, ``relations``, ``event_time``, ``entities``)
-    and this mode's: ``speaker_role`` (``user`` only when the model says so and
-    every number it cites is a user turn inside the window; ``external`` when
-    any cited user turn is someone else's, or the fact's quote lies in a span
-    relaying someone else's words (:func:`relayed_spans`); else
+    and this mode's: ``speaker_role`` (``external`` when any cited user turn
+    is someone else's, or the fact's quote lies in a span relaying someone
+    else's words (:func:`relayed_spans`); else ``user`` only under every
+    condition of the module docstring's trust rule: the model says the user
+    said it, no content word of the fact comes from assistant text alone
+    (:func:`_borrowed_from_assistant`), and either every number cited is a
+    user turn of the window, or every number is a window turn and the quote is
+    the owner's own words carrying the fact (:func:`_quoted_from_owner`); else
     ``assistant``), ``about_user``, ``kind``, ``turn_refs`` (the chat message
     ids of the window turns it cites) and ``mentioned_at``. A fact citing no
     window turn (only context turns, which were extracted before, or numbers
