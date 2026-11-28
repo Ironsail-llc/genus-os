@@ -14,30 +14,39 @@ exchange as it happened:
 * the model returns, per fact, the speaker and the turn numbers it came from
   (:data:`CONVERSATION_EXTRACTION_SCHEMA`); a first-person statement becomes a
   fact about "the user" (``about_user``), with no named entity needed;
-* trust is decided here, not by the model (:func:`parse_conversation_response`).
-  A fact citing no window turn at all is dropped. A fact citing a user turn
-  written by someone other than the owner is ``external``, and so is one whose
-  supporting quote lies inside a span relaying someone else's words (a paste,
-  a quotation, a forwarded message: :func:`relayed_spans`); the user's own
-  words beside such a span stay theirs. Otherwise a fact is the user's
-  (``speaker_role == "user"``, stored ``user_stated``) only when all of these
-  hold, and else the assistant's (``agent_generated``):
+* trust is decided here, from the words of the turns, never by the model
+  (:func:`parse_conversation_response`, :func:`_trust`). A fact citing no
+  window turn is dropped. The owner's own text is what owner-authored user
+  turns say with every relayed span (:func:`relayed_spans`) removed; a turn
+  after one that ends with a lead-in is relayed whole. Every other body of
+  words in the window and its context is another source: an assistant turn
+  (label ``assistant``), a guest's turn or a relayed span (label
+  ``external``). A fact is the user's (``speaker_role == "user"``, stored
+  ``user_stated``) only when all of these hold:
 
-  - the model says the user said it;
-  - the fact is carried by the owner's words, not the assistant's: of its
-    content words, more are said by a cited owner turn than are said only by
-    an assistant turn of the window or its context
-    (:func:`_borrowed_from_assistant`; a tie is the assistant's). A "yes" to
-    "Do you live in Lakeside?" does not make "The user lives in Lakeside" the
-    user's own words, and neither does "Ok, thanks" after the assistant's
-    inference;
-  - either every number it cites is a user turn of the window, or every
-    number is a turn of the window and its quote is the owner's own words
-    carrying the fact (:func:`_quoted_from_owner`): the assistant turn cited
-    beside it is the question the user answered.
+  - the model says the user said it, and every number it cites is a turn of
+    the window;
+  - no cited user turn is a guest's, and the fact's quote does not lie inside
+    a relayed span of a cited turn;
+  - at least :data:`OWN_SHARE` of the fact's content words (Unicode words, in
+    any script, stemmed; :func:`_content`) are in the own text of the owner
+    turns it cites, and a fact with no content words is never the user's;
+  - that share is greater than the share any other source carries. A source
+    counts every fact word it says that the cited own text does not, and, of
+    the words both say, those it said first (in an earlier turn) or in a turn
+    the fact cites; a relayed span counts all of them. A tie is not the
+    user's;
+  - the owner's sentence that carries the fact best is negated exactly when
+    the fact is (a reply particle such as "No," opening it does not count).
 
-  Assistant text never becomes a user-stated fact: a fact whose words come
-  mostly, or only, from an assistant turn is the assistant's;
+  Otherwise the fact takes the lowest label the evidence points to:
+  ``external`` when a cited user turn is a guest's, the quote lies in a span,
+  a cited owner turn relays someone else's words, or another person's words
+  carry it at least as well as the assistant's; else ``assistant``
+  (``agent_generated``). So the model's speaker, quote and citations can
+  only ever lower trust: no quote, citation or speaker makes a fact the
+  user's that the owner's own words do not carry, and assistant text, a
+  guest's words and pasted text never become a user-stated fact;
 * each fact keeps the chat message ids it came from (``turn_refs``) and when it
   was said (``mentioned_at``), so it can be linked back to its source turns;
 * the model dates each fact and quotes the phrase it dated from; a relative
@@ -405,14 +414,10 @@ def _from_relayed_span(turn: ConversationTurn, quote: Any) -> bool:
     says is weighed against the turn's own text instead (:func:`_trust`).
     """
     spans = relayed_spans(turn.text)
-    if not spans:
+    if not spans or not isinstance(quote, str) or not quote.strip():
         return False
-    if not isinstance(quote, str) or not quote.strip():
-        return True
     words = [re.escape(w) for w in quote.split()[:40]]
     found = list(re.finditer(r"\s+".join(words), turn.text, re.IGNORECASE))
-    if not found:
-        return True
     return any(m.start() < hi and m.end() > lo for m in found for lo, hi in spans)
 
 
@@ -545,11 +550,11 @@ def _citations(item: dict[str, Any], window: list[ConversationTurn], offset: int
     return _Citations(sorted(positions), all_user and found, in_window and found)
 
 
-_EDGES = " \t\n.,;:!?\"'“”‘’()"
+# ── trust: the operator's own words, against everyone else's ───────────────
 
 #: Words that carry no content of their own: function words, the subject
-#: "the user", and acknowledgements ("ok", "thanks", "yes"), which affirm but
-#: say nothing.
+#: ("the user", in the languages seen), and acknowledgements, which affirm
+#: but say nothing ("ok", "yes", "да", "好的").
 _NO_CONTENT = frozenset(
     [
         "a",
@@ -651,13 +656,41 @@ _NO_CONTENT = frozenset(
         "users",
         "one",
         "now",
+        "noted",
+        "got",
+        "да",
+        "нет",
+        "ок",
+        "хорошо",
+        "спасибо",
+        "польз",
+        "si",
+        "sí",
+        "oui",
+        "non",
+        "ja",
+        "nein",
+        "danke",
+        "merci",
+        "gracias",
+        "好的",
+        "是的",
+        "谢谢",
+        "用户",
+        "はい",
     ]
 )
 
+#: Han and kana: no spaces between words, so they are read in character pairs.
+_CJK = re.compile(r"[぀-ヿ㐀-䶿一-鿿豈-﫿]")
+
 
 def _stem(word: str) -> str:
-    """A crude stem, the same on both sides of a comparison: "cycling",
-    "cycles" and "cycle" all meet, and so do "lives" and "living"."""
+    """A crude stem, the same on both sides of a comparison. English suffixes
+    are trimmed ("cycling", "cycles" and "cycle" meet); a word of another
+    script is cut to five letters, so "Москве" and "Москва" meet."""
+    if not word.isascii():
+        return word[:5]
     for suffix in ("ing", "ed", "es", "s"):
         if word.endswith(suffix) and len(word) - len(suffix) >= 3 and not word.endswith("ss"):
             word = word[: -len(suffix)]
@@ -666,65 +699,172 @@ def _stem(word: str) -> str:
 
 
 def _content(text: str) -> set[str]:
-    """The content words of ``text``, lower-cased and stemmed (:func:`_stem`)."""
-    out = set()
-    for word in re.findall(r"[a-z0-9]+", text.lower().replace("'s", "").replace("’s", "")):
-        if word not in _NO_CONTENT:
-            out.add(_stem(word))
+    """The content words of ``text``, in any script: Unicode words, case
+    folded and stemmed, Han and kana as character pairs, the words in
+    :data:`_NO_CONTENT` and single letters left out."""
+    out: set[str] = set()
+    folded = text.casefold().replace("’", "'")
+    for word in re.findall(r"\w+", re.sub(r"'s\b", "", folded)):
+        if _CJK.search(word):
+            chars = "".join(c for c in word if _CJK.match(c))
+            pairs = {chars[i : i + 2] for i in range(len(chars) - 1)} or {chars}
+            out |= {p for p in pairs if p not in _NO_CONTENT}
+            continue
+        if word in _NO_CONTENT or (len(word) < 2 and not word.isdigit()):
+            continue
+        stem = _stem(word)
+        if stem not in _NO_CONTENT:
+            out.add(stem)
     return out
 
 
-def _occurs(quote: Any, text: str) -> bool:
-    """``quote`` occurs in ``text`` as whole words (case and spacing ignored)."""
-    if not isinstance(quote, str) or not quote.strip(_EDGES):
-        return False
-    words = [re.escape(w) for w in quote.strip(_EDGES).split()]
-    pattern = r"(?<![\w])" + r"\s+".join(words) + r"(?![\w])"
-    return re.search(pattern, text, re.IGNORECASE) is not None
+#: The share of a fact's content words the owner's own text must carry for the
+#: fact to be theirs. A fact is the model's sentence, not a transcript: it adds
+#: verbs and nouns of its own ("prefers", "attended"), so asking for every word
+#: would make few genuine statements the owner's. Below half, most of what the
+#: fact says is someone else's or the model's.
+OWN_SHARE = 0.5
+
+_NEGATION = re.compile(
+    r"\b(not|no|never|nothing|none|nobody|neither|nor|cannot|without)\b|n['’]t\b", re.IGNORECASE
+)
+#: A reply particle opening a sentence ("No, I stopped that in spring") answers
+#: the question; it does not negate the sentence after it.
+_PARTICLE = re.compile(
+    r"^\s*(no|nope|nah|yes|yeah|yep|ok|okay|sure|well)\b[\s,.!:-]*", re.IGNORECASE
+)
+_SENTENCES = re.compile(r"[^.!?;\n]+")
 
 
-#: Content words a quote needs before it can carry a fact on its own.
-QUOTE_MIN_CONTENT = 2
+def _negated(text: str) -> bool:
+    return _NEGATION.search(_PARTICLE.sub("", text)) is not None
 
 
-def _quoted_from_owner(cited: list[ConversationTurn], quote: Any, fact_text: str) -> bool:
-    """The fact's quote is the owner's own words and carries the fact.
+@dataclass(frozen=True)
+class _Source:
+    """One body of words in the window or its context that is not the
+    owner's own: an assistant turn, a guest's turn, or a relayed span."""
 
-    All of: the quote has at least :data:`QUOTE_MIN_CONTENT` content words; it
-    occurs, as whole words, in a cited turn the owner wrote; no cited assistant
-    turn says it; and at least one content word of the fact is among the
-    quote's. An assistant turn cited beside it is then the question the user
-    answered, not the source. Anything less fails closed.
-    """
-    if not isinstance(quote, str) or len(_content(quote)) < QUOTE_MIN_CONTENT:
-        return False
-    if any(t.role == "assistant" and _occurs(quote, t.text) for t in cited):
-        return False
-    if not any(t.role == "user" and t.author_is_owner and _occurs(quote, t.text) for t in cited):
-        return False
-    return bool(_content(fact_text) & _content(quote))
+    label: str  # "assistant" or "external"
+    index: int  # the turn's position in context + window
+    words: frozenset[str]
+    span: bool = False  # a relayed span inside an owner turn
 
 
-def _borrowed_from_assistant(
-    fact_text: str, cited: list[ConversationTurn], assistant_turns: list[ConversationTurn]
-) -> bool:
-    """The fact is carried by the assistant's words rather than the owner's.
+@dataclass(frozen=True)
+class _Turns:
+    """Context and window read once: each owner turn's own text (relayed
+    spans removed) and every other source."""
 
-    Its content words found in an assistant turn and in no cited owner turn
-    are counted against those found in a cited owner turn; unless the owner's
-    are more, the fact is the assistant's. A "Yes." to "Do you live in
-    Lakeside?" has nothing of the owner's and stays the assistant's; "No, I
-    stopped that in spring and count calories" to "Still on the keto diet?"
-    carries the fact in the owner's words, borrowing only what "that" refers
-    to. A tie fails closed.
-    """
-    fact = _content(fact_text)
-    owner = fact & set().union(
-        *(_content(t.text) for t in cited if t.role == "user" and t.author_is_owner)
+    own_text: tuple[str, ...]  # per position; "" for a turn that is not owner text
+    own_words: tuple[frozenset[str], ...]
+    sources: tuple[_Source, ...]
+    relaying: frozenset[int]  # owner turns with a relayed span, or relayed whole
+
+
+def _read_turns(turns: list[ConversationTurn]) -> _Turns:
+    own_text: list[str] = []
+    sources: list[_Source] = []
+    relaying: set[int] = set()
+    relay_next = False
+    for i, t in enumerate(turns):
+        if t.role == "assistant":
+            sources.append(_Source("assistant", i, frozenset(_content(t.text))))
+            own_text.append("")
+            continue
+        if not t.author_is_owner:
+            sources.append(_Source("external", i, frozenset(_content(t.text))))
+            own_text.append("")
+            continue
+        spans = [(0, len(t.text))] if relay_next else relayed_spans(t.text)
+        relay_next = ends_with_lead_in(t.text)
+        kept, last = [], 0
+        for lo, hi in sorted(spans):
+            kept.append(t.text[last : max(last, lo)])
+            last = max(last, hi)
+        kept.append(t.text[last:])
+        relayed = " ".join(t.text[lo:hi] for lo, hi in spans)
+        if relayed.strip():
+            sources.append(_Source("external", i, frozenset(_content(relayed)), span=True))
+            relaying.add(i)
+        own_text.append(" ".join(kept))
+    return _Turns(
+        tuple(own_text),
+        tuple(frozenset(_content(x)) for x in own_text),
+        tuple(sources),
+        frozenset(relaying),
     )
-    said = set().union(*(_content(t.text) for t in assistant_turns))
-    assistant_only = (fact & said) - owner
-    return bool(assistant_only) and len(owner) <= len(assistant_only)
+
+
+def _trust(
+    fact_text: str,
+    cited: list[int],
+    read: _Turns,
+    *,
+    model_says_user: bool,
+    lowered_external: bool,
+    cited_validly: bool = True,
+) -> str:
+    """``user``, ``assistant`` or ``external`` for one fact (see the module
+    docstring for the rule). ``cited`` are positions in context + window;
+    ``lowered_external`` is the model's own evidence that it is someone
+    else's (a cited guest turn, a quote inside a relayed span)."""
+    fact = _content(fact_text)
+    cited_set = set(cited)
+    own_turns = [i for i in cited if read.own_words[i]]
+    own = fact & frozenset().union(*(read.own_words[i] for i in own_turns))
+    first_own = {w: min(i for i in own_turns if w in read.own_words[i]) for w in own}
+
+    def share(source: _Source) -> float:
+        if not fact:
+            return 0.0
+        counted = {
+            w
+            for w in fact & source.words
+            # An echo of the owner's own words by a later, uncited turn is
+            # not another source of them.
+            if w not in own
+            or source.span
+            or source.index in cited_set
+            or source.index < first_own[w]
+        }
+        return len(counted) / len(fact)
+
+    best = {"assistant": 0.0, "external": 0.0}
+    for source in read.sources:
+        best[source.label] = max(best[source.label], share(source))
+    own_share = len(own) / len(fact) if fact else 0.0
+    if (
+        model_says_user
+        and cited_validly
+        and not lowered_external
+        and own_share >= OWN_SHARE
+        and own_share > max(best.values())
+        and _polarity_agrees(fact_text, fact, [read.own_text[i] for i in own_turns])
+    ):
+        return "user"
+    # Not the owner's: the lowest label any evidence points to. A fact drawn
+    # from a turn that relays someone else's words, and not carried by the
+    # owner's own text, is someone else's whatever else it says.
+    if (
+        lowered_external
+        or cited_set & read.relaying
+        or (best["external"] > 0 and best["external"] >= best["assistant"])
+    ):
+        return "external"
+    return "assistant"
+
+
+def _polarity_agrees(fact_text: str, fact: set[str], own_texts: list[str]) -> bool:
+    """The owner's sentence that carries the fact best says it the same way
+    round: "No, I don't have diabetes" never carries "The user has diabetes"."""
+    best, best_overlap = None, 0
+    for text in own_texts:
+        for m in _SENTENCES.finditer(text):
+            overlap = len(fact & _content(m.group(0)))
+            if overlap > best_overlap:
+                best, best_overlap = m.group(0), overlap
+    return best is not None and _negated(best) == _negated(fact_text)
 
 
 #: How far the model's date may be from the day its phrase names and still be
@@ -924,22 +1064,16 @@ def parse_conversation_response(
 
     Every fact carries the write path's keys (``fact_text``, ``category``,
     ``confidence``, ``mentions``, ``relations``, ``event_time``, ``entities``)
-    and this mode's: ``speaker_role`` (``external`` when any cited user turn
-    is someone else's, or the fact's quote lies in a span relaying someone
-    else's words (:func:`relayed_spans`); else ``user`` only under every
-    condition of the module docstring's trust rule: the model says the user
-    said it, the fact is carried by the owner's words rather than the
-    assistant's (:func:`_borrowed_from_assistant`), and either every number cited is a
-    user turn of the window, or every number is a window turn and the quote is
-    the owner's own words carrying the fact (:func:`_quoted_from_owner`); else
-    ``assistant``), ``about_user``, ``kind``, ``turn_refs`` (the chat message
+    and this mode's: ``speaker_role`` (``user``, ``assistant`` or
+    ``external``, by the trust rule of the module docstring: :func:`_trust`),
+    ``about_user``, ``kind``, ``turn_refs`` (the chat message
     ids of the window turns it cites) and ``mentioned_at``. A fact citing no
     window turn (only context turns, which were extracted before, or numbers
     that point nowhere) is dropped. The default quality filters apply, except
     that no named entity is required.
     """
     offset = len(context)
-    assistant_turns = [t for t in (*context, *window) if t.role == "assistant"]
+    read = _read_turns([*context, *window])
     out: list[dict[str, Any]] = []
     for item in _parse(raw) or []:
         text = item.get("fact_text")
@@ -949,22 +1083,22 @@ def parse_conversation_response(
         if not cites.positions:
             continue  # no window turn: extracted before, or linked to nothing
         cited = [window[p] for p in cites.positions]
-        if any(
+        # The model's own evidence may only lower trust: a cited guest turn,
+        # or a quote inside a relayed span, makes the fact someone else's.
+        lowered = any(
             t.role == "user" and (not t.author_is_owner or _from_relayed_span(t, item.get("quote")))
             for t in cited
-        ):
-            speaker_role = "external"  # someone else's words, whoever relayed them
-        elif (
-            item.get("speaker") == "user"
-            and not _borrowed_from_assistant(text, cited, assistant_turns)
-            and (
-                cites.all_user
-                or (cites.in_window and _quoted_from_owner(cited, item.get("quote"), text))
-            )
-        ):
-            speaker_role = "user"
-        else:
-            speaker_role = "assistant"
+        )
+        speaker_role = _trust(
+            text,
+            [offset + p for p in cites.positions],
+            read,
+            model_says_user=item.get("speaker") == "user",
+            lowered_external=lowered,
+            # A number that points nowhere or at a read-only context turn
+            # only ever lowers trust.
+            cited_validly=cites.in_window,
+        )
         text = _as_guests(text.strip(), cited)
         if text is None or _is_prompt_example(text, cited):
             continue

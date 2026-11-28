@@ -344,12 +344,16 @@ def _asked() -> list[ConversationTurn]:
     ]
 
 
-def test_a_user_fact_quoting_the_users_turn_is_user_stated_with_the_question_cited() -> None:
+def test_an_answer_that_only_repeats_the_questions_word_ties_and_fails_closed() -> None:
+    """ "Mornings, definitely" to "Mornings or evenings?": "morning" is the
+    question's word as much as the answer's, so the owner's text does not
+    carry the fact better than the assistant's: not user_stated (a fail-closed
+    cost of the trust rule)."""
     (fact,) = _parse(
         _asked(),
         _fact("The user prefers mornings.", [1, 2], quote="Mornings, definitely"),
     )
-    assert fact["speaker_role"] == "user"
+    assert fact["speaker_role"] == "assistant"
     assert fact["turn_refs"] == [1, 2]
 
 
@@ -561,18 +565,29 @@ def test_a_fact_word_only_the_assistant_said_keeps_it_the_assistants() -> None:
 
 
 @pytest.mark.parametrize("quote", ["ok", "yes", "Lakeside"])
-def test_a_quote_matches_whole_words_only(quote: str) -> None:
+def test_a_quote_never_decides_a_statement_the_user_made(quote: str) -> None:
     window = _exchange("Shall I book it?", "I'm looking forward to the trip to Lakesidetown.")
     (fact,) = _parse(window, _fact("The user is looking forward to a trip.", [1, 2], quote=quote))
-    assert fact["speaker_role"] == "assistant"
+    assert fact["speaker_role"] == "user"  # the owner's words carry it, whatever the quote
 
 
 def test_the_users_own_statement_citing_only_their_turn_is_unchanged() -> None:
     (fact,) = _parse(
         [_user("I bought a road bike yesterday.")],
-        _fact("The user purchased a bicycle.", [1], quote="I bought a road bike yesterday"),
+        _fact("The user bought a road bike.", [1], quote="I bought a road bike yesterday"),
     )
     assert fact["speaker_role"] == "user"
+
+
+def test_a_paraphrase_in_other_words_entirely_fails_closed() -> None:
+    """Words are compared, not meanings: "purchased a bicycle" for "bought a
+    road bike" is carried by none of the owner's words, so it is not theirs (a
+    documented cost of the trust rule)."""
+    (fact,) = _parse(
+        [_user("I bought a road bike yesterday.")],
+        _fact("The user purchased a bicycle.", [1], quote="I bought a road bike yesterday"),
+    )
+    assert fact["speaker_role"] != "user"
 
 
 # ═══ a relayed span closes only where its quotation really ends ══════════

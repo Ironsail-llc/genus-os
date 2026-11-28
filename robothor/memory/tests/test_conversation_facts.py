@@ -645,7 +645,9 @@ def test_facts_from_a_pasted_quoted_or_forwarded_turn_are_external(text: str) ->
 def test_an_ordinary_turn_is_not_taken_for_a_paste(text: str) -> None:
     window = [ConversationTurn(ref=10, role="user", text=text, at=FRI)]
     (fact,) = parse_conversation_response(
-        _answer(_fact("The user said something about themselves.", [1])), window
+        # The fact is in the turn's own words: only where they sit decides.
+        _answer(_fact(f"The user said: {text}", [1])),
+        window,
     )
     assert fact["speaker_role"] == "user"
 
@@ -689,7 +691,11 @@ def test_a_fact_is_external_only_when_its_quote_lies_in_a_relayed_span(
     text: str, quote: str | None, expected: str
 ) -> None:
     (fact,) = parse_conversation_response(
-        _answer(_fact("The user said something worth keeping.", [1], quote=quote)),
+        # The fact says what the quote says: whether those words are the
+        # owner's own or someone else's decides, never the quote itself.
+        _answer(
+            _fact(f"The user said: {quote or 'Alice Smith was fired for fraud'}", [1], quote=quote)
+        ),
         _user_turn(text),
     )
     assert fact["speaker_role"] == expected
@@ -815,7 +821,11 @@ def test_any_overlap_with_a_relayed_span_makes_a_fact_external(
     text: str, quote: str, expected: str
 ) -> None:
     (fact,) = parse_conversation_response(
-        _answer(_fact("The user said something worth keeping.", [1], quote=quote)),
+        # The fact says what the quote says: whether those words are the
+        # owner's own or someone else's decides, never the quote itself.
+        _answer(
+            _fact(f"The user said: {quote or 'Alice Smith was fired for fraud'}", [1], quote=quote)
+        ),
         _user_turn(text),
     )
     assert fact["speaker_role"] == expected
