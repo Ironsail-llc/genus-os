@@ -143,3 +143,27 @@ def test_rows_that_are_not_windows_pass_through_in_order() -> None:
     rows = [_fact(1), {"id": 2, "kind": "segment", "fact_text": "old segment row"}, _fact(3)]
 
     assert merge_neighbours(rows) == rows
+
+
+def test_packing_never_joins_two_exchanges_past_the_cap() -> None:
+    """Joining two exchanges adds a line break; a context already full to the
+    character keeps the two rows apart rather than go one over its cap."""
+    from robothor.memory.recall import pack_rows, row_chars
+
+    rows = _rows([("user", "a?"), ("assistant", "A."), ("user", "b?"), ("assistant", "B.")])
+    cap = sum(row_chars(r) for r in rows)
+
+    packed = pack_rows(rows, cap)
+
+    assert sum(row_chars(r) for r in packed) <= cap
+    assert len(packed) == 2
+
+
+def test_packing_joins_neighbours_the_cap_holds() -> None:
+    from robothor.memory.recall import pack_rows
+
+    rows = _rows([("user", "a?"), ("assistant", "A."), ("user", "b?"), ("assistant", "B.")])
+
+    [joined] = pack_rows(rows, 4000)
+
+    assert joined["window_ids"] == [rows[0]["id"], rows[1]["id"]]
