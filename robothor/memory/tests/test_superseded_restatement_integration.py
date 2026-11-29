@@ -101,3 +101,16 @@ async def test_search_memory_returns_the_current_fact_and_not_the_old_statement(
     texts = [r["fact"] for r in results]
     assert any(NEW in t for t in texts), texts
     assert not any(OLD in t for t in texts), texts
+
+
+@pytest.mark.integration
+async def test_a_question_about_a_past_time_keeps_the_old_statement(pg) -> None:
+    """Asked where she lived in 2020, the replaced value is the answer."""
+    await _conversation(pg, MEMBER, _said_old())
+    old, new = _fact(pg, OLD), _fact(pg, NEW)
+    _supersede(pg, old, new)
+
+    rows = await _search_facts("Where did Alice Varley live in 2020?")
+
+    assert _segments(rows)
+    assert _marked(rows) == [None]

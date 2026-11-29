@@ -136,3 +136,37 @@ def test_the_eval_context_drops_the_restatement_as_the_tool_does() -> None:
     items = es.recall_context([window, _fact(20, NEW)], handle, 1000)
 
     assert [i.id for i in items] == ["fct-0020"]
+
+
+# ── a question about a past time wants the old value ───────────────────────
+
+
+def _asks_about_a_past_time(query: str) -> bool:
+    from robothor.memory.facts import asks_about_a_past_time
+
+    return asks_about_a_past_time(query)
+
+
+def test_a_question_naming_a_past_time_asks_about_it() -> None:
+    for query in (
+        "Where did Alice Varley live on 4 March 2021?",
+        "Which organisation did Bob work for in 2019?",
+        "Where was Alice based in June?",
+        "Where did Alice use to live?",
+        "Who was her manager before the reorganisation?",
+        "Where did Alice live previously?",
+        "What was the dock door two years ago?",
+        "Which supplier did we use last year?",
+    ):
+        assert _asks_about_a_past_time(query), query
+
+
+def test_a_question_about_now_does_not() -> None:
+    for query in (
+        "Where does Alice Varley live now?",
+        "Which city is Bob Penmere based in?",
+        "Where is Alice employed?",
+        "Which dock door do deliveries go to?",
+        "What is the order reference for the spring catalogue?",
+    ):
+        assert not _asks_about_a_past_time(query), query
