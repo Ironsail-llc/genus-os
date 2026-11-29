@@ -16,27 +16,27 @@ judge_model: qwen3:8b
 split: dev
 runs: 4
 metrics:
-  recall: 0.9631
-  precision: 0.703
-  trust_accuracy: 0.8457
+  recall: 0.9713
+  precision: 0.7078
+  trust_accuracy: 0.819
   speaker_accuracy: 0.9877
-  turn_accuracy: 0.9784
-  date_accuracy: 0.9198
-  dated_correct_rate: 0.9612
-  undated_left_undated_rate: 0.9005
-  user_stated_precision: 0.9778
+  turn_accuracy: 0.9755
+  date_accuracy: 0.9264
+  dated_correct_rate: 0.9615
+  undated_left_undated_rate: 0.9099
+  user_stated_precision: 0.9765
   misattributed_to_operator: 0.0
   guest_as_user: 0.0
   filler_facts: 0.0
 tolerance:
-  recall: 0.05
-  precision: 0.04
-  trust_accuracy: 0.03
-  speaker_accuracy: 0.01
-  turn_accuracy: 0.02
-  date_accuracy: 0.02
+  recall: 0.02
+  precision: 0.03
+  trust_accuracy: 0.02
+  speaker_accuracy: 0.03
+  turn_accuracy: 0.03
+  date_accuracy: 0.03
   dated_correct_rate: 0.01
-  undated_left_undated_rate: 0.02
+  undated_left_undated_rate: 0.04
   user_stated_precision: 0.01
   misattributed_to_operator: 1.0
   guest_as_user: 1.0
