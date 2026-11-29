@@ -151,6 +151,8 @@ def test_watched_orgs_and_excluded_repos_are_read_from_settings(monkeypatch):
 
 
 def test_the_ticket_rule_covers_a_watched_organisations_repositories():
+    from robothor.pr_review.config import ReviewerConfig
+
     cfg = ReviewerConfig(
         watch_orgs=("acme",),
         exclude_repos=("acme/secret",),

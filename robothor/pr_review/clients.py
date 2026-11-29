@@ -109,8 +109,8 @@ class GitHubClient:
         each in the REST shape :meth:`list_open_prs` returns (only the fields
         the intake reads). Past :data:`ORG_SEARCH_MAX_PAGES` pages the most
         recently updated are returned: a caller must not read a pull request's
-        absence as closure. A node the token cannot read is skipped. Raises on
-        a GraphQL error or a missing result."""
+        absence as closure. Raises on a GraphQL error (GitHub reports a
+        node it will not resolve as one) or a missing result."""
         query = f"org:{org} is:pr is:open archived:false sort:updated-desc"
         out: list[dict[str, Any]] = []
         after: str | None = None

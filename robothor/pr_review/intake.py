@@ -18,7 +18,8 @@ anywhere in here; every decision is a rule.
    With ``watch_orgs``, every non-archived repository the token can read in
    those organisations is watched through one search per organisation
    (``exclude_repos`` dropped; a listed repository of a watched organisation
-   is covered by the search, not listed again). The pull requests already
+   is covered by the search, not listed again, unless the search failed; and
+   with ``watch_repos`` it is reviewed as before, never baselined). The pull requests already
    open when an organisation is first searched successfully are **baselined**
    — saved with ``source="baseline"`` and ``queued_sha`` = their head, so they
    are inert until a push, a review request or a Chat link — and the
@@ -588,23 +589,13 @@ class Intake:
     async def _poll_github(self) -> None:
         assert self.github is not None
         candidates: dict[tuple[str, int], tuple[str, str, dict[str, Any] | None]] = {}
-        if self.cfg.watch_repos:
-            for repo in self.cfg.repos:
-                if self.cfg.watches_org_of(repo) and not self.cfg.excludes_repo(repo):
-                    continue  # its organisation's search covers it
-                try:
-                    prs = await self.github.list_open_prs(repo)
-                except Exception as exc:  # noqa: BLE001 - one repo must not stop the others
-                    self._error(f"github list {repo}", exc)
-                    continue
-                for listed in prs:
-                    if listed.get("number"):
-                        key = (repo.lower(), int(listed["number"]))
-                        candidates[key] = (repo, "github", listed)
         # Pull requests found through an organisation: key -> the org's
         # ``since`` (None on its first completed search).
         org_since: dict[tuple[str, int], datetime | None] = {}
         searched: dict[str, tuple[dict[str, Any] | None, list[str], int]] = {}
+        # Owners whose search completed. A listed repository of any other
+        # watched organisation falls back to its own listing below.
+        searched_owners: set[str] = set()
         for org in self.cfg.watch_orgs:
             try:
                 prs = await self.github.list_org_open_prs(org)
@@ -627,8 +618,27 @@ class Intake:
                 kept += 1
                 key = (repo.lower(), int(listed["number"]))
                 candidates[key] = (repo, "github", listed)
-                org_since[key] = since
+                # A listed repository that is watched in its own right was
+                # watched before its organisation was: never baselined.
+                if not (self.cfg.watch_repos and self.cfg.allows_repo(repo)):
+                    org_since[key] = since
             searched[org] = (cursor, repos, kept)
+            searched_owners.add(org.lower())
+        if self.cfg.watch_repos:
+            for repo in self.cfg.repos:
+                if repo.split("/", 1)[0].lower() in searched_owners and not self.cfg.excludes_repo(
+                    repo
+                ):
+                    continue  # its organisation's search covered it
+                try:
+                    prs = await self.github.list_open_prs(repo)
+                except Exception as exc:  # noqa: BLE001 - one repo must not stop the others
+                    self._error(f"github list {repo}", exc)
+                    continue
+                for listed in prs:
+                    if listed.get("number"):
+                        key = (repo.lower(), int(listed["number"]))
+                        candidates[key] = (repo, "github", listed)
         requested_keys: set[tuple[str, int]] = set()
         if self.cfg.bot_login:
             try:

@@ -147,12 +147,14 @@ class ReviewerConfig:
 
         A repository reviewed only because someone asked, with no prefixes of
         its own, has nothing to match a ticket key against, so the rule
-        does not block it.
+        does not block it. A repository watched through its organisation is
+        held to the rule like a listed one.
         """
         if not self.require_ticket:
             return False
         own = any(r.lower() == repo.lower() for r, _ in self.repo_ticket_prefixes)
-        return own or self.allows_repo(repo)
+        watched = self.watches_org_of(repo) and not self.excludes_repo(repo)
+        return own or self.allows_repo(repo) or watched
 
     def prefixes_for(self, repo: str) -> tuple[str, ...]:
         """The ticket prefixes for ``repo``: its own, else the global ones."""

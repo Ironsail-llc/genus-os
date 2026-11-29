@@ -71,7 +71,12 @@ token — is baselined the same way. A draft is reviewed once it is marked
 ready, whenever it was opened. A pull request that already requests the
 bot's review is never baselined. A failed search baselines nothing and the
 organisation counts as first seen again on the next search that succeeds;
-the other organisations, the listed repositories and Chat still run.
+the other organisations, the listed repositories and Chat still run, and a
+listed repository of the failing organisation is listed by itself for that
+run. With `ROBOTHOR_PR_REVIEW_WATCH_REPOS` on, a listed repository was watched
+before its organisation was, so its pull requests are reviewed as before and
+never baselined. The ticket rule (`ROBOTHOR_PR_REVIEW_REQUIRE_TICKET`) applies
+to a repository watched through its organisation as it does to a listed one.
 `pr_review_status` shows each organisation under `coverage.repos`.
 
 **Which Chat spaces it reads.** The spaces in
@@ -284,7 +289,8 @@ description or commit messages (trailers included), using the repository's
 prefix from `owner/repo:PREFIX` entries in `ROBOTHOR_PR_REVIEW_REPOS` or
 `_TICKET_PREFIXES` (bare `PREFIX` entries apply to every other repository).
 With `ROBOTHOR_PR_REVIEW_REQUIRE_TICKET` on, the blocking `[no-ticket]`
-finding applies to listed repositories and to any with an `owner/repo:PREFIX`
+finding applies to listed repositories, to the repositories of a watched
+organisation (unless excluded) and to any with an `owner/repo:PREFIX`
 entry of its own; a repository reviewed only because someone asked, with no
 prefix of its own, is not blocked for a missing ticket (a key matching the
 bare prefixes is still linked).
