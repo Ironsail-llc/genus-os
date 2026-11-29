@@ -1436,12 +1436,33 @@ meaning, and does not detect:
 - a word the model invents that no source says ("blood thinners" for "I
   take vitamins" with no guest or paste nearby).
 
-The first item is the one way someone else's words can still become
-`user_stated`: text the operator pasted with nothing to mark it, which reads
-exactly as their own typing. Every other item is an error of extraction
-accuracy on the operator's own words, not of attribution: the words are
-theirs, and the fact misreads them. The extraction benchmark measures how
-often both happen (`user_stated` precision in EXTRACTION.md).
+Someone else's words can still become `user_stated` in five ways:
+
+- text the operator pasted with nothing to mark it, an unrecognised lead-in,
+  or a paste whose first chunk left the context (the first item above);
+- a single speaker label followed by a greeting rather than first-person
+  text: `Bob: Hi Alice, I am moving to Berlin` reads as the operator's own,
+  while `Bob: I am moving`, a repeated label and a timestamped label are
+  all read as relayed;
+- a paraphrase, in everyday words only, of a guest's or a paste's claim in
+  another turn, joined to a fact the operator did state ("moving to Berlin
+  soon and leaving work" when only the guest said they were quitting). The
+  claims reachable this way are limited to common words such as leaving,
+  moving, buying, selling, owning and visiting;
+- a paraphrase of what the assistant relayed from an email or a tool
+  result, joined to a fact the operator did state. The stricter reading
+  that applies near a guest or a paste does not apply near an assistant
+  turn;
+- the operator vaguely echoing the assistant's own summary ("moving,
+  leaving... who knows"): the words are the operator's, the claim is the
+  assistant's.
+
+The first needs the operator to paste the text themselves. The others need
+the extraction model to merge the outside claim into a fact that cites the
+operator's turn. Every remaining item in the list above is an error of
+extraction accuracy on the operator's own words, not of attribution: the
+words are theirs, and the fact misreads them. The extraction benchmark
+measures how often both happen (`user_stated` precision in EXTRACTION.md).
 
 A model check that the owner's words assert the fact was tried and not
 shipped: on the local model it did not pass its validation (see

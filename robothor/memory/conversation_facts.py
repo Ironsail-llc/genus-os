@@ -76,15 +76,20 @@ is final (it is not asked again).
 What ``user_stated`` means, and what it does not. It means the operator's own
 typed words carry the fact's wording, asserted, in a turn relaying no one
 else's. It does not mean the fact is true or about the operator. The check
-reads words, not meaning, and does not detect: an unmarked paste, an
-unrecognised lead-in, or a paste whose first chunk left the context (the one
-way someone else's words still become ``user_stated``); a subject swap ("My
-wife is pregnant" as "the user is pregnant"); a hedge, report, wish or past
-state it does not list ("I want to", "I almost", "When I was a kid",
-"Apparently"); a question without a question mark; a negation it does not
-list, or in a language it does not list; sarcasm; and a word the model
-invents that no source says. All but the first are extraction-accuracy errors
-on the operator's own words, not attribution; the extraction benchmark
+reads words, not meaning. Someone else's words can still become
+``user_stated`` in five ways: an unmarked paste, an unrecognised lead-in, or
+a paste whose first chunk left the context; a single speaker label followed
+by a greeting rather than first-person text ("Bob: Hi Alice, I am ..."); a
+paraphrase in everyday words of a guest's or a paste's claim, joined to a
+fact the operator did state; a paraphrase of what the assistant relayed from
+an email or a tool, joined the same way; and the operator vaguely echoing
+the assistant's summary ("moving, leaving... who knows"). It also does not
+detect: a subject swap ("My wife is pregnant" as "the user is pregnant"); a
+hedge, report, wish or past state it does not list ("I want to", "I almost",
+"When I was a kid", "Apparently"); a question without a question mark; a
+negation it does not list, or in a language it does not list; sarcasm; and a
+word the model invents that no source says. Those are extraction-accuracy
+errors on the operator's own words, not attribution; the extraction benchmark
 measures them (``robothor/memory/eval_extraction.py``).
 """
 
