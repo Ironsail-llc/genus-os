@@ -231,8 +231,9 @@ source ("leg") implements is in `robothor/memory/recall.py`.
    earlier values and current rows brought in, which never displace a ranked
    row. An earlier row is read by primary key through the same tenant, scope
    and reader filters, never once the operator forgot it, and is dropped when
-   it near-duplicates another row (not its own current row, which a reversal
-   repeats word for word). It has the full row shape with its scores
+   it near-duplicates another fact (not its own current row, which a reversal
+   repeats word for word); a conversation window restating it does not drop
+   it, as between a fact and a conversation row the fact survives. It has the full row shape with its scores
    explicitly null, its current row's `leg_ranks` and `budget_tail`, and
    `earlier_of` (the current row's id), `superseded: true`, `superseded_at`,
    `superseded_reason` and `superseded_by`. `recall.row_text` reads it as
@@ -598,6 +599,16 @@ asks about a past time (`facts.asks_about_a_past_time`: a year, a month,
 someone lived in 2020, the replaced value is the answer, and a dated
 window is often the only row that still holds it (superseded facts are not
 returned).
+
+With a changed value (step 8 of [Retrieval](#retrieval)) the two meet: the
+fact carries its earlier value directly after it, labelled `Earlier value,
+replaced …`, and a window restating that earlier value is left out beside
+it, so the old value reaches the model once, labelled, never as the user's
+own dated words. Asked about a past time, both are kept. The two walks stay
+separate: the earlier value is read by primary key from the current row's
+`metadata.supersedes`, one step, capped and through the reader's filters,
+because it is returned; the restatement walk follows `superseded_by` up to
+eight steps in the tenant, and only compares text.
 
 **Upgrading.** Indexing writes windows only from a conversation's last
 segment on, so conversations indexed before windows existed need the

@@ -420,8 +420,10 @@ def place_superseded(
       and the closed row follows it; otherwise it stays where it was, labelled.
     * Extra rows (earlier values read for a current row, current rows brought
       in) are at most :data:`MAX_EARLIER_ROWS`; they never displace a row.
-    * An earlier row that near-duplicates another row (not its own current row,
-      which a reversal repeats word for word) is dropped, as ``_dedupe`` would.
+    * An earlier row that near-duplicates another fact (not its own current
+      row, which a reversal repeats word for word) is dropped, as ``_dedupe``
+      would. A conversation row restating it does not drop it: between a fact
+      and a conversation row the fact survives (``facts._survivor``).
 
     Rows without supersession keep their order and are untouched. Never
     mutates the mappings it is given while iterating them.
@@ -478,7 +480,11 @@ def place_superseded(
             if old in fetched:
                 if budget <= 0:
                     continue
-                others = [t for r, t in ((r, ranked_tokens[id(r)]) for r in ranked) if r is not row]
+                # Against the other facts only: a conversation window that
+                # restates the earlier value gives way to it, as a window
+                # restating a fact does (facts._survivor), and is left out of
+                # a context holding its successor (recall.pack_rows).
+                others = [ranked_tokens[id(r)] for r in ranked if r is not row and _is_fact(r)]
                 if _is_near_duplicate(_row_tokens(old), others):
                     continue
                 budget -= 1

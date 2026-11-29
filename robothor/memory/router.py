@@ -107,6 +107,9 @@ SEGMENT_FIELDS = (
     "end_char",
     "prefix_chars",
     "speakers",
+    # Restates a value since replaced: packing leaves it out beside the
+    # replacing fact (``recall.superseded_restatements``).
+    "restates_superseded",
 )
 
 
