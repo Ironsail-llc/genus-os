@@ -737,3 +737,10 @@ async def test_chat_coverage_names_the_space_a_tick_ran_out_of_time_before():
     assert (await _report(store, cfg=cfg))["coverage"]["chat"]["deferred_from"] is None
     await store.set_cursor(TENANT, "chat-spaces-next", _D2)
     assert (await _report(store, cfg=cfg))["coverage"]["chat"]["deferred_from"] == _D2
+
+
+async def test_chat_coverage_reports_nothing_deferred_once_all_spaces_is_off():
+    store = MemoryStore()
+    await store.set_cursor(TENANT, "chat-spaces-next", _D2)  # left from when it was on
+    cfg = ReviewerConfig(repos=(REPO,), chat_space=_LISTED)
+    assert (await _report(store, cfg=cfg))["coverage"]["chat"]["deferred_from"] is None
