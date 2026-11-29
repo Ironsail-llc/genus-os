@@ -957,8 +957,9 @@ _HEDGED_FACT = re.compile(
 #: Someone other than the speaker as the source: "Bob says", "my doctor
 #: thinks", "according to".
 _REPORTED_SPEECH = re.compile(
-    r"\b(?!i\b|we\b)(\w+)\s+(says|said|thinks|thought|believes|reckons|claims|insists"
-    r"|wrote|writes|texted|mentioned|told\s+me|tells\s+me)\b|\baccording\s+to\b",
+    r"\b(?!i\b|we\b|would\b|d\b)(\w+)\s+((keeps|kept)\s+)?(says|say|said|saying|thinks|thought|believes"
+    r"|reckons|claims|insists|wrote|writes|texted|mentioned|told\s+me|tells\s+me|suspects"
+    r"|suspect|assume|assumes|assumed)\b|\baccording\s+to\b",
     re.IGNORECASE,
 )
 #: A sentence going on with a report before it, its subject a third person:
