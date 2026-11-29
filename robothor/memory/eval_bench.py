@@ -11,9 +11,9 @@ Ingestion is the product's, at the benchmark's clock:
               session's time), then ``segments.index_conversation``, as every
               chat turn is indexed. No model call but the embedder.
     extract   the same, then the conversation's fact extraction: the
-              transcript in windows of the product's transcript cap, each
+              transcript in windows of ``TRANSCRIPT_WINDOW`` turns, each
               role through ``ingestion.ingest_content`` with the other role
-              read-only (as ``conversation_ingest`` does), with the session's
+              read-only (the benchmark's own shape), with the session's
               date as the extraction's "today"; every row written is then
               stamped with the session's time.
 
@@ -159,18 +159,30 @@ def exchanges(
     return out
 
 
+#: Turns per extraction window in the extract ingest. The benchmark keeps its
+#: own number and transcript shape, so its results do not move when the
+#: product's conversation ingest changes how it reads a conversation.
+TRANSCRIPT_WINDOW = 20
+
+
 def transcript_windows(turns: Sequence[bd.BenchTurn]) -> list[list[dict[str, str]]]:
-    """Consecutive windows of the product's transcript cap (MAX_TRANSCRIPT_MESSAGES).
-
-    Production extracts the trailing window of a conversation after each run;
-    consecutive windows extract every turn once.
-    """
-    from robothor.memory.conversation_ingest import MAX_TRANSCRIPT_MESSAGES
-
+    """Consecutive windows of :data:`TRANSCRIPT_WINDOW` turns: every turn is
+    extracted once."""
     msgs = [{"role": t.role, "content": t.text} for t in turns]
-    return [
-        msgs[i : i + MAX_TRANSCRIPT_MESSAGES] for i in range(0, len(msgs), MAX_TRANSCRIPT_MESSAGES)
-    ]
+    return [msgs[i : i + TRANSCRIPT_WINDOW] for i in range(0, len(msgs), TRANSCRIPT_WINDOW)]
+
+
+def role_transcripts(window: Sequence[dict[str, str]]) -> dict[str, str]:
+    """One window split by who spoke: ``{"user": ..., "assistant": ...}``, a
+    ``User: ...`` or ``Assistant: ...`` line per non-empty turn, in order.
+    Extraction runs once per role so a fact's origin is its speaker's."""
+    labels = {"user": "User", "assistant": "Assistant"}
+    return {
+        role: "\n".join(
+            f"{label}: {m['content']}" for m in window if m["role"] == role and m["content"]
+        )
+        for role, label in labels.items()
+    }
 
 
 async def _ingest_content(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -184,7 +196,6 @@ async def extract_session(
 ) -> dict[str, int]:
     """The conversation's fact extraction for one session, at its own date."""
     from robothor.db.connection import tenant_scope
-    from robothor.memory.conversation_ingest import role_transcripts
     from robothor.memory.facts import extraction_reference_date
 
     windows = transcript_windows(session.turns)
@@ -488,7 +499,6 @@ class ExtractionStore:
 
 def _extraction_inputs(history: bd.BenchHistory) -> list[tuple[str, str | None, str]]:
     """Every (content, read-only context, date) the extract ingest will ask for."""
-    from robothor.memory.conversation_ingest import role_transcripts
 
     out: list[tuple[str, str | None, str]] = []
     for session in sorted(history.sessions, key=lambda s: s.at):

@@ -191,13 +191,11 @@ class TestExchanges:
             ("Bye.", None),
         ]
 
-    def test_extraction_windows_follow_the_product_transcript_cap(self):
-        from robothor.memory.conversation_ingest import MAX_TRANSCRIPT_MESSAGES
-
+    def test_extraction_windows_hold_the_benchmarks_own_turn_count(self):
         t = datetime(2023, 1, 1, tzinfo=UTC)
         turns = tuple(_turn("user" if i % 2 == 0 else "assistant", f"m{i}", t) for i in range(45))
         windows = eb.transcript_windows(turns)
-        assert [len(w) for w in windows] == [MAX_TRANSCRIPT_MESSAGES, MAX_TRANSCRIPT_MESSAGES, 5]
+        assert [len(w) for w in windows] == [eb.TRANSCRIPT_WINDOW, eb.TRANSCRIPT_WINDOW, 5]
         assert [m["content"] for w in windows for m in w] == [f"m{i}" for i in range(45)]
 
 

@@ -1534,7 +1534,7 @@ tenant) through the product's write path, at the benchmark's clock: chat turns
 through `save_exchange`, stamped with the session time, then
 `segments.index_conversation`. With `--ingest extract` the conversation's fact
 extraction runs too (`ingestion.ingest_content` per role, the other role
-read-only, in windows of the product's transcript cap) with the session's date
+read-only, in windows of 20 turns, the benchmark's own number) with the session's date
 as the extraction's "today" (`facts.extraction_reference_date`), and every fact
 row written is stamped with the session time. Extraction is the slow part (on
 the local 8B model, about a minute per session), so `segments` is the default
@@ -1697,9 +1697,11 @@ comparisons use an LLM judge rather than the official F1; ours is F1.
   itself. A cached answer is reused only for the exact prompt.
 - Turns are dated by their session; turn `n` of a session is stamped
   `n × 30` seconds after its start (the benchmarks date sessions only).
-- Extraction runs over consecutive windows of the product's transcript cap,
-  as many as the session needs; production extracts the trailing window after
-  each run. The dedup ledger (`ingested_items`) is not written.
+- Extraction runs over consecutive windows of 20 turns, once per role, as
+  many as the session needs. This is the benchmark's own transcript shape,
+  not the product's conversation ingest: a change to how the product reads
+  a conversation does not move these results until the benchmark is ported
+  to it. The dedup ledger (`ingested_items`) is not written.
 - LoCoMo's two speakers are written as the user side (the first speaker) and
   the assistant side (the second), each line prefixed with the speaker's name;
   in extract mode the second speaker's facts are therefore agent-generated.

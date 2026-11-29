@@ -51,9 +51,7 @@ async def test_the_write_path_reads_the_cache_at_the_pinned_date(tmp_path, monke
     store = eb.ExtractionStore(tmp_path, model="m")
     await eb.prefetch_extractions(_history(), store, concurrency=2)
     session = _history().sessions[0]
-    from robothor.memory.conversation_ingest import role_transcripts
-
-    turns = role_transcripts(eb.transcript_windows(session.turns)[0])
+    turns = eb.role_transcripts(eb.transcript_windows(session.turns)[0])
     with eb.cached_extraction(store), facts.extraction_reference_date("2023-05-20"):
         out = await facts.extract_facts_detailed(turns["user"], context=turns["assistant"])
     assert out.facts and len(fake.calls) == 4, "served from the cache, no new call"
