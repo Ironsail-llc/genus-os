@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -1058,39 +1059,237 @@ def _norm_tokens(text: str) -> frozenset[str]:
 
 
 def _dedupe(results: list[dict[str, Any]], threshold: float = 0.75) -> list[dict[str, Any]]:
-    """Drop near-duplicate rows, keeping the higher-ranked one.
+    """Drop near-duplicate rows, keeping one of each pair in the better place.
 
     Catches exact dups, subsets, and lexical near-dups (Jaccard token overlap
     >= threshold) — e.g. the camera-detection spam and reworded restatements
     that otherwise fill the top of a result set. Conservative: only suppresses
     clear textual overlap, not merely topically-related facts.
+
+    Which row survives: the higher-ranked one, except between a fact and a
+    conversation row, where it is :func:`_survivor`'s (the fact, unless the
+    conversation row is newer and names a value the fact lacks), in the
+    higher-ranked place.
     """
     kept: list[dict[str, Any]] = []
     kept_tokens: list[frozenset[str]] = []
     for r in results:
         toks = _row_tokens(r)
-        if not _is_near_duplicate(toks, kept_tokens, threshold):
+        j = _near_duplicate_index(toks, kept_tokens, threshold)
+        if j is None:
             kept.append(r)
             kept_tokens.append(toks)
+        elif _survivor(kept[j], kept_tokens[j], r, toks) is r:
+            kept[j], kept_tokens[j] = r, toks
     return kept
 
 
+def _is_conversation(row: dict[str, Any]) -> bool:
+    return row.get("kind") == "segment"
+
+
+def _is_fact(row: dict[str, Any]) -> bool:
+    return bool(row.get("kind", "fact") == "fact")
+
+
+#: Words of a conversation row's format, not of what was said.
+_ROLE_TOKENS = frozenset({"user", "assistant"})
+
+
+def _survivor(
+    first: dict[str, Any],
+    first_tokens: frozenset[str],
+    later: dict[str, Any],
+    later_tokens: frozenset[str],
+) -> dict[str, Any]:
+    """Which of two near-duplicate rows to keep; ``first`` is the higher-ranked.
+
+    Between a fact and a conversation row the fact survives: it is the
+    curated, trust-labelled form, and a one-line window that restates it and
+    scores a little higher used to remove it. The conversation row survives
+    instead only when it is newer than the fact (the day it was said against
+    the day the fact was recorded) and names a value the fact lacks, a number
+    or a name (:func:`_value_tokens`): the update shape, the old value
+    restated beside a new one, where the fact is the older value. Wording
+    alone (a lead-in, an acknowledgement) is not saying more: a restatement
+    told again later keeps the fact, not a dated copy of it. Keeping both would bring back the very pair this rule
+    removes. A date missing on either side keeps the fact. Any other pair
+    keeps ``first``.
+    """
+    pair = (first, later)
+    fact = next((r for r in pair if _is_fact(r)), None)
+    conv = next((r for r in pair if _is_conversation(r)), None)
+    if fact is None or conv is None:
+        return first
+    fact_tokens = first_tokens if fact is first else later_tokens
+    conv_tokens = first_tokens if conv is first else later_tokens
+    said, recorded = conv.get("ended_at"), fact.get("created_at")
+    newer = said is not None and recorded is not None and _as_time(said) > _as_time(recorded)
+    if newer and conv_tokens - fact_tokens & _value_tokens(_row_text_of(conv)):
+        return conv
+    return fact
+
+
+#: Where a sentence starts: a capital there is grammar, not a name.
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?:;])\s+|\n+")
+_SPEAKER_LABEL = re.compile(r"^(?:user|assistant)\s*:\s*", re.IGNORECASE)
+
+
+def _value_tokens(text: str) -> frozenset[str]:
+    """The words of ``text`` that name a value: a number, or a name.
+
+    A word holding a digit is a number; a capitalised word of two or more
+    letters that does not open a sentence (nor follow a speaker label) is a
+    name. What is left is wording: a lead-in ("For the record:"), an
+    acknowledgement ("Thanks, got it."), connectives.
+    """
+    out: set[str] = set()
+    for sentence in _SENTENCE_BREAK.split(text or ""):
+        words = _SPEAKER_LABEL.sub("", sentence.strip()).split()
+        for n, word in enumerate(words):
+            core = word.strip("\"'()[],.;:!?")
+            if any(ch.isdigit() for ch in core) or (n > 0 and len(core) > 1 and core[0].isupper()):
+                out |= _norm_tokens(core)
+    return frozenset(out)
+
+
+def _row_text_of(row: dict[str, Any]) -> str:
+    return str(row.get("fact_text") or row.get("insight_text") or row.get("content") or "")
+
+
+#: A conversation row restates a superseded fact when it holds at least this
+#: share of the fact's words ...
+RESTATES_FACT_SHARE = 0.75
+#: ... and those words are at least this share of its own: the rest is framing
+#: ("Quick update", "Noted"), not something else it says.
+RESTATES_ROW_SHARE = 0.5
+#: How far back a supersession chain is walked from a current fact.
+SUPERSEDED_WALK_DEPTH = 8
+
+
+def mark_restatements(rows: list[dict[str, Any]], predecessors: list[tuple[str, int]]) -> None:
+    """Mark each conversation row that restates a superseded fact.
+
+    ``predecessors`` pairs a superseded fact's text with the id of the current
+    fact that replaced it. A row that restates one (:data:`RESTATES_FACT_SHARE`,
+    :data:`RESTATES_ROW_SHARE`) gets ``restates_superseded``: the sorted ids of
+    those current facts, which ``recall.pack_rows`` reads.
+    """
+    known = [(_norm_tokens(text), int(current)) for text, current in predecessors]
+    for row in rows:
+        if not _is_conversation(row):
+            continue
+        toks = _row_tokens(row) - _ROLE_TOKENS
+        if not toks:
+            continue
+        hits = set()
+        for fact_toks, current in known:
+            shared = len(fact_toks & toks)
+            if (
+                fact_toks
+                and shared >= RESTATES_FACT_SHARE * len(fact_toks)
+                and shared >= RESTATES_ROW_SHARE * len(toks)
+            ):
+                hits.add(current)
+        if hits:
+            row["restates_superseded"] = sorted(hits)
+
+
+def _superseded_predecessors(fact_ids: list[int], tenant_id: str) -> list[tuple[str, int]]:
+    """(text, current fact id) for every fact the given facts replaced, transitively.
+
+    Only ``tenant_id``'s facts are read, at every step of the walk.
+    """
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            WITH RECURSIVE walk(id, fact_text, current_id, depth) AS (
+                SELECT f.id, f.fact_text, f.superseded_by, 1
+                  FROM memory_facts f
+                 WHERE f.tenant_id = %(tenant)s AND f.superseded_by = ANY(%(ids)s)
+                UNION ALL
+                SELECT f.id, f.fact_text, w.current_id, w.depth + 1
+                  FROM memory_facts f JOIN walk w ON f.superseded_by = w.id
+                 WHERE f.tenant_id = %(tenant)s AND w.depth < %(depth)s
+            )
+            SELECT fact_text, current_id FROM walk
+            """,
+            {"tenant": tenant_id, "ids": fact_ids, "depth": SUPERSEDED_WALK_DEPTH},
+        )
+        return [(str(text or ""), int(current)) for text, current in cur.fetchall()]
+
+
+_MONTH_NAMES = (
+    # "may" only as a month: "in May", "May 2021", "4 May" (not "may I").
+    r"january|february|march|april|june|july|august|september|october|november|december"
+    r"|(?<=in )may|(?<=\d )may|may(?= \d)"
+)
+#: A question naming a point or span in the past: a year, a month, or words
+#: that ask about an earlier state.
+_PAST_TIME = re.compile(
+    rf"\b(?:(?:19|20)\d\d|(?:{_MONTH_NAMES})|used to|did\s+\w+(?:\s+\w+)?\s+use to|previously|formerly|originally"
+    r"|before|ago|back then|at the time|in the past|last (?:year|month|week))\b",
+    re.IGNORECASE,
+)
+
+
+def asks_about_a_past_time(query: str) -> bool:
+    """Whether ``query`` asks about a past time (a year, a month, "used to", "before" ...).
+
+    Such a question wants the value as it was then, so a conversation row
+    restating a value that was later replaced is its evidence, not stale.
+    """
+    return bool(_PAST_TIME.search(query or ""))
+
+
+async def _mark_superseded_restatements(
+    rows: list[dict[str, Any]], tenant_id: str, query: str
+) -> None:
+    """:func:`mark_restatements` against what the returned facts replaced,
+    unless the question asks about a past time (:func:`asks_about_a_past_time`)."""
+    if asks_about_a_past_time(query) or not any(_is_conversation(r) for r in rows):
+        return
+    ids = [int(r["id"]) for r in rows if r.get("kind") == "fact" and r.get("id") is not None]
+    if not ids:
+        return
+    mark_restatements(rows, await asyncio.to_thread(_superseded_predecessors, ids, tenant_id))
+
+
+def _as_time(value: Any) -> Any:
+    """A datetime from a datetime or an ISO 8601 string (UTC when naive)."""
+    from datetime import UTC, datetime
+
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if isinstance(value, datetime) and value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value
+
+
 def _row_tokens(r: dict[str, Any]) -> frozenset[str]:
-    return _norm_tokens(r.get("fact_text") or r.get("insight_text") or r.get("content") or "")
+    return _norm_tokens(_row_text_of(r))
 
 
 def _is_near_duplicate(
     toks: frozenset[str], kept_tokens: list[frozenset[str]], threshold: float = 0.75
 ) -> bool:
     """``_dedupe``'s test of one row against rows already kept."""
-    for kt in kept_tokens:
+    return _near_duplicate_index(toks, kept_tokens, threshold) is not None
+
+
+def _near_duplicate_index(
+    toks: frozenset[str], kept_tokens: list[frozenset[str]], threshold: float = 0.75
+) -> int | None:
+    """The first kept row ``toks`` near-duplicates, or None."""
+    for i, kt in enumerate(kept_tokens):
         if not toks or not kt:
             continue
         union = len(toks | kt)
         jac = len(toks & kt) / union if union else 0.0
         if jac >= threshold or toks <= kt or kt <= toks:
-            return True
-    return False
+            return i
+    return None
 
 
 def _assign_relevance(results: list[dict[str, Any]]) -> None:
@@ -1226,7 +1425,7 @@ RESERVED_PLACES: dict[str, int] = {"graph": 2, "entity_expansion": 1}
 
 _AUX_LIMITS = {"insight": 3, "episode": 3, "chat_turn": 5}
 
-# Conversation segments fetched for fusion: at least this many, else the limit.
+# Conversation windows fetched for fusion: at least this many, else the limit.
 SEGMENT_LEG_MIN = 5
 
 
@@ -1523,17 +1722,16 @@ def _aux_candidates(rows: list[dict[str, Any]], kind: str, text_key: str) -> lis
     ]
 
 
-def _segment_candidates(hits: list[dict[str, Any]], query: str) -> list[Candidate]:
-    """Conversation segments as candidates of kind ``segment``.
+def _segment_candidates(hits: list[dict[str, Any]]) -> list[Candidate]:
+    """Conversation windows as candidates of kind ``segment``.
 
-    The reranker reads a bounded excerpt (``Candidate.text`` becomes the row's
-    ``content``); the row keeps the whole verbatim text as ``fact_text`` so
-    the tool output and the eval scorers see all of it. ``age_seconds`` is from
-    the segment's last turn, so the blend's recency treats it like a fact's.
+    The reranker reads the window's whole text (``Candidate.text`` becomes
+    the row's ``content``) and the row returns that same text as
+    ``fact_text``: what was scored is what the agent reads. ``age_seconds``
+    is from the window's last turn, so the blend's recency treats it like a
+    fact's.
     """
     from datetime import UTC, datetime
-
-    from robothor.memory.segments import rerank_excerpt
 
     now = datetime.now(UTC)
     out: list[Candidate] = []
@@ -1553,7 +1751,7 @@ def _segment_candidates(hits: list[dict[str, Any]], query: str) -> list[Candidat
             Candidate(
                 id=h["id"],
                 kind="segment",
-                text=rerank_excerpt(h["text"], query),
+                text=h["text"],
                 similarity=h.get("similarity"),
                 leg_scores={"segment": float(h.get("rrf_score") or 0.0)},
                 payload=payload,
@@ -1584,7 +1782,8 @@ async def _auxiliary_legs(
     episode leg dropped whenever the reranker ran); they are now fused and
     reranked with the facts.
 
-    The ``segment`` leg (dense + keyword over ``memory_segments``) supersedes
+    The ``segment`` leg (dense + keyword over conversation windows,
+    ``memory_segment_windows``, read by their segments' reader rule) supersedes
     the dense-only ``chat_turn`` leg: when segments are on, chat turns are not
     searched for the same query, so one conversation is not returned twice
     in two shapes. ``reader_person_id`` / ``room_ids`` decide which segments
@@ -1593,9 +1792,9 @@ async def _auxiliary_legs(
     legs: dict[str, list[Candidate]] = {}
     if include_segments:
         try:
-            from robothor.memory.segments import search_segments
+            from robothor.memory.turn_windows import search_windows
 
-            hits = await search_segments(
+            hits = await search_windows(
                 query,
                 tenant_id=_tenant,
                 limit=max(SEGMENT_LEG_MIN, limit),
@@ -1605,7 +1804,7 @@ async def _auxiliary_legs(
                 query_embedding=embedding,
                 embed_missing=False,
             )
-            legs["segment"] = _segment_candidates(hits, query)
+            legs["segment"] = _segment_candidates(hits)
         except Exception as e:  # noqa: BLE001 - best-effort leg; the facts still return
             logger.warning("search_facts: segment leg failed: %s: %s", type(e).__name__, e)
         include_chat_turns = False
@@ -1641,6 +1840,103 @@ async def _auxiliary_legs(
     return legs
 
 
+def _segment_to_judge(pool: list[dict[str, Any]], head: int) -> dict[str, Any] | None:
+    """The best conversation segment, when the reranker's head holds none.
+
+    The reranker scores only the first ``head`` rows of the fused pool. A
+    question about a subject many extracted facts name fills that head with
+    facts found by both fact legs, and the segment that holds the answer
+    fuses below it and is never judged. Then the first conversation row of the
+    pool that adds evidence (the one its own legs rank best) is judged beside
+    the head; it is kept only when the reranker scores it relevant
+    (``_rank_pool``). A row adds evidence when its words, less the pool's
+    framing words (:func:`_framing_tokens`), are not all in the head's rows:
+    one that only restates head facts would take a place and, through the
+    near-duplicate rule, evict the very fact it restates. ``None`` when the
+    head already holds a conversation row, or no row past it adds evidence.
+    """
+    if head <= 0 or len(pool) <= head:
+        return None
+    if any(r.get("kind") == "segment" for r in pool[:head]):
+        return None
+    picked = _segments_to_judge(pool, head, 1)
+    return picked[0] if picked else None
+
+
+#: Conversation rows judged beside a head of facts that holds none. A window
+#: is a single exchange, and look-alike conversations (another company's note
+#: of the same shape) rank beside the right one, so the first row past the
+#: head is often the wrong one: the reranker judges the first three.
+JUDGED_ROWS = 3
+
+
+def _segments_to_judge(
+    pool: list[dict[str, Any]], head: int, n: int = JUDGED_ROWS
+) -> list[dict[str, Any]]:
+    """The first ``n`` conversation rows past the head that add evidence
+    (:func:`_segment_to_judge`'s rule); none when the head holds one."""
+    if head <= 0 or len(pool) <= head:
+        return []
+    if any(r.get("kind") == "segment" for r in pool[:head]):
+        return []
+    conversation = [r for r in pool if r.get("kind") == "segment"]
+    framing = _framing_tokens(conversation)
+    known: set[str] = set().union(*(_row_tokens(r) for r in pool[:head]))
+    return [
+        r for r in pool[head:] if r.get("kind") == "segment" and _row_tokens(r) - framing - known
+    ][:n]
+
+
+#: Share of a pool's conversation rows a word must appear in to count as
+#: framing (role labels, acknowledgements) rather than evidence.
+FRAMING_SHARE = 0.25
+
+
+def _framing_tokens(rows: list[dict[str, Any]]) -> frozenset[str]:
+    """Words in at least :data:`FRAMING_SHARE` of ``rows`` (and in two of them).
+
+    Found from the pool itself, so it holds the labels and the acknowledgements
+    of whatever conversations the tenant has, with no word list to keep.
+    """
+    counts: dict[str, int] = {}
+    for r in rows:
+        for tok in _row_tokens(r):
+            counts[tok] = counts.get(tok, 0) + 1
+    need = max(2, math.ceil(FRAMING_SHARE * len(rows)))
+    return frozenset(t for t, n in counts.items() if n >= need)
+
+
+def _last_in_head(
+    ranked: list[dict[str, Any]],
+    key: tuple[str, Any] | list[tuple[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """``ranked`` with the judged segment ``key`` (or each of several keys,
+    in their order in ``ranked``) moved to its last places.
+
+    A segment judged in beside a head of facts takes the head's last place,
+    whatever its score: read first, it made the answer model abstain on the
+    memory evaluation's world. Its fused rank, the other place it has, is
+    past every row the head holds (that is when it is judged) and so past
+    what the context can hold. The row is marked ``judged_in`` so that
+    ``apply_reserved`` does not hand its place to a reserved pick.
+    """
+    if not key:
+        return ranked
+    keys = {key} if isinstance(key, tuple) else set(key)
+    rows = [r for r in ranked if (r.get("kind"), r.get("id")) not in keys]
+    moved = [r for r in ranked if (r.get("kind"), r.get("id")) in keys]
+    for r in moved:
+        r["judged_in"] = True
+    return [*rows, *moved]
+
+
+def _judged_relevant(row: dict[str, Any]) -> bool:
+    from robothor.rag.reranker import RELEVANT_SCORE
+
+    score = row.get("rerank_score")
+    return score is not None and float(score) >= RELEVANT_SCORE
+
+
 async def _rank_pool(
     query: str, pool: list[dict[str, Any]], limit: int, use_reranker: bool
 ) -> list[dict[str, Any]]:
@@ -1650,15 +1946,48 @@ async def _rank_pool(
         try:
             import time
 
-            from robothor.rag.reranker import rerank_with_fallback
+            from robothor.rag.reranker import rerank_with_fallback, scored_head_size
 
             t0 = time.time()
             # WS-1: with MEMORY_RERANK_WIDE the reranker keeps a wider survivor
             # pool and the blend makes the final cut.
             rerank_topk = max(limit * 4, 24) if _rerank_wide_enabled() else limit
-            reranked: list[dict[str, Any]] = await rerank_with_fallback(
-                query, pool, top_k=rerank_topk
-            )
+            head = scored_head_size()
+            judges = _segments_to_judge(pool, head)
+            kept: list[tuple[str, Any]] = []
+            if not judges:
+                reranked: list[dict[str, Any]] = await rerank_with_fallback(
+                    query, pool, top_k=rerank_topk
+                )
+            else:
+                # A few more pairs: the head as always, then the conversation
+                # rows. Each judged relevant takes one of the head's places;
+                # the others are dropped, and the result is what it is
+                # without them.
+                keys = [("segment", j.get("id")) for j in judges]
+                ids = {id(j) for j in judges}
+                ordered = [*pool[:head], *judges, *(r for r in pool[head:] if id(r) not in ids)]
+                scored = await rerank_with_fallback(
+                    query,
+                    ordered,
+                    top_k=rerank_topk + len(judges),
+                    max_candidates=head + len(judges),
+                )
+                if not any(r.get("rerank_score") is not None for r in scored):
+                    # Unavailable, or every pair failed: nothing was judged,
+                    # so the fused order stands exactly as without the rule.
+                    reranked = pool[:rerank_topk]
+                else:
+                    reranked = [
+                        r
+                        for r in scored
+                        if (r.get("kind"), r.get("id")) not in keys or _judged_relevant(r)
+                    ][:rerank_topk]
+                    kept = [
+                        ("segment", r.get("id"))
+                        for r in reranked
+                        if (r.get("kind"), r.get("id")) in keys
+                    ]
             logger.info(
                 "search_facts rerank: %d candidates → %d survivors (top_k=%d) in %dms",
                 len(pool),
@@ -1667,9 +1996,9 @@ async def _rank_pool(
                 int((time.time() - t0) * 1000),
             )
             if blend:
-                return _blend_rank(reranked, limit)
+                return _last_in_head(_blend_rank(reranked, limit), kept)
             _assign_relevance(reranked)
-            return reranked[:limit]
+            return _last_in_head(reranked[:limit], kept)
         except Exception as e:
             logger.warning("search_facts rerank failed, falling back: %s", e)
     if blend:
@@ -1899,8 +2228,10 @@ async def search_facts(
            max(30, limit * 3).
         2. ``fuse`` — reciprocal rank fusion, k=60, ``LEG_WEIGHTS``.
         3. Reranker (on by default; ``MEMORY_RERANK_ENABLED``) scores the head
-           of the fused list on 0..1 and orders by that score; on any error the
-           fused order stands.
+           of the fused list on 0..1 and orders by that score; when the head
+           holds no segment, the best segment is scored as one more pair
+           and, judged relevant, takes the head's last place. On any error
+           the fused order stands.
         4. Blend — relevance (rerank score, else from fused rank) + recency +
            importance + utility; near-duplicates dropped. (Supersession
            demotion here is off by default and for decisions only.)
@@ -2153,6 +2484,7 @@ async def search_facts(
     if degraded is not None:
         for r in result:
             r["degraded"] = degraded
+    await _mark_superseded_restatements(result, _tenant, query)
     return result
 
 

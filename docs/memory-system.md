@@ -22,6 +22,7 @@ The memory system is Genus OS's core — a multi-store architecture where facts 
 | `agent_breadcrumbs` | 7-day cross-run scratchpad per agent (added 2026-04) |
 | `chat_messages` | Verbatim conversation turns with embeddings + 90-day TTL (added 2026-04) |
 | `memory_segments` | Raw conversation split into topical segments, vector + keyword indexed, same 90-day TTL (added 2026-11) |
+| `memory_segment_windows` | Each segment's exchanges (a user turn and its reply, a long one in small overlapping windows), vector + keyword indexed; what conversation recall searches and returns. No tenant or scope of their own: read by their segment's, deleted with it |
 | `fact_access_log` | Per-run retrieval audit for outcome attribution (added 2026-04) |
 | `ingested_items` | Dedup tracking (content hash per source+item+tenant) |
 | `ingestion_watermarks` | Per-source progress and error tracking |
@@ -67,12 +68,27 @@ source ("leg") implements is in `robothor/memory/recall.py`.
    - `entity_expansion` (`expand_entities`; with the graph leg on, only when it
      returned nothing) — facts about entities related to the top hits'
      entities.
-   - `segment` (`include_segments`, **on by default**) — raw conversation
-     segments from `search_segments` (see
-     [Conversation segments](#conversation-segments)), kind `segment`. Each
-     row's `fact_text` is the whole verbatim text; the reranker reads only a
-     `SEGMENT_RERANK_CHARS` (1,200) excerpt around the best keyword match
-     (`rerank_excerpt`). Which segments come back depends on the reader:
+   - `segment` (`include_segments`, **on by default**) — raw conversation,
+     as the windows of its segments from `search_windows` (see
+     [Turn windows](#turn-windows)), kind `segment`; the
+     store fuses its own dense and keyword legs and enters as this one leg.
+     Entering them as two legs was measured and rejected: at full weight
+     segments took about half of the reranker's head in the fact strata of
+     the memory evaluation's world and pushed out the facts that answer
+     multi-hop and point-in-time questions; at half weight a segment only one
+     leg found was halved, and conversation evidence fell out of the context
+     tail. A segment buried under many facts reaches the reranker through
+     the head rule in step 3 instead. Each
+     row is one window, at most 1,200 characters: the reranker reads its
+     whole text and the row's `fact_text` is that same text, so what was
+     scored is what is returned. (It used to read a 1,200-character excerpt
+     of a segment of up to 4,000 while the row returned all of it.) The
+     shared formatter (`recall.row_text`) opens a conversation row with the
+     day it was said, `(said 2024-08-12) ` (`recall.said_label`), so two
+     windows of one subject show which is the later; packing counts it.
+     Fact rows carry no date in their text: a date on fact rows made the
+     answer model prefer the latest-dated row whatever it was about. Which
+     windows come back depends on the reader:
      `reader_person_id`, `reader_user_id` and `room_ids`, applied on every
      call. A caller that names no reader gets no private conversation at all.
      A keyword-only segment row has no `similarity` key (there is no cosine).
@@ -97,15 +113,59 @@ source ("leg") implements is in `robothor/memory/recall.py`.
    returns. When one of the two is not listed, its logprob is bounded by the
    lowest one listed, so a confident answer still gets a graded score. (An
    Ollama without logprobs gives 1 or 0.) Candidates are ordered by that
-   score alone, whichever leg found them. On any reranker error the fused
-   order stands.
+   score alone, whichever leg found them. A question about a subject that
+   many extracted facts name fills the scored head with facts both fact legs
+   found, and the segment that holds the answer fuses below it. So when the
+   head holds no segment at all, the first `facts.JUDGED_ROWS` (3)
+   conversation rows that add evidence (rows of the fused list whose words,
+   less the pool's framing words, are not all in the head's rows) are scored
+   as more pairs (`facts._segments_to_judge`): a window is one exchange, and
+   look-alike conversations (another company's note of the same shape)
+   rank beside the right one, so the first window past the head was often
+   the wrong one. Each judged relevant takes one of the head's last places,
+   best score first. Framing words are those in at least a
+   quarter of the pool's conversation rows (`facts.FRAMING_SHARE`): role
+   labels and acknowledgements, found from the pool itself. A one-line
+   exchange that only restates a head fact is skipped: judged in, it took a
+   place and the near-duplicate rule then dropped the fact it restates. A row
+   that holds a head fact and says more (an old value and the new one) is
+   still judged. It
+   takes a place only when judged relevant (score at least
+   `reranker.RELEVANT_SCORE`, 0.5), and that place is the head's last
+   (`facts._last_in_head`), whatever its score: read first, it made the
+   answer model abstain, and its fused rank is past what the context holds.
+   Otherwise it is dropped and the result is exactly what it is without it. A segment the head already holds costs
+   nothing extra. With the reranker unavailable, or every pair failing,
+   nothing is judged and the fused order stands exactly as without the rule:
+   the segment stays at its fused place.
 4. **Blend** — `relevance` (the rerank score, or `10 / (10 + fused rank)` when
    there is none — one 0..1 scale for every leg; cosine similarity is not used)
    + recency + importance + utility (`BLEND_WEIGHTS`; utility took the weight
-   raw access count had); then near-duplicates are dropped. Supersession
-   demotion in the blend is off by default (`MEMORY_TEMPORAL_COHERENCE`) and
-   touches `decision` facts only; a changed value is ordered after the blend
-   instead (step 8).
+   raw access count had). Supersession demotion in the blend is off by
+   default (`MEMORY_TEMPORAL_COHERENCE`) and touches `decision` facts only; a
+   changed value is ordered after the blend instead (step 8). Then
+   near-duplicates are dropped, here and in the head, the reserved picks and
+   the budget fill: a row whose words overlap a kept row's by 75% or more, or
+   contain or are inside them, whatever the two rows' kinds. A fact is a
+   summary of the conversation it came from, so a fact and its segment often
+   collapse to whichever ranks first. Comparing rows only within their kind,
+   and dropping only the contained row across kinds, were both measured and
+   rejected: the duplicates they kept pushed the conversation evidence for
+   point-in-time and multi-hop questions out of the context (held-out
+   point_in_time 31 to 26 and 25 of 40). Which of the pair survives: the
+   higher-ranked one, except between a fact and a conversation row, where
+   the fact survives in the better place (`facts._survivor`), the curated
+   form, which a one-line window restating it and scoring a little higher
+   used to remove. The conversation row survives instead when it is newer
+   than the fact (the day it was said against the day the fact was
+   recorded) and names a value the fact lacks, a number or a name
+   (`facts._value_tokens`: a word with a digit, or a capitalised word that
+   does not open a sentence): the `update` shape, an old value restated
+   beside a new one, where the fact is the older value. Wording alone, a
+   lead-in ("For the record:") and an acknowledgement, is not saying more: a
+   fact told again later keeps the fact, not a dated copy of it. With a date
+   missing, the fact survives. The budget fill's tail keeps the
+   earlier rule: a tail row never replaces a head row.
 5. **Reserved places** — a leg named in `RESERVED_PLACES` (`facts.py`) keeps
    reserved rows whenever it returned anything, chosen by its own score:
    `graph` 2, `entity_expansion` 1. A related-but-not-similar fact is exactly
@@ -130,8 +190,9 @@ source ("leg") implements is in `robothor/memory/recall.py`.
      cuts the result to `limit`: on that path a graph row that follows the
      head is usually cut. Where the router re-orders the head by recency (a
      "most recent" question), a row only the graph leg found is left out of
-     that sort and stays after the head. The router's 4,000-character budget
-     and the engine's tool-output cap bound the text either way.
+     that sort and stays after the head. The router's recall context cap
+     (4,000 characters by default) and the engine's tool-output cap bound the
+     text either way.
 6. **Budget fill** — the reranker returns only the rows it scored (16), so
    the rest of the fused list follows in fused order, unscored, up to
    `limit` rows in all, skipping near-duplicates of rows already returned.
@@ -184,19 +245,39 @@ source ("leg") implements is in `robothor/memory/recall.py`.
    remaining budget holds it (`recall.split_earlier` / `attach_earlier`).
 
 Every leg shares `limit`. The `search_memory` tool fills the recall context
-cap, `RECALL_CONTEXT_CHARS` (4,000 characters, in `robothor/memory/recall.py`,
-the cap the routed path already applied), on both paths: with no `limit` it
+cap, the setting `ROBOTHOR_MEMORY_RECALL_CONTEXT_CHARS` (default 4,000
+characters, `recall.RECALL_CONTEXT_CHARS`, the cap the routed path already
+applied; read once per process, see
+[the configuration reference](reference/configuration.md)), on both paths: with no `limit` it
 asks for up to `RECALL_FILL_ROWS` (50) rows; a `limit` the caller names bounds
 the rows and is itself bounded by `RECALL_FILL_ROWS`. Rows are packed by one
 rule, `recall.pack_within`, on every path (both tools, the routed path and the
 eval): a row that does not fit in what is left of the cap is skipped and a
 later, smaller one may still go in, so one long conversation segment does not
-end a context with room left. The top-ranked row is never dropped: if it alone
-is over the cap it is cut to the cap and ends with ` [truncated]` (the row
-carries `truncated: true`), so a result is never empty because its best row
-was long. No eval context had a first candidate over the cap (0 of 360 on each
-split; the longest was 27 tokens), so the measured numbers are unaffected. On the routed path a temporal query re-sorts the
-head by recency; the tail stays behind it.
+stop the rows after it. Then, if at least `RECALL_MIN_CUT_CHARS` (300
+characters, about 75 tokens: room for a fact with its context or one short
+exchange) of the cap is still empty, the best-ranked skipped row is cut to
+exactly that room, ends with ` [truncated]` (the row carries
+`truncated: true`) and keeps its rank position. Every row the skipping kept
+stays whole, and at most one row is cut; with less room left it stays empty.
+(Skipping alone left room: a 2,100-character segment followed by
+2,000-character ones packed to 2,100 of 4,000 characters.) A segment judged
+in beside a head of facts (`judged_in`, see step 3) that does not fit whole is
+cut to fit at the point it is reached, when at least the minimum remains,
+instead of being skipped: skipped, the short facts after it took the room, and
+a segment judged relevant never reached the context (16 head facts of 150
+characters left 1,600; the fill used it). The eval packs it the same way, its
+minimum in tokens. The top-ranked row
+is never dropped: if it alone is over the cap it is cut to the cap, so a
+result is never empty because its best row was long. Then two conversation
+windows the context holds whole that are neighbours in one conversation are
+joined into one row in the better one's place (`recall.pack_rows`,
+`turn_windows.merge_neighbours`); joining after packing keeps a long exchange
+in windows small enough to fit, and the joined row is no longer than the
+two it replaces (but for the line break between two exchanges; when that one
+character would take a full context over the cap, the rows stay apart). The eval sizes in tokens, uses the same minimum, 75 tokens,
+and joins neighbours the same way (`eval_systems.recall_context`). On the routed path a temporal query
+re-sorts the head by recency; the tail stays behind it.
 MCP `search_memory` follows the same rule (`recall.recall_limit` and
 `recall.within_context_cap`); it names no reader, so it reads shared rows
 only.
@@ -260,7 +341,9 @@ figures are inflated and the comparison is between runs on that one machine:
 
 The classic 267-case suite is unchanged (265 / 267). Returned rows keep their fields and add `kind`,
 `leg_ranks`, `leg_scores`, `rrf_score`, `fused_rank`, `rerank_score` and
-`relevance`. The search path is read-only.
+`relevance`. A conversation segment judged in beside a head of facts also
+carries `judged_in`, and a reserved pick never takes its place. The search
+path is read-only.
 
 Flags that still shape this path: `MEMORY_RANK_BLEND=0` skips the blend (fused
 or reranked order, cut to `limit`); `MEMORY_DEDUP=0` keeps near-duplicates;
@@ -425,8 +508,160 @@ than `CHAT_TURN_TTL_DAYS`) ago, tenant by tenant, and turns older than that are
 never indexed. Segments move with their session in `genus tenant
 move-workload`.
 
-Segments are the `segment` leg of `search_facts` and so of the `search_memory`
-tool (see [Retrieval](#retrieval)).
+Segments are not searched by recall directly: their windows are the
+`segment` leg of `search_facts`, and so of the `search_memory` tool (see
+[Turn windows](#turn-windows) and [Retrieval](#retrieval)).
+
+### Turn windows
+
+A segment is one vector over up to 4,000 characters, so a detail deep in a
+long answer is diluted in it, and a segment longer than the room left in the
+recall context is cut. Conversation recall therefore searches, scores and
+returns *windows* (`memory_segment_windows`, migration 185,
+`robothor/memory/turn_windows.py`), not whole segments.
+
+**Cutting** (`turn_windows`) is pure and deterministic. Each user turn opens an
+exchange that runs to the next user turn (turns before the first user turn
+are an exchange of their own). An exchange of at most `WINDOW_MAX_CHARS`
+(1,200) characters is one window: `User: …` / `Assistant: …`, labelled as in
+a segment. A longer exchange is split into windows of at most that size, each
+cut after a paragraph break, else a sentence end, else a space in its second
+half, each starting up to `WINDOW_OVERLAP_CHARS` (200) before the previous
+one ended, at a word. Every window after the first opens with the exchange's
+first line clipped to `WINDOW_OPENING_CHARS` (160) and ` […]`, so the part of
+a long answer it holds still says what was asked. Windows are cut per
+exchange, not per segment: a long reply that opened a new segment because it
+did not fit beside its question still shares its windows with the question.
+
+Each window carries its exchange (`exchange_ref`, the first turn's message
+id, and `exchange_part`), the turns its text covers (`start_ref`, `end_ref`,
+`started_at`, `ended_at`, `speakers`), where its body lies in the exchange's
+text (`start_char`, `end_char`, `prefix_chars`) and its place in the
+conversation (`conversation_seq`, 0, 1, 2 …).
+
+**Who may read a window** is who may read its segment, by construction: a
+window has no scope and no tenant of its own. `segment_id` is the segment
+holding its exchange's first turn, and every search joins that segment and
+applies the segment's tenant and reader rule (`segments._filters`) to the
+segment's columns, so a conversation re-scoped, moved or pruned takes its
+windows with it. A workload move re-tenants the segment and its windows follow
+it, as chat messages follow their session (`move_workload.FOLLOWS_PARENT`,
+which counts them). Row security reaches a window through its segment: under
+a tenant, a window is visible only when that tenant's policy shows its
+segment. A window is deleted with its segment (`ON DELETE CASCADE`): with its
+conversation, and by the segment retention sweep. As it hangs off the segment
+of its oldest turn, it never outlives a turn it copies.
+
+**Indexing.** `index_conversation` writes windows in the segments'
+transaction. It rebuilds them from the first turn of the exchange the last
+stored segment holds (the last user turn at or before its start), so an
+exchange that grows is cut again; a rebuilt window whose text is already
+stored keeps its vector, so one new exchange costs the embedding of its own
+windows only: one for a short exchange, about one per 1,000 characters for a
+long one.
+
+**Searching** (`search_windows`) has `search_segments`' arguments and reader
+rule, fuses a dense and a keyword leg over the windows by RRF, and fetches
+`WINDOW_SEARCH_CANDIDATES` (60) per leg (an exchange has several windows).
+`since` / `until` bound the window's own time. A hit has a segment hit's keys
+(`id` is the window's; `start_ref` … `ended_at` are the window's; `topic`,
+`part` and `scope_kind` its segment's) plus `segment_id`,
+`conversation_seq`, `exchange_ref`, `exchange_part`, `start_char`,
+`end_char`, `prefix_chars` and `speakers`.
+
+**In recall** the windows are the `segment` leg's candidates, still one fused
+leg of kind `segment`. The reranker reads a window's whole text and the row
+returns that same text as `fact_text`: what was scored is what the agent
+reads. After ranking, two returned windows that are neighbours in one
+conversation (`conversation_seq` one apart) are joined into one row in the
+better one's place (`merge_neighbours`): the text of each, their overlap
+once, `window_ids` naming both.
+
+**A restated old value leaves the context of the fact that replaced it.** A
+user's own words are dated and precise ("Since 2019, Alice has lived in
+Orsby"), so when the value changed later, the old statement read as current
+beside the fact that replaced it and the answer took the old value. At the
+end of `search_facts`, recall walks back from the facts it returns along
+`superseded_by` to the facts they replaced (up to
+`SUPERSEDED_WALK_DEPTH`, 8, steps; the caller's tenant only; migration 186
+indexes the column), and marks a conversation row that restates one with
+`restates_superseded`, the ids of the current facts (`mark_restatements`:
+the row holds at least `RESTATES_FACT_SHARE`, 75%, of the old fact's words,
+and those are at least `RESTATES_ROW_SHARE`, half, of its own, so a long
+window that says other things too is never marked). `recall.pack_rows`
+leaves a marked row out of a context that holds one of those facts and
+packs again, so its room goes to the next row; the eval builds its context
+the same way. Without the successor in the context, the row stays: it is
+then the only evidence there is. Nor is anything marked when the question
+asks about a past time (`facts.asks_about_a_past_time`: a year, a month,
+"used to", "previously", "before", "ago", "last year" ...): asked where
+someone lived in 2020, the replaced value is the answer, and a dated
+window is often the only row that still holds it (superseded facts are not
+returned).
+
+**Upgrading.** Indexing writes windows only from a conversation's last
+segment on, so conversations indexed before windows existed need the
+backfill; until it has run, their earlier exchanges are not recalled.
+Lifecycle step 10 runs it for every tenant each night, after the segment
+prune (`windows_backfilled` in the step's stats), so no tenant waits on a
+manual step. To fill a tenant at once, or to see what it would do:
+
+    python -m robothor.memory.window_backfill --tenant <id>            # dry run: what it would write
+    python -m robothor.memory.window_backfill --tenant <id> --apply
+
+It takes each conversation whose first segment has no window, cuts its turns
+within retention into windows, keeps the vectors of windows already stored,
+embeds the rest and replaces the conversation's windows under the indexer's
+lock, one conversation per transaction. It keeps no cursor: a rebuilt
+conversation no longer matches, so a run that stopped is resumed by running
+it again. A conversation the indexer extended meanwhile is left for the next
+run (`changed_meanwhile`).
+
+#### Measured: does it pass the promotion rule?
+
+Yes, in all four configurations. The memory evaluation's synthetic world
+(seed 1, full size), 40 cases per stratum, a 1,000-token budget, judge
+`qwen3:8b`, turn windows against the segment leg they replace, paired per
+case (McNemar's exact test). Every retrieval of every run was reranked and
+none fell back to keyword-only. Better / worse in brackets.
+
+| Stratum | dev, `qwen3:32b` | dev, `qwen3:8b` | held-out, `qwen3:8b` | held-out, `qwen3:32b` |
+| --- | --- | --- | --- | --- |
+| all | 65.7 vs 54.8 (69 / 21) | 67.0 vs 58.0 (60 / 20) | 63.6 vs 55.0 (61 / 23) | 63.9 vs 54.3 (63 / 21) |
+| conversation buried | 92.5 vs 32.5 (25 / 1) | 90.0 vs 32.5 (24 / 1) | 77.5 vs 25.0 (23 / 2) | 85.0 vs 30.0 (25 / 3) |
+| conversation recall | 82.5 vs 57.5 (13 / 3) | 75.0 vs 70.0 (8 / 6) | 72.5 vs 65.0 (9 / 6) | 85.0 vs 55.0 (15 / 3) |
+| point in time | 52.5 vs 27.5 (15 / 5) | 47.5 vs 27.5 (12 / 4) | 35.0 vs 17.5 (10 / 3) | 62.5 vs 32.5 (13 / 1) |
+| raw detail | 95.0 vs 90.0 (4 / 2) | 100 vs 90.0 (4 / 0) | 100 vs 92.5 (3 / 0) | 92.5 vs 92.5 (3 / 3) |
+| cross-tenant | 75.0 vs 77.5 (2 / 3) | 72.5 vs 70.0 (2 / 1) | 67.5 vs 72.5 (2 / 4, p = 0.69) | 70.0 vs 72.5 (2 / 3) |
+| long tenure | 30.0 vs 37.5 (3 / 6, p = 0.51) | 60.0 vs 55.0 (4 / 2) | 65.0 vs 62.5 (5 / 4) | 32.5 vs 42.5 (1 / 5, p = 0.22) |
+| other strata | none worse by more than one case | none worse by more than one case | none worse by more than one case | none worse by more than one case |
+| **verdict** | passes | passes | passes | passes |
+
+Before two rules were added, the rule blocked in two configurations: the
+cross-tenant stratum lost 0 / 6 (p = 0.031) on dev with `qwen3:32b` and 0 / 4
+(p = 0.125) on held-out with `qwen3:8b`, and long tenure lost 2 / 7 (p = 0.18)
+on the latter. Dated windows brought the user's own replaced statements into
+the context beside the fact that replaced them, and the answer took the old
+value; that is why such a row now leaves the context of its successor
+(above). In long tenure, a framed restatement of a fact still current
+("For the record: since 2019 …") replaced the fact as a dated row, and the
+larger model then read the value as stale; that is why only a newer value,
+not wording, now displaces a fact (Retrieval, step 4). The rest of long
+tenure is not one mechanism: windows fit more people of similar names in the
+same budget, and replaying the same contexts flips about a third of its
+answers. Long tenure with `qwen3:32b` on held-out (1 / 5, p = 0.22) is the
+closest any stratum comes to the rule's threshold.
+
+**Latency**, retrieval only, every dev and held-out case (440 each), the
+model server otherwise idle. The reranker scores up to three judged rows
+beside the head where the base judged one, so a search sends up to 19 pairs
+instead of 17 (mean 18.5 against 16.8), each about 17% shorter:
+
+| Per search | dev, base | dev, windows | held-out, base | held-out, windows |
+| --- | --- | --- | --- | --- |
+| reranker p50 / p95 | 336 / 381 ms | 371 / 415 ms | 334 / 378 ms | 376 / 409 ms |
+| conversation leg p50 / p95 | 10 / 11 ms | 21 / 23 ms | 10 / 11 ms | 21 / 23 ms |
+| whole retrieval p50 / p95 | 405 / 453 ms | 450 / 494 ms | 402 / 451 ms | 455 / 491 ms |
 
 ## Symbolic short-term memory (RIP 13)
 
@@ -461,7 +696,7 @@ Nightly in `robothor/memory/lifecycle.py::run_lifecycle_maintenance`:
 7. Cross-entity relationship inference
 8. **Episode building** — cluster recent facts by time + entity overlap, LLM-title+summarize, embed
 9. **Preference tracking** — extract from high-importance facts, detect drift (stale flag)
-10. **Chat TTL** — delete 90d+ un-pinned, un-referenced verbatim turns, and conversation segments that started 90d+ ago
+10. **Chat TTL** — delete 90d+ un-pinned, un-referenced verbatim turns, and conversation segments that started 90d+ ago; then backfill the turn windows any remaining conversation is missing
 11. **Breadcrumb pruning + promotion** — hot breadcrumbs promoted to `memory_facts`
 12. **Access log GC** — trim attribution history past 30d
 13. **Intent inference** — propose standing intents from recent facts (when `MEMORY_INTENT_POPULATE` is on)

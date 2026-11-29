@@ -30,6 +30,8 @@ from psycopg2.extras import RealDictCursor, execute_values  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
 MIGRATION = "177_memory_segments"
+# Indexing writes a conversation's windows beside its segments (migration 185).
+THROUGH = "185_memory_segment_windows"
 SQL_FILE = REPO / "crm" / "migrations" / f"{MIGRATION}.sql"
 MANIFEST = REPO / "robothor" / "migrations" / "manifest.txt"
 
@@ -63,7 +65,7 @@ def test_the_migration_is_in_the_manifest() -> None:
 
 @pytest.fixture
 def pg(scratch_db, monkeypatch):
-    db, dsn = scratch_db(through=MIGRATION)
+    db, dsn = scratch_db(through=THROUGH)
 
     from robothor.db.connection import _apply_ann_scan_mode
 

@@ -19,6 +19,11 @@ Three parts:
 - :func:`search_segments` — dense + keyword search fused by reciprocal rank
   (``robothor.memory.fusion``), always scoped to one tenant.
 
+Recall does not return segments whole: it searches their windows (one
+exchange each, a long one in small parts; ``robothor.memory.turn_windows``),
+written in the same transaction as the segments and read by the same reader
+rule (:func:`_filters`).
+
 Text is redacted (``robothor.secrets.redaction.redact``) before it is
 segmented, so neither the stored row nor the embedding request carries a
 credential, including from rows written before chat_store redacted at the door.
@@ -42,13 +47,17 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from psycopg2.extras import RealDictCursor
 
-from robothor.db.connection import get_connection
+# Re-exported: the turn-window store and its backfill read through this one
+# name, the connection the segment store's tests point at a scratch database.
+from robothor.db.connection import get_connection as get_connection
 from robothor.memory.fusion import rrf_fuse
 from robothor.memory.vector_tuning import apply_hnsw_session
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
     from datetime import datetime
+
+    from robothor.memory.turn_windows import Window
 
 
 logger = logging.getLogger(__name__)
@@ -85,8 +94,10 @@ SEGMENT_RETENTION_DAYS = 90
 SEGMENT_INDEX_MAX_TURNS = 200
 #: Candidates fetched per search leg before fusion (at least 3x the limit).
 SEARCH_CANDIDATES = 30
-#: Characters of a segment the cross-encoder reads: an excerpt around the best
-#: keyword match (else the head). The stored and returned text stay whole.
+#: Size of a :func:`rerank_excerpt`. Recall no longer reranks excerpts of a
+#: segment (it scores whole windows, ``robothor.memory.turn_windows``); the
+#: memory evaluation's world uses the excerpt to place a ``far`` answer outside
+#: the 1,200 characters around the question's words.
 SEGMENT_RERANK_CHARS = 1200
 
 _ROLE_LABELS = {"user": "User", "assistant": "Assistant"}
@@ -396,6 +407,14 @@ class _Conversation:
     turns: list[Turn] = field(default_factory=list)
     scope_kind: str = "user"
     scope_id: str | None = None
+    #: Where the window rebuild starts: the first turn of the exchange that
+    #: holds ``resume_from`` (None: the whole conversation). ``lead`` are the
+    #: turns from there up to ``resume_from``, which ``turns`` does not hold.
+    exchange_start: int | None = None
+    lead: list[Turn] = field(default_factory=list)
+    #: Vectors of the windows already stored from ``exchange_start`` on, by
+    #: text, so a rebuilt window whose text is unchanged is not embedded again.
+    known_windows: dict[str, list[float]] = field(default_factory=dict)
 
 
 #: The session key of the operator's main conversation when no engine config
@@ -519,8 +538,6 @@ def _load_conversation(
     ``max_turns`` turns past everything already covered, so a long history is
     indexed over several runs instead of in one batch.
     """
-    from robothor.secrets.redaction import redact
-
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
@@ -564,6 +581,88 @@ def _load_conversation(
             (session["id"], covered or 0, retention_days, max_turns),
         )
         rows = reopened + list(cur.fetchall())
+        exchange_start, lead_rows, known = _window_context(
+            cur, tenant_id, session_key, int(session["id"]), resume_from, retention_days
+        )
+
+    turns = _turns_of(rows)
+    lead = _turns_of(lead_rows)
+    person_id = str(session["person_id"]) if session["person_id"] else None
+    scope_kind, scope_id = session_scope(tenant_id, session_key, person_id)
+    return _Conversation(
+        session_id=int(session["id"]),
+        person_id=person_id,
+        resume_from=int(resume_from) if resume_from is not None else None,
+        covered_through=(
+            int(mark["covered_through"]) if mark.get("covered_through") is not None else None
+        ),
+        turns=turns,
+        scope_kind=scope_kind,
+        scope_id=scope_id,
+        exchange_start=exchange_start,
+        lead=lead,
+        known_windows=known,
+    )
+
+
+def _window_context(
+    cur: Any,
+    tenant_id: str,
+    session_key: str,
+    session_id: int,
+    resume_from: int | None,
+    retention_days: int,
+) -> tuple[int | None, list[Any], dict[str, list[float]]]:
+    """Where the window rebuild starts, the turns before ``resume_from`` it
+    needs, and the vectors of the windows it will replace (by text).
+
+    Windows are cut per exchange, and the last stored segment may open in the
+    middle of one (a long reply that did not fit beside its question). The
+    rebuild therefore starts at the last user turn at or before
+    ``resume_from``, within retention.
+    """
+    if resume_from is None:
+        return None, [], {}
+    cur.execute(
+        """
+        SELECT MAX(id) AS start FROM chat_messages
+        WHERE session_id = %s AND id <= %s AND message->>'role' = 'user'
+          AND created_at >= NOW() - make_interval(days => %s)
+        """,
+        (session_id, resume_from, retention_days),
+    )
+    found = (cur.fetchone() or {}).get("start")
+    start = int(found) if found is not None else int(resume_from)
+    lead: list[Any] = []
+    if start < resume_from:
+        cur.execute(
+            """
+            SELECT id, message, created_at, embedding::text AS embedding
+            FROM chat_messages
+            WHERE session_id = %s AND id >= %s AND id < %s
+              AND created_at >= NOW() - make_interval(days => %s)
+            ORDER BY id
+            """,
+            (session_id, start, resume_from, retention_days),
+        )
+        lead = list(cur.fetchall())
+    cur.execute(
+        """
+        SELECT w.text, w.embedding::text AS embedding
+        FROM memory_segment_windows w
+        JOIN memory_segments s ON s.id = w.segment_id
+        WHERE s.tenant_id = %s AND s.source_kind = 'conversation' AND s.source_ref = %s
+          AND w.exchange_ref >= %s AND w.embedding IS NOT NULL
+        """,
+        (tenant_id, session_key, start),
+    )
+    known = {r["text"]: v for r in cur.fetchall() if (v := _parse_vector(r["embedding"]))}
+    return start, lead, known
+
+
+def _turns_of(rows: Iterable[Any]) -> list[Turn]:
+    """Conversation turns of ``chat_messages`` rows, redacted."""
+    from robothor.secrets.redaction import redact
 
     turns: list[Turn] = []
     for row in rows:
@@ -581,19 +680,7 @@ def _load_conversation(
                 embedding=_parse_vector(row["embedding"]),
             )
         )
-    person_id = str(session["person_id"]) if session["person_id"] else None
-    scope_kind, scope_id = session_scope(tenant_id, session_key, person_id)
-    return _Conversation(
-        session_id=int(session["id"]),
-        person_id=person_id,
-        resume_from=int(resume_from) if resume_from is not None else None,
-        covered_through=(
-            int(mark["covered_through"]) if mark.get("covered_through") is not None else None
-        ),
-        turns=turns,
-        scope_kind=scope_kind,
-        scope_id=scope_id,
-    )
+    return turns
 
 
 def _write_segments(
@@ -602,6 +689,8 @@ def _write_segments(
     conversation: _Conversation,
     segs: list[Segment],
     vectors: list[list[float] | None],
+    windows: Sequence[Window] = (),
+    window_vectors: Sequence[list[float] | None] = (),
 ) -> int:
     """Upsert the re-segmented tail of one conversation (sync; worker thread).
 
@@ -703,6 +792,13 @@ def _write_segments(
                 ),
             )
             written += int(cur.rowcount or 0)
+        from robothor.memory.turn_windows import write_windows
+
+        # The windows of every exchange from the rebuild's start, in the same
+        # transaction as the segments they hang off.
+        write_windows(
+            cur, tenant_id, session_key, conversation.exchange_start, windows, window_vectors
+        )
         conn.commit()
         return written
 
@@ -788,8 +884,26 @@ async def _index_conversation(
     if not segs:
         return 0
     seg_vectors = await embed([s.text for s in segs])
+    from robothor.memory.turn_windows import turn_windows
+
+    # Windows of the exchanges from the rebuild's start; only the turns the
+    # segments cover, and a window whose text is already stored keeps its vector.
+    windows = [
+        w for w in turn_windows([*conversation.lead, *turns]) if w.end_ref <= segs[-1].end_ref
+    ]
+    known = conversation.known_windows
+    fresh = list(dict.fromkeys(w.text for w in windows if w.text not in known))
+    fresh_vectors = dict(zip(fresh, await embed(fresh), strict=True)) if fresh else {}
+    window_vectors = [known.get(w.text) or fresh_vectors.get(w.text) for w in windows]
     return await asyncio.to_thread(
-        _write_segments, tenant_id, session_key, conversation, segs, seg_vectors
+        _write_segments,
+        tenant_id,
+        session_key,
+        conversation,
+        segs,
+        seg_vectors,
+        windows,
+        window_vectors,
     )
 
 
@@ -842,8 +956,14 @@ def _filters(
     since: datetime | None,
     until: datetime | None,
     room_ids: Iterable[str] | None,
+    segment: str = "",
+    timed: str = "",
 ) -> tuple[str, list[Any]]:
     """The visibility rule and the time window, as SQL.
+
+    ``segment`` qualifies the columns the reader rule reads (``"s."`` when the
+    segment is joined, as ``turn_windows.search_windows`` does: a window is
+    read by its segment's rule), ``timed`` those the time window reads.
 
     Visibility — applied on every search, whatever the data-scoping rollout
     says, because verbatim conversation is more sensitive than an extracted
@@ -857,18 +977,19 @@ def _filters(
     from robothor.rooms.keys import canonical_uuid
 
     allowed = sorted({c for c in (canonical_uuid(r) for r in room_ids or ()) if c})
+    s = segment
     clauses = [
-        "((scope_kind = 'shared' AND (source_kind <> 'conversation' "
-        "OR split_part(source_ref, ':', 3) <> 'room' "
-        "OR split_part(source_ref, ':', 4) = ANY(%s::text[]))) "
-        "OR (scope_kind = 'user' AND scope_id = ANY(%s::text[])))"
+        f"(({s}scope_kind = 'shared' AND ({s}source_kind <> 'conversation' "
+        f"OR split_part({s}source_ref, ':', 3) <> 'room' "
+        f"OR split_part({s}source_ref, ':', 4) = ANY(%s::text[]))) "
+        f"OR ({s}scope_kind = 'user' AND {s}scope_id = ANY(%s::text[])))"
     ]
     params: list[Any] = [allowed, reader_principals(reader_person_id, reader_user_id)]
     if since is not None:
-        clauses.append("ended_at >= %s")
+        clauses.append(f"{timed}ended_at >= %s")
         params.append(since)
     if until is not None:
-        clauses.append("started_at <= %s")
+        clauses.append(f"{timed}started_at <= %s")
         params.append(until)
     return "".join(f" AND {c}" for c in clauses), params
 
@@ -966,11 +1087,11 @@ async def _embed_query(query: str) -> list[float]:
 
 
 def rerank_excerpt(text: str, query: str, size: int = SEGMENT_RERANK_CHARS) -> str:
-    """At most ``size`` characters of ``text`` for the cross-encoder to read.
+    """At most ``size`` characters of ``text`` around the query's words.
 
     The window holding the most distinct query terms (three letters or more,
-    common words dropped), else the head. Only what the reranker reads; the
-    stored and returned text stay whole.
+    common words dropped), else the head. What the reranker once read of a
+    segment; now only the memory evaluation's world checks its cases with it.
     """
     if len(text) <= size:
         return text

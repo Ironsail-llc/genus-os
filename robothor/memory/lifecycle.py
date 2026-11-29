@@ -1575,13 +1575,17 @@ async def _chat_ttl_step(tenant_ids: list[str]) -> dict[str, int]:
     Per tenant, inside ``tenant_scope(tenant)``, off the loop. Segments use the
     same window as the turns (``SEGMENT_RETENTION_DAYS`` is no longer than
     ``CHAT_TURN_TTL_DAYS``), so a verbatim copy never outlives what it copied.
-    Each half is best-effort per tenant: a failure stops neither the other
-    half nor the next tenant.
+    Then, after the prune so no expiring window is built, the idempotent turn
+    window backfill runs for the tenant: a conversation indexed before windows
+    existed is not reachable by the conversation leg until it has them, and
+    running it here means no tenant depends on a manual step. Each part is
+    best-effort per tenant: a failure stops neither the others nor the next
+    tenant.
     """
     from robothor.engine import chat_store
-    from robothor.memory import segments
+    from robothor.memory import segments, window_backfill
 
-    stats = {"chat_pruned": 0, "segments_pruned": 0}
+    stats = {"chat_pruned": 0, "segments_pruned": 0, "windows_backfilled": 0}
     for tid in tenant_ids:
         try:
             with tenant_scope(tid):
@@ -1597,6 +1601,12 @@ async def _chat_ttl_step(tenant_ids: list[str]) -> dict[str, int]:
                 )
         except Exception as e:
             logger.warning("Conversation segment TTL failed for tenant %s: %s", tid, e)
+        try:
+            with tenant_scope(tid):
+                report = await window_backfill.backfill_windows(tid, apply=True)
+            stats["windows_backfilled"] += int(report.get("windows") or 0)
+        except Exception as e:
+            logger.warning("Turn window backfill failed for tenant %s: %s", tid, e)
     return stats
 
 
@@ -1754,15 +1764,17 @@ async def run_lifecycle_maintenance() -> dict[str, Any]:
     )
 
     # Step 10: Chat turn TTL — delete old un-pinned, un-referenced chat turns,
-    # and the conversation segments that copy them.
+    # and the conversation segments that copy them; then fill in any turn
+    # windows a conversation is missing.
     t8 = time.monotonic()
     ttl_stats = await _chat_ttl_step(tenant_ids)
     chat_pruned = ttl_stats["chat_pruned"]
     step_timings["chat_ttl"] = time.monotonic() - t8
     logger.info(
-        "Step 10 (chat_ttl): %d pruned, %d segments pruned (%.1fs)",
+        "Step 10 (chat_ttl): %d pruned, %d segments pruned, %d windows backfilled (%.1fs)",
         chat_pruned,
         ttl_stats["segments_pruned"],
+        ttl_stats["windows_backfilled"],
         step_timings["chat_ttl"],
     )
 

@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from robothor.memory.block_budget import _CHARS_PER_TOKEN
 from robothor.memory.block_budget import estimate_tokens as _estimate_tokens
-from robothor.memory.recall import row_text
+from robothor.memory.recall import row_text, superseded_restatements
 
 if TYPE_CHECKING:
     from robothor.memory.eval_world import Case, World
@@ -86,7 +86,9 @@ class ContextBundle:
 
 
 def fill_budget(
-    candidates: Sequence[tuple[str, ...]], budget: int | None
+    candidates: Sequence[tuple[str, ...]],
+    budget: int | None,
+    cut_now: frozenset[str] = frozenset(),
 ) -> tuple[ContextItem, ...]:
     """Take ``(id, kind, text)`` candidates best first until the budget is full.
 
@@ -98,9 +100,13 @@ def fill_budget(
 
     Packed by the product's own rule, ``robothor.memory.recall.pack_within``
     (a candidate that does not fit is skipped and a later, smaller one may
-    still go in), so the measured context is the one the tool ships.
+    still go in; then the best skipped one is cut to the room left when that
+    is at least the product's minimum), so the measured context is the one the
+    tool ships.
     Duplicate ids keep their first (best) occurrence; ``rank`` is the
-    position before packing.
+    position before packing. A candidate whose id is in ``cut_now`` (a
+    segment judged in, ``recall.is_judged_in``) is cut to fit where it is
+    reached, as the product cuts it.
     """
     from robothor.memory import recall
 
@@ -126,7 +132,15 @@ def fill_budget(
         }
 
     ranked, earlier = recall.split_earlier(rows)
-    packed = recall.pack_within(ranked, budget, _tokens, _cut)
+    packed = recall.pack_within(
+        ranked,
+        budget,
+        _tokens,
+        _cut,
+        # The product's minimum, in tokens.
+        min_cut=recall.RECALL_MIN_CUT_CHARS // _CHARS_PER_TOKEN,
+        cut_now=lambda r: r["id"] in cut_now,
+    )
     room = None if budget is None else max(0, budget - sum(_tokens(r) for r in packed))
     packed = recall.attach_earlier(packed, earlier, room=room, size=_tokens)
     return tuple(
@@ -250,8 +264,17 @@ class RecallSystem:
         extra = {k: v for k, v in options.items() if k in accepted}
         with tenant_scope(tenant):
             rows = await search_facts(case.question, limit=_CANDIDATES, tenant_id=tenant, **extra)
-        cands = _fact_candidates(rows, world_handle)
-        return _bundle(self.name, fill_budget(cands, token_budget), token_budget, True, started)
+        items = recall_context(rows, world_handle, token_budget)
+        return _bundle(self.name, items, token_budget, True, started)
+
+
+def _judged_ids(rows: Sequence[dict[str, Any]], world_handle: WorldHandle) -> frozenset[str]:
+    """World ids of the rows packing cuts to fit where reached (``judged_in``)."""
+    from robothor.memory.recall import is_judged_in
+
+    return frozenset(
+        c[0] for c in _fact_candidates([r for r in rows if is_judged_in(r)], world_handle)
+    )
 
 
 class RecallBudgetSystem:
@@ -290,23 +313,42 @@ class RecallBudgetSystem:
                 use_reranker=False,
                 reader_person_id=reader,
             )
-        cands = _fact_candidates([*head, *tail], world_handle)
-        return _bundle(self.name, fill_budget(cands, token_budget), token_budget, True, started)
+        # As the product: only the reranked head's judged row is cut where reached.
+        items = recall_context([*head, *tail], world_handle, token_budget, judged_from=head)
+        return _bundle(self.name, items, token_budget, True, started)
+
+
+def _window_item_id(row: dict[str, Any], world_handle: WorldHandle) -> str | None:
+    """A conversation window's context id: the transcript turn it starts with,
+    and for a window past an exchange's first, ``#`` and its part, so two
+    windows of one long turn are two items."""
+    turn = world_handle.turn_id(int(row.get("start_ref") or -1))
+    part = int(row.get("exchange_part") or 0)
+    return f"{turn}#{part}" if turn and part else turn
 
 
 def _fact_candidates(
     rows: Sequence[dict[str, Any]], world_handle: WorldHandle
 ) -> list[tuple[str, ...]]:
     """World ids for ``search_facts`` rows: a fact as its fact, a conversation
-    segment as the transcript turn it starts with (a segment's ``id`` is from
-    another table and is never read as a fact id)."""
-    cands: list[tuple[str, ...]] = []
+    window as the transcript turn it starts with (:func:`_window_item_id`; a
+    window's ``id`` is from another table and is never read as a fact id). An
+    earlier value is a 4-tuple naming the fact it follows (:func:`fill_budget`)."""
+    return [cand for _row, cand in _row_candidates(rows, world_handle)]
+
+
+def _row_candidates(
+    rows: Sequence[dict[str, Any]], world_handle: WorldHandle
+) -> list[tuple[dict[str, Any], tuple[str, ...]]]:
+    """:func:`_fact_candidates`, each with the row it came from."""
+    cands: list[tuple[dict[str, Any], tuple[str, ...]]] = []
     world_of: dict[Any, str] = {}
     for row in rows:
         if row.get("kind") == "segment":
-            turn = world_handle.turn_id(int(row.get("start_ref") or -1))
+            turn = _window_item_id(row, world_handle)
             if turn:
-                cands.append((turn, "turn", str(row.get("fact_text", ""))))
+                # As the model reads it in production: with the day it was said.
+                cands.append((row, (turn, "turn", row_text(row))))
             continue
         fid = world_handle.fact_id(row.get("id", -1))
         if fid is None:
@@ -322,10 +364,67 @@ def _fact_candidates(
             follows = world_of.get(row.get("earlier_of"))
             if row.get("earlier_of") is not None:
                 if follows:
-                    cands.append((fid, "fact", row_text(row), follows))
+                    cands.append((row, (fid, "fact", row_text(row), follows)))
                 continue
-            cands.append((fid, "fact", row_text(row)))
+            cands.append((row, (fid, "fact", row_text(row))))
     return cands
+
+
+def recall_context(
+    rows: Sequence[dict[str, Any]],
+    world_handle: WorldHandle,
+    budget: int | None,
+    judged_from: Sequence[dict[str, Any]] | None = None,
+) -> tuple[ContextItem, ...]:
+    """The context the product builds from ``search_facts`` rows, as world items.
+
+    Packed by :func:`fill_budget` (the product's packing rule; a judged-in
+    row of ``judged_from``, default ``rows``, is cut where it is reached), then two
+    conversation windows the context holds whole that are neighbours in one
+    conversation become one item, as ``recall.pack_rows`` joins them
+    (``turn_windows.merge_neighbours``), in the better one's place. A
+    conversation row restating a value a packed fact replaced is left out,
+    as ``recall.pack_rows`` leaves it out.
+    """
+    from robothor.memory.turn_windows import merge_neighbours
+
+    windows: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row.get("kind") == "segment":
+            item_id = _window_item_id(row, world_handle)
+            if item_id:
+                windows.setdefault(item_id, row)
+    judged = _judged_ids(rows if judged_from is None else judged_from, world_handle)
+    # As recall.pack_rows: a conversation row restating a value a packed fact
+    # replaced is left out, and the rows packed again.
+    rows = list(rows)
+    while True:
+        pairs = _row_candidates(rows, world_handle)
+        items = fill_budget([cand for _row, cand in pairs], budget, judged)
+        held = {i.id for i in items}
+        stale = superseded_restatements([row for row, cand in pairs if cand[0] in held])
+        if not stale:
+            break
+        rows = [r for r in rows if (r.get("kind"), r.get("id")) not in stale]
+    seq: list[dict[str, Any]] = []
+    for item in items:
+        window = windows.get(item.id) if item.kind == "turn" else None
+        if window is not None and item.text == row_text(window):
+            seq.append({**window, "_item": item})
+        else:
+            seq.append({"kind": "context", "id": item.id, "_item": item})
+    out: list[ContextItem] = []
+    for joined in merge_neighbours(seq):
+        item = joined["_item"]
+        text = row_text(joined) if "window_ids" in joined else item.text
+        if text != item.text:
+            item = ContextItem(item.id, item.kind, text, estimate_tokens(text), item.rank)
+        out.append(item)
+    # As recall.pack_rows: a join that would take a full context over its
+    # budget is not made.
+    if budget is not None and sum(i.tokens for i in out) > budget:
+        return items
+    return tuple(out)
 
 
 class KeywordOnlySystem:

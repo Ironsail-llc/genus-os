@@ -113,6 +113,8 @@ FOLLOWS_PARENT: dict[str, tuple[str, str]] = {
     "agent_tool_events": ("agent_runs", "run_id"),
     "workflow_run_steps": ("workflow_runs", "run_id"),
     "chat_messages": ("chat_sessions", "session_id"),
+    # A segment's windows: copies of the same turns, with no tenant of their own.
+    "memory_segment_windows": ("memory_segments", "segment_id"),
 }
 
 #: table -> (the workload's rows in it, why their presence refuses the move).

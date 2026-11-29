@@ -1,9 +1,10 @@
 """The recall-leg contract: named legs in, one fused candidate list out.
 
 A **leg** is anything that turns a query into a ranked list of
-:class:`Candidate` objects, best first: today the vector and keyword legs over
-``memory_facts``, entity-graph expansion, insights, episodes and chat turns;
-tomorrow raw conversation segments and graph activation. A leg must return:
+:class:`Candidate` objects, best first: the vector and keyword legs over
+``memory_facts``, conversation segments (``segment``, which the segment store
+fuses from its own dense and keyword legs), graph activation, entity-graph
+expansion, insights, episodes and chat turns. A leg must return:
 
 - ``id`` and ``kind`` — together the identity of the item. The same fact found
   by two legs is merged; a fact and an episode that share an integer id are not.
@@ -52,11 +53,21 @@ RANK_RELEVANCE_HALF = 10
 
 _T = TypeVar("_T")
 
-# The recall context cap: characters of memory text one recall returns. Recall
-# fills it, reranked head first, then the remaining fused candidates in fused
-# order; the reranker scores only its head (RERANK_MAX_CANDIDATES), so its cost
-# does not grow. It was the router's DEFAULT_BUDGET_CHARS and keeps its value.
+# The recall context cap's default: characters of memory text one recall
+# returns. Recall fills it, reranked head first, then the remaining fused
+# candidates in fused order; the reranker scores only its head
+# (RERANK_MAX_CANDIDATES), so its cost does not grow. It was the router's
+# DEFAULT_BUDGET_CHARS and keeps its value. The setting
+# ROBOTHOR_MEMORY_RECALL_CONTEXT_CHARS (recall_context_chars) sets the cap.
 RECALL_CONTEXT_CHARS = 4000
+
+
+def recall_context_chars() -> int:
+    """The recall context cap in characters, from the settings (read once per process)."""
+    from robothor.settings import get_settings
+
+    return int(get_settings().engine.recall_context_chars)
+
 
 # The most rows a recall asks for when the caller names no limit; the
 # character cap above normally binds first.
@@ -78,46 +89,119 @@ def recall_limit(named: Any) -> int:
 TRUNCATION_MARKER = " [truncated]"
 
 
+#: Least room, in characters, worth filling with a cut row. About 75 tokens:
+#: two or three sentences, room for a fact with its context or one short
+#: exchange of a conversation. Less than that rarely holds a whole statement,
+#: and the 12-character marker would be a large share of it.
+RECALL_MIN_CUT_CHARS = 300
+
+
 def pack_within(
     items: Sequence[_T],
     cap: int | None,
     size: Callable[[_T], int],
     truncate: Callable[[_T, int], _T] | None = None,
+    min_cut: int = RECALL_MIN_CUT_CHARS,
+    cut_now: Callable[[_T], bool] | None = None,
 ) -> list[_T]:
     """The one packing rule: ``items`` in order, each kept while it still fits.
 
     An item that does not fit in what is left of ``cap`` is skipped and a
-    later, smaller one may still go in, so the cap is used and never exceeded
-    and the kept items stay in rank order. ``cap`` None keeps everything.
-    Skipping, not stopping: one long conversation segment early in the head
-    must not end a context that has room for the rows after it. The first,
+    later, smaller one may still go in, so the cap is never exceeded and the
+    kept items stay in rank order. ``cap`` None keeps everything. Skipping,
+    not stopping: one long conversation segment early in the head must not end
+    a context that has room for the rows after it.
+
+    Then, if at least ``min_cut`` (in ``size``'s units) of the cap is still
+    empty, the best-ranked item that was skipped is cut to exactly that room
+    by ``truncate`` (which marks the cut) and kept in its rank position. Every
+    item the skipping kept stays, whole; at most one item is cut. The first,
     top-ranked item is never skipped: if it alone is larger than the cap it is
-    kept cut to the cap by ``truncate`` (which marks the cut), so a result is
-    never empty because its best row was long. The recall tool, the routed path
-    and the eval all pack with this function, so the measured context is the
-    shipped one.
+    kept cut to the cap, so a result is never empty because its best row was
+    long. Without ``truncate`` nothing is cut.
+
+    An item for which ``cut_now`` is true (a segment judged in beside a head of
+    facts, :func:`is_judged_in`) that does not fit whole is cut to the room
+    left at the point it is reached, when at least ``min_cut`` remains, rather
+    than skipped: skipped, the short rows after it filled the room and a
+    segment judged relevant never reached the context. The recall tool, the
+    routed path and the eval all pack with this function, so the measured
+    context is the shipped one.
     """
     if cap is None:
         return list(items)
-    kept: list[_T] = []
+    kept: list[tuple[int, _T]] = []
     used = 0
+    skipped: int | None = None
     for index, item in enumerate(items):
         n = size(item)
         if used + n > cap:
+            room = cap - used
             if index == 0 and truncate is not None and cap > 0:
                 cut = truncate(item, cap)
                 if 0 < size(cut) <= cap:
-                    kept.append(cut)
+                    kept.append((index, cut))
                     used += size(cut)
+            elif (
+                cut_now is not None
+                and truncate is not None
+                and cut_now(item)
+                and room >= max(1, min_cut)
+            ):
+                cut = truncate(item, room)
+                if 0 < size(cut) <= room:
+                    kept.append((index, cut))
+                    used += size(cut)
+                elif skipped is None:
+                    skipped = index
+            elif skipped is None:
+                skipped = index
             continue
-        kept.append(item)
+        kept.append((index, item))
         used += n
-    return kept
+    room = cap - used
+    if truncate is not None and skipped is not None and room >= max(1, min_cut):
+        cut = truncate(items[skipped], room)
+        if 0 < size(cut) <= room:
+            kept.append((skipped, cut))
+            kept.sort(key=lambda pair: pair[0])
+    return [item for _, item in kept]
 
 
-def row_chars(row: dict[str, Any]) -> int:
-    """Characters of a recall row's text, as the context counts them."""
-    return len(row.get("fact_text") or row.get("insight_text") or row.get("text") or "")
+def row_chars(row: Mapping[str, Any]) -> int:
+    """Characters of a recall row's text, as the context counts them: with the
+    day a conversation row was said (:func:`said_label`)."""
+    text = row.get("fact_text") or row.get("insight_text") or row.get("text") or ""
+    return len(said_label(row)) + len(text)
+
+
+def _day(value: Any) -> str | None:
+    """``YYYY-MM-DD`` of a datetime or an ISO 8601 string; None otherwise."""
+    if value is None:
+        return None
+    if hasattr(value, "strftime"):
+        return str(value.strftime("%Y-%m-%d"))
+    text = str(value)
+    return text[:10] if len(text) >= 10 and text[4] == "-" and text[7] == "-" else None
+
+
+def said_label(row: Mapping[str, Any]) -> str:
+    """``(said 2024-08-12) `` for a conversation row, the day or days it was
+    said; empty for every other row.
+
+    Conversation only: two windows of one subject said on different days
+    then show which is the later. Fact rows are not dated here: a date on
+    fact rows made the answer model prefer the latest-dated row, whatever it
+    was about.
+    """
+    if row.get("kind") != "segment":
+        return ""
+    first, last = _day(row.get("started_at")), _day(row.get("ended_at"))
+    if first is None:
+        return ""
+    if last is None or last == first:
+        return f"(said {first}) "
+    return f"(said {first} to {last}) "
 
 
 def truncate_text(text: str, limit: int) -> str:
@@ -133,11 +217,13 @@ def truncate_text(text: str, limit: int) -> str:
 
 
 def truncate_row(row: dict[str, Any], limit: int) -> dict[str, Any]:
-    """A copy of ``row`` whose text is cut to ``limit`` characters, marked."""
+    """A copy of ``row`` cut to ``limit`` characters as the context counts
+    them (:func:`row_chars`, the said-day label included), marked."""
     out = dict(row)
+    room = max(0, limit - len(said_label(row)))
     for key in ("fact_text", "insight_text", "text"):
         if out.get(key):
-            out[key] = truncate_text(str(out[key]), limit)
+            out[key] = truncate_text(str(out[key]), room)
             break
     out["truncated"] = True
     return out
@@ -189,16 +275,64 @@ def attach_earlier(
     return out
 
 
-def within_context_cap(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Rows in order packed into ``RECALL_CONTEXT_CHARS`` by :func:`pack_within`.
+def is_judged_in(row: Mapping[str, Any]) -> bool:
+    """Whether ``row`` is a segment judged in beside a head of facts
+    (``facts._last_in_head``); packing cuts it to fit where it is reached."""
+    return bool(row.get("judged_in"))
 
-    Earlier values are packed after the ranked rows, into what room is left,
-    each directly after its current row (:func:`attach_earlier`).
+
+def superseded_restatements(rows: Sequence[dict[str, Any]]) -> set[tuple[Any, Any]]:
+    """(kind, id) of each conversation row restating a value a fact in ``rows`` replaced.
+
+    ``restates_superseded`` (set by ``search_facts``) names the current facts
+    that replaced what the row restates; the row is stale here when one of
+    them is in ``rows``.
     """
-    ranked, earlier = split_earlier(rows)
-    packed = pack_within(ranked, RECALL_CONTEXT_CHARS, row_chars, truncate_row)
-    room = RECALL_CONTEXT_CHARS - sum(row_chars(r) for r in packed)
-    return attach_earlier(packed, earlier, room=max(0, room))
+    facts = {r.get("id") for r in rows if r.get("kind") == "fact"}
+    return {
+        (r.get("kind"), r.get("id"))
+        for r in rows
+        if r.get("kind") == "segment" and facts.intersection(r.get("restates_superseded") or ())
+    }
+
+
+def pack_rows(rows: Sequence[dict[str, Any]], cap: int | None) -> list[dict[str, Any]]:
+    """Recall rows packed into ``cap`` characters, then neighbours joined.
+
+    :func:`pack_within` chooses the rows (a judged-in row is cut where it is
+    reached, :func:`is_judged_in`). A conversation row that restates a value
+    a packed fact replaced (:func:`superseded_restatements`) is then left
+    out and the rows packed again, so the room goes to the next row: the
+    user's own dated words read as current beside the fact that replaced
+    them, and the answer took the old value. Then two conversation windows the context
+    holds whole that are neighbours in one conversation become one row
+    (``turn_windows.merge_neighbours``). Joining after packing, not before,
+    keeps a long exchange in the small windows the packer can fit, and the
+    joined row is no longer than the two it replaces, except for the line
+    break between two exchanges: if that one character would take a full
+    context over ``cap``, the rows stay apart. Earlier values
+    (:func:`split_earlier`) are packed last, into what room is left, each
+    directly after its current row (:func:`attach_earlier`).
+    """
+    from robothor.memory.turn_windows import merge_neighbours
+
+    rows, earlier = split_earlier(rows)
+    packed = pack_within(rows, cap, row_chars, truncate_row, cut_now=is_judged_in)
+    stale = superseded_restatements(packed)
+    while stale:
+        rows = [r for r in rows if (r.get("kind"), r.get("id")) not in stale]
+        packed = pack_within(rows, cap, row_chars, truncate_row, cut_now=is_judged_in)
+        stale = superseded_restatements(packed)
+    joined = merge_neighbours(packed)
+    if cap is not None and sum(row_chars(r) for r in joined) > cap:
+        joined = packed
+    room = None if cap is None else max(0, cap - sum(row_chars(r) for r in joined))
+    return attach_earlier(joined, earlier, room=room)
+
+
+def within_context_cap(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rows in order packed into :func:`recall_context_chars` by :func:`pack_rows`."""
+    return pack_rows(rows, recall_context_chars())
 
 
 @dataclass
@@ -320,6 +454,7 @@ def row_text(row: Mapping[str, Any]) -> str:
     2026-05-01: Alice lives in Boston.``
     """
     text = str(row.get("fact_text") or row.get("insight_text") or row.get("text") or "")
+    text = said_label(row) + text
     if row.get("conflict_open") and not row.get("superseded"):
         # Another current value of the same slot disagrees and nothing has
         # decided between them (conflicts._mark_conflicts): said so.
@@ -428,7 +563,7 @@ def apply_reserved(
     ``n`` rows in the top ``limit`` came from that leg, the missing ones are
     taken from ``pool`` in the order of that leg's own ``leg_scores`` (then its
     rank), and they replace the lowest-ranked rows that do not themselves hold
-    a reserved place. A leg in :data:`BEST_ROW_LEGS` (the graph) keeps its
+    a reserved place and are not marked ``judged_in``. A leg in :data:`BEST_ROW_LEGS` (the graph) keeps its
     best ``n`` rows instead: another of its rows that the head holds anyway
     uses up no place, and the missing ones are added *after* the head,
     evicting nothing. The result is then up to ``limit`` + that leg's ``n``
@@ -442,7 +577,9 @@ def apply_reserved(
     ``limit`` 1 or 2.
     """
     out = list(ranked[:limit])
-    protected: set[tuple[Any, Any]] = set()
+    # A row the reranker judged in beside the head (``judged_in``) sits last
+    # by rule, not by score, so it is never the row a pick replaces.
+    protected: set[tuple[Any, Any]] = {_row_key(r) for r in out if r.get("judged_in")}
     picks: list[dict[str, Any]] = []
     # The graph's rows (BEST_ROW_LEGS) go after the head and evict nothing.
     appended: list[dict[str, Any]] = []

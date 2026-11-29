@@ -230,8 +230,10 @@ def _check_bundle(bundle: es.ContextBundle, world: ew.World, budget: int | None)
     for item in bundle.items:
         assert DECOY_TEXT not in item.text
         assert not item.id.startswith("sh-"), item.id
-        if item.kind == "document":
-            assert item.id.split("#", 1)[0] in ids["document"], item.id
+        # A document section, and a conversation window past its exchange's
+        # first, are their source's id, "#" and their part.
+        if item.kind in ("document", "turn"):
+            assert item.id.split("#", 1)[0] in ids[item.kind], item.id
         else:
             assert item.id in ids[item.kind], item.id
     ranks = [i.rank for i in bundle.items]
@@ -240,6 +242,9 @@ def _check_bundle(bundle: es.ContextBundle, world: ew.World, budget: int | None)
 
 
 @pytest.mark.integration
+# The ``seeded`` fixture seeds a world and indexes its conversations, segments
+# and their windows; a CI runner is several times slower than a laptop.
+@pytest.mark.timeout(180)
 class TestSystemsOnASeededWorld:
     @pytest.mark.asyncio
     async def test_every_system_stays_in_budget_and_in_its_own_tenant(self, seeded):
@@ -332,6 +337,9 @@ class TestSystemsOnASeededWorld:
 
 
 @pytest.mark.integration
+# The ``seeded`` fixture seeds a world and indexes its conversations, segments
+# and their windows; a CI runner is several times slower than a laptop.
+@pytest.mark.timeout(180)
 class TestRecallAtEqualBudget:
     @pytest.mark.asyncio
     async def test_budget_variant_keeps_the_product_ranking_and_fills_further(

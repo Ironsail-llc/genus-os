@@ -28,6 +28,8 @@ from robothor.memory.recall import RECALL_CONTEXT_CHARS
 
 logger = logging.getLogger(__name__)
 
+# The cap's default; ``recall`` packs to the setting
+# (``recall.recall_context_chars``) unless the caller passes ``budget_chars``.
 DEFAULT_BUDGET_CHARS = RECALL_CONTEXT_CHARS
 
 QUERY_CLASSES = ("exact_lookup", "temporal", "how_to", "who_is", "intent", "default")
@@ -95,6 +97,16 @@ SEGMENT_FIELDS = (
     "part",
     "started_at",
     "ended_at",
+    # A conversation row is a window: where it sits, so that packing can
+    # join it with a neighbour (``turn_windows.merge_neighbours``).
+    "segment_id",
+    "conversation_seq",
+    "exchange_ref",
+    "exchange_part",
+    "start_char",
+    "end_char",
+    "prefix_chars",
+    "speakers",
 )
 
 
@@ -109,6 +121,9 @@ def _normalize_fact(r: dict[str, Any]) -> dict[str, Any]:
         "graph_path",
         "leg_ranks",
         "budget_tail",
+        # A conversation row judged in beside a head of facts: packing cuts it
+        # where it is reached (``recall.is_judged_in``).
+        "judged_in",
         # A value since replaced: its label and which row replaced it.
         "superseded",
         "superseded_at",
@@ -149,7 +164,7 @@ async def recall(
     *,
     tenant_id: str = "",
     limit: int = 10,
-    budget_chars: int = DEFAULT_BUDGET_CHARS,
+    budget_chars: int | None = None,
     scope: Any = None,
     reader_person_id: str | None = None,
     room_ids: Any = None,
@@ -159,6 +174,9 @@ async def recall(
     """Route a recall query to the relevant stores, fuse, and budget-cap.
 
     Returns ``{"query_class": str, "results": [ {id, source, text, score, ...} ]}``.
+
+    ``budget_chars`` None packs to the recall context cap setting
+    (``ROBOTHOR_MEMORY_RECALL_CONTEXT_CHARS``).
 
     ``scope`` is the caller's :class:`~robothor.identity.scope.DataScope`, or
     None for unrestricted. It must be threaded to every store that can return
@@ -285,10 +303,11 @@ async def recall(
         fused = head + related + tail
 
     # Budget cap: the one packing rule (recall.pack_within), then the limit.
-    from robothor.memory.recall import pack_within, row_chars, truncate_row
+    from robothor.memory.recall import pack_rows, recall_context_chars, row_chars
 
-    capped = pack_within(fused, budget_chars, row_chars, truncate_row)[:limit]
-    room = budget_chars - sum(row_chars(r) for r in capped) if budget_chars else None
+    cap = recall_context_chars() if budget_chars is None else budget_chars
+    capped = pack_rows(fused, cap)[:limit]
+    room = cap - sum(row_chars(r) for r in capped) if cap else None
     capped = attach_earlier(
         capped,
         [_normalize_fact(r) for r in fact_earlier],
