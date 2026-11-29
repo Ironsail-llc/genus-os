@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from robothor.memory.block_budget import _CHARS_PER_TOKEN
 from robothor.memory.block_budget import estimate_tokens as _estimate_tokens
-from robothor.memory.recall import row_text
+from robothor.memory.recall import row_text, superseded_restatements
 
 if TYPE_CHECKING:
     from robothor.memory.eval_world import Case, World
@@ -317,13 +317,20 @@ def _fact_candidates(
     """World ids for ``search_facts`` rows: a fact as its fact, a conversation
     window as the transcript turn it starts with (:func:`_window_item_id`; a
     window's ``id`` is from another table and is never read as a fact id)."""
-    cands: list[tuple[str, str, str]] = []
+    return [cand for _row, cand in _row_candidates(rows, world_handle)]
+
+
+def _row_candidates(
+    rows: Sequence[dict[str, Any]], world_handle: WorldHandle
+) -> list[tuple[dict[str, Any], tuple[str, str, str]]]:
+    """:func:`_fact_candidates`, each with the row it came from."""
+    cands: list[tuple[dict[str, Any], tuple[str, str, str]]] = []
     for row in rows:
         if row.get("kind") == "segment":
             turn = _window_item_id(row, world_handle)
             if turn:
                 # As the model reads it in production: with the day it was said.
-                cands.append((turn, "turn", row_text(row)))
+                cands.append((row, (turn, "turn", row_text(row))))
             continue
         fid = world_handle.fact_id(row.get("id", -1))
         if fid is None:
@@ -334,7 +341,7 @@ def _fact_candidates(
         if fid:
             # As the model would read it in production (a graph-only row
             # names the path that relates it to the question).
-            cands.append((fid, "fact", row_text(row)))
+            cands.append((row, (fid, "fact", row_text(row))))
     return cands
 
 
@@ -350,7 +357,9 @@ def recall_context(
     row of ``judged_from``, default ``rows``, is cut where it is reached), then two
     conversation windows the context holds whole that are neighbours in one
     conversation become one item, as ``recall.pack_rows`` joins them
-    (``turn_windows.merge_neighbours``), in the better one's place.
+    (``turn_windows.merge_neighbours``), in the better one's place. A
+    conversation row restating a value a packed fact replaced is left out,
+    as ``recall.pack_rows`` leaves it out.
     """
     from robothor.memory.turn_windows import merge_neighbours
 
@@ -361,7 +370,17 @@ def recall_context(
             if item_id:
                 windows.setdefault(item_id, row)
     judged = _judged_ids(rows if judged_from is None else judged_from, world_handle)
-    items = fill_budget(_fact_candidates(rows, world_handle), budget, judged)
+    # As recall.pack_rows: a conversation row restating a value a packed fact
+    # replaced is left out, and the rows packed again.
+    rows = list(rows)
+    while True:
+        pairs = _row_candidates(rows, world_handle)
+        items = fill_budget([cand for _row, cand in pairs], budget, judged)
+        held = {i.id for i in items}
+        stale = superseded_restatements([row for row, cand in pairs if cand[0] in held])
+        if not stale:
+            break
+        rows = [r for r in rows if (r.get("kind"), r.get("id")) not in stale]
     seq: list[dict[str, Any]] = []
     for item in items:
         window = windows.get(item.id) if item.kind == "turn" else None

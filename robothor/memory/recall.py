@@ -235,11 +235,30 @@ def is_judged_in(row: Mapping[str, Any]) -> bool:
     return bool(row.get("judged_in"))
 
 
+def superseded_restatements(rows: Sequence[dict[str, Any]]) -> set[tuple[Any, Any]]:
+    """(kind, id) of each conversation row restating a value a fact in ``rows`` replaced.
+
+    ``restates_superseded`` (set by ``search_facts``) names the current facts
+    that replaced what the row restates; the row is stale here when one of
+    them is in ``rows``.
+    """
+    facts = {r.get("id") for r in rows if r.get("kind") == "fact"}
+    return {
+        (r.get("kind"), r.get("id"))
+        for r in rows
+        if r.get("kind") == "segment" and facts.intersection(r.get("restates_superseded") or ())
+    }
+
+
 def pack_rows(rows: Sequence[dict[str, Any]], cap: int | None) -> list[dict[str, Any]]:
     """Recall rows packed into ``cap`` characters, then neighbours joined.
 
     :func:`pack_within` chooses the rows (a judged-in row is cut where it is
-    reached, :func:`is_judged_in`); then two conversation windows the context
+    reached, :func:`is_judged_in`). A conversation row that restates a value
+    a packed fact replaced (:func:`superseded_restatements`) is then left
+    out and the rows packed again, so the room goes to the next row: the
+    user's own dated words read as current beside the fact that replaced
+    them, and the answer took the old value. Then two conversation windows the context
     holds whole that are neighbours in one conversation become one row
     (``turn_windows.merge_neighbours``). Joining after packing, not before,
     keeps a long exchange in the small windows the packer can fit, and the
@@ -249,7 +268,13 @@ def pack_rows(rows: Sequence[dict[str, Any]], cap: int | None) -> list[dict[str,
     """
     from robothor.memory.turn_windows import merge_neighbours
 
+    rows = list(rows)
     packed = pack_within(rows, cap, row_chars, truncate_row, cut_now=is_judged_in)
+    stale = superseded_restatements(packed)
+    while stale:
+        rows = [r for r in rows if (r.get("kind"), r.get("id")) not in stale]
+        packed = pack_within(rows, cap, row_chars, truncate_row, cut_now=is_judged_in)
+        stale = superseded_restatements(packed)
     joined = merge_neighbours(packed)
     if cap is not None and sum(row_chars(r) for r in joined) > cap:
         return packed

@@ -1118,6 +1118,79 @@ def _survivor(
     return fact
 
 
+#: A conversation row restates a superseded fact when it holds at least this
+#: share of the fact's words ...
+RESTATES_FACT_SHARE = 0.75
+#: ... and those words are at least this share of its own: the rest is framing
+#: ("Quick update", "Noted"), not something else it says.
+RESTATES_ROW_SHARE = 0.5
+#: How far back a supersession chain is walked from a current fact.
+SUPERSEDED_WALK_DEPTH = 8
+
+
+def mark_restatements(rows: list[dict[str, Any]], predecessors: list[tuple[str, int]]) -> None:
+    """Mark each conversation row that restates a superseded fact.
+
+    ``predecessors`` pairs a superseded fact's text with the id of the current
+    fact that replaced it. A row that restates one (:data:`RESTATES_FACT_SHARE`,
+    :data:`RESTATES_ROW_SHARE`) gets ``restates_superseded``: the sorted ids of
+    those current facts, which ``recall.pack_rows`` reads.
+    """
+    known = [(_norm_tokens(text), int(current)) for text, current in predecessors]
+    for row in rows:
+        if not _is_conversation(row):
+            continue
+        toks = _row_tokens(row) - _ROLE_TOKENS
+        if not toks:
+            continue
+        hits = set()
+        for fact_toks, current in known:
+            shared = len(fact_toks & toks)
+            if (
+                fact_toks
+                and shared >= RESTATES_FACT_SHARE * len(fact_toks)
+                and shared >= RESTATES_ROW_SHARE * len(toks)
+            ):
+                hits.add(current)
+        if hits:
+            row["restates_superseded"] = sorted(hits)
+
+
+def _superseded_predecessors(fact_ids: list[int], tenant_id: str) -> list[tuple[str, int]]:
+    """(text, current fact id) for every fact the given facts replaced, transitively.
+
+    Only ``tenant_id``'s facts are read, at every step of the walk.
+    """
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            WITH RECURSIVE walk(id, fact_text, current_id, depth) AS (
+                SELECT f.id, f.fact_text, f.superseded_by, 1
+                  FROM memory_facts f
+                 WHERE f.tenant_id = %(tenant)s AND f.superseded_by = ANY(%(ids)s)
+                UNION ALL
+                SELECT f.id, f.fact_text, w.current_id, w.depth + 1
+                  FROM memory_facts f JOIN walk w ON f.superseded_by = w.id
+                 WHERE f.tenant_id = %(tenant)s AND w.depth < %(depth)s
+            )
+            SELECT fact_text, current_id FROM walk
+            """,
+            {"tenant": tenant_id, "ids": fact_ids, "depth": SUPERSEDED_WALK_DEPTH},
+        )
+        return [(str(text or ""), int(current)) for text, current in cur.fetchall()]
+
+
+async def _mark_superseded_restatements(rows: list[dict[str, Any]], tenant_id: str) -> None:
+    """:func:`mark_restatements` against what the returned facts replaced."""
+    if not any(_is_conversation(r) for r in rows):
+        return
+    ids = [int(r["id"]) for r in rows if r.get("kind") == "fact" and r.get("id") is not None]
+    if not ids:
+        return
+    mark_restatements(rows, await asyncio.to_thread(_superseded_predecessors, ids, tenant_id))
+
+
 def _as_time(value: Any) -> Any:
     """A datetime from a datetime or an ISO 8601 string (UTC when naive)."""
     from datetime import UTC, datetime
@@ -2223,6 +2296,7 @@ async def search_facts(
     if degraded is not None:
         for r in result:
             r["degraded"] = degraded
+    await _mark_superseded_restatements(result, _tenant)
     return result
 
 
