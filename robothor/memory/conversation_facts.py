@@ -1973,27 +1973,32 @@ _THE_USER = re.compile(r"\bthe\s+user\b", re.IGNORECASE)
 _LEADING_USER = re.compile(r"^the\s+user(?P<poss>'s|’s)?\b", re.IGNORECASE)
 
 
+#: The subject a fact takes when its speaker has no recorded name, or when
+#: several guests said it: a group-chat turn, someone else in the operator's
+#: chat. The fact is kept, as external, and never reads as the owner's.
+_UNNAMED_GUEST = "Another person in the chat"
+
+
 def _as_guests(text: str, cited: list[ConversationTurn]) -> str | None:
     """A fact drawn only from guests' turns, written about the guest.
 
     The model writes a guest's "I'm vegan" as "The user is vegan" although the
-    turn is labelled with the guest's name. When every cited turn is one named
-    guest's, a leading "The user" becomes their name; a fact that still says
-    "the user" anywhere else, or whose guest has no name, is dropped: it would
-    read as the owner's. ``None`` means drop.
+    turn is not the owner's. When every cited turn is a guest's, a leading
+    "The user" becomes the one guest's name, or a neutral subject when the
+    guest has no recorded name or several guests are cited. A fact that still
+    says "the user" anywhere else is dropped: it would read as the owner's.
+    ``None`` means drop.
     """
     if not cited or not all(t.role == "user" and not t.author_is_owner for t in cited):
         return text
     if not _THE_USER.search(text):
         return text
     names = {t.speaker for t in cited}
-    if len(names) != 1 or None in names:
-        return None
-    (name,) = names
+    name = next(iter(names)) if len(names) == 1 else None
     match = _LEADING_USER.match(text)
     if match is None:
         return None
-    out = f"{name}{match.group('poss') or ''}{text[match.end() :]}"
+    out = f"{name or _UNNAMED_GUEST}{match.group('poss') or ''}{text[match.end() :]}"
     return None if _THE_USER.search(out) else out
 
 

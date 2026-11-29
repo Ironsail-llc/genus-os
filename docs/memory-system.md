@@ -1349,8 +1349,10 @@ own session (`agent:{agent}:user:{uid}`). Every other user turn is labelled
 with its author's name, or as another person, and its facts are external.
 A fact drawn only from one named guest's turns is written about the guest: the
 model's "The user is vegan" for Dana's "I'm vegan" becomes "Dana is vegan".
-One that still says "the user" anywhere else, or whose guest has no name, is
-dropped, since it would read as the owner's. The prompt's own example fact
+When the guest has no recorded name (a group-chat turn, someone else in the
+operator's chat), or several guests are cited, the fact is kept as external
+and written about "Another person in the chat". One that still says "the
+user" anywhere else is dropped, since it would read as the owner's. The prompt's own example fact
 ("The user prefers dark roast coffee") is dropped unless a cited turn says it.
 
 **Relayed spans** (`relayed_spans`) mark someone else's words inside an

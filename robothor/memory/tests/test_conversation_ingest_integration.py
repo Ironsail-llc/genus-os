@@ -43,6 +43,8 @@ def _history(turns: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
     return [{"role": t[0], "content": t[1]} for t in turns]
 
 
+# A turn stored with no sender is no one's own: its fact is kept as external and
+# written about "Another person in the chat", never about the user.
 async def _ingest(key: str, turns: list[tuple[Any, ...]], trigger: str = "telegram") -> Any:
     from robothor.memory.conversation_ingest import ingest_conversation_session
 
@@ -249,7 +251,10 @@ async def test_a_turn_committed_after_a_later_id_is_not_lost(
     _delay, follow_up = _no_follow_ups[-1]
     await follow_up()
     texts = {f["fact_text"] for f in world.db.facts()}
-    assert texts == {"The user prefers dark roast coffee.", "The user owns a red road bike."}
+    assert texts == {
+        "Another person in the chat prefers dark roast coffee.",
+        "Another person in the chat owns a red road bike.",
+    }
 
 
 # ═══ a conversation's earlier facts follow it when its owner is learned ══
@@ -350,7 +355,9 @@ async def test_a_conversation_the_old_path_ingested_starts_at_its_end(world: Wor
         (TENANT, key),
     )
     await _ingest(key, turns)
-    assert {f["fact_text"] for f in world.db.facts()} == {"The user owns a red road bike."}
+    assert {f["fact_text"] for f in world.db.facts()} == {
+        "Another person in the chat owns a red road bike."
+    }
 
 
 @pytest.mark.asyncio
@@ -362,7 +369,9 @@ async def test_a_conversation_the_old_path_never_saw_is_extracted_whole(world: W
     turns = [("user", "I always go for dark roast."), ("assistant", "Noted.")]
     store_chat(world.db, key, turns, person=ALICE)
     await _ingest(key, turns)
-    assert {f["fact_text"] for f in world.db.facts()} == {"The user prefers dark roast coffee."}
+    assert {f["fact_text"] for f in world.db.facts()} == {
+        "Another person in the chat prefers dark roast coffee."
+    }
 
 
 @pytest.mark.asyncio
