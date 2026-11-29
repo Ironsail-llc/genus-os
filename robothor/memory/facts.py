@@ -1211,9 +1211,35 @@ def _superseded_predecessors(fact_ids: list[int], tenant_id: str) -> list[tuple[
         return [(str(text or ""), int(current)) for text, current in cur.fetchall()]
 
 
-async def _mark_superseded_restatements(rows: list[dict[str, Any]], tenant_id: str) -> None:
-    """:func:`mark_restatements` against what the returned facts replaced."""
-    if not any(_is_conversation(r) for r in rows):
+_MONTH_NAMES = (
+    # "may" only as a month: "in May", "May 2021", "4 May" (not "may I").
+    r"january|february|march|april|june|july|august|september|october|november|december"
+    r"|(?<=in )may|(?<=\d )may|may(?= \d)"
+)
+#: A question naming a point or span in the past: a year, a month, or words
+#: that ask about an earlier state.
+_PAST_TIME = re.compile(
+    rf"\b(?:(?:19|20)\d\d|(?:{_MONTH_NAMES})|used to|did\s+\w+(?:\s+\w+)?\s+use to|previously|formerly|originally"
+    r"|before|ago|back then|at the time|in the past|last (?:year|month|week))\b",
+    re.IGNORECASE,
+)
+
+
+def asks_about_a_past_time(query: str) -> bool:
+    """Whether ``query`` asks about a past time (a year, a month, "used to", "before" ...).
+
+    Such a question wants the value as it was then, so a conversation row
+    restating a value that was later replaced is its evidence, not stale.
+    """
+    return bool(_PAST_TIME.search(query or ""))
+
+
+async def _mark_superseded_restatements(
+    rows: list[dict[str, Any]], tenant_id: str, query: str
+) -> None:
+    """:func:`mark_restatements` against what the returned facts replaced,
+    unless the question asks about a past time (:func:`asks_about_a_past_time`)."""
+    if asks_about_a_past_time(query) or not any(_is_conversation(r) for r in rows):
         return
     ids = [int(r["id"]) for r in rows if r.get("kind") == "fact" and r.get("id") is not None]
     if not ids:
@@ -2326,7 +2352,7 @@ async def search_facts(
     if degraded is not None:
         for r in result:
             r["degraded"] = degraded
-    await _mark_superseded_restatements(result, _tenant)
+    await _mark_superseded_restatements(result, _tenant, query)
     return result
 
 

@@ -566,7 +566,12 @@ window that says other things too is never marked). `recall.pack_rows`
 leaves a marked row out of a context that holds one of those facts and
 packs again, so its room goes to the next row; the eval builds its context
 the same way. Without the successor in the context, the row stays: it is
-then the only evidence there is.
+then the only evidence there is. Nor is anything marked when the question
+asks about a past time (`facts.asks_about_a_past_time`: a year, a month,
+"used to", "previously", "before", "ago", "last year" ...): asked where
+someone lived in 2020, the replaced value is the answer, and a dated
+window is often the only row that still holds it (superseded facts are not
+returned).
 
 **Upgrading.** Indexing writes windows only from a conversation's last
 segment on, so conversations indexed before windows existed need the
