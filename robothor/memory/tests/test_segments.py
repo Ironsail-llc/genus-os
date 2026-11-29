@@ -450,6 +450,10 @@ async def test_index_conversation_refuses_an_empty_tenant():
 # ── retention and tenancy wiring ───────────────────────────────────────────
 
 
+async def _no_backfill(tenant_id, **kw):
+    return {"windows": 0}
+
+
 async def test_the_nightly_chat_ttl_step_prunes_segments_too(monkeypatch):
     from robothor.memory import lifecycle
 
@@ -465,10 +469,11 @@ async def test_the_nightly_chat_ttl_step_prunes_segments_too(monkeypatch):
 
     monkeypatch.setattr("robothor.engine.chat_store.cleanup_stale_chat_turns", chat)
     monkeypatch.setattr("robothor.memory.segments.cleanup_stale_segments", segs)
+    monkeypatch.setattr("robothor.memory.window_backfill.backfill_windows", _no_backfill)
 
     stats = await lifecycle._chat_ttl_step(["tenant-one", "tenant-two"])
 
-    assert stats == {"chat_pruned": 2, "segments_pruned": 4}
+    assert stats == {"chat_pruned": 2, "segments_pruned": 4, "windows_backfilled": 0}
     for tenant in ("tenant-one", "tenant-two"):
         assert ("segments", segments.SEGMENT_RETENTION_DAYS, tenant) in calls
         assert any(c[0] == "chat" and c[2] == tenant for c in calls)
@@ -482,10 +487,11 @@ async def test_a_segment_prune_failure_does_not_stop_the_chat_ttl(monkeypatch):
 
     monkeypatch.setattr("robothor.engine.chat_store.cleanup_stale_chat_turns", lambda d, t: 3)
     monkeypatch.setattr("robothor.memory.segments.cleanup_stale_segments", segs)
+    monkeypatch.setattr("robothor.memory.window_backfill.backfill_windows", _no_backfill)
 
     stats = await lifecycle._chat_ttl_step(["tenant-one"])
 
-    assert stats == {"chat_pruned": 3, "segments_pruned": 0}
+    assert stats == {"chat_pruned": 3, "segments_pruned": 0, "windows_backfilled": 0}
 
 
 def test_segments_move_with_their_conversation_in_a_workload_move():
