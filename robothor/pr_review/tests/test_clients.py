@@ -233,7 +233,9 @@ async def test_org_search_past_its_page_cap_returns_the_newest(monkeypatch):
     assert [pr["number"] for pr in prs] == list(range(1, 11))
 
 
-async def test_org_search_skips_a_node_the_token_cannot_read(monkeypatch):
+async def test_org_search_skips_an_empty_node(monkeypatch):
+    """A bare ``null`` node is skipped. (A node GitHub refuses to resolve comes
+    with an ``errors`` entry, and that fails the search like any other error.)"""
     client = GitHubClient(token="test-token")
     holed = _FakeHttp([_page([_node(1, "acme/widgets", "1" * 40), None], None)])
     monkeypatch.setattr(client._api, "_client", holed)

@@ -148,3 +148,15 @@ def test_watched_orgs_and_excluded_repos_are_read_from_settings(monkeypatch):
         monkeypatch.delenv("ROBOTHOR_PR_REVIEW_WATCH_ORGS")
         monkeypatch.delenv("ROBOTHOR_PR_REVIEW_EXCLUDE_REPOS")
         reset_settings()
+
+
+def test_the_ticket_rule_covers_a_watched_organisations_repositories():
+    cfg = ReviewerConfig(
+        watch_orgs=("acme",),
+        exclude_repos=("acme/secret",),
+        require_ticket=True,
+        ticket_prefixes=("WID",),
+    )
+    assert cfg.requires_ticket("Acme/widgets")  # watched through its organisation
+    assert not cfg.requires_ticket("acme/secret")  # excluded: only reviewed on request
+    assert not cfg.requires_ticket("other/tools")

@@ -324,11 +324,11 @@ async def test_a_listed_repo_in_a_watched_org_is_covered_by_the_org_search(env):
         repos=("Acme/Widgets",), watch_repos=True, repo_ticket_prefixes=(("Acme/Widgets", "WID"),)
     )
     _add(env, WIDGETS, 7, SHA1)
-    await _run(env, cfg)
+    summary = await _run(env, cfg)
     assert env["github"].listed == []
-    _add(env, WIDGETS, 7, SHA2)
-    summary = await _run(env, cfg, now=NOW + timedelta(minutes=2))
-    assert summary["tasks_created"] == 1
+    # A watched listed repository was watched before the organisation was:
+    # its pull requests are reviewed, never baselined.
+    assert summary["tasks_created"] == 1 and summary["baselined"] == 0
     [spec] = _specs(env)
     assert spec.row.repo == "Acme/Widgets"
     assert cfg.prefixes_for(spec.row.repo) == ("WID",)
@@ -357,3 +357,23 @@ async def test_watched_orgs_without_a_token_is_an_error(env):
     intake = Intake(_cfg(bot_login=""), env["store"], TENANT, tasks=env["tasks"], now=NOW)
     summary = await intake.run()
     assert any("GITHUB_TOKEN" in e for e in summary["errors"])
+
+
+async def test_a_listed_repo_is_still_polled_when_its_org_search_fails(env):
+    cfg = _cfg(repos=(WIDGETS,), watch_repos=True)
+    env["github"].fail_orgs = {"acme"}
+    _add(env, WIDGETS, 7, SHA1)
+    summary = await _run(env, cfg)
+    assert [e for e in summary["errors"] if e.startswith("github org acme")]
+    assert env["github"].listed == [WIDGETS]
+    assert summary["tasks_created"] == 1
+    assert (await _row(env, WIDGETS, 7)).source == "github"
+
+
+async def test_a_listed_but_unwatched_repo_in_a_watched_org_is_baselined(env):
+    """Listed only for its prefixes (``watch_repos`` off): the organisation is
+    what starts watching it, so its open pull requests are baselined."""
+    cfg = _cfg(repos=(WIDGETS,), watch_repos=False)
+    _add(env, WIDGETS, 7, SHA1)
+    summary = await _run(env, cfg)
+    assert summary["tasks_created"] == 0 and summary["baselined"] == 1
