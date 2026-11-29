@@ -549,7 +549,10 @@ once, `window_ids` naming both.
 
 **Upgrading.** Indexing writes windows only from a conversation's last
 segment on, so conversations indexed before windows existed need the
-backfill once; until it has run, their earlier exchanges are not recalled:
+backfill; until it has run, their earlier exchanges are not recalled.
+Lifecycle step 10 runs it for every tenant each night, after the segment
+prune (`windows_backfilled` in the step's stats), so no tenant waits on a
+manual step. To fill a tenant at once, or to see what it would do:
 
     python -m robothor.memory.window_backfill --tenant <id>            # dry run: what it would write
     python -m robothor.memory.window_backfill --tenant <id> --apply
@@ -595,7 +598,7 @@ Nightly in `robothor/memory/lifecycle.py::run_lifecycle_maintenance`:
 7. Cross-entity relationship inference
 8. **Episode building** — cluster recent facts by time + entity overlap, LLM-title+summarize, embed
 9. **Preference tracking** — extract from high-importance facts, detect drift (stale flag)
-10. **Chat TTL** — delete 90d+ un-pinned, un-referenced verbatim turns, and conversation segments that started 90d+ ago
+10. **Chat TTL** — delete 90d+ un-pinned, un-referenced verbatim turns, and conversation segments that started 90d+ ago; then backfill the turn windows any remaining conversation is missing
 11. **Breadcrumb pruning + promotion** — hot breadcrumbs promoted to `memory_facts`
 12. **Access log GC** — trim attribution history past 30d
 13. **Intent inference** — propose standing intents from recent facts (when `MEMORY_INTENT_POPULATE` is on)

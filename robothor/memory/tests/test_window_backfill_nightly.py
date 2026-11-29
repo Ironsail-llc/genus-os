@@ -11,12 +11,10 @@ from __future__ import annotations
 
 from typing import Any
 
-import pytest
-
 from robothor.db.connection import current_tenant_scope
 
 
-def _quiet_ttl(monkeypatch: pytest.MonkeyPatch, calls: list[tuple[str, str]]) -> None:
+def _quiet_ttl(monkeypatch: Any, calls: list[tuple[str, str]]) -> None:
     def chat(days: int, tenant: str) -> int:
         calls.append(("chat", tenant))
         return 0
