@@ -220,18 +220,22 @@ async def test_org_search_raises_on_graphql_errors(monkeypatch):
         await client.list_org_open_prs("acme")
 
 
-async def test_org_search_raises_rather_than_return_a_truncated_list(monkeypatch):
-    """More pages than it follows, or a page with a missing node, is never
-    handed back as if it were every open pull request."""
-    import pytest
-
+async def test_org_search_past_its_page_cap_returns_the_newest(monkeypatch):
+    """The search is capped (GitHub serves 1,000 results). Sorted by update
+    time, the capped pages are the most recently active pull requests, and
+    the intake never reads absence as closure, so they are returned rather
+    than the organisation going unwatched."""
     client = GitHubClient(token="test-token")
-    many = _FakeHttp([_page([_node(n, "acme/widgets", "1" * 40)], f"c{n}") for n in range(20)])
+    many = _FakeHttp([_page([_node(n, "acme/widgets", "1" * 40)], f"c{n}") for n in range(1, 21)])
     monkeypatch.setattr(client._api, "_client", many)
-    with pytest.raises(Exception, match="incomplete"):
-        await client.list_org_open_prs("acme")
+    prs = await client.list_org_open_prs("acme")
     assert len(many.bodies) == 10
+    assert [pr["number"] for pr in prs] == list(range(1, 11))
+
+
+async def test_org_search_skips_a_node_the_token_cannot_read(monkeypatch):
+    client = GitHubClient(token="test-token")
     holed = _FakeHttp([_page([_node(1, "acme/widgets", "1" * 40), None], None)])
     monkeypatch.setattr(client._api, "_client", holed)
-    with pytest.raises(Exception, match="incomplete"):
-        await client.list_org_open_prs("acme")
+    prs = await client.list_org_open_prs("acme")
+    assert [pr["number"] for pr in prs] == [1]
