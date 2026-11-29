@@ -709,6 +709,16 @@ tenants:
       # ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES: "spaces/AAAAexample1"
 ```
 
+To review every repository of an organisation instead of a hand-kept list
+(pull requests already open when it is first watched are baselined, not
+reviewed, until their next push):
+
+```yaml
+    env:
+      ROBOTHOR_PR_REVIEW_WATCH_ORGS: "example-org"
+      # ROBOTHOR_PR_REVIEW_EXCLUDE_REPOS: "example-org/archive-mirror"
+```
+
 **Credentials.** Both go in the `engine-providers` class, never in `engine.env`:
 `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`; the chart selects token
 auth, because there is no interactive login in a pod) and `GITHUB_TOKEN` for
