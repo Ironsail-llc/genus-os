@@ -18,7 +18,9 @@ exchange as it happened:
   (:func:`parse_conversation_response`, :func:`_trust`). A fact citing no
   window turn is dropped. The owner's own text is what owner-authored user
   turns say with every relayed span (:func:`relayed_spans`) removed; a turn
-  after one that ends with a lead-in is relayed whole. Every other body of
+  after one that ends with a lead-in is relayed whole, and so is an owner
+  turn after one that ended inside relayed text, unless both carry a time
+  more than :data:`CHUNK_SECONDS` apart. Every other body of
   words in the window and its context is another source: an assistant turn
   (label ``assistant``), a guest's turn or a relayed span (label
   ``external``). A fact is the user's (``speaker_role == "user"``, stored
@@ -26,8 +28,8 @@ exchange as it happened:
 
   - the model says the user said it, and every number it cites is a turn of
     the window;
-  - no cited user turn is a guest's, and the fact's quote does not lie inside
-    a relayed span of a cited turn;
+  - no cited user turn is a guest's, and no cited owner turn carries any
+    relayed span (whatever the quote and wording);
   - at least :data:`OWN_SHARE` of the fact's content words (Unicode words, in
     any script, stemmed; :func:`_content`) are in the own text of the owner
     turns it cites, and a fact with no content words is never the user's;
@@ -38,14 +40,20 @@ exchange as it happened:
   - no fact word is said by a guest or a relayed span (anywhere in the window
     or its context) and missing from the cited own text: a minority of
     someone else's words riding in disqualifies;
-  - every number, name and rare word of the fact (:func:`_unsaid_specific`)
-    is in the owner's own text, cited or not;
+  - every number and name of the fact is in the owner's own text, cited or
+    not, and no word another source says is missing from it, matched by
+    :func:`_keys` (case, script, stem and prefix, numbers by their digits);
+    near a guest's turn or a relayed span, every specific word must be in the
+    cited own text and every clause of the fact carried by an own clause
+    (:func:`_unsaid_specific`, :func:`_asserted`, strict mode);
   - the owner's clause that carries the fact best asserts it
     (:func:`_asserted`). It is not a question, not someone else's account
-    ("Bob says", "my doctor thinks"), not a wish, doubt or condition the fact
-    does not hedge too, and it is negated exactly when the fact is. Negation
-    includes cessation ("stopped", "no longer", "used to") and other
-    languages; a reply particle such as "No," opening it does not count.
+    ("Bob says", "my doctor thinks", or a "he"/"she" sentence going on from
+    one), judged per clause, not a wish, doubt or condition the fact does
+    not hedge too, and it is negated exactly when the fact is. Negation
+    includes cessation ("stopped", "gave up", "no longer", "used to") and
+    other languages; a reply particle such as "No," opening it does not
+    count.
 
   Otherwise the fact takes the lowest label the evidence points to:
   ``external`` when a cited user turn is a guest's, the quote lies in a span,
@@ -64,6 +72,20 @@ exchange as it happened:
 
 One model call per window, with the strict schema; a valid answer with no facts
 is final (it is not asked again).
+
+What ``user_stated`` means, and what it does not. It means the operator's own
+typed words carry the fact's wording, asserted, in a turn relaying no one
+else's. It does not mean the fact is true or about the operator. The check
+reads words, not meaning, and does not detect: an unmarked paste, an
+unrecognised lead-in, or a paste whose first chunk left the context (the one
+way someone else's words still become ``user_stated``); a subject swap ("My
+wife is pregnant" as "the user is pregnant"); a hedge, report, wish or past
+state it does not list ("I want to", "I almost", "When I was a kid",
+"Apparently"); a question without a question mark; a negation it does not
+list, or in a language it does not list; sarcasm; and a word the model
+invents that no source says. All but the first are extraction-accuracy errors
+on the operator's own words, not attribution; the extraction benchmark
+measures them (``robothor/memory/eval_extraction.py``).
 """
 
 from __future__ import annotations

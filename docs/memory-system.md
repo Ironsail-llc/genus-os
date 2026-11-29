@@ -1261,6 +1261,9 @@ another source: an assistant turn, a guest's turn, a relayed span. A fact is
 
 - the model says the user said it, every number it cites is a turn of the
   window, no cited user turn is a guest's, and its quote is not inside a span;
+- no cited owner turn carries a relayed span at all. "I'm moving to Berlin.
+  > I'm quitting my job." grants nothing, however the fact is worded, since a
+  paraphrase of the paste cannot be told from the owner's own sentence;
 - at least half of its content words are in the own text of the owner turns
   it cites. Content words are Unicode words in any script, stemmed; Han and
   kana are read in character pairs. Function words, "the user", greetings
@@ -1276,17 +1279,35 @@ another source: an assistant turn, a guest's turn, a relayed span. A fact is
   or its context, while missing from the cited own text. "I am moving to
   Berlin" beside a pasted "I am quitting my job" never makes "moving and
   quitting" the operator's;
-- every number, name and rare word of the fact is somewhere in the owner's
-  own text. "Warfarin" for "I take vitamins" disqualifies, and so does "Rex"
-  for "my dog";
+- every number and name of the fact is somewhere in the owner's own text,
+  and no word of it that another source says (the assistant, a guest, a
+  span) is missing from the owner's. Words are matched case-folded, in any
+  script, by stem and five-letter prefix ("diabetes" meets "diabetic"), and a
+  number by its digits whatever its spelling ("three", "3", "third", "3rd",
+  "500mg"). There is no length floor, and the fact's first word counts: "Rex"
+  or "rex" from "Is your dog called Rex?", "adhd", "prep" and "keto" all
+  disqualify. A four-digit year no other source says is the model's sum when
+  the cited turn counts years or months ("two years ago" as 2024);
+- when a guest's turn or a relayed span is anywhere in the window or its
+  context, the check is strict. Every specific word of the fact (any word
+  outside a list of the model's paraphrase words) must be in the cited own
+  text, and every clause of the fact must be carried by an own clause. "I
+  take vitamins" beside a guest's "He's on warfarin" never carries "takes
+  vitamins and blood thinners";
 - the owner's clause that carries the fact best asserts it. It is not a
   question ("Do I have diabetes?") and not someone else's account ("Bob says",
-  "my doctor thinks", "according to"). It is not a wish, doubt or condition
-  ("I wish", "if I had") unless the fact hedges too. It is negated exactly
-  when the fact is. Negation includes "stopped", "no longer", "used to",
-  "hardly", and "not" in German, French, Spanish, Russian and Chinese. A reply
-  particle opening it ("No, I stopped that in spring") is not a negation.
-  Clauses split at commas and "but".
+  "they say", "my doctor suspects", "people assume", "Bob keeps saying",
+  "according to"). An account covers the next sentence too when it goes on
+  with "he", "she" or "they" ("Bob says a lot of things. He is vegan."), and
+  is judged per clause: "I work at Acme, my manager said we ship in June"
+  still states "works at Acme". It is not a wish, doubt or condition ("I
+  wish", "if I had") unless the fact hedges too; "if I'm honest" and "I would
+  say" are not hedges. It is negated exactly when the fact is. Negation
+  includes "stopped", "gave up", "no longer", "used to", "off <it> since",
+  "anything but", "hardly", and "not" in German, French, Italian, Spanish,
+  Russian and Chinese. "Gave up" and "stopped" are compared by the negation
+  check, not as words. A reply particle opening it ("No, I stopped that in
+  spring") is not a negation. Clauses split at commas and "but".
 
 Otherwise the fact takes the lowest label the evidence points to. It is
 `external` when a cited turn is a guest's, its quote lies in a span, a cited
@@ -1307,10 +1328,14 @@ words do not carry it.
 
 The cost is that some genuine statements fall to a lower label. An answer that
 only repeats the question's word ("Mornings, definitely" to "Mornings or
-evenings?") is a tie. A fact paraphrased in other words ("purchased a
-bicycle" for "bought a road bike") is carried by none of the owner's words.
-A fact written in English from a conversation in another language is carried
-by none either.
+evenings?", "Yes, I live in Lakeside" to "Do you live in Lakeside?") is a
+tie. A fact paraphrased in other words ("purchased a bicycle" for "bought a
+road bike") is carried by none of the owner's words. A fact written in
+English from a conversation in another language is carried by none either.
+A fact naming what the owner only pointed at ("the keto diet" for "I stopped
+that", "the Sony a6400" for "the Sony") takes the assistant's word, and the
+owner's own sentence in a turn that also quotes or pastes anything is never
+`user_stated`.
 
 Who wrote a user turn is taken from what the turn records, never assumed.
 Telegram stores each turn's sender id (`sender_telegram_id`) and webchat the
@@ -1350,30 +1375,73 @@ owner turn, and fail closed:
   - a mail reply's "On ... Bob wrote:";
   - "Email from Bob:", "Bob's email:", "HR sent me this:", "Got this from
     HR:";
-  - a request about it ("Summarise this:", "What do you think of this?");
+  - a request about it ("Summarise this:", "Fix this:", "Review this:",
+    "Improve this:", "Look at this:", "Thoughts on this:", "Help me reply to
+    this:", "Draft a reply to this:", "What does this mean:", "What do you
+    think of this?");
+  - where it came from: "From the landlord:", "Per HR:", "Copied from
+    Slack:", "WhatsApp from Bob:", "In the group chat:", "Their words:",
+    "Verbatim:", "Bob keeps saying:";
   - "See below:", "FYI:", "Quote:";
-  - a transcript's speaker label ("Bob:", "[10:32] Bob:"), but not labels
-    people put before their own words ("Update:", "Note:").
+  - a line naming a sender with nothing after it, when text follows on the
+    next line: "Bob wrote", "From Bob", "Email from Bob", "Bob's email", "My
+    wife just texted", "Check out this review", "the letter says";
+  - a transcript's speaker label: one to three words in any script and case,
+    an emoji or a dash allowed ("Bob:", "Dr. Lee:", "my wife:", "Олег:",
+    "Mom 😊:", "Bob —"). It counts only with a timestamp ("[10:32] Bob:"), a
+    label repeated in the turn, or first-person text after it, so the
+    owner's own notes ("Allergies: penicillin", "Diet: vegan", "Budget: 2000
+    euros") stay theirs. Labels people put before their own words
+    ("Update:", "Note:", "PS:", "Pros:", "Correction:") never count.
 
-  "I said:" and "Like I said:" are not lead-ins. Where a paste stops cannot
-  be told, so the owner's own sentence after one is `external` too;
+  A reporting verb and a colon count anywhere in a line, however long. "I
+  said:" and "Like I said:" are not lead-ins, nor is any line in the owner's
+  own voice. Where a paste stops cannot be told, so the owner's own sentence
+  after one is `external` too;
 - a turn that ends with a lead-in closed by a colon or a dash relays the
-  owner's next turn. A message within ten seconds of one that ended inside
-  relayed text relays as well: a paste the channel split.
+  owner's next turn. After an owner turn that ends inside relayed text, the
+  owner's next turn is relayed as well, unless both carry a time and they
+  are more than ten seconds apart: a missing time, times that cannot be
+  compared, an assistant reply or a guest's turn between do not close the
+  paste.
 
 Not caught, and so read as the owner's own words when the words otherwise
 qualify:
 
 - a paste with no marker at all (a signature like "-- Bob" is not one);
-- a lead-in without a colon ("From Bob", "My wife just texted", "Check out
-  this review", "the letter says"), or one that has fallen out of the
-  window's context;
+- a lead-in this list does not name, a colonless one with the pasted text on
+  the same line ("Email from Bob I am moving..."), or one that has fallen
+  out of the window's context;
+- a paste whose first chunk has fallen out of the context, and a forward
+  split into messages more than ten seconds apart;
 - a line continuing a `>` quote without its own `>`;
-- a quotation shorter than six words with no reporting verb;
-- a forward split into messages more than ten seconds apart;
-- a double negation ("I can't say I don't like Berlin"), sarcasm, and a
-  vague reply that echoes the assistant's summary ("moving, leaving... who
-  knows").
+- a quotation shorter than six words with no reporting verb.
+
+**What `user_stated` means, and what it does not.** It means the operator's
+own typed words carry the fact's wording: the words are theirs, asserted,
+and not in a turn that relays anyone else's. It does not mean the fact is
+true, or even that it is about the operator. The check reads words, not
+meaning, and does not detect:
+
+- an unmarked paste, an unrecognised lead-in, or a paste whose first chunk
+  left the context (above);
+- a subject swap: "My wife is pregnant" written up as "The user is
+  pregnant", "Bob is vegan" as "The user is vegan";
+- a hedge, report, wish or past state it does not list: "I want to move",
+  "I almost bought", "I'd love to own", "When I was a kid I lived in",
+  "Apparently I have", "I wonder whether";
+- a question without a question mark ("do i have diabetes");
+- a negation it does not list, or in a language it does not list
+  ("住んでいません"), a double negation, and sarcasm;
+- a word the model invents that no source says ("blood thinners" for "I
+  take vitamins" with no guest or paste nearby).
+
+The first item is the one way someone else's words can still become
+`user_stated`: text the operator pasted with nothing to mark it, which reads
+exactly as their own typing. Every other item is an error of extraction
+accuracy on the operator's own words, not of attribution: the words are
+theirs, and the fact misreads them. The extraction benchmark measures how
+often both happen (`user_stated` precision in EXTRACTION.md).
 
 A model check that the owner's words assert the fact was tried and not
 shipped: on the local model it did not pass its validation (see
