@@ -668,7 +668,7 @@ class Intake:
             if row is None:
                 if key in org_since:
                     if not asked and self._predates(pr, org_since[key]):
-                        await self._baseline(repo, number, pr, head)
+                        await self._baseline(repo, number, pr)
                         continue
                     if asked:
                         source = "review_request"
@@ -715,11 +715,15 @@ class Intake:
         created = _parse_time(pr.get("created_at"))
         return since is None or created is None or created < since
 
-    async def _baseline(self, repo: str, number: int, pr: dict[str, Any], head: str) -> None:
-        """Record an already-open pull request without reviewing it: its head
-        counts as queued, so only a push (or a request) triggers a review."""
+    async def _baseline(
+        self, repo: str, number: int, pr: dict[str, Any], *, queued: bool = True
+    ) -> None:
+        """Record an already-open pull request without reviewing it. Its head
+        counts as queued, so only a push (or a request) triggers a review;
+        a draft's does not (``queued=False``), so it is reviewed once ready."""
         row = self._new_row(repo, number, BASELINE_SOURCE)
-        row.head_sha = row.queued_sha = head
+        row.head_sha = str((pr.get("head") or {}).get("sha") or "")
+        row.queued_sha = row.head_sha if queued else ""
         row.title = str(pr.get("title") or "")
         row.author = str((pr.get("user") or {}).get("login") or "")
         row.url = str(pr.get("html_url") or row.url)
@@ -732,17 +736,8 @@ class Intake:
         """A draft from before the watch started gets a row with no queued
         head, so it is reviewed once it is ready (a later one needs none: it
         is reviewed by its creation time)."""
-        if not self._predates(pr, since):
-            return
-        if await self.store.get(self.tenant_id, repo, number) is not None:
-            return
-        row = self._new_row(repo, number, BASELINE_SOURCE)
-        row.head_sha = str((pr.get("head") or {}).get("sha") or "")
-        row.title = str(pr.get("title") or "")
-        row.author = str((pr.get("user") or {}).get("login") or "")
-        row.url = str(pr.get("html_url") or row.url)
-        await self.store.save(row)
-        self.summary["baselined"] += 1
+        if self._predates(pr, since) and await self.store.get(self.tenant_id, repo, number) is None:
+            await self._baseline(repo, number, pr, queued=False)
 
     async def _poll_replies(self) -> None:
         """Re-review a pull request whose author answered one of our findings
