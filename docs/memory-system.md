@@ -1498,19 +1498,20 @@ only for turns no earlier run extracted.
 | 40 | 78 | ~177,600 | 40 | ~56,500 |
 
 **How accurate it is.** `robothor memory-eval --extraction` runs this
-extraction on labelled generic conversations (58 dev and 22 held-out) and
+extraction on labelled generic conversations (58 dev and 32 held-out) and
 scores it with the memory eval's judge, validated on every run
 ([EXTRACTION.md](benchmarks/memory/EXTRACTION.md)). On a local `qwen3:8b`,
-on the dev conversations (held-out in brackets):
+on the dev conversations:
 
-* recall 95.5% (94.4%), trust label 90.3% (90.2%);
+* recall 96.3%, and the precision of `user_stated` facts 97.8%;
 * no third-party fact stored as the operator's own, and no guest's claim
   written as the user;
-* the precision of `user_stated` facts is 95.5% (84.6%). About one in seven
-  genuine statements of the operator's is stored with a lower label: that is
-  the cost of only the operator's own words making a fact theirs;
-* dates right on 86.9% (91.7%) of dated facts, and 77.5% (64.9%) of undated
-  facts left undated.
+* trust label 84.6%. About one in five genuine statements of the operator's
+  is stored with a lower label: that is the cost of only the operator's own
+  words making a fact theirs;
+* dates right on 96.1% of dated facts, and 90.0% of undated facts left
+  undated (100% and 100% on ten held-out date conversations written before
+  the last date change).
 
 `--baseline docs/benchmarks/memory/conversation-facts-baseline.yaml` compares a
 run against these recorded numbers and exits 2 when a metric regressed beyond

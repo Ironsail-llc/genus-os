@@ -117,7 +117,8 @@ kind right, and 95% of right and wrong pooled, or the run stops:
 
 [`conversation-facts-baseline.yaml`](conversation-facts-baseline.yaml) records
 the latest measurement for `qwen3:8b` on the dev labels: each metric pooled
-over four runs, after the trust redesign below, and a tolerance for each.
+over four runs, after the verifier's second pass below, and a tolerance for
+each.
 
 ```bash
 robothor memory-eval --extraction --extraction-model qwen3:8b --judge-model qwen3:8b \
@@ -160,7 +161,7 @@ instead, without running the model. The verdicts are the saved ones, as the
 judge gave them on those runs.
 
 The committed file was recorded that way, from the JSON reports of the two
-`--repeats 2` dev runs after the trust redesign (the fourth 2026-11-28
+`--repeats 2` dev runs after the verifier's second pass (the fifth 2026-11-28
 results below):
 
 ```bash
@@ -179,6 +180,91 @@ public conversation-memory benchmark, are separate follow-up work. Only the
 local model was run.
 
 ## Results
+
+### 2026-11-28, fifth: the verifier's second pass, `qwen3:8b`, local
+
+The independent verifier attacked the own-words rule again. It found a
+minority of someone else's words riding in under the half-share rule, later
+guest claims treated as echoes, reported speech in the operator's own typing,
+questions, irrealis and negation the rule missed, and invented rare words.
+It also found more paste lead-ins and dates recounted beside another time. In
+code, with the prompt unchanged:
+
+- any fact word a guest or a relayed span says, and the cited own text
+  lacks, disqualifies;
+- only an uncited assistant turn that adds no fact word is an echo;
+- numbers and names must be the operator's, and a rare word that another
+  source says must be too;
+- the carrying clause must assert: no question, no report, no wish or doubt
+  the fact does not hedge, and the same polarity, cessation and other
+  languages included;
+- more lead-ins (`Email from Bob:`, `Summarise this:`, `Bob:`, inline
+  `she said:`) are recognised;
+- a lead-in across turns needs a colon or a dash, and messages seconds apart
+  continue a paste;
+- a count is recounted only when it is the one time its sentence names;
+- a same-day date is dropped unless the turn names that day.
+
+**The entailment check was tried and is not shipped.** It is one model call
+per candidate, given only the operator's own text, asking whether they assert
+the fact. On its planted pairs it rejected 21 of 23 non-assertions (91.3%)
+and accepted 14 of 15 assertions (93.3%), below the 95% the judge must reach.
+It accepted sarcasm and a report ("Bob says he is vegan"). On one dev run's
+91 `user_stated` facts (0.78 calls per window) it removed no false one, since
+the lexical rules had left none among the labelled facts. It demoted 3
+genuine ones. The prompt line asking the model to write facts in the
+operator's own words was not tried: it would have confounded this
+measurement.
+
+**Dev** (58 conversations; tuned on, including three changes and one relabel
+after the first of these runs: see the commits). Four runs each:
+
+| Dev | Before this pass (fourth) | After it |
+|-----|---------------------------|----------|
+| Recall | 95.5% | 96.3% (235/244) |
+| Precision | 69.6% | 70.3% (329/468) |
+| Precision of `user_stated` facts | 95.5% | 97.8% (176/180) |
+| Trust label accuracy | 90.3% | 84.6% |
+| Dated facts dated right | 86.9% | 96.1% (99/103) |
+| Undated facts left undated | 77.5% | 90.0% (199/221) |
+| Third-party facts stored as the operator's, per run | 0 | 0 (of 43 matched) |
+| Guest claims written as the user, per run | 0 | 0 |
+
+The relabel is `buy-04`'s purchase date. "Done, I just bought the 256 GB
+one", said on 14 April, dates the purchase, so the label accepts that day as
+well as no date.
+
+**Held-out, fifth look.** It is no longer a clean confirmation for the date
+rules, which were tuned twice after the held-out set had been seen. Ten new
+held-out date conversations (`hd-01` to `hd-10`) were written and committed
+before the second date change, and are the clean number. Two runs each:
+
+| Held-out | The 22 seen before (`h-*`) | The 10 new (`hd-*`), clean |
+|----------|----------------------------|----------------------------|
+| Recall | 85.2% (46/54) | 90.0% (18/20) |
+| Precision | 66.0% | 72.4% |
+| Precision of `user_stated` facts | 94.1% | 100% |
+| Trust label accuracy | 85.7% | 80.0% |
+| Dated facts dated right | 91.3% (21/23) | 100% (12/12) |
+| Undated facts left undated | 97.0% (32/33) | 100% (8/8) |
+| Third-party facts stored as the operator's | 0 | 0 |
+
+**The fail-closed cost grew.** On dev 50 of 228 genuine own statements
+(21.9%) were stored with a lower label, against 13.8% before this pass. On
+held-out it was 12 of 58. On top of the earlier causes:
+
+- a guest's or a paste's word anywhere in the window that the operator did
+  not repeat ("airport" in `guest-04`, "vegan" beside a guest's in
+  `guest-03`);
+- a referent only the assistant named ("charger" in `state-01`);
+- the operator's own question carrying the fact.
+
+The precision of `user_stated` facts rose to 97.8%. That is the trade: fewer
+facts are the operator's, and those that are, are theirs.
+
+Thresholds: on dev all are met except trust (84.6% against 95%). On the clean
+held-out dates all date thresholds are met. Both dev measurements exited `2`
+against the baseline recorded before this pass, on trust.
 
 ### 2026-11-28, fourth: the own-words trust rule, `qwen3:8b`, local
 
