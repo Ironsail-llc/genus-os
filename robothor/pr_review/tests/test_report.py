@@ -650,3 +650,12 @@ async def test_a_listed_only_reviewer_reports_its_spaces_and_no_discovery_alert(
         (_D1, "listed", "2026-10-13T11:55:00.000000Z"),
     ]
     assert report["alerts"] == []
+
+
+async def test_chat_coverage_names_the_space_a_tick_ran_out_of_time_before():
+    store = MemoryStore()
+    await _discovery(store, NOW - timedelta(minutes=5))
+    cfg = ReviewerConfig(repos=(REPO,), chat_space=_LISTED, chat_all_spaces=True)
+    assert (await _report(store, cfg=cfg))["coverage"]["chat"]["deferred_from"] is None
+    await store.set_cursor(TENANT, "chat-spaces-next", _D2)
+    assert (await _report(store, cfg=cfg))["coverage"]["chat"]["deferred_from"] == _D2
