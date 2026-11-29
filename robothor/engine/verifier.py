@@ -8,7 +8,6 @@ the agent gets one retry with feedback injected.
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -21,6 +20,7 @@ if TYPE_CHECKING:
 # resolve the provider key from the environment, which on 2026-08-27 meant
 # this path kept hammering a credential the pool had already retired and
 # could not rotate to a spare. No-op for unpooled providers.
+from robothor.engine.json_utils import parse_llm_json
 from robothor.engine.llm_client import short_answer_kwargs
 from robothor.engine.pooled_completion import acompletion as pooled_acompletion
 from robothor.engine.sanitize import sanitize_log
@@ -102,7 +102,7 @@ async def verify_output(
             if not content:
                 continue
 
-            data = json.loads(content)
+            data = parse_llm_json(content)
             return VerificationResult(
                 passed=bool(data.get("passed", True)),
                 confidence=float(data.get("confidence", 0.5)),

@@ -25,6 +25,7 @@ from typing import Any
 # resolve the provider key from the environment, which on 2026-08-27 meant
 # this path kept hammering a credential the pool had already retired and
 # could not rotate to a spare. No-op for unpooled providers.
+from robothor.engine.json_utils import parse_llm_json
 from robothor.engine.llm_attempts import (
     REASONING_ONLY_NUDGE,
     describe_completion,
@@ -404,7 +405,7 @@ async def extract_facts(
         if not raw:
             return []
 
-        parsed = json.loads(raw)
+        parsed = parse_llm_json(raw)
         raw_facts = parsed.get("facts", [])
 
         seen: set[str] = set()

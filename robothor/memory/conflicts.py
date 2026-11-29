@@ -21,6 +21,7 @@ from psycopg2.extras import RealDictCursor
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
+from robothor.engine.json_utils import parse_llm_json
 from robothor.llm import ollama as llm_client
 from robothor.memory import generation
 from robothor.memory.bitemporal import (
@@ -178,7 +179,7 @@ async def classify_relationship(new_fact: str, existing_fact: str) -> dict[str, 
             format=CLASSIFICATION_SCHEMA,
         )
 
-        parsed = json.loads(raw.strip())
+        parsed = parse_llm_json(raw)
         classification = parsed.get("classification", "new").lower().strip()
         if classification not in ("new", "duplicate", "update", "contradiction"):
             classification = "new"

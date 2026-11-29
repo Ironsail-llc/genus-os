@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from robothor.engine.json_utils import parse_llm_json
 from robothor.engine.task_registry import get_task_registry
 
 if TYPE_CHECKING:
@@ -557,7 +558,7 @@ class HookRegistry:
 
             if run.output_text:
                 try:
-                    data = json.loads(run.output_text)
+                    data = parse_llm_json(run.output_text)
                     action = HookAction(data.get("action", "allow"))
                     return HookResult(
                         action=action,

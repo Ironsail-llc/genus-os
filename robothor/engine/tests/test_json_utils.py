@@ -124,7 +124,7 @@ class TestWiredLlmCallersAcceptFencedAndThinkOutput:
             result = await generate_plan(
                 message="Check inbox",
                 tools=["list_messages"],
-                models=["test/model"],
+                model="test/model",
             )
         assert result.success is True
         assert result.difficulty == "simple"
@@ -133,8 +133,10 @@ class TestWiredLlmCallersAcceptFencedAndThinkOutput:
     @pytest.mark.asyncio
     async def test_planner_replan_handles_fences(self):
         from robothor.engine.planner import PlanResult, replan
+        from robothor.engine.scratchpad import Scratchpad
 
         original = PlanResult(success=True, difficulty="moderate", estimated_steps=3)
+        scratchpad = Scratchpad()
         fenced = (
             "Updated plan:\n```json\n"
             '{"difficulty": "moderate", "estimated_steps": 1, "plan": [{"step": 1, "action": "Retry"}], "risks": [], "success_criteria": "Recovered"}\n'
@@ -146,10 +148,8 @@ class TestWiredLlmCallersAcceptFencedAndThinkOutput:
         ):
             result = await replan(
                 original_plan=original,
-                completed_steps=[],
-                failure_reason="timeout",
-                tools=["list_messages"],
-                models=["test/model"],
+                scratchpad=scratchpad,
+                model="test/model",
             )
         assert result.success is True
         assert result.success_criteria == "Recovered"
@@ -183,7 +183,7 @@ class TestWiredLlmCallersAcceptFencedAndThinkOutput:
 
         fenced = (
             "```json\n"
-            '{"facts": [{"fact": "Alice approved budget", "category": "decision", "entities": ["Alice"]}]}\n'
+            '{"facts": [{"text": "Alice approved budget", "category": "decision", "priority": 5}]}\n'
             "```"
         )
         with patch(
@@ -195,7 +195,7 @@ class TestWiredLlmCallersAcceptFencedAndThinkOutput:
                 model="test/model",
             )
         assert len(facts) == 1
-        assert facts[0].fact == "Alice approved budget"
+        assert facts[0].text == "Alice approved budget"
 
     @pytest.mark.asyncio
     async def test_hook_registry_agent_hook_handles_fenced_json(self):
