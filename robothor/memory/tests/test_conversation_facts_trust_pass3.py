@@ -328,6 +328,10 @@ def test_an_own_note_is_not_taken_for_a_speaker(text: str, f: str) -> None:
         ("Is warfarin safe daily? I take vitamins.", "The user takes warfarin daily."),
         ("Do I take warfarin daily? I take vitamins daily.", "The user takes warfarin daily."),
         ("Not sure I have diabetes.", "The user has diabetes."),
+        ("My doctor suspects I have diabetes.", "The user has diabetes."),
+        ("Bob keeps saying I'm lazy and broke.", "The user is lazy and broke."),
+        ("People assume I'm vegan.", "The user is vegan."),
+        ("They say I have diabetes.", "The user has diabetes."),
     ],
 )
 def test_what_the_operator_does_not_assert_is_not_theirs(text: str, f: str) -> None:
