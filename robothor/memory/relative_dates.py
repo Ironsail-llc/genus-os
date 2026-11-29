@@ -179,10 +179,15 @@ def _resolve(kind: str, match: re.Match[str], day: date, text: str) -> date | No
     return day - timedelta(days=back)
 
 
-@functools.lru_cache(maxsize=256)
 def _matches(text: str, at: datetime) -> tuple[tuple[int, int, date, str], ...]:
     """``(start, end, day, kind)`` of every expression in ``text`` that names a day."""
-    day = at.date()
+    return _matches_on(text, at.date())
+
+
+@functools.lru_cache(maxsize=256)
+def _matches_on(text: str, day: date) -> tuple[tuple[int, int, date, str], ...]:
+    """:func:`_matches` counted from a local day. Cached on the day, not the
+    moment: one instant in two zones is equal as a key and two different days."""
     rest = _QUOTED.sub(lambda m: " " * len(m.group(0)), text)
     out: list[tuple[int, int, date, str]] = []
     for pattern, kind in _PATTERNS:

@@ -1790,28 +1790,6 @@ def _dated(
     return model_time, False
 
 
-#: Anything that may date something, or place it on the day it was said: a
-#: month (``May`` only beside a number or after a word like "in" or "last",
-#: since "I may go" dates nothing), a weekday or its short form, a relative day
-#: or night, a time of day, a span, a season, a holiday or occasion, a written
-#: date or year. Wide on purpose: a cue here keeps the model's date, and
-#: keeping is the safe side (see :func:`_undated`).
-_DATE_WORDS = re.compile(
-    r"\b(january|february|march|april|june|july|august|september|october|november|december"
-    r"|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
-    r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
-    r"|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|weekend|weekday|weeknight"
-    r"|yesterday|today|tonight|tomorrow|night|morning|afternoon|evening|noon|midnight"
-    r"|hour|hours|minute|minutes|just|later|earlier|soon|shortly|o'?clock"
-    r"|ago|week|weeks|month|months|year|years|quarter|fortnight"
-    r"|spring|summer|autumn|fall|winter"
-    r"|christmas|easter|thanksgiving|halloween|hanukkah|diwali|ramadan|eid|holiday|holidays"
-    r"|new\s+year|birthday|anniversary|wedding|graduation)\b"
-    r"|\b(in|last|next|this|since|until|till|by|early|late|mid|of|on)\s+may\b"
-    r"|\bmay\s+\d|\d(st|nd|rd|th)?\s+(of\s+)?may\b|\b\d{1,2}(:\d{2})?\s*(am|pm)\b|\bat\s+\d"
-    r"|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}(st|nd|rd|th)\b|\b\d{1,2}/\d{1,2}\b|\b(19|20)\d{2}\b",
-    re.IGNORECASE,
-)
 #: Common function words of other languages written in Latin letters: a turn
 #: with one of them, or with any letter outside ASCII, is not read as English.
 _NOT_ENGLISH = frozenset(
