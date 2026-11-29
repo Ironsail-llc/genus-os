@@ -50,8 +50,9 @@ change. It is a selection of its own, independent of
 account can read: a repository it cannot read is not watched, and starts
 being watched once access is granted. Each run makes one GitHub search per
 organisation (a GraphQL query of about one point per page of 100 open pull
-requests, at most 10 pages; more than that fails the search rather than
-reading part of it). A listed repository in a watched organisation is covered
+requests, at most 10 pages, which is all GitHub serves; an organisation with
+more than 1,000 open pull requests is watched through its 1,000 most recently
+updated). A listed repository in a watched organisation is covered
 by that search and keeps its configured casing and ticket prefix.
 `ROBOTHOR_PR_REVIEW_EXCLUDE_REPOS` keeps a repository out of organisation
 watching and out of the Chat owner rule; a repository in

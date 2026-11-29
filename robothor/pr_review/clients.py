@@ -21,7 +21,9 @@ from urllib.parse import quote
 
 __all__ = ["ORG_SEARCH_MAX_PAGES", "ChatClient", "GitHubClient", "GitHubPort", "GwsChat"]
 
-#: Pages of 100 the organisation search follows; more raises, never truncates.
+#: Pages of 100 the organisation search follows: GitHub serves a search's
+#: first 1,000 results. Sorted by update time, those are the most recently
+#: active pull requests.
 ORG_SEARCH_MAX_PAGES = 10
 _ORG_SEARCH_QUERY = """
 query($q: String!, $after: String) {
@@ -105,8 +107,10 @@ class GitHubClient:
         """Every open pull request (drafts included) in the organisation's
         non-archived repositories the token can read, newest update first,
         each in the REST shape :meth:`list_open_prs` returns (only the fields
-        the intake reads). Raises on a GraphQL error or an incomplete result:
-        more than :data:`ORG_SEARCH_MAX_PAGES` pages, or a missing node."""
+        the intake reads). Past :data:`ORG_SEARCH_MAX_PAGES` pages the most
+        recently updated are returned: a caller must not read a pull request's
+        absence as closure. A node the token cannot read is skipped. Raises on
+        a GraphQL error or a missing result."""
         query = f"org:{org} is:pr is:open archived:false sort:updated-desc"
         out: list[dict[str, Any]] = []
         after: str | None = None
@@ -118,18 +122,16 @@ class GitHubClient:
                 search = data.get("search")
                 if not isinstance(search, dict):
                     raise GitHubError(f"org search for {org} incomplete: no search result")
-                for node in search.get("nodes") or []:
-                    if not isinstance(node, dict):
-                        raise GitHubError(f"org search for {org} incomplete: a missing node")
-                    if node.get("number"):
-                        out.append(_rest_pr(node))
+                out.extend(
+                    _rest_pr(node)
+                    for node in search.get("nodes") or []
+                    if isinstance(node, dict) and node.get("number")
+                )
                 page = search.get("pageInfo") or {}
                 after = str(page.get("endCursor") or "") if page.get("hasNextPage") else None
                 if not after:
-                    return out
-        raise GitHubError(
-            f"org search for {org} incomplete: more than {ORG_SEARCH_MAX_PAGES} pages"
-        )
+                    break
+        return out
 
     async def review_requested(self, login: str) -> list[tuple[str, int]]:
         # user-review-requested: requests naming this login directly.
