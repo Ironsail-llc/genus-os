@@ -291,11 +291,12 @@ _FIRST_PERSON = re.compile(
 #: A short line naming where the next lines come from, with no colon:
 #: "Bob wrote", "Email from Bob", "Bob's email".
 _BARE_LEAD = re.compile(
-    r"^[ \t]*(\w+[ \t]+(wrote|said|sent|texted|replied)|"
+    r"^[ \t]*((\w+[ \t]+){1,3}(just[ \t]+)?(wrote|said|says|sent|texted|emailed|replied)"
+    r"|("
     + _MESSAGE_WORD
-    + r"[ \t]+from[ \t]+[^\n]{1,40}|\w+'s[ \t]+"
+    + r"[ \t]+)?from[ \t]+[^\n]{1,40}|\w+'s[ \t]+"
     + _MESSAGE_WORD
-    + r")[ \t]*$",
+    + r"|check[ \t]+out[ \t]+this[ \t]+\w+)[ \t]*$",
     re.IGNORECASE,
 )
 #: Labels people write before their own words.
@@ -452,7 +453,9 @@ def _lead_in_end(
             and name.split()[0] not in _OWN_LABELS
         ):
             return label.end()
-    if _BARE_LEAD.match(probe) and next_line.strip():
+    # "Like I said" on its own line is the owner going on in their own words.
+    own_voice_line = re.search(r"\b(i|we)\b", probe, re.IGNORECASE) is not None
+    if _BARE_LEAD.match(probe) and next_line.strip() and not own_voice_line:
         return len(line.rstrip("\r\n"))
     phrase = _LEAD_PHRASE.search(probe)
     if phrase is None:
