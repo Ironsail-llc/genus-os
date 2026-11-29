@@ -106,3 +106,45 @@ def test_all_spaces_and_the_exclude_list_are_read_from_settings(monkeypatch):
         monkeypatch.delenv("ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES")
         monkeypatch.delenv("ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES")
         reset_settings()
+
+
+def test_watched_orgs_alone_turn_the_reviewer_on():
+    from robothor.pr_review.config import ReviewerConfig
+    from robothor.settings.model import PrReviewSettings
+
+    default = ReviewerConfig()
+    assert default.watch_orgs == () and default.exclude_repos == ()
+    assert PrReviewSettings().watch_orgs == "" and PrReviewSettings().exclude_repos == ""
+    assert default.configured is False
+    assert not default.lists_owner("acme/widgets")
+    cfg = ReviewerConfig(watch_orgs=("acme",))
+    assert cfg.configured is True
+    assert cfg.lists_owner("Acme/brand-new")
+    assert not cfg.lists_owner("globex/tools")
+
+
+def test_exclude_repos_matches_regardless_of_case():
+    from robothor.pr_review.config import ReviewerConfig
+
+    cfg = ReviewerConfig(exclude_repos=("acme/secret",))
+    assert cfg.excludes_repo("Acme/Secret")
+    assert not cfg.excludes_repo("acme/widgets")
+    assert not ReviewerConfig().excludes_repo("acme/secret")
+
+
+def test_watched_orgs_and_excluded_repos_are_read_from_settings(monkeypatch):
+    from robothor.pr_review.config import load_config
+    from robothor.settings import reset_settings
+
+    monkeypatch.setenv("ROBOTHOR_PR_REVIEW_WATCH_ORGS", "Acme, globex")
+    monkeypatch.setenv("ROBOTHOR_PR_REVIEW_EXCLUDE_REPOS", "Acme/Secret, globex/old")
+    reset_settings()
+    try:
+        cfg = load_config()
+        assert cfg.watch_orgs == ("acme", "globex")
+        assert cfg.exclude_repos == ("acme/secret", "globex/old")
+        assert cfg.repos == () and cfg.watch_repos is False
+    finally:
+        monkeypatch.delenv("ROBOTHOR_PR_REVIEW_WATCH_ORGS")
+        monkeypatch.delenv("ROBOTHOR_PR_REVIEW_EXCLUDE_REPOS")
+        reset_settings()

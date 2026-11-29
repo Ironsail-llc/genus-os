@@ -114,3 +114,124 @@ async def test_list_spaces_raises_on_an_error_payload(monkeypatch):
     monkeypatch.setattr(GwsChat, "_run", fake_run)
     with pytest.raises(RuntimeError, match="permission denied"):
         await GwsChat().list_spaces()
+
+
+# ── The organisation search ─────────────────────────────────────────────
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self._payload = payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict[str, Any]:
+        return self._payload
+
+
+class _FakeHttp:
+    """Stands in for ``github_api._client``: answers each GraphQL POST with the
+    next page and records the request bodies."""
+
+    def __init__(self, pages: list[dict[str, Any]]) -> None:
+        self.pages = pages
+        self.bodies: list[dict[str, Any]] = []
+
+    def __call__(self, timeout: float = 30.0) -> _FakeHttp:
+        return self
+
+    async def __aenter__(self) -> _FakeHttp:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> _FakeResponse:
+        assert url.endswith("/graphql")
+        self.bodies.append(json)
+        return _FakeResponse(self.pages[len(self.bodies) - 1])
+
+
+def _node(number: int, repo: str, head: str, *, draft: bool = False) -> dict[str, Any]:
+    return {
+        "number": number,
+        "state": "OPEN",
+        "isDraft": draft,
+        "title": f"Change {number}",
+        "url": f"https://github.com/{repo}/pull/{number}",
+        "createdAt": "2026-10-01T09:00:00Z",
+        "headRefOid": head,
+        "author": {"login": "alice"},
+        "repository": {"nameWithOwner": repo},
+    }
+
+
+def _page(nodes: list[Any], end: str | None) -> dict[str, Any]:
+    return {
+        "data": {
+            "search": {
+                "issueCount": 3,
+                "pageInfo": {"hasNextPage": end is not None, "endCursor": end},
+                "nodes": nodes,
+            }
+        }
+    }
+
+
+async def test_org_search_lists_open_prs_across_pages_in_the_rest_shape(monkeypatch):
+    client = GitHubClient(token="test-token")
+    http = _FakeHttp(
+        [
+            _page([_node(7, "acme/widgets", "1" * 40), _node(3, "acme/gadgets", "2" * 40)], "c1"),
+            _page([_node(9, "acme/widgets", "3" * 40, draft=True)], None),
+        ]
+    )
+    monkeypatch.setattr(client._api, "_client", http)
+    prs = await client.list_org_open_prs("acme")
+    assert len(http.bodies) == 2
+    terms = http.bodies[0]["variables"]["q"].split()
+    assert {"org:acme", "is:pr", "is:open", "archived:false"} <= set(terms)
+    assert "search(" in http.bodies[0]["query"] and "ISSUE" in http.bodies[0]["query"]
+    assert http.bodies[0]["variables"].get("after") is None
+    assert http.bodies[1]["variables"]["after"] == "c1"
+    assert [(p["base"]["repo"]["full_name"], p["number"]) for p in prs] == [
+        ("acme/widgets", 7),
+        ("acme/gadgets", 3),
+        ("acme/widgets", 9),
+    ]
+    first, _, draft = prs
+    assert first["head"]["sha"] == "1" * 40
+    assert first["state"] == "open" and first["draft"] is False
+    assert first["user"]["login"] == "alice"
+    assert first["html_url"] == "https://github.com/acme/widgets/pull/7"
+    assert first["created_at"] == "2026-10-01T09:00:00Z"
+    assert first["title"] == "Change 7"
+    assert draft["draft"] is True
+
+
+async def test_org_search_raises_on_graphql_errors(monkeypatch):
+    import pytest
+
+    client = GitHubClient(token="test-token")
+    http = _FakeHttp([{"errors": [{"message": "rate limited"}], "data": None}])
+    monkeypatch.setattr(client._api, "_client", http)
+    with pytest.raises(Exception, match="rate limited"):
+        await client.list_org_open_prs("acme")
+
+
+async def test_org_search_raises_rather_than_return_a_truncated_list(monkeypatch):
+    """More pages than it follows, or a page with a missing node, is never
+    handed back as if it were every open pull request."""
+    import pytest
+
+    client = GitHubClient(token="test-token")
+    many = _FakeHttp([_page([_node(n, "acme/widgets", "1" * 40)], f"c{n}") for n in range(20)])
+    monkeypatch.setattr(client._api, "_client", many)
+    with pytest.raises(Exception, match="incomplete"):
+        await client.list_org_open_prs("acme")
+    assert len(many.bodies) == 10
+    holed = _FakeHttp([_page([_node(1, "acme/widgets", "1" * 40), None], None)])
+    monkeypatch.setattr(client._api, "_client", holed)
+    with pytest.raises(Exception, match="incomplete"):
+        await client.list_org_open_prs("acme")

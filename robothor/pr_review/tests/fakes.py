@@ -18,6 +18,7 @@ def make_pr(
     state: str = "open",
     author: str = "alice",
     labels: tuple[str, ...] = (),
+    created_at: str = "2026-01-01T00:00:00Z",
 ) -> dict[str, Any]:
     return {
         "number": number,
@@ -30,6 +31,7 @@ def make_pr(
         "head": {"sha": head, "ref": "feature"},
         "base": {"sha": "0" * 40, "ref": "main", "repo": {"full_name": repo}},
         "html_url": f"https://github.com/{repo}/pull/{number}",
+        "created_at": created_at,
     }
 
 
@@ -43,6 +45,12 @@ class FakeGitHub:
         self.fail_list: set[str] = set()
         self.thread_comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.reviews: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        #: Every repository ``list_open_prs`` was asked for, in call order.
+        self.listed: list[str] = []
+        #: Every organisation ``list_org_open_prs`` was asked for, in call order.
+        self.org_calls: list[str] = []
+        #: Organisations whose search raises.
+        self.fail_orgs: set[str] = set()
 
     def add(self, pr: dict[str, Any], repo: str = REPO, files: list | None = None) -> None:
         self.prs[(repo, pr["number"])] = pr
@@ -51,9 +59,21 @@ class FakeGitHub:
         ]
 
     async def list_open_prs(self, repo: str) -> list[dict[str, Any]]:
+        self.listed.append(repo)
         if repo in self.fail_list:
             raise RuntimeError("boom")
         return [p for (r, _), p in self.prs.items() if r == repo and p["state"] == "open"]
+
+    async def list_org_open_prs(self, org: str) -> list[dict[str, Any]]:
+        """Every open pull request (drafts too) in the organisation's repositories."""
+        self.org_calls.append(org)
+        if org in self.fail_orgs:
+            raise RuntimeError("org search failed: boom")
+        return [
+            p
+            for (r, _), p in self.prs.items()
+            if r.split("/", 1)[0].lower() == org.lower() and p["state"] == "open"
+        ]
 
     async def review_requested(self, login: str) -> list[tuple[str, int]]:
         return list(self.requested)

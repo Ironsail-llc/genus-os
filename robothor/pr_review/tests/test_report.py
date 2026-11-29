@@ -650,3 +650,81 @@ async def test_a_listed_only_reviewer_reports_its_spaces_and_no_discovery_alert(
         (_D1, "listed", "2026-10-13T11:55:00.000000Z"),
     ]
     assert report["alerts"] == []
+
+
+# ── Repository coverage ─────────────────────────────────────────────────
+
+
+async def _org_cursor(store, org: str, polled_at: datetime, repos: list[str]) -> None:
+    import json
+
+    await store.set_cursor(
+        TENANT,
+        f"github:org:{org}",
+        json.dumps(
+            {
+                "since": (NOW - timedelta(days=2)).isoformat(),
+                "polled_at": polled_at.isoformat(),
+                "repos": repos,
+                "open_prs": 3,
+            }
+        ),
+    )
+
+
+async def _org_row(store, repo: str, n: int, **kw) -> None:
+    await store.save(
+        PrReviewRow(
+            tenant_id=TENANT,
+            repo=repo,
+            number=n,
+            url=f"https://github.com/{repo}/pull/{n}",
+            **kw,
+        )
+    )
+
+
+async def test_repo_coverage_shows_each_org_its_repos_and_the_baselined_count():
+    store = MemoryStore()
+    await _org_cursor(store, "acme", NOW - timedelta(minutes=2), ["acme/widgets", "acme/gadgets"])
+    await _org_row(store, "acme/widgets", 1, source="baseline", head_sha="1" * 40)
+    await _org_row(store, "acme/gadgets", 2, source="baseline", head_sha="2" * 40)
+    await _org_row(store, "acme/gadgets", 3, source="github")
+    await _org_row(store, "globex/tools", 4, source="baseline")
+    cfg = ReviewerConfig(
+        repos=("initech/tools",),
+        watch_repos=True,
+        watch_orgs=("acme",),
+        exclude_repos=("acme/secret",),
+    )
+    report = await _report(store, cfg=cfg)
+    repos = report["coverage"]["repos"]
+    assert repos["listed"] == ["initech/tools"]
+    assert repos["watch_repos"] is True
+    assert repos["excluded"] == ["acme/secret"]
+    [org] = repos["orgs"]
+    assert org["org"] == "acme"
+    assert org["since"] == (NOW - timedelta(days=2)).isoformat()
+    assert org["polled_at"] == (NOW - timedelta(minutes=2)).isoformat()
+    assert org["repos"] == ["acme/widgets", "acme/gadgets"]
+    assert org["open_prs"] == 3
+    assert org["baselined"] == 2
+    assert not [a for a in report["alerts"] if "acme" in a]
+
+
+async def test_an_org_not_polled_for_half_an_hour_or_never_is_an_alert():
+    store = MemoryStore()
+    await _org_cursor(store, "acme", NOW - timedelta(minutes=31), ["acme/widgets"])
+    cfg = ReviewerConfig(watch_orgs=("acme", "globex"))
+    report = await _report(store, cfg=cfg)
+    assert [a for a in report["alerts"] if "acme" in a]
+    assert [a for a in report["alerts"] if "globex" in a]
+    never = [o for o in report["coverage"]["repos"]["orgs"] if o["org"] == "globex"][0]
+    assert never["polled_at"] is None and never["repos"] == []
+
+
+async def test_without_watched_orgs_repo_coverage_lists_only_the_configured_repos():
+    report = await _report(MemoryStore())
+    repos = report["coverage"]["repos"]
+    assert repos["orgs"] == [] and repos["excluded"] == []
+    assert report["alerts"] == []
