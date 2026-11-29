@@ -528,13 +528,14 @@ async def _chat_coverage(
             alerts.append(
                 f"Chat space discovery has not refreshed for {_minutes(now - at):.0f} min"
             )
+    deferred = await store.get_cursor(tenant_id, CHAT_RESUME_SOURCE) if cfg.chat_all_spaces else ""
     return (
         {
             "mode": "all" if cfg.chat_all_spaces else "listed",
             "discovered_at": at.isoformat() if at else None,
             "excluded": list(cfg.chat_exclude_spaces),
             # The discovered space the last intake ran out of time before.
-            "deferred_from": await store.get_cursor(tenant_id, CHAT_RESUME_SOURCE) or None,
+            "deferred_from": deferred or None,
             "spaces": spaces,
         },
         alerts,
