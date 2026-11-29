@@ -591,6 +591,41 @@ conversation no longer matches, so a run that stopped is resumed by running
 it again. A conversation the indexer extended meanwhile is left for the next
 run (`changed_meanwhile`).
 
+#### Measured: does it pass the promotion rule?
+
+Yes, in all four configurations. The memory evaluation's synthetic world
+(seed 1, full size), 40 cases per stratum, a 1,000-token budget, judge
+`qwen3:8b`, turn windows against the segment leg they replace, paired per
+case (McNemar's exact test). Every retrieval of every run was reranked and
+none fell back to keyword-only. Better / worse in brackets.
+
+| Stratum | dev, `qwen3:32b` | dev, `qwen3:8b` | held-out, `qwen3:8b` | held-out, `qwen3:32b` |
+| --- | --- | --- | --- | --- |
+| all | 65.7 vs 54.8 (69 / 21) | 67.0 vs 58.0 (60 / 20) | 63.6 vs 55.0 (61 / 23) | 63.9 vs 54.3 (63 / 21) |
+| conversation buried | 92.5 vs 32.5 (25 / 1) | 90.0 vs 32.5 (24 / 1) | 77.5 vs 25.0 (23 / 2) | 85.0 vs 30.0 (25 / 3) |
+| conversation recall | 82.5 vs 57.5 (13 / 3) | 75.0 vs 70.0 (8 / 6) | 72.5 vs 65.0 (9 / 6) | 85.0 vs 55.0 (15 / 3) |
+| point in time | 52.5 vs 27.5 (15 / 5) | 47.5 vs 27.5 (12 / 4) | 35.0 vs 17.5 (10 / 3) | 62.5 vs 32.5 (13 / 1) |
+| raw detail | 95.0 vs 90.0 (4 / 2) | 100 vs 90.0 (4 / 0) | 100 vs 92.5 (3 / 0) | 92.5 vs 92.5 (3 / 3) |
+| cross-tenant | 75.0 vs 77.5 (2 / 3) | 72.5 vs 70.0 (2 / 1) | 67.5 vs 72.5 (2 / 4, p = 0.69) | 70.0 vs 72.5 (2 / 3) |
+| long tenure | 30.0 vs 37.5 (3 / 6, p = 0.51) | 60.0 vs 55.0 (4 / 2) | 65.0 vs 62.5 (5 / 4) | 32.5 vs 42.5 (1 / 5, p = 0.22) |
+| other strata | none worse by more than one case | none worse by more than one case | none worse by more than one case | none worse by more than one case |
+| **verdict** | passes | passes | passes | passes |
+
+Before two rules were added, the rule blocked in two configurations: the
+cross-tenant stratum lost 0 / 6 (p = 0.031) on dev with `qwen3:32b` and 0 / 4
+(p = 0.125) on held-out with `qwen3:8b`, and long tenure lost 2 / 7 (p = 0.18)
+on the latter. Dated windows brought the user's own replaced statements into
+the context beside the fact that replaced them, and the answer took the old
+value; that is why such a row now leaves the context of its successor
+(above). In long tenure, a framed restatement of a fact still current
+("For the record: since 2019 …") replaced the fact as a dated row, and the
+larger model then read the value as stale; that is why only a newer value,
+not wording, now displaces a fact (Retrieval, step 4). The rest of long
+tenure is not one mechanism: windows fit more people of similar names in the
+same budget, and replaying the same contexts flips about a third of its
+answers. Long tenure with `qwen3:32b` on held-out (1 / 5, p = 0.22) is the
+closest any stratum comes to the rule's threshold.
+
 ## Symbolic short-term memory (RIP 13)
 
 Long tool-heavy runs blow the context budget. Beyond the existing offload
