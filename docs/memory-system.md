@@ -551,6 +551,23 @@ conversation (`conversation_seq` one apart) are joined into one row in the
 better one's place (`merge_neighbours`): the text of each, their overlap
 once, `window_ids` naming both.
 
+**A restated old value leaves the context of the fact that replaced it.** A
+user's own words are dated and precise ("Since 2019, Alice has lived in
+Orsby"), so when the value changed later, the old statement read as current
+beside the fact that replaced it and the answer took the old value. At the
+end of `search_facts`, recall walks back from the facts it returns along
+`superseded_by` to the facts they replaced (up to
+`SUPERSEDED_WALK_DEPTH`, 8, steps; the caller's tenant only; migration 186
+indexes the column), and marks a conversation row that restates one with
+`restates_superseded`, the ids of the current facts (`mark_restatements`:
+the row holds at least `RESTATES_FACT_SHARE`, 75%, of the old fact's words,
+and those are at least `RESTATES_ROW_SHARE`, half, of its own, so a long
+window that says other things too is never marked). `recall.pack_rows`
+leaves a marked row out of a context that holds one of those facts and
+packs again, so its room goes to the next row; the eval builds its context
+the same way. Without the successor in the context, the row stays: it is
+then the only evidence there is.
+
 **Upgrading.** Indexing writes windows only from a conversation's last
 segment on, so conversations indexed before windows existed need the
 backfill; until it has run, their earlier exchanges are not recalled.
