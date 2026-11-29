@@ -220,9 +220,33 @@ def test_a_guest_fact_that_still_names_the_user_is_dropped() -> None:
     assert facts == []
 
 
-def test_an_unnamed_guests_fact_written_as_the_users_is_dropped() -> None:
+def test_an_unnamed_guests_fact_is_kept_about_another_person() -> None:
+    """A turn with no recorded sender (a group chat, someone else in the
+    operator's chat) still yields its fact: external, and not about the user."""
     window = [_user("Hi."), _guest("I'm vegan.", None)]
-    assert _parse(window, _fact("The user is vegan.", [2])) == []
+    (fact,) = _parse(window, _fact("The user is vegan.", [2]))
+    assert fact["fact_text"] == "Another person in the chat is vegan."
+    assert fact["speaker_role"] == "external"
+    assert fact["about_user"] is False
+
+
+def test_an_unnamed_guests_possessive_fact_is_kept_about_another_person() -> None:
+    window = [_user("Hi."), _guest("My sister lives in Lakeside.", None)]
+    (fact,) = _parse(window, _fact("The user's sister lives in Lakeside.", [2]))
+    assert fact["fact_text"] == "Another person in the chat's sister lives in Lakeside."
+    assert fact["speaker_role"] == "external"
+
+
+def test_two_guests_fact_written_as_the_users_is_kept_about_another_person() -> None:
+    window = [_user("Hi."), _guest("I'm vegan.", "Bob"), _guest("Me too.", "Dana")]
+    (fact,) = _parse(window, _fact("The user is vegan.", [2, 3]))
+    assert fact["fact_text"] == "Another person in the chat is vegan."
+    assert fact["speaker_role"] == "external"
+
+
+def test_an_unnamed_guest_fact_that_still_names_the_user_is_dropped() -> None:
+    window = [_user("Hi."), _guest("I'm Alice's colleague.", None)]
+    assert _parse(window, _fact("The user is the user's colleague.", [2])) == []
 
 
 def test_the_owners_fact_beside_a_guests_turn_is_left_alone() -> None:
