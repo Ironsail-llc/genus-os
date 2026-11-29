@@ -82,11 +82,12 @@ never read, and `ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES` keeps a space out of
 discovery (a space listed explicitly is still read). The account's spaces are
 listed at most every 10 minutes and the list is cached; if listing fails the
 cached list is used and the failure is in the intake's `errors`. A space the
-account has just joined, or rejoined, is read back
-`ROBOTHOR_PR_REVIEW_CHAT_LOOKBACK_MINUTES` on its first poll. Listed spaces
+account has just joined, or rejoined, or that was just taken off the exclude
+list, is read back `ROBOTHOR_PR_REVIEW_CHAT_LOOKBACK_MINUTES` on its first
+poll. Listed spaces
 keep their cursors and are always polled first; discovered spaces share a
-90-second budget per run, and any left over (`chat_spaces_deferred` in the
-result) are polled first on the next run. A pull request already answered in
+90-second budget per run (at least one is always polled), and any left over
+(`chat_spaces_deferred` in the result) are polled first on the next run. A pull request already answered in
 one space's thread stays there: a link to it posted in a discovered space is
 recorded and otherwise ignored, while one posted in a listed space moves the
 conversation, as before.
@@ -615,7 +616,8 @@ coding jobs in flight:
   `all`), when the account's spaces were last listed (`discovered_at`), the
   `excluded` spaces, and each watched space's `name`, `display_name`,
   `origin` (`listed` or `discovered`) and `last_message_at` (how far its
-  cursor has read). With all spaces on, a space list not refreshed for 30
+  cursor has read), plus `deferred_from`, the discovered space the last run
+  ran out of time before, if any. With all spaces on, a space list not refreshed for 30
   minutes is an alert: newly joined spaces are not being picked up;
 - **coverage.repos** — which repositories are watched: the `listed`
   repositories, whether they are watched (`watch_repos`), the `excluded`

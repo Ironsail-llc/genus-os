@@ -329,3 +329,34 @@ async def test_the_discovery_cache_records_names_and_display_names(env):
     cache = json.loads(await env["store"].get_cursor(TENANT, "chat-spaces"))
     assert cache["spaces"] == [{"name": D1, "displayName": "Team reviews"}]
     assert datetime.fromisoformat(cache["at"]) == NOW
+
+
+# ── Review findings: exclusion and the budget ───────────────────────────
+
+
+async def test_a_space_taken_off_the_exclude_list_starts_at_the_lookback(env):
+    env["chat"].join(D1)
+    await _run(env, _all(), now=NOW)
+    await env["store"].set_cursor(TENANT, f"chat:{D1}", "2026-10-01T00:00:00.000000Z")
+    await _run(env, _all(chat_exclude_spaces=(D1,)), now=NOW + timedelta(minutes=11))
+    later = NOW + timedelta(minutes=22)
+    start = len(env["chat"].polled)
+    await _run(env, _all(), now=later)
+    assert dict(env["chat"].polled[start:])[D1] == _fmt(later - timedelta(minutes=60))
+
+
+async def test_slow_listed_spaces_never_starve_the_discovered_ones(env):
+    cfg = _cfg(chat_space=LISTED, chat_all_spaces=True)
+    for space in (D1, D2):
+        env["chat"].join(space)
+    chat = env["chat"]
+
+    def clock() -> float:
+        return 100.0 * len(chat.polled)  # the listed space alone spends the budget
+
+    summary = await _run(env, cfg, clock=clock)
+    assert _polled_spaces(chat) == [LISTED, D1]
+    assert summary["chat_spaces_deferred"] == 1
+    start = len(chat.polled)
+    await _run(env, cfg, now=NOW + timedelta(minutes=1), clock=clock)
+    assert _polled_spaces(chat, start) == [LISTED, D2]
