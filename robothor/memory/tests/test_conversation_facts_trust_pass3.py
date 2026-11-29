@@ -276,7 +276,15 @@ INLINE_AND_NEWLINE = [
     "Their words:",
     "Verbatim:",
 ]
-NEWLINE_ONLY = ["Bob wrote", "Email from Bob", "Bob's email"]
+NEWLINE_ONLY = [
+    "Bob wrote",
+    "Email from Bob",
+    "Bob's email",
+    "From Bob",
+    "My wife just texted",
+    "Check out this review",
+    "the letter says",
+]
 
 
 @pytest.mark.parametrize(
