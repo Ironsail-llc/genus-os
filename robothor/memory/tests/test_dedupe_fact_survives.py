@@ -101,3 +101,33 @@ def test_two_facts_and_two_conversation_rows_keep_the_first_ranked() -> None:
 
     assert [r["id"] for r in _dedupe([a, b])] == [a["id"]]
     assert [r["id"] for r in _dedupe([c, d])] == [c["id"]]
+
+
+LIVED = "Since March 2019, Alice Varley has lived in Orsby."
+
+
+def test_a_newer_window_that_only_frames_the_fact_gives_way_to_it() -> None:
+    """Saying more means a value the fact lacks, not a lead-in and an acknowledgement:
+    a restatement told again later must not replace the fact with a dated copy."""
+    fact = _fact(1, LIVED, at=OLD)
+    for framed in (
+        f"User: For the record: {LIVED}\nAssistant: Thanks, got it.",
+        f"User: Confirmed, please remember this: {LIVED}\nAssistant: Saved as confirmed.",
+        f"User: FYI: {LIVED}\nAssistant: Understood, I have noted it.",
+    ):
+        window = _conv(1, framed, at=NEW)
+        for order in ([fact, window], [window, fact]):
+            assert [r["id"] for r in _dedupe(order)] == [fact["id"]], framed
+
+
+def test_a_newer_window_that_adds_a_name_survives_the_older_fact() -> None:
+    fact = _fact(1, "Alice Varley's manager is Bob Penmere.", at=OLD)
+    update = _conv(
+        1,
+        "User: Heads up: Alice Varley's manager is Bob Penmere no longer, "
+        "she reports to Carol Yarrow now.\nAssistant: Noted.",
+        at=NEW,
+    )
+
+    for order in ([fact, update], [update, fact]):
+        assert [r["id"] for r in _dedupe(order)] == [update["id"]]
