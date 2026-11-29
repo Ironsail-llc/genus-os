@@ -181,6 +181,104 @@ local model was run.
 
 ## Results
 
+### 2026-11-28, sixth: the verifier's third pass, `qwen3:8b`, local
+
+The verifier's third pass found facts still reaching `user_stated` through
+paraphrase: of a paste in the cited turn, of a guest's claim, of an
+assistant's word spelled another way ("diabetic" for "diabetes", "three"
+for "3", "rex" for "Rex"). It also found pastes continued past an assistant
+reply or a missing timestamp, reports covering the next sentence, lead-ins
+the scan missed, and own notes ("Diet: vegan") taken for speaker labels. In
+code, with the prompt unchanged:
+
+- a cited owner turn carrying any relayed span grants nothing;
+- near a guest's turn or a relayed span, every specific word must be in the
+  cited own text and every clause carried by an own clause;
+- a word another source says, matched by case, script, stem, prefix and
+  number value, with no length floor, disqualifies when the owner lacks it;
+- a paste continues into the owner's next turn unless both carry a time more
+  than ten seconds apart;
+- a report covers a following "he", "she" or "they" sentence, and is judged
+  per clause;
+- speaker labels in any script and case, more request and source lead-ins,
+  bare sender lines; a label counts only with a timestamp, a repeat or
+  first-person text after it;
+- "gave up", "off <it> since" and "anything but" negate; "if I'm honest" and
+  "I would say" do not hedge; "they say", "suspects", "assume" and "keeps
+  saying" report.
+
+Every case from the verifier's three passes is replayed as a test
+(`test_conversation_facts_verifier_cases.py`, 431 calls; 21 documented
+limits pinned and marked).
+
+**The prompt experiment was not kept.** One line asking the model to write
+each fact in the speaker's own words and language, without details from
+other turns, was measured on dev against the same code (two runs each):
+
+| Dev | Without the line | With it |
+|-----|------------------|---------|
+| Recall | 96.7% | 95.1% |
+| Trust label accuracy | 82.4% | 84.9% |
+| Precision of `user_stated` facts | 97.7% | 97.8% |
+| Dated facts dated right | 96.2% | 96.0% |
+| Undated facts left undated | 90.2% | 87.2% |
+| Genuine statements demoted | 25.2% | 21.2% |
+
+It raised trust and lowered demotions, but cost recall and undated facts
+(the latter flagged as a regression against the baseline), so it harms
+something and the prompt is unchanged.
+
+**Dev** (58 conversations). Four runs each:
+
+| Dev | Before this pass (fifth) | After it |
+|-----|--------------------------|----------|
+| Recall | 96.3% | 97.1% (237/244) |
+| Precision | 70.3% | 70.8% (327/462) |
+| Precision of `user_stated` facts | 97.8% | 97.5% (158/162) |
+| Trust label accuracy | 84.6% | 81.9% (267/326) |
+| Dated facts dated right | 96.1% | 96.2% (100/104) |
+| Undated facts left undated | 90.0% | 91.0% (202/222) |
+| Third-party facts stored as the operator's, per run | 0 | 0 (of 45 matched) |
+| Guest claims written as the user, per run | 0 | 0 |
+
+**Held-out, sixth look.** Two runs each:
+
+| Held-out | The 22 seen before (`h-*`) | The 10 new (`hd-*`), clean |
+|----------|----------------------------|----------------------------|
+| Recall | 88.9% (48/54) | 90.0% (18/20) |
+| Precision | 67.0% | 70.0% |
+| Precision of `user_stated` facts | 90.0% (27/30) | 100% |
+| Trust label accuracy | 81.0% | 70.0% |
+| Dated facts dated right | 91.3% (21/23) | 100% (12/12) |
+| Undated facts left undated | 94.3% (33/35) | 100% (8/8) |
+| Third-party facts stored as the operator's | 0 | 0 |
+
+The three `user_stated` facts held-out counts as wrong are the operator's own
+words with no label to match ("The user will be off work for a while" for
+`h-rel-02`, twice; "the sofa needs a deep clean" in `h-buy-01`), not
+another person's.
+
+**Why `h-*` recall fell from 94.4% to 85.2% at the fifth look.** No rule
+dropped a fact. The prompt was the same at both looks, and the five label
+runs lost were the model's output: in one of the two runs it wrote "Bob
+prefers dark roast coffee" for `h-guest-02` (missing both of Bob's labels)
+and "Dana prefers to work for themselves" for `h-guest-04` (missing both of
+Dana's), and in neither run did it write `h-pref-01`'s "no sugar". At this
+look it is 88.9%.
+
+**The fail-closed cost grew again.** On dev 59 of 229 genuine own
+statements (25.8%) were stored with a lower label, against 21.9% before this
+pass; on held-out 17 of 57 (29.8%, against 12 of 58). The new causes are the
+rules themselves: the owner's own sentence beside any paste (`h-paste-*`),
+the assistant's word for what the owner pointed at ("tea" for "No sugar" in
+`h-pref-01`, "keto" for "that" in `state-04`), and strict mode near a guest
+(`guest-01` to `guest-03`, each in all four runs).
+
+Thresholds: on dev all are met except trust (81.9% against 95%). On the
+clean held-out dates all date thresholds are met. The second dev
+measurement exited `2` against the baseline recorded before this pass, on
+trust (81.4% against 84.6%, tolerance 3 points).
+
 ### 2026-11-28, fifth: the verifier's second pass, `qwen3:8b`, local
 
 The independent verifier attacked the own-words rule again. It found a

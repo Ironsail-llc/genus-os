@@ -1571,13 +1571,13 @@ scores it with the memory eval's judge, validated on every run
 ([EXTRACTION.md](benchmarks/memory/EXTRACTION.md)). On a local `qwen3:8b`,
 on the dev conversations:
 
-* recall 96.3%, and the precision of `user_stated` facts 97.8%;
+* recall 97.1%, and the precision of `user_stated` facts 97.5%;
 * no third-party fact stored as the operator's own, and no guest's claim
   written as the user;
-* trust label 84.6%. About one in five genuine statements of the operator's
+* trust label 81.9%. About one in four genuine statements of the operator's
   is stored with a lower label: that is the cost of only the operator's own
   words making a fact theirs;
-* dates right on 96.1% of dated facts, and 90.0% of undated facts left
+* dates right on 96.2% of dated facts, and 91.0% of undated facts left
   undated (100% and 100% on ten held-out date conversations written before
   the last date change).
 
