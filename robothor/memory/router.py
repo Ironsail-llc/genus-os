@@ -107,9 +107,6 @@ SEGMENT_FIELDS = (
     "end_char",
     "prefix_chars",
     "speakers",
-    # Restates a value since replaced: packing leaves it out beside the
-    # replacing fact (``recall.superseded_restatements``).
-    "restates_superseded",
 )
 
 
@@ -135,9 +132,17 @@ def _normalize_fact(r: dict[str, Any]) -> dict[str, Any]:
         "earlier_of",
         "conflict_open",
         "conflict_with",
+        # The current facts that replaced what a conversation row restates:
+        # packing leaves the row out beside one of them
+        # (``recall.superseded_restatements``).
+        "restates_superseded",
     ):
         if key in r:
             row[key] = r[key]
+    # A fact row says so. Packing tells facts from the rows of other stores by
+    # it, and a vault or procedure row (no kind) can share a fact's id.
+    if r.get("kind") == "fact":
+        row["kind"] = "fact"
     return row
 
 
