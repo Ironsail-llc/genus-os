@@ -16,7 +16,8 @@ Read-only. It answers from the review rows (``pr_reviews``), the review tasks
   request. ``alerts`` says each in one line and is empty when all is well —
   what a heartbeat reports on.
 * **coverage.chat** — the watched Chat spaces (listed, then discovered with
-  ``chat_all_spaces``), each with the newest message time its cursor reached;
+  ``chat_all_spaces``), each with the newest message time its cursor reached,
+  and ``deferred_from`` when the last intake ran out of time before a space;
   an alert when discovery has not refreshed for :data:`DISCOVERY_STALE`.
 * **pr** — one pull request's state and its review history.
 * **paired** (only with ``peer_logins``) — for each head reviewed in the
@@ -43,6 +44,7 @@ from typing import TYPE_CHECKING, Any
 
 from robothor.pr_review.intake import (
     ASK_REPLY,
+    CHAT_RESUME_SOURCE,
     CHAT_SPACES_SOURCE,
     MAX_ATTEMPTS,
     NO_CHANGES_REPLY,
@@ -531,6 +533,8 @@ async def _chat_coverage(
             "mode": "all" if cfg.chat_all_spaces else "listed",
             "discovered_at": at.isoformat() if at else None,
             "excluded": list(cfg.chat_exclude_spaces),
+            # The discovered space the last intake ran out of time before.
+            "deferred_from": await store.get_cursor(tenant_id, CHAT_RESUME_SOURCE) or None,
             "spaces": spaces,
         },
         alerts,

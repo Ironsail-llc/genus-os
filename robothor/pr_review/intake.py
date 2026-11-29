@@ -37,8 +37,8 @@ anywhere in here; every decision is a rule.
    cached in the ``chat-spaces`` cursor; a failed listing uses the cache. A
    space that appears in a fresh listing starts at the lookback. Listed
    spaces are always polled first and keep their cursors; discovered spaces
-   are polled until :data:`CHAT_PHASE_BUDGET_S` is spent and the rest start
-   the next tick. A discovered space never takes over a pull request already
+   are polled until :data:`CHAT_PHASE_BUDGET_S` is spent (always at least
+   one) and the rest start the next tick. A discovered space never takes over a pull request already
    answered in another space's thread.
 
 **Dispatch.** Each pending trigger becomes at most ONE CRM task for the pull
@@ -93,6 +93,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "CHAT_DISCOVERY_TTL",
     "CHAT_PHASE_BUDGET_S",
+    "CHAT_RESUME_SOURCE",
     "CHAT_SPACES_SOURCE",
     "MAX_ATTEMPTS",
     "Intake",
@@ -126,7 +127,7 @@ _CHAT_SOURCE = "chat"
 CHAT_SPACES_SOURCE = "chat-spaces"
 #: The cursor row naming the discovered space the next tick starts from, when
 #: the last one ran out of time before polling them all.
-_CHAT_RESUME_SOURCE = "chat-spaces-next"
+CHAT_RESUME_SOURCE = "chat-spaces-next"
 #: How long the discovered space list is used before it is listed again.
 CHAT_DISCOVERY_TTL = timedelta(minutes=10)
 #: Seconds the Chat half of one intake may spend. Listed spaces are always
@@ -616,17 +617,22 @@ class Intake:
     ) -> dict[str, Any]:
         spaces: list[dict[str, str]] = []
         seen: set[str] = set()
+        listed = set(self.cfg.chat_spaces)
+        # An excluded space is left out of the cache, so one taken off the
+        # exclude list later counts as newly joined and starts at the lookback.
+        excluded = set(self.cfg.chat_exclude_spaces) - listed
         for item in found:
             name = str(item.get("name") or "")
             if not name or name in seen or item.get("spaceType", "SPACE") != "SPACE":
                 continue  # a direct message or a group chat is never watched
+            if name in excluded:
+                continue
             seen.add(name)
             spaces.append({"name": name, "displayName": str(item.get("displayName") or "")})
         if previous is not None:
             # Newly joined, or rejoined after leaving: start at the lookback,
             # not at a cursor from before the account left.
             known = {s["name"] for s in previous["spaces"]}
-            listed = set(self.cfg.chat_spaces)
             for space in spaces:
                 if space["name"] not in known and space["name"] not in listed:
                     await self.store.set_cursor(self.tenant_id, f"chat:{space['name']}", "")
@@ -653,21 +659,23 @@ class Intake:
         if not self.cfg.chat_all_spaces:
             return
         discovered = [(space, source) for space, source, listed in targets if not listed]
-        resume = await self.store.get_cursor(self.tenant_id, _CHAT_RESUME_SOURCE)
+        resume = await self.store.get_cursor(self.tenant_id, CHAT_RESUME_SOURCE)
         names = [space for space, _ in discovered]
         if resume in names:
             at = names.index(resume)
             discovered = discovered[at:] + discovered[:at]
         deferred: list[tuple[str, str]] = []
         for n, (space, source) in enumerate(discovered):
-            if self.clock() - started >= CHAT_PHASE_BUDGET_S:
+            # Always one, so the rotation moves even when the listed spaces
+            # alone spend the budget.
+            if n and self.clock() - started >= CHAT_PHASE_BUDGET_S:
                 deferred = discovered[n:]
                 break
             await self._poll_chat(space, source)
         self.summary["chat_spaces_deferred"] = len(deferred)
         following = deferred[0][0] if deferred else ""
         if following != resume:
-            await self.store.set_cursor(self.tenant_id, _CHAT_RESUME_SOURCE, following)
+            await self.store.set_cursor(self.tenant_id, CHAT_RESUME_SOURCE, following)
 
     async def _poll_chat(self, space: str, source: str) -> None:
         assert self.chat is not None
