@@ -125,7 +125,12 @@ async def _changed(pg) -> tuple[int, int]:
 
 
 @pytest.mark.integration
-async def test_search_memory_shows_the_earlier_value_on_the_fact_not_as_the_window(pg) -> None:
+@pytest.mark.parametrize("routed", [False, True], ids=["fallback", "rip15-routed"])
+async def test_search_memory_shows_the_earlier_value_on_the_fact_not_as_the_window(
+    pg, monkeypatch: pytest.MonkeyPatch, routed: bool
+) -> None:
+    if routed:
+        monkeypatch.setenv("ROBOTHOR_RIP_15_ENABLED", "1")
     await _changed(pg)
 
     results = await _search_memory(
@@ -139,7 +144,12 @@ async def test_search_memory_shows_the_earlier_value_on_the_fact_not_as_the_wind
 
 
 @pytest.mark.integration
-async def test_a_past_time_question_keeps_the_earlier_value_and_the_window(pg) -> None:
+@pytest.mark.parametrize("routed", [False, True], ids=["fallback", "rip15-routed"])
+async def test_a_past_time_question_keeps_the_earlier_value_and_the_window(
+    pg, monkeypatch: pytest.MonkeyPatch, routed: bool
+) -> None:
+    if routed:
+        monkeypatch.setenv("ROBOTHOR_RIP_15_ENABLED", "1")
     old, new = await _changed(pg)
 
     rows = await _search_facts("Where did Alice Varley live in 2020?")
