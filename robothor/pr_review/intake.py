@@ -14,6 +14,22 @@ anywhere in here; every decision is a rule.
    silently. A
    pull request whose head differs from the head we last reviewed (and from the
    head a task was already filed for) gets a trigger.
+
+   With ``watch_orgs``, every non-archived repository the token can read in
+   those organisations is watched through one search per organisation
+   (``exclude_repos`` dropped; a listed repository of a watched organisation
+   is covered by the search, not listed again). The pull requests already
+   open when an organisation is first searched successfully are **baselined**
+   — saved with ``source="baseline"`` and ``queued_sha`` = their head, so they
+   are inert until a push, a review request or a Chat link — and the
+   organisation's cursor (``github:org:<org>``) records ``since``, ten minutes
+   before that search. Afterwards a pull request with no row is reviewed when
+   it was created at or after ``since`` and baselined otherwise (a repository
+   transferred in or newly readable). A draft with no row from before
+   ``since`` gets a row without ``queued_sha``, so it is reviewed once it is
+   ready. A pull request requesting the bot's review is never baselined, and
+   a request on a baselined one reviews it. A failed search baselines
+   nothing and writes no cursor.
 2. Google Chat — messages in the configured space since the stored cursor. A
    top-level message linking a pull request claims it (reaction) and triggers
    an initial review when the link is to a configured repository, to another
@@ -93,12 +109,17 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "CHAT_DISCOVERY_TTL",
     "CHAT_PHASE_BUDGET_S",
+    "BASELINE_SOURCE",
     "CHAT_SPACES_SOURCE",
     "MAX_ATTEMPTS",
+    "ORG_SINCE_MARGIN",
     "Intake",
     "chat_targets",
+    "is_baselined",
     "listed_chat_sources",
+    "org_cursor_source",
     "parse_chat_time",
+    "parse_org_cursor",
     "parse_pr_ref",
     "parse_space_cache",
 ]
@@ -132,6 +153,12 @@ CHAT_DISCOVERY_TTL = timedelta(minutes=10)
 #: Seconds the Chat half of one intake may spend. Listed spaces are always
 #: polled; discovered spaces past the budget wait for the next tick.
 CHAT_PHASE_BUDGET_S = 90.0
+#: ``PrReviewRow.source`` of a pull request recorded, not reviewed, because
+#: it was already open when its organisation was first watched.
+BASELINE_SOURCE = "baseline"
+#: An organisation's ``since`` sits this far before its first completed
+#: search, so a pull request opened while that search ran is still reviewed.
+ORG_SINCE_MARGIN = timedelta(minutes=10)
 _ERROR_MAX = 500
 #: Thread replies, in the wording of the review bot teams already know.
 NO_CHANGES_REPLY = "No changes?"
@@ -234,6 +261,46 @@ def parse_space_cache(text: str) -> dict[str, Any] | None:
     return {"at": at, "spaces": spaces}
 
 
+def org_cursor_source(org: str) -> str:
+    """The cursor row of a watched organisation."""
+    return f"github:org:{org.lower()}"
+
+
+def _parse_time(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def parse_org_cursor(text: str) -> dict[str, Any] | None:
+    """An organisation cursor as ``{"since", "polled_at"}`` (datetimes or
+    None), ``"repos"`` and ``"open_prs"``; None when there is none."""
+    try:
+        data = json.loads(text) if text else None
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {
+        "since": _parse_time(data.get("since")),
+        "polled_at": _parse_time(data.get("polled_at")),
+        "repos": [str(r) for r in data.get("repos") or []],
+        "open_prs": int(data.get("open_prs") or 0),
+    }
+
+
+def is_baselined(row: PrReviewRow) -> bool:
+    """A baselined row still waiting: never reviewed, nothing queued."""
+    return (
+        row.source == BASELINE_SOURCE
+        and not row.last_reviewed_sha
+        and not row.pending_trigger
+        and row.status not in ACTIVE_STATUSES
+    )
+
+
 def _thread_space(row: PrReviewRow) -> str:
     """The space a row's Chat thread is in."""
     return row.chat_space or row.chat_thread.split("/threads/", 1)[0]
@@ -326,6 +393,7 @@ class Intake:
             "no_new_commits": 0,
             "stale": 0,
             "retries": 0,
+            "baselined": 0,
             "errors": [],
             "unreadable": [],
         }
@@ -376,7 +444,9 @@ class Intake:
             if not held:
                 return {"skipped": "locked"}
             if poll:
-                if self.github is None and (self.cfg.repos or self.cfg.bot_login):
+                if self.github is None and (
+                    self.cfg.repos or self.cfg.bot_login or self.cfg.watch_orgs
+                ):
                     self._error("github", "GITHUB_TOKEN not configured")
                 elif self.github is not None:
                     await self._poll_github()
@@ -519,6 +589,8 @@ class Intake:
         candidates: dict[tuple[str, int], tuple[str, str, dict[str, Any] | None]] = {}
         if self.cfg.watch_repos:
             for repo in self.cfg.repos:
+                if self.cfg.watches_org_of(repo) and not self.cfg.excludes_repo(repo):
+                    continue  # its organisation's search covers it
                 try:
                     prs = await self.github.list_open_prs(repo)
                 except Exception as exc:  # noqa: BLE001 - one repo must not stop the others
@@ -528,6 +600,35 @@ class Intake:
                     if listed.get("number"):
                         key = (repo.lower(), int(listed["number"]))
                         candidates[key] = (repo, "github", listed)
+        # Pull requests found through an organisation: key -> the org's
+        # ``since`` (None on its first completed search).
+        org_since: dict[tuple[str, int], datetime | None] = {}
+        searched: dict[str, tuple[dict[str, Any] | None, list[str], int]] = {}
+        for org in self.cfg.watch_orgs:
+            try:
+                prs = await self.github.list_org_open_prs(org)
+            except Exception as exc:  # noqa: BLE001 - one org must not stop the others
+                self._error(f"github org {org}", exc)
+                continue
+            cursor = parse_org_cursor(
+                await self.store.get_cursor(self.tenant_id, org_cursor_source(org))
+            )
+            since = cursor["since"] if cursor else None
+            repos: list[str] = []
+            kept = 0
+            for listed in prs:
+                name = str(((listed.get("base") or {}).get("repo") or {}).get("full_name") or "")
+                if "/" not in name or not listed.get("number") or self.cfg.excludes_repo(name):
+                    continue
+                repo = self.cfg.configured_repo(name) or name
+                if repo not in repos:
+                    repos.append(repo)
+                kept += 1
+                key = (repo.lower(), int(listed["number"]))
+                candidates[key] = (repo, "github", listed)
+                org_since[key] = since
+            searched[org] = (cursor, repos, kept)
+        requested_keys: set[tuple[str, int]] = set()
         if self.cfg.bot_login:
             try:
                 requested = await self.github.review_requested(self.cfg.bot_login)
@@ -537,6 +638,7 @@ class Intake:
             # Asking the bot for its review is the invitation, in any
             # repository: the configured list is only what is watched.
             for repo, number in requested:
+                requested_keys.add((repo.lower(), number))
                 if (repo.lower(), number) in candidates:
                     continue
                 try:
@@ -547,18 +649,35 @@ class Intake:
                 if found is None:
                     self._unreadable(repo, number)
                     continue
+                requested_keys.add((canonical.lower(), number))
                 candidates[(canonical.lower(), number)] = (canonical, "review_request", found)
 
-        for (_key, number), (repo, source, pr) in candidates.items():
-            if not pr or pr.get("draft") or str(pr.get("state") or "open") != "open":
+        for key, (repo, source, pr) in candidates.items():
+            number = key[1]
+            if not pr or str(pr.get("state") or "open") != "open":
                 continue
             head = str((pr.get("head") or {}).get("sha") or "")
+            if pr.get("draft"):
+                if key in org_since and head:
+                    await self._note_org_draft(repo, number, pr, org_since[key])
+                continue
             if not head:
                 continue
+            asked = key in requested_keys
             row = await self.store.get(self.tenant_id, repo, number)
             if row is None:
+                if key in org_since:
+                    if not asked and self._predates(pr, org_since[key]):
+                        await self._baseline(repo, number, pr, head)
+                        continue
+                    if asked:
+                        source = "review_request"
                 row = self._new_row(repo, number, source)
                 self.summary["discovered"] += 1
+            # Asking for the bot's review lifts a baseline.
+            lift = asked and is_baselined(row)
+            if lift:
+                row.source = "review_request"
             if row.status == "closed":
                 if row.error == OPERATOR_SKIP_NOTE:
                     continue  # the operator stopped reviews of this pull request
@@ -567,11 +686,63 @@ class Intake:
             row.title = str(pr.get("title") or row.title)
             row.author = str((pr.get("user") or {}).get("login") or row.author)
             row.url = str(pr.get("html_url") or row.url)
-            if head != row.last_reviewed_sha and head != row.queued_sha:
+            if lift or (head != row.last_reviewed_sha and head != row.queued_sha):
                 trigger = "new_head" if row.last_reviewed_sha else "initial"
                 if _raise_trigger(row, trigger, self.now):
                     self.summary["triggers"] += 1
             await self.store.save(row)
+        # After the rows, so a run that dies in between only baselines again.
+        for org, (cursor, repos, kept) in searched.items():
+            since = (cursor or {}).get("since") or self.now - ORG_SINCE_MARGIN
+            await self.store.set_cursor(
+                self.tenant_id,
+                org_cursor_source(org),
+                json.dumps(
+                    {
+                        "since": since.isoformat(),
+                        "polled_at": self.now.isoformat(),
+                        "repos": repos,
+                        "open_prs": kept,
+                    }
+                ),
+            )
+
+    @staticmethod
+    def _predates(pr: dict[str, Any], since: datetime | None) -> bool:
+        """Whether an organisation's pull request was open before its watch
+        started: always on the first search (``since`` None), and when its
+        creation time cannot be read."""
+        created = _parse_time(pr.get("created_at"))
+        return since is None or created is None or created < since
+
+    async def _baseline(self, repo: str, number: int, pr: dict[str, Any], head: str) -> None:
+        """Record an already-open pull request without reviewing it: its head
+        counts as queued, so only a push (or a request) triggers a review."""
+        row = self._new_row(repo, number, BASELINE_SOURCE)
+        row.head_sha = row.queued_sha = head
+        row.title = str(pr.get("title") or "")
+        row.author = str((pr.get("user") or {}).get("login") or "")
+        row.url = str(pr.get("html_url") or row.url)
+        await self.store.save(row)
+        self.summary["baselined"] += 1
+
+    async def _note_org_draft(
+        self, repo: str, number: int, pr: dict[str, Any], since: datetime | None
+    ) -> None:
+        """A draft from before the watch started gets a row with no queued
+        head, so it is reviewed once it is ready (a later one needs none: it
+        is reviewed by its creation time)."""
+        if not self._predates(pr, since):
+            return
+        if await self.store.get(self.tenant_id, repo, number) is not None:
+            return
+        row = self._new_row(repo, number, BASELINE_SOURCE)
+        row.head_sha = str((pr.get("head") or {}).get("sha") or "")
+        row.title = str(pr.get("title") or "")
+        row.author = str((pr.get("user") or {}).get("login") or "")
+        row.url = str(pr.get("html_url") or row.url)
+        await self.store.save(row)
+        self.summary["baselined"] += 1
 
     async def _poll_replies(self) -> None:
         """Re-review a pull request whose author answered one of our findings
@@ -788,7 +959,9 @@ class Intake:
             if row is not None:
                 out.append(MatchedPr(repo_full=row.repo, number=ref.number))
                 continue
-            if self.github is None or not self.cfg.lists_owner(repo):
+            if self.github is None or self.cfg.excludes_repo(repo):
+                continue  # an excluded repository is never taken by the owner rule
+            if not self.cfg.lists_owner(repo):
                 continue
             try:
                 canonical, found = await self._lookup(repo, ref.number)

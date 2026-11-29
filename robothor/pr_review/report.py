@@ -18,6 +18,11 @@ Read-only. It answers from the review rows (``pr_reviews``), the review tasks
 * **coverage.chat** — the watched Chat spaces (listed, then discovered with
   ``chat_all_spaces``), each with the newest message time its cursor reached;
   an alert when discovery has not refreshed for :data:`DISCOVERY_STALE`.
+* **coverage.repos** — the listed repositories, whether they are watched,
+  the excluded ones, and each watched organisation with its ``since``, last
+  search, the repositories it found open pull requests in and how many pull
+  requests are baselined there; an alert when an organisation has not been
+  searched for :data:`ORG_POLL_STALE` (or ever).
 * **pr** — one pull request's state and its review history.
 * **paired** (only with ``peer_logins``) — for each head reviewed in the
   window (newest :data:`MAX_PAIRED_HEADS`), each peer's verdict at that
@@ -47,6 +52,9 @@ from robothor.pr_review.intake import (
     MAX_ATTEMPTS,
     NO_CHANGES_REPLY,
     chat_targets,
+    is_baselined,
+    org_cursor_source,
+    parse_org_cursor,
     parse_pr_ref,
     parse_space_cache,
 )
@@ -67,6 +75,7 @@ __all__ = [
     "MATCH_LINES",
     "MAX_PAIRED_HEADS",
     "MAX_STATE_CHECKS",
+    "ORG_POLL_STALE",
     "QUEUE_ALERT",
     "STUCK_AFTER",
     "status_report",
@@ -83,6 +92,9 @@ QUEUE_ALERT = timedelta(minutes=30)
 #: With every space watched, a space list older than this means newly joined
 #: spaces are not being picked up (the intake refreshes it every 10 minutes).
 DISCOVERY_STALE = timedelta(minutes=30)
+#: A watched organisation not searched for longer than this is missing new
+#: pull requests (the intake searches it every tick).
+ORG_POLL_STALE = timedelta(minutes=30)
 #: GitHub look-ups of dropped-request candidates per report.
 MAX_STATE_CHECKS = 20
 _VERDICT_RE = re.compile(r"^(APPROVE|REQUEST_CHANGES|COMMENT):\s")
@@ -537,6 +549,52 @@ async def _chat_coverage(
     )
 
 
+async def _repo_coverage(
+    cfg: ReviewerConfig,
+    store: PrReviewStore,
+    tenant_id: str,
+    rows: list[PrReviewRow],
+    now: datetime,
+) -> tuple[dict[str, Any], list[str]]:
+    """Which repositories are watched: the listed ones, and each watched
+    organisation as its last completed search found it."""
+    orgs: list[dict[str, Any]] = []
+    alerts: list[str] = []
+    for org in cfg.watch_orgs:
+        cursor = parse_org_cursor(await store.get_cursor(tenant_id, org_cursor_source(org)))
+        since = cursor["since"] if cursor else None
+        polled_at = cursor["polled_at"] if cursor else None
+        orgs.append(
+            {
+                "org": org,
+                "since": since.isoformat() if since else None,
+                "polled_at": polled_at.isoformat() if polled_at else None,
+                "repos": cursor["repos"] if cursor else [],
+                "open_prs": cursor["open_prs"] if cursor else 0,
+                "baselined": sum(
+                    1
+                    for r in rows
+                    if is_baselined(r) and r.repo.split("/", 1)[0].lower() == org.lower()
+                ),
+            }
+        )
+        if polled_at is None:
+            alerts.append(f"GitHub org {org} has not been searched yet")
+        elif now - polled_at > ORG_POLL_STALE:
+            alerts.append(
+                f"GitHub org {org} has not been searched for {_minutes(now - polled_at):.0f} min"
+            )
+    return (
+        {
+            "listed": list(cfg.repos),
+            "watch_repos": cfg.watch_repos,
+            "excluded": list(cfg.exclude_repos),
+            "orgs": orgs,
+        },
+        alerts,
+    )
+
+
 async def status_report(
     cfg: ReviewerConfig,
     store: PrReviewStore,
@@ -589,9 +647,11 @@ async def status_report(
 
     chat, chat_alerts = await _chat_coverage(cfg, store, tenant_id, now)
     alerts += chat_alerts
+    repos, repo_alerts = await _repo_coverage(cfg, store, tenant_id, rows, now)
+    alerts += repo_alerts
 
     report: dict[str, Any] = {
-        "coverage": {"chat": chat},
+        "coverage": {"chat": chat, "repos": repos},
         "now": {
             "in_flight": in_flight,
             "queued": queued,

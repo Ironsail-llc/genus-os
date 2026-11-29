@@ -273,8 +273,8 @@ async def _intake(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             "open_tasks": 0,
             "queued_tasks": 0,
             "note": (
-                "set ROBOTHOR_PR_REVIEW_REPOS, _BOT_LOGIN, _CHAT_SPACE or _CHAT_ALL_SPACES "
-                "to enable"
+                "set ROBOTHOR_PR_REVIEW_REPOS, _WATCH_ORGS, _BOT_LOGIN, _CHAT_SPACE or "
+                "_CHAT_ALL_SPACES to enable"
             ),
         }
     poll = args.get("poll", True) is not False

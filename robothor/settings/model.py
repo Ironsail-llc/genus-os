@@ -3589,6 +3589,27 @@ class PrReviewSettings(SettingsGroup):
         restart_required=False,
         since="unreleased",
     )
+    watch_orgs: str = declare(
+        "",
+        "ROBOTHOR_PR_REVIEW_WATCH_ORGS",
+        "Comma-separated GitHub organisation logins whose every non-archived repository "
+        "the token can read is watched, so a new repository is reviewed from its first "
+        "pull request. Pull requests already open when an organisation is first watched "
+        "are baselined: reviewed only after a push, a review request or a Chat link. "
+        "Independent of ROBOTHOR_PR_REVIEW_WATCH_REPOS. Empty watches no organisation.",
+        restart_required=False,
+        since="unreleased",
+    )
+    exclude_repos: str = declare(
+        "",
+        "ROBOTHOR_PR_REVIEW_EXCLUDE_REPOS",
+        "Comma-separated owner/repo list (any case) never watched through "
+        "ROBOTHOR_PR_REVIEW_WATCH_ORGS and not accepted by the owner rule for Chat links. "
+        "Repositories in ROBOTHOR_PR_REVIEW_REPOS, pull requests already tracked and review "
+        "requests are unaffected.",
+        restart_required=False,
+        since="unreleased",
+    )
     bot_login: str = declare(
         "",
         "ROBOTHOR_PR_REVIEW_BOT_LOGIN",

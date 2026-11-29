@@ -1,7 +1,8 @@
 """The two outside systems the suite talks to, behind small async interfaces.
 
-* :class:`GitHubClient` — pull requests, files, commits, compare, and the
-  review-requested search. HTTP through ``github_api._client`` and the
+* :class:`GitHubClient` — pull requests, files, commits, compare, the
+  review-requested search and the organisation-wide open pull-request
+  search (GraphQL). HTTP through ``github_api._client`` and the
   vault-first token, the same path every GitHub tool uses.
 * :class:`GwsChat` — Google Chat through the ``gws`` CLI wrapper
   (``robothor.engine.tools.handlers.gws.run_gws``): list the spaces the
@@ -18,11 +19,29 @@ import json
 from typing import Any, Protocol
 from urllib.parse import quote
 
-__all__ = ["ChatClient", "GitHubClient", "GitHubPort", "GwsChat"]
+__all__ = ["ORG_SEARCH_MAX_PAGES", "ChatClient", "GitHubClient", "GitHubPort", "GwsChat"]
+
+#: Pages of 100 the organisation search follows; more raises, never truncates.
+ORG_SEARCH_MAX_PAGES = 10
+_ORG_SEARCH_QUERY = """
+query($q: String!, $after: String) {
+  search(type: ISSUE, query: $q, first: 100, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on PullRequest {
+        number state isDraft title url createdAt headRefOid
+        author { login }
+        repository { nameWithOwner }
+      }
+    }
+  }
+}
+"""
 
 
 class GitHubPort(Protocol):
     async def list_open_prs(self, repo: str) -> list[dict[str, Any]]: ...
+    async def list_org_open_prs(self, org: str) -> list[dict[str, Any]]: ...
     async def review_requested(self, login: str) -> list[tuple[str, int]]: ...
     async def get_pr(self, repo: str, number: int) -> dict[str, Any] | None: ...
     async def list_files(self, repo: str, number: int) -> list[dict[str, Any]]: ...
@@ -80,6 +99,36 @@ class GitHubClient:
     async def list_open_prs(self, repo: str) -> list[dict[str, Any]]:
         return await self._pages(
             f"/repos/{repo}/pulls", {"state": "open", "per_page": 100}, max_pages=3
+        )
+
+    async def list_org_open_prs(self, org: str) -> list[dict[str, Any]]:
+        """Every open pull request (drafts included) in the organisation's
+        non-archived repositories the token can read, newest update first,
+        each in the REST shape :meth:`list_open_prs` returns (only the fields
+        the intake reads). Raises on a GraphQL error or an incomplete result:
+        more than :data:`ORG_SEARCH_MAX_PAGES` pages, or a missing node."""
+        query = f"org:{org} is:pr is:open archived:false sort:updated-desc"
+        out: list[dict[str, Any]] = []
+        after: str | None = None
+        async with self._api._client(30.0) as client:
+            for _ in range(ORG_SEARCH_MAX_PAGES):
+                data = await self._api._graphql(
+                    client, self._headers(), _ORG_SEARCH_QUERY, {"q": query, "after": after}
+                )
+                search = data.get("search")
+                if not isinstance(search, dict):
+                    raise GitHubError(f"org search for {org} incomplete: no search result")
+                for node in search.get("nodes") or []:
+                    if not isinstance(node, dict):
+                        raise GitHubError(f"org search for {org} incomplete: a missing node")
+                    if node.get("number"):
+                        out.append(_rest_pr(node))
+                page = search.get("pageInfo") or {}
+                after = str(page.get("endCursor") or "") if page.get("hasNextPage") else None
+                if not after:
+                    return out
+        raise GitHubError(
+            f"org search for {org} incomplete: more than {ORG_SEARCH_MAX_PAGES} pages"
         )
 
     async def review_requested(self, login: str) -> list[tuple[str, int]]:
@@ -162,6 +211,22 @@ class GitHubClient:
         if data is None:
             return "missing"
         return str(data.get("status") or "")
+
+
+def _rest_pr(node: dict[str, Any]) -> dict[str, Any]:
+    """A GraphQL ``PullRequest`` node in the REST pull-request shape."""
+    repo = str((node.get("repository") or {}).get("nameWithOwner") or "")
+    return {
+        "number": int(node["number"]),
+        "state": str(node.get("state") or "").lower(),
+        "draft": bool(node.get("isDraft")),
+        "title": str(node.get("title") or ""),
+        "user": {"login": str((node.get("author") or {}).get("login") or "")},
+        "head": {"sha": str(node.get("headRefOid") or "")},
+        "html_url": str(node.get("url") or ""),
+        "created_at": str(node.get("createdAt") or ""),
+        "base": {"repo": {"full_name": repo}},
+    }
 
 
 class GwsChat:
