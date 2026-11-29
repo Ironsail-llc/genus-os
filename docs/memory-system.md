@@ -155,9 +155,13 @@ source ("leg") implements is in `robothor/memory/recall.py`.
    form, which a one-line window restating it and scoring a little higher
    used to remove. The conversation row survives instead when it is newer
    than the fact (the day it was said against the day the fact was
-   recorded) and holds words the fact lacks: the `update` shape, an old
-   value restated beside a new one, where the fact is the older value. With
-   a date missing, the fact survives. The budget fill's tail keeps the
+   recorded) and names a value the fact lacks, a number or a name
+   (`facts._value_tokens`: a word with a digit, or a capitalised word that
+   does not open a sentence): the `update` shape, an old value restated
+   beside a new one, where the fact is the older value. Wording alone, a
+   lead-in ("For the record:") and an acknowledgement, is not saying more: a
+   fact told again later keeps the fact, not a dated copy of it. With a date
+   missing, the fact survives. The budget fill's tail keeps the
    earlier rule: a tail row never replaces a head row.
 5. **Reserved places** — a leg named in `RESERVED_PLACES` (`facts.py`) keeps
    reserved rows whenever it returned anything, chosen by its own score:

@@ -4,8 +4,9 @@ The near-duplicate rule keeps one row of a pair. It used to keep whichever
 ranked first, so a one-line window that restates a fact and scores a little
 higher removed the fact: the curated, trust-labelled form. Now the fact
 survives, in the better of the two places, unless the conversation row is
-the newer one and says something the fact does not (the update shape: the
-old value restated beside a new one). Then the conversation row survives and
+the newer one and names a value the fact does not, a number or a name (the
+update shape: the old value restated beside a new one); a lead-in and an
+acknowledgement are not saying more. Then the conversation row survives and
 the fact, the older value, goes: keeping both would bring back the pair the
 rule removes. With a date missing on either side, the fact survives. The
 test of being near-duplicates is unchanged. Pure: no database.

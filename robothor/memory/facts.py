@@ -1059,7 +1059,8 @@ def _dedupe(results: list[dict[str, Any]], threshold: float = 0.75) -> list[dict
 
     Which row survives: the higher-ranked one, except between a fact and a
     conversation row, where it is :func:`_survivor`'s (the fact, unless the
-    conversation row is newer and says more), in the higher-ranked place.
+    conversation row is newer and names a value the fact lacks), in the
+    higher-ranked place.
     """
     kept: list[dict[str, Any]] = []
     kept_tokens: list[frozenset[str]] = []
@@ -1098,9 +1099,11 @@ def _survivor(
     curated, trust-labelled form, and a one-line window that restates it and
     scores a little higher used to remove it. The conversation row survives
     instead only when it is newer than the fact (the day it was said against
-    the day the fact was recorded) and holds words the fact lacks: the update
-    shape, the old value restated beside a new one, where the fact is the
-    older value. Keeping both would bring back the very pair this rule
+    the day the fact was recorded) and names a value the fact lacks, a number
+    or a name (:func:`_value_tokens`): the update shape, the old value
+    restated beside a new one, where the fact is the older value. Wording
+    alone (a lead-in, an acknowledgement) is not saying more: a restatement
+    told again later keeps the fact, not a dated copy of it. Keeping both would bring back the very pair this rule
     removes. A date missing on either side keeps the fact. Any other pair
     keeps ``first``.
     """
@@ -1113,9 +1116,36 @@ def _survivor(
     conv_tokens = first_tokens if conv is first else later_tokens
     said, recorded = conv.get("ended_at"), fact.get("created_at")
     newer = said is not None and recorded is not None and _as_time(said) > _as_time(recorded)
-    if newer and conv_tokens - fact_tokens - _ROLE_TOKENS:
+    if newer and conv_tokens - fact_tokens & _value_tokens(_row_text_of(conv)):
         return conv
     return fact
+
+
+#: Where a sentence starts: a capital there is grammar, not a name.
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?:;])\s+|\n+")
+_SPEAKER_LABEL = re.compile(r"^(?:user|assistant)\s*:\s*", re.IGNORECASE)
+
+
+def _value_tokens(text: str) -> frozenset[str]:
+    """The words of ``text`` that name a value: a number, or a name.
+
+    A word holding a digit is a number; a capitalised word of two or more
+    letters that does not open a sentence (nor follow a speaker label) is a
+    name. What is left is wording: a lead-in ("For the record:"), an
+    acknowledgement ("Thanks, got it."), connectives.
+    """
+    out: set[str] = set()
+    for sentence in _SENTENCE_BREAK.split(text or ""):
+        words = _SPEAKER_LABEL.sub("", sentence.strip()).split()
+        for n, word in enumerate(words):
+            core = word.strip("\"'()[],.;:!?")
+            if any(ch.isdigit() for ch in core) or (n > 0 and len(core) > 1 and core[0].isupper()):
+                out |= _norm_tokens(core)
+    return frozenset(out)
+
+
+def _row_text_of(row: dict[str, Any]) -> str:
+    return str(row.get("fact_text") or row.get("insight_text") or row.get("content") or "")
 
 
 #: A conversation row restates a superseded fact when it holds at least this
@@ -1203,7 +1233,7 @@ def _as_time(value: Any) -> Any:
 
 
 def _row_tokens(r: dict[str, Any]) -> frozenset[str]:
-    return _norm_tokens(r.get("fact_text") or r.get("insight_text") or r.get("content") or "")
+    return _norm_tokens(_row_text_of(r))
 
 
 def _is_near_duplicate(

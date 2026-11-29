@@ -30,7 +30,7 @@ from robothor.rag import reranker
 
 FACT = "Alice adopted a dog named Rex in May."
 SEGMENT = (
-    "User: guess what, Alice adopted a dog named Rex in May! I'm thrilled.\n"
+    "User: guess what, Alice adopted a dog named Rex in May, from the Hillcrest shelter!\n"
     "Assistant: That's wonderful news, congratulations to Alice and Rex."
 )
 SEGMENT_ENDED = datetime(2025, 6, 1, tzinfo=UTC)
@@ -67,7 +67,8 @@ def _ids(rows: list[dict[str, Any]]) -> list[tuple[str, Any]]:
 
 # Between a fact and a conversation row the fact survives, unless the
 # conversation is newer and says more (it does here: SEGMENT holds FACT and
-# more); with no date on the fact, the fact survives. In the better place.
+# names a value it lacks, the shelter); with no date on the fact, the fact
+# survives. In the better place.
 @pytest.mark.parametrize(
     ("created_at", "survivor"),
     [(OLDER, ("segment", 2)), (NEWER, ("fact", 1)), (None, ("fact", 1))],
@@ -124,7 +125,7 @@ async def _reserved_search(hop_created: datetime) -> list[dict[str, Any]]:
     )
     get_entity = AsyncMock(return_value={"relations": [{"target_name": "Bob"}]})
     # The segment is the best answer; the expansion fact scores lowest.
-    scorer = _scorer({"thrilled": 0.95, "Rex": 0.01}, default=0.6)
+    scorer = _scorer({"Hillcrest": 0.95, "Rex": 0.01}, default=0.6)
     with (
         patch.object(reranker, "rerank_pair", scorer),
         patch("robothor.memory.activation.graph_candidates_for_query", return_value=[]),
