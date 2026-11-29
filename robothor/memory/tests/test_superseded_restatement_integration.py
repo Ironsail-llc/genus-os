@@ -91,14 +91,19 @@ async def test_another_tenants_supersession_marks_nothing(pg) -> None:
 
 
 @pytest.mark.integration
-async def test_search_memory_returns_the_current_fact_and_not_the_old_statement(pg) -> None:
+@pytest.mark.parametrize("routed", [False, True], ids=["fallback", "rip15-routed"])
+async def test_search_memory_returns_the_current_fact_and_not_the_old_statement(
+    pg, monkeypatch: pytest.MonkeyPatch, routed: bool
+) -> None:
+    if routed:
+        monkeypatch.setenv("ROBOTHOR_RIP_15_ENABLED", "1")
     await _conversation(pg, MEMBER, _said_old())
     old, new = _fact(pg, OLD), _fact(pg, NEW)
     _supersede(pg, old, new)
 
     results = await _search_memory(_ctx(user_id=MEMBER_UID, serving=True), QUESTION)
 
-    texts = [r["fact"] for r in results]
+    texts = [str(r.get("fact") or r.get("text") or "") for r in results]
     assert any(NEW in t for t in texts), texts
     assert not any(OLD in t for t in texts), texts
 

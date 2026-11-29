@@ -1244,7 +1244,12 @@ async def _mark_superseded_restatements(
     ids = [int(r["id"]) for r in rows if r.get("kind") == "fact" and r.get("id") is not None]
     if not ids:
         return
-    mark_restatements(rows, await asyncio.to_thread(_superseded_predecessors, ids, tenant_id))
+    try:
+        replaced = await asyncio.to_thread(_superseded_predecessors, ids, tenant_id)
+    except Exception as exc:  # noqa: BLE001 - the rule is lost, the recall is not
+        logger.warning("superseded-value lookup failed, no row is left out: %s", exc)
+        return
+    mark_restatements(rows, replaced)
 
 
 def _as_time(value: Any) -> Any:

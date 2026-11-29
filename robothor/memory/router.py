@@ -115,9 +115,24 @@ def _normalize_fact(r: dict[str, Any]) -> dict[str, Any]:
     # A row the graph leg found keeps its labels: who asserted it, the path of
     # entities that reached it, and which legs found it (the shared formatter,
     # ``recall.row_text``, labels a row only the graph found).
-    for key in ("origin", "graph_hops", "graph_path", "leg_ranks", "budget_tail", "judged_in"):
+    for key in (
+        "origin",
+        "graph_hops",
+        "graph_path",
+        "leg_ranks",
+        "budget_tail",
+        "judged_in",
+        # The current facts that replaced what a conversation row restates:
+        # packing leaves the row out beside one of them
+        # (``recall.superseded_restatements``).
+        "restates_superseded",
+    ):
         if key in r:
             row[key] = r[key]
+    # A fact row says so. Packing tells facts from the rows of other stores by
+    # it, and a vault or procedure row (no kind) can share a fact's id.
+    if r.get("kind") == "fact":
+        row["kind"] = "fact"
     return row
 
 
