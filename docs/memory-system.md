@@ -626,6 +626,17 @@ same budget, and replaying the same contexts flips about a third of its
 answers. Long tenure with `qwen3:32b` on held-out (1 / 5, p = 0.22) is the
 closest any stratum comes to the rule's threshold.
 
+**Latency**, retrieval only, every dev and held-out case (440 each), the
+model server otherwise idle. The reranker scores up to three judged rows
+beside the head where the base judged one, so a search sends up to 19 pairs
+instead of 17 (mean 18.5 against 16.8), each about 17% shorter:
+
+| Per search | dev, base | dev, windows | held-out, base | held-out, windows |
+| --- | --- | --- | --- | --- |
+| reranker p50 / p95 | 336 / 381 ms | 371 / 415 ms | 334 / 378 ms | 376 / 409 ms |
+| conversation leg p50 / p95 | 10 / 11 ms | 21 / 23 ms | 10 / 11 ms | 21 / 23 ms |
+| whole retrieval p50 / p95 | 405 / 453 ms | 450 / 494 ms | 402 / 451 ms | 455 / 491 ms |
+
 ## Symbolic short-term memory (RIP 13)
 
 Long tool-heavy runs blow the context budget. Beyond the existing offload
