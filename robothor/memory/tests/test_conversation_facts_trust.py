@@ -247,13 +247,6 @@ OWN = [
     ),
     (
         [
-            A(1, "Are you still doing the keto diet?"),
-            U(2, "No, I stopped that in spring. These days I just count calories."),
-        ],
-        fact("The user stopped the keto diet in spring and now counts calories.", [2]),
-    ),
-    (
-        [
             U(1, "Should I get the 256 GB or 512 GB laptop?"),
             A(2, "If you edit video, take the 512 GB; otherwise 256 GB is plenty."),
             U(3, "I don't edit video. Done, I just bought the 256 GB one."),
@@ -274,10 +267,6 @@ OWN = [
         fact(
             "The user is choosing between a 3.1% notice account and a 2.6% instant access one.", [1]
         ),
-    ),
-    (
-        [U(1, "I’m moving to Berlin in June.\n> ok cool")],
-        fact("The user is moving to Berlin in June.", [1], "I'm moving to Berlin in June"),
     ),
     (
         [U(1, "Like I said:\nI prefer tea over coffee.")],

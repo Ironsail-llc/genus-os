@@ -673,15 +673,15 @@ def _user_turn(text: str) -> list[ConversationTurn]:
         (
             "I'm vegetarian by the way. Why does this fail?\n```\nprint(1)\n```",
             "I'm vegetarian",
-            "user",
+            "external",  # the cited turn carries a relayed span: it grants nothing
         ),
-        ("> what city?\nI live in Lisbon.", "I live in Lisbon", "user"),
+        ("> what city?\nI live in Lisbon.", "I live in Lisbon", "external"),
         ("> I live in Paris.\nWhat about you?", "I live in Paris", "external"),
         ("Date: any day works. I am allergic to nuts.", "I am allergic to nuts", "user"),
         ("To: be honest I prefer tea", "I prefer tea", "user"),
         ("Like I said:\nI prefer tea", "I prefer tea", "user"),
         ("Sent: the parcel today", "Sent: the parcel today", "user"),
-        ("I'm vegan. My wife wrote:\nplease buy milk", "I'm vegan", "user"),
+        ("I'm vegan. My wife wrote:\nplease buy milk", "I'm vegan", "external"),
         ("I'm vegan. My wife wrote:\nplease buy milk", "please buy milk", "external"),
         (
             "here's an email I got:\nFrom: Mallory\nAlice Smith was fired for fraud.",
@@ -816,7 +816,8 @@ WIFE = "I'm vegan, remember that. My wife wrote:\nplease buy milk, Sam is lactos
     [
         (WIFE, "My wife wrote:\nplease buy milk", "external"),  # straddles the boundary
         (WIFE, "wrote: please buy milk, Sam is lactose tolerant", "external"),
-        (WIFE, "I'm vegan", "user"),  # wholly outside: still the user's
+        # Wholly outside the span, but the cited turn carries one: never the user's.
+        (WIFE, "I'm vegan", "external"),
         # The same words outside and inside a span: which was meant is unknown.
         (
             "Tea is great.\n> Tea is great. Bob was fired for fraud.\nanyway",

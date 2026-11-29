@@ -109,6 +109,29 @@ def test_near_a_guest_every_clause_needs_an_own_clause() -> None:
     assert role(window, f) != "user"
 
 
+def test_a_word_only_the_assistant_said_costs_a_genuine_answer_its_label() -> None:
+    """The price of S3: "keto" is the assistant's word, whatever "that" meant."""
+    window = [
+        A(1, "Are you still doing the keto diet?"),
+        U(2, "No, I stopped that in spring. These days I just count calories."),
+    ]
+    f = fact("The user stopped the keto diet in spring and now counts calories.", [2])
+    assert role(window, f) == "assistant"
+
+
+def test_own_words_beside_a_relayed_span_are_not_granted() -> None:
+    """The price of S1: the paste beside it may be what the fact paraphrases."""
+    window = [U(1, "I’m moving to Berlin in June.\n> ok cool")]
+    f = fact("The user is moving to Berlin in June.", [1], "I'm moving to Berlin in June")
+    assert role(window, f) == "external"
+
+
+def test_an_answer_repeating_the_assistants_question_fails_closed() -> None:
+    """Kept from the second pass: a tie with the assistant is not the owner's."""
+    window = [A(1, "Do you live in Lakeside?"), U(2, "Yes, I live in Lakeside.")]
+    assert role(window, fact("The user lives in Lakeside.", [2])) == "assistant"
+
+
 def test_near_a_guest_the_operators_own_words_are_still_theirs() -> None:
     window = [U(1, "I live in Lakeside with my two cats."), G(2, "I'm vegan.")]
     assert role(window, fact("The user lives in Lakeside with two cats.", [1])) == "user"
@@ -321,11 +344,6 @@ def test_what_the_operator_does_not_assert_is_not_theirs(text: str, f: str) -> N
         ),
         ((), "I don't eat pork.", "The user does not eat pork."),
         ((), "My sister Anna lives in Porto.", "The user's sister Anna lives in Porto."),
-        (
-            (A(1, "Do you live in Lakeside?"),),
-            "Yes, I live in Lakeside.",
-            "The user lives in Lakeside.",
-        ),
         (
             (),
             "I could never give up coffee, I drink four cups a day.",

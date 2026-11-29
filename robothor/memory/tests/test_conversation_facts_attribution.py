@@ -699,11 +699,6 @@ def test_an_inner_smart_quote_does_not_shorten_a_quotation() -> None:
     ("assistant", "user", "fact"),
     [
         (
-            "Are you still doing the keto diet?",
-            "No, I stopped that in spring. These days I just count calories.",
-            "The user stopped the keto diet in spring and now counts calories.",
-        ),
-        (
             "Nice, cycling is a great way to start the day.",
             "Remember I was on the 7:40 train? I now cycle to work instead.",
             "The user switched from the 7:40 train to cycling to work.",

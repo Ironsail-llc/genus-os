@@ -886,13 +886,21 @@ def _stem(word: str) -> str:
     return word[:-1] if len(word) > 3 and word.endswith("e") else word
 
 
+#: Ways of saying something stopped. They are the negation check's to compare
+#: (:func:`_negated`), not content words: "gave up running" and "stopped
+#: running" say the same.
+_CESSATION = re.compile(
+    r"\b(gave|give|gives|giving|given)\s+up\b|\b(stopped|stop|stops|stopping|quit|quits)\b"
+)
+
+
 @functools.lru_cache(maxsize=4096)
 def _content(text: str) -> frozenset[str]:
     """The content words of ``text``, in any script: Unicode words, case
     folded and stemmed, Han and kana as character pairs, the words in
     :data:`_NO_CONTENT` and single letters left out."""
     out: set[str] = set()
-    folded = text.casefold().replace("’", "'")
+    folded = _CESSATION.sub(" ", text.casefold().replace("’", "'"))
     for word in re.findall(r"\w+", re.sub(r"'s\b", "", folded)):
         if _CJK.search(word):
             chars = "".join(c for c in word if _CJK.match(c))
@@ -922,13 +930,22 @@ _NEGATION = re.compile(
     r"\b(not|no|never|nothing|none|nobody|neither|nor|cannot|without|anymore|stopped|stop"
     r"|stops|quit|quits|hardly|rarely|barely|seldom|nicht|kein|keine|keinen|keiner|nie"
     r"|niemals|ne|pas|jamais|nunca|nada|non|não|не|нет|никогда)\b"
-    r"|\bno\s+longer\b|\bused\s+to\b|n['’]t\b|[不没沒無无未]",
+    r"|\bno\s+longer\b|\bused\s+to\b|n['’]t\b|[不没沒無无未]"
+    r"|\b(gave|give|gives|given|giving)\s+up\b|\boff\s+\w+(\s+\w+)?\s+since\b"
+    r"|\banything\s+but\b",
     re.IGNORECASE,
 )
 #: Wishes, doubts, conditions and maybes: the clause does not assert.
 _IRREALIS = re.compile(
     r"\b(wish|wished|wishes|doubt|doubts|if|would|could|might|maybe|perhaps|imagine|suppose"
     r"|pretend)\b",
+    re.IGNORECASE,
+)
+#: Turns of phrase that look like a condition or a maybe but assert: "if I'm
+#: honest I hate it", "I would say I'm fluent".
+_NOT_HEDGES = re.compile(
+    r"\bif\s+i['’]?m\s+(being\s+)?honest\b|\bif\s+i\s+am\s+(being\s+)?honest\b"
+    r"|\bi\s+would\s+say\b|\bi['’]d\s+say\b",
     re.IGNORECASE,
 )
 #: What lets a fact carry a clause that does not assert: it hedges too.
@@ -944,6 +961,9 @@ _REPORTED_SPEECH = re.compile(
     r"|wrote|writes|texted|mentioned|told\s+me|tells\s+me)\b|\baccording\s+to\b",
     re.IGNORECASE,
 )
+#: A sentence going on with a report before it, its subject a third person:
+#: "Bob says a lot of things. He is vegan".
+_THIRD_PERSON_SUBJECT = re.compile(r"^\s*(he|she|they|he's|she's|they're)\b", re.IGNORECASE)
 #: A reply particle opening a sentence ("No, I stopped that in spring")
 #: answers the question; it does not negate what follows. Only with a comma,
 #: full stop or "!" after it: "No way I'm moving" is a negation.
@@ -951,7 +971,7 @@ _PARTICLE = re.compile(
     r"^\s*(no|nope|nah|yes|yeah|yep|ok|okay|sure|well)\s*[,.!]+\s*", re.IGNORECASE
 )
 _SENTENCE = re.compile(r"[^.!?;\n]+[.!?;\n]?")
-_CLAUSE_SPLIT = re.compile(r",\s+|\s+but\s+|\s+-\s+", re.IGNORECASE)
+_CLAUSE_SPLIT = re.compile(r",\s+|(?<!\banything)\s+but\s+|\s+-\s+", re.IGNORECASE)
 
 
 def _negated(text: str) -> bool:
@@ -966,16 +986,20 @@ class _Clause:
 
 
 def _clauses(text: str) -> list[_Clause]:
+    """The clauses of ``text``. A clause is a report when it gives someone
+    else's account, or when its sentence goes on, with a third-person subject,
+    from a report just before it ("Bob says a lot of things. He is vegan")."""
     out: list[_Clause] = []
+    reporting = False  # the previous sentence ended in a report
     for m in _SENTENCE.finditer(text):
         sentence = m.group(0)
         question = sentence.rstrip().endswith("?")
-        reported = _REPORTED_SPEECH.search(sentence) is not None
-        out.extend(
-            _Clause(part, question, reported)
-            for part in _CLAUSE_SPLIT.split(sentence)
-            if part.strip()
-        )
+        carried = reporting and _THIRD_PERSON_SUBJECT.match(sentence) is not None
+        parts = [part for part in _CLAUSE_SPLIT.split(sentence) if part.strip()]
+        flags = [carried or _REPORTED_SPEECH.search(part) is not None for part in parts]
+        out.extend(_Clause(part, question, flag) for part, flag in zip(parts, flags, strict=True))
+        if sentence.strip():
+            reporting = bool(flags) and (flags[-1] or carried)
     return out
 
 
@@ -1239,32 +1263,148 @@ _COMMON_WORDS = frozenset(
 )
 
 
+#: Numbers in words, and ordinals, as their digits: "three kids" and "3 kids",
+#: "second marriage" and "2nd marriage" are the same specific.
+_NUMBER_WORDS = {
+    w: str(n)
+    for n, words in enumerate(
+        [
+            "zero",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+            "six",
+            "seven",
+            "eight",
+            "nine",
+            "ten",
+            "eleven",
+            "twelve",
+            "thirteen",
+            "fourteen",
+            "fifteen",
+            "sixteen",
+            "seventeen",
+            "eighteen",
+            "nineteen",
+            "twenty",
+        ]
+    )
+    for w in [words]
+} | {
+    "thirty": "30",
+    "forty": "40",
+    "fifty": "50",
+    "sixty": "60",
+    "seventy": "70",
+    "eighty": "80",
+    "ninety": "90",
+    "hundred": "100",
+    "thousand": "1000",
+    "dozen": "12",
+    "first": "1",
+    "second": "2",
+    "third": "3",
+    "fourth": "4",
+    "fifth": "5",
+    "sixth": "6",
+    "seventh": "7",
+    "eighth": "8",
+    "ninth": "9",
+    "tenth": "10",
+    "twice": "2",
+}
+_NUMBER_WORDS.pop("one")  # "the 256 GB one" is a pronoun more often than a count
+
+
+@functools.lru_cache(maxsize=4096)
+def _keys(text: str) -> frozenset[str]:
+    """How words of ``text`` are matched against another source's: case
+    folded, Unicode-aware, a number by its digits whatever its spelling
+    ("three", "3rd", "500mg"), any other word by the first five letters of its
+    stem ("diabetes" and "diabetic" meet). Function words are left out."""
+    out: set[str] = set()
+    folded = text.casefold().replace("’", "'")
+    for word in re.findall(r"\w+", re.sub(r"'s\b", "", folded)):
+        if _CJK.search(word):
+            chars = "".join(c for c in word if _CJK.match(c))
+            out |= {chars[i : i + 2] for i in range(len(chars) - 1)} or {chars}
+            continue
+        digits = re.match(r"\d+", word)
+        if digits:
+            out.add(digits.group(0).lstrip("0") or "0")
+            continue
+        if word in _NUMBER_WORDS:
+            out.add(_NUMBER_WORDS[word])
+            continue
+        if word in _NO_CONTENT or len(word) < 2:
+            continue
+        out.add(_stem(word)[:5])
+    return frozenset(out)
+
+
+@functools.lru_cache(maxsize=1)
+def _common_keys() -> frozenset[str]:
+    return frozenset(_stem(w)[:5] for w in _COMMON_WORDS)
+
+
+#: A phrase counting back or on in years or months: a year the fact gives
+#: ("in 2024" for "two years ago") is then the model's sum, not a new claim.
+_RELATIVE_YEAR = re.compile(
+    r"\b(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|few|couple(\s+of)?)\s+"
+    r"(years?|months?)\s+(ago|back)\b|\b(last|this|next)\s+year\b",
+    re.IGNORECASE,
+)
+
+
+def _specifics(fact_text: str) -> tuple[frozenset[str], frozenset[str]]:
+    """The fact's specific keys (any number, and any word outside
+    :data:`_COMMON_WORDS`), and among them its names (a capitalised word not
+    first in the fact)."""
+    plain = _MODEL_DATES.sub(" ", fact_text)
+    common = _common_keys()
+    specific = {k for k in _keys(plain) if k.isdigit() or k not in common}
+    names: set[str] = set()
+    for n, word in enumerate(re.findall(r"[^\W_]+", plain)):
+        if n > 0 and word[:1].isupper():
+            names |= _keys(word)
+    return frozenset(specific), frozenset(names & specific)
+
+
 def _unsaid_specific(
-    fact_text: str, own: frozenset[str], own_text: str, others: frozenset[str] = frozenset()
+    fact_text: str,
+    own_text: str,
+    others_text: str,
+    cited_text: str,
+    *,
+    strict: bool = False,
+    cited_own_text: str = "",
 ) -> bool:
-    """A specific word of the fact that the owner's own text (any of their
-    turns) never has: a number, a name ("Rex" for "my dog"), or a rare word
-    that another source says ("warfarin" from "Are you on warfarin?" for "I
-    take vitamins"). A rare word is one of five letters or more outside
-    :data:`_COMMON_WORDS`; ``others`` are the words of every assistant turn,
-    guest turn and relayed span. A rare word no turn says at all is the
-    model's paraphrase as often as an invention, and is left to the share
-    (a documented limit)."""
-    owned = own | _content(own_text)
-    common = {_stem(w) for w in _COMMON_WORDS}
-    words = re.findall(r"[^\W_]+", _MODEL_DATES.sub(" ", fact_text))
-    for n, word in enumerate(words):
-        folded = word.casefold()
-        if folded in _NO_CONTENT:
+    """A specific of the fact the owner never wrote, by any spelling.
+
+    * any number or name not in the owner's own text (any of their turns);
+    * any specific another source says (the assistant, a guest, a relayed
+      span) that the owner's own text lacks: "Rex", "rex" or "Zoë" from "Is
+      your dog called ...?", "three" from "So 3 kids?", "diabetic" from
+      "diabetes", "500mg" from "500 mg";
+    * in strict mode (third-party text nearby), any specific at all that the
+      cited own text lacks: "blood thinners" for "I take vitamins".
+
+    A four-digit year no other source says is the model's sum when a cited
+    turn counts years or months back or on ("two years ago" as 2024).
+    """
+    specific, names = _specifics(fact_text)
+    own, others = _keys(own_text), _keys(others_text)
+    relative = _RELATIVE_YEAR.search(cited_text) is not None
+    for key in specific:
+        if key in own and (not strict or key in _keys(cited_own_text)):
             continue
-        stem = _stem(folded)
-        if stem in owned:
+        year = len(key) == 4 and key[:2] in ("19", "20") and key not in others and relative
+        if year:
             continue
-        if word.isdigit():
-            return True
-        if n > 0 and word[:1].isupper() and word.isascii():
-            return True  # a name the owner never wrote
-        if word.isascii() and len(word) >= 5 and stem not in common and stem in others:
+        if key.isdigit() or key in names or key in others or strict:
             return True
     return False
 
@@ -1278,6 +1418,7 @@ class _Source:
     index: int  # the turn's position in context + window
     words: frozenset[str]
     span: bool = False  # a relayed span inside an owner turn
+    text: str = ""
 
 
 @dataclass(frozen=True)
@@ -1289,6 +1430,7 @@ class _Turns:
     own_words: tuple[frozenset[str], ...]
     sources: tuple[_Source, ...]
     relaying: frozenset[int]  # owner turns with a relayed span, or relayed whole
+    texts: tuple[str, ...] = ()  # every turn's text, by position
 
 
 #: How far apart, at the least, the owner's next message must be from one that
@@ -1315,11 +1457,11 @@ def _read_turns(turns: list[ConversationTurn]) -> _Turns:
     paste_at: datetime | None = None
     for i, t in enumerate(turns):
         if t.role == "assistant":
-            sources.append(_Source("assistant", i, frozenset(_content(t.text))))
+            sources.append(_Source("assistant", i, frozenset(_content(t.text)), text=t.text))
             own_text.append("")
             continue
         if not t.author_is_owner:
-            sources.append(_Source("external", i, frozenset(_content(t.text))))
+            sources.append(_Source("external", i, frozenset(_content(t.text)), text=t.text))
             own_text.append("")
             continue
         # A paste the channel split into messages: the owner's next message
@@ -1339,7 +1481,9 @@ def _read_turns(turns: list[ConversationTurn]) -> _Turns:
         kept.append(t.text[last:])
         relayed = " ".join(t.text[lo:hi] for lo, hi in spans)
         if relayed.strip():
-            sources.append(_Source("external", i, frozenset(_content(relayed)), span=True))
+            sources.append(
+                _Source("external", i, frozenset(_content(relayed)), span=True, text=relayed)
+            )
             relaying.add(i)
         own_text.append(" ".join(kept))
     return _Turns(
@@ -1347,6 +1491,7 @@ def _read_turns(turns: list[ConversationTurn]) -> _Turns:
         tuple(frozenset(_content(x)) for x in own_text),
         tuple(sources),
         frozenset(relaying),
+        tuple(t.text for t in turns),
     )
 
 
@@ -1399,17 +1544,29 @@ def _trust(
     # does not, is someone else's claim riding in: never the owner's.
     foreign = frozenset().union(*(s.words for s in read.sources if s.label == "external"))
     own_share = len(own) / len(fact) if fact else 0.0
+    # Strict when third-party text is anywhere near: a guest's turn, or a
+    # relayed span in any turn of the window or its context.
+    strict = any(s.label == "external" for s in read.sources)
+    cited_own_text = " ".join(read.own_text[i] for i in own_turns)
     if (
         model_says_user
         and cited_validly
         and not lowered_external
+        # A cited turn carrying any relayed span grants nothing, however the
+        # fact is worded: a paraphrase of the paste could never be told apart.
+        and not cited_set & read.relaying
         and own_share >= OWN_SHARE
         and own_share > max(best.values())
         and not (fact & foreign) - own
         and not _unsaid_specific(
-            fact_text, own, all_own_text, frozenset().union(*(s.words for s in read.sources))
+            fact_text,
+            all_own_text,
+            " ".join(s.text for s in read.sources),
+            " ".join(read.texts[i] for i in cited if 0 <= i < len(read.texts)),
+            strict=strict,
+            cited_own_text=cited_own_text,
         )
-        and _asserted(fact_text, fact, [read.own_text[i] for i in own_turns])
+        and _asserted(fact_text, fact, [read.own_text[i] for i in own_turns], strict=strict)
     ):
         return "user"
     # Not the owner's: the lowest label any evidence points to. A fact drawn
@@ -1424,13 +1581,16 @@ def _trust(
     return "assistant"
 
 
-def _asserted(fact_text: str, fact: frozenset[str], own_texts: list[str]) -> bool:
+def _asserted(
+    fact_text: str, fact: frozenset[str], own_texts: list[str], *, strict: bool = False
+) -> bool:
     """Each clause of the fact is asserted by the owner's clause that carries
     it best (the first on a tie): not a question, not someone else's account,
     not a wish, doubt or condition the fact does not hedge too, and negated
     exactly when that clause of the fact is ("No, I don't have diabetes" never
     carries "The user has diabetes"; "not vegan but happy to cook vegan" is
-    two clauses, each matched with its own)."""
+    two clauses, each matched with its own). In strict mode every clause of
+    the fact must be carried by an own clause."""
     own_clauses = [c for text in own_texts for c in _clauses(text)]
     plain = _MODEL_DATES.sub(" ", fact_text)
     fact_parts = [p for p in _CLAUSE_SPLIT.split(plain) if _content(p)] or [plain]
@@ -1451,11 +1611,13 @@ def _asserted(fact_text: str, fact: frozenset[str], own_texts: list[str]) -> boo
             if overlap and better:
                 best, best_overlap = clause, overlap
         if best is None:
+            if strict:
+                return False  # near third-party text, an uncarried clause is theirs
             continue  # this clause of the fact is carried by no own clause
         carried_any = True
         if best.question or best.reported:
             return False
-        if _IRREALIS.search(best.text) and not _HEDGED_FACT.search(part):
+        if _IRREALIS.search(_NOT_HEDGES.sub(" ", best.text)) and not _HEDGED_FACT.search(part):
             return False
         if _negated(best.text) != _negated(part):
             return False
