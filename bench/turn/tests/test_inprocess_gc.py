@@ -63,20 +63,16 @@ def _run(warmup: int, runs: int) -> None:
     )
 
 
-def test_one_collection_between_the_warmup_and_the_measured_turns(events) -> None:
-    _run(warmup=1, runs=4)
+def test_every_turn_starts_from_a_fresh_collection(events) -> None:
+    _run(warmup=1, runs=3)
     assert events == [
+        "collect",
         "telegram:bench-0",
         "collect",
         "telegram:bench-1",
+        "collect",
         "telegram:bench-2",
-        "telegram:bench-3",
     ]
-
-
-def test_with_no_warmup_the_collection_comes_before_the_first_turn(events) -> None:
-    _run(warmup=0, runs=2)
-    assert events == ["collect", "telegram:bench-0", "telegram:bench-1"]
 
 
 def test_the_cli_passes_its_warmup_count(monkeypatch) -> None:
