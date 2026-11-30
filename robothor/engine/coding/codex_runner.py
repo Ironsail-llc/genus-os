@@ -103,9 +103,7 @@ def resolve_codex_binary() -> str:
     """The Codex CLI to run: ``ROBOTHOR_CODEX_BIN``, PATH, then /opt/codex/bin/codex."""
     from robothor.settings import get_settings
 
-    configured = (
-        get_settings().paths.codex_bin.strip() or os.environ.get("ROBOTHOR_CODEX_BIN", "").strip()
-    )
+    configured = get_settings().paths.codex_bin.strip()
     candidate = configured or "codex"
     found = shutil.which(candidate)
     if found:

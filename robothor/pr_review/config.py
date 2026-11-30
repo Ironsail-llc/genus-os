@@ -148,10 +148,8 @@ class ReviewerConfig:
 
 
 def load_config() -> ReviewerConfig:
-    import os
-
     from robothor.engine.coding.codex_runner import CLAUDE_MODEL_ALIASES, resolve_backend
-    from robothor.settings import get_settings
+    from robothor.settings import get_settings, provenance
 
     settings = get_settings()
     s = settings.pr_review
@@ -164,7 +162,7 @@ def load_config() -> ReviewerConfig:
     review_model = s.review_model.strip()
     if (
         review_model.lower() in CLAUDE_MODEL_ALIASES
-        and "ROBOTHOR_PR_REVIEW_MODEL" not in os.environ
+        and not provenance.is_configured("pr_review.review_model")
         and resolve_backend(model=None) == "codex"
     ):
         # The default `"opus"` is a Claude Code alias; leave unset under Codex
