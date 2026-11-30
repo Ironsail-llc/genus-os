@@ -1495,23 +1495,37 @@ async def _scan_fleet_and_warm_prompts(config: Any, clock: StartupClock) -> Any:
     return scan
 
 
+async def _warm_fleet_breakers(tenant_id: str) -> int:
+    """Best-effort warm-start of the rolling 24h SpendVelocityBreaker from agent_runs."""
+    from robothor.engine.fleet_breakers import get_fleet_breakers
+
+    seeded = await asyncio.to_thread(
+        get_fleet_breakers().spend_breaker.seed_from_runs,
+        tenant_id=tenant_id,
+    )
+    if seeded:
+        logger.info("Startup: warmed SpendVelocityBreaker from %d recent run(s)", seeded)
+    return seeded
+
+
 async def _recover_scan_and_restore(runner: Any, config: Any, clock: StartupClock) -> Any:
     """The concurrent middle of startup; returns the one manifest scan.
 
-    Recovery, coding jobs, the manifest scan (with the system-prompt warm)
-    and the webchat session read do not depend on one another, so they run
-    together. The sessions are then applied on the loop, with the chat
-    config in place so the cache pins THIS engine's main session key:
-    Telegram, Slack and inbound channels share that cache, and none of them
-    has started yet.
+    Recovery, coding jobs, the manifest scan (with the system-prompt warm),
+    fleet spend-breaker warm-start, and the webchat session read do not depend
+    on one another, so they run together. The sessions are then applied on the
+    loop, with the chat config in place so the cache pins THIS engine's main
+    session key: Telegram, Slack and inbound channels share that cache, and
+    none of them has started yet.
     """
     from robothor.engine import chat, chat_restore
 
-    _recovered, _coding, scan, sessions = await clock.together(
+    _recovered, _coding, scan, sessions, _seeded = await clock.together(
         recovery=_recover_interrupted_work(runner, config),
         coding_jobs=_start_coding_jobs(),  # resume interrupted Claude Code jobs, reap old ones
         manifests=_scan_fleet_and_warm_prompts(config, clock),
         sessions=asyncio.to_thread(chat_restore.load_persisted_sessions, config),
+        fleet_breakers=_warm_fleet_breakers(config.tenant_id),
     )
     chat.init_chat(runner, config, restore=False)
     if sessions is not None:

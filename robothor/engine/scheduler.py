@@ -29,6 +29,14 @@ from robothor.engine.config import (
 from robothor.engine.crontab import cron_trigger
 from robothor.engine.dedup import release, try_acquire
 from robothor.engine.delivery import _beat_incomplete, _looks_like_mid_thought, deliver
+from robothor.engine.fleet_breakers import (
+    check_scheduled_breaker,
+    check_workflow_breaker,
+    record_run_outcome,
+    record_scheduled_run,
+    record_workflow_outcome,
+    release_breaker_probe,
+)
 from robothor.engine.lanes import Lane, run_slot
 from robothor.engine.manifest_guard import alert_manifest_scan
 from robothor.engine.models import AgentConfig, AgentRun, RunStatus, TriggerType
@@ -611,6 +619,7 @@ class CronScheduler:
                 return
 
             if not admit(agent_id, agent_config, self.config):
+                release_breaker_probe(dedup_key, agent_id=agent_id)
                 return
             # No scheduler-level wall-clock cap. When the agent has an
             # explicit timeout_seconds > 0 the runner's asyncio.timeout
@@ -655,8 +664,6 @@ class CronScheduler:
 
     def _circuit_breaker_tripped(self, dedup_key: str, agent_config: AgentConfig) -> bool:
         """Check DB and fleet circuit-breakers. Returns True if tripped (should skip)."""
-        from robothor.engine.fleet_breakers import check_scheduled_breaker
-
         return check_scheduled_breaker(
             dedup_key,
             agent_config,
@@ -688,8 +695,6 @@ class CronScheduler:
             # stalls and the breaker never trips (audit 2026-05-29).
             logger.warning("Failed to record timeout for circuit breaker (%s): %s", dedup_key, e)
         with contextlib.suppress(Exception):
-            from robothor.engine.fleet_breakers import record_run_outcome
-
             record_run_outcome(
                 dedup_key,
                 agent_id=dedup_key.split(":", 1)[0],
@@ -807,18 +812,7 @@ class CronScheduler:
             )
         except Exception as e:  # noqa: BLE001 - the run already happened; logged
             logger.warning("Failed to update schedule state for %s: %s", dedup_key, e)
-        with contextlib.suppress(Exception):
-            from robothor.engine.fleet_breakers import record_run_outcome
-
-            failed_flag = run.status.value in ("failed", "timeout")
-            record_run_outcome(
-                dedup_key,
-                agent_id=agent_id,
-                ok=not failed_flag,
-                error=getattr(run, "error_message", None) if failed_flag else None,
-                run_id=getattr(run, "id", None),
-                cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
-            )
+        record_scheduled_run(dedup_key, agent_id, run)
 
         logger.info(
             "Cron complete: %s status=%s duration=%dms tokens=%d/%d",
@@ -924,7 +918,10 @@ class CronScheduler:
             tripped = await asyncio.to_thread(
                 self._circuit_breaker_tripped, dedup_key, agent_config
             )
-            if tripped or not admit(agent_id, agent_config, self.config):
+            if tripped:
+                return
+            if not admit(agent_id, agent_config, self.config):
+                release_breaker_probe(dedup_key, agent_id=agent_id)
                 return
             register(dedup_key, agent_id)
             try:
@@ -958,17 +955,7 @@ class CronScheduler:
             )
         except Exception as e:
             logger.warning("Failed to update schedule state for %s: %s", dedup_key, e)
-        with contextlib.suppress(Exception):
-            from robothor.engine.fleet_breakers import record_run_outcome
-
-            record_run_outcome(
-                dedup_key,
-                agent_id=dedup_key.split(":", 1)[0],
-                ok=not failed,
-                error=getattr(result, "error_message", None) if failed else None,
-                run_id=getattr(result, "run_id", None),
-                cost_usd=float(getattr(result, "total_cost_usd", 0.0) or 0.0),
-            )
+        record_scheduled_run(dedup_key, dedup_key.split(":", 1)[0], result)
 
     async def _run_worker(self, agent_id: str) -> None:
         """Execute a drain/worker run for an agent.
@@ -1219,6 +1206,10 @@ class CronScheduler:
         """Execute a workflow as a scheduled cron job."""
         if not self.workflow_engine:
             return
+        scope = f"workflow:{workflow_id}"
+        if check_workflow_breaker(scope, tenant_id=self.config.tenant_id):
+            logger.warning("Workflow cron skipped: circuit breaker open for %s", scope)
+            return
         try:
             logger.info("Cron trigger: running workflow %s", workflow_id)
             run = await self.workflow_engine.execute(
@@ -1228,6 +1219,7 @@ class CronScheduler:
                 user_id=f"service:workflow:{workflow_id}",
                 user_role="service",
             )
+            record_workflow_outcome(scope, run=run)
             logger.info(
                 "Workflow cron complete: %s status=%s duration=%dms",
                 workflow_id,
@@ -1235,6 +1227,7 @@ class CronScheduler:
                 run.duration_ms,
             )
         except Exception as e:  # noqa: BLE001 - one workflow run must not stop the scheduler
+            record_workflow_outcome(scope, error=str(e))
             logger.error("Workflow cron failed for %s: %s", workflow_id, e)
 
     def _build_payload(self, config: AgentConfig) -> str:

@@ -462,6 +462,8 @@ class WorkflowBacklog:
                 return False
             return claim["won"]
 
+        from robothor.engine.fleet_breakers import record_workflow_outcome, release_breaker_probe
+
         try:
             while True:
                 claim.clear()
@@ -477,8 +479,10 @@ class WorkflowBacklog:
                 )
                 if claim.get("won") is False and not claim.get("error"):
                     engine.release_first_step(wf, stamp)
+                    release_breaker_probe(f"workflow:{wf.id}")
                     return False
                 if run.status != RunStatus.SKIPPED or getattr(run, "rate_limited", False):
+                    record_workflow_outcome(f"workflow:{wf.id}", run=run)
                     break
                 # A cron or manual run holds the workflow: this event waits its
                 # turn instead of being dropped, and gives its slot back meanwhile.
@@ -486,8 +490,10 @@ class WorkflowBacklog:
                 await asyncio.sleep(LOCK_WAIT_SECONDS)
                 stamp = await self._admit(wf)
         except asyncio.CancelledError:
+            release_breaker_probe(f"workflow:{wf.id}")
             raise  # the engine is stopping: the entry stays for the next start
         except Exception as e:
+            record_workflow_outcome(f"workflow:{wf.id}", error=str(e))
             logger.error(
                 "Workflow %s failed (hook %s:%s): %s", wf.id, stream, event_type, e, exc_info=True
             )

@@ -22,6 +22,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine import budget_stops, metrics
@@ -33,7 +34,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _MAX_RUN_HIGH_WATER = 2000
+
+
+def _sanitize_log_value(value: Any, max_len: int = 200) -> str:
+    """Strip CR/LF and control characters and cap length for safe logging."""
+    cleaned = str(value).replace("\r", " ").replace("\n", " ")
+    cleaned = _CTRL_CHARS_RE.sub(" ", cleaned).strip()
+    return cleaned[:max_len]
 
 
 def _normalize_error_signature(error: str | None) -> str:
@@ -42,6 +51,34 @@ def _normalize_error_signature(error: str | None) -> str:
         return ""
     cleaned = _WHITESPACE_RE.sub(" ", str(error)).strip().lower()
     return cleaned[:160]
+
+
+def _elapsed_since_last_run(last_run_at: Any) -> float | None:
+    """Return non-negative elapsed wall seconds since ``last_run_at``, or None if unknown."""
+    if last_run_at is None:
+        return None
+    if isinstance(last_run_at, datetime):
+        dt = last_run_at if last_run_at.tzinfo is not None else last_run_at.replace(tzinfo=UTC)
+        return max(0.0, (datetime.now(UTC) - dt).total_seconds())
+    if isinstance(last_run_at, str):
+        raw = last_run_at.strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return max(0.0, (datetime.now(UTC) - dt).total_seconds())
+    if isinstance(last_run_at, (int, float)):
+        return max(0.0, time.time() - float(last_run_at))
+    return None
+
+
+def _workflow_scope(workflow_id: str) -> str:
+    """Normalize a workflow identifier into its canonical ``workflow:<id>`` scope."""
+    return workflow_id if workflow_id.startswith("workflow:") else f"workflow:{workflow_id}"
 
 
 def emit_breaker_trip(
@@ -55,13 +92,14 @@ def emit_breaker_trip(
     state: str = "open",
 ) -> None:
     """Emit the canonical structured trip log and update Prometheus metrics."""
-    clean_reason = short_reason(reason)
+    safe_scope = _sanitize_log_value(scope)
+    clean_reason = _sanitize_log_value(short_reason(reason))
     logger.warning(
         "%s",
         kv_line(
             "circuit_breaker_tripped",
             breaker=breaker,
-            scope=scope,
+            scope=safe_scope,
             state=state,
             mode=mode,
             reason=clean_reason,
@@ -71,7 +109,7 @@ def emit_breaker_trip(
         extra={
             "event": "circuit_breaker_tripped",
             "breaker": breaker,
-            "scope": scope,
+            "scope": safe_scope,
             "state": state,
             "mode": mode,
             "reason": clean_reason,
@@ -79,31 +117,32 @@ def emit_breaker_trip(
             "limit": limit,
         },
     )
-    metrics.record_circuit_breaker_trip(breaker, scope, mode)
-    metrics.set_circuit_breaker_state(breaker, scope, state)
+    metrics.record_circuit_breaker_trip(breaker, safe_scope, mode)
+    metrics.set_circuit_breaker_state(breaker, safe_scope, state)
 
 
 def emit_breaker_recovery(*, breaker: str, scope: str, reason: str) -> None:
     """Emit the canonical structured recovery log and reset the state gauge."""
-    clean_reason = short_reason(reason)
+    safe_scope = _sanitize_log_value(scope)
+    clean_reason = _sanitize_log_value(short_reason(reason))
     logger.info(
         "%s",
         kv_line(
             "circuit_breaker_recovered",
             breaker=breaker,
-            scope=scope,
+            scope=safe_scope,
             state="closed",
             reason=clean_reason,
         ),
         extra={
             "event": "circuit_breaker_recovered",
             "breaker": breaker,
-            "scope": scope,
+            "scope": safe_scope,
             "state": "closed",
             "reason": clean_reason,
         },
     )
-    metrics.set_circuit_breaker_state(breaker, scope, "closed")
+    metrics.set_circuit_breaker_state(breaker, safe_scope, "closed")
 
 
 @dataclass(frozen=True)
@@ -132,6 +171,7 @@ class _ScopeState:
     open_until: float = 0.0
     manual: bool = False
     probe_in_flight: bool = False
+    probe_started_at: float = 0.0
     trip_reason: str = ""
     trip_setting: str = ""
     trip_observed: float | int | None = None
@@ -226,7 +266,7 @@ class AgentErrorBreaker:
         setting: str,
         observed: float | int,
         limit: float | int,
-        cooldown_seconds: int,
+        cooldown_seconds: float,
         mode: str,
         manual: bool = False,
     ) -> None:
@@ -234,7 +274,10 @@ class AgentErrorBreaker:
         st.state = "open"
         st.manual = manual
         st.probe_in_flight = False
-        st.open_until = float("inf") if manual else self._now() + max(1, cooldown_seconds)
+        st.probe_started_at = 0.0
+        st.open_until = (
+            float("inf") if manual else self._now() + max(0.001, float(cooldown_seconds))
+        )
         st.trip_reason = reason
         st.trip_setting = setting
         st.trip_observed = observed
@@ -253,7 +296,7 @@ class AgentErrorBreaker:
 
     def check(self, scope: str) -> BreakerDecision:
         """Evaluate whether ``scope`` may start a run right now."""
-        _, _, _, _, window_seconds, _, mode = self._config()
+        _, _, _, _, window_seconds, cooldown_seconds, mode = self._config()
         now_ts = self._now()
         with self._lock:
             st = self._scopes.get(scope)
@@ -280,6 +323,7 @@ class AgentErrorBreaker:
                 if not st.manual and now_ts >= st.open_until:
                     st.state = "half_open"
                     st.probe_in_flight = True
+                    st.probe_started_at = now_ts
                     metrics.set_circuit_breaker_state(
                         budget_stops.AGENT_ERROR_BREAKER, scope, "half_open"
                     )
@@ -309,9 +353,16 @@ class AgentErrorBreaker:
                     manual=st.manual,
                 )
 
-            # half_open: allow at most one concurrent probe
-            if not st.probe_in_flight:
+            # half_open: allow at most one concurrent probe (with a stale-probe safety TTL)
+            probe_ttl = float(max(cooldown_seconds, 60))
+            probe_expired = (
+                st.probe_in_flight
+                and st.probe_started_at > 0.0
+                and (now_ts - st.probe_started_at) >= probe_ttl
+            )
+            if not st.probe_in_flight or probe_expired:
                 st.probe_in_flight = True
+                st.probe_started_at = now_ts
                 return BreakerDecision(
                     allowed=True,
                     state="half_open",
@@ -330,6 +381,79 @@ class AgentErrorBreaker:
                 setting=st.trip_setting,
                 observed=st.trip_observed,
                 limit=st.trip_limit,
+            )
+
+    def release_probe(self, scope: str) -> None:
+        """Release an admitted half-open probe slot if the caller did not execute."""
+        with self._lock:
+            st = self._scopes.get(scope)
+            if st is not None and st.state == "half_open":
+                st.probe_in_flight = False
+                st.probe_started_at = 0.0
+
+    def has_half_open_probe(self, scope: str) -> bool:
+        """Return True when ``scope`` is currently in ``half_open`` state."""
+        with self._lock:
+            st = self._scopes.get(scope)
+            return st is not None and st.state == "half_open"
+
+    def sync_persisted_errors(
+        self,
+        scope: str,
+        *,
+        consecutive_errors: int,
+        last_run_at: Any = None,
+        db_error_threshold: int = 5,
+    ) -> None:
+        """Synchronize persisted ``agent_schedules`` error counts into breaker state.
+
+        Emits a trip at most once on the ``closed -> open`` transition and honors
+        ``cooldown_seconds`` against ``last_run_at`` so scheduled jobs recover via
+        a single ``half_open`` probe after cooldown instead of staying wedged.
+        """
+        consec_limit, _, _, _, _, cooldown_seconds, mode = self._config()
+        threshold = consec_limit if consec_limit > 0 else db_error_threshold
+        if threshold <= 0 or consecutive_errors < threshold:
+            return
+
+        now_ts = self._now()
+        elapsed = _elapsed_since_last_run(last_run_at)
+        reason = f"consecutive_errors ({consecutive_errors}/{threshold})"
+
+        with self._lock:
+            st = self._scopes.setdefault(scope, _ScopeState())
+            if st.manual or st.state in ("open", "half_open"):
+                return
+
+            st.consecutive_errors = max(st.consecutive_errors, consecutive_errors)
+            if elapsed is not None and cooldown_seconds > 0:
+                remaining = max(0.0, float(cooldown_seconds) - elapsed)
+            else:
+                remaining = float(max(1, cooldown_seconds))
+
+            if remaining <= 0.0:
+                # Cooldown already elapsed since last_run_at: prime open_until so
+                # check(scope) transitions directly to half_open for a single probe.
+                st.state = "open"
+                st.manual = False
+                st.probe_in_flight = False
+                st.probe_started_at = 0.0
+                st.open_until = now_ts
+                st.trip_reason = reason
+                st.trip_setting = "ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS"
+                st.trip_observed = consecutive_errors
+                st.trip_limit = threshold
+                return
+
+            self._open_scope(
+                scope,
+                st,
+                reason=reason,
+                setting="ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS",
+                observed=consecutive_errors,
+                limit=threshold,
+                cooldown_seconds=remaining,
+                mode=mode,
             )
 
     def record_outcome(
@@ -365,6 +489,7 @@ class AgentErrorBreaker:
                     st.state = "closed"
                     st.open_until = 0.0
                     st.probe_in_flight = False
+                    st.probe_started_at = 0.0
                     st.trip_reason = ""
                     st.trip_setting = ""
                     st.trip_observed = None
@@ -525,6 +650,7 @@ class AgentErrorBreaker:
                 st.open_until = 0.0
                 st.manual = False
                 st.probe_in_flight = False
+                st.probe_started_at = 0.0
                 st.trip_reason = ""
                 st.trip_setting = ""
                 st.trip_observed = None
@@ -986,6 +1112,14 @@ def _create_paused_agent_task(
         )
 
 
+def release_breaker_probe(scope: str, *, agent_id: str | None = None) -> None:
+    """Release an admitted half-open probe when a caller does not execute a run."""
+    fleet = get_fleet_breakers()
+    fleet.agent_breaker.release_probe(scope)
+    if agent_id and agent_id != scope:
+        fleet.agent_breaker.release_probe(agent_id)
+
+
 def check_scheduled_breaker(
     dedup_key: str,
     agent_config: Any,
@@ -999,60 +1133,50 @@ def check_scheduled_breaker(
     """
     fleet = get_fleet_breakers()
 
-    # 1. Preserve tenant-scoped DB consecutive_errors check for restart durability
+    # 1. Sync tenant-scoped DB consecutive_errors into AgentErrorBreaker for restart
+    # durability, honoring cooldown and emitting trips only on state transitions.
     try:
         from robothor.engine.tracking import get_schedule
 
         schedule = get_schedule(dedup_key, tenant_id=tenant_id)
         if schedule:
-            errors = schedule.get("consecutive_errors", 0) or 0
-            consec_limit, _, _, _, _, _, mode = fleet.agent_breaker._config()
-            threshold = consec_limit if consec_limit > 0 else db_error_threshold
-            if errors >= threshold:
-                reason = f"consecutive_errors ({errors}/{threshold})"
-                emit_breaker_trip(
-                    breaker=budget_stops.AGENT_ERROR_BREAKER,
-                    scope=dedup_key,
-                    mode=mode,
-                    reason=reason,
-                    observed=errors,
-                    limit=threshold,
-                    state="open",
-                )
-                decision = BreakerDecision(
-                    allowed=(mode != "enforce"),
-                    state="open",
-                    mode=mode,
-                    breaker=budget_stops.AGENT_ERROR_BREAKER,
-                    scope=dedup_key,
-                    reason=reason,
-                    setting="ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS",
-                    observed=errors,
-                    limit=threshold,
-                )
-                _publish_admission_stop(decision, agent_id=agent_config.id, tenant_id=tenant_id)
-                if mode == "enforce":
-                    _create_paused_agent_task(dedup_key, agent_config, tenant_id, reason)
-                    return True
+            errors = int(schedule.get("consecutive_errors", 0) or 0)
+            fleet.agent_breaker.sync_persisted_errors(
+                dedup_key,
+                consecutive_errors=errors,
+                last_run_at=schedule.get("last_run_at"),
+                db_error_threshold=db_error_threshold,
+            )
     except Exception as exc:  # noqa: BLE001 - DB read failure lets in-memory checks continue
         logger.warning("Circuit breaker check failed for %s: %s", dedup_key, exc)
 
     # 2. In-memory AgentErrorBreaker (check both dedup_key and bare agent_id)
     scopes = (dedup_key,) if dedup_key == agent_config.id else (dedup_key, agent_config.id)
+    probed_scopes: list[str] = []
     for scope in scopes:
         decision = fleet.agent_breaker.check(scope)
-        if decision.state == "open":
+        if decision.state == "half_open" and decision.allowed:
+            probed_scopes.append(scope)
+        if decision.state == "open" or not decision.allowed:
             _publish_admission_stop(decision, agent_id=agent_config.id, tenant_id=tenant_id)
             if not decision.allowed:
-                if not decision.manual and fleet.agent_breaker.mark_pause_task_created(scope):
+                for probed in probed_scopes:
+                    fleet.agent_breaker.release_probe(probed)
+                if (
+                    decision.state == "open"
+                    and not decision.manual
+                    and fleet.agent_breaker.mark_pause_task_created(scope)
+                ):
                     _create_paused_agent_task(dedup_key, agent_config, tenant_id, decision.reason)
                 return True
 
     # 3. Rolling SpendVelocityBreaker
     spend_decision = fleet.spend_breaker.check(agent_config.id)
-    if spend_decision.state == "open":
+    if spend_decision.state == "open" or not spend_decision.allowed:
         _publish_admission_stop(spend_decision, agent_id=agent_config.id, tenant_id=tenant_id)
         if not spend_decision.allowed:
+            for probed in probed_scopes:
+                fleet.agent_breaker.release_probe(probed)
             return True
 
     return False
@@ -1065,15 +1189,43 @@ def check_hook_breaker(agent_id: str, *, tenant_id: str) -> bool:
     """
     fleet = get_fleet_breakers()
     decision = fleet.agent_breaker.check(agent_id)
-    if decision.state == "open":
+    admitted_probe = decision.state == "half_open" and decision.allowed
+    if decision.state == "open" or not decision.allowed:
         _publish_admission_stop(decision, agent_id=agent_id, tenant_id=tenant_id)
         if not decision.allowed:
             return True
 
     spend_decision = fleet.spend_breaker.check(agent_id)
-    if spend_decision.state == "open":
+    if spend_decision.state == "open" or not spend_decision.allowed:
         _publish_admission_stop(spend_decision, agent_id=agent_id, tenant_id=tenant_id)
         if not spend_decision.allowed:
+            if admitted_probe:
+                fleet.agent_breaker.release_probe(agent_id)
+            return True
+
+    return False
+
+
+def check_workflow_breaker(workflow_id: str, *, tenant_id: str) -> bool:
+    """Check AgentErrorBreaker and SpendVelocityBreaker for ``workflow:<id>``.
+
+    Returns True when the workflow run should be skipped.
+    """
+    scope = _workflow_scope(workflow_id)
+    fleet = get_fleet_breakers()
+    decision = fleet.agent_breaker.check(scope)
+    admitted_probe = decision.state == "half_open" and decision.allowed
+    if decision.state == "open" or not decision.allowed:
+        _publish_admission_stop(decision, agent_id=scope, tenant_id=tenant_id)
+        if not decision.allowed:
+            return True
+
+    spend_decision = fleet.spend_breaker.check(scope)
+    if spend_decision.state == "open" or not spend_decision.allowed:
+        _publish_admission_stop(spend_decision, agent_id=scope, tenant_id=tenant_id)
+        if not spend_decision.allowed:
+            if admitted_probe:
+                fleet.agent_breaker.release_probe(scope)
             return True
 
     return False
@@ -1091,8 +1243,74 @@ def record_run_outcome(
     """Record run success/failure and incremental USD spend into fleet breakers."""
     fleet = get_fleet_breakers()
     fleet.agent_breaker.record_outcome(scope, ok=ok, error=error)
+    if scope != agent_id and fleet.agent_breaker.has_half_open_probe(agent_id):
+        fleet.agent_breaker.record_outcome(agent_id, ok=ok, error=error)
     if cost_usd > 0:
         if run_id:
             fleet.spend_breaker.sync_run_cost(run_id, agent_id, cost_usd)
         else:
             fleet.spend_breaker.record_spend(agent_id, cost_usd)
+
+
+def record_scheduled_run(dedup_key: str, agent_id: str, run: Any) -> None:
+    """Best-effort adapter recording a completed scheduled/ambient run into fleet breakers."""
+    try:
+        raw_status = getattr(run, "run_status", None)
+        if raw_status is None:
+            status_obj = getattr(run, "status", None)
+            raw_status = (
+                status_obj.value
+                if status_obj is not None and hasattr(status_obj, "value")
+                else str(status_obj or "")
+            )
+        failed = str(raw_status) in ("failed", "timeout")
+        record_run_outcome(
+            dedup_key,
+            agent_id=agent_id,
+            ok=not failed,
+            error=getattr(run, "error_message", None) if failed else None,
+            run_id=getattr(run, "run_id", None) or getattr(run, "id", None),
+            cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
+        )
+    except Exception:  # noqa: BLE001 - best-effort breaker tracking
+        logger.debug("Scheduled breaker outcome recording failed for %s", dedup_key, exc_info=True)
+
+
+def record_workflow_outcome(
+    workflow_id: str,
+    *,
+    ok: bool | None = None,
+    run: Any = None,
+    error: str | None = None,
+) -> None:
+    """Record a cron or hook workflow execution outcome into ``workflow:<id>``."""
+    scope = _workflow_scope(workflow_id)
+    try:
+        if run is not None:
+            status_obj = getattr(run, "status", None)
+            status_val = (
+                status_obj.value
+                if status_obj is not None and hasattr(status_obj, "value")
+                else str(status_obj or "")
+            )
+            if status_val == "skipped":
+                release_breaker_probe(scope)
+                return
+            failed = status_val in ("failed", "timeout")
+            record_run_outcome(
+                scope,
+                agent_id=scope,
+                ok=not failed,
+                error=getattr(run, "error_message", None) if failed else None,
+                run_id=getattr(run, "id", None),
+                cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
+            )
+            return
+        record_run_outcome(
+            scope,
+            agent_id=scope,
+            ok=bool(ok) if ok is not None else False,
+            error=error,
+        )
+    except Exception:  # noqa: BLE001 - best-effort breaker tracking
+        logger.debug("Workflow breaker outcome recording failed for %s", scope, exc_info=True)

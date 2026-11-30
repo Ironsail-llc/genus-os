@@ -136,9 +136,10 @@ or turn limits, the engine uses rolling anomaly circuit-breakers in
 `robothor/engine/fleet_breakers.py` and `robothor/engine/circuit_breakers.py`:
 
 * **Agent error breaker (`AgentErrorBreaker`)**: tracks a thread-safe rolling
-  window of outcomes per scope (`agent_id` or `workflow:<id>`). Healthy traffic
-  of any volume stays `closed`. A scope trips `open` when consecutive failures
-  reach `ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS` (default `5`), consecutive
+  window of outcomes per scope (`agent_id`, `<agent_id>:<kind>` such as
+  `<agent_id>:heartbeat`, or `workflow:<id>`). Healthy traffic of any volume
+  stays `closed`. A scope trips `open` when consecutive failures reach
+  `ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS` (default `5`), consecutive
   identical error signatures reach `ROBOTHOR_AGENT_BREAKER_IDENTICAL_ERRORS`
   (default `3`), or the rolling failure ratio reaches
   `ROBOTHOR_AGENT_BREAKER_ERROR_RATE` (default `0.60`) with at least
@@ -147,15 +148,29 @@ or turn limits, the engine uses rolling anomaly circuit-breakers in
   transition to `half_open` after `ROBOTHOR_AGENT_BREAKER_COOLDOWN_SECONDS`
   (default `900`), admitting a single probe run; a passing probe closes the
   circuit and clears the pre-recovery failure window, while a failing probe
-  re-opens it.
+  re-opens it. Persisted `agent_schedules.consecutive_errors` rows are
+  synchronized into the breaker on check and honor the same cooldown and
+  single-probe recovery.
+  * **Enforced paths**: `agent_id` (and `<agent_id>:<kind>`) scopes are enforced
+    on scheduled agent runs (cron, heartbeat, worker, ambient) and event-hook
+    agent triggers (hook events skipped by an open breaker are delayed-requeued
+    and dead-lettered if the requeue budget expires, never silently dropped).
+    `workflow:<id>` scopes are enforced on both cron-triggered workflows
+    (`CronScheduler._run_workflow`) and hook-triggered workflows
+    (`EventHooks._run_workflow`, which dead-letters skipped events). Interactive
+    chat turns, explicit manual `/api/agents/{id}/trigger` requests, and nested
+    workflow agent steps are not blocked by `AgentErrorBreaker` (in-loop safety
+    and spend breakers still apply to every run).
 * **Spend velocity breaker (`SpendVelocityBreaker`)**: maintains a thread-safe
-  rolling 24-hour spend buffer fed by incremental tool cost deltas and run
-  completions (de-duplicated per `run_id`). Evaluates rolling 1-hour fleet spend
-  (`ROBOTHOR_HOURLY_COST_CAP_USD`), rolling 24-hour fleet spend
-  (`ROBOTHOR_DAILY_COST_CAP_USD`, default `0.0` disabled), and rolling 1-hour
-  per-agent spend (`ROBOTHOR_AGENT_HOURLY_COST_CAP_USD`, default `0.0`
-  disabled). Controlled by `ROBOTHOR_SPEND_BREAKER_MODE` (`observe` by default;
-  `enforce` stops or skips runs).
+  rolling 24-hour spend buffer warmed from recent `agent_runs` rows in
+  PostgreSQL at engine boot (`seed_from_runs()`) and updated live from
+  incremental tool cost deltas and run completions (de-duplicated per `run_id`).
+  After warm-start, spend is tracked in-process per engine replica. Evaluates
+  rolling 1-hour fleet spend (`ROBOTHOR_HOURLY_COST_CAP_USD`), rolling 24-hour
+  fleet spend (`ROBOTHOR_DAILY_COST_CAP_USD`, default `0.0` disabled), and
+  rolling 1-hour per-agent spend (`ROBOTHOR_AGENT_HOURLY_COST_CAP_USD`, default
+  `0.0` disabled). Controlled by `ROBOTHOR_SPEND_BREAKER_MODE` (`observe` by
+  default; `enforce` stops or skips runs).
 * **In-loop safety breakers**: `stuck_loop` (`ROBOTHOR_STUCK_LOOP_THRESHOLD`)
   and `runaway_cost_cap` (`ROBOTHOR_RUNAWAY_COST_USD`) stop single runaway runs
   cleanly between tool iterations without truncating normal reasoning.
@@ -191,10 +206,13 @@ Mounted on the engine HTTP surface (`robothor/engine/routers/breakers.py`):
   `agent_breakers`, `spend_breaker` (rolling 1h/24h totals and caps),
   `model_breakers`, and `manual_trips`.
 * `POST /api/breakers/{scope}/trip` (`engine:control`) — opens the manual
-  kill-switch for `scope` with optional JSON body `{"reason": "..."}`. Manual
-  trips ignore automatic cooldown and remain open until explicitly reset.
+  kill-switch for `scope` (`agent_id`, `<agent_id>:<kind>`, or `workflow:<id>`)
+  with optional JSON body `{"reason": "..."}`. Manual trips ignore automatic
+  cooldown and remain open until explicitly reset.
 * `POST /api/breakers/{scope}/reset` (`engine:control`) — closes and clears the
-  breaker state for `scope` (and resets any persisted schedule error counter).
+  breaker state for `scope` (including `workflow:<id>`, `spend`/`fleet:spend`,
+  and slash-containing model IDs such as `openrouter/anthropic/claude-haiku-4.5`,
+  plus any persisted schedule error counter).
 
 ## Open questions for the operator
 

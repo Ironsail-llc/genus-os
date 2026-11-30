@@ -567,7 +567,7 @@ class TestSchedulerAndHooksWiring:
         registry = EventHooks(config, runner)
         trigger = {"agent_id": "hook-agent", "message": "handle event", "include_payload": False}
 
-        # When manually tripped, hook skips execution completely
+        # When manually tripped, hook skips execution and queues agent for delayed retry
         get_fleet_breakers().agent_breaker.manual_trip("hook-agent", "paused by operator")
         failed: list[str] = []
         busy: list[str] = []
@@ -577,9 +577,12 @@ class TestSchedulerAndHooksWiring:
         ):
             await registry._run_agent_trigger(trigger, "crm", "task.created", {}, failed, busy)
         assert runner.execute.await_count == 0
+        assert busy == ["hook-agent"]
+        assert failed == []
 
         # Reset -> hook executes and records failure + spend into fleet breakers
         get_fleet_breakers().agent_breaker.reset("hook-agent")
+        busy.clear()
         with (
             patch("robothor.engine.hooks.try_acquire", new=AsyncMock(return_value=True)),
             patch("robothor.engine.hooks.release", new=AsyncMock()),
@@ -590,6 +593,229 @@ class TestSchedulerAndHooksWiring:
         snap = get_fleet_breakers().snapshot()
         assert snap["agent_breakers"]["hook-agent"]["consecutive_errors"] == 1
         assert snap["spend_breaker"]["fleet_1h_usd"] == pytest.approx(0.25)
+
+    @pytest.mark.asyncio
+    async def test_handle_event_requeues_then_dead_letters_breaker_skipped_hook(self, tmp_path):
+        from robothor.engine.fleet_breakers import get_fleet_breakers
+        from robothor.engine.hooks import MAX_BUSY_REQUEUES, RETRY_AGENTS_FIELD, EventHooks
+
+        config = EngineConfig(workspace=tmp_path, manifest_dir=tmp_path, tenant_id="test-tenant")
+        runner = MagicMock()
+        runner.execute = AsyncMock()
+        hooks = EventHooks(config, runner)
+        hooks._prefixed_to_bare = {"robothor:events:crm": "crm"}
+        hooks._source_key = {"robothor:events:crm": "robothor:events:crm"}
+        hooks._retry_key = {"robothor:events:crm": "robothor:events:crm:retry:engine"}
+        hooks._event_triggers = {
+            "crm": [
+                {
+                    "agent_id": "hook-agent",
+                    "event_type": "task.created",
+                    "message": "handle",
+                    "include_payload": False,
+                }
+            ]
+        }
+
+        get_fleet_breakers().agent_breaker.manual_trip("hook-agent", "incident pause")
+        redis_client = AsyncMock()
+        spawned_coros: list[object] = []
+
+        def _capture_spawn(coro, **_kwargs):
+            spawned_coros.append(coro)
+            coro.close()
+
+        # 1. Under budget: event is scheduled for delayed requeue (never silently dropped)
+        with (
+            patch("robothor.engine.hooks.try_acquire", new=AsyncMock(return_value=True)),
+            patch("robothor.engine.hooks.release", new=AsyncMock()),
+            patch("robothor.engine.hooks.get_task_registry") as mock_reg,
+        ):
+            mock_reg.return_value.spawn.side_effect = _capture_spawn
+            await hooks._handle_event(
+                "robothor:events:crm",
+                "1-0",
+                {"type": "task.created", "tenant_id": "test-tenant"},
+                redis_client,
+                "engine",
+            )
+        assert runner.execute.await_count == 0
+        assert len(spawned_coros) == 1
+        redis_client.xack.assert_awaited_once_with("robothor:events:crm", "engine", "1-0")
+
+        # 2. Once requeue budget is exhausted, event is moved to the stream DLQ
+        redis_client.reset_mock()
+        with (
+            patch("robothor.engine.hooks.try_acquire", new=AsyncMock(return_value=True)),
+            patch("robothor.engine.hooks.release", new=AsyncMock()),
+        ):
+            await hooks._handle_event(
+                "robothor:events:crm",
+                "2-0",
+                {
+                    "type": "task.created",
+                    "tenant_id": "test-tenant",
+                    "_busy_requeue_count": str(MAX_BUSY_REQUEUES),
+                },
+                redis_client,
+                "engine",
+            )
+        assert runner.execute.await_count == 0
+        redis_client.xadd.assert_awaited_once()
+        dlq_stream, dlq_payload = redis_client.xadd.call_args.args[:2]
+        assert dlq_stream == "robothor:events:crm:dlq"
+        assert dlq_payload[RETRY_AGENTS_FIELD] == "hook-agent"
+        redis_client.xack.assert_awaited_once_with("robothor:events:crm", "engine", "2-0")
+
+    def test_half_open_single_probe_enforced_across_callers(self):
+        from robothor.engine.fleet_breakers import (
+            AgentErrorBreaker,
+            check_hook_breaker,
+            check_scheduled_breaker,
+            check_workflow_breaker,
+            get_fleet_breakers,
+        )
+
+        clock = _FakeClock()
+        fleet = get_fleet_breakers()
+        fleet.agent_breaker = AgentErrorBreaker(
+            consecutive_error_threshold=2,
+            identical_error_threshold=0,
+            error_rate_threshold=0.0,
+            cooldown_seconds=60,
+            mode="enforce",
+            now=clock,
+        )
+
+        for scope in ("sched-a", "hook-a", "workflow:wf-a"):
+            fleet.agent_breaker.record_outcome(scope, ok=False, error="e1")
+            fleet.agent_breaker.record_outcome(scope, ok=False, error="e2")
+        clock.advance(61.0)
+
+        agent = AgentConfig(id="sched-a", name="Sched A", delivery_mode=DeliveryMode.NONE)
+        with patch("robothor.engine.tracking.get_schedule", return_value=None):
+            # First caller admitted as single probe; second concurrent caller MUST be blocked
+            assert check_scheduled_breaker("sched-a", agent, tenant_id="test-tenant") is False
+            assert check_scheduled_breaker("sched-a", agent, tenant_id="test-tenant") is True
+
+        assert check_hook_breaker("hook-a", tenant_id="test-tenant") is False
+        assert check_hook_breaker("hook-a", tenant_id="test-tenant") is True
+
+        assert check_workflow_breaker("workflow:wf-a", tenant_id="test-tenant") is False
+        assert check_workflow_breaker("workflow:wf-a", tenant_id="test-tenant") is True
+
+    def test_two_scope_heartbeat_probe_resolves_parent_agent_and_releases_on_refusal(self):
+        from robothor.engine.fleet_breakers import (
+            AgentErrorBreaker,
+            check_hook_breaker,
+            check_scheduled_breaker,
+            get_fleet_breakers,
+            record_run_outcome,
+            release_breaker_probe,
+        )
+
+        clock = _FakeClock()
+        fleet = get_fleet_breakers()
+        fleet.agent_breaker = AgentErrorBreaker(
+            consecutive_error_threshold=2,
+            identical_error_threshold=0,
+            error_rate_threshold=0.0,
+            cooldown_seconds=60,
+            mode="enforce",
+            now=clock,
+        )
+        # Trip bare agent scope
+        fleet.agent_breaker.record_outcome("main", ok=False, error="e1")
+        fleet.agent_breaker.record_outcome("main", ok=False, error="e2")
+        clock.advance(61.0)
+
+        main_cfg = AgentConfig(id="main", name="Main", delivery_mode=DeliveryMode.NONE)
+        with patch("robothor.engine.tracking.get_schedule", return_value=None):
+            # Heartbeat sub-scope admits main's single half-open probe
+            assert check_scheduled_breaker("main:heartbeat", main_cfg, tenant_id="t1") is False
+        # Concurrent hook on bare main is rejected while heartbeat probe is in flight
+        assert check_hook_breaker("main", tenant_id="t1") is True
+
+        # If admission refuses the run before execution, releasing the probe lets the next try run
+        release_breaker_probe("main:heartbeat", agent_id="main")
+        with patch("robothor.engine.tracking.get_schedule", return_value=None):
+            assert check_scheduled_breaker("main:heartbeat", main_cfg, tenant_id="t1") is False
+
+        # Recording heartbeat success closes BOTH main:heartbeat and parent main (no stale half_open)
+        record_run_outcome("main:heartbeat", agent_id="main", ok=True)
+        snap = fleet.agent_breaker.snapshot()
+        assert snap["main"]["state"] == "closed"
+        assert check_hook_breaker("main", tenant_id="t1") is False
+
+    def test_db_backed_scheduler_emits_trip_once_and_honors_cooldown(self):
+        from datetime import UTC, datetime, timedelta
+
+        from robothor.engine import metrics
+        from robothor.engine.fleet_breakers import (
+            AgentErrorBreaker,
+            check_scheduled_breaker,
+            get_fleet_breakers,
+        )
+
+        clock = _FakeClock()
+        fleet = get_fleet_breakers()
+        fleet.agent_breaker = AgentErrorBreaker(
+            consecutive_error_threshold=5,
+            identical_error_threshold=0,
+            error_rate_threshold=0.0,
+            cooldown_seconds=900,
+            mode="enforce",
+            now=clock,
+        )
+        agent = AgentConfig(id="db-agent", name="DB Agent", delivery_mode=DeliveryMode.NONE)
+        recent_schedule = {"consecutive_errors": 5, "last_run_at": datetime.now(UTC)}
+
+        trips_before = metrics.CIRCUIT_BREAKER_TRIPS_TOTAL.labels(
+            breaker="agent_error_breaker", scope="db-agent", mode="enforce"
+        )._value.get()
+        mock_create_task = MagicMock(return_value="task-1")
+
+        with (
+            patch("robothor.engine.tracking.get_schedule", return_value=recent_schedule),
+            patch("robothor.crm.dal.create_task", mock_create_task),
+        ):
+            # 3 consecutive scheduler ticks while open
+            assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is True
+            assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is True
+            assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is True
+
+        trips_after = metrics.CIRCUIT_BREAKER_TRIPS_TOTAL.labels(
+            breaker="agent_error_breaker", scope="db-agent", mode="enforce"
+        )._value.get()
+        assert trips_after == trips_before + 1.0
+        assert mock_create_task.call_count == 1
+
+        # Advance past cooldown -> allows single half-open probe, blocks concurrent 2nd tick
+        clock.advance(901.0)
+        with patch("robothor.engine.tracking.get_schedule", return_value=recent_schedule):
+            assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is False
+            assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is True
+
+        # Cold-start with last_run_at already older than cooldown admits probe directly
+        fleet.agent_breaker.reset("db-agent")
+        old_schedule = {
+            "consecutive_errors": 5,
+            "last_run_at": datetime.now(UTC) - timedelta(seconds=1200),
+        }
+        with patch("robothor.engine.tracking.get_schedule", return_value=old_schedule):
+            assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is False
+
+    @pytest.mark.asyncio
+    async def test_daemon_startup_warms_spend_breaker(self):
+        from robothor.engine.daemon import _warm_fleet_breakers
+        from robothor.engine.fleet_breakers import get_fleet_breakers
+
+        with patch.object(
+            get_fleet_breakers().spend_breaker, "seed_from_runs", return_value=7
+        ) as mock_seed:
+            seeded = await _warm_fleet_breakers("test-tenant")
+        assert seeded == 7
+        mock_seed.assert_called_once_with(tenant_id="test-tenant")
 
 
 class TestBreakersOperatorAPI:
@@ -669,3 +895,151 @@ class TestBreakersOperatorAPI:
 
         snap2 = api_client.get("/api/breakers", headers=admin).json()
         assert "email-responder" not in snap2["manual_trips"]
+
+    @pytest.mark.asyncio
+    async def test_workflow_kill_switch_blocks_cron_and_hook_runs(self, api_client, tmp_path):
+        from robothor.engine.hooks import RETRY_WORKFLOWS_FIELD, EventHooks
+        from robothor.engine.scheduler import CronScheduler
+
+        admin = self._headers("admin")
+        resp = api_client.post(
+            "/api/breakers/workflow:demo/trip",
+            json={"reason": "incident pause"},
+            headers=admin,
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["scope"] == "workflow:demo"
+        assert resp.json()["manual"] is True
+
+        config = EngineConfig(workspace=tmp_path, manifest_dir=tmp_path, tenant_id="test-tenant")
+        wf_engine = MagicMock()
+        wf_engine.execute = AsyncMock(
+            return_value=SimpleNamespace(
+                id="wf-run-1",
+                status=RunStatus.COMPLETED,
+                duration_ms=42,
+                error_message=None,
+                total_cost_usd=0.0,
+            )
+        )
+
+        # 1. Cron-triggered workflow is blocked while tripped
+        sched = CronScheduler(config, MagicMock(), workflow_engine=wf_engine)
+        await sched._run_workflow("demo")
+        assert wf_engine.execute.await_count == 0
+
+        # 2. Hook-triggered workflow is blocked and dead-lettered (not silently dropped)
+        hooks = EventHooks(config, MagicMock(), workflow_engine=wf_engine)
+        hooks._source_key = {"robothor:events:crm": "robothor:events:crm"}
+        hooks.backlog.enqueue = AsyncMock(return_value=True)
+        wf_obj = SimpleNamespace(id="demo", concurrent=False, triggers=[])
+        redis_client = AsyncMock()
+        await hooks._run_workflow(
+            wf_obj,
+            "crm",
+            "task.created",
+            {"type": "task.created", "id": "ev-1"},
+            redis_client,
+            "robothor:events:crm",
+        )
+        assert hooks.backlog.enqueue.await_count == 0
+        redis_client.xadd.assert_awaited_once()
+        dlq_stream, dlq_payload = redis_client.xadd.call_args.args[:2]
+        assert dlq_stream == "robothor:events:crm:dlq"
+        assert dlq_payload[RETRY_WORKFLOWS_FIELD] == "demo"
+
+        # 3. Reset restores both cron and hook workflow execution
+        with patch("robothor.engine.tracking.update_schedule_state", return_value=True):
+            reset_resp = api_client.post("/api/breakers/workflow:demo/reset", headers=admin)
+        assert reset_resp.status_code == 200, reset_resp.text
+
+        await sched._run_workflow("demo")
+        assert wf_engine.execute.await_count == 1
+
+        await hooks._run_workflow(
+            wf_obj,
+            "crm",
+            "task.created",
+            {"type": "task.created", "id": "ev-2"},
+            redis_client,
+            "robothor:events:crm",
+        )
+        assert hooks.backlog.enqueue.await_count == 1
+
+    def test_slash_containing_model_id_reset_and_auth(self, api_client):
+        from robothor.engine.model_breaker import get_model_breaker
+
+        model_id = "openrouter/anthropic/claude-haiku-4.5"
+        mb = get_model_breaker()
+        for _ in range(mb.threshold):
+            mb.record_failure(model_id, "401 revoked")
+        assert mb.is_open(model_id) is True
+
+        # Member must still be forbidden on slash-containing control path
+        member_resp = api_client.post(
+            f"/api/breakers/{model_id}/reset", headers=self._headers("member")
+        )
+        assert member_resp.status_code == 403
+        assert mb.is_open(model_id) is True
+
+        # Admin reset clears ModelBreaker via public ModelBreaker.reset()
+        with patch("robothor.engine.tracking.update_schedule_state", return_value=True):
+            admin_resp = api_client.post(
+                f"/api/breakers/{model_id}/reset", headers=self._headers("admin")
+            )
+        assert admin_resp.status_code == 200, admin_resp.text
+        assert admin_resp.json()["scope"] == model_id
+        assert mb.is_open(model_id) is False
+
+    def test_log_injection_sanitized_on_trip_and_reset(self, api_client, caplog):
+        from robothor.engine.routers.breakers import _sanitize_log_value
+
+        # Direct unit check for CR, LF, C0/C1 control chars, and length cap
+        sanitized = _sanitize_log_value("my-agent\ninjected\r\x00\x1bline")
+        assert "\n" not in sanitized
+        assert "\r" not in sanitized
+        assert "\x00" not in sanitized
+        assert "\x1b" not in sanitized
+        assert len(_sanitize_log_value("x" * 500)) <= 200
+
+        admin = self._headers("admin")
+        with caplog.at_level(logging.DEBUG):
+            # Starlette matches %0D (\r) inside {scope:path} and JSON body carries \n/\r/\x00
+            resp_trip = api_client.post(
+                "/api/breakers/my-agent%0Dinjected%09line/trip",
+                json={"reason": "operator\nforged=true\r\x00note"},
+                headers=admin,
+            )
+            assert resp_trip.status_code == 200, resp_trip.text
+            trip_body = resp_trip.json()
+            assert "\n" not in trip_body["scope"]
+            assert "\r" not in trip_body["scope"]
+            assert "\t" not in trip_body["scope"]
+            assert "\n" not in trip_body["reason"]
+            assert "\r" not in trip_body["reason"]
+            assert "\x00" not in trip_body["reason"]
+
+            with (
+                patch(
+                    "robothor.engine.model_breaker.get_model_breaker",
+                    side_effect=RuntimeError("boom"),
+                ),
+                patch(
+                    "robothor.engine.tracking.update_schedule_state",
+                    side_effect=RuntimeError("db down"),
+                ),
+            ):
+                resp_reset = api_client.post(
+                    "/api/breakers/my-agent%0Dinjected%09line/reset",
+                    headers=admin,
+                )
+            assert resp_reset.status_code == 200, resp_reset.text
+
+        for record in caplog.records:
+            if record.name in (
+                "robothor.engine.routers.breakers",
+                "robothor.engine.fleet_breakers",
+            ):
+                msg = record.getMessage()
+                assert "\n" not in msg
+                assert "\r" not in msg

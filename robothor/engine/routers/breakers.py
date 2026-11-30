@@ -14,6 +14,7 @@ Mounted via :func:`robothor.engine.health._mount_subsystem_routers`:
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
@@ -23,6 +24,16 @@ from robothor.engine.auth import request_context
 from robothor.engine.fleet_breakers import get_fleet_breakers
 
 logger = logging.getLogger(__name__)
+
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_MAX_LOG_VALUE_LEN = 200
+
+
+def _sanitize_log_value(value: Any, max_len: int = _MAX_LOG_VALUE_LEN) -> str:
+    """Strip CR/LF and control characters and cap length for safe logging."""
+    cleaned = str(value).replace("\r", " ").replace("\n", " ")
+    cleaned = _CTRL_CHARS_RE.sub(" ", cleaned).strip()
+    return cleaned[:max_len]
 
 
 class TripRequest(BaseModel):
@@ -48,7 +59,7 @@ def get_breakers_router() -> APIRouter:
         """Return the live fleet circuit-breaker snapshot."""
         return get_fleet_breakers().snapshot()
 
-    @router.post("/{scope}/trip")
+    @router.post("/{scope:path}/trip")
     async def trip_breaker(
         scope: str,
         request: Request,
@@ -56,40 +67,45 @@ def get_breakers_router() -> APIRouter:
     ) -> dict[str, Any]:
         """Manually trip the operator kill-switch for ``scope``."""
         _require_control(request)
-        reason = body.reason if body and body.reason.strip() else "manual operator kill-switch"
-        return get_fleet_breakers().agent_breaker.manual_trip(scope, reason=reason)
+        safe_scope = _sanitize_log_value(scope)
+        if not safe_scope:
+            raise HTTPException(status_code=400, detail="invalid scope")
+        raw_reason = body.reason if body and body.reason.strip() else "manual operator kill-switch"
+        safe_reason = _sanitize_log_value(raw_reason) or "manual operator kill-switch"
+        return get_fleet_breakers().agent_breaker.manual_trip(safe_scope, reason=safe_reason)
 
-    @router.post("/{scope}/reset")
+    @router.post("/{scope:path}/reset")
     async def reset_breaker(scope: str, request: Request) -> dict[str, Any]:
         """Reset breaker state for ``scope`` (manual or automatic)."""
         ctx = _require_control(request)
+        safe_scope = _sanitize_log_value(scope)
+        if not safe_scope:
+            raise HTTPException(status_code=400, detail="invalid scope")
         fleet = get_fleet_breakers()
-        result = fleet.agent_breaker.reset(scope)
+        result = fleet.agent_breaker.reset(safe_scope)
 
-        if scope in ("spend", "fleet:spend"):
+        if safe_scope in ("spend", "fleet:spend"):
             fleet.spend_breaker.reset()
 
         # Also clear any open ModelBreaker state if scope names a model
         try:
             from robothor.engine.model_breaker import get_model_breaker
 
-            mb = get_model_breaker()
-            if scope in mb._models:
-                mb.record_success(scope)
+            get_model_breaker().reset(safe_scope)
         except Exception:  # noqa: BLE001 - best-effort model breaker reset
-            logger.debug("Model breaker reset skipped for %s", scope, exc_info=True)
+            logger.debug("Model breaker reset skipped for %s", safe_scope, exc_info=True)
 
         # Best-effort reset of persisted schedule consecutive_errors counter
         try:
             from robothor.engine.tracking import update_schedule_state
 
             update_schedule_state(
-                agent_id=scope,
+                agent_id=safe_scope,
                 tenant_id=ctx.tenant_id,
                 consecutive_errors=0,
             )
         except Exception:  # noqa: BLE001 - DB may be absent in unit tests
-            logger.debug("Schedule state reset skipped for %s", scope, exc_info=True)
+            logger.debug("Schedule state reset skipped for %s", safe_scope, exc_info=True)
 
         return result
 

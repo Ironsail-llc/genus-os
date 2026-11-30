@@ -1053,7 +1053,13 @@ class EventHooks:
                 from robothor.engine.fleet_breakers import check_hook_breaker, record_run_outcome
 
                 if check_hook_breaker(agent_id, tenant_id=self.config.tenant_id):
-                    logger.warning("Hook skipped: circuit breaker open for %s", agent_id)
+                    logger.warning(
+                        "Hook requeued: circuit breaker open for %s (%s:%s)",
+                        agent_id,
+                        bare_stream,
+                        event_type,
+                    )
+                    busy_agents.append(agent_id)
                     return
 
                 agent_config = load_agent_config(
@@ -1165,7 +1171,11 @@ class EventHooks:
 
         try:
             from robothor.engine.config import load_agent_config
-            from robothor.engine.fleet_breakers import check_hook_breaker, record_run_outcome
+            from robothor.engine.fleet_breakers import (
+                check_hook_breaker,
+                record_run_outcome,
+                release_breaker_probe,
+            )
 
             if check_hook_breaker(agent_id, tenant_id=self.config.tenant_id):
                 logger.warning("Downstream hook skipped: circuit breaker open for %s", agent_id)
@@ -1175,6 +1185,7 @@ class EventHooks:
                 agent_id, self.config.manifest_dir, trigger_type=TriggerType.HOOK
             )
             if not agent_config:
+                release_breaker_probe(agent_id)
                 logger.warning("Downstream agent config not found: %s", agent_id)
                 return
 
@@ -1239,11 +1250,28 @@ class EventHooks:
         workflow is busy or the tool-call rate limit is full.
         """
         workflow_id = wf.id
+        from robothor.engine.fleet_breakers import check_workflow_breaker, release_breaker_probe
+
+        if check_workflow_breaker(f"workflow:{workflow_id}", tenant_id=self.config.tenant_id):
+            logger.warning(
+                "Hook workflow skipped: circuit breaker open for workflow:%s (%s:%s)",
+                workflow_id,
+                stream,
+                event_type,
+            )
+            await self._dead_letter(
+                redis_client,
+                self._source_key.get(prefixed_stream, prefixed_stream),
+                {**envelope, RETRY_WORKFLOWS_FIELD: workflow_id},
+                event_type,
+            )
+            return
         if (
             not wf.concurrent
             and not _requeues_when_busy(wf, stream, event_type)
             and is_running(f"workflow:{workflow_id}")
         ):
+            release_breaker_probe(f"workflow:{workflow_id}")
             logger.info("Workflow %s already running, skipping duplicate", workflow_id)
             return
         logger.info("Hook triggering workflow: %s via %s:%s", workflow_id, stream, event_type)
@@ -1265,6 +1293,7 @@ class EventHooks:
             )
             return
         if not accepted:
+            release_breaker_probe(f"workflow:{workflow_id}")
             logger.error(
                 "Workflow %s backlog is full: %s:%s goes to the dead-letter stream",
                 workflow_id,
