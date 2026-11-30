@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from typing import Any
 
@@ -63,7 +64,8 @@ def stubs(monkeypatch):
 
     async def fake_run(path, **kw):
         seen.update(path=str(path), **kw)
-        return _REPORT
+        # A copy: the command adds the baseline comparison to the report it gets.
+        return copy.deepcopy(_REPORT)
 
     def no_db(_tenant):
         raise AssertionError("the extraction measurement needs no database")
