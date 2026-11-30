@@ -271,3 +271,25 @@ def test_codex_backend_doctor_fails_when_auth_json_missing(tmp_path, monkeypatch
     assert result.status == "fail"
     assert "auth.json" in result.detail
     assert "codex login --device-auth" in result.detail
+
+
+def test_codex_backend_doctor_fails_on_explicit_claude_alias(tmp_path, monkeypatch):
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text('{"tokens": {}}', encoding="utf-8")
+    monkeypatch.setenv("ROBOTHOR_CODING_BACKEND", "codex")
+    monkeypatch.setenv("ROBOTHOR_CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("ROBOTHOR_PR_REVIEW_MODEL", "opus")
+    with (
+        patch(
+            "robothor.engine.coding.codex_runner.resolve_codex_binary",
+            return_value="/opt/codex/bin/codex",
+        ),
+        patch(
+            "robothor.engine.coding.codex_runner.codex_cli_version",
+            new=AsyncMock(return_value="codex-cli 0.172.0"),
+        ),
+    ):
+        result = _run()
+    assert result.status == "fail"
+    assert "opus" in result.detail and "Claude Code alias" in result.detail

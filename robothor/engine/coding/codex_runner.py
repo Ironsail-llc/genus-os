@@ -9,8 +9,10 @@ structured output via ``--output-schema`` / ``--output-last-message``.
 Config isolation is in the argv: ``--ignore-user-config`` skips any personal
 ``config.toml`` while still reading ``CODEX_HOME/auth.json`` for subscription
 auth, and ``--ignore-rules`` ignores user or repository execpolicy files.
-``review`` and ``readonly`` modes always run with ``--sandbox read-only``,
-``web_search="disabled"`` and no network access.
+Sandboxed invocations apply a named Codex permission profile
+(``default_permissions="genus_job"``) that denies read access to all platform
+and credential secret paths and keeps network egress disabled. ``review`` and
+``readonly`` modes refuse to run without sandboxing.
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "BACKENDS",
+    "CLAUDE_MODEL_ALIASES",
     "CodexInvocation",
     "CodexStreamParser",
     "build_codex_argv",
@@ -59,6 +62,9 @@ __all__ = [
 
 #: Supported coding-job CLI backends.
 BACKENDS: tuple[str, ...] = ("claude_code", "codex")
+
+#: Claude Code CLI model aliases that are invalid for Codex CLI.
+CLAUDE_MODEL_ALIASES: frozenset[str] = frozenset({"opus", "sonnet", "haiku"})
 
 
 def strip_codex_prefix(model: str | None) -> str | None:
@@ -186,6 +192,20 @@ def build_codex_argv(
     check_mode(inv.mode)
     effort = check_effort(inv.effort)
     model = strip_codex_prefix(inv.model)
+    if model and model.lower() in CLAUDE_MODEL_ALIASES:
+        raise ValueError(
+            f"Claude model alias {model!r} cannot be used with the codex backend; "
+            "set ROBOTHOR_PR_REVIEW_MODEL (or the job model) to a Codex model id"
+        )
+    if inv.mode != "code" and not inv.sandbox_required:
+        raise ValueError(
+            f"Codex {inv.mode} jobs require sandboxing (ROBOTHOR_CODING_SANDBOX cannot be off)"
+        )
+    if inv.mode == "code" and inv.allowed_domains:
+        raise ValueError(
+            "Codex backend does not support per-domain network allowlists "
+            "(ROBOTHOR_CODING_ALLOWED_DOMAINS); keep it empty or use the claude_code backend"
+        )
     binary = inv.binary or resolve_codex_binary()
 
     resuming = bool(inv.resume_session_id)
@@ -207,9 +227,6 @@ def build_codex_argv(
         'web_search="disabled"',
     ]
 
-    # Network access is only ever enabled in code mode with explicit allowed domains.
-    allow_net = inv.mode == "code" and bool(inv.allowed_domains)
-
     if inv.sandbox_required:
         argv += [
             "-c",
@@ -217,7 +234,7 @@ def build_codex_argv(
             "-c",
             f"permissions.genus_job.filesystem={_build_filesystem_toml(inv)}",
             "-c",
-            f"permissions.genus_job.network.enabled={'true' if allow_net else 'false'}",
+            "permissions.genus_job.network.enabled=false",
         ]
     else:
         argv += ["--dangerously-bypass-approvals-and-sandbox"]
@@ -293,6 +310,7 @@ class CodexStreamParser:
 
         if kind == "turn.completed":
             self._got_result = True
+            self._error_message = ""
             raw_usage = data.get("usage")
             if isinstance(raw_usage, dict):
                 for key, val in raw_usage.items():
@@ -301,6 +319,7 @@ class CodexStreamParser:
             return [ProgressEvent("result", "turn completed", self.session_id)]
 
         if kind == "turn.failed":
+            self._got_result = False
             err = data.get("error")
             msg = err.get("message") if isinstance(err, dict) else str(err or "")
             self._error_message = str(msg or "codex turn failed")

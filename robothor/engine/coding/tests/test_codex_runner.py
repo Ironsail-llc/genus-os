@@ -450,3 +450,229 @@ async def test_job_manager_routes_codex_review_job_and_fails_without_auth(
     assert job.result["model"] == "gpt-6.2-astra"
     assert job.result["structured_output"]["verdict"] == "APPROVE"
     assert job.session_id == THREAD_ID
+
+
+# ── Security & edge-case tests from review findings ──────────────────
+
+
+def test_build_codex_argv_refuses_sandbox_off_for_review_and_readonly(tmp_path):
+    last_msg = tmp_path / "last.json"
+    for mode in ("review", "readonly"):
+        inv = CodexInvocation(
+            prompt="review",
+            cwd=tmp_path,
+            binary="/opt/codex/bin/codex",
+            model="gpt-6.2-astra",
+            mode=mode,
+            sandbox_required=False,
+        )
+        with pytest.raises(ValueError, match="require sandboxing"):
+            build_codex_argv(inv, schema_path=None, last_message_path=last_msg)
+
+
+def test_build_codex_argv_refuses_allowed_domains_and_claude_aliases(tmp_path):
+    last_msg = tmp_path / "last.json"
+    with pytest.raises(ValueError, match="ROBOTHOR_CODING_ALLOWED_DOMAINS"):
+        build_codex_argv(
+            CodexInvocation(
+                prompt="implement feature",
+                cwd=tmp_path,
+                binary="/opt/codex/bin/codex",
+                model="gpt-6.2-astra",
+                mode="code",
+                allowed_domains=("pypi.org",),
+            ),
+            schema_path=None,
+            last_message_path=last_msg,
+        )
+
+    with pytest.raises(ValueError, match="Claude model alias"):
+        build_codex_argv(
+            CodexInvocation(
+                prompt="review",
+                cwd=tmp_path,
+                binary="/opt/codex/bin/codex",
+                model="opus",
+                mode="review",
+            ),
+            schema_path=None,
+            last_message_path=last_msg,
+        )
+
+
+def test_code_mode_filesystem_rules_and_argv(tmp_path):
+    git_dir = tmp_path / "repo" / ".git"
+    (git_dir / "objects").mkdir(parents=True)
+    wt_admin = git_dir / "worktrees" / "job-1"
+    wt_admin.mkdir(parents=True)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    paths = sandbox.JobPaths(
+        home=tmp_path / "home",
+        workspace=tmp_path / "workspace",
+        worktree=worktree,
+        git_common_dir=git_dir,
+        git_admin_dir=wt_admin,
+        branch="genus/cc-12345678",
+    )
+    denied, writable = sandbox.codex_filesystem_rules("code", paths)
+    assert str(worktree) in writable
+    assert str(git_dir / "objects") in writable
+    assert str(wt_admin) in writable
+    assert "/etc/genus" in denied
+
+    argv = build_codex_argv(
+        CodexInvocation(
+            prompt="fix bug",
+            cwd=worktree,
+            binary="/opt/codex/bin/codex",
+            model="gpt-6.2-astra",
+            mode="code",
+            denied_read_paths=denied,
+            writable_paths=writable,
+        ),
+        schema_path=None,
+        last_message_path=tmp_path / "last.json",
+    )
+    fs_arg = next(a for a in argv if a.startswith("permissions.genus_job.filesystem="))
+    assert f'"{worktree}" = "write"' in fs_arg
+    assert '"/etc/genus" = "none"' in fs_arg
+    assert "permissions.genus_job.network.enabled=false" in argv
+
+
+def test_codex_stream_parser_recovers_after_transient_error_and_respects_late_failure():
+    parser = CodexStreamParser(model="gpt-6.2-astra", expect_json=True)
+    parser.feed(json.dumps({"type": "thread.started", "thread_id": THREAD_ID}))
+    parser.feed(json.dumps({"type": "turn.started"}))
+    parser.feed(json.dumps({"type": "error", "message": "stream reconnecting"}))
+    payload = json.dumps({"verdict": "APPROVE", "summary": "ok", "issues": [], "prior_issues": []})
+    parser.feed(
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"id": "item_1", "type": "agent_message", "text": payload},
+            }
+        )
+    )
+    parser.feed(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 50}}))
+
+    recovered = parser.finish(exit_code=0, stderr_tail="", timed_out=False, last_message_text=None)
+    assert recovered.is_error is False
+    assert recovered.got_result is True
+    assert recovered.structured_output["verdict"] == "APPROVE"
+
+    # A subsequent turn.failed after an earlier turn.completed must still fail.
+    parser.feed(json.dumps({"type": "turn.failed", "error": {"message": "context exceeded"}}))
+    failed = parser.finish(exit_code=1, stderr_tail="", timed_out=False, last_message_text=None)
+    assert failed.is_error is True
+    assert failed.got_result is False
+    assert "context exceeded" in failed.error_summary
+
+
+def test_pr_review_load_config_omits_opus_default_under_codex(monkeypatch):
+    from robothor.pr_review.config import load_config
+    from robothor.settings import reset_settings
+
+    monkeypatch.setenv("ROBOTHOR_CODING_BACKEND", "codex")
+    monkeypatch.delenv("ROBOTHOR_PR_REVIEW_MODEL", raising=False)
+    reset_settings()
+    assert load_config().review_model == ""
+
+    monkeypatch.setenv("ROBOTHOR_PR_REVIEW_MODEL", "gpt-6.2-astra")
+    reset_settings()
+    assert load_config().review_model == "gpt-6.2-astra"
+
+
+async def test_job_manager_codex_fails_closed_on_sandbox_off_and_allowed_domains(
+    git_repo, coding_env, tmp_path, monkeypatch
+):
+    from robothor.settings import reset_settings
+
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text('{"tokens": {}}', encoding="utf-8")
+    monkeypatch.setenv("ROBOTHOR_CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("ROBOTHOR_CODING_BACKEND", "codex")
+    reset_settings()
+
+    called: list[Any] = []
+
+    async def fake_codex(inv, *, env, timeout_s, on_event=None):
+        called.append((inv, env))
+        return ClaudeResult(
+            session_id=THREAD_ID,
+            is_error=False,
+            subtype="success",
+            result_text="done",
+            total_cost_usd=0.0,
+            num_turns=1,
+            model="gpt-6.2-astra",
+            models_used=["gpt-6.2-astra"],
+        )
+
+    mgr = CodingJobManager(
+        store=MemoryJobStore(),
+        codex_runner=fake_codex,
+        github_token_resolver=lambda agent, tenant: "ghp_secret",
+    )
+
+    # 1. Review job fails closed when ROBOTHOR_CODING_SANDBOX=off
+    monkeypatch.setenv("ROBOTHOR_CODING_SANDBOX", "off")
+    reset_settings()
+    job_review = await mgr.start(
+        tenant_id=TENANT,
+        agent_id="pr-reviewer",
+        task="review PR",
+        repo_path=str(git_repo),
+        acceptance=Acceptance(require_commit=False),
+        mode="review",
+        model="gpt-6.2-astra",
+    )
+    job_review = await mgr.wait(job_review.id, TENANT, timeout_s=10)
+    assert job_review.status == JobStatus.FAILED
+    assert "require sandboxing" in job_review.error
+    assert not called
+
+    # 2. Code job fails closed when ROBOTHOR_CODING_ALLOWED_DOMAINS is set
+    monkeypatch.delenv("ROBOTHOR_CODING_SANDBOX", raising=False)
+    monkeypatch.setenv("ROBOTHOR_CODING_ALLOWED_DOMAINS", "pypi.org")
+    reset_settings()
+    job_code_net = await mgr.start(
+        tenant_id=TENANT,
+        agent_id="main",
+        task="write file",
+        repo_path=str(git_repo),
+        acceptance=Acceptance(
+            verify_command=f"{sys.executable} -c 'exit(0)'", require_commit=False
+        ),
+        mode="code",
+        model="gpt-6.2-astra",
+        grant_github=True,
+    )
+    job_code_net = await mgr.wait(job_code_net.id, TENANT, timeout_s=10)
+    assert job_code_net.status == JobStatus.FAILED
+    assert "ROBOTHOR_CODING_ALLOWED_DOMAINS" in job_code_net.error
+    assert not called
+
+    # 3. Code job succeeds with no allowed_domains and never receives GH_TOKEN
+    monkeypatch.delenv("ROBOTHOR_CODING_ALLOWED_DOMAINS", raising=False)
+    reset_settings()
+    job_code = await mgr.start(
+        tenant_id=TENANT,
+        agent_id="main",
+        task="write file",
+        repo_path=str(git_repo),
+        acceptance=Acceptance(
+            verify_command=f"{sys.executable} -c 'exit(0)'", require_commit=False
+        ),
+        mode="code",
+        model="gpt-6.2-astra",
+        grant_github=True,
+    )
+    job_code = await mgr.wait(job_code.id, TENANT, timeout_s=10)
+    assert job_code.status == JobStatus.DONE, job_code.error
+    assert len(called) == 1
+    inv, passed_env = called[0]
+    assert inv.mode == "code"
+    assert str(Path(job_code.worktree_path)) in inv.writable_paths
+    assert "GH_TOKEN" not in passed_env

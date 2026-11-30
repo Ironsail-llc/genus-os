@@ -1208,6 +1208,22 @@ class CodingJobManager:
         codex_writable: tuple[str, ...] = ()
 
         if backend == "codex":
+            if job.mode != "code" and not sandbox_req:
+                await self._finish(
+                    job,
+                    JobStatus.FAILED,
+                    f"Codex {job.mode} jobs require sandboxing "
+                    "(ROBOTHOR_CODING_SANDBOX cannot be off).",
+                )
+                return
+            if job.mode == "code" and domains:
+                await self._finish(
+                    job,
+                    JobStatus.FAILED,
+                    "Codex backend does not support per-domain network allowlists "
+                    "(ROBOTHOR_CODING_ALLOWED_DOMAINS); keep it empty or use claude_code.",
+                )
+                return
             codex_home = coding_env.resolve_codex_home()
             if not coding_env.codex_login_present():
                 await self._finish(
@@ -1218,11 +1234,11 @@ class CodingJobManager:
                     f"to {codex_home}.",
                 )
                 return
-            # Read-only Codex review jobs have no network and never run `gh`,
-            # so keep GH_TOKEN out of the child process environment.
+            # Codex jobs run with network disabled and no command-level push/PR
+            # deny list equivalent to sandbox.NEVER, so never expose GH_TOKEN.
             env = coding_env.build_codex_env(
                 job_id=job.id,
-                github_token=github if job.mode == "code" else None,
+                github_token=None,
                 git_identity=identity,
             )
             if sandbox_req:

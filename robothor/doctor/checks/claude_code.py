@@ -59,6 +59,15 @@ async def _ready_codex(ctx: DoctorContext) -> Result:
         problems = sandbox.sandbox_problems()
         if problems:
             return fail("Codex's sandbox cannot run here: " + "; ".join(problems))
+
+    from robothor.pr_review.config import load_config
+
+    review_model = load_config().review_model.strip().lower()
+    if review_model in codex_runner.CLAUDE_MODEL_ALIASES:
+        return fail(
+            f"ROBOTHOR_PR_REVIEW_MODEL={review_model!r} is a Claude Code alias and will fail "
+            "under the Codex backend; set it to a Codex model id or leave it unset"
+        )
     return ok(f"Codex CLI {version}; subscription auth in {codex_home}; sandbox ready")
 
 

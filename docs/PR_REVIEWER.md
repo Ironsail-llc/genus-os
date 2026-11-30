@@ -176,10 +176,13 @@ the CLI alias that tracks the newest Opus) at `ROBOTHOR_PR_REVIEW_EFFORT`
 (`high`). Set `ROBOTHOR_CODING_BACKEND=codex` (or prefix the model with
 `codex/`) to run review jobs on the Codex CLI instead of Claude Code, backed
 by ChatGPT subscription auth in `ROBOTHOR_CODEX_HOME/auth.json` (`OPENAI_API_KEY`
-is stripped so Codex never falls back to API billing). The coding job records
-the model that actually ran, and the review footer names it with the effort
-and the guidelines' hash, e.g. `Automated review · claude-opus-5-5 · effort
-high · guidelines 42a69406da62`.
+is stripped so Codex never falls back to API billing). Under Codex, rounds are
+bounded by `ROBOTHOR_PR_REVIEW_ROUND_TIMEOUT` and `max_rounds` (`--max-turns`
+and USD budget caps do not apply), review jobs require sandboxing
+(`ROBOTHOR_CODING_SANDBOX=off` is refused), and network egress stays disabled.
+The coding job records the model that actually ran, and the review footer names
+it with the effort and the guidelines' hash, e.g. `Automated review ·
+claude-opus-5-5 · effort high · guidelines 42a69406da62`.
 
 **What the review job may do.** It runs in its own read-only worktree at the
 pull request's head with Read, Grep, Glob and read-only `git`, and no network
