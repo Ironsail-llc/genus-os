@@ -1,3 +1,9 @@
+## [1.142.0](https://github.com/Ironsail-llc/genus-os/compare/v1.141.0...v1.142.0) (2026-11-30)
+
+### Features
+
+* **engine:** optimize prompts, json parsing, guardrails, and breakers (GEN-1022) ([#957](https://github.com/Ironsail-llc/genus-os/issues/957)) ([ff46d16](https://github.com/Ironsail-llc/genus-os/commit/ff46d164bf1ea95ed0893080a76a8b818390cddf))
+
 ## [1.141.0](https://github.com/Ironsail-llc/genus-os/compare/v1.140.0...v1.141.0) (2026-11-28)
 
 ### Features
