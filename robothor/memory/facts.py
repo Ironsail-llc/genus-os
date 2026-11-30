@@ -65,6 +65,39 @@ FACT_EXTRACTION_SCHEMA = {
                 "enum": VALID_CATEGORIES,
             },
             "entities": {"type": "array", "items": {"type": "string"}},
+            "entity_details": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "type": {
+                            "type": "string",
+                            "enum": [
+                                "person",
+                                "project",
+                                "organization",
+                                "technology",
+                                "location",
+                                "event",
+                            ],
+                        },
+                    },
+                    "required": ["name", "type"],
+                },
+            },
+            "relations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string"},
+                        "target": {"type": "string"},
+                        "relation_type": {"type": "string"},
+                    },
+                    "required": ["source", "target", "relation_type"],
+                },
+            },
             "confidence": {"type": "number"},
         },
         "required": ["fact_text", "category", "entities", "confidence"],
@@ -82,6 +115,7 @@ Rules:
 - Each fact MUST be specific to this content — NOT generic knowledge anyone would know
 - Include temporal context when present (dates, "yesterday", "next week", etc.)
 - Categorize each fact: decision (someone decided X), preference (someone prefers X), event (X happened), resolution (someone resolved/closed/confirmed an open item, alert, or question), contact (relationship info), project (work/technical), personal (personal life), technical (system/code)
+- Include `entity_details` (`[{{"name": "...", "type": "person|project|organization|technology|location|event"}}]`) and `relations` (`[{{"source": "...", "target": "...", "relation_type": "..."}}]`) for entities mentioned in each fact when clear from the content
 
 Skip:
 - Greetings, filler, partial sentences
@@ -146,14 +180,43 @@ def parse_extraction_response(raw: str) -> list[dict[str, Any]]:
             entities = []
         entities = [str(e) for e in entities if e]
 
-        valid_facts.append(
-            {
-                "fact_text": fact_text.strip(),
-                "category": category,
-                "entities": entities,
-                "confidence": confidence,
-            }
+        raw_details = item.get("entity_details")
+        entity_details: list[dict[str, str]] = (
+            [
+                {
+                    "name": str(det["name"]).strip(),
+                    "type": str(det.get("type") or "person").strip().lower(),
+                }
+                for det in raw_details
+                if isinstance(det, dict) and det.get("name")
+            ]
+            if isinstance(raw_details, list)
+            else []
         )
+
+        raw_relations = item.get("relations")
+        relations: list[dict[str, str]] = []
+        if isinstance(raw_relations, list):
+            for rel in raw_relations:
+                if not isinstance(rel, dict):
+                    continue
+                src = str(rel.get("source") or "").strip()
+                tgt = str(rel.get("target") or "").strip()
+                rtype = str(rel.get("relation_type") or rel.get("relation") or "").strip()
+                if src and tgt and rtype:
+                    relations.append({"source": src, "target": tgt, "relation_type": rtype})
+
+        fact_row: dict[str, Any] = {
+            "fact_text": fact_text.strip(),
+            "category": category,
+            "entities": entities,
+            "confidence": confidence,
+        }
+        if entity_details:
+            fact_row["entity_details"] = entity_details
+        if relations:
+            fact_row["relations"] = relations
+        valid_facts.append(fact_row)
 
     # Hard quality filters — reject garbage before it enters the database
     filtered = []

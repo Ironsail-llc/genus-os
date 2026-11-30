@@ -237,6 +237,26 @@ recommended:
     description: Shared context files appended after instruction
 
 optional:
+  models:
+    type: object
+    description: >
+      Fleet-defaults model tier assignments (`_defaults.yaml`). Subsystems
+      (planner, verifier, compaction, judge, critic, router, memory generation,
+      lightweight workflow steps) resolve their model from `tiers` before
+      falling back to an agent's primary model.
+    properties:
+      tiers:
+        type: object
+        properties:
+          fast:
+            type: string
+            description: Fast/low-cost tier for classification, planning, verification, compaction, and extraction
+          standard:
+            type: string
+            description: Default general-purpose tier
+          reasoning:
+            type: string
+            description: High-reasoning tier for judging, critique, and complex tasks
   reports_to:
     type: string
     description: Agent ID this reports to
@@ -803,6 +823,9 @@ optional:
     verification_prompt:
       type: string
       description: Custom success criteria for verification
+    verification_model:
+      type: string
+      description: Optional model override for post-execution verification (defaults to models.tiers.fast)
     difficulty_class:
       type: string
       enum: [simple, moderate, complex, ""]

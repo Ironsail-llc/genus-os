@@ -545,7 +545,24 @@ def _fetch_agent_context(
     return ctx
 
 
-def judge_chain(model: str = JUDGE_MODEL) -> list[str]:
+def _default_manifest_dir() -> Any:
+    """Return the configured manifest directory for tier lookups."""
+    from robothor.engine.config import EngineConfig
+
+    return EngineConfig.from_env().manifest_dir
+
+
+def _resolve_judge_model(model: str | None = None) -> str:
+    """Resolve the judge model: explicit > models.tiers.reasoning/standard > JUDGE_MODEL."""
+    if model:
+        return model
+    from robothor.engine.model_tiers import fleet_model_tiers
+
+    tiers = fleet_model_tiers(_default_manifest_dir())
+    return tiers.reasoning or tiers.standard or JUDGE_MODEL
+
+
+def judge_chain(model: str | None = None) -> list[str]:
     """The judge's model followed by the instance's offline tier.
 
     A single cloud model meant the grading layer abstained for the whole of
@@ -555,10 +572,10 @@ def judge_chain(model: str = JUDGE_MODEL) -> list[str]:
     """
     from robothor.engine.llm_client import chain_with_last_resort
 
-    return chain_with_last_resort(model)
+    return chain_with_last_resort(_resolve_judge_model(model))
 
 
-async def judge_agent_run(bundle: EvidenceBundle, *, model: str = JUDGE_MODEL) -> Judgment | None:
+async def judge_agent_run(bundle: EvidenceBundle, *, model: str | None = None) -> Judgment | None:
     """Call the judge LLM once for one run; parse + clamp. None to abstain."""
     from robothor.engine.llm_client import llm_call
 

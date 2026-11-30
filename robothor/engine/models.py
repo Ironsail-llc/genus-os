@@ -518,6 +518,7 @@ class AgentConfig:
     checkpoint_enabled: bool = False
     verification_enabled: bool = False
     verification_prompt: str = ""
+    verification_model: str = ""
     difficulty_class: str = ""  # simple, moderate, complex, or empty (auto)
     lifecycle_hooks: list[dict[str, Any]] = field(default_factory=list)
     sandbox: str = "local"  # "local" (policy default) | "docker" (force) | "host" (opt out)
@@ -877,6 +878,8 @@ class WorkflowStepType(StrEnum):
     NOOP = "noop"
     PARALLEL = "parallel"
     APPROVAL = "approval"
+    LLM = "llm"
+    CLASSIFY = "classify"
 
 
 class WorkflowStepStatus(StrEnum):
@@ -936,8 +939,14 @@ class WorkflowStepDef:
     parallel_steps: list[WorkflowStepDef] = field(default_factory=list)
     max_concurrent: int = 0  # 0 = unbounded
 
-    # Approval step — suspends the run until a human decides.
-    prompt: str = ""  # The question, rendered from run context at ask time
+    # Approval / LLM / Classify step
+    prompt: str = ""  # Rendered from run context at run time
+    system_prompt: str = ""  # Optional system prompt for llm / classify steps
+    model: str = ""  # Explicit model ID or tier name (fast/standard/reasoning)
+    categories: list[str] = field(default_factory=list)  # Allowed labels for classify step
+    output_schema: dict[str, Any] | None = None  # Optional JSON schema for llm step
+    temperature: float = 0.0
+    max_tokens: int = 512
     approval_timeout_hours: int = 24
     # What to do when nobody answers by the deadline. "abort" is the default
     # because an unanswered "should I send this?" is not a yes; auto-approve
