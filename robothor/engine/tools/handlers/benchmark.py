@@ -38,6 +38,7 @@ from robothor.engine.models import TriggerType
 from robothor.engine.tools.constants import (
     BENCHMARK_TOOLS,
     CHAT_SEND_TOOLS,
+    DATADOG_TOOLS,
     DESKTOP_TOOLS,
     GOAL_TOOLS,
     GWS_TOOLS,
@@ -226,11 +227,15 @@ _BENCHMARK_EXTRA_READS: frozenset[str] = frozenset(
 #:
 #: The n8n reads (``N8N_TOOLS``) joined with the n8n monitor: they read the
 #: snapshot of the operator's REAL automations, so a graded run gets neither.
+#:
+#: The Datadog reads (``DATADOG_TOOLS``) read REAL application logs, which
+#: carry what customers and staff typed; a graded run gets neither.
 _BENCHMARK_WITHHELD_READS: frozenset[str] = frozenset(
     DESKTOP_TOOLS
     | BENCHMARK_TOOLS
     | GWS_TOOLS
     | N8N_TOOLS
+    | DATADOG_TOOLS
     | {
         "claude_code_status",
         "claude_code_wait",
@@ -240,6 +245,9 @@ _BENCHMARK_WITHHELD_READS: frozenset[str] = frozenset(
         "plugins_overview",
         # The REAL organisation: every reachable tenant's runs, costs, tasks.
         "org_overview",
+        # A child company's REAL connectors, through the bridge.
+        "org_tools",
+        "org_tool_read",
     }
     # The instance's REAL workflows and their run history.
     | {"list_workflows", "workflow_runs"}
@@ -354,6 +362,8 @@ _BENCHMARK_EXCLUDED_TOOLS: frozenset[str] = _BENCHMARK_WITHHELD_READS | frozense
         # previewing, writes the parent's watch snapshot: a graded run would
         # both see the operator's companies and swallow the next real change.
         "org_watch",
+        # Changes a child company's REAL systems through its own connectors.
+        "org_tool_write",
         # Asking a person mid-run. A graded agent must not be able to page the
         # operator, and a benchmark run has nobody watching it anyway — the
         # handler's own trigger gate would refuse, but a tool the harness never
