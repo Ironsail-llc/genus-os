@@ -234,13 +234,16 @@ _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 #: Subjects that name nobody in particular.
 _GENERIC_SUBJECT = re.compile(
     r"^(?:he|she|they|it|we|i|you|him|her|them|someone|somebody|everyone|nobody|user|"
-    r"this|that|there|(?:the|a|an|this|that|our|my|their|his|her|its)\s+.*)$",
+    r"this|that|there|(?:the|a|an|this|that|our|my|their|his|her|its)\s.*)$",
     re.IGNORECASE,
 )
 
-# Where a value stops: punctuation, or a clause about time or cause.
+# Where a value stops: punctuation, or a clause about time or cause. It does
+# not start with a whitespace run: next to the clause branch's own whitespace
+# that backtracks quadratically on a long run of spaces, and the caller strips
+# the value anyway.
 _VALUE_END = re.compile(
-    r"\s*(?:[,;!?]|\.(?:\s|$)|\s(?:since|last|this|next|because|as of|after|before|recently|"
+    r"(?:[,;!?]|\.(?:\s|$)|\s(?:since|last|this|next|because|as of|after|before|recently|"
     r"yesterday|today|ago|when|while|as a|as an|in \d{4}|in (?:january|february|march|april|"
     r"may|june|july|august|september|october|november|december|spring|summer|autumn|fall|"
     r"winter))\b)",
