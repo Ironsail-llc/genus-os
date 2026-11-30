@@ -557,7 +557,7 @@ Orsby"), so when the value changed later, the old statement read as current
 beside the fact that replaced it and the answer took the old value. At the
 end of `search_facts`, recall walks back from the facts it returns along
 `superseded_by` to the facts they replaced (up to
-`SUPERSEDED_WALK_DEPTH`, 8, steps; the caller's tenant only; migration 186
+`SUPERSEDED_WALK_DEPTH`, 8, steps; the caller's tenant only; migration 194
 indexes the column), and marks a conversation row that restates one with
 `restates_superseded`, the ids of the current facts (`mark_restatements`:
 the row holds at least `RESTATES_FACT_SHARE`, 75%, of the old fact's words,

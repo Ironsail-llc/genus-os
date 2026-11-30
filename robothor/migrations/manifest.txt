@@ -203,5 +203,5 @@ crm/180_memory_fact_utility.sql
 crm/181_memory_fact_scope_readers.sql
 crm/182_memory_graph_analyze.sql
 crm/183_memory_graph_question_relevance.sql
-crm/186_memory_facts_superseded_by_index.sql
 crm/193_memory_segment_windows.sql
+crm/194_memory_facts_superseded_by_index.sql

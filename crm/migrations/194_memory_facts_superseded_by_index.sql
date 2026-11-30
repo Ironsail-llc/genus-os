@@ -1,4 +1,4 @@
--- Migration 186: index memory_facts.superseded_by for recall's supersession walk.
+-- Migration 194: index memory_facts.superseded_by for recall's supersession walk.
 --
 -- Recall walks back from the facts it returns to the facts they replaced
 -- (robothor/memory/facts.py _superseded_predecessors), so that a conversation
