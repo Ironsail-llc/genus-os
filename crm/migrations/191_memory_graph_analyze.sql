@@ -1,4 +1,4 @@
--- Migration 182: planner statistics for the graph tables.
+-- Migration 191: planner statistics for the graph tables.
 --
 -- Migration 185 creates memory_mentions, memory_resolution_decisions and
 -- memory_relation_evidence and copies every edge's supporting fact into the
