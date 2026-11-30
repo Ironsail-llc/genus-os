@@ -678,10 +678,12 @@ async def store_fact(
             # Refused BEFORE the embedding call: a fact we will not keep should
             # not cost an embedding. Measured on a live corpus, this gate
             # refuses under 1%.
+            # The reason only: a fact's text is remembered content and does
+            # not belong in a log line.
             logger.info(
-                "store_fact refused by quality gate: %s | %.60s",
+                "store_fact refused by quality gate: %s (%d characters)",
                 _verdict.reason,
-                fact["fact_text"],
+                len(fact["fact_text"]),
             )
             return 0
 
