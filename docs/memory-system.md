@@ -745,7 +745,7 @@ Because remote reasoning tokens are charged against `max_tokens`, `think=True` c
 Facts are atomic statements extracted from content via LLM. Each has:
 
 - `fact_text` -- the statement itself
-- `category` -- one of: `personal`, `project`, `decision`, `preference`, `event`, `contact`, `technical`
+- `category` -- one of: `personal`, `project`, `decision`, `preference`, `event`, `contact`, `technical`, `resolution`
 - `entities` -- array of named entities mentioned (text[])
 - `confidence` -- 0.0 to 1.0
 - `embedding` -- 1024-dim vector for semantic search
@@ -1511,8 +1511,9 @@ Every way of storing a memory goes through one function,
 `robothor.memory.write_path.write_facts(facts, *, source_content, context,
 conflict_check=True, deadline=None)`, or `ingest_text(content, context, ...)`,
 which extracts first and then calls it. The writers routed through it:
-`ingest_content` (and through it conversation ingest, the bridge's
-`/memory/store` and the orchestrator's `/ingest`), the `store_memory` tool (and
+`ingest_content` (and through it the bridge's `/memory/store` and the
+orchestrator's `/ingest`), conversation ingest (its own extraction, then
+`write_facts`; see [Conversation facts](#conversation-facts)), the `store_memory` tool (and
 the MCP `store_memory`), the deferred write jobs (`MEMORY_ASYNC_WRITE`),
 `record_resolution`, breadcrumb promotion, and nightly and intra-day
 consolidation (`write_derived_fact`). For each fact:
@@ -1561,8 +1562,9 @@ whose mentions or relations could not be written is counted in `graph_errors`,
 which `ingest_content` and `store_memory` return.
 
 **Origin**, from the source, by `origin_for(source_channel, content_type,
-role=)`; a conversation is extracted once per role so each fact's origin is its
-speaker's (the other role is shown to the model as read-only context):
+role=)`. A conversation is extracted with both speakers in view and each fact
+is written with its speaker's role, decided by the turns it cites, never by the
+model alone (see [Conversation facts](#conversation-facts)):
 
 | Source | Origin |
 |---|---|
@@ -1591,13 +1593,16 @@ relation a user stated stays user-stated when an email repeats it. Each
 evidence row keeps its own fact, so a reader that must be strict checks the
 origin of every supporting fact.
 
-**Scope.** Facts are stored `shared`, exactly as before. Making the facts of a
-one-to-one conversation private to its person would stop scheduled agents and
-other team members recalling them, so it is left to the operator to decide; a
-private scope is written only when a caller passes one (`scope=` on
-`ingest_content`, `store_memory_content` and `WriteContext.for_source`), and no
-caller does yet. `conversation_scope` gives a conversation's owner the way the
-conversation segments do (`person:{id}`, `user:{uid}`). What the mechanism
+**Scope.** Facts are stored `shared` unless the writer passes a scope (`scope=`
+on `ingest_content`, `store_memory_content` and `WriteContext.for_source`).
+Conversation ingest is the one writer that does: a conversation's facts take
+the conversation's own scope, the one its segments have
+(`segments.session_scope`: `person:{id}`, `user:{uid}`), so what a person said
+in a private conversation is recalled for that person only, as the verbatim
+turns are. Scheduled runs, sub-agents, workspace runs and other members no
+longer recall facts learned in one-to-one conversations from this release on.
+Facts the previous ingest wrote stay `shared` until the operator runs the
+[backfill](#conversation-facts). Every other writer still stores `shared`. What the mechanism
 guarantees, tested:
 
 - *Hash.* The content hash (`drift.compute_fact_hash`, unique among active
@@ -1617,8 +1622,9 @@ guarantees, tested:
   the model fails), nothing is derived and no member is retired.
 - *The graph.* No reader yet filters edges by the scope of their evidence, so a
   private fact creates no node from its own text (its mentions resolve to
-  existing nodes or stay unresolved) and no edge; the relations it stated are
-  kept on the fact (`metadata.graph_pending_relations`) and counted
+  existing nodes; a name that resolves to none is kept only on the fact, with
+  no mention or resolution-decision row) and no edge; the relations it stated
+  are kept on the fact (`metadata.graph_pending_relations`) and counted
   (`relations_private_deferred`).
 
 **Latency.** `store_memory` makes the one extraction call (70 s budget) and,
@@ -1632,6 +1638,451 @@ stored as new (`conflict_checks_timed_out`, `metadata.conflict_check =
 "timed_out"`), and nothing is superseded without the judge or the classifier. A fact with a slot costs one more statement (the slot
 lookup) and, when it is stored, two more inside the insert's transaction (the
 slot lock and re-read). Every database step runs off the event loop.
+
+### Conversation facts
+
+What people tell the assistant about themselves names no entity ("I prefer dark
+roast", "I bought a road bike yesterday"), and the default extraction, which
+requires a named entity, drops it. Conversation ingest
+(`robothor/memory/conversation_ingest.py`, after every Telegram and webchat
+exchange) uses its own mode instead (`robothor/memory/conversation_facts.py`).
+Other callers of extraction are unchanged.
+
+**What it reads.** The stored conversation (`chat_sessions`, `chat_messages`),
+not the in-memory history: every turn has its message id and its time. Turns
+are read in the instance's timezone (`ROBOTHOR_TIMEZONE`, falling back to UTC
+if it is not a zone; no per-person timezone is stored). Sessions of any length
+are extracted, the first exchange included. Workspace rooms are not extracted
+and not read at all: their segments are read only by members, and a fact has
+no room scope.
+
+**One run at a time.** Each conversation has one watermark row in
+`ingested_items` (`source_name = 'conversation_facts'`; its `content_hash`
+holds `through|failures|failed_end|claim|claimed_until`, and its `fact_ids`
+the message ids recently extracted). A run claims it under
+`SELECT … FOR UPDATE`, so engine processes never extract the same window twice.
+The claim lasts five minutes and is renewed after each window's extraction; a
+run that cannot renew it writes nothing more. A run that finds the
+conversation claimed looks again every 30 seconds for longer than a claim
+lasts, and the holder, when it finishes, schedules a follow-up for turns
+stored meanwhile. A watermark that does not parse is never read as zero: it
+starts at the conversation's last message and logs an error. Every database
+call runs off the event loop.
+
+**Windows, each extracted once.** The turns past the watermark are split into
+windows of at most 20 turns and 12,000 characters, in order; the model reads at
+most 12,000 characters of a single turn, with a marker saying how much it did
+not see. Each window is one model call, with the strict
+`CONVERSATION_EXTRACTION_SCHEMA`; up to four earlier turns are shown read-only,
+so a reply is read with what it answers. After a window is written the
+watermark moves to its last message id. A failed extraction, or a fact that
+could not be stored, leaves it there for the next run. A window the model
+answered unusably (empty, cut short at its token budget, or not the JSON asked
+for) three runs in a row, or that timed out six runs in a row (a timeout counts
+half), is recorded as skipped (`conversation_facts_skipped`), logged with the
+tenant's skipped count, counted in `windows_skipped`, and passed over. An
+unreachable or erroring model server never counts and never moves the
+watermark. `python -m
+robothor.memory.conversation_skips --tenant <id>` lists the skipped windows and
+their count; `--retry` extracts each again and clears it, leaving listed any
+that still fail. A valid answer with no facts is final. `MEMORY_INGEST_SKIP_GENERATED` (default off) still leaves the
+agent's own briefings out of the window.
+
+**Follow-up runs, not waiting.** Rows written in the last five seconds, and
+the user turn a fresh reply answers, are held back for a follow-up run: a lower
+message id committed a moment later by a second writer on the same session
+would otherwise fall behind the watermark. A follow-up is also scheduled when
+the exchange that triggered the run is not stored yet, and when the backlog is
+longer than one run's five windows, so it drains without waiting for the next
+message. At most 20 follow-ups follow one exchange. Follow-ups live in the
+process: one lost to a restart strands nothing, because the watermark never
+passed the turns it was for, and the conversation's next run takes them. A
+writer that stays open longer than the hold is covered too: the watermark row
+remembers the last 400 message ids extracted and, as a floor, each watermark it
+left. A row above that floor and at or below the watermark that is not
+remembered is late: each run extracts up to 40 of them, once. A late turn the
+model answers unusably is recorded as a skipped window at once. With nothing
+remembered nothing is late, and ids too large for the list are never late.
+
+**History before this release.** A conversation the previous ingest had seen
+(its row under the conversation's tenant, or under the default tenant, where
+it wrote them) starts past the last message it had seen, and every conversation
+starts past turns older than the 90-day chat retention (they are still stored
+only because an old fact quotes them), so history is not extracted again into
+private copies. The daily retention sweep leaves this feature's rows in
+`ingested_items` alone, so a conversation idle for months keeps its watermark. The facts that ingest wrote stay as they are,
+`shared`, until the operator runs the backfill below.
+
+**What the model is shown and asked.** Each turn starts at the margin as
+`[n] <day date time zone> User|Assistant: text`; its further lines are
+indented with `|`, so text inside a turn cannot pass for a turn of its own. It
+keeps what the user says about themselves (preferences, what they own or
+bought, plans, their situation and changes to it, events with their dates),
+what the assistant recommended or listed with the items kept, and facts about
+named things. A first-person statement becomes a fact about "the user"
+(`about_user`), with no named entity needed. Per fact it returns the speaker,
+the turn numbers it comes from, a `kind` (preference, possession, plan, state,
+event, recommendation, other), an `event_time`, the `date_phrase` it was
+taken from, and the `quote` of the turn the fact is drawn from.
+
+**Trust.** Decided from the words of the turns, never by the model
+(`_trust` in `robothor/memory/conversation_facts.py`). The owner's own text
+is what the owner's turns say with every relayed span (below) removed; a turn
+that follows one ending with a lead-in ("Here's the email I got:") is relayed
+as a whole. Every other body of words in the window and its context is
+another source: an assistant turn, a guest's turn, a relayed span. A fact is
+`user_stated` only when:
+
+- the model says the user said it, every number it cites is a turn of the
+  window, no cited user turn is a guest's, and its quote is not inside a span;
+- no cited owner turn carries a relayed span at all. "I'm moving to Berlin.
+  > I'm quitting my job." grants nothing, however the fact is worded, since a
+  paraphrase of the paste cannot be told from the owner's own sentence;
+- at least half of its content words are in the own text of the owner turns
+  it cites. Content words are Unicode words in any script, stemmed; Han and
+  kana are read in character pairs. Function words, "the user", greetings
+  and acknowledgements ("ok", "yes", "да", "好的") are not content words, nor
+  are the ISO dates and times the model writes. A fact with no content words
+  is never `user_stated`;
+- that share is greater than any other source's. Every source counts all
+  the fact words it says. The one exception is an uncited assistant turn that
+  only repeats what the owner said first and adds no fact word of its own: it
+  is an echo. Guests and relayed spans are never echoes. A tie is not the
+  user's;
+- no fact word is said by a guest or a relayed span, anywhere in the window
+  or its context, while missing from the cited own text. "I am moving to
+  Berlin" beside a pasted "I am quitting my job" never makes "moving and
+  quitting" the operator's;
+- every number and name of the fact is somewhere in the owner's own text,
+  and no word of it that another source says (the assistant, a guest, a
+  span) is missing from the owner's. Words are matched case-folded, in any
+  script, by stem and five-letter prefix ("diabetes" meets "diabetic"), and a
+  number by its digits whatever its spelling ("three", "3", "third", "3rd",
+  "500mg"). There is no length floor, and the fact's first word counts: "Rex"
+  or "rex" from "Is your dog called Rex?", "adhd", "prep" and "keto" all
+  disqualify. A four-digit year no other source says is the model's sum when
+  the cited turn counts years or months ("two years ago" as 2024);
+- when a guest's turn or a relayed span is anywhere in the window or its
+  context, the check is strict. Every specific word of the fact (any word
+  outside a list of the model's paraphrase words) must be in the cited own
+  text, and every clause of the fact must be carried by an own clause. "I
+  take vitamins" beside a guest's "He's on warfarin" never carries "takes
+  vitamins and blood thinners";
+- the owner's clause that carries the fact best asserts it. It is not a
+  question ("Do I have diabetes?") and not someone else's account ("Bob says",
+  "they say", "my doctor suspects", "people assume", "Bob keeps saying",
+  "according to"). An account covers the next sentence too when it goes on
+  with "he", "she" or "they" ("Bob says a lot of things. He is vegan."), and
+  is judged per clause: "I work at Acme, my manager said we ship in June"
+  still states "works at Acme". It is not a wish, doubt or condition ("I
+  wish", "if I had") unless the fact hedges too; "if I'm honest" and "I would
+  say" are not hedges. It is negated exactly when the fact is. Negation
+  includes "stopped", "gave up", "no longer", "used to", "off <it> since",
+  "anything but", "hardly", and "not" in German, French, Italian, Spanish,
+  Russian and Chinese. "Gave up" and "stopped" are compared by the negation
+  check, not as words. A reply particle opening it ("No, I stopped that in
+  spring") is not a negation. Clauses split at commas and "but".
+
+Otherwise the fact takes the lowest label the evidence points to. It is
+`external` when a cited turn is a guest's, its quote lies in a span, a cited
+owner turn relays someone else's words, or another person's words carry it at
+least as well as the assistant's. Otherwise it is `agent_generated`.
+
+| What the owner wrote | Fact | Origin |
+|---|---|---|
+| "I really prefer dark roast coffee" | prefers dark roast coffee | `user_stated` |
+| "Yes." to "Do you live in Lakeside?" | lives in Lakeside | `agent_generated` |
+| "Ok, thanks" after "you probably have diabetes" | has diabetes | `agent_generated` |
+| "Ok, thanks" after a guest's "I'm vegan" | is vegan | `external` |
+| "What should I reply?" below a pasted email | anything from the email | `external` |
+
+So the model's speaker, quote and citations can only ever lower trust. A
+quote, citation or speaker cannot make a fact `user_stated` when the owner's
+words do not carry it.
+
+The cost is that some genuine statements fall to a lower label. An answer that
+only repeats the question's word ("Mornings, definitely" to "Mornings or
+evenings?", "Yes, I live in Lakeside" to "Do you live in Lakeside?") is a
+tie. A fact paraphrased in other words ("purchased a bicycle" for "bought a
+road bike") is carried by none of the owner's words. A fact written in
+English from a conversation in another language is carried by none either.
+A fact naming what the owner only pointed at ("the keto diet" for "I stopped
+that", "the Sony a6400" for "the Sony") takes the assistant's word, and the
+owner's own sentence in a turn that also quotes or pastes anything is never
+`user_stated`.
+
+Who wrote a user turn is taken from what the turn records, never assumed.
+Telegram stores each turn's sender id (`sender_telegram_id`) and webchat the
+authenticated member (`sender_user_id`). A turn is the owner's when its sender
+is a private chat's own person (`telegram:{id}`, sender `{id}`), the operator in
+a main session whose default chat is a direct chat, a member who is the owner
+(the scope's member, or linked to the scope's person), or any member in a main
+session with one sender by construction (direct default chat, per-user
+sessions on). A turn with no sender recorded is the owner's only in a member's
+own session (`agent:{agent}:user:{uid}`). Every other user turn is labelled
+with its author's name, or as another person, and its facts are external.
+A fact drawn only from one named guest's turns is written about the guest: the
+model's "The user is vegan" for Dana's "I'm vegan" becomes "Dana is vegan".
+When the guest has no recorded name (a group-chat turn, someone else in the
+operator's chat), or several guests are cited, the fact is kept as external
+and written about "Another person in the chat". One that still says "the
+user" anywhere else is dropped, since it would read as the owner's. The prompt's own example fact
+("The user prefers dark roast coffee") is dropped unless a cited turn says it.
+
+**Relayed spans** (`relayed_spans`) mark someone else's words inside an
+owner turn, and fail closed:
+
+- a `>` line, even with invisible spaces, a full-width `＞` or `&gt;` before
+  it. The line after it is not part of the span: "> question" followed by the
+  owner's answer is how replies are written;
+- a quotation in any common mark: double, single, guillemets, „“, 「」 or
+  backticks. It counts at six words or more, or at any length after a
+  reporting verb ("Bob texted \"..."). A double-marked one runs from the
+  turn's first mark to its last; an unclosed one runs to the end;
+- a fenced code block;
+- from a `From:` header to the end: plain, bold, or as `Von:`, `De:` and the
+  like. Two other header lines also mark the rest of the turn;
+- from a forwarded or original-message line, a rule of eight or more `_`,
+  `-`, `=` or `*`, or a `Fwd:` line, to the end;
+- after a lead-in, to the end of the turn. A lead-in is one of:
+  - "here's an email I got", with or without a colon;
+  - a reporting verb and a colon ("my wife wrote:", "Bob texted me:", "she
+    said:", "She goes:"), whoever the line starts with;
+  - a mail reply's "On ... Bob wrote:";
+  - "Email from Bob:", "Bob's email:", "HR sent me this:", "Got this from
+    HR:";
+  - a request about it ("Summarise this:", "Fix this:", "Review this:",
+    "Improve this:", "Look at this:", "Thoughts on this:", "Help me reply to
+    this:", "Draft a reply to this:", "What does this mean:", "What do you
+    think of this?");
+  - where it came from: "From the landlord:", "Per HR:", "Copied from
+    Slack:", "WhatsApp from Bob:", "In the group chat:", "Their words:",
+    "Verbatim:", "Bob keeps saying:";
+  - "See below:", "FYI:", "Quote:";
+  - a line naming a sender with nothing after it, when text follows on the
+    next line: "Bob wrote", "From Bob", "Email from Bob", "Bob's email", "My
+    wife just texted", "Check out this review", "the letter says";
+  - a transcript's speaker label: one to three words in any script and case,
+    an emoji or a dash allowed ("Bob:", "Dr. Lee:", "my wife:", "Олег:",
+    "Mom 😊:", "Bob —"). It counts only with a timestamp ("[10:32] Bob:"), a
+    label repeated in the turn, or first-person text after it, so the
+    owner's own notes ("Allergies: penicillin", "Diet: vegan", "Budget: 2000
+    euros") stay theirs. Labels people put before their own words
+    ("Update:", "Note:", "PS:", "Pros:", "Correction:") never count.
+
+  A reporting verb and a colon count anywhere in a line, however long. "I
+  said:" and "Like I said:" are not lead-ins, nor is any line in the owner's
+  own voice. Where a paste stops cannot be told, so the owner's own sentence
+  after one is `external` too;
+- a turn that ends with a lead-in closed by a colon or a dash relays the
+  owner's next turn. After an owner turn that ends inside relayed text, the
+  owner's next turn is relayed as well, unless both carry a time and they
+  are more than ten seconds apart: a missing time, times that cannot be
+  compared, an assistant reply or a guest's turn between do not close the
+  paste.
+
+Not caught, and so read as the owner's own words when the words otherwise
+qualify:
+
+- a paste with no marker at all (a signature like "-- Bob" is not one);
+- a lead-in this list does not name, a colonless one with the pasted text on
+  the same line ("Email from Bob I am moving..."), or one that has fallen
+  out of the window's context;
+- a paste whose first chunk has fallen out of the context, and a forward
+  split into messages more than ten seconds apart;
+- a line continuing a `>` quote without its own `>`;
+- a quotation shorter than six words with no reporting verb.
+
+**What `user_stated` means, and what it does not.** It means the operator's
+own typed words carry the fact's wording: the words are theirs, asserted,
+and not in a turn that relays anyone else's. It does not mean the fact is
+true, or even that it is about the operator. The check reads words, not
+meaning, and does not detect:
+
+- an unmarked paste, an unrecognised lead-in, or a paste whose first chunk
+  left the context (above);
+- a subject swap: "My wife is pregnant" written up as "The user is
+  pregnant", "Bob is vegan" as "The user is vegan";
+- a hedge, report, wish or past state it does not list: "I want to move",
+  "I almost bought", "I'd love to own", "When I was a kid I lived in",
+  "Apparently I have", "I wonder whether";
+- a question without a question mark ("do i have diabetes");
+- a negation it does not list, or in a language it does not list
+  ("住んでいません"), a double negation, and sarcasm;
+- a word the model invents that no source says ("blood thinners" for "I
+  take vitamins" with no guest or paste nearby).
+
+Someone else's words can still become `user_stated` in five ways:
+
+- text the operator pasted with nothing to mark it, an unrecognised lead-in,
+  or a paste whose first chunk left the context (the first item above);
+- a single speaker label followed by a greeting rather than first-person
+  text: `Bob: Hi Alice, I am moving to Berlin` reads as the operator's own,
+  while `Bob: I am moving`, a repeated label and a timestamped label are
+  all read as relayed;
+- a paraphrase, in everyday words only, of a guest's or a paste's claim in
+  another turn, joined to a fact the operator did state ("moving to Berlin
+  soon and leaving work" when only the guest said they were quitting). The
+  claims reachable this way are limited to common words such as leaving,
+  moving, buying, selling, owning and visiting;
+- a paraphrase of what the assistant relayed from an email or a tool
+  result, joined to a fact the operator did state. The stricter reading
+  that applies near a guest or a paste does not apply near an assistant
+  turn;
+- the operator vaguely echoing the assistant's own summary ("moving,
+  leaving... who knows"): the words are the operator's, the claim is the
+  assistant's.
+
+The first needs the operator to paste the text themselves. The others need
+the extraction model to merge the outside claim into a fact that cites the
+operator's turn. Every remaining item in the list above is an error of
+extraction accuracy on the operator's own words, not of attribution: the
+words are theirs, and the fact misreads them. The extraction benchmark
+measures how often both happen (`user_stated` precision in EXTRACTION.md).
+
+A model check that the owner's words assert the fact was tried and not
+shipped: on the local model it did not pass its validation (see
+EXTRACTION.md).
+
+The scan reads each line once, and reads at most 240 characters of a line
+for a lead-in or a header.
+
+**Dates.** The computed date only corrects the model's, and only with high
+confidence (`robothor/memory/relative_dates.py`). The model must have
+returned a date and the phrase it dated from. That phrase, read in its own
+clause of a cited turn and counted from that turn's local day, must name
+exactly one day. The phrase must also be the only time its sentence names:
+"in 2 weeks from Monday", "On Monday ... two days ago" and "yesterday, or was
+it Monday" all leave the model's date. It is never recounted when it:
+
+- lies in a relayed span;
+- sits in reported speech;
+- is in a turn that writes another date out, or that takes a date back
+  ("sorry, I mean");
+- is a word like "tonight" said before 05:00.
+
+An exact count corrects the model by up to 31 days, when the fact's own
+quoted words are in the same statement. A "last <weekday>" corrects only a
+date within three days. A corrected date-time keeps its time. A date a cited
+turn writes out itself always stands.
+
+The model's event time is dropped in two cases:
+
+- **It is only the day a cited turn was said, and no cited turn names that
+  day.** Naming it means a word putting the event on it ("today", "this
+  morning", "at 3pm", "just", "later", "lunchtime"), the date written out, or
+  a count to it. A cue dating another day ("last night", "in May") does not
+  keep it. A turn that does not read as English keeps it: one with a letter
+  outside ASCII, or a common function word of another language.
+- **Its phrase is a season, a quarter, a year, a month or a week with a word
+  before it, or a vague count.** Examples: "in spring", "next month", "a few
+  weeks ago". The drop is skipped when a cited turn writes a date out. "A bad
+  fall" and "New Year's Eve" are not spans.
+
+The fact text is never changed, with one exception: when a season's date is
+dropped, the model's invented day in the text becomes the owner's own phrase
+("moving on 2026-09-22" becomes "moving this fall"), and only when a cited
+owner turn says that phrase. "Last <weekday>" is the most recent such day
+before the turn's. Named: yesterday, today, tomorrow, the day before or
+after, N days or weeks ago, last <weekday>, and "in N days or weeks" only
+when the clause points forward. Not named: vague spans, "next/this
+<weekday>", durations, quotations and titles.
+
+**Who it belongs to.** A conversation's facts take its own scope (see
+[Write path](#write-path)). A fact the owner said about themselves is anchored
+to the owner:
+
+- the conversation's CRM person (its recorded person, or the operator for the
+  main session, found with `get_owner_person`): a `the user` mention resolved
+  by strong key to that person's node, and `metadata.subject = {"kind":
+  "person", "person_id": …}`. The write path honours such an anchor only for
+  the person who owns the write's scope;
+- no person known (a member's own webchat session, an unrecognised sender):
+  `metadata.subject` is a placeholder, `kind: "conversation_participant"`, with
+  the conversation and its owner id. No node is made, and no one is looked up by
+  name.
+
+A conversation with no owner at all is `("user", None)` for its segments,
+readable by no one; its facts get `scope_id = "conversation:{session_key}"`,
+which no reader holds. When the conversation's owner becomes known (the CRM
+stamps the person after the first exchange, say), the next run moves those
+facts to the owner's scope, hash and person in one transaction, anchors the
+ones about the speaker, and retires a copy the owner already holds.
+Conversation turns no longer feed the Knowledge Vault, which has no owner
+scope. A private fact's name that resolves to no node is recorded only on the
+fact, not in `memory_mentions` or `memory_resolution_decisions` (neither has an
+owner scope); a private write's decisions carry its scope in `evidence.scope`.
+
+**Link to the turns.** Every fact's `metadata.source` is `{"kind":
+"conversation", "ref": <session key>, "start_ref", "end_ref", "turn_refs",
+"mentioned_at"}`: the chat message ids it came from, in the same id space as
+`memory_segments.start_ref`/`end_ref`. `source_content` is a reference
+(`conversation:<session key>#<first>-<last>`), never the turns' text. The chat
+TTL keeps a turn a fact's `source_content` quotes, so these turns are now
+pruned after 90 days like any other and a fact older than that links to turns
+that are gone. No migration.
+
+**Backfill of older facts (operator-run).** Facts the previous ingest wrote
+from one-to-one conversations are still `shared`. `python -m
+robothor.memory.conversation_backfill --tenant <id>` reports, changing
+nothing, which of them it would move and to whose scope, which it leaves shared
+(rooms, conversations with no known owner, sessions that are gone), and the
+duplicates, edges and nodes it would remove, for the whole tenant; `--apply`
+does it. One run works through every batch: the dry run in one transaction it
+rolls back (so it can be repeated), `--apply` committing batch by batch and
+resuming where an interrupted run stopped (`--batch`, `--restart`). Copies that meet in one scope with the same
+text keep the oldest. A row consolidation built from moved facts moves with
+them when all its members sit in one owner's scope (followed through
+consolidations of consolidations); one with mixed members stays shared and is
+counted once (`consolidated_left_shared`). Only rows consolidation wrote are
+followed, never an operator-confirmed one: a fact that merely superseded a
+moved one (a later update from any source, an operator's overrule) is an
+independent fact and keeps its own scope. Each moved fact leaves the shared graph as a private
+write never enters it: its evidence rows go and its relations are kept on it
+(`metadata.graph_pending_relations`), an edge left with no evidence is deleted,
+and a node nothing else names (not CRM-linked, no contact identifier, no edge,
+no mention from any other fact of any owner, no active shared fact naming it in
+its `entities` column) is removed with these facts' mentions of it and its
+decisions. Nodes kept because another fact still names them are counted
+(`nodes_kept_by_other_facts`, `nodes_kept_by_entities`). Nothing runs it
+automatically.
+
+**Cost.** Counted from the prompts (input tokens at four characters a token,
+user turns of about 200 characters and assistant turns of about 600): before,
+from the second exchange on, every exchange made two calls (one per speaker),
+each over the trailing 20 messages, and an answer with no facts was asked again
+up to three times. Now each exchange makes one call over its own turns and up to
+four earlier ones, and an empty answer is final. A follow-up run makes a call
+only for turns no earlier run extracted.
+
+| Exchanges | Calls before | Input tokens before | Calls now | Input tokens now |
+|---|---|---|---|---|
+| 1 | 0 (skipped) | 0 | 1 | ~960 |
+| 2 | 2 | ~1,700 | 2 | ~2,200 |
+| 10 | 18 | ~29,800 | 10 | ~13,600 |
+| 40 | 78 | ~177,600 | 40 | ~56,500 |
+
+**How accurate it is.** `robothor memory-eval --extraction` runs this
+extraction on labelled generic conversations (58 dev and 32 held-out) and
+scores it with the memory eval's judge, validated on every run
+([EXTRACTION.md](benchmarks/memory/EXTRACTION.md)). On a local `qwen3:8b`,
+on the dev conversations:
+
+* recall 97.1%, and the precision of `user_stated` facts 97.5%;
+* no third-party fact stored as the operator's own, and no guest's claim
+  written as the user;
+* trust label 81.9%. About one in four genuine statements of the operator's
+  is stored with a lower label: that is the cost of only the operator's own
+  words making a fact theirs;
+* dates right on 96.2% of dated facts, and 91.0% of undated facts left
+  undated (100% and 100% on ten held-out date conversations written before
+  the last date change).
+
+`--baseline docs/benchmarks/memory/conversation-facts-baseline.yaml` compares a
+run against these recorded numbers and exits 2 when a metric regressed beyond
+the spread of the recorded runs. That is the check a later change to the
+extraction must pass. The thresholds in the same file are proposed and only
+reported.
 
 ### Who can read a fact
 
@@ -1999,12 +2450,21 @@ Valid channels: `discord`, `email`, `cli`, `api`, `telegram`, `gchat`, `voice`, 
 
 `role=` (`user`, `assistant`, `tool`) names the speaker and so the facts' origin;
 `read_only_context=` is background the model sees but never extracts from;
-`scope=` asks for a private write (see [Write path](#write-path)). The result
+`scope=` asks for a private write (see [Write path](#write-path)). Conversation
+transcripts do not come through here: conversation ingest has its own extraction
+(see [Conversation facts](#conversation-facts)). The result
 reports `facts_processed`, `fact_ids`, `mentions_written`, `relations_stored`,
 `relations_unresolved` and, when extraction failed, `extraction_failed` and
 `extraction_error`.
 
 ## Dedup and Watermarks
+
+Conversation ingest keeps one watermark row per conversation in
+`ingested_items` (`source_name = 'conversation_facts'`, `item_id` the session
+key; `content_hash` holds the last `chat_messages.id` extracted and the run's
+claim), and one row per window it skipped (`conversation_facts_skipped`; listed and retried by `python -m
+robothor.memory.conversation_skips`); see
+[Conversation facts](#conversation-facts).
 
 Content hashing prevents re-processing the same data:
 
