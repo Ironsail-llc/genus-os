@@ -20,7 +20,7 @@ import json
 import logging
 from typing import Any
 
-from robothor.db.connection import get_connection
+from robothor.db.connection import get_connection, tenant_scope
 from robothor.engine.sanitize import sanitize_log
 from robothor.memory import conversation_ingest as ci
 from robothor.memory.conversation_facts import extract_conversation_facts
@@ -104,7 +104,17 @@ async def _retry_one(tenant_id: str, window: dict[str, Any]) -> bool:
 
 
 async def retry_skipped(tenant_id: str, *, apply: bool = False) -> dict[str, Any]:
-    """The tenant's skipped windows (dry run), or retry them all (``apply``)."""
+    """The tenant's skipped windows (dry run), or retry them all (``apply``).
+
+    Runs bound to ``tenant_id``: these tables are under forced row-level
+    security, so a connection bound to the process's own tenant would see none
+    of another tenant's rows and report nothing skipped.
+    """
+    with tenant_scope(tenant_id):
+        return await _retry_skipped(tenant_id, apply=apply)
+
+
+async def _retry_skipped(tenant_id: str, *, apply: bool) -> dict[str, Any]:
     windows = await asyncio.to_thread(_skipped, tenant_id)
     report: dict[str, Any] = {
         "tenant_id": tenant_id,
