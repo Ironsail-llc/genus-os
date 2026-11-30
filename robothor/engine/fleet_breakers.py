@@ -90,8 +90,14 @@ def emit_breaker_trip(
     observed: Any,
     limit: Any,
     state: str = "open",
+    stateful: bool = True,
 ) -> None:
-    """Emit the canonical structured trip log and update Prometheus metrics."""
+    """Emit the canonical structured trip log and update Prometheus metrics.
+
+    Pass ``stateful=False`` for one-shot per-run stops (e.g. ``stuck_loop``,
+    ``runaway_cost_cap``) that have no cross-run open/closed recovery lifecycle,
+    so they increment the trip counter without latching the state gauge open.
+    """
     safe_scope = _sanitize_log_value(scope)
     clean_reason = _sanitize_log_value(short_reason(reason))
     logger.warning(
@@ -118,7 +124,8 @@ def emit_breaker_trip(
         },
     )
     metrics.record_circuit_breaker_trip(breaker, safe_scope, mode)
-    metrics.set_circuit_breaker_state(breaker, safe_scope, state)
+    if stateful:
+        metrics.set_circuit_breaker_state(breaker, safe_scope, state)
 
 
 def emit_breaker_recovery(*, breaker: str, scope: str, reason: str) -> None:
@@ -179,7 +186,7 @@ class _ScopeState:
     pause_task_created: bool = False
 
 
-def _engine_breaker_settings() -> tuple[int, int, float, int, int, int, str]:
+def _engine_breaker_settings() -> tuple[int, int, float, int, int, int]:
     """Read dynamic agent-breaker settings with safe defaults."""
     try:
         from robothor.settings import get_settings
@@ -192,14 +199,18 @@ def _engine_breaker_settings() -> tuple[int, int, float, int, int, int, str]:
             int(eng.agent_breaker_min_samples),
             int(eng.agent_breaker_window_seconds),
             int(eng.agent_breaker_cooldown_seconds),
-            str(eng.agent_breaker_mode),
         )
     except Exception:  # noqa: BLE001 - safe defaults when settings unavailable
-        return (5, 3, 0.60, 5, 3600, 900, "enforce")
+        return (5, 3, 0.60, 5, 3600, 900)
 
 
-def _spend_breaker_settings() -> tuple[float, float, float, str]:
-    """Read dynamic spend-velocity breaker settings with safe defaults."""
+def _spend_breaker_settings() -> tuple[float, float, float]:
+    """Read dynamic spend-velocity breaker settings with safe defaults.
+
+    ``hourly_cost_cap_usd`` is returned for informational snapshot reporting
+    only; enforcement applies strictly to ``daily_cost_cap_usd`` and
+    ``agent_hourly_cost_cap_usd``.
+    """
     try:
         from robothor.settings import get_settings
 
@@ -208,10 +219,9 @@ def _spend_breaker_settings() -> tuple[float, float, float, str]:
             float(prov.hourly_cost_cap_usd),
             float(prov.daily_cost_cap_usd),
             float(prov.agent_hourly_cost_cap_usd),
-            str(prov.spend_breaker_mode),
         )
     except Exception:  # noqa: BLE001 - safe defaults when settings unavailable
-        return (5.0, 0.0, 0.0, "observe")
+        return (5.0, 0.0, 0.0)
 
 
 class AgentErrorBreaker:
@@ -226,7 +236,6 @@ class AgentErrorBreaker:
         min_samples: int | None = None,
         window_seconds: int | None = None,
         cooldown_seconds: int | None = None,
-        mode: str | None = None,
         now: Callable[[], float] = time.monotonic,
     ) -> None:
         self._consecutive_override = consecutive_error_threshold
@@ -235,12 +244,11 @@ class AgentErrorBreaker:
         self._min_samples_override = min_samples
         self._window_override = window_seconds
         self._cooldown_override = cooldown_seconds
-        self._mode_override = mode
         self._now = now
         self._lock = threading.Lock()
         self._scopes: dict[str, _ScopeState] = {}
 
-    def _config(self) -> tuple[int, int, float, int, int, int, str]:
+    def _config(self) -> tuple[int, int, float, int, int, int]:
         defaults = _engine_breaker_settings()
         return (
             defaults[0] if self._consecutive_override is None else self._consecutive_override,
@@ -249,7 +257,6 @@ class AgentErrorBreaker:
             defaults[3] if self._min_samples_override is None else self._min_samples_override,
             defaults[4] if self._window_override is None else self._window_override,
             defaults[5] if self._cooldown_override is None else self._cooldown_override,
-            defaults[6] if self._mode_override is None else self._mode_override,
         )
 
     def _prune(self, st: _ScopeState, now_ts: float, window_seconds: int) -> None:
@@ -267,7 +274,6 @@ class AgentErrorBreaker:
         observed: float | int,
         limit: float | int,
         cooldown_seconds: float,
-        mode: str,
         manual: bool = False,
     ) -> None:
         was_open = st.state == "open" and st.manual == manual
@@ -287,7 +293,7 @@ class AgentErrorBreaker:
             emit_breaker_trip(
                 breaker=budget_stops.AGENT_ERROR_BREAKER,
                 scope=scope,
-                mode=mode,
+                mode="enforce",
                 reason=reason,
                 observed=observed,
                 limit=limit,
@@ -296,7 +302,7 @@ class AgentErrorBreaker:
 
     def check(self, scope: str) -> BreakerDecision:
         """Evaluate whether ``scope`` may start a run right now."""
-        _, _, _, _, window_seconds, cooldown_seconds, mode = self._config()
+        _, _, _, _, window_seconds, cooldown_seconds = self._config()
         now_ts = self._now()
         with self._lock:
             st = self._scopes.get(scope)
@@ -304,7 +310,7 @@ class AgentErrorBreaker:
                 return BreakerDecision(
                     allowed=True,
                     state="closed",
-                    mode=mode,
+                    mode="enforce",
                     breaker=budget_stops.AGENT_ERROR_BREAKER,
                     scope=scope,
                 )
@@ -314,7 +320,7 @@ class AgentErrorBreaker:
                 return BreakerDecision(
                     allowed=True,
                     state="closed",
-                    mode=mode,
+                    mode="enforce",
                     breaker=budget_stops.AGENT_ERROR_BREAKER,
                     scope=scope,
                 )
@@ -330,7 +336,7 @@ class AgentErrorBreaker:
                     return BreakerDecision(
                         allowed=True,
                         state="half_open",
-                        mode=mode,
+                        mode="enforce",
                         breaker=budget_stops.AGENT_ERROR_BREAKER,
                         scope=scope,
                         reason="cooldown elapsed; admitting single probe run",
@@ -339,11 +345,10 @@ class AgentErrorBreaker:
                         limit=st.trip_limit,
                         manual=False,
                     )
-                effective_mode = "enforce" if st.manual else mode
                 return BreakerDecision(
-                    allowed=(effective_mode != "enforce"),
+                    allowed=False,
                     state="open",
-                    mode=effective_mode,
+                    mode="enforce",
                     breaker=budget_stops.AGENT_ERROR_BREAKER,
                     scope=scope,
                     reason=st.trip_reason,
@@ -366,15 +371,15 @@ class AgentErrorBreaker:
                 return BreakerDecision(
                     allowed=True,
                     state="half_open",
-                    mode=mode,
+                    mode="enforce",
                     breaker=budget_stops.AGENT_ERROR_BREAKER,
                     scope=scope,
                     reason="admitting single half-open probe run",
                 )
             return BreakerDecision(
-                allowed=(mode != "enforce"),
+                allowed=False,
                 state="half_open",
-                mode=mode,
+                mode="enforce",
                 breaker=budget_stops.AGENT_ERROR_BREAKER,
                 scope=scope,
                 reason="half-open probe already in flight",
@@ -382,6 +387,27 @@ class AgentErrorBreaker:
                 observed=st.trip_observed,
                 limit=st.trip_limit,
             )
+
+    def is_blocked(self, scope: str) -> bool:
+        """Return True when ``scope`` is blocked without mutating state or claiming a probe."""
+        _, _, _, _, window_seconds, cooldown_seconds = self._config()
+        now_ts = self._now()
+        with self._lock:
+            st = self._scopes.get(scope)
+            if st is None:
+                return False
+            self._prune(st, now_ts, window_seconds)
+            if st.state == "closed":
+                return False
+            if st.state == "open":
+                return st.manual or now_ts < st.open_until
+            probe_ttl = float(max(cooldown_seconds, 60))
+            probe_expired = (
+                st.probe_in_flight
+                and st.probe_started_at > 0.0
+                and (now_ts - st.probe_started_at) >= probe_ttl
+            )
+            return st.probe_in_flight and not probe_expired
 
     def release_probe(self, scope: str) -> None:
         """Release an admitted half-open probe slot if the caller did not execute."""
@@ -410,9 +436,10 @@ class AgentErrorBreaker:
         Emits a trip at most once on the ``closed -> open`` transition and honors
         ``cooldown_seconds`` against ``last_run_at`` so scheduled jobs recover via
         a single ``half_open`` probe after cooldown instead of staying wedged.
+        Respects ``ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS=0`` as disabled.
         """
-        consec_limit, _, _, _, _, cooldown_seconds, mode = self._config()
-        threshold = consec_limit if consec_limit > 0 else db_error_threshold
+        consec_limit, _, _, _, _, cooldown_seconds = self._config()
+        threshold = consec_limit if consec_limit >= 0 else db_error_threshold
         if threshold <= 0 or consecutive_errors < threshold:
             return
 
@@ -453,7 +480,6 @@ class AgentErrorBreaker:
                 observed=consecutive_errors,
                 limit=threshold,
                 cooldown_seconds=remaining,
-                mode=mode,
             )
 
     def record_outcome(
@@ -471,7 +497,6 @@ class AgentErrorBreaker:
             min_samples,
             window_seconds,
             cooldown_seconds,
-            mode,
         ) = self._config()
         now_ts = self._now()
         sig = "" if ok else _normalize_error_signature(error)
@@ -507,7 +532,7 @@ class AgentErrorBreaker:
                 return BreakerDecision(
                     allowed=(not st.manual),
                     state=st.state,
-                    mode=mode,
+                    mode="enforce",
                     breaker=budget_stops.AGENT_ERROR_BREAKER,
                     scope=scope,
                     manual=st.manual,
@@ -534,7 +559,6 @@ class AgentErrorBreaker:
                     observed=st.consecutive_errors,
                     limit=consec_limit,
                     cooldown_seconds=cooldown_seconds,
-                    mode=mode,
                 )
             elif not st.manual:
                 self._evaluate_trip(
@@ -545,14 +569,12 @@ class AgentErrorBreaker:
                     rate_limit=rate_limit,
                     min_samples=min_samples,
                     cooldown_seconds=cooldown_seconds,
-                    mode=mode,
                 )
 
-            effective_mode = "enforce" if st.manual else mode
             return BreakerDecision(
-                allowed=(st.state != "open" or effective_mode != "enforce"),
+                allowed=(st.state != "open"),
                 state=st.state,
-                mode=effective_mode,
+                mode="enforce",
                 breaker=budget_stops.AGENT_ERROR_BREAKER,
                 scope=scope,
                 reason=st.trip_reason,
@@ -572,7 +594,6 @@ class AgentErrorBreaker:
         rate_limit: float,
         min_samples: int,
         cooldown_seconds: int,
-        mode: str,
     ) -> None:
         if ident_limit > 0 and scope_state.consecutive_identical_errors >= ident_limit:
             self._open_scope(
@@ -586,7 +607,6 @@ class AgentErrorBreaker:
                 observed=scope_state.consecutive_identical_errors,
                 limit=ident_limit,
                 cooldown_seconds=cooldown_seconds,
-                mode=mode,
             )
             return
         if consec_limit > 0 and scope_state.consecutive_errors >= consec_limit:
@@ -598,7 +618,6 @@ class AgentErrorBreaker:
                 observed=scope_state.consecutive_errors,
                 limit=consec_limit,
                 cooldown_seconds=cooldown_seconds,
-                mode=mode,
             )
             return
         total = len(scope_state.outcomes)
@@ -614,7 +633,6 @@ class AgentErrorBreaker:
                     observed=round(ratio, 4),
                     limit=rate_limit,
                     cooldown_seconds=cooldown_seconds,
-                    mode=mode,
                 )
 
     def manual_trip(
@@ -631,10 +649,9 @@ class AgentErrorBreaker:
                 observed=1,
                 limit=1,
                 cooldown_seconds=0,
-                mode="enforce",
                 manual=True,
             )
-            return self._scope_snapshot(scope, st, self._now(), self._config()[4], "enforce")
+            return self._scope_snapshot(scope, st, self._now(), self._config()[4])
 
     def reset(self, scope: str, reason: str = "operator_reset") -> dict[str, Any]:
         """Explicitly close and clear breaker state for ``scope``."""
@@ -687,7 +704,6 @@ class AgentErrorBreaker:
         st: _ScopeState,
         now_ts: float,
         window_seconds: int,
-        mode: str,
     ) -> dict[str, Any]:
         self._prune(st, now_ts, window_seconds)
         total = len(st.outcomes)
@@ -698,7 +714,7 @@ class AgentErrorBreaker:
         return {
             "scope": scope,
             "state": st.state,
-            "mode": "enforce" if st.manual else mode,
+            "mode": "enforce",
             "manual": st.manual,
             "reason": st.trip_reason,
             "consecutive_errors": st.consecutive_errors,
@@ -711,17 +727,24 @@ class AgentErrorBreaker:
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
         """Return a thread-safe live status mapping for every tracked scope."""
-        _, _, _, _, window_seconds, _, mode = self._config()
+        _, _, _, _, window_seconds, _ = self._config()
         now_ts = self._now()
         with self._lock:
             return {
-                scope: self._scope_snapshot(scope, st, now_ts, window_seconds, mode)
+                scope: self._scope_snapshot(scope, st, now_ts, window_seconds)
                 for scope, st in sorted(self._scopes.items())
             }
 
 
 class SpendVelocityBreaker:
-    """Thread-safe rolling 1h and 24h fleet & per-agent USD spend breaker."""
+    """Thread-safe rolling 1h and 24h fleet & per-agent USD spend breaker.
+
+    Enforces only explicit spend-velocity ceilings (``ROBOTHOR_DAILY_COST_CAP_USD``
+    and ``ROBOTHOR_AGENT_HOURLY_COST_CAP_USD``, both disabled at ``0.0`` by default).
+    The legacy ``ROBOTHOR_HOURLY_COST_CAP_USD`` ($5/hr reporting threshold handled
+    by ``pool.py`` / ``admission.py``) is surfaced in :meth:`snapshot` for operator
+    visibility and is never turned into a hard stop.
+    """
 
     def __init__(
         self,
@@ -729,26 +752,23 @@ class SpendVelocityBreaker:
         hourly_cost_cap_usd: float | None = None,
         daily_cost_cap_usd: float | None = None,
         agent_hourly_cost_cap_usd: float | None = None,
-        mode: str | None = None,
         now: Callable[[], float] = time.monotonic,
     ) -> None:
         self._hourly_override = hourly_cost_cap_usd
         self._daily_override = daily_cost_cap_usd
         self._agent_hourly_override = agent_hourly_cost_cap_usd
-        self._mode_override = mode
         self._now = now
         self._lock = threading.Lock()
         self._entries: deque[tuple[float, str, float]] = deque()
         self._run_high_water: OrderedDict[str, float] = OrderedDict()
         self._open_scopes: set[str] = set()
 
-    def _config(self) -> tuple[float, float, float, str]:
+    def _config(self) -> tuple[float, float, float]:
         defaults = _spend_breaker_settings()
         return (
             defaults[0] if self._hourly_override is None else self._hourly_override,
             defaults[1] if self._daily_override is None else self._daily_override,
             defaults[2] if self._agent_hourly_override is None else self._agent_hourly_override,
-            defaults[3] if self._mode_override is None else self._mode_override,
         )
 
     def _prune(self, now_ts: float) -> None:
@@ -872,11 +892,15 @@ class SpendVelocityBreaker:
         }
 
     def check(self, agent_id: str | None = None) -> BreakerDecision:
-        """Evaluate rolling 1h/24h spend against configured caps."""
-        hourly_cap, daily_cap, agent_hourly_cap, mode = self._config()
+        """Evaluate rolling 24h fleet and 1h per-agent spend against configured caps.
+
+        ``ROBOTHOR_HOURLY_COST_CAP_USD`` ($5/hr reporting cap) is intentionally
+        not enforced here; it stays observe-only in ``pool.py`` / ``admission.py``.
+        """
+        _, daily_cap, agent_hourly_cap = self._config()
         now_ts = self._now()
         with self._lock:
-            fleet_1h, fleet_24h, agent_1h = self._compute_windows(now_ts, agent_id)
+            _, fleet_24h, agent_1h = self._compute_windows(now_ts, agent_id)
 
             breach: tuple[str, str, str, float, float] | None = None
             if agent_id and agent_hourly_cap > 0 and agent_1h >= agent_hourly_cap:
@@ -886,14 +910,6 @@ class SpendVelocityBreaker:
                     f"agent_1h_spend (${agent_1h:.2f} >= ${agent_hourly_cap:.2f})",
                     round(agent_1h, 4),
                     agent_hourly_cap,
-                )
-            elif hourly_cap > 0 and fleet_1h >= hourly_cap:
-                breach = (
-                    "fleet",
-                    "ROBOTHOR_HOURLY_COST_CAP_USD",
-                    f"fleet_1h_spend (${fleet_1h:.2f} >= ${hourly_cap:.2f})",
-                    round(fleet_1h, 4),
-                    hourly_cap,
                 )
             elif daily_cap > 0 and fleet_24h >= daily_cap:
                 breach = (
@@ -912,16 +928,16 @@ class SpendVelocityBreaker:
                     emit_breaker_trip(
                         breaker=budget_stops.SPEND_VELOCITY_CAP,
                         scope=scope,
-                        mode=mode,
+                        mode="enforce",
                         reason=reason,
                         observed=observed,
                         limit=limit,
                         state="open",
                     )
                 return BreakerDecision(
-                    allowed=(mode != "enforce"),
+                    allowed=False,
                     state="open",
-                    mode=mode,
+                    mode="enforce",
                     breaker=budget_stops.SPEND_VELOCITY_CAP,
                     scope=scope,
                     reason=reason,
@@ -943,7 +959,7 @@ class SpendVelocityBreaker:
         return BreakerDecision(
             allowed=True,
             state="closed",
-            mode=mode,
+            mode="enforce",
             breaker=budget_stops.SPEND_VELOCITY_CAP,
             scope=agent_id or "fleet",
         )
@@ -963,8 +979,12 @@ class SpendVelocityBreaker:
             )
 
     def snapshot(self) -> dict[str, Any]:
-        """Return live rolling 1h/24h spend windows and configured caps."""
-        hourly_cap, daily_cap, agent_hourly_cap, mode = self._config()
+        """Return live rolling 1h/24h spend windows and configured caps.
+
+        ``hourly_cost_cap_usd`` is included for operator reporting visibility
+        only and does not open the breaker.
+        """
+        hourly_cap, daily_cap, agent_hourly_cap = self._config()
         now_ts = self._now()
         with self._lock:
             self._prune(now_ts)
@@ -978,15 +998,14 @@ class SpendVelocityBreaker:
                     fleet_1h += cost
                     agents_1h[aid] = agents_1h.get(aid, 0.0) + cost
             tripped = bool(
-                (hourly_cap > 0 and fleet_1h >= hourly_cap)
-                or (daily_cap > 0 and fleet_24h >= daily_cap)
+                (daily_cap > 0 and fleet_24h >= daily_cap)
                 or (
                     agent_hourly_cap > 0
                     and any(val >= agent_hourly_cap for val in agents_1h.values())
                 )
             )
             return {
-                "mode": mode,
+                "mode": "enforce",
                 "state": "open" if tripped else "closed",
                 "fleet_1h_usd": round(fleet_1h, 4),
                 "fleet_24h_usd": round(fleet_24h, 4),
@@ -1206,6 +1225,15 @@ def check_hook_breaker(agent_id: str, *, tenant_id: str) -> bool:
     return False
 
 
+def is_workflow_breaker_blocked(workflow_id: str) -> bool:
+    """Return True if ``workflow:<id>`` is currently blocked without claiming a probe."""
+    scope = _workflow_scope(workflow_id)
+    fleet = get_fleet_breakers()
+    if fleet.agent_breaker.is_blocked(scope):
+        return True
+    return not fleet.spend_breaker.check(scope).allowed
+
+
 def check_workflow_breaker(workflow_id: str, *, tenant_id: str) -> bool:
     """Check AgentErrorBreaker and SpendVelocityBreaker for ``workflow:<id>``.
 
@@ -1229,6 +1257,29 @@ def check_workflow_breaker(workflow_id: str, *, tenant_id: str) -> bool:
             return True
 
     return False
+
+
+def sync_final_run_cost(run: Any) -> float:
+    """Best-effort sync of a finished run's cumulative USD spend into SpendVelocityBreaker.
+
+    Called from ``run_finalizer.py`` so interactive, sub-agent, workflow,
+    scheduled, and hook LLM spend (including final-iteration spend) is always
+    captured and de-duplicated by ``run_id``.
+    """
+    try:
+        cost = float(getattr(run, "total_cost_usd", 0.0) or 0.0)
+        if cost <= 0:
+            return 0.0
+        agent_id = str(getattr(run, "agent_id", "") or "unknown")
+        run_id = getattr(run, "id", None) or getattr(run, "run_id", None)
+        spend_breaker = get_fleet_breakers().spend_breaker
+        if run_id:
+            return spend_breaker.sync_run_cost(str(run_id), agent_id, cost)
+        spend_breaker.record_spend(agent_id, cost)
+        return cost
+    except Exception:  # noqa: BLE001 - spend tracking must never break finalization
+        logger.debug("Final run spend sync failed", exc_info=True)
+        return 0.0
 
 
 def record_run_outcome(

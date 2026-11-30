@@ -13,6 +13,7 @@ Mounted via :func:`robothor.engine.health._mount_subsystem_routers`:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Any
@@ -99,7 +100,8 @@ def get_breakers_router() -> APIRouter:
         try:
             from robothor.engine.tracking import update_schedule_state
 
-            update_schedule_state(
+            await asyncio.to_thread(
+                update_schedule_state,
                 agent_id=safe_scope,
                 tenant_id=ctx.tenant_id,
                 consecutive_errors=0,

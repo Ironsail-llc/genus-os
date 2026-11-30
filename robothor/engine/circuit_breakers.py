@@ -32,7 +32,6 @@ class GuardState:
     consecutive_identical_calls: int = 0
     stuck_loop_tripped: bool = False
     runaway_cost_tripped: bool = False
-    spend_velocity_observed: bool = False
     spend_velocity_tripped: bool = False
     #: High-water cumulative ``cost_usd`` seen per external ``job_id`` so polling
     #: tools (e.g. ``claude_code_wait`` / ``claude_code_status``) add only deltas.
@@ -170,6 +169,7 @@ def check_stuck_loop(session: Any, agent_config: Any, state: Any) -> bool:
             reason=reason,
             observed=state.consecutive_identical_calls,
             limit=threshold,
+            stateful=False,
         )
     except Exception:  # noqa: BLE001 - telemetry must not prevent the stop
         logger.debug("Stuck-loop trip telemetry failed", exc_info=True)
@@ -232,6 +232,7 @@ def check_runaway_cost(session: Any, agent_config: Any, state: Any) -> bool:
             reason=reason,
             observed=round(cost, 4),
             limit=effective_cap,
+            stateful=False,
         )
     except Exception:  # noqa: BLE001 - telemetry must not prevent the stop
         logger.debug("Runaway-cost trip telemetry failed", exc_info=True)
@@ -268,31 +269,17 @@ def check_spend_velocity(session: Any, agent_config: Any, state: Any) -> bool:
     if decision.state != "open":
         return False
 
-    if decision.mode == "enforce":
-        state.spend_velocity_tripped = True
-        budget_stops.stop_at_circuit_breaker(
-            session,
-            stop=budget_stops.SPEND_VELOCITY_CAP,
-            setting=decision.setting,
-            limit=decision.limit,
-            observed=decision.observed,
-            reason=decision.reason,
-            answer=budget_stops.SPEND_VELOCITY_ANSWER,
-        )
-        return True
-
-    if not state.spend_velocity_observed:
-        state.spend_velocity_observed = True
-        budget_stops.record(
-            session,
-            stop=budget_stops.SPEND_VELOCITY_CAP,
-            reason=decision.reason,
-            setting=decision.setting,
-            limit=decision.limit,
-            observed=decision.observed,
-            mode="observe",
-        )
-    return False
+    state.spend_velocity_tripped = True
+    budget_stops.stop_at_circuit_breaker(
+        session,
+        stop=budget_stops.SPEND_VELOCITY_CAP,
+        setting=decision.setting,
+        limit=decision.limit,
+        observed=decision.observed,
+        reason=decision.reason,
+        answer=budget_stops.SPEND_VELOCITY_ANSWER,
+    )
+    return True
 
 
 def check_circuit_breakers(session: Any, agent_config: Any, state: Any) -> bool:

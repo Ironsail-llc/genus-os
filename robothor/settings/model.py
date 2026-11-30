@@ -641,8 +641,8 @@ class ProviderSettings(SettingsGroup):
     daily_cost_cap_usd: float = declare(
         0.0,
         "ROBOTHOR_DAILY_COST_CAP_USD",
-        "Fleet-wide rolling 24-hour USD spend threshold evaluated by the spend "
-        "velocity circuit-breaker (0 disables).",
+        "Fleet-wide rolling 24-hour USD spend ceiling enforced by the spend "
+        "velocity circuit-breaker once configured (0 disables).",
         restart_required=False,
         restart_units=(),
         since="unreleased",
@@ -650,18 +650,8 @@ class ProviderSettings(SettingsGroup):
     agent_hourly_cost_cap_usd: float = declare(
         0.0,
         "ROBOTHOR_AGENT_HOURLY_COST_CAP_USD",
-        "Per-agent rolling 1-hour USD spend threshold evaluated by the spend "
-        "velocity circuit-breaker (0 disables).",
-        restart_required=False,
-        restart_units=(),
-        since="unreleased",
-    )
-    spend_breaker_mode: Literal["observe", "enforce"] = declare(
-        "observe",
-        "ROBOTHOR_SPEND_BREAKER_MODE",
-        "Mode for the rolling fleet and per-agent spend velocity circuit-breaker "
-        "('observe' records a budget_stop and continues; 'enforce' stops or skips "
-        "runs once a configured spend velocity cap is exceeded).",
+        "Per-agent rolling 1-hour USD spend ceiling enforced by the spend "
+        "velocity circuit-breaker once configured (0 disables).",
         restart_required=False,
         restart_units=(),
         since="unreleased",
@@ -945,15 +935,6 @@ class EngineSettings(SettingsGroup):
         "ROBOTHOR_AGENT_BREAKER_COOLDOWN_SECONDS",
         "Seconds an automatically opened agent error circuit-breaker stays open "
         "before transitioning to half-open for a single probe run.",
-        restart_required=False,
-        restart_units=(),
-        since="unreleased",
-    )
-    agent_breaker_mode: Literal["observe", "enforce"] = declare(
-        "enforce",
-        "ROBOTHOR_AGENT_BREAKER_MODE",
-        "Mode for the agent error circuit-breaker ('enforce' skips runs while "
-        "open; 'observe' records the trip and allows execution).",
         restart_required=False,
         restart_units=(),
         since="unreleased",

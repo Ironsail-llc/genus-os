@@ -1250,9 +1250,9 @@ class EventHooks:
         workflow is busy or the tool-call rate limit is full.
         """
         workflow_id = wf.id
-        from robothor.engine.fleet_breakers import check_workflow_breaker, release_breaker_probe
+        from robothor.engine.fleet_breakers import is_workflow_breaker_blocked
 
-        if check_workflow_breaker(f"workflow:{workflow_id}", tenant_id=self.config.tenant_id):
+        if is_workflow_breaker_blocked(f"workflow:{workflow_id}"):
             logger.warning(
                 "Hook workflow skipped: circuit breaker open for workflow:%s (%s:%s)",
                 workflow_id,
@@ -1271,7 +1271,6 @@ class EventHooks:
             and not _requeues_when_busy(wf, stream, event_type)
             and is_running(f"workflow:{workflow_id}")
         ):
-            release_breaker_probe(f"workflow:{workflow_id}")
             logger.info("Workflow %s already running, skipping duplicate", workflow_id)
             return
         logger.info("Hook triggering workflow: %s via %s:%s", workflow_id, stream, event_type)
@@ -1293,7 +1292,6 @@ class EventHooks:
             )
             return
         if not accepted:
-            release_breaker_probe(f"workflow:{workflow_id}")
             logger.error(
                 "Workflow %s backlog is full: %s:%s goes to the dead-letter stream",
                 workflow_id,

@@ -51,8 +51,8 @@ raises a `critical` alert, which is how the stop of a scheduled run is heard.
 
 | Budget | Setting (default) | When it is reached |
 |---|---|---|
-| Fleet hourly cost cap (`hourly_cost_cap`) | `ROBOTHOR_HOURLY_COST_CAP_USD` (5.0; 0 turns the report off) | Scheduled runs are still admitted by `admission.py`. The run carries a `budget_stop` step with mode `observe`, and a warning alert is raised (at most once an hour). Also evaluated by `SpendVelocityBreaker` (`ROBOTHOR_SPEND_BREAKER_MODE`). |
-| Fleet rolling 24h & per-agent 1h spend velocity (`spend_velocity_cap`) | `ROBOTHOR_DAILY_COST_CAP_USD` (0.0 = off), `ROBOTHOR_AGENT_HOURLY_COST_CAP_USD` (0.0 = off), `ROBOTHOR_SPEND_BREAKER_MODE` (`observe` \| `enforce`, default `observe`) | Tracked across rolling 1-hour and 24-hour windows in `fleet_breakers.py` (`SpendVelocityBreaker`). Evaluated at scheduled/hook admission and between tool iterations in `circuit_breakers.py`. In `observe` mode it records one `budget_stop` step per run and continues; in `enforce` mode it skips new runs or terminates the active run cleanly with `budget_exhausted`. |
+| Fleet hourly cost cap (`hourly_cost_cap`) | `ROBOTHOR_HOURLY_COST_CAP_USD` (5.0; 0 turns the report off) | Scheduled runs are still admitted by `admission.py`. The run carries a `budget_stop` step with mode `observe`, and a warning alert is raised (at most once an hour). Surfaced in `GET /api/breakers` for reporting visibility only; never stops or refuses a run. |
+| Fleet rolling 24h & per-agent 1h spend velocity (`spend_velocity_cap`) | `ROBOTHOR_DAILY_COST_CAP_USD` (0.0 = off), `ROBOTHOR_AGENT_HOURLY_COST_CAP_USD` (0.0 = off) | Tracked across rolling 1-hour and 24-hour windows in `fleet_breakers.py` (`SpendVelocityBreaker`). Evaluated at scheduled/hook/workflow admission and between tool iterations in `circuit_breakers.py`. Disabled until configured; once set, skips new runs or terminates the active run cleanly with `budget_exhausted` (`mode=enforce`). |
 | Runaway-token hard cap (`runaway_token_cap`) | `ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS` (5,000,000) | The run stops before its next model call. It is recorded with `budget_exhausted`, the reason as its error message, an ERROR step and the `budget_stop` step (mode `enforce`), and the critical alert is raised. No wrap-up call is made. The person who asked gets a plain answer: the request grew too large; narrow it or split it. |
 | Runaway-cost circuit breaker (`runaway_cost_cap`) | `ROBOTHOR_RUNAWAY_COST_USD` (25.0; 0 turns it off) | Stops a single runaway run cleanly once its spend reaches the ceiling (honoring any larger per-agent `max_cost_usd` and skipping `continuous` agents without a cap). Records `budget_exhausted`, an ERROR step, a `budget_stop` step (mode `enforce`), emits `circuit_breaker_tripped`, increments Prometheus trip metrics, and raises a critical alert. |
 | Runaway-token alert (`ROBOTHOR_RUNAWAY_ALERT_TOKENS`) | 500,000 | An alert, batched to one page an hour. The run continues. |
@@ -87,7 +87,7 @@ or workflow run partway through.
 | Fleet hourly cost cap | `pool.py` `FleetPool.cost_cap_crossed`, `admission.py` `admit` | See above | No; never refuses | The step on the run and a warning alert | Budget (report) | yes, observe |
 | Fleet concurrency and interactive reservation | `pool.py` `can_start` | `ROBOTHOR_MAX_CONCURRENT_AGENTS` (3), `ROBOTHOR_RESERVED_INTERACTIVE_SLOTS` (1), admission flags (off) | Refuses scheduled fires only | SKIPPED deferral row and a guardrail event | Control (capacity) | no |
 | Capacity governor | `capacity_governor.py` | Mode policy and thermal readings | No; lowers the pool's slot count | Log "Capacity: mode=..." | Control | no |
-| Cron dedup, agent error breaker, spend velocity, safety timeout | `scheduler.py`, `hooks.py`, `fleet_breakers.py` | `ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS` (5), `ROBOTHOR_AGENT_BREAKER_IDENTICAL_ERRORS` (3), `ROBOTHOR_AGENT_BREAKER_ERROR_RATE` (0.60), `ROBOTHOR_AGENT_BREAKER_MIN_SAMPLES` (5), `ROBOTHOR_AGENT_BREAKER_WINDOW_SECONDS` (3600), `ROBOTHOR_AGENT_BREAKER_COOLDOWN_SECONDS` (900), `ROBOTHOR_AGENT_BREAKER_MODE` (`enforce`); timeout + 120 s | Refuses scheduled and hook fires while open (single half-open probe after cooldown) | Structured `event=circuit_breaker_tripped` log, Prometheus metrics, and a paused CRM task for scheduled runs | Control (safety) | yes, `agent_error_breaker` / `spend_velocity_cap` |
+| Cron dedup, agent error breaker, spend velocity, safety timeout | `scheduler.py`, `hooks.py`, `workflow_backlog.py`, `fleet_breakers.py` | `ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS` (5; 0 = off), `ROBOTHOR_AGENT_BREAKER_IDENTICAL_ERRORS` (3; 0 = off), `ROBOTHOR_AGENT_BREAKER_ERROR_RATE` (0.60; 0.0 = off), `ROBOTHOR_AGENT_BREAKER_MIN_SAMPLES` (5), `ROBOTHOR_AGENT_BREAKER_WINDOW_SECONDS` (3600), `ROBOTHOR_AGENT_BREAKER_COOLDOWN_SECONDS` (900); timeout + 120 s | Refuses scheduled, hook, and queued workflow runs while open (single half-open probe after cooldown) | Structured `event=circuit_breaker_tripped` log, Prometheus metrics, and a paused CRM task for scheduled runs | Control (safety) | yes, `agent_error_breaker` / `spend_velocity_cap` |
 | Workflow already running or rate-limited | `workflow.py` | `rate_limit_per_minute` (0, meaning 60) | Refuses at start | SKIPPED "Skipped: workflow already running" or "Deferred: tool-call rate limit reached" | Control / budget (calls) | no |
 
 ### The run loop
@@ -155,22 +155,26 @@ or turn limits, the engine uses rolling anomaly circuit-breakers in
     on scheduled agent runs (cron, heartbeat, worker, ambient) and event-hook
     agent triggers (hook events skipped by an open breaker are delayed-requeued
     and dead-lettered if the requeue budget expires, never silently dropped).
-    `workflow:<id>` scopes are enforced on both cron-triggered workflows
-    (`CronScheduler._run_workflow`) and hook-triggered workflows
-    (`EventHooks._run_workflow`, which dead-letters skipped events). Interactive
+    `workflow:<id>` scopes are enforced on cron-triggered workflows
+    (`CronScheduler._run_workflow`), hook-triggered workflows
+    (`EventHooks._run_workflow`, which dead-letters skipped events), and
+    queued workflow backlog draining (`WorkflowBacklog._drain` / `run_now`,
+    which pauses queued entries in Redis while tripped). Interactive
     chat turns, explicit manual `/api/agents/{id}/trigger` requests, and nested
     workflow agent steps are not blocked by `AgentErrorBreaker` (in-loop safety
     and spend breakers still apply to every run).
 * **Spend velocity breaker (`SpendVelocityBreaker`)**: maintains a thread-safe
   rolling 24-hour spend buffer warmed from recent `agent_runs` rows in
   PostgreSQL at engine boot (`seed_from_runs()`) and updated live from
-  incremental tool cost deltas and run completions (de-duplicated per `run_id`).
-  After warm-start, spend is tracked in-process per engine replica. Evaluates
-  rolling 1-hour fleet spend (`ROBOTHOR_HOURLY_COST_CAP_USD`), rolling 24-hour
-  fleet spend (`ROBOTHOR_DAILY_COST_CAP_USD`, default `0.0` disabled), and
-  rolling 1-hour per-agent spend (`ROBOTHOR_AGENT_HOURLY_COST_CAP_USD`, default
-  `0.0` disabled). Controlled by `ROBOTHOR_SPEND_BREAKER_MODE` (`observe` by
-  default; `enforce` stops or skips runs).
+  incremental tool cost deltas and run completions (`run_finalizer.py` for
+  interactive, sub-agent, workflow, scheduled, and hook runs, de-duplicated per
+  `run_id`). After warm-start, spend is tracked in-process per engine replica.
+  Enforces rolling 24-hour fleet spend (`ROBOTHOR_DAILY_COST_CAP_USD`, default
+  `0.0` disabled) and rolling 1-hour per-agent spend
+  (`ROBOTHOR_AGENT_HOURLY_COST_CAP_USD`, default `0.0` disabled) directly once
+  configured. The existing observe-only `ROBOTHOR_HOURLY_COST_CAP_USD` ($5/hr
+  reporting threshold) is included in snapshots for visibility only and never
+  stops or refuses a run.
 * **In-loop safety breakers**: `stuck_loop` (`ROBOTHOR_STUCK_LOOP_THRESHOLD`)
   and `runaway_cost_cap` (`ROBOTHOR_RUNAWAY_COST_USD`) stop single runaway runs
   cleanly between tool iterations without truncating normal reasoning.
@@ -180,7 +184,7 @@ or turn limits, the engine uses rolling anomaly circuit-breakers in
 Every trip emits a structured `WARNING` line:
 
 ```text
-event=circuit_breaker_tripped breaker=<name> scope=<scope> state=open mode=<observe|enforce> reason="<reason>" observed=<val> limit=<val>
+event=circuit_breaker_tripped breaker=<name> scope=<scope> state=open mode=enforce reason="<reason>" observed=<val> limit=<val>
 ```
 
 Every automatic recovery or manual reset emits:
@@ -194,7 +198,7 @@ The engine exposes four Prometheus metrics on `/metrics`:
 | Metric | Type | Labels | Purpose |
 |---|---|---|---|
 | `robothor_circuit_breaker_trips_total` | Counter | `breaker`, `scope`, `mode` | Total circuit-breaker trips |
-| `robothor_circuit_breaker_state` | Gauge | `breaker`, `scope` | Live state (`0=closed`, `1=open`, `2=half_open`) |
+| `robothor_circuit_breaker_state` | Gauge | `breaker`, `scope` | Live state (`0=closed`, `1=open`, `2=half_open`) for stateful breakers (`agent_error_breaker`, `spend_velocity_cap`); one-shot per-run stops (`stuck_loop`, `runaway_cost_cap`) increment trips only |
 | `robothor_budget_stops_total` | Counter | `stop`, `mode` | Total structured `budget_stop` records |
 | `robothor_spend_usd_total` | Counter | `agent_id` | Cumulative incremental USD spend per agent |
 
