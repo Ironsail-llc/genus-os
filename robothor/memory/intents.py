@@ -353,7 +353,7 @@ async def infer_intents_from_facts(*, tenant_id: str = "", fact_limit: int = 50)
             format=_INFER_SCHEMA,
             think=False,
         )
-        proposed = parse_llm_json(raw) if isinstance(raw, str) else raw
+        proposed = parse_llm_json(raw, expect=list) if isinstance(raw, str) else raw
     except Exception as e:  # noqa: BLE001 — inference is best-effort
         logger.warning("infer_intents_from_facts failed: %s", e)
         return []

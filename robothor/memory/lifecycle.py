@@ -263,7 +263,7 @@ Fact: "{content}" """
             timeout=timeout_s,
         )
 
-        parsed = parse_llm_json(raw)
+        parsed = parse_llm_json(raw, expect=dict)
         score = float(parsed.get("score", 0.5))
         return max(floor, min(1.0, score))
 
@@ -685,7 +685,7 @@ Return up to 3 insights. Each insight must:
             think=False,
         )
 
-        parsed = parse_llm_json(raw)
+        parsed = parse_llm_json(raw, expect=dict)
         raw_insights = parsed.get("insights", [])
     except Exception as e:
         logger.warning("Insight discovery LLM call failed: %s", e)

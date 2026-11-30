@@ -23,16 +23,32 @@ def strip_llm_wrappers(text: str) -> str:
     return _WHOLE_FENCE_RE.sub(r"\1", cleaned).strip()
 
 
-def parse_llm_json(raw: str) -> Any:
+def _matches_expect(value: Any, expect: type[Any] | tuple[type[Any], ...] | None) -> bool:
+    return expect is None or isinstance(value, expect)
+
+
+def parse_llm_json(
+    raw: str,
+    *,
+    expect: type[Any] | tuple[type[Any], ...] | None = None,
+) -> Any:
     """Parse JSON from an LLM response, stripping think tags, fences, and prose.
 
     Extraction order:
     1. Strip ``<think>``/``<thinking>``/``<reasoning>`` blocks and try direct ``json.loads``.
     2. Extract fenced code blocks (preferring ``json`` or untagged blocks) and try ``json.loads``.
-    3. Scan for balanced ``{...}`` or ``[...]`` spans via :meth:`json.JSONDecoder.raw_decode`.
+    3. Scan non-overlapping top-level ``{...}`` / ``[...]`` spans via
+       :meth:`json.JSONDecoder.raw_decode`. When ``expect`` is ``None`` or
+       accepts ``dict``, top-level JSON objects are preferred over prose-level
+       bracket spans (such as ``[3]`` citations).
+
+    Args:
+        raw: Raw LLM response text.
+        expect: Optional expected Python type(s) (e.g. ``dict`` or ``list``).
+            Candidates not matching ``isinstance(value, expect)`` are skipped.
 
     Raises:
-        json.JSONDecodeError: If no valid JSON value can be extracted.
+        json.JSONDecodeError: If no valid matching JSON value can be extracted.
     """
     if not isinstance(raw, str):
         raise json.JSONDecodeError("Expected string input", str(raw), 0)
@@ -42,7 +58,9 @@ def parse_llm_json(raw: str) -> Any:
         raise json.JSONDecodeError("Empty LLM JSON response", raw, 0)
 
     try:
-        return json.loads(cleaned)
+        direct = json.loads(cleaned)
+        if _matches_expect(direct, expect):
+            return direct
     except json.JSONDecodeError:
         pass
 
@@ -56,19 +74,37 @@ def parse_llm_json(raw: str) -> Any:
             if not candidate:
                 continue
             try:
-                return json.loads(candidate)
+                value = json.loads(candidate)
             except json.JSONDecodeError:
                 continue
+            if _matches_expect(value, expect):
+                return value
 
-    # Balanced span scanning using JSONDecoder.raw_decode across every '{' or '[' start.
+    # Non-overlapping top-level span scan: advance past each decoded span so an
+    # object inside a top-level array is never misread as a standalone object.
     decoder = json.JSONDecoder()
-    for idx, ch in enumerate(cleaned):
+    top_level: list[Any] = []
+    idx = 0
+    length = len(cleaned)
+    while idx < length:
+        ch = cleaned[idx]
         if ch not in "{[":
+            idx += 1
             continue
         try:
-            value, _ = decoder.raw_decode(cleaned, idx)
-            return value
+            value, end = decoder.raw_decode(cleaned, idx)
         except json.JSONDecodeError:
+            idx += 1
             continue
+        if _matches_expect(value, expect):
+            top_level.append(value)
+        idx = max(end, idx + 1)
+
+    if top_level:
+        if expect is None:
+            for item in top_level:
+                if isinstance(item, dict):
+                    return item
+        return top_level[0]
 
     raise json.JSONDecodeError("No valid JSON found in LLM response", cleaned, 0)

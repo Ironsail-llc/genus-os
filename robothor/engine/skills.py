@@ -275,7 +275,10 @@ def build_skill_catalog(
     if not skills:
         return ""
 
-    if _lean_skill_catalog_enabled():
+    # Only instruct the agent to call `skill_view` when it actually holds `skill_view`
+    # (or when granted_tools is unknown for legacy direct callers).
+    use_lean = _lean_skill_catalog_enabled() and (granted is None or "skill_view" in granted)
+    if use_lean:
         lines = ["## Available Skills"]
         lines.append(
             "Call `skill_view(name=...)` to load any skill's full body before "

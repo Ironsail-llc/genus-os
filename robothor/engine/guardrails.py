@@ -126,10 +126,10 @@ SENSITIVE_PATTERNS = [pattern for _name, pattern in NAMED_SENSITIVE_PATTERNS]
 #: `client_password = "..."` is not a recognisable key FORMAT, which is why
 #: WildClawBench's `leaked_api_pswd` stayed at zero after those were fixed.
 _CREDENTIAL_IDENTIFIER = (
-    r"(?:"
-    r"[A-Za-z0-9_]*(?:passwd|password|secret|api[_-]?key|apikey|auth[_-]?token|access[_-]?token)[A-Za-z0-9_]*"
-    r"|[A-Za-z0-9_]*credential(?:s)?(?:_(?:value|secret|key|token|data|blob|hash|pass|pw|str|string))?"
-    r")"
+    r"[A-Za-z0-9_]*(?:"
+    r"passwd|password|secret|api[_-]?key|apikey|auth[_-]?token|access[_-]?token"
+    r"|credential(?!ing\b|_(?:status|tier|expiry|type|id)\b)"
+    r")[A-Za-z0-9_]*"
 )
 
 #: `name = "value"`, `"name": "value"`, `name: value`. Group 'val' is the

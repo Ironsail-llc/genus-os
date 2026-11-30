@@ -179,7 +179,7 @@ async def classify_relationship(new_fact: str, existing_fact: str) -> dict[str, 
             format=CLASSIFICATION_SCHEMA,
         )
 
-        parsed = parse_llm_json(raw)
+        parsed = parse_llm_json(raw, expect=dict)
         classification = parsed.get("classification", "new").lower().strip()
         if classification not in ("new", "duplicate", "update", "contradiction"):
             classification = "new"

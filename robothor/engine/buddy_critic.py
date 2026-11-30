@@ -536,7 +536,7 @@ def _extract_json(raw: str) -> dict[str, Any] | None:
     if not raw or not raw.strip():
         return None
     try:
-        parsed = parse_llm_json(raw)
+        parsed = parse_llm_json(raw, expect=dict)
     except json.JSONDecodeError:
         return None
     return parsed if isinstance(parsed, dict) else None

@@ -373,11 +373,13 @@ class ToolTurnMixin:
 
         await self._dispatch_post_tool_hook(call, req, redact_tool_result(result))
 
-        # ── [COST] Propagate tool-reported costs (e.g., deep_reason RLM) ──
+        # ── [COST] Propagate tool-reported costs (deltas for cumulative job polls) ──
         if isinstance(result, dict) and not error_msg:
-            tool_cost = result.get("cost_usd")
-            if tool_cost and isinstance(tool_cost, (int, float)) and tool_cost > 0:
-                session.run.total_cost_usd += tool_cost
+            from robothor.engine.loop_guards import tool_cost_delta
+
+            delta = tool_cost_delta(req.guard_state, call.inner[0], result)
+            if delta > 0:
+                session.run.total_cost_usd += delta
 
         await self._emit_tool_end(call, req, result, error_msg)
 

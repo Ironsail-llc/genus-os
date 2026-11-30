@@ -319,7 +319,7 @@ def parse_judgment(raw: str | dict[str, Any], *, run_id: str) -> Judgment | None
     """
     if isinstance(raw, str):
         try:
-            data = parse_llm_json(raw)
+            data = parse_llm_json(raw, expect=dict)
         except (json.JSONDecodeError, TypeError):
             logger.debug("judge: unparseable JSON for run %s", run_id)
             return None

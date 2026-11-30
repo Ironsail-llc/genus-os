@@ -142,7 +142,7 @@ def _parse_markdown_defaults(text: str) -> dict[str, Any]:
     if not text or not text.strip():
         return _default_budget()
     try:
-        parsed = parse_llm_json(text)
+        parsed = parse_llm_json(text, expect=dict)
     except json.JSONDecodeError as e:
         if "```json" in text:
             logger.warning("autonomy_defaults.md has invalid JSON: %s", e)

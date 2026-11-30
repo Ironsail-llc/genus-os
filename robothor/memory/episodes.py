@@ -121,7 +121,7 @@ async def _summarize_cluster(cluster: list[dict[str, Any]]) -> tuple[str, str]:
             format=schema,
             think=False,
         )
-        data = parse_llm_json(raw) if raw else {}
+        data = parse_llm_json(raw, expect=dict) if raw else {}
         title = (data.get("title") or "").strip() or fallback_title
         summary = (data.get("summary") or "").strip() or fallback_summary
         return title[:200], summary[:1000]

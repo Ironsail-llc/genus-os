@@ -405,7 +405,7 @@ async def extract_facts(
         if not raw:
             return []
 
-        parsed = parse_llm_json(raw)
+        parsed = parse_llm_json(raw, expect=dict)
         raw_facts = parsed.get("facts", [])
 
         seen: set[str] = set()

@@ -35,7 +35,6 @@ from typing import Any
 _SEPARATOR = "\n\n---\n\n"
 _TIME_MARKER = f"{_SEPARATOR}Current time:"
 _EPHEMERAL = {"type": "ephemeral"}
-_COMPACTION_MARKERS = ("[RETAINED CONTEXT]", "[CONVERSATION SUMMARY]")
 
 
 def anthropic_cache_control(ttl: str | None = None) -> dict[str, Any]:
@@ -55,9 +54,12 @@ def anthropic_cache_control(ttl: str | None = None) -> dict[str, Any]:
 
 def _has_compaction_marker(messages: list[dict[str, Any]]) -> bool:
     """Return True if any non-initial message indicates session compaction occurred."""
+    from robothor.engine.compaction import RETAINED_CONTEXT_MARKER, SUMMARY_MARKER
+
+    markers = (RETAINED_CONTEXT_MARKER, SUMMARY_MARKER)
     for msg in messages[1:]:
         content = msg.get("content")
-        if isinstance(content, str) and any(m in content for m in _COMPACTION_MARKERS):
+        if isinstance(content, str) and any(m in content for m in markers):
             return True
     return False
 

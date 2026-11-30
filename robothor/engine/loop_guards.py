@@ -29,7 +29,7 @@ import hashlib
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine import budget_stops
@@ -56,6 +56,40 @@ class GuardState:
     consecutive_identical_calls: int = 0
     stuck_loop_tripped: bool = False
     runaway_cost_tripped: bool = False
+    #: High-water cumulative ``cost_usd`` seen per external ``job_id`` so polling
+    #: tools (e.g. ``claude_code_wait`` / ``claude_code_status``) add only deltas.
+    job_cost_high_water: dict[str, float] = field(default_factory=dict)
+
+
+#: Polling tools whose repeated identical responses while a background job is
+#: actively queued/running are expected waiting, not a stuck loop.
+_ACTIVE_POLL_TOOLS: frozenset[str] = frozenset({"claude_code_wait", "claude_code_status"})
+_ACTIVE_POLL_STATUSES: frozenset[str] = frozenset({"queued", "running"})
+
+
+def tool_cost_delta(state: GuardState | None, tool_name: str, result: Any) -> float:
+    """Return the incremental USD spend reported by ``result``.
+
+    External job-polling tools (e.g. ``claude_code_status`` / ``claude_code_wait``)
+    report the job's *cumulative* ``cost_usd`` alongside ``job_id`` on every call.
+    Tracking a high-water mark per ``job_id`` ensures repeated polls add only new
+    spend deltas instead of multiplying the job's cost on every poll.
+    """
+    del tool_name
+    if not isinstance(result, dict):
+        return 0.0
+    raw_cost = result.get("cost_usd")
+    if not isinstance(raw_cost, (int, float)) or isinstance(raw_cost, bool) or raw_cost <= 0:
+        return 0.0
+    cost = float(raw_cost)
+    job_id = result.get("job_id")
+    if state is not None and isinstance(job_id, str) and job_id:
+        prev = state.job_cost_high_water.get(job_id, 0.0)
+        if cost <= prev:
+            return 0.0
+        state.job_cost_high_water[job_id] = cost
+        return cost - prev
+    return cost
 
 
 def _stable_hash(value: Any) -> str:
@@ -76,9 +110,17 @@ def record_tool_outcome(
     """Track consecutive identical ``(tool_name, args_hash, result_hash)`` calls.
 
     Returns the updated consecutive identical call count (0 if ``state`` is None).
+    Active background-job polls (``queued`` / ``running``) do not increment the
+    stuck-loop counter.
     """
     if state is None:
         return 0
+    if (
+        tool_name in _ACTIVE_POLL_TOOLS
+        and isinstance(result, dict)
+        and str(result.get("status", "")).lower() in _ACTIVE_POLL_STATUSES
+    ):
+        return state.consecutive_identical_calls
     signature = (tool_name, _stable_hash(tool_args), _stable_hash(result))
     if signature == state.last_tool_signature:
         state.consecutive_identical_calls += 1
@@ -212,7 +254,11 @@ def _stuck_loop(session: Any, agent_config: Any, state: GuardState) -> bool:
 
 
 def _runaway_cost(session: Any, agent_config: Any, state: GuardState) -> bool:
-    """Emergency per-run USD spend circuit-breaker (default $25; 0 disables)."""
+    """Emergency per-run USD spend circuit-breaker (default $25; 0 disables).
+
+    Honors larger explicit per-agent ``max_cost_usd`` ceilings and does not
+    clip ``continuous`` agents that declare no per-run dollar cap.
+    """
     if state.runaway_cost_tripped:
         return False
     cap = 25.0
@@ -225,25 +271,30 @@ def _runaway_cost(session: Any, agent_config: Any, state: GuardState) -> bool:
     if cap <= 0:
         return False
 
+    agent_max = float(getattr(agent_config, "max_cost_usd", 0.0) or 0.0)
+    if getattr(agent_config, "continuous", False) and agent_max <= 0:
+        return False
+    effective_cap = max(cap, agent_max)
+
     cost = float(getattr(session.run, "total_cost_usd", 0.0) or 0.0)
-    if cost < cap:
+    if cost < effective_cap:
         return False
 
-    reason = f"runaway_cost_circuit_breaker (${cost:.2f}/${cap:.2f})"
+    reason = f"runaway_cost_circuit_breaker (${cost:.2f}/${effective_cap:.2f})"
     logger.error(
         "Runaway-cost circuit-breaker tripped: agent=%s run=%s cost=$%.4f cap=$%.2f",
         agent_config.id,
         session.run_id,
         cost,
-        cap,
+        effective_cap,
     )
-    _spawn_runaway_cost_alert(session, agent_config, cost, cap)
+    _spawn_runaway_cost_alert(session, agent_config, cost, effective_cap)
     state.runaway_cost_tripped = True
     budget_stops.stop_at_circuit_breaker(
         session,
         stop=budget_stops.RUNAWAY_COST_CAP,
         setting="ROBOTHOR_RUNAWAY_COST_USD",
-        limit=cap,
+        limit=effective_cap,
         observed=round(cost, 4),
         reason=reason,
         answer=budget_stops.RUNAWAY_COST_ANSWER,

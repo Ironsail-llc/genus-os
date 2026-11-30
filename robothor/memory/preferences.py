@@ -186,7 +186,7 @@ async def extract_preferences_from_facts(
                 format=schema,
                 think=False,
             )
-            data = parse_llm_json(raw) if raw else {}
+            data = parse_llm_json(raw, expect=dict) if raw else {}
         except Exception as e:
             logger.debug("preference extract failed for fact %s: %s", fact["id"], e)
             stats["skipped"] += 1

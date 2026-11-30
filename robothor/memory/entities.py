@@ -142,7 +142,7 @@ Text: {text}"""
             format=ENTITY_EXTRACTION_SCHEMA,
         )
 
-        parsed = parse_llm_json(raw)
+        parsed = parse_llm_json(raw, expect=dict)
 
         entities = parsed.get("entities", [])
         if not isinstance(entities, list):
@@ -720,7 +720,7 @@ async def infer_relations(
                 format=RELATION_INFERENCE_SCHEMA,
             )
 
-            parsed = parse_llm_json(raw)
+            parsed = parse_llm_json(raw, expect=dict)
             relations = parsed.get("relations", [])
             if not isinstance(relations, list):
                 continue

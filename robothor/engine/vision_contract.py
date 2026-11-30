@@ -291,7 +291,7 @@ def _from_json(text: str) -> tuple[str, str] | None:
     if not text.startswith("{"):
         return None
     try:
-        loaded = parse_llm_json(text)
+        loaded = parse_llm_json(text, expect=dict)
     except (ValueError, TypeError):
         return None
     if not isinstance(loaded, dict):

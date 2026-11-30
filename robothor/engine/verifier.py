@@ -102,7 +102,7 @@ async def verify_output(
             if not content:
                 continue
 
-            data = parse_llm_json(content)
+            data = parse_llm_json(content, expect=dict)
             return VerificationResult(
                 passed=bool(data.get("passed", True)),
                 confidence=float(data.get("confidence", 0.5)),

@@ -173,7 +173,7 @@ async def generate_plan(
                 continue
 
             _warn_if_truncated(response, m)
-            data = parse_llm_json(content)
+            data = parse_llm_json(content, expect=dict)
             return PlanResult(
                 success=True,
                 difficulty=data.get("difficulty", "moderate"),
@@ -301,7 +301,7 @@ async def replan(
                 continue
 
             _warn_if_truncated(response, m)
-            data = parse_llm_json(content)
+            data = parse_llm_json(content, expect=dict)
             return PlanResult(
                 success=True,
                 difficulty=data.get("difficulty", original_plan.difficulty),
