@@ -22,6 +22,7 @@ from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
 from robothor.engine.json_utils import parse_llm_json
 from robothor.memory import generation
+from robothor.memory.graph_schema import RELATION_ORIGINS, Origin
 
 logger = logging.getLogger(__name__)
 
@@ -229,6 +230,7 @@ async def add_relation(
     confidence: float = 1.0,
     *,
     tenant_id: str = "",
+    origin: str | None = None,
 ) -> int:
     """Add a relationship between two entities.
 
@@ -239,22 +241,36 @@ async def add_relation(
         fact_id: Optional ID of the fact this relation was derived from.
         confidence: Confidence score for the relation.
         tenant_id: Tenant scope for data isolation.
+        origin: Who asserted the edge (one of ``RELATION_ORIGINS``), written
+            only when the edge is new. An edge that already exists keeps the
+            origin it has, so a derivation never relabels a stated edge. None
+            leaves it unset.
 
     Returns:
         Relation ID.
     """
+    if origin is not None and origin not in RELATION_ORIGINS:
+        raise ValueError(f"unknown relation origin: {origin!r}")
     _tenant = tenant_id or DEFAULT_TENANT
     with get_connection() as conn:
         cur = conn.cursor()
         cur.execute(
             """
-            INSERT INTO memory_relations (source_entity_id, target_entity_id, relation_type, fact_id, confidence, tenant_id)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            INSERT INTO memory_relations (source_entity_id, target_entity_id, relation_type, fact_id, confidence, tenant_id, origin)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (tenant_id, source_entity_id, target_entity_id, relation_type) DO UPDATE
             SET confidence = GREATEST(memory_relations.confidence, EXCLUDED.confidence)
             RETURNING id
             """,
-            (source_id, target_id, relation_type, fact_id, confidence, _tenant),
+            (
+                source_id,
+                target_id,
+                relation_type,
+                fact_id,
+                confidence,
+                _tenant,
+                None if origin is None else str(origin),
+            ),
         )
         rel_id: int = cur.fetchone()[0]
 
@@ -773,7 +789,13 @@ async def infer_relations(
                 confidence = min(float(rel.get("confidence", 0.6)), MAX_INFERRED_CONFIDENCE)
                 fact_ref = pair["shared_fact_ids"][0] if pair.get("shared_fact_ids") else None
                 rel_id = await add_relation(
-                    src_id, tgt_id, rel_type, fact_ref, confidence, tenant_id=_tenant
+                    src_id,
+                    tgt_id,
+                    rel_type,
+                    fact_ref,
+                    confidence,
+                    tenant_id=_tenant,
+                    origin=Origin.INFERRED,
                 )
                 stored.append(
                     {
