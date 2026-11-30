@@ -60,7 +60,7 @@ def tool_cost_delta(state: Any, tool_name: str, result: Any) -> float:
     cost = float(raw_cost)
     job_id = result.get("job_id")
     if state is not None and isinstance(job_id, str) and job_id:
-        prev = state.job_cost_high_water.get(job_id, 0.0)
+        prev = float(state.job_cost_high_water.get(job_id, 0.0))
         if cost <= prev:
             return 0.0
         state.job_cost_high_water[job_id] = cost
