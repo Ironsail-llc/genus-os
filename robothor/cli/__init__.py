@@ -803,7 +803,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to the eval suite YAML",
     )
     memeval_parser.add_argument(
-        "--tenant", default=None, help="Isolated eval tenant (default: memory-eval)"
+        "--tenant",
+        default=None,
+        help="Isolated eval tenant (default: memory-eval; memory-eval-world with --world)",
     )
     memeval_parser.add_argument(
         "--keep", action="store_true", help="Skip cleanup of seeded facts (debugging)"
@@ -820,6 +822,135 @@ def _build_parser() -> argparse.ArgumentParser:
         "--triggered-by",
         default="manual",
         help="Provenance recorded alongside the result (e.g. cron)",
+    )
+    memeval_parser.add_argument(
+        "--world",
+        action="store_true",
+        help="Run the generated synthetic world instead of the suite file",
+    )
+    memeval_parser.add_argument(
+        "--world-seed",
+        type=int,
+        default=1,
+        help="Seed for the synthetic world (same seed, same world)",
+    )
+    memeval_parser.add_argument(
+        "--world-size",
+        choices=["small", "full"],
+        default="full",
+        help="Synthetic world size",
+    )
+    memeval_parser.add_argument(
+        "--split",
+        choices=["dev", "held_out", "all"],
+        default="dev",
+        help="Which world cases to score",
+    )
+    memeval_parser.add_argument(
+        "--answers",
+        action="store_true",
+        help="With --world: answer and judge each case per system instead of substring scoring",
+    )
+    memeval_parser.add_argument(
+        "--systems",
+        default="recall,recall_budget,keyword_only,raw_verbatim,full_context",
+        help="Comma-separated systems to compare (first is the system under test)",
+    )
+    memeval_parser.add_argument(
+        "--reference",
+        default=None,
+        help="Reference system for the deciding comparison (default: keyword_only)",
+    )
+    memeval_parser.add_argument(
+        "--token-budget", type=int, default=2048, help="Context tokens every system may fill"
+    )
+    memeval_parser.add_argument(
+        "--repeats", type=int, default=1, help="Repeat the answer runs to measure spread"
+    )
+    memeval_parser.add_argument(
+        "--answer-model", default=None, help="Model that answers (default: the generation model)"
+    )
+    memeval_parser.add_argument(
+        "--judge-model", default=None, help="Model for answers the rule judge cannot settle"
+    )
+    memeval_parser.add_argument(
+        "--limit-per-stratum", type=int, default=None, help="At most this many cases per stratum"
+    )
+    memeval_parser.add_argument(
+        "--concurrency", type=int, default=4, help="Cases answered at once (model slots)"
+    )
+    memeval_parser.add_argument(
+        "--cache-dir", default=None, help="Embedding cache directory (default: ~/.cache/...)"
+    )
+    memeval_parser.add_argument(
+        "--report", default=None, help="Write the JSON report here and a .md summary beside it"
+    )
+    memeval_parser.add_argument(
+        "--progress",
+        default=None,
+        help="Append each judged case to this JSONL; rerunning with it resumes",
+    )
+    memeval_parser.add_argument(
+        "--record-baseline",
+        action="store_true",
+        help="Also write the report as the recorded world baseline under docs/benchmarks/memory/",
+    )
+
+    # memory-replay — read-only dry run: real questions, today's recall vs the new
+    from robothor.cli.memory_replay import add_parser as _add_memory_replay
+
+    _add_memory_replay(subparsers)
+
+    # memory-identity — CRM-anchored entity resolution: seed, backfill, reverse
+    identity_parser = subparsers.add_parser(
+        "memory-identity", help="CRM-anchored memory identity: seed, backfill, reverse"
+    )
+    identity_sub = identity_parser.add_subparsers(dest="identity_command")
+    id_sync = identity_sub.add_parser(
+        "sync", help="Give every CRM person and company exactly one linked memory node"
+    )
+    id_backfill = identity_sub.add_parser(
+        "backfill", help="Resolve the names in existing facts into mentions (resumable)"
+    )
+    id_reverse = identity_sub.add_parser(
+        "reverse", help="Reverse a resolution decision and re-point its mentions"
+    )
+    for verb in (id_sync, id_backfill, id_reverse):
+        verb.add_argument("--tenant", required=True, help="Tenant to act on (required)")
+        verb.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
+    for verb in (id_sync, id_backfill, id_reverse):
+        verb.add_argument(
+            "--dry-run", action="store_true", help="Report what would change and write nothing"
+        )
+    id_backfill.add_argument(
+        "--resume-from",
+        type=int,
+        default=None,
+        help="Continue after this fact id (the last_fact_id of a previous run)",
+    )
+    id_backfill.add_argument(
+        "--batch-size", type=int, default=500, help="Facts per batch, one transaction each"
+    )
+    id_reverse.add_argument("--decision", type=int, required=True, help="Decision id to reverse")
+    id_reverse.add_argument("--reason", required=True, help="Why the decision was wrong")
+    id_reverse.add_argument(
+        "--entity",
+        type=int,
+        default=None,
+        help="Entity id the mentions belong to instead (omit to leave them unresolved)",
+    )
+    id_reverse.add_argument(
+        "--fact",
+        type=int,
+        action="append",
+        default=None,
+        help="Only the decision's mention on this fact (repeatable); the decision stays live",
+    )
+    id_reverse.add_argument(
+        "--all",
+        dest="all_mentions",
+        action="store_true",
+        help="Every mention the decision carries, and the name from now on (preview with --dry-run)",
     )
 
     # status
@@ -1551,6 +1682,14 @@ def main(argv: list[str] | None = None) -> int:
         from robothor.cli.memory_eval import cmd_memory_eval
 
         return cmd_memory_eval(args)
+    if args.command == "memory-replay":
+        from robothor.cli import memory_replay
+
+        return memory_replay.cmd_memory_replay(args)
+    if args.command == "memory-identity":
+        from robothor.cli import memory_identity
+
+        return memory_identity.cmd_memory_identity(args)
     if args.command == "serve":
         from robothor.cli.admin import cmd_serve
 

@@ -98,12 +98,23 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     "robothor/engine/remote_tools.py::finish_request": 1,
     "robothor/engine/remote_tools.py::release_request": 1,
     # ── Other fixed bindings ──
+    # autoDream's light pass and its working_context / preference refresh: each
+    # tenant from active_tenant_ids() in turn, never a tenant an agent chose.
+    # Also reachable from run_lifecycle.spawn_post_stall_autodream, which runs
+    # it after the stall watchdog kills a run.
+    "robothor/engine/autodream.py::run_autodream": 2,
     # A coding job's rows, in the tenant that owns the job.
     "robothor/engine/coding/jobs.py::PgJobStore._connect._scoped": 1,
     # A federated peer's op, in the tenant its connection was granted.
     "robothor/engine/federation_responder.py::make_command_handler.handle": 1,
     # Provider keys are the instance's: always the platform tenant's vault.
     "robothor/engine/key_pool.py::_vault_export": 1,
+    # deep_reason's memory helpers, in the run's OWN tenant: DeepReasonConfig.
+    # tenant_id is ctx.tenant_id (deep_reason is in neither cross-tenant
+    # allowlist, so admit refuses a `tenant` argument and ctx is never swapped)
+    # or the deep-mode run's tenant, resolved once by resolve_acting_tenant and
+    # closed over by each helper; the helpers take no tenant argument.
+    "robothor/engine/rlm_tool.py::_as_tenant": 1,
 }
 
 #: ``file::qualified function`` -> calls of target_scope / run_handler / _scope.

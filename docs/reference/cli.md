@@ -28,7 +28,7 @@ Where to start, rather than reading this top to bottom:
 Settings are documented in the [configuration reference](configuration.md),
 not here: a flag belongs to one command, a setting to the whole instance.
 
-40 verbs.
+42 verbs.
 
 ## `genus plugin`
 
@@ -845,16 +845,105 @@ Usage: `genus legacy-goal remove-target <target_id> [--json]`
 
 Run the memory retrieval benchmark suite.
 
-Usage: `genus memory-eval [--suite SUITE] [--tenant TENANT] [--keep] [--json] [--record] [--triggered-by TRIGGERED_BY]`
+Usage: `genus memory-eval [--suite SUITE] [--tenant TENANT] [--keep] [--json] [--record] [--triggered-by TRIGGERED_BY] [--world] [--world-seed WORLD_SEED] [--world-size WORLD_SIZE] [--split SPLIT] [--answers] [--systems SYSTEMS] [--reference REFERENCE] [--token-budget TOKEN_BUDGET] [--repeats REPEATS] [--answer-model ANSWER_MODEL] [--judge-model JUDGE_MODEL] [--limit-per-stratum LIMIT_PER_STRATUM] [--concurrency CONCURRENCY] [--cache-dir CACHE_DIR] [--report REPORT] [--progress PROGRESS] [--record-baseline]`
 
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
 | `--suite` | `SUITE` | `docs/benchmarks/memory/suite.yaml` | Path to the eval suite YAML |
-| `--tenant` | `TENANT` | — | Isolated eval tenant (default: memory-eval) |
+| `--tenant` | `TENANT` | — | Isolated eval tenant (default: memory-eval; memory-eval-world with --world) |
 | `--keep` | — | off | Skip cleanup of seeded facts (debugging) |
 | `--json` | — | off | Output JSON |
 | `--record` | — | off | Write the result to benchmark_results so the fleet grader can see it |
 | `--triggered-by` | `TRIGGERED_BY` | `manual` | Provenance recorded alongside the result (e.g. cron) |
+| `--world` | — | off | Run the generated synthetic world instead of the suite file |
+| `--world-seed` | `WORLD_SEED` | `1` | Seed for the synthetic world (same seed, same world) |
+| `--world-size` | `small` \| `full` | `full` | Synthetic world size |
+| `--split` | `dev` \| `held_out` \| `all` | `dev` | Which world cases to score |
+| `--answers` | — | off | With --world: answer and judge each case per system instead of substring scoring |
+| `--systems` | `SYSTEMS` | `recall,recall_budget,keyword_only,raw_verbatim,full_context` | Comma-separated systems to compare (first is the system under test) |
+| `--reference` | `REFERENCE` | — | Reference system for the deciding comparison (default: keyword_only) |
+| `--token-budget` | `TOKEN_BUDGET` | `2048` | Context tokens every system may fill |
+| `--repeats` | `REPEATS` | `1` | Repeat the answer runs to measure spread |
+| `--answer-model` | `ANSWER_MODEL` | — | Model that answers (default: the generation model) |
+| `--judge-model` | `JUDGE_MODEL` | — | Model for answers the rule judge cannot settle |
+| `--limit-per-stratum` | `LIMIT_PER_STRATUM` | — | At most this many cases per stratum |
+| `--concurrency` | `CONCURRENCY` | `4` | Cases answered at once (model slots) |
+| `--cache-dir` | `CACHE_DIR` | — | Embedding cache directory (default: ~/.cache/...) |
+| `--report` | `REPORT` | — | Write the JSON report here and a .md summary beside it |
+| `--progress` | `PROGRESS` | — | Append each judged case to this JSONL; rerunning with it resumes |
+| `--record-baseline` | — | off | Also write the report as the recorded world baseline under docs/benchmarks/memory/ |
+
+## `genus memory-replay`
+
+Replay real recall questions through today's and the new recall (read-only).
+
+Usage: `genus memory-replay [--tenant TENANT] [--from-runs] [--from-chat] [--questions QUESTIONS] [--as-person AS_PERSON] [--as-user AS_USER] [--since SINCE] [--limit LIMIT] [--sample] [--seed SEED] [--compare COMPARE] [--json] [--out OUT] [--redact]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant whose questions and memory to read |
+| `--from-runs` | — | off | The queries of past search_memory tool calls, read as the run could read |
+| `--from-chat` | — | off | Recent user chat turns, each read as its conversation's owner |
+| `--questions` | `QUESTIONS` | — | File with one question per line |
+| `--as-person` | `AS_PERSON` | — | With --questions: read as this CRM person |
+| `--as-user` | `AS_USER` | — | With --questions: read as this user id |
+| `--since` | `SINCE` | — | Only questions since: 7d, 12h, 30m or a date |
+| `--limit` | `LIMIT` | `50` | Questions to replay |
+| `--sample` | — | off | A seeded random sample, not the newest |
+| `--seed` | `SEED` | `1` | Seed for --sample |
+| `--compare` | `COMPARE` | — | Two presets A,B (default today,new; also new+graph, new-segments) |
+| `--json` | — | off | Output JSON |
+| `--out` | `OUT` | — | Write the report here instead of stdout |
+| `--redact` | — | off | Replace recalled text and questions with ids and lengths |
+
+## `genus memory-identity`
+
+CRM-anchored memory identity: seed, backfill, reverse.
+
+Usage: `genus memory-identity {sync,backfill,reverse}`
+
+### `genus memory-identity sync`
+
+Give every CRM person and company exactly one linked memory node.
+
+Usage: `genus memory-identity sync [--tenant TENANT] [--json] [--dry-run]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant to act on (required) |
+| `--json` | — | off | Output JSON |
+| `--dry-run` | — | off | Report what would change and write nothing |
+
+### `genus memory-identity backfill`
+
+Resolve the names in existing facts into mentions (resumable).
+
+Usage: `genus memory-identity backfill [--tenant TENANT] [--json] [--dry-run] [--resume-from RESUME_FROM] [--batch-size BATCH_SIZE]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant to act on (required) |
+| `--json` | — | off | Output JSON |
+| `--dry-run` | — | off | Report what would change and write nothing |
+| `--resume-from` | `RESUME_FROM` | — | Continue after this fact id (the last_fact_id of a previous run) |
+| `--batch-size` | `BATCH_SIZE` | `500` | Facts per batch, one transaction each |
+
+### `genus memory-identity reverse`
+
+Reverse a resolution decision and re-point its mentions.
+
+Usage: `genus memory-identity reverse [--tenant TENANT] [--json] [--dry-run] [--decision DECISION] [--reason REASON] [--entity ENTITY] [--fact FACT] [--all]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant to act on (required) |
+| `--json` | — | off | Output JSON |
+| `--dry-run` | — | off | Report what would change and write nothing |
+| `--decision` | `DECISION` | — | Decision id to reverse |
+| `--reason` | `REASON` | — | Why the decision was wrong |
+| `--entity` | `ENTITY` | — | Entity id the mentions belong to instead (omit to leave them unresolved) |
+| `--fact` | `FACT` | — | Only the decision's mention on this fact (repeatable); the decision stays live |
+| `--all` | — | off | Every mention the decision carries, and the name from now on (preview with --dry-run) |
 
 ## `genus status`
 
