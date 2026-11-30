@@ -212,7 +212,7 @@ UNTOUCHED_TABLES: dict[str, str] = {
     "memory_facts_audit": _MEMORY,
     "memory_insights": _MEMORY,
     "memory_intents": _MEMORY,
-    # The graph's joins (migration 176) stay with the facts, entities and
+    # The graph's joins (migration 185) stay with the facts, entities and
     # edges they join, which stay with the tenant.
     "memory_mentions": _MEMORY,
     "memory_procedures": _MEMORY,
@@ -250,6 +250,9 @@ UNTOUCHED_TABLES: dict[str, str] = {
     "pursuit_goal_provider_reservations": _PURSUIT,
     "pursuit_goal_tasks": _PURSUIT,
     "pursuit_goals": _PURSUIT,
+    "remote_tool_requests": (
+        "a parent tenant's remote-call ledger for this tenant, keyed by request, not by agent"
+    ),
     "role_permissions": _IDENTITY,
     "sales_business_observation_history": _SALES,
     "sales_business_observations": _SALES,

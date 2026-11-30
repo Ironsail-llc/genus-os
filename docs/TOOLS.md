@@ -39,6 +39,10 @@ The core is three things, all cut to what the agent is allowed:
   and `gws_gmail_get` eager. Measured on a live instance before that list, "the
   five most urgent open tasks" went tool_search, tool_search, tool_describe,
   tool_call on every run: 4 to 9 model calls instead of 2.
+* for a run that reaches another tenant (an owner or admin of a parent, or an
+  unattended run with the parent's grant), the remote tools `org_tools`,
+  `org_tool_read` and `org_tool_write`. Any other run is not shown them and
+  finds them through `tool_search`.
 
 On a stock checkout an agent with no `tools_allowed` (so every registered tool)
 is shown 30 schemas instead of 206: about 6,600 estimated schema tokens per call
@@ -808,6 +812,88 @@ workflows (`docs/workflows/*.yaml`) or agent runs. When a `workflow_failure`
 notification carries `source: n8n`, answer from `n8n_recent_failures` and give
 the operator the execution link: neither tool reruns, edits or calls an n8n
 workflow, so fixing and rerunning one happens in n8n.
+
+### Datadog (read-only)
+
+Six tools over the instance's Datadog account
+([Reading Datadog from Genus](OBSERVABILITY.md#reading-datadog-from-genus)).
+They are an opt-in family (`DATADOG_TOOLS`): log lines and span resources carry
+what customers and staff typed, so an agent is offered them only when its manifest names them
+in `tools_opt_in` or `tools_allowed`, or when an owner or admin is driving the
+run (the capability tier). For the same reason their results reach the model
+inside the `<untrusted_content>` boundary (`EXTERNAL_DATA_TOOLS`), like
+`web_fetch`.
+
+| Tool | Purpose |
+|---|---|
+| `datadog_logs_search` | Log lines: `query` (Datadog log search syntax, empty for everything), `start` and `end` (ISO-8601 or relative such as `now-15m`; default `now-1h` to `now`), `limit` (rows per page, default 50), `cursor` (the previous page's `next_cursor`, with the same query and the `window` that page returned), `newest_first` (default true). Each row has `id`, `timestamp`, `service`, `status`, `host`, `message`, the `env` and `version` tags, `trace_id` and `span_id` when the line belongs to a trace (kept even when fitting drops `attributes`, so a line can be followed to its trace), and `attributes`. |
+| `datadog_logs_aggregate` | Counts: the same `query`, `start` and `end`, plus `group_by` (facets such as `service`, `status`, `@http.status_code`; empty for one total) and `limit` (groups per facet, largest first, default 25). Returns `buckets` of `{by, count}`. |
+| `datadog_spans_search` | APM spans: `query` (span search syntax, such as `service:shop-api status:error` or `@duration:>1s`), `start`, `end`, `limit`, `cursor` and `newest_first`, as for log search. Each row has `time`, `service`, `resource`, `operation`, `duration_ms`, `status`, `error` (true when the status is error), `trace_id`, `span_id` and `env`. |
+| `datadog_trace_get` | One trace: `trace_id` (hex or decimal digits, from a log line or a span), `start` and `end` (default `now-1d` to `now`). Returns `spans` ordered by start time, each with `parent_id`, so the call tree can be read; `found` is false when no span of the trace is in your organization's scope. |
+| `datadog_monitors_list` | Monitors: `query` (monitor search syntax, such as `type:metric`, `tag:"team:checkout"`, `status:alert` or words in the name), `only_firing` (true adds `(status:alert OR status:warn OR status:"no data") AND muted:false`, the Logs page's and the watch's idea of firing), `limit` (per page, default 50) and `page` (from 0; the result's `next_page`). Each monitor has `id`, `name`, `status` (`Alert`, `Warn`, `No Data`, `OK`), `type`, `tags` and `last_triggered`. |
+| `datadog_metrics_query` | One metric from parts, never query text: `metric`, `aggregator` (`avg`, `sum`, `min`, `max`; default `avg`), `tags` (filters ANDed in, such as `env:prod`), `group_by` (tag keys such as `host`), `start` and `end` (ISO-8601, `now` or `now-<n>` with `s`, `m`, `h`, `d` or `w`; default the last hour) and `as_count`. Returns each series with its group `tags` and `points` as `[epoch_ms, value]`. |
+
+**Scope.** Every query is sent as `(<this tenant's scope>) AND (<query>)`, and
+the scope comes from the tenant the call runs in, never from an argument. Each
+kind of data has its own part of the scope: logs, spans (and so traces),
+monitors, and the tags every metric query carries first in its filter. A
+tenant with no scope entry, or one whose entry grants no access to that kind of
+data, is refused ("Datadog is not configured for this organization") and
+nothing is sent; so is a query that could break out of the wrapping, such as
+one with unbalanced parentheses, a trace id that is not plain digits, or a
+metric name, tag or key with a space, comma, brace or quote. A trace outside
+the scope matches no span, so it reads as not found, never as an error that
+says it exists. Every tool takes the
+`tenant` argument (see [Child tenants](#child-tenants-org_overview-the-tenant-argument-and-dry_run)):
+a parent's top-level run naming a child reads with the child's scope. Each
+result names the tenant it read in `scope`, never the filter itself.
+
+**The window.** A relative `start` or `end` is resolved to an absolute
+ISO-8601 time once, when the call is made, and `window` in the result carries
+the times that were searched. To read the next page, pass `next_cursor`
+together with that `window`, so every page reads the same stretch of logs or
+spans. Traces and metrics resolve their window the same way.
+
+**What comes back.** Email addresses and phone numbers in messages, attribute
+values, bucket values, span resources, monitor names and tags are masked
+(`<email>`, `<phone>`). So is any attribute or tag whose key names a phone
+number (`phone`, `mobile`, `tel`, ...) when its value is an integer or a run of
+digits, which no phone pattern matches.
+Any value under a key, facet or tag name that reads as a credential
+(`password`, `api_key`, `token`, by the same name check the tool-call recorder
+uses) is replaced with `<redacted>` at any depth, including bucket values
+grouped by such a facet and `name:value` monitor and metric tags.
+A page too large for the result is fitted: long messages are shortened, then
+attributes are dropped, then trailing rows; `truncated` is true, `note` says
+how many rows came back, and `next_cursor` continues from the first row left
+out. When logs arrived while the page was being fitted, so no cursor could
+continue exactly there, `next_cursor` is null and `note` says to narrow the
+query or window. Span pages fit the same way (long resources are shortened
+first), a trace keeps its earliest spans, monitors drop trailing rows (and
+`next_page` is then null, with a `limit` that fits named in `note`), and a
+long metric series is down-sampled, keeping its first, last, lowest and
+highest points and an even spread, with `points_total` the full count. A
+Datadog failure is an `error` with a `kind` (`auth`, `rate_limit`, `network`,
+`bad_query`, `unknown`, `not_configured`) and nothing else. Each call leaves
+an audit row (`datadog.logs_read`, `datadog.spans_read`, `datadog.trace_read`,
+`datadog.monitors_read` or `datadog.metrics_read`) with the query, trace id or
+metric name (masked and shortened), the window and the counts; never a log
+line, a span or a monitor's text.
+
+**Choosing.** These read the application and infrastructure logs of your
+organization's services, wherever Datadog collects them. What a Genus agent
+run did (its steps, tools and errors) is in the run tools, `list_agent_runs`
+and `get_agent_run`, not in Datadog. Start with `datadog_logs_aggregate` to
+see where the errors are ("how many, from which service"), then read lines
+with `datadog_logs_search` narrowed to that service and window. Reach for
+`datadog_spans_search` for slow or failing requests (`@duration:>1s`,
+`status:error`), and `datadog_metrics_query` for a rate or level over time.
+
+**Following one failure.** A log row from `datadog_logs_search` carries the
+trace it belongs to as `trace_id`: pass that id to `datadog_trace_get` to see
+every span of the request, which service it reached and where it failed.
+To answer "is anything alerting right now?", call `datadog_monitors_list` with
+`only_firing: true`; a firing monitor's tags name the service to read next.
 
 ### Vision: `view_image` and `analyze_image`
 
@@ -1817,7 +1903,9 @@ it, refuse it or audit it as a crossing.
   `list_tasks_summary`, `list_notes`, `get_note`, `list_people`, `get_person`,
   `list_companies`, `get_company`, `list_conversations`, `get_conversation`,
   `list_messages`, `search_records`, `get_contact_360`,
-  `list_contact_messages`, `devops_query_metrics`.
+  `list_contact_messages`, `devops_query_metrics`, `datadog_logs_search`,
+  `datadog_logs_aggregate`, `datadog_spans_search`, `datadog_trace_get`,
+  `datadog_monitors_list`, `datadog_metrics_query`.
 - Writes: `create_task`, `update_task`, `create_note`, `update_note`,
   `send_notification`. Only the verified owner of the run's own tenant, on a
   top-level run, may update a task or create or update a note in a child. Any
@@ -1888,6 +1976,100 @@ into that company by calling the ordinary tool with `tenant`, for example
 heartbeat or schedule, to brief the owner when something changed: called from
 chat it records nothing and only repeats what the next beat will report. Use `dry_run` before any
 write in another tenant, and show the operator what it would change.
+
+### A child company's own tools: `org_tools`, `org_tool_read`, `org_tool_write`
+
+A run is shown these three up front only when it reaches another tenant, and
+its ORGANISATION block names them; any other run finds them through
+`tool_search`, so an instance with no child tenants pays nothing for them.
+
+Connectors (plugins) are installed per company: a child tenant's plugins run
+in the child's engine and are not in the parent's. These three tools let a
+parent's agent use a child's own tools anyway. The call goes home engine →
+bridge → the child's engine, which runs the tool under its own permissions,
+kill switches and audit. Nothing runs in the child's database scope from the
+parent's engine, and engines never call each other directly.
+
+- **`org_tools`** `{tenant?, tool?}`: with no arguments, every reachable child
+  company's plugins (name, version, enabled), its declared remote tools (name,
+  `read` or `write`, a short description) and its plugins' health checks, one
+  entry per company; a company that does not answer is that entry's
+  `status: "error"` only. With `tenant`, that company only. With `tenant` and
+  `tool`, that tool's parameters and notes. Read-only.
+- **`org_tool_read`** `{tenant, tool, args?}`: runs one of the child's
+  declared read tools and returns `outcome` and `result`. Read-only.
+- **`org_tool_write`** `{tenant, tool, args?, dry_run?}`: runs one of the
+  child's declared write tools. `dry_run: true` returns `outcome: "dry_run"`
+  and `would` without changing anything. `dry_run` goes at the top level:
+  inside `args` it is refused unless the child's tool declares its own
+  `dry_run`, and `org_tool_read` takes none.
+
+A child offers only the tools its plugins declare remote
+([Plugins](PLUGINS.md)), each as a read or a write; a tool may also require an
+attestation the parent's deployment must make (`GENUS_ORG_REMOTE_ATTESTATIONS`,
+for example a signed data agreement). The engine admits a call in this order,
+and refuses with one sentence, sending nothing, at the first that fails:
+
+1. `tenant` must look like a tenant id (anything else reads as unreachable);
+2. a live, top-level run: a sub-agent or benchmark run is refused;
+3. a tenant the run may reach that is not its own. An unknown tenant and an
+   unreachable one get the same sentence; the run's own tenant is refused with
+   a pointer to call the tool directly;
+4. a write: a person-started run by the verified owner. A scheduled or other
+   unattended run never writes;
+5. `dry_run` must be the boolean `true` or `false`.
+
+There is no setting that turns remote tools on or off. A child controls what
+it offers through its plugins' `remote` declarations, its per-tool grants and
+its roles; how an operator stops or narrows them is in the
+[tenant hierarchy runbook](runbooks/TENANT_HIERARCHY.md#using-a-childs-connectors).
+
+The bridge and the child check again (the person must be an owner or admin of
+the parent who may act in the child, an owner for a write; a person-less read
+needs the parent's child data access and a per-tool grant of the child's
+`parent_agent` role). A refusal from the child keeps its code in
+`error_code` (`remote_tool_unknown`, `remote_attestation_missing`,
+`remote_not_permitted`, …) beside the sentence in `error`. A write the child
+cannot account for (`remote_outcome_unknown`, a timeout, a 5xx or any answer
+that is neither a known outcome nor a refusal given before the call ran, or a
+child tool that reported `outcome_unknown` or crashed) is reported with
+`outcome_unknown: true` and a sentence saying the child's system may or may
+not have changed. The effect ledger then holds every later write to that
+same tool in that same company, however it is worded (a reworded retry would
+carry a new request id the child runs again), until it is reconciled; writes
+to another company or another tool, and dry runs, are not held. The refusal
+names the uncertain call by company, tool and a digest of its arguments,
+never the arguments. A plain error the child's tool returned is a finished
+call (`outcome: "error"`), not unknown, and a replay of it still reads as that
+error (the target answers `outcome: "replayed"` with `original_outcome`). A write that ran but whose result is over 256 kB is
+reported as done with `result: null`, `result_withheld` (`reason:
+"too_large"`, its size and the cap) and a note, never as a refusal, so the
+ledger records it and a retry replays it; a read over the cap is refused
+(`remote_too_large`). Each write is journalled in the home effect ledger and
+its effect id travels as the child's dedupe key, so a replay is answered from
+the ledger and never sent twice. Each call can take up to 180 seconds.
+
+Every call, allowed or refused, writes an `agent.cross_tenant_call` row under
+the home tenant with `tool` set to `org_tools`, `org_tool_read` or
+`org_tool_write` and `details.remote_tool` naming the child's tool. That
+includes a write the effect ledger holds before it runs (status `denied`,
+`details.outcome: "held_uncertain"`, and `details.held` naming the uncertain
+call by effect id and digest), and the same goes for any write held while
+crossing into another tenant with `tenant`. The child
+writes its own `agent.remote_tool_call` row, whose `status` is one word (`ok`,
+`error`, `denied`, `dry_run`, `replayed`, `unknown`) and whose
+`details.outcome` holds the exact code. Neither row carries the arguments or
+the child's own error text. Results are wrapped as untrusted
+content: they come from the child's systems.
+
+**Which to use.** For a child's tasks, runs, notes, people and other CRM data,
+pass `tenant` to the ordinary tool (`list_tasks`, `get_agent_run`, …): that
+data lives in the shared database and the `tenant` argument reads it
+directly. Use `org_tools` / `org_tool_read` only when the answer lives in a
+system the child is connected to and this company is not (its practice
+software, its ticketing system). Use `org_tool_write` only when the owner asks
+for a change in chat, preview with `dry_run: true` when the effect is not
+obvious, and never to work around a tool this company has itself.
 
 ### Credentials: `vault_get`, `vault_set`, `vault_test`, `vault_list`, `vault_delete`
 
@@ -2085,6 +2267,7 @@ agent's own allow-set is the authoritative answer. The families:
 | Skills | `list_skills`, `invoke_skill` |
 | Plugins | [`plugins_overview`](#what-plugins-contribute-plugins_overview) |
 | Child tenants | [`org_overview`, and `tenant` / `dry_run` on CRM and run tools](#child-tenants-org_overview-the-tenant-argument-and-dry_run) |
+| A child company's own tools | [`org_tools`, `org_tool_read`, `org_tool_write`](#a-child-companys-own-tools-org_tools-org_tool_read-org_tool_write) |
 | Sub-agents | `spawn_agent`, `spawn_agents` (only with `can_spawn_agents`) |
 | Workflows | [`list_workflows`, `run_workflow`, `workflow_runs`](#workflows-list_workflows-run_workflow-workflow_runs) |
 | Workspaces | [`room_create`, `room_update`, `room_list`, `room_read`, …](#workspaces-room_) (the main agent's) |
@@ -2334,6 +2517,15 @@ engine, whose refusals name it.
 for what the agent can do, a fail naming the gate and the unlock for what it
 cannot. Not a verdict on the instance; it is where to look when an agent says it
 cannot do something the person expected. `--agent <id>` reports one agent.
+
+**`capabilities.remote_tools`** (recommended) — when the tenant has child
+tenants, fails for each agent that uses the
+remote tools (`main`, and any agent granted `org_tools`, `org_tool_read` or
+`org_tool_write`) which the bridge's `agent_capabilities.json` lists without
+`"GET /api/org/remote/*"` and `"POST /api/org/remote/call"` in its
+`bridge_endpoints`, naming the file and the patterns to add. An agent the file
+does not list passes: the remote routes are authorised by the `org:remote`
+scope.
 
 ### Autonomy first
 

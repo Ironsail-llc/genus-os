@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-513 settings in 18 groups.
+518 settings in 18 groups.
 
 ## autonomy
 
@@ -134,6 +134,10 @@ External systems the instance watches, such as an n8n instance.
 
 | Variable | Type | Default | Restart | Secret | Since | Description |
 | --- | --- | --- | --- | --- | --- | --- |
+| `ROBOTHOR_DATADOG_API_KEY` | str | _(unset)_ | `robothor-engine`, `robothor-bridge` | yes | unreleased | The Datadog API key Genus reads the shared Datadog account with, sent as DD-API-KEY. One key for the whole instance, resolved vault-first from the root tenant: every tenant's reads go through it, bounded by that tenant's entry in ROBOTHOR_DATADOG_SCOPES. Use a key of a read-only service account. |
+| `ROBOTHOR_DATADOG_APP_KEY` | str | _(unset)_ | `robothor-engine`, `robothor-bridge` | yes | unreleased | The Datadog application key paired with ROBOTHOR_DATADOG_API_KEY, sent as DD-APPLICATION-KEY. Instance-wide and resolved vault-first like the API key; give it read scopes only. |
+| `ROBOTHOR_DATADOG_SCOPES` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | unreleased | JSON object mapping a tenant id to what it may read, e.g. {"acme-child-a": {"logs": "service:shop-api", "spans": "service:shop-api", "monitors": "team:shop", "metric_tags": ["service:shop-api"]}}. Every query is ANDed with the filter; "*" means everything. Every part is opt-in: a missing spans, monitors or metric_tags means no access to it (the logs filter is never reused for spans). A tenant with no entry, a blank logs filter or a malformed entry is refused. |
+| `ROBOTHOR_DATADOG_SITE` | str | `datadoghq.com` | `robothor-engine`, `robothor-bridge` | no | unreleased | The Datadog site the account lives on: datadoghq.com, us3.datadoghq.com, us5.datadoghq.com, datadoghq.eu, ap1.datadoghq.com, ap2.datadoghq.com, ddog-gov.com or us2.ddog-gov.com. Anything else reads as not configured, so the keys are never sent to another host. |
 | `ROBOTHOR_N8N_ALLOW_INSECURE_HTTP` | bool | `false` | `robothor-engine`, `robothor-bridge` | no | unreleased | Let ROBOTHOR_N8N_BASE_URL be plain http:// on a host that is not loopback, for a self-hosted n8n reachable only on a private network. Off: the base URL must be https:// (http:// only for localhost), because the API key travels in every request. |
 | `ROBOTHOR_N8N_API_KEY` | str | _(unset)_ | `robothor-engine`, `robothor-bridge` | yes | unreleased | An n8n public-API key (Settings > n8n API in n8n), sent as X-N8N-API-KEY. Resolved vault-first. Read-only use: the monitor never changes a workflow. |
 | `ROBOTHOR_N8N_BASE_URL` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | unreleased | Root URL of the n8n instance, e.g. https://n8n.example.com (no /api/v1). The poller calls its public API under it, and execution links in notifications point into it. |
@@ -409,6 +413,7 @@ Who may reach the bridge and the dashboard, and how that is proven.
 | `GENUS_INVITE_GRANT_TTL_SECONDS` | int | `604800` | `robothor-bridge`, `robothor-app` | no | 1.117.0 | How long the one-shot SSO binding grant armed with an invite (or from the Helm) stays usable. An invite is handed over out of band, so a short window sends the invitee back to an operator. The grant is still spent by one verified sign-in for exactly that address. |
 | `GENUS_LOCAL_LOGIN` | bool | `false` | `robothor-bridge`, `robothor-app` | no | 1.69.0 | Offer local email + password sign-in (bridge routes and the dashboard form). Off by default: a fresh instance must opt in. Owner MFA becomes mandatory when this is the only sign-in method. |
 | `GENUS_OIDC_ISSUERS` | str | _(empty)_ | `robothor-bridge`, `robothor-app` | no | legacy | Comma-separated OIDC issuer URLs whose tokens the bridge accepts. |
+| `GENUS_ORG_REMOTE_ATTESTATIONS` | str | _(empty)_ | `robothor-bridge`, `robothor-engine` | no | 1.141.0 | Comma-separated attestation tokens this deployment vouches for when it calls a descendant tenant's remote tools (each matching ^[a-z][a-z0-9_]{0,31}$). A remote tool that requires a token not listed here is refused. The bridge presents its own value; a value in a request is ignored. Malformed tokens are dropped and logged. |
 | `GENUS_OWNER_MFA_REQUIRED` | bool | `true` | `robothor-bridge`, `robothor-app` | no | 1.69.0 | Tell an owner account with no second factor to enrol one while local login is on. Setting it false gives up the only compensating control for a public password endpoint: one argon2-verified password then becomes the entire authentication for the instance and its stored credentials, and the operator is never prompted. |
 | `GENUS_SETUP_TOKEN_TTL_SECONDS` | int | `1800` | `robothor-bridge`, `robothor-app` | no | 1.69.0 | How long the first-run setup link printed by `genus init` stays usable. The link reaches a page that creates the owner account, so a long window turns a terminal scrollback into a standing credential; raise it only for an install someone has to walk away from. |
 | `GENUS_TENANT_ENGINE_URLS` | str | _(empty)_ | `robothor-bridge`, `robothor-app` | no | 1.127.0 | Optional JSON object mapping a tenant id to the base URL of that tenant's engine, e.g. {"acme-child-a": "http://127.0.0.1:18801"}. An explicit entry wins over GENUS_TENANT_ENGINE_URL_TEMPLATE; meant for local development and one-off overrides. Empty means none. Also read from `ROBOTHOR_TENANT_ENGINE_URLS`. |
