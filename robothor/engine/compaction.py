@@ -1190,7 +1190,7 @@ def _parse_combined_compaction(raw: str) -> tuple[str, list[CompactionFact]]:
             except (TypeError, ValueError):
                 priority = 3
             facts.append(CompactionFact(category=category, text=text, priority=priority))
-    if not summary and not facts:
+    if "summary" not in parsed and "facts" not in parsed:
         return raw.strip(), []
     return summary, facts
 

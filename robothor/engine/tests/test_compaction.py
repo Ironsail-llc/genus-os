@@ -274,25 +274,20 @@ class TestCompact:
             messages.append({"role": "user", "content": f"New message {i} " + "x" * 3000})
             messages.append({"role": "assistant", "content": f"New response {i} " + "y" * 3000})
 
-        facts_json = json.dumps({"facts": []})
-        mock_fact_resp = MagicMock()
-        mock_fact_resp.choices = [MagicMock()]
-        mock_fact_resp.choices[0].message.content = facts_json
+        combined_json = json.dumps(
+            {
+                "summary": "Second compaction summary. The agent read the inputs, recorded the key numbers and file paths, and has the remaining steps still to do.",
+                "facts": [],
+            }
+        )
+        mock_combined = MagicMock()
+        mock_combined.choices = [MagicMock()]
+        mock_combined.choices[0].message.content = combined_json
 
-        mock_summary_resp = MagicMock()
-        mock_summary_resp.choices = [MagicMock()]
-        mock_summary_resp.choices[
-            0
-        ].message.content = "Second compaction summary. The agent read the inputs, recorded the key numbers and file paths, and has the remaining steps still to do."
-
-        async def mock_acompletion(**kwargs):
-            if "response_format" in kwargs:
-                return mock_fact_resp
-            return mock_summary_resp
-
-        with patch("litellm.acompletion", new_callable=AsyncMock, side_effect=mock_acompletion):
+        with patch("litellm.acompletion", new_callable=AsyncMock, return_value=mock_combined):
             result = await compact(messages, models=[MODEL], threshold=100, drain_to=50_000)
 
+        assert not result.degraded
         # Original retained facts should still be present
         retained = [m for m in result.messages if RETAINED_CONTEXT_MARKER in m.get("content", "")]
         assert len(retained) == 1
@@ -313,25 +308,20 @@ class TestCompact:
         """CompactionResult.messages is a list of dicts — same shape as old maybe_compress."""
         messages = _make_large_conversation(n_pairs=40)
 
-        facts_json = json.dumps({"facts": []})
-        mock_resp = MagicMock()
-        mock_resp.choices = [MagicMock()]
-        mock_resp.choices[0].message.content = facts_json
+        combined_json = json.dumps(
+            {
+                "summary": "Summary. The agent read the inputs, recorded the key numbers and file paths, and has the remaining steps still to do.",
+                "facts": [],
+            }
+        )
+        mock_combined = MagicMock()
+        mock_combined.choices = [MagicMock()]
+        mock_combined.choices[0].message.content = combined_json
 
-        mock_summary = MagicMock()
-        mock_summary.choices = [MagicMock()]
-        mock_summary.choices[
-            0
-        ].message.content = "Summary. The agent read the inputs, recorded the key numbers and file paths, and has the remaining steps still to do."
+        with patch("litellm.acompletion", new_callable=AsyncMock, return_value=mock_combined):
+            result = await compact(messages, models=[MODEL], threshold=100, drain_to=50_000)
 
-        async def mock_acompletion(**kwargs):
-            if "response_format" in kwargs:
-                return mock_resp
-            return mock_summary
-
-        with patch("litellm.acompletion", new_callable=AsyncMock, side_effect=mock_acompletion):
-            result = await compact(messages, threshold=100, drain_to=50_000)
-
+        assert not result.degraded
         assert isinstance(result.messages, list)
         for msg in result.messages:
             assert isinstance(msg, dict)

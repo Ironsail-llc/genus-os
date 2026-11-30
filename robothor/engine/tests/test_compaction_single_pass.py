@@ -130,3 +130,10 @@ class TestSinglePassCompaction:
         assert any(EXECUTION_MODE_PREAMBLE.strip() in str(m.get("content", "")) for m in dev_turns)
         # Prior running summary must survive when a chunk returns empty summary + facts
         assert any(prior_summary in str(m.get("content", "")) for m in res.messages)
+
+    def test_parse_combined_compaction_explicit_empty_json_returns_empty_summary(self) -> None:
+        from robothor.engine.compaction import _parse_combined_compaction
+
+        summary, facts = _parse_combined_compaction('{"summary": "", "facts": []}')
+        assert summary == ""
+        assert facts == []

@@ -7,12 +7,13 @@ full agent loop, tool registry, or session transcript.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine import workflow_budget
 from robothor.engine.json_utils import parse_llm_json
-from robothor.engine.llm_client import chain_with_last_resort
+from robothor.engine.llm_client import chain_with_last_resort, short_answer_kwargs
 from robothor.engine.model_tiers import resolve_tier_model
 from robothor.engine.models import WorkflowStepDef, WorkflowStepResult, WorkflowStepStatus
 from robothor.engine.pooled_completion import acompletion as pooled_acompletion
@@ -69,7 +70,7 @@ async def _call_chain(
             "model": model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max_tokens,
+            **short_answer_kwargs(model, max_tokens),
         }
         if response_format is not None:
             kwargs["response_format"] = response_format
@@ -77,7 +78,10 @@ async def _call_chain(
         if timeout is not None:
             kwargs["timeout"] = timeout
         try:
-            response = await pooled_acompletion(**kwargs)
+            coro = pooled_acompletion(**kwargs)
+            response = await (
+                asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro
+            )
             content = _extract_content(response)
             if content:
                 return content
