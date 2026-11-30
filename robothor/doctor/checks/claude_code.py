@@ -22,25 +22,65 @@ __all__ = ["CHECKS"]
 _HOST_LOGIN = "host Claude Code login"
 
 
+async def _ready_codex(ctx: DoctorContext) -> Result:
+    from robothor.engine.coding import codex_runner, sandbox
+    from robothor.engine.coding import env as coding_env
+
+    codex_home = coding_env.resolve_codex_home()
+    has_login = coding_env.codex_login_present()
+    try:
+        codex_runner.resolve_codex_binary()
+    except Exception:  # noqa: BLE001
+        return fail(
+            "ROBOTHOR_CODING_BACKEND=codex is configured, but the Codex CLI is not installed"
+        )
+
+    version = "installed"
+    if not ctx.offline:
+        try:
+            version = await codex_runner.codex_cli_version(timeout=max(1.0, ctx.timeout_s - 0.5))
+        except Exception as exc:  # noqa: BLE001
+            return fail(f"the Codex CLI does not run: {type(exc).__name__}"[:200])
+
+    if not has_login:
+        return fail(
+            f"Codex CLI {version}, but {codex_home / 'auth.json'} is missing: "
+            "sign in with `robothor codex login --device-auth`"
+        )
+
+    unwritable = sandbox.unwritable_codex_home_paths(codex_home)
+    if unwritable:
+        return fail(
+            "Codex coding jobs refresh subscription auth on disk, but this process cannot "
+            f"write {', '.join(unwritable)}"
+        )
+
+    if sandbox.required():
+        problems = sandbox.sandbox_problems()
+        if problems:
+            return fail("Codex's sandbox cannot run here: " + "; ".join(problems))
+    return ok(f"Codex CLI {version}; subscription auth in {codex_home}; sandbox ready")
+
+
 async def _ready(ctx: DoctorContext) -> Result:
     """Whether coding jobs can start: the CLI, a credential, and the Bash sandbox.
 
-    A failure names the missing half. Install the CLI for the engine's service
-    user (or set ROBOTHOR_CLAUDE_BIN), then run `robothor claude-code login`,
-    which stores CLAUDE_CODE_OAUTH_TOKEN in the vault. Prove it end to end with
-    `robothor claude-code status`. Every job's Bash runs in Claude Code's
-    sandbox with failIfUnavailable, so bubblewrap must be able to create
-    unprivileged user namespaces and mount a fresh /proc in them — which the
-    engine unit's ProtectKernelTunables=/ProtectKernelLogs= prevent, so the
-    check also reads both off the unit (zz-claude-code.conf turns them off) —
-    and socat must be installed. On the host
-    login, ~/.claude and ~/.claude.json must be writable by the engine (the
-    zz-claude-code.conf drop-in).
+    When ``ROBOTHOR_CODING_BACKEND=codex`` (or ``ROBOTHOR_PR_REVIEW_MODEL`` has
+    a ``codex/`` prefix), checks the Codex CLI, ``CODEX_HOME/auth.json`` and
+    sandbox readiness. Otherwise checks Claude Code.
     """
+    from robothor.engine.coding import codex_runner, probe, runner, sandbox
     from robothor.engine.coding import env as coding_env
-    from robothor.engine.coding import probe, runner, sandbox
     from robothor.engine.coding.env import TOKEN_ENV
     from robothor.secrets import secret_source
+    from robothor.settings import get_settings
+
+    try:
+        backend = codex_runner.resolve_backend(model=get_settings().pr_review.review_model)
+    except ValueError as exc:
+        return fail(str(exc))
+    if backend == "codex":
+        return await _ready_codex(ctx)
 
     source: str = secret_source(TOKEN_ENV)
     has_token = source in ("vault", "env")

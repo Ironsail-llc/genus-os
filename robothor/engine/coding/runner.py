@@ -235,6 +235,8 @@ class ClaudeResult:
     model: str | None = None
     #: Every model the call used (``modelUsage`` keys), main model first.
     models_used: list[str] = field(default_factory=list)
+    #: Token usage reported by the CLI, when available (e.g. Codex ``turn.completed``).
+    usage: dict[str, int] = field(default_factory=dict)
 
     @property
     def error_summary(self) -> str:

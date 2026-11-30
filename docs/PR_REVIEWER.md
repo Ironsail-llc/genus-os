@@ -173,10 +173,13 @@ before writing the result.
 
 **Which model wrote it.** Reviews run on `ROBOTHOR_PR_REVIEW_MODEL` (`opus`,
 the CLI alias that tracks the newest Opus) at `ROBOTHOR_PR_REVIEW_EFFORT`
-(`high`). The coding job records the model Claude Code actually ran
-(`system/init`, else the `modelUsage` keys), and the review footer names it
-with the effort and the guidelines' hash, e.g. `Automated review ·
-claude-opus-5-5 · effort high · guidelines 42a69406da62`.
+(`high`). Set `ROBOTHOR_CODING_BACKEND=codex` (or prefix the model with
+`codex/`) to run review jobs on the Codex CLI instead of Claude Code, backed
+by ChatGPT subscription auth in `ROBOTHOR_CODEX_HOME/auth.json` (`OPENAI_API_KEY`
+is stripped so Codex never falls back to API billing). The coding job records
+the model that actually ran, and the review footer names it with the effort
+and the guidelines' hash, e.g. `Automated review · claude-opus-5-5 · effort
+high · guidelines 42a69406da62`.
 
 **What the review job may do.** It runs in its own read-only worktree at the
 pull request's head with Read, Grep, Glob and read-only `git`, and no network
@@ -298,7 +301,8 @@ never left running.
    | `ROBOTHOR_PR_REVIEW_PEER_LOGINS` | logins of other automated reviewers paired with this one: they are kept out of the prompt and their replies queue nothing (see [Paired reviewers](#paired-reviewers)) |
    | `ROBOTHOR_PR_REVIEW_REQUIRE_TICKET` / `_TICKET_PREFIXES` | the optional ticket rule; prefixes as `owner/repo:PREFIX` or bare `PREFIX` |
    | `ROBOTHOR_PR_REVIEW_GUIDELINES_PATH` | the team's own review guidelines (see [parity](#parity-with-an-existing-review-bot)) |
-   | `ROBOTHOR_PR_REVIEW_MODEL` | `opus` (default): the CLI alias, which each Claude Code update points at the newest Opus. Never pin a dated model id here; the model actually used is named in every review footer |
+   | `ROBOTHOR_PR_REVIEW_MODEL` | `opus` (default) for Claude Code, or a Codex CLI model id when `ROBOTHOR_CODING_BACKEND=codex` (or `codex/<model>`). The model actually used is named in every review footer |
+   | `ROBOTHOR_CODING_BACKEND` | `claude_code` (default) or `codex` (uses `codex exec` with ChatGPT subscription auth in `ROBOTHOR_CODEX_HOME`) |
    | `ROBOTHOR_PR_REVIEW_WORKERS` | reviews run at once (3) |
    | `ROBOTHOR_PR_REVIEW_MAX_CONCURRENT` | review tasks kept open (6): more than the workers, so the next review is ready the moment one frees |
    | `ROBOTHOR_CODING_MAX_CONCURRENT` | Claude Code jobs per tenant (2 by default): set it to at least the worker count, one more to keep a slot for other coding work (4 for 3 workers) |
@@ -388,14 +392,23 @@ pulls its weight:
 
 On the Helm chart the steps above still apply, with these differences:
 
-- **Claude Code** is in the released image; there is no `genus claude-code
-  login` in a pod. Set `engine.coding.enabled: true` and put
-  `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) and `GITHUB_TOKEN` in
-  the `engine-providers` Secret. The chart selects token auth.
+- **Claude Code or Codex CLI** are both baked into the released image.
+  - For **Claude Code**: set `engine.coding.enabled: true` and put
+    `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) and `GITHUB_TOKEN` in
+    the `engine-providers` Secret. The chart selects token auth.
+  - For **Codex CLI**: set `engine.coding.enabled: true`,
+    `ROBOTHOR_CODING_BACKEND=codex`, and `ROBOTHOR_PR_REVIEW_MODEL` (plus
+    `GITHUB_TOKEN` in `engine-providers`). The chart sets
+    `ROBOTHOR_CODEX_HOME` to `<workspace>/coding/.codex` on the persistent
+    workspace volume; sign in once with `genus codex login --device-auth` inside
+    the engine pod so `auth.json` is stored and refreshed on disk without using
+    `OPENAI_API_KEY`.
 - **Paths.** The chart sets `ROBOTHOR_CODING_REPO_ROOTS` to
-  `<workspace>/coding` and `ROBOTHOR_PR_REVIEW_CLONE_ROOT` to
-  `<workspace>/coding/pr-review`, so the clone root is inside the repo roots.
-  Override either in `engine.env` only together with the other.
+  `<workspace>/coding`, `ROBOTHOR_PR_REVIEW_CLONE_ROOT` to
+  `<workspace>/coding/pr-review`, and `ROBOTHOR_CODEX_HOME` to
+  `<workspace>/coding/.codex`, so clones and Codex auth live on the persistent
+  workspace volume. Override repo or clone roots in `engine.env` only together
+  with each other.
 - **Sandbox.** Under the chart's default pod security every review fails at
   its first shell command. Set `engine.coding.sandbox.relaxPodSecurity: true`
   (engine container only) on nodes that support user namespaces, and check

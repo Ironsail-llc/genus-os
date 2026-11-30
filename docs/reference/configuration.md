@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-521 settings in 18 groups.
+522 settings in 18 groups.
 
 ## autonomy
 
@@ -67,6 +67,7 @@ Host paths for the isolated personal browser service and clients.
 | `ROBOTHOR_CLAUDE_CODE_MODEL` | str | _(empty)_ | no | no | unreleased | Model alias a coding job uses when the agent names none (sonnet, opus, ...). Empty uses the Claude Code CLI's own default. |
 | `ROBOTHOR_CLAUDE_CODE_ROUND_TIMEOUT` | float | `3600.0` | no | no | unreleased | Seconds one Claude Code round may run before its process group is killed. A killed round still counts, and the next one resumes the same session. |
 | `ROBOTHOR_CODING_ALLOWED_DOMAINS` | str | _(empty)_ | no | no | unreleased | Comma-separated domains a code-mode job's sandboxed shell may reach (for example pypi.org,files.pythonhosted.org). Empty means no network at all. review and readonly jobs never have network, whatever this says. |
+| `ROBOTHOR_CODING_BACKEND` | str | `claude_code` | no | no | unreleased | CLI backend for delegated coding and review jobs: `claude_code` (default) or `codex` (the Codex CLI with ChatGPT subscription auth). A model prefixed with `codex/` selects `codex` regardless of this setting. |
 | `ROBOTHOR_CODING_GIT_EMAIL` | str | _(empty)_ | no | no | unreleased | Author email on coding-job commits. Empty uses the target repository's user.email, then a generic placeholder address. |
 | `ROBOTHOR_CODING_GIT_NAME` | str | _(empty)_ | no | no | unreleased | Author name on coding-job commits. Empty uses the target repository's user.name, then a generic agent name. |
 | `ROBOTHOR_CODING_MAX_CONCURRENT` | int | `2` | `robothor-engine` | no | unreleased | Coding jobs one tenant may run at once; more wait as `queued`. |
@@ -98,7 +99,7 @@ Host paths for the isolated personal browser service and clients.
 | `ROBOTHOR_PR_REVIEW_GUIDELINES_PATH` | str | _(empty)_ | no | no | unreleased | Instance review-guidelines file (e.g. <workspace>/brain/pr-review-guidelines.md). When set and readable, its content replaces the pr-review skill's generic guidelines in every review prompt; re-read for every review. |
 | `ROBOTHOR_PR_REVIEW_MAX_CONCURRENT` | int | `6` | no | no | unreleased | Review tasks the intake keeps open at once; further pull requests wait and are queued on a later poll. Above ROBOTHOR_PR_REVIEW_WORKERS, so the next review is ready the moment a worker frees. |
 | `ROBOTHOR_PR_REVIEW_MAX_TURNS` | int | `80` | no | no | unreleased | Claude Code turns one review round may take (--max-turns). |
-| `ROBOTHOR_PR_REVIEW_MODEL` | str | `opus` | no | no | unreleased | Claude Code model alias for review jobs. The default `opus` is the CLI's alias, which each Claude Code update points at the newest Opus; never pin a dated model id here. Empty uses ROBOTHOR_CLAUDE_CODE_MODEL. The model actually used is named in each review's footer. |
+| `ROBOTHOR_PR_REVIEW_MODEL` | str | `opus` | no | no | unreleased | Model for review jobs. Under the default `claude_code` backend this is a Claude Code alias (default `opus`); under `ROBOTHOR_CODING_BACKEND=codex` (or with a `codex/` prefix) it is a Codex CLI model id. Empty uses the backend's default. The model actually used is named in each review's footer. |
 | `ROBOTHOR_PR_REVIEW_PEER_LOGINS` | str | _(empty)_ | no | no | unreleased | GitHub logins (comma-separated) of other automated reviewers paired with this one on the same pull requests. Nothing a peer wrote reaches the review prompt, so each opinion is independent, and a peer's reply on a finding never queues a re-review. Empty means no peer. |
 | `ROBOTHOR_PR_REVIEW_REPOS` | str | _(empty)_ | no | no | unreleased | Comma-separated owner/repo list the pr-reviewer watches (with ROBOTHOR_PR_REVIEW_WATCH_REPOS) and its ticket prefixes. Not a limit on requests: a pull request requesting the bot login's review, asked for by the operator, or linked in the Chat space is reviewed in any repository the token can read (a Chat link counts for these repositories, other repositories of their owners, and pull requests already tracked). An entry may carry its ticket prefix as owner/repo:PREFIX (another review bot's ALLOWED_REPOS format). |
 | `ROBOTHOR_PR_REVIEW_REQUIRE_TICKET` | bool | `false` | no | no | unreleased | A pull request with no ticket key in its title, branch, description or commit messages gets a blocking [no-ticket] finding and is never approved. Applies to the repositories in ROBOTHOR_PR_REVIEW_REPOS and those with their own prefix; one reviewed only on request, with no prefix of its own, is not blocked. |

@@ -52,6 +52,12 @@ from typing import Any, Protocol
 from robothor.engine.coding import env as coding_env
 from robothor.engine.coding import sandbox
 from robothor.engine.coding import worktree as wt
+from robothor.engine.coding.codex_runner import (
+    BACKENDS,
+    CodexInvocation,
+    resolve_backend,
+    run_codex,
+)
 from robothor.engine.coding.runner import (
     ClaudeInvocation,
     ClaudeResult,
@@ -91,6 +97,17 @@ SYSTEM_PROMPT = (
     "inside the current repository. Never push, never switch or create branches, "
     "never rewrite history. Your work is checked independently after you stop, so "
     "run the acceptance command yourself before you finish."
+)
+
+#: Read-only Codex jobs: clarify headless mode and how Read/Grep/Glob map to
+#: read-only shell commands inside the Codex sandbox.
+CODEX_READONLY_SYSTEM_PROMPT = (
+    "You are running headless as a read-only review worker for Genus OS. No human "
+    "will answer questions: make reasonable decisions and finish the task. Work only "
+    "inside the current repository. Never modify files, never commit, never push, "
+    "never switch branches. When the instructions mention Read, Grep or Glob, use "
+    "your read-only shell commands (git diff, git show, git log, rg, sed, cat) to "
+    "inspect files directly."
 )
 
 
@@ -628,6 +645,16 @@ def _default_github_token(agent_id: str, tenant_id: str) -> str | None:
     return None
 
 
+def _job_backend(job: CodingJob) -> str:
+    """Backend recorded on ``job`` (or inferred from ``codex/`` model prefix)."""
+    saved = str(job.result.get("backend") or "").strip().lower()
+    if saved in BACKENDS:
+        return saved
+    if str(job.model or "").strip().startswith("codex/"):
+        return "codex"
+    return "claude_code"
+
+
 class CodingJobManager:
     """Owns every coding job's task in this engine process."""
 
@@ -636,12 +663,14 @@ class CodingJobManager:
         *,
         store: JobStore,
         runner: Runner | None = None,
+        codex_runner: Runner | None = None,
         token_resolver: Callable[[str], str | None] | None = None,
         github_token_resolver: Callable[[str, str], str | None] | None = None,
         max_concurrent: int | None = None,
     ) -> None:
         self._store = store
         self._runner: Runner = runner or run_claude
+        self._codex_runner: Runner = codex_runner or run_codex
         self._token_resolver = token_resolver or coding_env.resolve_oauth_token
         self._github_token_resolver = github_token_resolver or _default_github_token
         self._max_concurrent = max(1, max_concurrent or _settings().max_concurrent)
@@ -731,6 +760,10 @@ class CodingJobManager:
             base_ref=base_ref or "HEAD",
         )
         budget = max_budget_usd if max_budget_usd is not None else _settings().max_budget_usd
+        backend = resolve_backend(model=model)
+        effective_model = model or (
+            None if backend == "codex" else (_settings().claude_code_model.strip() or None)
+        )
         job = CodingJob(
             id=job_id,
             tenant_id=tenant_id,
@@ -743,7 +776,7 @@ class CodingJobManager:
             branch=info.branch,
             base_ref=base_ref or "HEAD",
             base_sha=info.base_sha,
-            model=model or _settings().claude_code_model.strip() or None,
+            model=effective_model,
             effort=effort,
             max_turns=int(max_turns) if max_turns is not None else None,
             round_timeout_s=float(round_timeout_s) if round_timeout_s is not None else None,
@@ -754,6 +787,7 @@ class CodingJobManager:
             run_id=run_id,
             goal_id=goal_id,
             task_id=task_id,
+            result={"backend": backend},
         )
         try:
             await self._store.insert(job)
@@ -1156,34 +1190,64 @@ class CodingJobManager:
         job.updated_at = _now()
         await self._persist(job)
 
-        token = await asyncio.to_thread(self._token_resolver, job.tenant_id)
-        if coding_env.uses_host_login(token) and not coding_env.host_login_present():
-            await self._finish(
-                job,
-                JobStatus.FAILED,
-                "No Claude Code credential: the engine's user is not logged in to Claude Code "
-                "on this host (run `claude` once and sign in), and no token is stored "
-                f"(`robothor claude-code login` stores {coding_env.TOKEN_ENV} in the vault).",
-            )
-            return
+        backend = _job_backend(job)
+        job.result["backend"] = backend
         github = (
             await asyncio.to_thread(self._github_token_resolver, job.agent_id, job.tenant_id)
             if job.grant_github
             else None
         )
         identity = await self._git_identity(job)
-        env = coding_env.build_claude_env(
-            job_id=job.id, oauth_token=token, github_token=github, git_identity=identity
-        )
+        allowed_tools: tuple[str, ...] = ()
+        disallowed_tools: tuple[str, ...] = ()
+        settings: dict[str, Any] | None = None
+        sandbox_req = sandbox.required()
+        domains = sandbox.allowed_domains()
         paths = await self._job_paths(job)
-        allowed_tools, disallowed_tools = sandbox.build_permissions(job.mode, paths)
-        settings = (
-            sandbox.build_sandbox_settings(
-                job.mode, paths, allowed_domains=sandbox.allowed_domains()
+        codex_denied_read: tuple[str, ...] = ()
+        codex_writable: tuple[str, ...] = ()
+
+        if backend == "codex":
+            codex_home = coding_env.resolve_codex_home()
+            if not coding_env.codex_login_present():
+                await self._finish(
+                    job,
+                    JobStatus.FAILED,
+                    f"No Codex subscription credential: {codex_home / 'auth.json'} not found. "
+                    "Sign in with `robothor codex login --device-auth` using CODEX_HOME set "
+                    f"to {codex_home}.",
+                )
+                return
+            # Read-only Codex review jobs have no network and never run `gh`,
+            # so keep GH_TOKEN out of the child process environment.
+            env = coding_env.build_codex_env(
+                job_id=job.id,
+                github_token=github if job.mode == "code" else None,
+                git_identity=identity,
             )
-            if sandbox.required()
-            else None
-        )
+            if sandbox_req:
+                codex_denied_read, codex_writable = sandbox.codex_filesystem_rules(job.mode, paths)
+        else:
+            token = await asyncio.to_thread(self._token_resolver, job.tenant_id)
+            if coding_env.uses_host_login(token) and not coding_env.host_login_present():
+                await self._finish(
+                    job,
+                    JobStatus.FAILED,
+                    "No Claude Code credential: the engine's user is not logged in to Claude Code "
+                    "on this host (run `claude` once and sign in), and no token is stored "
+                    f"(`robothor claude-code login` stores {coding_env.TOKEN_ENV} in the vault).",
+                )
+                return
+            env = coding_env.build_claude_env(
+                job_id=job.id, oauth_token=token, github_token=github, git_identity=identity
+            )
+            allowed_tools, disallowed_tools = sandbox.build_permissions(job.mode, paths)
+            settings = (
+                sandbox.build_sandbox_settings(job.mode, paths, allowed_domains=domains)
+                if sandbox_req
+                else None
+            )
+
         round_timeout = float(job.round_timeout_s or _settings().round_timeout_s)
         max_turns = int(job.max_turns or _settings().max_turns)
         needs_verify = job.mode == "code" or bool(job.acceptance.verify_command)
@@ -1226,26 +1290,50 @@ class CodingJobManager:
             job.rounds += 1
             job.updated_at = _now()
             await self._persist(job)
-            inv = ClaudeInvocation(
-                prompt=prompt,
-                cwd=job.worktree_path,
-                model=job.model,
-                effort=job.effort,
-                allowed_tools=allowed_tools,
-                disallowed_tools=disallowed_tools,
-                max_turns=max_turns,
-                max_budget_usd=remaining,
-                append_system_prompt=SYSTEM_PROMPT,
-                json_schema=job.json_schema,
-                resume_session_id=job.session_id,
-                settings=settings,
-            )
-            result = await self._runner(
-                inv, env=env, timeout_s=round_timeout, on_event=lambda e: self._on_event(job, e)
-            )
+            if backend == "codex":
+                codex_inv = CodexInvocation(
+                    prompt=prompt,
+                    cwd=job.worktree_path,
+                    model=job.model,
+                    effort=job.effort,
+                    mode=job.mode,
+                    sandbox_required=sandbox_req,
+                    allowed_domains=domains,
+                    denied_read_paths=codex_denied_read,
+                    writable_paths=codex_writable,
+                    system_prompt=(
+                        SYSTEM_PROMPT if job.mode == "code" else CODEX_READONLY_SYSTEM_PROMPT
+                    ),
+                    json_schema=job.json_schema,
+                    resume_session_id=job.session_id,
+                )
+                result = await self._codex_runner(
+                    codex_inv,
+                    env=env,
+                    timeout_s=round_timeout,
+                    on_event=lambda e: self._on_event(job, e),
+                )
+            else:
+                inv = ClaudeInvocation(
+                    prompt=prompt,
+                    cwd=job.worktree_path,
+                    model=job.model,
+                    effort=job.effort,
+                    allowed_tools=allowed_tools,
+                    disallowed_tools=disallowed_tools,
+                    max_turns=max_turns,
+                    max_budget_usd=remaining,
+                    append_system_prompt=SYSTEM_PROMPT,
+                    json_schema=job.json_schema,
+                    resume_session_id=job.session_id,
+                    settings=settings,
+                )
+                result = await self._runner(
+                    inv, env=env, timeout_s=round_timeout, on_event=lambda e: self._on_event(job, e)
+                )
             job.session_id = result.session_id or job.session_id
             spent = float(result.total_cost_usd or 0.0)
-            if not result.got_result and remaining is not None:
+            if backend != "codex" and not result.got_result and remaining is not None:
                 # Killed or crashed before Claude Code reported its cost: the
                 # round may have spent all it was allowed, so it is charged that.
                 spent = max(spent, remaining)
@@ -1260,6 +1348,7 @@ class CodingJobManager:
                 "cost_usd": result.total_cost_usd,
                 "turns": result.num_turns,
                 "permission_denials": len(result.permission_denials),
+                **({"usage": dict(result.usage)} if result.usage else {}),
             }
             job.result["claude_result"] = result.result_text[-_OUTPUT_TAIL:]
             if result.model:
@@ -1272,7 +1361,8 @@ class CodingJobManager:
             await self._persist(job)
 
             if result.is_error and not job.session_id:
-                await self._finish(job, JobStatus.FAILED, f"claude failed: {result.error_summary}")
+                label = "codex" if backend == "codex" else "claude"
+                await self._finish(job, JobStatus.FAILED, f"{label} failed: {result.error_summary}")
                 return
 
             if job.pending_followups:
