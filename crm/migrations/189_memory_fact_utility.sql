@@ -1,4 +1,4 @@
--- Migration 180: outcome utility on memory_facts
+-- Migration 189: outcome utility on memory_facts
 --
 -- WHY
 --   A fact's only outcome signal was outcome_failures (043): a failed run
