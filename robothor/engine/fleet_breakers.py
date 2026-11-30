@@ -440,7 +440,7 @@ class AgentErrorBreaker:
     def _evaluate_trip(
         self,
         scope: str,
-        st: _ScopeState,
+        scope_state: _ScopeState,
         *,
         consec_limit: int,
         ident_limit: int,
@@ -449,41 +449,41 @@ class AgentErrorBreaker:
         cooldown_seconds: int,
         mode: str,
     ) -> None:
-        if ident_limit > 0 and st.consecutive_identical_errors >= ident_limit:
+        if ident_limit > 0 and scope_state.consecutive_identical_errors >= ident_limit:
             self._open_scope(
                 scope,
-                st,
+                scope_state,
                 reason=(
-                    f"identical_errors ({st.consecutive_identical_errors}/{ident_limit}): "
-                    f"{st.last_error_signature}"
+                    f"identical_errors ({scope_state.consecutive_identical_errors}/{ident_limit}): "
+                    f"{scope_state.last_error_signature}"
                 ),
                 setting="ROBOTHOR_AGENT_BREAKER_IDENTICAL_ERRORS",
-                observed=st.consecutive_identical_errors,
+                observed=scope_state.consecutive_identical_errors,
                 limit=ident_limit,
                 cooldown_seconds=cooldown_seconds,
                 mode=mode,
             )
             return
-        if consec_limit > 0 and st.consecutive_errors >= consec_limit:
+        if consec_limit > 0 and scope_state.consecutive_errors >= consec_limit:
             self._open_scope(
                 scope,
-                st,
-                reason=f"consecutive_errors ({st.consecutive_errors}/{consec_limit})",
+                scope_state,
+                reason=f"consecutive_errors ({scope_state.consecutive_errors}/{consec_limit})",
                 setting="ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS",
-                observed=st.consecutive_errors,
+                observed=scope_state.consecutive_errors,
                 limit=consec_limit,
                 cooldown_seconds=cooldown_seconds,
                 mode=mode,
             )
             return
-        total = len(st.outcomes)
+        total = len(scope_state.outcomes)
         if rate_limit > 0.0 and total >= max(1, min_samples):
-            err_count = sum(1 for _, ok_flag, _ in st.outcomes if not ok_flag)
+            err_count = sum(1 for _, ok_flag, _ in scope_state.outcomes if not ok_flag)
             ratio = err_count / total
             if ratio >= rate_limit:
                 self._open_scope(
                     scope,
-                    st,
+                    scope_state,
                     reason=(f"error_rate ({err_count}/{total} = {ratio:.2f} >= {rate_limit:.2f})"),
                     setting="ROBOTHOR_AGENT_BREAKER_ERROR_RATE",
                     observed=round(ratio, 4),
