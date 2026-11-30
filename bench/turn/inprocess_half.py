@@ -101,6 +101,7 @@ async def _run(
     from robothor.engine.runner import AgentRunner
     from robothor.engine.task_registry import get_task_registry
     from robothor.engine.tools import set_runner
+    from robothor.flags.store import invalidate as invalidate_flags
 
     config = EngineConfig.from_env()
     runner = AgentRunner(config)
@@ -130,6 +131,13 @@ async def _run(
                 gc.collect()
             llm.calls.clear()
             setup.values.clear()
+            # Governed flags are cached for a few seconds of wall time, and
+            # these turns come about half a second apart: without this most
+            # turns find them cached, and every tenth or so re-reads them,
+            # split across two turns by where the expiry falls. Clearing the
+            # cache makes every turn read them, as a turn more than a few
+            # seconds after the last one does in the daemon.
+            invalidate_flags()
             before = counter.snapshot()
             t0 = time.perf_counter()
             run = await runner.execute(
