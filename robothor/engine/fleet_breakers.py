@@ -1,0 +1,1098 @@
+"""Uniform fleet circuit-breakers replacing static daily/pass/turn caps.
+
+Provides two thread-safe, rolling-window circuit-breakers plus canonical
+structured logging, Prometheus metrics, and an operator inspection snapshot:
+
+* :class:`AgentErrorBreaker`: per-scope (``agent_id`` or ``workflow:<id>``)
+  closed / open / half_open state machine driven by consecutive errors,
+  consecutive identical error signatures, and rolling-window error rates.
+  Healthy high-volume traffic never trips it. Automatic trips cool down into a
+  single-probe half-open state; manual operator kill-switch trips stay open
+  until explicitly reset.
+* :class:`SpendVelocityBreaker`: rolling 1-hour and 24-hour fleet & per-agent
+  USD spend anomaly breaker with per-run high-water de-duplication so tool cost
+  deltas and final run totals are never double-counted.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from robothor.engine import budget_stops, metrics
+from robothor.engine.log_fields import kv_line, short_reason
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+logger = logging.getLogger(__name__)
+
+_WHITESPACE_RE = re.compile(r"\s+")
+_MAX_RUN_HIGH_WATER = 2000
+
+
+def _normalize_error_signature(error: str | None) -> str:
+    """Normalize an error string into a stable signature for identical-error streaks."""
+    if not error:
+        return ""
+    cleaned = _WHITESPACE_RE.sub(" ", str(error)).strip().lower()
+    return cleaned[:160]
+
+
+def emit_breaker_trip(
+    *,
+    breaker: str,
+    scope: str,
+    mode: str,
+    reason: str,
+    observed: Any,
+    limit: Any,
+    state: str = "open",
+) -> None:
+    """Emit the canonical structured trip log and update Prometheus metrics."""
+    clean_reason = short_reason(reason)
+    logger.warning(
+        "%s",
+        kv_line(
+            "circuit_breaker_tripped",
+            breaker=breaker,
+            scope=scope,
+            state=state,
+            mode=mode,
+            reason=clean_reason,
+            observed=observed,
+            limit=limit,
+        ),
+        extra={
+            "event": "circuit_breaker_tripped",
+            "breaker": breaker,
+            "scope": scope,
+            "state": state,
+            "mode": mode,
+            "reason": clean_reason,
+            "observed": observed,
+            "limit": limit,
+        },
+    )
+    metrics.record_circuit_breaker_trip(breaker, scope, mode)
+    metrics.set_circuit_breaker_state(breaker, scope, state)
+
+
+def emit_breaker_recovery(*, breaker: str, scope: str, reason: str) -> None:
+    """Emit the canonical structured recovery log and reset the state gauge."""
+    clean_reason = short_reason(reason)
+    logger.info(
+        "%s",
+        kv_line(
+            "circuit_breaker_recovered",
+            breaker=breaker,
+            scope=scope,
+            state="closed",
+            reason=clean_reason,
+        ),
+        extra={
+            "event": "circuit_breaker_recovered",
+            "breaker": breaker,
+            "scope": scope,
+            "state": "closed",
+            "reason": clean_reason,
+        },
+    )
+    metrics.set_circuit_breaker_state(breaker, scope, "closed")
+
+
+@dataclass(frozen=True)
+class BreakerDecision:
+    """Verdict returned by a fleet circuit-breaker check."""
+
+    allowed: bool
+    state: str
+    mode: str
+    breaker: str
+    scope: str
+    reason: str = ""
+    setting: str = ""
+    observed: float | int | None = None
+    limit: float | int | None = None
+    manual: bool = False
+
+
+@dataclass
+class _ScopeState:
+    outcomes: deque[tuple[float, bool, str]] = field(default_factory=deque)
+    consecutive_errors: int = 0
+    consecutive_identical_errors: int = 0
+    last_error_signature: str = ""
+    state: str = "closed"  # "closed" | "open" | "half_open"
+    open_until: float = 0.0
+    manual: bool = False
+    probe_in_flight: bool = False
+    trip_reason: str = ""
+    trip_setting: str = ""
+    trip_observed: float | int | None = None
+    trip_limit: float | int | None = None
+    pause_task_created: bool = False
+
+
+def _engine_breaker_settings() -> tuple[int, int, float, int, int, int, str]:
+    """Read dynamic agent-breaker settings with safe defaults."""
+    try:
+        from robothor.settings import get_settings
+
+        eng = get_settings().engine
+        return (
+            int(eng.agent_breaker_consecutive_errors),
+            int(eng.agent_breaker_identical_errors),
+            float(eng.agent_breaker_error_rate),
+            int(eng.agent_breaker_min_samples),
+            int(eng.agent_breaker_window_seconds),
+            int(eng.agent_breaker_cooldown_seconds),
+            str(eng.agent_breaker_mode),
+        )
+    except Exception:  # noqa: BLE001 - safe defaults when settings unavailable
+        return (5, 3, 0.60, 5, 3600, 900, "enforce")
+
+
+def _spend_breaker_settings() -> tuple[float, float, float, str]:
+    """Read dynamic spend-velocity breaker settings with safe defaults."""
+    try:
+        from robothor.settings import get_settings
+
+        prov = get_settings().providers
+        return (
+            float(prov.hourly_cost_cap_usd),
+            float(prov.daily_cost_cap_usd),
+            float(prov.agent_hourly_cost_cap_usd),
+            str(prov.spend_breaker_mode),
+        )
+    except Exception:  # noqa: BLE001 - safe defaults when settings unavailable
+        return (5.0, 0.0, 0.0, "observe")
+
+
+class AgentErrorBreaker:
+    """Thread-safe per-scope error-rate and streak circuit-breaker."""
+
+    def __init__(
+        self,
+        *,
+        consecutive_error_threshold: int | None = None,
+        identical_error_threshold: int | None = None,
+        error_rate_threshold: float | None = None,
+        min_samples: int | None = None,
+        window_seconds: int | None = None,
+        cooldown_seconds: int | None = None,
+        mode: str | None = None,
+        now: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._consecutive_override = consecutive_error_threshold
+        self._identical_override = identical_error_threshold
+        self._error_rate_override = error_rate_threshold
+        self._min_samples_override = min_samples
+        self._window_override = window_seconds
+        self._cooldown_override = cooldown_seconds
+        self._mode_override = mode
+        self._now = now
+        self._lock = threading.Lock()
+        self._scopes: dict[str, _ScopeState] = {}
+
+    def _config(self) -> tuple[int, int, float, int, int, int, str]:
+        defaults = _engine_breaker_settings()
+        return (
+            defaults[0] if self._consecutive_override is None else self._consecutive_override,
+            defaults[1] if self._identical_override is None else self._identical_override,
+            defaults[2] if self._error_rate_override is None else self._error_rate_override,
+            defaults[3] if self._min_samples_override is None else self._min_samples_override,
+            defaults[4] if self._window_override is None else self._window_override,
+            defaults[5] if self._cooldown_override is None else self._cooldown_override,
+            defaults[6] if self._mode_override is None else self._mode_override,
+        )
+
+    def _prune(self, st: _ScopeState, now_ts: float, window_seconds: int) -> None:
+        cutoff = now_ts - max(1, window_seconds)
+        while st.outcomes and st.outcomes[0][0] < cutoff:
+            st.outcomes.popleft()
+
+    def _open_scope(
+        self,
+        scope: str,
+        st: _ScopeState,
+        *,
+        reason: str,
+        setting: str,
+        observed: float | int,
+        limit: float | int,
+        cooldown_seconds: int,
+        mode: str,
+        manual: bool = False,
+    ) -> None:
+        was_open = st.state == "open" and st.manual == manual
+        st.state = "open"
+        st.manual = manual
+        st.probe_in_flight = False
+        st.open_until = float("inf") if manual else self._now() + max(1, cooldown_seconds)
+        st.trip_reason = reason
+        st.trip_setting = setting
+        st.trip_observed = observed
+        st.trip_limit = limit
+        if not was_open:
+            st.pause_task_created = False
+            emit_breaker_trip(
+                breaker=budget_stops.AGENT_ERROR_BREAKER,
+                scope=scope,
+                mode=mode,
+                reason=reason,
+                observed=observed,
+                limit=limit,
+                state="open",
+            )
+
+    def check(self, scope: str) -> BreakerDecision:
+        """Evaluate whether ``scope`` may start a run right now."""
+        _, _, _, _, window_seconds, _, mode = self._config()
+        now_ts = self._now()
+        with self._lock:
+            st = self._scopes.get(scope)
+            if st is None:
+                return BreakerDecision(
+                    allowed=True,
+                    state="closed",
+                    mode=mode,
+                    breaker=budget_stops.AGENT_ERROR_BREAKER,
+                    scope=scope,
+                )
+            self._prune(st, now_ts, window_seconds)
+
+            if st.state == "closed":
+                return BreakerDecision(
+                    allowed=True,
+                    state="closed",
+                    mode=mode,
+                    breaker=budget_stops.AGENT_ERROR_BREAKER,
+                    scope=scope,
+                )
+
+            if st.state == "open":
+                if not st.manual and now_ts >= st.open_until:
+                    st.state = "half_open"
+                    st.probe_in_flight = True
+                    metrics.set_circuit_breaker_state(
+                        budget_stops.AGENT_ERROR_BREAKER, scope, "half_open"
+                    )
+                    return BreakerDecision(
+                        allowed=True,
+                        state="half_open",
+                        mode=mode,
+                        breaker=budget_stops.AGENT_ERROR_BREAKER,
+                        scope=scope,
+                        reason="cooldown elapsed; admitting single probe run",
+                        setting=st.trip_setting,
+                        observed=st.trip_observed,
+                        limit=st.trip_limit,
+                        manual=False,
+                    )
+                effective_mode = "enforce" if st.manual else mode
+                return BreakerDecision(
+                    allowed=(effective_mode != "enforce"),
+                    state="open",
+                    mode=effective_mode,
+                    breaker=budget_stops.AGENT_ERROR_BREAKER,
+                    scope=scope,
+                    reason=st.trip_reason,
+                    setting=st.trip_setting,
+                    observed=st.trip_observed,
+                    limit=st.trip_limit,
+                    manual=st.manual,
+                )
+
+            # half_open: allow at most one concurrent probe
+            if not st.probe_in_flight:
+                st.probe_in_flight = True
+                return BreakerDecision(
+                    allowed=True,
+                    state="half_open",
+                    mode=mode,
+                    breaker=budget_stops.AGENT_ERROR_BREAKER,
+                    scope=scope,
+                    reason="admitting single half-open probe run",
+                )
+            return BreakerDecision(
+                allowed=(mode != "enforce"),
+                state="half_open",
+                mode=mode,
+                breaker=budget_stops.AGENT_ERROR_BREAKER,
+                scope=scope,
+                reason="half-open probe already in flight",
+                setting=st.trip_setting,
+                observed=st.trip_observed,
+                limit=st.trip_limit,
+            )
+
+    def record_outcome(
+        self,
+        scope: str,
+        *,
+        ok: bool,
+        error: str | None = None,
+    ) -> BreakerDecision:
+        """Record a run outcome for ``scope`` and update breaker state."""
+        (
+            consec_limit,
+            ident_limit,
+            rate_limit,
+            min_samples,
+            window_seconds,
+            cooldown_seconds,
+            mode,
+        ) = self._config()
+        now_ts = self._now()
+        sig = "" if ok else _normalize_error_signature(error)
+
+        with self._lock:
+            st = self._scopes.setdefault(scope, _ScopeState())
+            self._prune(st, now_ts, window_seconds)
+
+            if ok:
+                was_tripped = st.state in ("open", "half_open") and not st.manual
+                st.consecutive_errors = 0
+                st.consecutive_identical_errors = 0
+                st.last_error_signature = ""
+                if was_tripped:
+                    st.state = "closed"
+                    st.open_until = 0.0
+                    st.probe_in_flight = False
+                    st.trip_reason = ""
+                    st.trip_setting = ""
+                    st.trip_observed = None
+                    st.trip_limit = None
+                    st.pause_task_created = False
+                    st.outcomes.clear()
+                    st.outcomes.append((now_ts, True, ""))
+                    emit_breaker_recovery(
+                        breaker=budget_stops.AGENT_ERROR_BREAKER,
+                        scope=scope,
+                        reason="probe_succeeded",
+                    )
+                else:
+                    st.outcomes.append((now_ts, True, ""))
+                return BreakerDecision(
+                    allowed=(not st.manual),
+                    state=st.state,
+                    mode=mode,
+                    breaker=budget_stops.AGENT_ERROR_BREAKER,
+                    scope=scope,
+                    manual=st.manual,
+                )
+
+            # Failure path
+            st.outcomes.append((now_ts, False, sig))
+            st.consecutive_errors += 1
+            if sig and sig == st.last_error_signature:
+                st.consecutive_identical_errors += 1
+            elif sig:
+                st.last_error_signature = sig
+                st.consecutive_identical_errors = 1
+            else:
+                st.last_error_signature = ""
+                st.consecutive_identical_errors = 0
+
+            if st.state == "half_open":
+                self._open_scope(
+                    scope,
+                    st,
+                    reason=f"half_open probe failed: {short_reason(error or 'unknown error')}",
+                    setting=st.trip_setting or "ROBOTHOR_AGENT_BREAKER_COOLDOWN_SECONDS",
+                    observed=st.consecutive_errors,
+                    limit=consec_limit,
+                    cooldown_seconds=cooldown_seconds,
+                    mode=mode,
+                )
+            elif not st.manual:
+                self._evaluate_trip(
+                    scope,
+                    st,
+                    consec_limit=consec_limit,
+                    ident_limit=ident_limit,
+                    rate_limit=rate_limit,
+                    min_samples=min_samples,
+                    cooldown_seconds=cooldown_seconds,
+                    mode=mode,
+                )
+
+            effective_mode = "enforce" if st.manual else mode
+            return BreakerDecision(
+                allowed=(st.state != "open" or effective_mode != "enforce"),
+                state=st.state,
+                mode=effective_mode,
+                breaker=budget_stops.AGENT_ERROR_BREAKER,
+                scope=scope,
+                reason=st.trip_reason,
+                setting=st.trip_setting,
+                observed=st.trip_observed,
+                limit=st.trip_limit,
+                manual=st.manual,
+            )
+
+    def _evaluate_trip(
+        self,
+        scope: str,
+        st: _ScopeState,
+        *,
+        consec_limit: int,
+        ident_limit: int,
+        rate_limit: float,
+        min_samples: int,
+        cooldown_seconds: int,
+        mode: str,
+    ) -> None:
+        if ident_limit > 0 and st.consecutive_identical_errors >= ident_limit:
+            self._open_scope(
+                scope,
+                st,
+                reason=(
+                    f"identical_errors ({st.consecutive_identical_errors}/{ident_limit}): "
+                    f"{st.last_error_signature}"
+                ),
+                setting="ROBOTHOR_AGENT_BREAKER_IDENTICAL_ERRORS",
+                observed=st.consecutive_identical_errors,
+                limit=ident_limit,
+                cooldown_seconds=cooldown_seconds,
+                mode=mode,
+            )
+            return
+        if consec_limit > 0 and st.consecutive_errors >= consec_limit:
+            self._open_scope(
+                scope,
+                st,
+                reason=f"consecutive_errors ({st.consecutive_errors}/{consec_limit})",
+                setting="ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS",
+                observed=st.consecutive_errors,
+                limit=consec_limit,
+                cooldown_seconds=cooldown_seconds,
+                mode=mode,
+            )
+            return
+        total = len(st.outcomes)
+        if rate_limit > 0.0 and total >= max(1, min_samples):
+            err_count = sum(1 for _, ok_flag, _ in st.outcomes if not ok_flag)
+            ratio = err_count / total
+            if ratio >= rate_limit:
+                self._open_scope(
+                    scope,
+                    st,
+                    reason=(f"error_rate ({err_count}/{total} = {ratio:.2f} >= {rate_limit:.2f})"),
+                    setting="ROBOTHOR_AGENT_BREAKER_ERROR_RATE",
+                    observed=round(ratio, 4),
+                    limit=rate_limit,
+                    cooldown_seconds=cooldown_seconds,
+                    mode=mode,
+                )
+
+    def manual_trip(
+        self, scope: str, reason: str = "manual operator kill-switch"
+    ) -> dict[str, Any]:
+        """Trip the operator manual kill-switch for ``scope`` (ignores cooldown)."""
+        with self._lock:
+            st = self._scopes.setdefault(scope, _ScopeState())
+            self._open_scope(
+                scope,
+                st,
+                reason=reason or "manual operator kill-switch",
+                setting="operator_manual_trip",
+                observed=1,
+                limit=1,
+                cooldown_seconds=0,
+                mode="enforce",
+                manual=True,
+            )
+            return self._scope_snapshot(scope, st, self._now(), self._config()[4], "enforce")
+
+    def reset(self, scope: str, reason: str = "operator_reset") -> dict[str, Any]:
+        """Explicitly close and clear breaker state for ``scope``."""
+        with self._lock:
+            st = self._scopes.get(scope)
+            if st is not None:
+                was_not_closed = st.state != "closed" or st.manual
+                st.outcomes.clear()
+                st.consecutive_errors = 0
+                st.consecutive_identical_errors = 0
+                st.last_error_signature = ""
+                st.state = "closed"
+                st.open_until = 0.0
+                st.manual = False
+                st.probe_in_flight = False
+                st.trip_reason = ""
+                st.trip_setting = ""
+                st.trip_observed = None
+                st.trip_limit = None
+                st.pause_task_created = False
+                if was_not_closed:
+                    emit_breaker_recovery(
+                        breaker=budget_stops.AGENT_ERROR_BREAKER,
+                        scope=scope,
+                        reason=reason,
+                    )
+            return {
+                "scope": scope,
+                "state": "closed",
+                "manual": False,
+                "consecutive_errors": 0,
+                "consecutive_identical_errors": 0,
+            }
+
+    def mark_pause_task_created(self, scope: str) -> bool:
+        """Return True the first time a pause task is requested for the current open cycle."""
+        with self._lock:
+            st = self._scopes.get(scope)
+            if st is None:
+                return True
+            if st.pause_task_created:
+                return False
+            st.pause_task_created = True
+            return True
+
+    def _scope_snapshot(
+        self,
+        scope: str,
+        st: _ScopeState,
+        now_ts: float,
+        window_seconds: int,
+        mode: str,
+    ) -> dict[str, Any]:
+        self._prune(st, now_ts, window_seconds)
+        total = len(st.outcomes)
+        errors = sum(1 for _, ok_flag, _ in st.outcomes if not ok_flag)
+        remaining: float | None = None
+        if st.state == "open":
+            remaining = None if st.manual else max(0.0, round(st.open_until - now_ts, 1))
+        return {
+            "scope": scope,
+            "state": st.state,
+            "mode": "enforce" if st.manual else mode,
+            "manual": st.manual,
+            "reason": st.trip_reason,
+            "consecutive_errors": st.consecutive_errors,
+            "consecutive_identical_errors": st.consecutive_identical_errors,
+            "window_total": total,
+            "window_errors": errors,
+            "error_rate": round(errors / total, 4) if total else 0.0,
+            "open_until_remaining_s": remaining,
+        }
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        """Return a thread-safe live status mapping for every tracked scope."""
+        _, _, _, _, window_seconds, _, mode = self._config()
+        now_ts = self._now()
+        with self._lock:
+            return {
+                scope: self._scope_snapshot(scope, st, now_ts, window_seconds, mode)
+                for scope, st in sorted(self._scopes.items())
+            }
+
+
+class SpendVelocityBreaker:
+    """Thread-safe rolling 1h and 24h fleet & per-agent USD spend breaker."""
+
+    def __init__(
+        self,
+        *,
+        hourly_cost_cap_usd: float | None = None,
+        daily_cost_cap_usd: float | None = None,
+        agent_hourly_cost_cap_usd: float | None = None,
+        mode: str | None = None,
+        now: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._hourly_override = hourly_cost_cap_usd
+        self._daily_override = daily_cost_cap_usd
+        self._agent_hourly_override = agent_hourly_cost_cap_usd
+        self._mode_override = mode
+        self._now = now
+        self._lock = threading.Lock()
+        self._entries: deque[tuple[float, str, float]] = deque()
+        self._run_high_water: OrderedDict[str, float] = OrderedDict()
+        self._open_scopes: set[str] = set()
+
+    def _config(self) -> tuple[float, float, float, str]:
+        defaults = _spend_breaker_settings()
+        return (
+            defaults[0] if self._hourly_override is None else self._hourly_override,
+            defaults[1] if self._daily_override is None else self._daily_override,
+            defaults[2] if self._agent_hourly_override is None else self._agent_hourly_override,
+            defaults[3] if self._mode_override is None else self._mode_override,
+        )
+
+    def _prune(self, now_ts: float) -> None:
+        cutoff = now_ts - 86400.0
+        while self._entries and self._entries[0][0] < cutoff:
+            self._entries.popleft()
+
+    def _remember_run_cost(self, run_id: str, total_cost: float) -> None:
+        self._run_high_water[run_id] = total_cost
+        self._run_high_water.move_to_end(run_id)
+        while len(self._run_high_water) > _MAX_RUN_HIGH_WATER:
+            self._run_high_water.popitem(last=False)
+
+    def record_spend(
+        self,
+        agent_id: str,
+        cost_usd: float,
+        *,
+        run_id: str | None = None,
+        timestamp: float | None = None,
+        emit_metric: bool = True,
+    ) -> None:
+        """Record an incremental USD spend delta in the rolling 24h buffer."""
+        if cost_usd <= 0:
+            return
+        amount = float(cost_usd)
+        ts = self._now() if timestamp is None else float(timestamp)
+        with self._lock:
+            self._prune(ts)
+            self._entries.append((ts, str(agent_id or "unknown"), amount))
+            if run_id:
+                prev = self._run_high_water.get(run_id, 0.0)
+                self._remember_run_cost(run_id, prev + amount)
+        if emit_metric:
+            metrics.record_spend_usd(agent_id, amount)
+
+    def sync_run_cost(self, run_id: str | None, agent_id: str, cumulative_cost_usd: float) -> float:
+        """Record only the uncounted delta of a run's cumulative ``total_cost_usd``."""
+        if not run_id or cumulative_cost_usd <= 0:
+            return 0.0
+        total = float(cumulative_cost_usd)
+        ts = self._now()
+        with self._lock:
+            prev = self._run_high_water.get(run_id, 0.0)
+            delta = total - prev
+            if delta <= 0:
+                return 0.0
+            self._prune(ts)
+            self._entries.append((ts, str(agent_id or "unknown"), delta))
+            self._remember_run_cost(run_id, total)
+        metrics.record_spend_usd(agent_id, delta)
+        return delta
+
+    def seed_from_runs(self, lookback_hours: int = 24, tenant_id: str | None = None) -> int:
+        """Best-effort warm-start from recent ``agent_runs`` rows in PostgreSQL."""
+        try:
+            from robothor.db.connection import get_connection
+
+            hours = max(1, min(int(lookback_hours), 24))
+            now_wall = time.time()
+            now_mono = self._now()
+            query = (
+                "SELECT agent_id, total_cost_usd, EXTRACT(EPOCH FROM started_at) "
+                "FROM agent_runs "
+                "WHERE started_at >= NOW() - (%s * INTERVAL '1 hour') "
+                "AND total_cost_usd > 0"
+            )
+            params: list[Any] = [hours]
+            if tenant_id:
+                query += " AND tenant_id = %s"
+                params.append(tenant_id)
+            query += " ORDER BY started_at ASC"
+
+            with get_connection() as conn, conn.cursor() as cur:
+                cur.execute(query, params)
+                rows = cur.fetchall()
+
+            seeded = 0
+            for row in rows:
+                agent_id, cost, started_epoch = row[0], float(row[1] or 0.0), float(row[2] or 0.0)
+                if cost <= 0:
+                    continue
+                age = max(0.0, now_wall - started_epoch)
+                if age > 86400.0:
+                    continue
+                self.record_spend(
+                    str(agent_id),
+                    cost,
+                    timestamp=now_mono - age,
+                    emit_metric=False,
+                )
+                seeded += 1
+            return seeded
+        except Exception:  # noqa: BLE001 - warm-start is best-effort
+            logger.debug("SpendVelocityBreaker warm-start skipped", exc_info=True)
+            return 0
+
+    def _compute_windows(self, now_ts: float, agent_id: str | None) -> tuple[float, float, float]:
+        self._prune(now_ts)
+        hour_cutoff = now_ts - 3600.0
+        fleet_24h = 0.0
+        fleet_1h = 0.0
+        agent_1h = 0.0
+        for ts, aid, cost in self._entries:
+            fleet_24h += cost
+            if ts >= hour_cutoff:
+                fleet_1h += cost
+                if agent_id and aid == agent_id:
+                    agent_1h += cost
+        return fleet_1h, fleet_24h, agent_1h
+
+    def window_spend(self, agent_id: str | None = None) -> dict[str, float]:
+        """Return rolling 1h/24h fleet spend and optional 1h per-agent spend."""
+        now_ts = self._now()
+        with self._lock:
+            fleet_1h, fleet_24h, agent_1h = self._compute_windows(now_ts, agent_id)
+        return {
+            "fleet_1h_usd": round(fleet_1h, 6),
+            "fleet_24h_usd": round(fleet_24h, 6),
+            "agent_1h_usd": round(agent_1h, 6),
+        }
+
+    def check(self, agent_id: str | None = None) -> BreakerDecision:
+        """Evaluate rolling 1h/24h spend against configured caps."""
+        hourly_cap, daily_cap, agent_hourly_cap, mode = self._config()
+        now_ts = self._now()
+        with self._lock:
+            fleet_1h, fleet_24h, agent_1h = self._compute_windows(now_ts, agent_id)
+
+            breach: tuple[str, str, str, float, float] | None = None
+            if agent_id and agent_hourly_cap > 0 and agent_1h >= agent_hourly_cap:
+                breach = (
+                    agent_id,
+                    "ROBOTHOR_AGENT_HOURLY_COST_CAP_USD",
+                    f"agent_1h_spend (${agent_1h:.2f} >= ${agent_hourly_cap:.2f})",
+                    round(agent_1h, 4),
+                    agent_hourly_cap,
+                )
+            elif hourly_cap > 0 and fleet_1h >= hourly_cap:
+                breach = (
+                    "fleet",
+                    "ROBOTHOR_HOURLY_COST_CAP_USD",
+                    f"fleet_1h_spend (${fleet_1h:.2f} >= ${hourly_cap:.2f})",
+                    round(fleet_1h, 4),
+                    hourly_cap,
+                )
+            elif daily_cap > 0 and fleet_24h >= daily_cap:
+                breach = (
+                    "fleet",
+                    "ROBOTHOR_DAILY_COST_CAP_USD",
+                    f"fleet_24h_spend (${fleet_24h:.2f} >= ${daily_cap:.2f})",
+                    round(fleet_24h, 4),
+                    daily_cap,
+                )
+
+            if breach is not None:
+                scope, setting, reason, observed, limit = breach
+                is_new = scope not in self._open_scopes
+                self._open_scopes.add(scope)
+                if is_new:
+                    emit_breaker_trip(
+                        breaker=budget_stops.SPEND_VELOCITY_CAP,
+                        scope=scope,
+                        mode=mode,
+                        reason=reason,
+                        observed=observed,
+                        limit=limit,
+                        state="open",
+                    )
+                return BreakerDecision(
+                    allowed=(mode != "enforce"),
+                    state="open",
+                    mode=mode,
+                    breaker=budget_stops.SPEND_VELOCITY_CAP,
+                    scope=scope,
+                    reason=reason,
+                    setting=setting,
+                    observed=observed,
+                    limit=limit,
+                )
+
+            # Clear recovered scopes if rolling spend dropped below caps
+            recovered = [s for s in self._open_scopes if s == "fleet" or s == agent_id]
+            for scope in recovered:
+                self._open_scopes.discard(scope)
+                emit_breaker_recovery(
+                    breaker=budget_stops.SPEND_VELOCITY_CAP,
+                    scope=scope,
+                    reason="rolling_spend_below_cap",
+                )
+
+        return BreakerDecision(
+            allowed=True,
+            state="closed",
+            mode=mode,
+            breaker=budget_stops.SPEND_VELOCITY_CAP,
+            scope=agent_id or "fleet",
+        )
+
+    def reset(self) -> None:
+        """Clear spend buffer and open-scope gauges."""
+        with self._lock:
+            self._entries.clear()
+            self._run_high_water.clear()
+            recovered = list(self._open_scopes)
+            self._open_scopes.clear()
+        for scope in recovered:
+            emit_breaker_recovery(
+                breaker=budget_stops.SPEND_VELOCITY_CAP,
+                scope=scope,
+                reason="operator_reset",
+            )
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return live rolling 1h/24h spend windows and configured caps."""
+        hourly_cap, daily_cap, agent_hourly_cap, mode = self._config()
+        now_ts = self._now()
+        with self._lock:
+            self._prune(now_ts)
+            hour_cutoff = now_ts - 3600.0
+            fleet_24h = 0.0
+            fleet_1h = 0.0
+            agents_1h: dict[str, float] = {}
+            for ts, aid, cost in self._entries:
+                fleet_24h += cost
+                if ts >= hour_cutoff:
+                    fleet_1h += cost
+                    agents_1h[aid] = agents_1h.get(aid, 0.0) + cost
+            tripped = bool(
+                (hourly_cap > 0 and fleet_1h >= hourly_cap)
+                or (daily_cap > 0 and fleet_24h >= daily_cap)
+                or (
+                    agent_hourly_cap > 0
+                    and any(val >= agent_hourly_cap for val in agents_1h.values())
+                )
+            )
+            return {
+                "mode": mode,
+                "state": "open" if tripped else "closed",
+                "fleet_1h_usd": round(fleet_1h, 4),
+                "fleet_24h_usd": round(fleet_24h, 4),
+                "hourly_cost_cap_usd": hourly_cap,
+                "daily_cost_cap_usd": daily_cap,
+                "agent_hourly_cost_cap_usd": agent_hourly_cap,
+                "agents_1h_usd": {k: round(v, 4) for k, v in sorted(agents_1h.items())},
+            }
+
+
+def _model_breakers_snapshot() -> dict[str, dict[str, Any]]:
+    """Inspect the process-global ModelBreaker without mutating it."""
+    try:
+        from robothor.engine.model_breaker import get_model_breaker
+
+        mb = get_model_breaker()
+        now_ts = mb.now()
+        out: dict[str, dict[str, Any]] = {}
+        for model_name, st in sorted(mb._models.items()):
+            is_open = bool(st.open_until and now_ts < st.open_until)
+            remaining = max(0.0, round(st.open_until - now_ts, 1)) if is_open else 0.0
+            out[model_name] = {
+                "state": "open" if is_open else "closed",
+                "consecutive_failures": int(st.consecutive_failures),
+                "open_until_remaining_s": remaining,
+            }
+        return out
+    except Exception:  # noqa: BLE001 - inspection must never fail
+        return {}
+
+
+class FleetBreakers:
+    """Process-wide registry combining agent, spend-velocity, and model breakers."""
+
+    def __init__(
+        self,
+        *,
+        agent_breaker: AgentErrorBreaker | None = None,
+        spend_breaker: SpendVelocityBreaker | None = None,
+    ) -> None:
+        self.agent_breaker = agent_breaker or AgentErrorBreaker()
+        self.spend_breaker = spend_breaker or SpendVelocityBreaker()
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return a combined JSON-serializable snapshot of all fleet breakers."""
+        agents = self.agent_breaker.snapshot()
+        return {
+            "agent_breakers": agents,
+            "spend_breaker": self.spend_breaker.snapshot(),
+            "model_breakers": _model_breakers_snapshot(),
+            "manual_trips": sorted(scope for scope, info in agents.items() if info.get("manual")),
+        }
+
+
+_FLEET_BREAKERS = FleetBreakers()
+
+
+def get_fleet_breakers() -> FleetBreakers:
+    """Return the process-wide fleet circuit-breaker registry."""
+    return _FLEET_BREAKERS
+
+
+def reset_fleet_breakers() -> FleetBreakers:
+    """Replace the process-wide registry with a fresh instance (primarily for tests)."""
+    global _FLEET_BREAKERS
+    _FLEET_BREAKERS = FleetBreakers()
+    return _FLEET_BREAKERS
+
+
+def _publish_admission_stop(
+    decision: BreakerDecision,
+    *,
+    agent_id: str,
+    tenant_id: str,
+) -> None:
+    """Record a pre-run budget_stop (observe via note_pending; enforce via telemetry + metric)."""
+    detail = {
+        "stop": decision.breaker,
+        "reason": decision.reason,
+        "setting": decision.setting,
+        "limit": decision.limit,
+        "observed": decision.observed,
+        "mode": decision.mode,
+    }
+    if decision.mode == "observe":
+        budget_stops.note_pending(agent_id, **detail)
+    else:
+        metrics.record_budget_stop(decision.breaker, decision.mode)
+        budget_stops.publish("", agent_id, tenant_id, detail)
+
+
+def _create_paused_agent_task(
+    dedup_key: str,
+    agent_config: Any,
+    tenant_id: str,
+    reason: str,
+) -> None:
+    """Create a high-priority CRM task so heartbeat surfaces a paused scheduled job."""
+    try:
+        from robothor.crm.dal import create_task as dal_create_task
+
+        dal_create_task(
+            title=f"{agent_config.name} paused — circuit breaker open",
+            body=(
+                f"Agent has been automatically paused ({reason}).\n"
+                f"Check agent_runs for {agent_config.id}.\n"
+                f"To resume: POST /api/breakers/{dedup_key}/reset or reset "
+                f"consecutive_errors in agent_schedules."
+            ),
+            status="TODO",
+            assigned_to_agent="main",
+            created_by_agent="engine",
+            priority="high",
+            tags=[agent_config.id, "paused", "needs-attention"],
+            requires_human=True,
+            tenant_id=tenant_id,
+        )
+    except Exception as exc:  # noqa: BLE001 - pause task is a courtesy; the breaker still trips
+        logger.warning(
+            "Circuit breaker: failed to create paused-agent task for %s: %s",
+            dedup_key,
+            exc,
+        )
+
+
+def check_scheduled_breaker(
+    dedup_key: str,
+    agent_config: Any,
+    *,
+    tenant_id: str,
+    db_error_threshold: int = 5,
+) -> bool:
+    """Check DB consecutive_errors, AgentErrorBreaker, and SpendVelocityBreaker.
+
+    Returns True when the scheduled run should be skipped.
+    """
+    fleet = get_fleet_breakers()
+
+    # 1. Preserve tenant-scoped DB consecutive_errors check for restart durability
+    try:
+        from robothor.engine.tracking import get_schedule
+
+        schedule = get_schedule(dedup_key, tenant_id=tenant_id)
+        if schedule:
+            errors = schedule.get("consecutive_errors", 0) or 0
+            consec_limit, _, _, _, _, _, mode = fleet.agent_breaker._config()
+            threshold = consec_limit if consec_limit > 0 else db_error_threshold
+            if errors >= threshold:
+                reason = f"consecutive_errors ({errors}/{threshold})"
+                emit_breaker_trip(
+                    breaker=budget_stops.AGENT_ERROR_BREAKER,
+                    scope=dedup_key,
+                    mode=mode,
+                    reason=reason,
+                    observed=errors,
+                    limit=threshold,
+                    state="open",
+                )
+                decision = BreakerDecision(
+                    allowed=(mode != "enforce"),
+                    state="open",
+                    mode=mode,
+                    breaker=budget_stops.AGENT_ERROR_BREAKER,
+                    scope=dedup_key,
+                    reason=reason,
+                    setting="ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS",
+                    observed=errors,
+                    limit=threshold,
+                )
+                _publish_admission_stop(decision, agent_id=agent_config.id, tenant_id=tenant_id)
+                if mode == "enforce":
+                    _create_paused_agent_task(dedup_key, agent_config, tenant_id, reason)
+                    return True
+    except Exception as exc:  # noqa: BLE001 - DB read failure lets in-memory checks continue
+        logger.warning("Circuit breaker check failed for %s: %s", dedup_key, exc)
+
+    # 2. In-memory AgentErrorBreaker (check both dedup_key and bare agent_id)
+    scopes = (dedup_key,) if dedup_key == agent_config.id else (dedup_key, agent_config.id)
+    for scope in scopes:
+        decision = fleet.agent_breaker.check(scope)
+        if decision.state == "open":
+            _publish_admission_stop(decision, agent_id=agent_config.id, tenant_id=tenant_id)
+            if not decision.allowed:
+                if not decision.manual and fleet.agent_breaker.mark_pause_task_created(scope):
+                    _create_paused_agent_task(dedup_key, agent_config, tenant_id, decision.reason)
+                return True
+
+    # 3. Rolling SpendVelocityBreaker
+    spend_decision = fleet.spend_breaker.check(agent_config.id)
+    if spend_decision.state == "open":
+        _publish_admission_stop(spend_decision, agent_id=agent_config.id, tenant_id=tenant_id)
+        if not spend_decision.allowed:
+            return True
+
+    return False
+
+
+def check_hook_breaker(agent_id: str, *, tenant_id: str) -> bool:
+    """Check AgentErrorBreaker and SpendVelocityBreaker before a hook run.
+
+    Returns True when the hook run should be skipped.
+    """
+    fleet = get_fleet_breakers()
+    decision = fleet.agent_breaker.check(agent_id)
+    if decision.state == "open":
+        _publish_admission_stop(decision, agent_id=agent_id, tenant_id=tenant_id)
+        if not decision.allowed:
+            return True
+
+    spend_decision = fleet.spend_breaker.check(agent_id)
+    if spend_decision.state == "open":
+        _publish_admission_stop(spend_decision, agent_id=agent_id, tenant_id=tenant_id)
+        if not spend_decision.allowed:
+            return True
+
+    return False
+
+
+def record_run_outcome(
+    scope: str,
+    *,
+    agent_id: str,
+    ok: bool,
+    error: str | None = None,
+    run_id: str | None = None,
+    cost_usd: float = 0.0,
+) -> None:
+    """Record run success/failure and incremental USD spend into fleet breakers."""
+    fleet = get_fleet_breakers()
+    fleet.agent_breaker.record_outcome(scope, ok=ok, error=error)
+    if cost_usd > 0:
+        if run_id:
+            fleet.spend_breaker.sync_run_cost(run_id, agent_id, cost_usd)
+        else:
+            fleet.spend_breaker.record_spend(agent_id, cost_usd)

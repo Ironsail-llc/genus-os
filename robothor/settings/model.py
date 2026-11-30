@@ -638,6 +638,34 @@ class ProviderSettings(SettingsGroup):
         "or stops a run. 0 turns the report off.",
         restart_required=False,
     )
+    daily_cost_cap_usd: float = declare(
+        0.0,
+        "ROBOTHOR_DAILY_COST_CAP_USD",
+        "Fleet-wide rolling 24-hour USD spend threshold evaluated by the spend "
+        "velocity circuit-breaker (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_hourly_cost_cap_usd: float = declare(
+        0.0,
+        "ROBOTHOR_AGENT_HOURLY_COST_CAP_USD",
+        "Per-agent rolling 1-hour USD spend threshold evaluated by the spend "
+        "velocity circuit-breaker (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    spend_breaker_mode: Literal["observe", "enforce"] = declare(
+        "observe",
+        "ROBOTHOR_SPEND_BREAKER_MODE",
+        "Mode for the rolling fleet and per-agent spend velocity circuit-breaker "
+        "('observe' records a budget_stop and continues; 'enforce' stops or skips "
+        "runs once a configured spend velocity cap is exceeded).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
     runaway_hard_cap_tokens: int = declare(
         5_000_000,
         "ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS",
@@ -864,6 +892,68 @@ class EngineSettings(SettingsGroup):
         "ROBOTHOR_STUCK_LOOP_THRESHOLD",
         "Consecutive identical (tool, arguments, result) calls with zero state "
         "progress before the stuck-loop circuit-breaker stops the run (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_consecutive_errors: int = declare(
+        5,
+        "ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS",
+        "Consecutive failed or timed-out runs for an agent or workflow scope "
+        "before the error circuit-breaker opens (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_identical_errors: int = declare(
+        3,
+        "ROBOTHOR_AGENT_BREAKER_IDENTICAL_ERRORS",
+        "Consecutive failures with the same normalized error signature for a "
+        "scope before the error circuit-breaker opens early (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_error_rate: float = declare(
+        0.60,
+        "ROBOTHOR_AGENT_BREAKER_ERROR_RATE",
+        "Rolling-window failure ratio (0.0 to 1.0) at which the agent error "
+        "circuit-breaker opens once minimum samples are reached (0.0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_min_samples: int = declare(
+        5,
+        "ROBOTHOR_AGENT_BREAKER_MIN_SAMPLES",
+        "Minimum runs inside the rolling window before the error-rate ratio can "
+        "trip the agent error circuit-breaker.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_window_seconds: int = declare(
+        3600,
+        "ROBOTHOR_AGENT_BREAKER_WINDOW_SECONDS",
+        "Rolling window length in seconds for agent error-rate circuit-breaker evaluation.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_cooldown_seconds: int = declare(
+        900,
+        "ROBOTHOR_AGENT_BREAKER_COOLDOWN_SECONDS",
+        "Seconds an automatically opened agent error circuit-breaker stays open "
+        "before transitioning to half-open for a single probe run.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_mode: Literal["observe", "enforce"] = declare(
+        "enforce",
+        "ROBOTHOR_AGENT_BREAKER_MODE",
+        "Mode for the agent error circuit-breaker ('enforce' skips runs while "
+        "open; 'observe' records the trip and allows execution).",
         restart_required=False,
         restart_units=(),
         since="unreleased",

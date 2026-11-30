@@ -343,8 +343,10 @@ class TestSpendVelocityBreaker:
         # Advance 2h -> hourly spend drops to 0, but 24h still holds $10.50
         clock.advance(7200.0)
         assert breaker.check("agent-d").allowed is True
-        breaker.record_spend("agent-e", 15.0)
-        # Now 24h fleet spend is $25.50 >= $25.00
+        breaker.record_spend("agent-e", 8.0)
+        clock.advance(7200.0)
+        breaker.record_spend("agent-g", 7.0)
+        # Now 1h fleet spend is $7.00 (< $10) while 24h fleet spend is $25.50 (>= $25.00)
         d_daily = breaker.check("agent-f")
         assert d_daily.allowed is False
         assert d_daily.setting == "ROBOTHOR_DAILY_COST_CAP_USD"
@@ -549,7 +551,7 @@ class TestSchedulerAndHooksWiring:
     @pytest.mark.asyncio
     async def test_hooks_skip_tripped_agent_and_record_outcomes(self, tmp_path):
         from robothor.engine.fleet_breakers import get_fleet_breakers
-        from robothor.engine.hooks import EventHookRegistry
+        from robothor.engine.hooks import EventHooks
 
         config = EngineConfig(workspace=tmp_path, manifest_dir=tmp_path, tenant_id="test-tenant")
         runner = MagicMock()
@@ -562,7 +564,7 @@ class TestSchedulerAndHooksWiring:
                 total_cost_usd=0.25,
             )
         )
-        registry = EventHookRegistry(config, runner)
+        registry = EventHooks(config, runner)
         trigger = {"agent_id": "hook-agent", "message": "handle event", "include_payload": False}
 
         # When manually tripped, hook skips execution completely

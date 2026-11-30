@@ -654,52 +654,15 @@ class CronScheduler:
             await release(dedup_key)
 
     def _circuit_breaker_tripped(self, dedup_key: str, agent_config: AgentConfig) -> bool:
-        """Check circuit breaker. Returns True if tripped (should skip)."""
-        try:
-            from robothor.engine.tracking import get_schedule
+        """Check DB and fleet circuit-breakers. Returns True if tripped (should skip)."""
+        from robothor.engine.fleet_breakers import check_scheduled_breaker
 
-            schedule = get_schedule(dedup_key, tenant_id=self.config.tenant_id)
-            if schedule:
-                errors = schedule.get("consecutive_errors", 0) or 0
-                if errors >= CIRCUIT_BREAKER_THRESHOLD:
-                    logger.warning(
-                        "Circuit breaker: %s has %d consecutive errors, skipping",
-                        dedup_key,
-                        errors,
-                    )
-                    # Create a CRM task so heartbeat surfaces it naturally
-                    try:
-                        from robothor.crm.dal import create_task as dal_create_task
-
-                        dal_create_task(
-                            title=f"{agent_config.name} paused — {errors} consecutive failures",
-                            body=(
-                                f"Agent has been automatically paused after {errors} "
-                                f"consecutive errors.\n"
-                                f"Check agent_runs for {agent_config.id}.\n"
-                                f"To resume: reset consecutive_errors in agent_schedules."
-                            ),
-                            status="TODO",
-                            assigned_to_agent="main",
-                            created_by_agent="engine",
-                            priority="high",
-                            tags=[agent_config.id, "paused", "needs-attention"],
-                            requires_human=True,
-                            tenant_id=self.config.tenant_id,
-                        )
-                    except Exception as e:  # noqa: BLE001 - the pause task is a courtesy; the breaker still trips
-                        logger.warning(
-                            "Circuit breaker: failed to create paused-agent task for %s: %s",
-                            dedup_key,
-                            e,
-                        )
-                    return True
-        except Exception as e:  # noqa: BLE001 - a breaker read failure lets the run go ahead
-            # A failed breaker read must be visible: otherwise a failing agent
-            # keeps firing every tick precisely when the DB is unhealthy
-            # (audit 2026-05-29).
-            logger.warning("Circuit breaker check failed for %s: %s", dedup_key, e)
-        return False
+        return check_scheduled_breaker(
+            dedup_key,
+            agent_config,
+            tenant_id=self.config.tenant_id,
+            db_error_threshold=CIRCUIT_BREAKER_THRESHOLD,
+        )
 
     def _next_error_count(self, dedup_key: str) -> int:
         """This tenant's error count for a job after one more failure."""
@@ -724,6 +687,15 @@ class CronScheduler:
             # If timeout recording stops, consecutive-error tracking silently
             # stalls and the breaker never trips (audit 2026-05-29).
             logger.warning("Failed to record timeout for circuit breaker (%s): %s", dedup_key, e)
+        with contextlib.suppress(Exception):
+            from robothor.engine.fleet_breakers import record_run_outcome
+
+            record_run_outcome(
+                dedup_key,
+                agent_id=dedup_key.split(":", 1)[0],
+                ok=False,
+                error="scheduler_safety_timeout",
+            )
 
     async def _execute_and_deliver(
         self,
@@ -835,6 +807,18 @@ class CronScheduler:
             )
         except Exception as e:  # noqa: BLE001 - the run already happened; logged
             logger.warning("Failed to update schedule state for %s: %s", dedup_key, e)
+        with contextlib.suppress(Exception):
+            from robothor.engine.fleet_breakers import record_run_outcome
+
+            failed_flag = run.status.value in ("failed", "timeout")
+            record_run_outcome(
+                dedup_key,
+                agent_id=agent_id,
+                ok=not failed_flag,
+                error=getattr(run, "error_message", None) if failed_flag else None,
+                run_id=getattr(run, "id", None),
+                cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
+            )
 
         logger.info(
             "Cron complete: %s status=%s duration=%dms tokens=%d/%d",
@@ -974,6 +958,17 @@ class CronScheduler:
             )
         except Exception as e:
             logger.warning("Failed to update schedule state for %s: %s", dedup_key, e)
+        with contextlib.suppress(Exception):
+            from robothor.engine.fleet_breakers import record_run_outcome
+
+            record_run_outcome(
+                dedup_key,
+                agent_id=dedup_key.split(":", 1)[0],
+                ok=not failed,
+                error=getattr(result, "error_message", None) if failed else None,
+                run_id=getattr(result, "run_id", None),
+                cost_usd=float(getattr(result, "total_cost_usd", 0.0) or 0.0),
+            )
 
     async def _run_worker(self, agent_id: str) -> None:
         """Execute a drain/worker run for an agent.
