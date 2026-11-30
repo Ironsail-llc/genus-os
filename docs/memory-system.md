@@ -491,7 +491,7 @@ Segments are not searched by recall directly: their windows are the
 A segment is one vector over up to 4,000 characters, so a detail deep in a
 long answer is diluted in it, and a segment longer than the room left in the
 recall context is cut. Conversation recall therefore searches, scores and
-returns *windows* (`memory_segment_windows`, migration 185,
+returns *windows* (`memory_segment_windows`, migration 193,
 `robothor/memory/turn_windows.py`), not whole segments.
 
 **Cutting** (`turn_windows`) is pure and deterministic. Each user turn opens an

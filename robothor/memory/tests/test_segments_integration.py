@@ -30,8 +30,8 @@ from psycopg2.extras import RealDictCursor, execute_values  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
 MIGRATION = "177_memory_segments"
-# Indexing writes a conversation's windows beside its segments (migration 185).
-THROUGH = "185_memory_segment_windows"
+# Indexing writes a conversation's windows beside its segments (migration 193).
+THROUGH = "193_memory_segment_windows"
 SQL_FILE = REPO / "crm" / "migrations" / f"{MIGRATION}.sql"
 MANIFEST = REPO / "robothor" / "migrations" / "manifest.txt"
 
