@@ -1,0 +1,669 @@
+"""Tests for uniform fleet circuit-breakers, spend velocity, metrics, and operator API."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi import APIRouter
+from starlette.testclient import TestClient
+
+from robothor.auth import tokens
+from robothor.engine import budget_stops
+from robothor.engine.config import EngineConfig
+from robothor.engine.models import AgentConfig, AgentRun, DeliveryMode, RunStatus, StepType
+
+
+class _FakeClock:
+    """Deterministic monotonic clock for circuit-breaker window & cooldown tests."""
+
+    def __init__(self, start: float = 1_000_000.0) -> None:
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+
+def _make_session(
+    *,
+    run_id: str = "run-fb-1",
+    agent_id: str = "worker-agent",
+    total_cost_usd: float = 0.0,
+):
+    run = SimpleNamespace(
+        id=run_id,
+        agent_id=agent_id,
+        tenant_id="test-tenant",
+        input_tokens=0,
+        output_tokens=0,
+        outcome_notes="",
+        model_used="test/model",
+        total_cost_usd=total_cost_usd,
+        budget_exhausted=False,
+        error_message=None,
+        steps=[],
+    )
+    session = SimpleNamespace(
+        run=run,
+        run_id=run_id,
+        messages=[],
+        errors=[],
+        interrupted_with=None,
+        _step_counter=0,
+    )
+    session.consume_pending_steer = lambda: None
+    session.consume_interrupt = lambda: None
+    session.record_error = lambda r: session.errors.append(r)
+    session.mark_interrupted = lambda note: setattr(session, "interrupted_with", note)
+    return session
+
+
+class TestBreakerSettingsDeclarations:
+    """All fleet circuit-breaker settings are declared in robothor.settings.model."""
+
+    def test_default_settings_values(self, monkeypatch):
+        from robothor.settings import get_settings, reset_settings
+
+        for var in (
+            "ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS",
+            "ROBOTHOR_AGENT_BREAKER_IDENTICAL_ERRORS",
+            "ROBOTHOR_AGENT_BREAKER_ERROR_RATE",
+            "ROBOTHOR_AGENT_BREAKER_MIN_SAMPLES",
+            "ROBOTHOR_AGENT_BREAKER_WINDOW_SECONDS",
+            "ROBOTHOR_AGENT_BREAKER_COOLDOWN_SECONDS",
+            "ROBOTHOR_AGENT_BREAKER_MODE",
+            "ROBOTHOR_DAILY_COST_CAP_USD",
+            "ROBOTHOR_AGENT_HOURLY_COST_CAP_USD",
+            "ROBOTHOR_SPEND_BREAKER_MODE",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        reset_settings()
+        try:
+            s = get_settings()
+            assert s.engine.agent_breaker_consecutive_errors == 5
+            assert s.engine.agent_breaker_identical_errors == 3
+            assert s.engine.agent_breaker_error_rate == pytest.approx(0.60)
+            assert s.engine.agent_breaker_min_samples == 5
+            assert s.engine.agent_breaker_window_seconds == 3600
+            assert s.engine.agent_breaker_cooldown_seconds == 900
+            assert s.engine.agent_breaker_mode == "enforce"
+            assert s.providers.daily_cost_cap_usd == pytest.approx(0.0)
+            assert s.providers.agent_hourly_cost_cap_usd == pytest.approx(0.0)
+            assert s.providers.spend_breaker_mode == "observe"
+        finally:
+            reset_settings()
+
+
+class TestAgentErrorBreaker:
+    """Per-scope error-rate, consecutive-error, identical-error, half-open, and kill-switch."""
+
+    def test_healthy_high_volume_traffic_never_trips(self):
+        from robothor.engine.fleet_breakers import AgentErrorBreaker
+
+        clock = _FakeClock()
+        breaker = AgentErrorBreaker(now=clock)
+        for _ in range(500):
+            decision = breaker.check("high-volume-agent")
+            assert decision.allowed is True
+            assert decision.state == "closed"
+            breaker.record_outcome("high-volume-agent", ok=True)
+            clock.advance(1.0)
+        assert breaker.check("high-volume-agent").allowed is True
+
+    def test_consecutive_errors_trips_open(self, caplog):
+        from robothor.engine.fleet_breakers import AgentErrorBreaker
+
+        clock = _FakeClock()
+        breaker = AgentErrorBreaker(
+            consecutive_error_threshold=5,
+            identical_error_threshold=0,
+            error_rate_threshold=0.0,
+            now=clock,
+        )
+        with caplog.at_level(logging.WARNING, logger="robothor.engine.fleet_breakers"):
+            for i in range(4):
+                breaker.record_outcome("alpha", ok=False, error=f"err-{i}")
+                assert breaker.check("alpha").allowed is True
+            breaker.record_outcome("alpha", ok=False, error="err-4")
+
+        decision = breaker.check("alpha")
+        assert decision.allowed is False
+        assert decision.state == "open"
+        assert decision.mode == "enforce"
+        assert any(
+            "circuit_breaker_tripped" in r.getMessage() and "scope=alpha" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_identical_error_signature_trips_early(self):
+        from robothor.engine.fleet_breakers import AgentErrorBreaker
+
+        clock = _FakeClock()
+        breaker = AgentErrorBreaker(
+            consecutive_error_threshold=5,
+            identical_error_threshold=3,
+            error_rate_threshold=0.0,
+            now=clock,
+        )
+        breaker.record_outcome("beta", ok=False, error="HTTP 503 upstream unavailable")
+        breaker.record_outcome("beta", ok=False, error="HTTP 503 upstream unavailable")
+        assert breaker.check("beta").allowed is True
+        breaker.record_outcome("beta", ok=False, error="HTTP 503 upstream unavailable")
+        decision = breaker.check("beta")
+        assert decision.allowed is False
+        assert decision.state == "open"
+        assert "identical" in decision.reason
+
+    def test_rolling_error_rate_trips_at_min_samples_and_expires(self):
+        from robothor.engine.fleet_breakers import AgentErrorBreaker
+
+        clock = _FakeClock()
+        breaker = AgentErrorBreaker(
+            consecutive_error_threshold=0,
+            identical_error_threshold=0,
+            error_rate_threshold=0.60,
+            min_samples=5,
+            window_seconds=3600,
+            now=clock,
+        )
+        # 2 ok, 2 errors -> 4 samples (< min_samples=5), stays closed
+        breaker.record_outcome("gamma", ok=True)
+        breaker.record_outcome("gamma", ok=False, error="e1")
+        breaker.record_outcome("gamma", ok=True)
+        breaker.record_outcome("gamma", ok=False, error="e2")
+        assert breaker.check("gamma").allowed is True
+
+        # 5th sample is an error -> 3/5 = 0.60 >= 0.60 -> trips open
+        breaker.record_outcome("gamma", ok=False, error="e3")
+        decision = breaker.check("gamma")
+        assert decision.allowed is False
+        assert decision.state == "open"
+        assert "error_rate" in decision.reason
+
+        # Separate scope with old failures outside rolling window stays closed
+        breaker.record_outcome("delta", ok=False, error="old-1")
+        breaker.record_outcome("delta", ok=False, error="old-2")
+        breaker.record_outcome("delta", ok=False, error="old-3")
+        clock.advance(3601.0)
+        breaker.record_outcome("delta", ok=True)
+        breaker.record_outcome("delta", ok=True)
+        assert breaker.check("delta").allowed is True
+
+    def test_cooldown_half_open_single_probe_and_recovery(self, caplog):
+        from robothor.engine.fleet_breakers import AgentErrorBreaker
+
+        clock = _FakeClock()
+        breaker = AgentErrorBreaker(
+            consecutive_error_threshold=2,
+            identical_error_threshold=0,
+            error_rate_threshold=0.0,
+            cooldown_seconds=900,
+            now=clock,
+        )
+        breaker.record_outcome("probe-agent", ok=False, error="e1")
+        breaker.record_outcome("probe-agent", ok=False, error="e2")
+        assert breaker.check("probe-agent").allowed is False
+
+        # Before cooldown expires, still open
+        clock.advance(899.0)
+        assert breaker.check("probe-agent").allowed is False
+
+        # After cooldown, transitions to half_open and admits a single probe
+        clock.advance(2.0)
+        probe = breaker.check("probe-agent")
+        assert probe.allowed is True
+        assert probe.state == "half_open"
+
+        # Second concurrent caller while probe is in flight is rejected
+        concurrent = breaker.check("probe-agent")
+        assert concurrent.allowed is False
+        assert concurrent.state == "half_open"
+
+        # Probe failure re-opens the breaker
+        breaker.record_outcome("probe-agent", ok=False, error="still broken")
+        assert breaker.check("probe-agent").allowed is False
+        assert breaker.check("probe-agent").state == "open"
+
+        # Advance cooldown again; probe succeeds -> closes and emits recovery log
+        clock.advance(901.0)
+        assert breaker.check("probe-agent").state == "half_open"
+        with caplog.at_level(logging.INFO, logger="robothor.engine.fleet_breakers"):
+            breaker.record_outcome("probe-agent", ok=True)
+        after = breaker.check("probe-agent")
+        assert after.allowed is True
+        assert after.state == "closed"
+        assert any(
+            "circuit_breaker_recovered" in r.getMessage() and "scope=probe-agent" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_manual_kill_switch_ignores_cooldown_until_explicit_reset(self):
+        from robothor.engine.fleet_breakers import AgentErrorBreaker
+
+        clock = _FakeClock()
+        breaker = AgentErrorBreaker(cooldown_seconds=60, now=clock)
+        breaker.manual_trip("workflow:billing", "incident response pause")
+
+        decision = breaker.check("workflow:billing")
+        assert decision.allowed is False
+        assert decision.state == "open"
+        assert decision.manual is True
+
+        # Even hours later, manual kill-switch stays open
+        clock.advance(86400.0)
+        still_open = breaker.check("workflow:billing")
+        assert still_open.allowed is False
+        assert still_open.manual is True
+
+        # Explicit reset closes it
+        breaker.reset("workflow:billing")
+        recovered = breaker.check("workflow:billing")
+        assert recovered.allowed is True
+        assert recovered.state == "closed"
+        assert recovered.manual is False
+
+    def test_observe_mode_allows_execution_while_reporting_open(self):
+        from robothor.engine.fleet_breakers import AgentErrorBreaker
+
+        clock = _FakeClock()
+        breaker = AgentErrorBreaker(
+            consecutive_error_threshold=2,
+            identical_error_threshold=0,
+            error_rate_threshold=0.0,
+            mode="observe",
+            now=clock,
+        )
+        breaker.record_outcome("obs-agent", ok=False, error="e1")
+        breaker.record_outcome("obs-agent", ok=False, error="e2")
+        decision = breaker.check("obs-agent")
+        assert decision.allowed is True
+        assert decision.state == "open"
+        assert decision.mode == "observe"
+
+    def test_thread_safety_under_concurrent_updates(self):
+        from robothor.engine.fleet_breakers import AgentErrorBreaker
+
+        breaker = AgentErrorBreaker(consecutive_error_threshold=1000, error_rate_threshold=0.0)
+        errors: list[Exception] = []
+
+        def _worker(idx: int) -> None:
+            try:
+                for step in range(50):
+                    breaker.record_outcome(f"agent-{idx % 4}", ok=(step % 2 == 0), error="boom")
+                    breaker.check(f"agent-{idx % 4}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+
+
+class TestSpendVelocityBreaker:
+    """Rolling 1h/24h fleet & per-agent spend anomaly breaker."""
+
+    def test_fleet_hourly_and_daily_and_per_agent_caps(self):
+        from robothor.engine.fleet_breakers import SpendVelocityBreaker
+
+        clock = _FakeClock()
+        breaker = SpendVelocityBreaker(
+            hourly_cost_cap_usd=10.0,
+            daily_cost_cap_usd=25.0,
+            agent_hourly_cost_cap_usd=4.0,
+            mode="enforce",
+            now=clock,
+        )
+        breaker.record_spend("agent-a", 3.5)
+        assert breaker.check("agent-a").allowed is True
+
+        # Cross per-agent hourly cap ($4.50 >= $4.00)
+        breaker.record_spend("agent-a", 1.0)
+        d_agent = breaker.check("agent-a")
+        assert d_agent.allowed is False
+        assert d_agent.setting == "ROBOTHOR_AGENT_HOURLY_COST_CAP_USD"
+        # Another agent is still below fleet hourly ($4.50 < $10) and its own cap ($0 < $4)
+        assert breaker.check("agent-b").allowed is True
+
+        # Cross fleet hourly cap ($10.50 >= $10.00)
+        breaker.record_spend("agent-b", 3.0)
+        breaker.record_spend("agent-c", 3.0)
+        d_fleet = breaker.check("agent-d")
+        assert d_fleet.allowed is False
+        assert d_fleet.setting == "ROBOTHOR_HOURLY_COST_CAP_USD"
+
+        # Advance 2h -> hourly spend drops to 0, but 24h still holds $10.50
+        clock.advance(7200.0)
+        assert breaker.check("agent-d").allowed is True
+        breaker.record_spend("agent-e", 15.0)
+        # Now 24h fleet spend is $25.50 >= $25.00
+        d_daily = breaker.check("agent-f")
+        assert d_daily.allowed is False
+        assert d_daily.setting == "ROBOTHOR_DAILY_COST_CAP_USD"
+
+        # Advance 25h -> 24h window clears
+        clock.advance(90000.0)
+        assert breaker.check("agent-f").allowed is True
+
+    def test_observe_mode_default_allows_while_tripped(self):
+        from robothor.engine.fleet_breakers import SpendVelocityBreaker
+
+        clock = _FakeClock()
+        breaker = SpendVelocityBreaker(hourly_cost_cap_usd=5.0, mode="observe", now=clock)
+        breaker.record_spend("agent-a", 6.0)
+        decision = breaker.check("agent-a")
+        assert decision.allowed is True
+        assert decision.state == "open"
+        assert decision.mode == "observe"
+
+    def test_sync_run_cost_does_not_double_count_tool_deltas(self):
+        from robothor.engine.fleet_breakers import SpendVelocityBreaker
+
+        clock = _FakeClock()
+        breaker = SpendVelocityBreaker(hourly_cost_cap_usd=100.0, now=clock)
+        breaker.record_spend("agent-a", 2.0, run_id="run-1")
+        breaker.sync_run_cost("run-1", "agent-a", 3.5)
+        breaker.sync_run_cost("run-1", "agent-a", 3.5)
+        assert breaker.window_spend("agent-a")["fleet_1h_usd"] == pytest.approx(3.5)
+
+
+class TestMetricsAndCircuitBreakersIntegration:
+    """Prometheus metrics, budget_stops constants, and in-loop spend velocity checks."""
+
+    def test_budget_stop_constants_and_counter(self):
+        from robothor.engine import metrics
+
+        assert budget_stops.AGENT_ERROR_BREAKER == "agent_error_breaker"
+        assert budget_stops.SPEND_VELOCITY_CAP == "spend_velocity_cap"
+
+        before = metrics.BUDGET_STOPS_TOTAL.labels(
+            stop="spend_velocity_cap", mode="observe"
+        )._value.get()
+        session = _make_session()
+        budget_stops.record(
+            session,
+            stop=budget_stops.SPEND_VELOCITY_CAP,
+            reason="hourly spend exceeded",
+            setting="ROBOTHOR_HOURLY_COST_CAP_USD",
+            limit=5.0,
+            observed=6.0,
+            mode="observe",
+        )
+        after = metrics.BUDGET_STOPS_TOTAL.labels(
+            stop="spend_velocity_cap", mode="observe"
+        )._value.get()
+        assert after == before + 1.0
+
+    def test_stuck_loop_and_runaway_cost_emit_structured_log_and_metrics(self, monkeypatch, caplog):
+        from robothor.engine import circuit_breakers as cb
+        from robothor.engine import metrics
+        from robothor.settings import reset_settings
+
+        monkeypatch.setenv("ROBOTHOR_STUCK_LOOP_THRESHOLD", "2")
+        monkeypatch.setenv("ROBOTHOR_RUNAWAY_COST_USD", "10.0")
+        reset_settings()
+        try:
+            stuck_before = metrics.CIRCUIT_BREAKER_TRIPS_TOTAL.labels(
+                breaker="stuck_loop", scope="worker-agent", mode="enforce"
+            )._value.get()
+            cost_before = metrics.CIRCUIT_BREAKER_TRIPS_TOTAL.labels(
+                breaker="runaway_cost_cap", scope="worker-agent", mode="enforce"
+            )._value.get()
+
+            session = _make_session(total_cost_usd=0.0)
+            state = cb.GuardState()
+            cfg = SimpleNamespace(id="worker-agent")
+            cb.record_tool_outcome(state, "read_file", {"p": "a"}, {"ok": True})
+            cb.record_tool_outcome(state, "read_file", {"p": "a"}, {"ok": True})
+            with caplog.at_level(logging.WARNING):
+                assert cb.check_stuck_loop(session, cfg, state) is True
+            assert (
+                metrics.CIRCUIT_BREAKER_TRIPS_TOTAL.labels(
+                    breaker="stuck_loop", scope="worker-agent", mode="enforce"
+                )._value.get()
+                == stuck_before + 1.0
+            )
+            assert any("circuit_breaker_tripped" in r.getMessage() for r in caplog.records)
+
+            session2 = _make_session(run_id="run-fb-2", total_cost_usd=12.0)
+            state2 = cb.GuardState()
+            with patch("robothor.engine.circuit_breakers._spawn_runaway_cost_alert"):
+                assert cb.check_runaway_cost(session2, cfg, state2) is True
+            assert (
+                metrics.CIRCUIT_BREAKER_TRIPS_TOTAL.labels(
+                    breaker="runaway_cost_cap", scope="worker-agent", mode="enforce"
+                )._value.get()
+                == cost_before + 1.0
+            )
+        finally:
+            reset_settings()
+
+    def test_record_tool_step_updates_spend_breaker_and_metric(self):
+        from robothor.engine import circuit_breakers as cb
+        from robothor.engine import metrics
+        from robothor.engine.fleet_breakers import get_fleet_breakers
+
+        before = metrics.SPEND_USD_TOTAL.labels(agent_id="worker-agent")._value.get()
+        session = _make_session(run_id="run-delta-1", agent_id="worker-agent", total_cost_usd=0.0)
+        state = cb.GuardState()
+        cb.record_tool_step(
+            state,
+            session,
+            "claude_code_status",
+            {"job_id": "j1"},
+            {"job_id": "j1", "status": "completed", "cost_usd": 1.25},
+            error_msg=None,
+        )
+        assert session.run.total_cost_usd == pytest.approx(1.25)
+        assert get_fleet_breakers().spend_breaker.window_spend("worker-agent")[
+            "fleet_1h_usd"
+        ] == pytest.approx(1.25)
+        assert metrics.SPEND_USD_TOTAL.labels(
+            agent_id="worker-agent"
+        )._value.get() == pytest.approx(before + 1.25)
+
+    def test_check_circuit_breakers_observes_once_and_enforces_when_configured(self, monkeypatch):
+        from robothor.engine import circuit_breakers as cb
+        from robothor.engine.fleet_breakers import get_fleet_breakers
+        from robothor.settings import reset_settings
+
+        monkeypatch.setenv("ROBOTHOR_HOURLY_COST_CAP_USD", "2.0")
+        monkeypatch.setenv("ROBOTHOR_SPEND_BREAKER_MODE", "observe")
+        reset_settings()
+        try:
+            get_fleet_breakers().spend_breaker.record_spend("other-agent", 3.0)
+            session = _make_session(run_id="run-obs-1", agent_id="worker-agent", total_cost_usd=0.0)
+            state = cb.GuardState()
+            cfg = SimpleNamespace(id="worker-agent")
+
+            assert cb.check_circuit_breakers(session, cfg, state) is False
+            assert cb.check_circuit_breakers(session, cfg, state) is False
+            obs_steps = [
+                s
+                for s in session.run.steps
+                if s.step_type == StepType.BUDGET_STOP and s.tool_name == "spend_velocity_cap"
+            ]
+            assert len(obs_steps) == 1
+            assert obs_steps[0].tool_input["mode"] == "observe"
+
+            # Switch to enforce -> stops run cleanly
+            monkeypatch.setenv("ROBOTHOR_SPEND_BREAKER_MODE", "enforce")
+            reset_settings()
+            session2 = _make_session(
+                run_id="run-enf-1", agent_id="worker-agent", total_cost_usd=0.0
+            )
+            state2 = cb.GuardState()
+            assert cb.check_circuit_breakers(session2, cfg, state2) is True
+            assert session2.run.budget_exhausted is True
+            enf_steps = [
+                s
+                for s in session2.run.steps
+                if s.step_type == StepType.BUDGET_STOP and s.tool_name == "spend_velocity_cap"
+            ]
+            assert len(enf_steps) == 1
+            assert enf_steps[0].tool_input["mode"] == "enforce"
+        finally:
+            reset_settings()
+
+
+class TestSchedulerAndHooksWiring:
+    """Uniform circuit-breaker wiring in scheduler.py and hooks.py."""
+
+    def test_scheduler_trips_when_fleet_agent_or_spend_breaker_open(self, monkeypatch):
+        from robothor.engine.fleet_breakers import get_fleet_breakers
+        from robothor.engine.scheduler import CronScheduler
+        from robothor.settings import reset_settings
+
+        sched = CronScheduler(EngineConfig(tenant_id="test-tenant"), MagicMock())
+        agent = AgentConfig(id="alice-agent", name="Alice", delivery_mode=DeliveryMode.NONE)
+
+        # Manual kill-switch trips scheduler breaker
+        get_fleet_breakers().agent_breaker.manual_trip("alice-agent", "maintenance")
+        with patch("robothor.engine.tracking.get_schedule", return_value=None):
+            assert sched._circuit_breaker_tripped("alice-agent", agent) is True
+
+        # Reset allows it again
+        get_fleet_breakers().agent_breaker.reset("alice-agent")
+        with patch("robothor.engine.tracking.get_schedule", return_value=None):
+            assert sched._circuit_breaker_tripped("alice-agent", agent) is False
+
+        # Spend breaker in enforce mode trips scheduler
+        monkeypatch.setenv("ROBOTHOR_HOURLY_COST_CAP_USD", "1.0")
+        monkeypatch.setenv("ROBOTHOR_SPEND_BREAKER_MODE", "enforce")
+        reset_settings()
+        try:
+            get_fleet_breakers().spend_breaker.record_spend("alice-agent", 2.0)
+            with patch("robothor.engine.tracking.get_schedule", return_value=None):
+                assert sched._circuit_breaker_tripped("alice-agent", agent) is True
+        finally:
+            reset_settings()
+
+    @pytest.mark.asyncio
+    async def test_hooks_skip_tripped_agent_and_record_outcomes(self, tmp_path):
+        from robothor.engine.fleet_breakers import get_fleet_breakers
+        from robothor.engine.hooks import EventHookRegistry
+
+        config = EngineConfig(workspace=tmp_path, manifest_dir=tmp_path, tenant_id="test-tenant")
+        runner = MagicMock()
+        runner.execute = AsyncMock(
+            return_value=AgentRun(
+                id="run-hook-1",
+                agent_id="hook-agent",
+                status=RunStatus.FAILED,
+                error_message="upstream 502",
+                total_cost_usd=0.25,
+            )
+        )
+        registry = EventHookRegistry(config, runner)
+        trigger = {"agent_id": "hook-agent", "message": "handle event", "include_payload": False}
+
+        # When manually tripped, hook skips execution completely
+        get_fleet_breakers().agent_breaker.manual_trip("hook-agent", "paused by operator")
+        failed: list[str] = []
+        busy: list[str] = []
+        with (
+            patch("robothor.engine.hooks.try_acquire", new=AsyncMock(return_value=True)),
+            patch("robothor.engine.hooks.release", new=AsyncMock()),
+        ):
+            await registry._run_agent_trigger(trigger, "crm", "task.created", {}, failed, busy)
+        assert runner.execute.await_count == 0
+
+        # Reset -> hook executes and records failure + spend into fleet breakers
+        get_fleet_breakers().agent_breaker.reset("hook-agent")
+        with (
+            patch("robothor.engine.hooks.try_acquire", new=AsyncMock(return_value=True)),
+            patch("robothor.engine.hooks.release", new=AsyncMock()),
+            patch("robothor.engine.config.load_agent_config", return_value=None),
+        ):
+            await registry._run_agent_trigger(trigger, "crm", "task.created", {}, failed, busy)
+        assert runner.execute.await_count == 1
+        snap = get_fleet_breakers().snapshot()
+        assert snap["agent_breakers"]["hook-agent"]["consecutive_errors"] == 1
+        assert snap["spend_breaker"]["fleet_1h_usd"] == pytest.approx(0.25)
+
+
+class TestBreakersOperatorAPI:
+    """GET /api/breakers, POST /api/breakers/{scope}/trip, POST /api/breakers/{scope}/reset."""
+
+    @pytest.fixture
+    def api_client(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("GENUS_INSECURE_DEV_MODE", raising=False)
+        monkeypatch.setenv("ROBOTHOR_ENGINE_HOST", "0.0.0.0")
+        monkeypatch.setenv(
+            "GENUS_AUTH_SIGNING_KEY", "engine-auth-test-key-that-is-at-least-32-bytes"
+        )
+        tokens.reset_signing_key_cache()
+
+        config = EngineConfig(workspace=tmp_path, manifest_dir=tmp_path, tenant_id="test-tenant")
+        from robothor.engine.health import create_health_app
+
+        with (
+            patch("robothor.engine.dashboards.get_dashboard_router", return_value=APIRouter()),
+            patch("robothor.engine.dashboards.get_public_router", return_value=APIRouter()),
+            patch("robothor.engine.dashboards.get_completion_router", return_value=APIRouter()),
+            patch("robothor.engine.webhooks.get_webhook_router", return_value=APIRouter()),
+        ):
+            app = create_health_app(config, runner=None)
+        return TestClient(app, raise_server_exceptions=False)
+
+    def _headers(self, role: str) -> dict[str, str]:
+        tok = tokens.issue_access_token("human-1", "test-tenant", role)
+        return {"Authorization": f"Bearer {tok}"}
+
+    def test_auth_boundaries_for_breaker_endpoints(self, api_client):
+        # Unauthenticated rejected everywhere
+        assert api_client.get("/api/breakers").status_code == 401
+        assert api_client.post("/api/breakers/alpha/trip").status_code == 401
+        assert api_client.post("/api/breakers/alpha/reset").status_code == 401
+
+        # Member can inspect, cannot trip or reset (requires engine:control)
+        assert api_client.get("/api/breakers", headers=self._headers("member")).status_code == 200
+        assert (
+            api_client.post("/api/breakers/alpha/trip", headers=self._headers("member")).status_code
+            == 403
+        )
+        assert (
+            api_client.post(
+                "/api/breakers/alpha/reset", headers=self._headers("member")
+            ).status_code
+            == 403
+        )
+
+    def test_admin_trip_inspect_and_reset_roundtrip(self, api_client):
+        admin = self._headers("admin")
+
+        resp_trip = api_client.post(
+            "/api/breakers/email-responder/trip",
+            json={"reason": "investigating upstream errors"},
+            headers=admin,
+        )
+        assert resp_trip.status_code == 200, resp_trip.text
+        body_trip = resp_trip.json()
+        assert body_trip["scope"] == "email-responder"
+        assert body_trip["state"] == "open"
+        assert body_trip["manual"] is True
+
+        resp_get = api_client.get("/api/breakers", headers=admin)
+        assert resp_get.status_code == 200
+        snap = resp_get.json()
+        assert "agent_breakers" in snap
+        assert "spend_breaker" in snap
+        assert "model_breakers" in snap
+        assert "email-responder" in snap["manual_trips"]
+        assert snap["agent_breakers"]["email-responder"]["state"] == "open"
+
+        with patch("robothor.engine.tracking.update_schedule_state", return_value=True):
+            resp_reset = api_client.post("/api/breakers/email-responder/reset", headers=admin)
+        assert resp_reset.status_code == 200, resp_reset.text
+        assert resp_reset.json()["state"] == "closed"
+
+        snap2 = api_client.get("/api/breakers", headers=admin).json()
+        assert "email-responder" not in snap2["manual_trips"]
