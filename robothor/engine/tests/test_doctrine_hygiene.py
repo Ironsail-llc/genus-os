@@ -63,6 +63,24 @@ class TestTaskContextHygiene:
         assert "recent_context" in engine_turn
         assert "Earlier question about billing" in engine_turn
 
+    def test_wire_keeps_recent_context_after_summary_only_compaction(self):
+        from robothor.engine.compaction import SUMMARY_MARKER
+
+        history = [
+            {"role": "user", "content": "Earlier question about billing"},
+            {"role": "assistant", "content": "Earlier answer about billing"},
+        ]
+        messages = [
+            {"role": "system", "content": "You are an assistant."},
+            {"role": "user", "content": f"{SUMMARY_MARKER}\nBilling was discussed."},
+            {"role": "user", "content": "Now check deployments"},
+        ]
+        install_context(messages, make_context("Now check deployments", history))
+        wire = cache_layout.move_time_to_engine_turn(messages)
+        engine_turn = wire[-2]["content"]
+        assert "recent_context" in engine_turn
+        assert "Earlier question about billing" in engine_turn
+
 
 class TestCompactionPreferredModel:
     """model.compaction is used even when outside the primary fallback chain."""

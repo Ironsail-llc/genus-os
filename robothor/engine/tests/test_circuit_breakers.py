@@ -196,3 +196,76 @@ class TestLiftedArtificialIterationClamps:
         assert out == "diagnosed"
         spawn_args = mock_spawn.await_args.args[0]
         assert spawn_args["max_iterations"] == 15
+
+
+class TestClaudeCodePollingAndBudgetOverrides:
+    """Cumulative job cost polls add only deltas and respect larger explicit max_cost_usd."""
+
+    def test_polling_claude_code_status_adds_only_cost_deltas_and_never_trips_breakers(
+        self, monkeypatch
+    ):
+        from robothor.engine.loop_guards import record_tool_outcome, tool_cost_delta
+        from robothor.settings import reset_settings
+
+        monkeypatch.delenv("ROBOTHOR_RUNAWAY_COST_USD", raising=False)
+        monkeypatch.delenv("ROBOTHOR_STUCK_LOOP_THRESHOLD", raising=False)
+        reset_settings()
+        try:
+            session = _session(total_cost_usd=0.0)
+            state = GuardState()
+            # Simulate polling a $12 coding job 8 times while running
+            for _ in range(8):
+                res = {"job_id": "job-abc", "status": "running", "cost_usd": 12.0}
+                session.run.total_cost_usd += tool_cost_delta(state, "claude_code_wait", res)
+                record_tool_outcome(state, "claude_code_wait", {"job_id": "job-abc"}, res)
+                assert _check(session, state) is False
+            assert session.run.total_cost_usd == pytest.approx(12.0)
+            # Round 2 finishes at $16.50 -> adds only the $4.50 delta
+            res2 = {"job_id": "job-abc", "status": "completed", "cost_usd": 16.5}
+            session.run.total_cost_usd += tool_cost_delta(state, "claude_code_wait", res2)
+            assert session.run.total_cost_usd == pytest.approx(16.5)
+            assert _check(session, state) is False
+        finally:
+            reset_settings()
+
+    def test_runaway_cost_respects_larger_explicit_agent_max_cost_usd(self, monkeypatch):
+        from robothor.settings import reset_settings
+
+        monkeypatch.delenv("ROBOTHOR_RUNAWAY_COST_USD", raising=False)
+        reset_settings()
+        try:
+            cfg = AgentConfig(id="big-worker", name="Big", max_cost_usd=50.0, hard_budget=True)
+            session = _session(total_cost_usd=30.0)
+            stopped = check_iteration_guards(
+                session,
+                cfg,
+                watchdog=None,
+                wallclock_deadline=None,
+                wallclock_ceiling=1200,
+                state=GuardState(),
+            )
+            assert stopped is False
+        finally:
+            reset_settings()
+
+    def test_continuous_agent_without_max_cost_not_stopped_by_default_25_usd(self, monkeypatch):
+        from robothor.settings import reset_settings
+
+        monkeypatch.delenv("ROBOTHOR_RUNAWAY_COST_USD", raising=False)
+        reset_settings()
+        try:
+            cfg = AgentConfig(
+                id="cont-worker", name="Continuous", continuous=True, max_cost_usd=0.0
+            )
+            session = _session(total_cost_usd=30.0)
+            stopped = check_iteration_guards(
+                session,
+                cfg,
+                watchdog=None,
+                wallclock_deadline=None,
+                wallclock_ceiling=1200,
+                state=GuardState(),
+            )
+            assert stopped is False
+        finally:
+            reset_settings()

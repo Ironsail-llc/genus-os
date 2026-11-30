@@ -100,6 +100,7 @@ class TestCapabilityScopedBehavioralRules:
         interactive = behavioral_rules(tools=frozenset(), interactive=True)
         assert "In a conversation, look it up" not in non_interactive
         assert "In a conversation, look it up" in interactive
+        assert "(rule 22)" not in non_interactive
 
 
 class TestToolScopedSkillCatalog:
@@ -129,6 +130,13 @@ class TestToolScopedSkillCatalog:
             out = build_skill_catalog(skills, granted_tools=frozenset({"skill_view"}))
         assert "- /triage — Triage incoming alerts" in out
         assert "**triage**" not in out
+
+    def test_invoke_skill_without_skill_view_uses_legacy_catalog(self):
+        skills = {"triage": _skill("triage", "Triage incoming alerts")}
+        with patch.dict(os.environ, {}, clear=True):
+            out = build_skill_catalog(skills, granted_tools=frozenset({"invoke_skill"}))
+        assert "**triage**" in out
+        assert "skill_view" not in out
 
     def test_prompt_cache_invalidates_on_skill_change(self, tmp_path: Path, monkeypatch):
         from robothor.engine import config as engine_config
