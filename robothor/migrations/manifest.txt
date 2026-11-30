@@ -196,5 +196,5 @@ crm/170_room_cronjob_unique.sql
 crm/172_room_tasks_approval.sql
 crm/175_chat_messages_session_id.sql
 crm/184_remote_tool_requests.sql
-crm/179_memory_graph_keys.sql
 crm/185_memory_graph_foundation.sql
+crm/188_memory_graph_keys.sql
