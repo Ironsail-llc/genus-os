@@ -169,6 +169,9 @@ class TestInferRelations:
             # Confidence should be capped at 0.7 for inferred relations
             call_kwargs = mock_add_rel.call_args
             assert call_kwargs[0][4] <= 0.7  # confidence arg
+            # The edge is the system's own derivation, and says so: trusted-only
+            # recall never walks an edge whose origin is "inferred".
+            assert call_kwargs.kwargs["origin"] == "inferred"
 
     @pytest.mark.asyncio
     async def test_caps_confidence_at_0_7(self):

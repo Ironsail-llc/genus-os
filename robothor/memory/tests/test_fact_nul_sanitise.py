@@ -212,3 +212,54 @@ class TestNulFactReachesPostgres:
         assert text == CLEAN_TEXT
         assert entities == ["Alice", "launch review"]
         assert source == "source text"
+
+
+class TestTheWritePathStripsNulOnce:
+    """Every consumer of a fact in the write path sees the same cleaned text:
+    the embedding, the stored row and the graph write (mentions and relations).
+    A NUL left in a mention used to fail the graph write and leave the fact
+    stored with no mentions and no relations."""
+
+    @pytest.mark.asyncio
+    async def test_the_graph_write_and_the_embedding_see_no_nul(self) -> None:
+        import robothor.memory.write_path as wp
+        from robothor.memory.graph_schema import Origin
+
+        embedded: list[list[str]] = []
+        graphed: list[dict[str, Any]] = []
+        stored: list[tuple[Any, ...]] = []
+
+        async def embed(texts: list[str]) -> list[Any]:
+            embedded.append(list(texts))
+            return [None for _ in texts]
+
+        async def store(fact: dict[str, Any], source: str, *a: Any, **k: Any) -> int:
+            stored.append((fact, source))
+            return 7
+
+        def graph(tenant: str, fact_id: int, fact: dict[str, Any], context: Any) -> dict[str, int]:
+            graphed.append(fact)
+            return {}
+
+        fact = {
+            **_nul_fact(),
+            "mentions": [{"surface_form": "Alice\x00", "entity_type": "person"}],
+            "relations": [{"source": "Alice\x00", "target": "launch review", "relation": "owns"}],
+        }
+        context = wp.WriteContext(
+            tenant_id=TENANT, source_channel="api", content_type="note", origin=Origin.TOOL
+        )
+        with (
+            patch.object(wp, "_embed", new=embed),
+            patch.object(wp._facts, "store_fact", new=store),
+            patch.object(wp, "_write_graph", new=graph),
+        ):
+            out = await wp.write_facts(
+                [fact], source_content="raw\x00 text", context=context, conflict_check=False
+            )
+
+        assert out["graph_errors"] == 0 and out["fact_ids"] == [7]
+        assert embedded == [[CLEAN_TEXT]]
+        assert len(graphed) == 1 and _no_nul((graphed[0],))
+        assert graphed[0]["mentions"][0]["surface_form"] == "Alice"
+        assert _no_nul(tuple(stored[0]))

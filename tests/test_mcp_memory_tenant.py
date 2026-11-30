@@ -93,13 +93,13 @@ async def test_knowledge_gaps_run_bound_to_the_tenant(bound):
 
     seen = MagicMock()
 
-    async def gaps():
-        seen(current_tenant_scope())
+    async def gaps(tenant_id: str = ""):
+        seen(current_tenant_scope(), tenant_id)
         return {}
 
     with patch("robothor.memory.gap_analysis.analyze_knowledge_gaps", new=gaps):
         await handle_tool_call("get_knowledge_gaps", {})
-    seen.assert_called_once_with(TENANT)
+    seen.assert_called_once_with(TENANT, TENANT)
 
 
 async def test_a_tenant_argument_cannot_redirect_a_bound_session(bound):
