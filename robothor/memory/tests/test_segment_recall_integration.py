@@ -28,7 +28,7 @@ from robothor.memory.tests.test_segments import BIKE, DENTIST, fake_embed
 psycopg2 = pytest.importorskip("psycopg2")
 from psycopg2.extras import RealDictCursor  # noqa: E402
 
-MIGRATION = "177_memory_segments"
+MIGRATION = "186_memory_segments"
 A = "test-tenant-a"
 B = "test-tenant-b"
 QUESTION = "what was the code for the bike locker in the garage?"

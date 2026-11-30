@@ -159,7 +159,7 @@ budget-capped. Without the flag the tool calls `search_facts` directly.
 
 A fact is what the extractor chose to keep, and extraction loses detail: the
 code someone read out, the exact wording of a decision. `memory_segments`
-(migration 177, `robothor/memory/segments.py`) keeps the conversation itself as
+(migration 186, `robothor/memory/segments.py`) keeps the conversation itself as
 a recall unit. Each chat session is split into contiguous segments, one subject
 each, and every segment is embedded and keyword indexed.
 
