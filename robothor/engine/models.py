@@ -466,6 +466,9 @@ class AgentConfig:
     #: Off by default — an operator's workspace listing is neither small
     #: nor useful, so this is opted into per agent.
     workspace_inventory: bool = False
+    #: Suppress the platform capability block for lean/single-shot agents
+    #: (e.g. zero-tool classifiers or minimal workers).
+    prompt_minimal: bool = False
     max_nesting_depth: int = 2  # absolute cap: 3
     sub_agent_max_iterations: int = 10
     # Wall-clock cap for spawned child agents — 0 means no cap, child

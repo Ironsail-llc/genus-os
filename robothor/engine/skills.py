@@ -21,7 +21,10 @@ import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +144,23 @@ def _parse_skill_file(path: Path) -> SkillDefinition | None:
     )
 
 
+def skill_catalog_fingerprint(skills_dir: Path | None = None) -> tuple[float, tuple[str, ...]]:
+    """Return ``(max_mtime, sorted_skill_paths)`` across skill search directories."""
+    dirs = (skills_dir,) if skills_dir is not None else skill_search_paths()
+    present = [d for d in dirs if d.exists()]
+    if not present:
+        return (0.0, ())
+
+    max_mtime = 0.0
+    skill_files: list[Path] = []
+    for directory in present:
+        skill_files.extend(sorted(directory.glob("*/SKILL.md")))
+    for fp in skill_files:
+        with contextlib.suppress(OSError):
+            max_mtime = max(max_mtime, fp.stat().st_mtime)
+    return (max_mtime, tuple(str(fp) for fp in skill_files))
+
+
 def load_skills(skills_dir: Path | None = None) -> dict[str, SkillDefinition]:
     """Load every skill both trees offer, cached by mtime.
 
@@ -155,20 +175,13 @@ def load_skills(skills_dir: Path | None = None) -> dict[str, SkillDefinition]:
     if not present:
         return {}
 
-    # Check mtimes for cache invalidation
-    max_mtime = 0.0
-    skill_files: list[Path] = []
-    for directory in present:
-        skill_files.extend(sorted(directory.glob("*/SKILL.md")))
-    for fp in skill_files:
-        with contextlib.suppress(OSError):
-            max_mtime = max(max_mtime, fp.stat().st_mtime)
-
     # The file list is part of the key: a removed skill leaves the surviving
     # mtimes untouched, so mtime alone would keep serving a deleted skill.
-    cache_key = (max_mtime, tuple(str(fp) for fp in skill_files))
+    cache_key = skill_catalog_fingerprint(skills_dir)
     if _skills_cache and _skills_cache[0] == cache_key:
         return _skills_cache[1]
+
+    skill_files = [Path(p) for p in cache_key[1]]
 
     skills: dict[str, SkillDefinition] = {}
     for fp in skill_files:
@@ -200,23 +213,53 @@ def get_skill_content(name: str) -> str | None:
     return defn.content if defn else None
 
 
-def build_skill_catalog(skills: dict[str, SkillDefinition] | None = None) -> str:
+_SKILL_INVOCATION_TOOLS: frozenset[str] = frozenset({"invoke_skill", "skill_view"})
+
+
+def _lean_skill_catalog_enabled() -> bool:
+    """Return True when the Rip 3 lean skill catalog should be emitted.
+
+    Defaults to ON unless ``ROBOTHOR_DISABLE_ALL_RIPS`` is set or
+    ``ROBOTHOR_RIP_3_ENABLED`` is explicitly disabled (``0``/``false``/``no``/``off``).
+    """
+    from robothor.engine.feature_flags import _disabled_all
+
+    if _disabled_all():
+        return False
+    raw = os.environ.get("ROBOTHOR_RIP_3_ENABLED", "").strip().lower()
+    if not raw:
+        return True
+    return raw in ("1", "true", "yes", "on")
+
+
+def build_skill_catalog(
+    skills: dict[str, SkillDefinition] | None = None,
+    *,
+    granted_tools: Collection[str] | None = None,
+) -> str:
     """Build a system prompt section listing available skills.
+
+    When ``granted_tools`` is provided:
+    * If neither ``invoke_skill`` nor ``skill_view`` is granted, emits ``""``.
+    * Filters skills to those whose ``tools_required`` are a subset of
+      ``granted_tools``.
 
     Two modes:
 
-    * **Rip 3 lean catalog** (``ROBOTHOR_RIP_3_ENABLED=1``) — emits
-      one line per skill: ``- /name — description``. Description is
+    * **Rip 3 lean catalog** (default ON; disable via ``ROBOTHOR_RIP_3_ENABLED=0``)
+      — emits one line per skill: ``- /name — description``. Description is
       truncated to 100 chars (agentskills.io frontmatter convention).
-      No signatures, no triggers, no per-skill bullet structure. The
-      agent loads bodies on demand via the ``skill_view`` tool. This
-      keeps the per-turn system prompt small and scales to hundreds
-      of skills.
 
-    * **Legacy catalog** (default, when Rip 3 off) — full per-skill
-      description plus parameter signature plus trigger phrases.
-      Preserves backwards compatibility while Rip 3 rolls out.
+    * **Legacy catalog** (when ``ROBOTHOR_RIP_3_ENABLED=0`` or
+      ``ROBOTHOR_DISABLE_ALL_RIPS=1``) — full per-skill description plus
+      parameter signature plus trigger phrases.
     """
+    granted: frozenset[str] | None = None
+    if granted_tools is not None:
+        granted = frozenset(granted_tools)
+        if not (granted & _SKILL_INVOCATION_TOOLS):
+            return ""
+
     if skills is None:
         skills = load_skills()
 
@@ -226,12 +269,13 @@ def build_skill_catalog(skills: dict[str, SkillDefinition] | None = None) -> str
     _now = datetime.now(UTC)
     skills = {n: d for n, d in skills.items() if not _skill_is_archived(n, _now)}
 
+    if granted is not None:
+        skills = {n: d for n, d in skills.items() if set(d.tools_required).issubset(granted)}
+
     if not skills:
         return ""
 
-    from robothor.engine.feature_flags import is_rip_enabled
-
-    if is_rip_enabled(3):
+    if _lean_skill_catalog_enabled():
         lines = ["## Available Skills"]
         lines.append(
             "Call `skill_view(name=...)` to load any skill's full body before "

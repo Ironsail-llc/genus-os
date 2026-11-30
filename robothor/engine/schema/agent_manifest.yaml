@@ -715,6 +715,10 @@ optional:
       type: boolean
       default: false
       description: Prepend a workspace inventory to the system prompt.
+    prompt_minimal:
+      type: boolean
+      default: false
+      description: Suppress the capability block for lean or zero-tool agents.
     guardrails_opt_out:
       type: boolean
       default: false
