@@ -24,7 +24,7 @@ psycopg2 = pytest.importorskip("psycopg2")
 from psycopg2.extras import RealDictCursor  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
-MIGRATION = "185_memory_segment_windows"
+MIGRATION = "193_memory_segment_windows"
 SQL_FILE = REPO / "crm" / "migrations" / f"{MIGRATION}.sql"
 MANIFEST = REPO / "robothor" / "migrations" / "manifest.txt"
 
