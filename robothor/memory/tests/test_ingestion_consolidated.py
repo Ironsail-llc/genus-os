@@ -15,17 +15,17 @@ class TestJointFactEntityExtraction:
         raw = json.dumps(
             [
                 {
-                    "fact_text": "Alice leads the Apollo platform at Acme Corp.",
+                    "fact_text": "Alice leads the Nimbus platform at Acme Corp.",
                     "category": "project",
-                    "entities": ["Alice", "Apollo", "Acme Corp"],
+                    "entities": ["Alice", "Nimbus", "Acme Corp"],
                     "entity_details": [
                         {"name": "Alice", "type": "person"},
-                        {"name": "Apollo", "type": "project"},
+                        {"name": "Nimbus", "type": "project"},
                         {"name": "Acme Corp", "type": "organization"},
                     ],
                     "relations": [
-                        {"source": "Alice", "target": "Apollo", "relation_type": "leads"},
-                        {"source": "Apollo", "target": "Acme Corp", "relation_type": "part_of"},
+                        {"source": "Alice", "target": "Nimbus", "relation_type": "leads"},
+                        {"source": "Nimbus", "target": "Acme Corp", "relation_type": "part_of"},
                     ],
                     "confidence": 0.95,
                 }
@@ -41,14 +41,14 @@ class TestJointFactEntityExtraction:
     async def test_ingest_content_stores_joint_graph_without_extra_llm_batch_call(self) -> None:
         extracted = [
             {
-                "fact_text": "Alice leads the Apollo platform at Acme Corp.",
+                "fact_text": "Alice leads the Nimbus platform at Acme Corp.",
                 "category": "project",
-                "entities": ["Alice", "Apollo"],
+                "entities": ["Alice", "Nimbus"],
                 "entity_details": [
                     {"name": "Alice", "type": "person"},
-                    {"name": "Apollo", "type": "project"},
+                    {"name": "Nimbus", "type": "project"},
                 ],
-                "relations": [{"source": "Alice", "target": "Apollo", "relation_type": "leads"}],
+                "relations": [{"source": "Alice", "target": "Nimbus", "relation_type": "leads"}],
                 "confidence": 0.95,
             },
             {
@@ -78,7 +78,7 @@ class TestJointFactEntityExtraction:
             patch.object(ingestion, "_set_source_channel"),
             patch("robothor.memory.vault._vault_populate_enabled", return_value=False),
         ):
-            res = await ingestion.ingest_content("Alice leads Apollo.", "cli", "conversation")
+            res = await ingestion.ingest_content("Alice leads Nimbus.", "cli", "conversation")
 
         mock_batch.assert_not_awaited()
         mock_store_joint.assert_awaited_once()
