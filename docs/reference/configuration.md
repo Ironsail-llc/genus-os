@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-521 settings in 18 groups.
+531 settings in 18 groups.
 
 ## autonomy
 
@@ -241,10 +241,12 @@ Cloud model routing, budgets and the failure controls around them.
 | Variable | Type | Default | Restart | Secret | Since | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `OPENROUTER_API_BASE` | str | _(empty)_ | no | no | unreleased | OpenAI-compatible endpoint every `openrouter/*` model is dialled at, instead of https://openrouter.ai/api/v1. Point it at a corporate gateway, a recording proxy, or the acceptance gate's mock server. Declared here so the knob is documented and inventoried, but litellm reads the ENVIRONMENT VARIABLE itself -- setting this key in config.yaml alone changes nothing. |
+| `ROBOTHOR_AGENT_HOURLY_COST_CAP_USD` | float | `0.0` | no | no | unreleased | Per-agent rolling 1-hour USD spend threshold evaluated by the spend velocity circuit-breaker (0 disables). |
 | `ROBOTHOR_ANTHROPIC_CACHE_TTL` | str | _(empty)_ | no | no | unreleased | Optional TTL for Anthropic prompt-cache breakpoints ('1h' for extended 1-hour ephemeral cache; leave empty for the default 5-minute TTL). |
 | `ROBOTHOR_COMPACTION_MIN_GAP_ITERATIONS` | int | `3` | no | no | unreleased | The fewest agent-loop iterations between two compactions of one run. A context that grows by one tool result must not be summarised again on the next iteration; the hard context ceiling is still enforced every iteration. |
 | `ROBOTHOR_COMPACTION_PROTECT_FIRST_N` | int | `3` | no | no | unreleased | How many messages at the head of a conversation compaction may never summarise away. The statement of the task lives there, and a run that loses it invents the shape of its own output. |
 | `ROBOTHOR_COMPACTION_TRIGGER_TOKENS` | int | `80000` | no | no | legacy | Absolute prompt-token budget above which a run compacts its context. |
+| `ROBOTHOR_DAILY_COST_CAP_USD` | float | `0.0` | no | no | unreleased | Fleet-wide rolling 24-hour USD spend threshold evaluated by the spend velocity circuit-breaker (0 disables). |
 | `ROBOTHOR_DEFERRED_TOOLS_RECENT_RUNS` | int | `10` | no | no | unreleased | How many of an agent's latest runs seed the tools it is always shown when its schemas are deferred: the tools it called in them join the core set. 0 keeps the core to the platform's fixed list. |
 | `ROBOTHOR_DEFERRED_TOOLS_THRESHOLD` | int | `40` | no | no | legacy | Number of tools above which schemas are deferred behind tool search rather than sent in full on every request. |
 | `ROBOTHOR_EAGER_TOOL_COMPRESSION` | bool | `false` | `robothor-engine` | no | legacy | Fleet default for compressing tool results as soon as they land rather than at the next compaction. A manifest setting wins over it. |
@@ -263,6 +265,7 @@ Cloud model routing, budgets and the failure controls around them.
 | `ROBOTHOR_RLM_SUB_MODEL` | str | `openrouter/anthropic/claude-haiku-4.5` | `robothor-engine` | no | legacy | Model the recursive language model tool runs child calls on. |
 | `ROBOTHOR_RUNAWAY_COST_USD` | float | `25.0` | no | no | unreleased | Emergency per-run USD spend circuit-breaker. Stops a single runaway run cleanly with a critical alert once its cost reaches this ceiling (0 disables). |
 | `ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS` | int | `5000000` | `robothor-engine` | no | legacy | Per-run token count (input plus output) at which the runaway guard stops the run: a budget_stop step (mode enforce), budget_exhausted, a critical page, and a plain answer telling the person to narrow or split the request. The engine takes the number from the environment variable. |
+| `ROBOTHOR_SPEND_BREAKER_MODE` | Literal | `observe` | no | no | unreleased | Mode for the rolling fleet and per-agent spend velocity circuit-breaker ('observe' records a budget_stop and continues; 'enforce' stops or skips runs once a configured spend velocity cap is exceeded). |
 | `ROBOTHOR_VISION_BATCH_CONCURRENCY` | int | `4` | no | no | unreleased | Ceiling on the vision calls `analyze_image` keeps in flight at once. An agent may ask for fewer and never for more, so an operator on a single-GPU box can hold it at 1 or 2 without an agent overruling them. Four is what one local VLM serves without queueing into its own timeout; a remote backend takes more, up to the platform's own 16. |
 | `ROBOTHOR_VISION_BATCH_DEADLINE` | float | `600.0` | no | no | unreleased | Seconds one whole `analyze_image` call gets. Images not reached by then come back as errors rather than answers. Without it a backend that hangs for EVERY image would hold a single tool call open for the per-image timeout times 200 divided by the concurrency. |
 | `ROBOTHOR_VISION_BATCH_MAX_CHARS` | int | `3500` | no | no | unreleased | How much of an `analyze_image` result comes back inline. Past it the full per-image table is written to a JSON file under <workspace>/.robothor/analyze_image/ and the result carries the path, the first rows and the totals. The default sits just under the 4000-character cap the step writer truncates a tool result at, so what the agent reads is also what the run record keeps -- and a larger value is clamped back to 3800 for that reason, rather than silently flattening the run's per-image record. 0 or less means the default; there is no way to turn the bound off, because the result it bounds reached 108,000 tokens in one message before it existed. |
@@ -278,6 +281,13 @@ The agent execution layer: bind address, concurrency, pacing, sandbox.
 | Variable | Type | Default | Restart | Secret | Since | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `GENUS_EVENT_CONSUMER_GROUP` | str | `engine` | `robothor-engine` | no | unreleased | Redis consumer group this engine reads the event streams with. Redis hands each event to one reader per group, so every engine sharing a Redis needs a group of its own. The root tenant's engine keeps 'engine' so its stream offsets survive upgrades; each child-tenant engine needs its own, e.g. 'engine-<tenant>', set by its deployment. An engine on any other group ignores events that carry no tenant. The root group is only ever read by a root tenant (one with no parent in crm_tenants); a child engine on it stops reading and logs an error naming this setting. Also read from `ROBOTHOR_EVENT_CONSUMER_GROUP`. |
+| `ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS` | int | `5` | no | no | unreleased | Consecutive failed or timed-out runs for an agent or workflow scope before the error circuit-breaker opens (0 disables). |
+| `ROBOTHOR_AGENT_BREAKER_COOLDOWN_SECONDS` | int | `900` | no | no | unreleased | Seconds an automatically opened agent error circuit-breaker stays open before transitioning to half-open for a single probe run. |
+| `ROBOTHOR_AGENT_BREAKER_ERROR_RATE` | float | `0.6` | no | no | unreleased | Rolling-window failure ratio (0.0 to 1.0) at which the agent error circuit-breaker opens once minimum samples are reached (0.0 disables). |
+| `ROBOTHOR_AGENT_BREAKER_IDENTICAL_ERRORS` | int | `3` | no | no | unreleased | Consecutive failures with the same normalized error signature for a scope before the error circuit-breaker opens early (0 disables). |
+| `ROBOTHOR_AGENT_BREAKER_MIN_SAMPLES` | int | `5` | no | no | unreleased | Minimum runs inside the rolling window before the error-rate ratio can trip the agent error circuit-breaker. |
+| `ROBOTHOR_AGENT_BREAKER_MODE` | Literal | `enforce` | no | no | unreleased | Mode for the agent error circuit-breaker ('enforce' skips runs while open; 'observe' records the trip and allows execution). |
+| `ROBOTHOR_AGENT_BREAKER_WINDOW_SECONDS` | int | `3600` | no | no | unreleased | Rolling window length in seconds for agent error-rate circuit-breaker evaluation. |
 | `ROBOTHOR_ALERT_COOLDOWN_SECONDS` | int | `3600` | `robothor-engine` | no | legacy | Minimum seconds between repeats of the same alert: per unit for the unit-failure sender, per alert id for an engine alert raised with one. |
 | `ROBOTHOR_ALERT_FALLBACK_CHANNELS` | str | _(empty)_ | `robothor-engine` | no | unreleased | Ordered, comma-separated <channel>:<target> entries a critical alert is delivered through when the primary pager (Telegram) is not configured or fails, for example 'email:ops@example.com,slack:C0123456'. Any channel `genus channel list` shows can be named; the first that delivers ends the attempt. Empty means no fallback, which `genus doctor` reports when the primary cannot deliver either. |
 | `ROBOTHOR_ALERT_SELFTEST` | bool | `false` | `robothor-engine` | no | legacy | Fire one info-level alert shortly after boot to prove the alert path delivers. Leave off outside a delivery test. |
