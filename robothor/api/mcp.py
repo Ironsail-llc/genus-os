@@ -1102,10 +1102,8 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
         from robothor.db.connection import tenant_scope
         from robothor.memory.gap_analysis import analyze_knowledge_gaps
 
-        # analyze_knowledge_gaps takes no tenant yet; binding the connections
-        # to the session's tenant is the most this surface can do for it.
         with tenant_scope(tenant):
-            return await analyze_knowledge_gaps()
+            return await analyze_knowledge_gaps(tenant_id=tenant)
 
     # ── Vision proxy tools ──
 
