@@ -365,21 +365,10 @@ class ToolTurnMixin:
             state=req.guard_state,
         )
 
-        from robothor.engine.loop_guards import (
-            record_tool_outcome as record_guard_tool_outcome,
-        )
-
-        record_guard_tool_outcome(req.guard_state, call.inner[0], call.tool_args, result)
+        from robothor.engine.circuit_breakers import record_tool_step
 
         await self._dispatch_post_tool_hook(call, req, redact_tool_result(result))
-
-        # ── [COST] Propagate tool-reported costs (deltas for cumulative job polls) ──
-        if isinstance(result, dict) and not error_msg:
-            from robothor.engine.loop_guards import tool_cost_delta
-
-            delta = tool_cost_delta(req.guard_state, call.inner[0], result)
-            if delta > 0:
-                session.run.total_cost_usd += delta
+        record_tool_step(req.guard_state, session, call.inner[0], call.tool_args, result, error_msg)
 
         await self._emit_tool_end(call, req, result, error_msg)
 

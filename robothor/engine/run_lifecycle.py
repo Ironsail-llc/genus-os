@@ -342,14 +342,11 @@ class RunLifecycleMixin:
             # Recovery must use exactly the same release, target, depth,
             # identity, attempt and cancellation boundary as ordinary spawns.
             run = session.run
-            helper_max_iterations = max(
-                int(getattr(agent_config, "sub_agent_max_iterations", 0) or 0), 10
-            )
             result = await _handle_spawn_agent(
                 {
                     "agent_id": action.agent_id or "main",
                     "message": action.message,
-                    "max_iterations": helper_max_iterations,
+                    "max_iterations": max(agent_config.sub_agent_max_iterations or 0, 10),
                 },
                 ctx=ToolContext(
                     agent_id=agent_config.id,

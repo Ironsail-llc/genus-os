@@ -128,7 +128,7 @@ class TestRunawaySpendCircuitBreaker:
 
             runaway_session = _session(total_cost_usd=25.00)
             state = GuardState()
-            with patch("robothor.engine.loop_guards._spawn_runaway_cost_alert") as mock_alert:
+            with patch("robothor.engine.circuit_breakers._spawn_runaway_cost_alert") as mock_alert:
                 assert _check(runaway_session, state) is True
             mock_alert.assert_called_once()
             assert state.runaway_cost_tripped is True
@@ -156,7 +156,7 @@ class TestRunawaySpendCircuitBreaker:
         reset_settings()
         try:
             session = _session(total_cost_usd=10.50)
-            with patch("robothor.engine.loop_guards._spawn_runaway_cost_alert"):
+            with patch("robothor.engine.circuit_breakers._spawn_runaway_cost_alert"):
                 assert _check(session, GuardState()) is True
         finally:
             monkeypatch.delenv("ROBOTHOR_RUNAWAY_COST_USD", raising=False)

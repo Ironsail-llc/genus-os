@@ -1048,13 +1048,17 @@ class TestBrokenModelTracking:
         sample_agent_config.max_iterations = 3  # check-in interval
         sample_agent_config.safety_cap = 5  # hard safety valve
 
-        tc = MagicMock()
-        tc.id = "call_1"
-        tc.function.name = "list_tasks"
-        tc.function.arguments = "{}"
+        # Always return tool calls with distinct args so the loop exercises
+        # safety_cap rather than the identical-call stuck-loop circuit breaker.
+        llm_call_count = 0
 
-        # Always return tool calls so the loop keeps going (simulates runaway)
-        async def mock_completion(**kwargs):
+        async def counting_mock(**kwargs):
+            nonlocal llm_call_count
+            llm_call_count += 1
+            tc = MagicMock()
+            tc.id = f"call_{llm_call_count}"
+            tc.function.name = "list_tasks"
+            tc.function.arguments = f'{{"page": {llm_call_count}}}'
             resp = mock_litellm_response(content=None, tool_calls=[tc])
             resp.choices[0].message.content = None
             return resp
@@ -1064,13 +1068,6 @@ class TestBrokenModelTracking:
             {"type": "function", "function": {"name": "list_tasks"}}
         ]
         runner.registry.get_tool_names.return_value = ["list_tasks"]
-
-        llm_call_count = 0
-
-        async def counting_mock(**kwargs):
-            nonlocal llm_call_count
-            llm_call_count += 1
-            return await mock_completion(**kwargs)
 
         with patch("robothor.engine.runner.create_run"):
             with patch("robothor.engine.runner.update_run"):

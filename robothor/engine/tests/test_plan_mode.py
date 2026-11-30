@@ -1070,15 +1070,6 @@ class TestPlanModeIterationCap:
         sample_agent_config.max_iterations = 20
         sample_agent_config.safety_cap = 25
 
-        # Create a tool call that loops so we can count iterations
-        tc = MagicMock()
-        tc.id = "call_1"
-        tc.function.name = "list_tasks"
-        tc.function.arguments = json.dumps({})
-
-        response_with_tool = mock_litellm_response(content=None, tool_calls=[tc])
-        response_with_tool.choices[0].message.content = None
-
         call_count = 0
 
         async def mock_completion(**kwargs):
@@ -1086,8 +1077,15 @@ class TestPlanModeIterationCap:
             if "Check whether the proposed plan" in str(kwargs.get("messages", [])):
                 return mock_litellm_response(content="ALIGNED")
             call_count += 1
-            # Always return tool calls — the loop never ends on its own
-            return response_with_tool
+            # Vary args per iteration so the loop exercises safety_cap rather than
+            # tripping the identical-call stuck-loop circuit breaker.
+            tc = MagicMock()
+            tc.id = f"call_{call_count}"
+            tc.function.name = "list_tasks"
+            tc.function.arguments = json.dumps({"page": call_count})
+            resp = mock_litellm_response(content=None, tool_calls=[tc])
+            resp.choices[0].message.content = None
+            return resp
 
         runner.registry.execute = AsyncMock(return_value={"tasks": []})
         runner.registry.build_readonly_for_agent.return_value = [
