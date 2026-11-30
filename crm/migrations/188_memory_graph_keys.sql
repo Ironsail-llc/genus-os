@@ -1,4 +1,4 @@
--- Migration 179: memory graph keys — one mention per fact and surface form, and
+-- Migration 188: memory graph keys — one mention per fact and surface form, and
 -- the context a deferred memory write needs.
 --
 -- WHY

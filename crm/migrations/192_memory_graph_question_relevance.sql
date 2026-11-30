@@ -1,8 +1,8 @@
--- Migration 183: the graph walk's facts, ranked by what the question means.
+-- Migration 192: the graph walk's facts, ranked by what the question means.
 --
 -- WHAT
 --   memory_activate_for_question() runs the same bounded walk as
---   memory_activate (migration 178), then chooses each activated entity's
+--   memory_activate (migration 187), then chooses each activated entity's
 --   facts by how close they are in meaning to the question instead of by
 --   importance:
 --
@@ -111,7 +111,7 @@ SET plan_cache_mode = force_custom_plan
 AS $$
 #variable_conflict use_column
 DECLARE
-    -- Activated entities whose facts are read, strongest first (as 178).
+    -- Activated entities whose facts are read, strongest first (as 187).
     c_entity_cap CONSTANT integer := 200;
 
     v_limit   integer := LEAST(GREATEST(COALESCE(p_limit, 20), 1), 500);

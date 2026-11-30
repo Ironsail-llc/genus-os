@@ -1,4 +1,4 @@
--- Migration 176: memory graph foundation — mentions, edge evidence, time,
+-- Migration 185: memory graph foundation — mentions, edge evidence, time,
 -- origin and scope.
 --
 -- WHY

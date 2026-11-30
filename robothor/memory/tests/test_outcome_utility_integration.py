@@ -408,9 +408,9 @@ class TestBenchmarkRunsCreateNoUtility:
 
 class TestOriginGatesReinforcement:
     def test_viii_external_origin_earns_no_positive_utility(self, facts_db) -> None:
-        """On the combined chain the graph schema (176) owns ``origin`` and its
+        """On the combined chain the graph schema (185) owns ``origin`` and its
         CHECK: ``inferred`` is an edge origin, never a fact's, and the column
-        always exists. A row from before 176 has no origin and stays eligible."""
+        always exists. A row from before 185 has no origin and stays eligible."""
         from robothor.memory.lifecycle import _run_decay_pass_sync
 
         conn, tenant = facts_db
@@ -430,7 +430,7 @@ class TestOriginGatesReinforcement:
 
 
 class TestOriginGatesReinforcementOnTheCombinedChain:
-    """With the graph schema (176) and the write path in the chain, the trust
+    """With the graph schema (185) and the write path in the chain, the trust
     rule reads the origin the write path records: no column is added locally."""
 
     async def test_an_external_fact_from_the_write_path_earns_no_positive_utility(

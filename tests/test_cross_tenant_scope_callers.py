@@ -92,6 +92,11 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     "robothor/engine/runtime/task_receipts.py::remember_existing": 1,
     "robothor/engine/runtime/task_recovery.py::sweep": 2,
     "robothor/engine/runtime/task_recovery.py::verify": 1,
+    # ── The remote-tool request ledger, in this engine's OWN tenant (the
+    # authenticated bridge token's, which engine/auth.py pins to this engine) ──
+    "robothor/engine/remote_tools.py::claim_request": 1,
+    "robothor/engine/remote_tools.py::finish_request": 1,
+    "robothor/engine/remote_tools.py::release_request": 1,
     # ── Other fixed bindings ──
     # autoDream's light pass and its working_context / preference refresh: each
     # tenant from active_tenant_ids() in turn, never a tenant an agent chose.

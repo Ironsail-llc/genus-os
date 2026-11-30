@@ -347,7 +347,7 @@ budget-capped. Without the flag the tool calls `search_facts` directly.
 
 A fact is what the extractor chose to keep, and extraction loses detail: the
 code someone read out, the exact wording of a decision. `memory_segments`
-(migration 177, `robothor/memory/segments.py`) keeps the conversation itself as
+(migration 186, `robothor/memory/segments.py`) keeps the conversation itself as
 a recall unit. Each chat session is split into contiguous segments, one subject
 each, and every segment is embedded and keyword indexed.
 
@@ -581,9 +581,9 @@ Every fact has lifecycle columns that drive autonomous maintenance:
 | `decay_score` | Computed: recency + fading access + reinforcement + importance + utility |
 | `reinforcement_count` | Incremented when fact is confirmed by new evidence |
 | `outcome_failures` | Failed runs whose recalls returned the fact |
-| `outcome_successes` | Successful runs whose recalls returned the fact (migration 180) |
-| `outcome_citations` | Successful runs whose answer used the fact (migration 180) |
-| `utility` | Computed nightly from the three outcome counts, in (-1, 1) (migration 180) |
+| `outcome_successes` | Successful runs whose recalls returned the fact (migration 189) |
+| `outcome_citations` | Successful runs whose answer used the fact (migration 189) |
+| `utility` | Computed nightly from the three outcome counts, in (-1, 1) (migration 189) |
 
 **Decay formula:**
 
@@ -1228,7 +1228,7 @@ It is applied in every reader that returns fact text:
   walk (`memory_activate`) reads as one id, the person's, else the member's
   (`visibility.graph_reader`); a bare person id is read as `person:{id}`.
 - `entities.get_all_about` and warm-up's name-matched lines (migration
-  `crm/migrations/181_memory_fact_scope_readers.sql` gives
+  `crm/migrations/190_memory_fact_scope_readers.sql` gives
   `entity_facts_for_candidates` the shared-only rule, same signature).
 - Everything derived for every reader reads shared facts only: insight
   discovery, episodes, preferences, the working context, intents, gap
