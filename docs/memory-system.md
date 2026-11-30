@@ -402,9 +402,9 @@ Every fact has lifecycle columns that drive autonomous maintenance:
 | `decay_score` | Computed: recency + fading access + reinforcement + importance + utility |
 | `reinforcement_count` | Incremented when fact is confirmed by new evidence |
 | `outcome_failures` | Failed runs whose recalls returned the fact |
-| `outcome_successes` | Successful runs whose recalls returned the fact (migration 180) |
-| `outcome_citations` | Successful runs whose answer used the fact (migration 180) |
-| `utility` | Computed nightly from the three outcome counts, in (-1, 1) (migration 180) |
+| `outcome_successes` | Successful runs whose recalls returned the fact (migration 189) |
+| `outcome_citations` | Successful runs whose answer used the fact (migration 189) |
+| `utility` | Computed nightly from the three outcome counts, in (-1, 1) (migration 189) |
 
 **Decay formula:**
 
