@@ -108,27 +108,12 @@ def parse_extraction_response(raw: str) -> list[dict[str, Any]]:
     if not raw or not raw.strip():
         return []
 
-    text = raw.strip()
-
-    # Strip markdown code fences
-    text = re.sub(r"^```(?:json)?\s*\n?", "", text)
-    text = re.sub(r"\n?```\s*$", "", text)
-    text = text.strip()
-
-    if not text:
-        return []
+    from robothor.engine.json_utils import parse_llm_json
 
     try:
-        parsed = json.loads(text)
+        parsed = parse_llm_json(raw)
     except json.JSONDecodeError:
-        match = re.search(r"\[.*\]", text, re.DOTALL)
-        if match:
-            try:
-                parsed = json.loads(match.group())
-            except json.JSONDecodeError:
-                return []
-        else:
-            return []
+        return []
 
     if isinstance(parsed, dict):
         parsed = [parsed]

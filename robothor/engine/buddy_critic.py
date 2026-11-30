@@ -530,30 +530,16 @@ async def review_run(
 
 
 def _extract_json(raw: str) -> dict[str, Any] | None:
-    """Best-effort JSON extraction from an LLM response."""
-    raw = raw.strip()
-    if not raw:
+    """Best-effort JSON object extraction from an LLM response."""
+    from robothor.engine.json_utils import parse_llm_json
+
+    if not raw or not raw.strip():
         return None
-    # Trim markdown code fences if present
-    if raw.startswith("```"):
-        parts = raw.split("```")
-        if len(parts) >= 3:
-            inner = parts[1]
-            inner = inner.removeprefix("json\n")
-            raw = inner.strip()
     try:
-        return json.loads(raw)  # type: ignore[no-any-return]
+        parsed = parse_llm_json(raw)
     except json.JSONDecodeError:
-        pass
-    # Look for the first {...} span
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start != -1 and end > start:
-        try:
-            return json.loads(raw[start : end + 1])  # type: ignore[no-any-return]
-        except json.JSONDecodeError:
-            return None
-    return None
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 # ─── Persistence ─────────────────────────────────────────────────────
