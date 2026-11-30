@@ -164,7 +164,24 @@ the run's `cache_read_tokens` and the emitted cache-hit-rate metric.
 | Telegram `/model` keyboard | `AVAILABLE_MODELS` in `robothor/engine/telegram_handlers.py` (checked against the registry by tests; deprecated ids are never listed) |
 | New-instance wizard default | `openrouter/xiaomi/mimo-v2.5` |
 | Benchmark judge default | `openrouter/xiaomi/mimo-v2.5-pro` (every shipped suite pins its judge explicitly) |
-| Fleet default | `docs/agents/_defaults.yaml` on the instance |
+| Fleet default | `docs/agents/_defaults.yaml` on the instance (`model.primary`, `model.fallbacks`, and optional `models.tiers.{fast,standard,reasoning}`) |
+
+### Unified model tiers (`models.tiers`)
+
+Instances can declare fleet-wide tier assignments in `docs/agents/_defaults.yaml`:
+
+```yaml
+models:
+  tiers:
+    fast: vertex_ai/gemini-2.5-flash
+    standard: openai/gpt-5
+    reasoning: anthropic/claude-sonnet-4-6
+```
+
+Engine subsystems resolve models in order **explicit override → configured tier → caller fallback**:
+- **Planner, replanner, verifier (`v2.verification_model`), compaction (`model.compaction`), router simple preset, LiteLLM memory generation, and lightweight workflow `llm`/`classify` steps** default to `models.tiers.fast`.
+- **Judge and buddy critic** resolve `models.tiers.reasoning` (or `models.tiers.standard`) before falling back to their built-in defaults.
+- **Prefix-cache preservation**: plan-mode, deep-plan, and execution-mode preambles are delivered in the `developer` (`ENGINE_CONTEXT_ROLE`) turn instead of mutating the static `system` message, and background review forks reuse the parent session's cached system prompt via `system_prompt_override`.
 
 Changing the fleet default is decided by a matched benchmark through the real
 tools (`docs/benchmarks/`), never by a single run: run-to-run noise on this
