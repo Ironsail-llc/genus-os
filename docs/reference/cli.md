@@ -845,7 +845,7 @@ Usage: `genus legacy-goal remove-target <target_id> [--json]`
 
 Run the memory retrieval benchmark suite.
 
-Usage: `genus memory-eval [--suite SUITE] [--tenant TENANT] [--keep] [--json] [--record] [--triggered-by TRIGGERED_BY] [--world] [--world-seed WORLD_SEED] [--world-size WORLD_SIZE] [--split SPLIT] [--answers] [--systems SYSTEMS] [--reference REFERENCE] [--token-budget TOKEN_BUDGET] [--repeats REPEATS] [--answer-model ANSWER_MODEL] [--judge-model JUDGE_MODEL] [--limit-per-stratum LIMIT_PER_STRATUM] [--concurrency CONCURRENCY] [--cache-dir CACHE_DIR] [--report REPORT] [--progress PROGRESS] [--record-baseline] [--benchmark BENCHMARK] [--benchmark-path BENCHMARK_PATH] [--limit LIMIT] [--limit-per-type LIMIT_PER_TYPE] [--abstention-stratum] [--half HALF] [--split-seed SPLIT_SEED] [--ingest INGEST] [--context-tokens CONTEXT_TOKENS] [--cells CELLS] [--answer-models ANSWER_MODELS] [--bench-dir BENCH_DIR] [--carry-forward CARRY_FORWARD] [--include-adversarial] [--extract-concurrency EXTRACT_CONCURRENCY] [--dry-run] [--rescore RESCORE]`
+Usage: `genus memory-eval [--suite SUITE] [--tenant TENANT] [--keep] [--json] [--record] [--triggered-by TRIGGERED_BY] [--world] [--world-seed WORLD_SEED] [--world-size WORLD_SIZE] [--split SPLIT] [--answers] [--systems SYSTEMS] [--reference REFERENCE] [--token-budget TOKEN_BUDGET] [--repeats REPEATS] [--answer-model ANSWER_MODEL] [--judge-model JUDGE_MODEL] [--limit-per-stratum LIMIT_PER_STRATUM] [--concurrency CONCURRENCY] [--cache-dir CACHE_DIR] [--report REPORT] [--progress PROGRESS] [--extraction] [--fixtures FIXTURES] [--baseline BASELINE] [--from-report FROM_REPORT] [--extraction-model EXTRACTION_MODEL] [--record-baseline] [--benchmark BENCHMARK] [--benchmark-path BENCHMARK_PATH] [--limit LIMIT] [--limit-per-type LIMIT_PER_TYPE] [--abstention-stratum] [--half HALF] [--split-seed SPLIT_SEED] [--ingest INGEST] [--context-tokens CONTEXT_TOKENS] [--cells CELLS] [--answer-models ANSWER_MODELS] [--bench-dir BENCH_DIR] [--carry-forward CARRY_FORWARD] [--include-adversarial] [--extract-concurrency EXTRACT_CONCURRENCY] [--dry-run] [--rescore RESCORE]`
 
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
@@ -858,7 +858,7 @@ Usage: `genus memory-eval [--suite SUITE] [--tenant TENANT] [--keep] [--json] [-
 | `--world` | — | off | Run the generated synthetic world instead of the suite file |
 | `--world-seed` | `WORLD_SEED` | `1` | Seed for the synthetic world (same seed, same world) |
 | `--world-size` | `small` \| `full` | `full` | Synthetic world size |
-| `--split` | `dev` \| `held_out` \| `all` | `dev` | Which world cases to score |
+| `--split` | `dev` \| `held_out` \| `all` | `dev` | Which world cases, or with --extraction which labelled conversations, to score |
 | `--answers` | — | off | With --world: answer and judge each case per system instead of substring scoring |
 | `--systems` | `SYSTEMS` | `recall,recall_budget,keyword_only,raw_verbatim,full_context` | Comma-separated systems to compare (first is the system under test) |
 | `--reference` | `REFERENCE` | — | Reference system for the deciding comparison (default: keyword_only) |
@@ -871,7 +871,12 @@ Usage: `genus memory-eval [--suite SUITE] [--tenant TENANT] [--keep] [--json] [-
 | `--cache-dir` | `CACHE_DIR` | — | Embedding cache directory (default: ~/.cache/...) |
 | `--report` | `REPORT` | — | Write the JSON report here and a .md summary beside it |
 | `--progress` | `PROGRESS` | — | Append each judged case to this JSONL; rerunning with it resumes |
-| `--record-baseline` | — | off | Also write the report as the recorded world baseline under docs/benchmarks/memory/ |
+| `--extraction` | — | off | Measure conversation fact extraction on the labelled set (no database) |
+| `--fixtures` | `FIXTURES` | `docs/benchmarks/memory/conversation-facts.yaml` | With --extraction: the labelled conversations |
+| `--baseline` | `BASELINE` | — | With --extraction: compare against this recorded baseline; exit 2 on a regression |
+| `--from-report` | `FROM_REPORT` | — | With --extraction --record-baseline: record from this saved run report (repeatable) |
+| `--extraction-model` | `EXTRACTION_MODEL` | — | With --extraction: the local model that extracts (default: the generation model) |
+| `--record-baseline` | — | off | Write the report as the recorded baseline (world: under docs/benchmarks/memory/; extraction: to --baseline, or beside the fixtures) |
 | `--benchmark` | `longmemeval` \| `locomo` | — | Run a public long-memory benchmark from --benchmark-path instead of the suite |
 | `--benchmark-path` | `BENCHMARK_PATH` | — | Local benchmark file (downloaded, never committed) |
 | `--limit` | `LIMIT` | — | With --benchmark: at most this many questions, stratified by type |
