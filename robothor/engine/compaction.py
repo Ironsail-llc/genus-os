@@ -1114,8 +1114,9 @@ async def _summary_chain(
         except Exception as e:  # noqa: BLE001 — no chain is reported by the caller
             logger.warning("Compaction: fleet chain unreadable (%s)", sanitize_log(str(e)))
             chain = []
-    usable = [m for m in chain if m not in (broken_models or set())] or chain
-    if preferred_model and preferred_model in usable:
+    broken = broken_models or set()
+    usable = [m for m in chain if m not in broken] or chain
+    if preferred_model and preferred_model not in broken:
         usable = [preferred_model, *(m for m in usable if m != preferred_model)]
     return usable
 

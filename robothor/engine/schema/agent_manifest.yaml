@@ -71,7 +71,7 @@ recommended:
       description: Effort hint passed to models that accept one (low/medium/high)
     service_tier:
       type: string
-      enum: [default, priority]
+      enum: [default, priority, flex]
       default: default
       description: >
         The provider lane this agent's calls ask for. priority requests the

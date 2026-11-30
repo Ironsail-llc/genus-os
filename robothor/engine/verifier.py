@@ -146,9 +146,13 @@ def should_verify(
 ) -> bool:
     """Determine if verification step should run."""
     from robothor.engine.models import TriggerType
+    from robothor.engine.output_validation import has_active_output_validation
     from robothor.goals.runtime import pursuit_yielded
 
     if session and pursuit_yielded(session.run):
+        return False
+    # Deterministic workflow output validation supersedes LLM verification.
+    if has_active_output_validation():
         return False
     if agent_config.verification_enabled:
         return True
@@ -160,6 +164,9 @@ def should_verify(
         in (
             TriggerType.TELEGRAM,
             TriggerType.WEBCHAT,
+            TriggerType.CHANNEL,
+            TriggerType.SLACK,
+            TriggerType.IDE,
         )
     ):
         return False

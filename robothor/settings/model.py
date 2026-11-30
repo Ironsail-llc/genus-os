@@ -610,6 +610,15 @@ class ProviderSettings(SettingsGroup):
         "somewhere to land when the cloud providers are down. Manifest "
         "validation checks each chain ends here.",
     )
+    anthropic_cache_ttl: str = declare(
+        "",
+        "ROBOTHOR_ANTHROPIC_CACHE_TTL",
+        "Optional TTL for Anthropic prompt-cache breakpoints ('1h' for extended "
+        "1-hour ephemeral cache; leave empty for the default 5-minute TTL).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
     hourly_cost_cap_usd: float = declare(
         5.0,
         "ROBOTHOR_HOURLY_COST_CAP_USD",

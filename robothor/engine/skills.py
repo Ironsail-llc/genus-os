@@ -222,11 +222,11 @@ def _lean_skill_catalog_enabled() -> bool:
     Defaults to ON unless ``ROBOTHOR_DISABLE_ALL_RIPS`` is set or
     ``ROBOTHOR_RIP_3_ENABLED`` is explicitly disabled (``0``/``false``/``no``/``off``).
     """
-    from robothor.engine.feature_flags import _disabled_all
+    from robothor.engine.feature_flags import _disabled_all, _resolve_raw
 
     if _disabled_all():
         return False
-    raw = os.environ.get("ROBOTHOR_RIP_3_ENABLED", "").strip().lower()
+    raw = _resolve_raw("ROBOTHOR_RIP_3_ENABLED", "").strip().lower()
     if not raw:
         return True
     return raw in ("1", "true", "yes", "on")

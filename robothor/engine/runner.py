@@ -649,9 +649,10 @@ class AgentRunner(
             is_service_caller=_is_service_caller(effective_user_role, effective_user_id),
         )
 
-        from robothor.engine.model_registry import apply_run_model_settings
+        from robothor.engine.model_registry import apply_run_model_settings, set_prompt_cache_key
 
         apply_run_model_settings(agent_config)
+        set_prompt_cache_key(resolved_tenant, agent_id)
 
         session = AgentSession(
             agent_id=agent_id,
