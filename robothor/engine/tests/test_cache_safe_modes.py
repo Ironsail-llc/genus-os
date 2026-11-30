@@ -104,5 +104,78 @@ class TestCacheSafeModeTransitions:
             await background_review.spawn_background_review(session, decision=decision)
 
         mock_spawn.assert_awaited_once()
-        spawn_args = mock_spawn.await_args.args[0]
-        assert spawn_args["system_prompt_override"] == "STATIC IDENTITY PROMPT"
+        # Same agent ("main" == "main") passes cached prompt via keyword-only internal param
+        assert "system_prompt_override" not in mock_spawn.await_args.args[0]
+        assert mock_spawn.await_args.kwargs["_system_prompt_override"] == "STATIC IDENTITY PROMPT"
+
+    @pytest.mark.asyncio
+    async def test_background_review_does_not_forward_prompt_to_different_agent(self) -> None:
+        session = AgentSession(agent_id="worker", trigger_type=TriggerType.MANUAL)
+        session.start(
+            system_prompt="WORKER IDENTITY PROMPT",
+            user_message="Work on task",
+            tools_provided=[],
+        )
+        decision = background_review.ReviewDecision(
+            should_review=True, review_memory=True, review_skills=False
+        )
+        mock_spawn = AsyncMock(return_value={"status": "completed"})
+        with (
+            patch.object(background_review, "is_rip_enabled", return_value=True),
+            patch.object(background_review, "_fork_skip_reason", return_value=None),
+            patch(
+                "robothor.engine.tools.handlers.spawn._handle_spawn_agent",
+                mock_spawn,
+            ),
+        ):
+            await background_review.spawn_background_review(
+                session, decision=decision, reviewer_agent_id="main"
+            )
+
+        assert mock_spawn.await_args.kwargs["_system_prompt_override"] is None
+
+    @pytest.mark.asyncio
+    async def test_spawn_agent_ignores_tool_arg_system_prompt_override(self) -> None:
+        from robothor.engine.models import AgentRun, RunStatus, SpawnContext
+        from robothor.engine.tools.handlers import spawn as spawn_mod
+
+        fake_run = AgentRun(id="child-1", agent_id="child", status=RunStatus.COMPLETED)
+        fake_runner = MagicMock()
+        fake_runner.config = MagicMock()
+        fake_runner.execute = AsyncMock(return_value=fake_run)
+        child_cfg = AgentConfig(id="child", name="Child")
+        ctx = SpawnContext(
+            parent_run_id="parent-1",
+            parent_agent_id="parent",
+            correlation_id="corr-1",
+            nesting_depth=0,
+            max_nesting_depth=2,
+            max_spawn_batch=5,
+        )
+        token = spawn_mod._current_spawn_context.set(ctx)
+        try:
+            with (
+                patch(
+                    "robothor.engine.spawn_release.load_child_config",
+                    new_callable=AsyncMock,
+                    return_value=(child_cfg, None),
+                ),
+                patch(
+                    "robothor.engine.dedup.try_acquire", new_callable=AsyncMock, return_value=True
+                ),
+                patch("robothor.engine.dedup.release", new_callable=AsyncMock),
+            ):
+                await spawn_mod._handle_spawn_agent(
+                    {
+                        "agent_id": "child",
+                        "message": "do work",
+                        "system_prompt_override": "INJECTED EVIL PROMPT",
+                    },
+                    agent_id="parent",
+                    _runner=fake_runner,
+                )
+        finally:
+            spawn_mod._current_spawn_context.reset(token)
+
+        exec_kwargs = fake_runner.execute.await_args.kwargs
+        assert exec_kwargs.get("system_prompt_override") is None

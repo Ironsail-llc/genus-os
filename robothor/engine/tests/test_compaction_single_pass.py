@@ -84,3 +84,49 @@ class TestSinglePassCompaction:
         assert res.facts_extracted[0].text == "Cutover runs at 04:00 UTC"
         assert any(RETAINED_CONTEXT_MARKER in str(m.get("content", "")) for m in res.messages)
         assert any(SUMMARY_MARKER in str(m.get("content", "")) for m in res.messages)
+
+    @pytest.mark.asyncio
+    async def test_mode_context_developer_turn_survives_compaction_and_empty_chunk_preserves_summary(
+        self,
+    ) -> None:
+        from robothor.engine.prompts import EXECUTION_MODE_PREAMBLE
+        from robothor.engine.session import ENGINE_CONTEXT_ROLE
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": "System prompt."},
+            {"role": "user", "content": "Prior turn 1"},
+            {"role": "assistant", "content": "Prior reply 1"},
+            {"role": "user", "content": "Prior turn 2"},
+            {"role": "assistant", "content": "Prior reply 2"},
+            {"role": ENGINE_CONTEXT_ROLE, "content": EXECUTION_MODE_PREAMBLE.strip()},
+            *[
+                {
+                    "role": "user" if i % 2 == 0 else "assistant",
+                    "content": f"Step {i}: " + ("long execution log detail " * 14),
+                }
+                for i in range(28)
+            ],
+        ]
+        prior_summary = (
+            "Previously completed steps 1 through 10 with all schema validations passing and "
+            "cutover checklist verified."
+        )
+        # Put an existing summary so an empty chunk summary must preserve it
+        messages.insert(6, {"role": "user", "content": f"{SUMMARY_MARKER}\n{prior_summary}"})
+        messages.insert(7, {"role": "assistant", "content": "Understood."})
+
+        empty_summary_payload = json.dumps(
+            {
+                "summary": "",
+                "facts": [{"category": "metric", "text": "Latency dropped 40%", "priority": 4}],
+            }
+        )
+        mock_acomp = AsyncMock(return_value=_make_response(empty_summary_payload))
+        with patch("robothor.engine.compaction.pooled_acompletion", mock_acomp):
+            res = await compact(messages, models=[MODEL], threshold=100, drain_to=100)
+
+        # Active mode directive must be hoisted into protected head, never summarized away
+        dev_turns = [m for m in res.messages if m.get("role") == ENGINE_CONTEXT_ROLE]
+        assert any(EXECUTION_MODE_PREAMBLE.strip() in str(m.get("content", "")) for m in dev_turns)
+        # Prior running summary must survive when a chunk returns empty summary + facts
+        assert any(prior_summary in str(m.get("content", "")) for m in res.messages)

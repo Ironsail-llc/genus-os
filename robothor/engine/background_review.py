@@ -427,12 +427,18 @@ async def spawn_background_review(
             # focused pass, not a wide search.
             "max_iterations": 16,
         }
-        cached_prompt = getattr(session, "_cached_system_prompt", None)
-        if cached_prompt:
-            spawn_payload["system_prompt_override"] = cached_prompt
+        # Only reuse the parent's cached system prompt when the reviewer runs as
+        # the same agent (matching model + tool schemas for prefix caching and
+        # preventing one agent's instructions from running on a different agent).
+        cached_prompt = (
+            getattr(session, "_cached_system_prompt", None)
+            if reviewer_agent_id == session.run.agent_id
+            else None
+        )
         result = await _handle_spawn_agent(
             spawn_payload,
             agent_id=session.run.agent_id,
+            _system_prompt_override=cached_prompt,
         )
     except Exception as exc:  # noqa: BLE001 — background, never propagate
         logger.warning(

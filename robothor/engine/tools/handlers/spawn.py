@@ -222,6 +222,7 @@ async def _handle_spawn_agent(
     *,
     agent_id: str = "",
     _runner: AgentRunner | None = None,
+    _system_prompt_override: str | None = None,
 ) -> dict[str, Any]:
     """Spawn a single child agent and wait for its result.
 
@@ -354,21 +355,21 @@ async def _handle_spawn_agent(
         sem = _get_spawn_semaphore()
         async with sem:
             with watch:
-                exec_kwargs: dict[str, Any] = {
-                    "agent_id": child_agent_id,
-                    "message": message,
-                    "trigger_type": TriggerType.SUB_AGENT,
-                    "trigger_detail": f"spawned_by:{agent_id}",
-                    "correlation_id": spawn_ctx.correlation_id,
-                    "agent_config": child_config,
-                    "spawn_context": child_spawn_ctx,
-                    "user_id": ctx.user_id if ctx else "",
-                    "user_role": ctx.user_role if ctx else "",
-                    "tenant_id": ctx.tenant_id if ctx else "",
-                }
-                if args.get("system_prompt_override") is not None:
-                    exec_kwargs["system_prompt_override"] = args["system_prompt_override"]
-                run = await runner.execute(**exec_kwargs)
+                # Only trusted internal callers may pass _system_prompt_override
+                # (never read from model-facing tool args).
+                run = await runner.execute(
+                    agent_id=child_agent_id,
+                    message=message,
+                    trigger_type=TriggerType.SUB_AGENT,
+                    trigger_detail=f"spawned_by:{agent_id}",
+                    correlation_id=spawn_ctx.correlation_id,
+                    agent_config=child_config,
+                    spawn_context=child_spawn_ctx,
+                    user_id=ctx.user_id if ctx else "",
+                    user_role=ctx.user_role if ctx else "",
+                    tenant_id=ctx.tenant_id if ctx else "",
+                    system_prompt_override=_system_prompt_override,
+                )
     except (asyncio.CancelledError, TimeoutError):
         # Synchronous on purpose: no suspension point means nothing can
         # interrupt the write. And it re-raises — absorbing the cancel would

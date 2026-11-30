@@ -74,6 +74,21 @@ def numbers_differ(a: str, b: str) -> bool:
     return _nums(a) != _nums(b)
 
 
+_NEGATION_RE = re.compile(
+    r"\b(?:not|no|never|none|neither|nor|without|cannot|can't|won't|don't|doesn't|didn't|"
+    r"isn't|aren't|wasn't|weren't|hasn't|haven't|hadn't|cancelled|canceled|stopped|"
+    r"revoked|declined|denied|rejected|disabled|removed)\b",
+    re.IGNORECASE,
+)
+
+
+def _negation_differs(a: str, b: str) -> bool:
+    """True when two texts disagree on negation/polarity tokens."""
+    return sorted(m.lower() for m in _NEGATION_RE.findall(a or "")) != sorted(
+        m.lower() for m in _NEGATION_RE.findall(b or "")
+    )
+
+
 # JSON schema for conflict classification structured output.
 CLASSIFICATION_SCHEMA = {
     "type": "object",
@@ -335,15 +350,19 @@ async def resolve_and_store(
             "similarity": round(best_similarity, 4),
         }
 
-    # Short-circuit obvious duplicates (exact normalized text or cosine >= 0.95
-    # with matching numbers) without paying an LLM classify_relationship call.
+    # Short-circuit obvious duplicates (exact normalized text, or cosine >= 0.95
+    # with matching numbers and negation polarity) without paying an LLM call.
     norm_new = " ".join(fact["fact_text"].strip().lower().split())
     norm_existing = " ".join(best_text.strip().lower().split())
-    if same_numbers and (norm_new == norm_existing or best_similarity >= 0.95):
+    exact_match = norm_new == norm_existing
+    high_sim_match = (
+        best_similarity >= 0.95 and same_numbers and not _negation_differs(norm_new, norm_existing)
+    )
+    if exact_match or high_sim_match:
         reason = (
             "exact normalized text match"
-            if norm_new == norm_existing
-            else "similarity >= 0.95 with matching numbers"
+            if exact_match
+            else "similarity >= 0.95 with matching numbers and polarity"
         )
         record_conflict_decision(
             tenant_id=tenant_id or DEFAULT_TENANT,

@@ -86,7 +86,7 @@ async def _call_chain(
             raise
         except Exception as exc:  # noqa: BLE001
             last_error = exc
-            logger.debug("workflow llm step model %s failed: %s", model, exc)
+            logger.warning("workflow llm step model %s failed: %s", model, exc)
     raise RuntimeError(f"all models failed for workflow step: {last_error}")
 
 
@@ -111,7 +111,7 @@ async def run_llm_step(
             "type": "json_schema",
             "json_schema": {
                 "name": f"workflow_{step.id}",
-                "strict": True,
+                "strict": False,
                 "schema": step.output_schema,
             },
         }

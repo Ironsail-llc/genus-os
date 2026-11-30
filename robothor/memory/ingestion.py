@@ -111,24 +111,41 @@ async def ingest_content(
             stored_fact_pairs.append((fact_id, fact))
             _set_source_channel(fact_id, source_channel, metadata)
 
-    # Persist joint entities/relations emitted during extraction without a second
-    # LLM pass; fall back to batch entity extraction only when none were emitted.
+    # Persist joint entities/relations directly for facts that emitted them, and
+    # run batch entity extraction only for stored facts that did not.
     entity_results: dict[str, Any] = {"entities_stored": 0, "relations_stored": 0}
     if stored_ids:
-        has_joint_graph = any(
-            f.get("entity_details") or f.get("relations") for _, f in stored_fact_pairs
-        )
+        with_joint = [
+            (fid, f)
+            for fid, f in stored_fact_pairs
+            if f.get("entity_details") or f.get("relations")
+        ]
+        without_joint_ids = [
+            fid
+            for fid, f in stored_fact_pairs
+            if not (f.get("entity_details") or f.get("relations"))
+        ]
         try:
-            if has_joint_graph:
-                entity_results = await store_joint_entities_and_relations(
-                    stored_fact_pairs, tenant_id=tenant_id
+            entities_stored = 0
+            relations_stored = 0
+            if with_joint:
+                joint_res = await store_joint_entities_and_relations(
+                    with_joint, tenant_id=tenant_id
                 )
-            else:
-                entity_results = await extract_entities_batch(stored_ids, tenant_id=tenant_id)
+                entities_stored += joint_res.get("entities_stored", 0)
+                relations_stored += joint_res.get("relations_stored", 0)
+            if without_joint_ids:
+                batch_res = await extract_entities_batch(without_joint_ids, tenant_id=tenant_id)
+                entities_stored += batch_res.get("entities_stored", 0)
+                relations_stored += batch_res.get("relations_stored", 0)
+            entity_results = {
+                "entities_stored": entities_stored,
+                "relations_stored": relations_stored,
+            }
             logger.info(
                 "Entity extraction: %d entities, %d relations",
-                entity_results.get("entities_stored", 0),
-                entity_results.get("relations_stored", 0),
+                entities_stored,
+                relations_stored,
             )
         except Exception as e:
             logger.warning("Entity extraction failed: %s", e)

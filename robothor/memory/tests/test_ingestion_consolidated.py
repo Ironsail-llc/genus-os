@@ -184,3 +184,81 @@ class TestDuplicateShortCircuit:
 
         mock_classify.assert_awaited_once()
         assert res["action"] == "superseded"
+
+    @pytest.mark.asyncio
+    async def test_mixed_batch_runs_joint_and_batch_fallback_without_dropping_facts(self) -> None:
+        extracted = [
+            {
+                "fact_text": "Alice leads the Nimbus platform at Acme Corp.",
+                "category": "project",
+                "entities": ["Alice", "Nimbus"],
+                "entity_details": [{"name": "Alice", "type": "person"}],
+                "relations": [],
+                "confidence": 0.95,
+            },
+            {
+                "fact_text": "Carol manages release engineering for Acme Corp.",
+                "category": "project",
+                "entities": ["Carol", "Acme Corp"],
+                "confidence": 0.9,
+            },
+        ]
+        mock_batch = AsyncMock(return_value={"entities_stored": 2, "relations_stored": 1})
+        mock_store_joint = AsyncMock(return_value={"entities_stored": 1, "relations_stored": 0})
+        ids = iter([101, 102])
+
+        with (
+            patch.object(
+                ingestion, "extract_facts", new_callable=AsyncMock, return_value=extracted
+            ),
+            patch.object(
+                ingestion,
+                "resolve_and_store",
+                side_effect=lambda **_kw: {"action": "stored", "new_id": next(ids)},
+            ),
+            patch.object(ingestion, "extract_entities_batch", mock_batch),
+            patch.object(ingestion, "store_joint_entities_and_relations", mock_store_joint),
+            patch.object(ingestion, "_set_source_channel"),
+            patch("robothor.memory.vault._vault_populate_enabled", return_value=False),
+        ):
+            res = await ingestion.ingest_content("Team update", "cli", "conversation")
+
+        assert [fid for fid, _ in mock_store_joint.await_args.args[0]] == [101]
+        assert mock_batch.await_args.args[0] == [102]
+        assert res["entities_stored"] == 3
+        assert res["relations_stored"] == 1
+
+    @pytest.mark.asyncio
+    async def test_high_cosine_with_negation_change_still_calls_classify_relationship(self) -> None:
+        existing = {
+            "id": 15,
+            "fact_text": "Alice approved the vendor contract.",
+            "category": "decision",
+            "similarity": 0.96,
+        }
+        mock_classify = AsyncMock(
+            return_value={"classification": "contradiction", "reasoning": "negated"}
+        )
+        with (
+            patch.object(
+                conflicts, "find_similar_facts", new_callable=AsyncMock, return_value=[existing]
+            ),
+            patch.object(conflicts, "classify_relationship", mock_classify),
+            patch.object(conflicts, "store_fact", new_callable=AsyncMock, return_value=105),
+            patch.object(conflicts, "supersede_with_validity", MagicMock()),
+            patch.object(conflicts, "record_conflict_decision"),
+            patch.object(conflicts, "is_operator_confirmed", return_value=False),
+        ):
+            res = await conflicts.resolve_and_store(
+                fact={
+                    "fact_text": "Alice has not approved the vendor contract.",
+                    "category": "project",
+                    "entities": ["Alice"],
+                    "confidence": 0.9,
+                },
+                source_content="...",
+                source_type="conversation",
+            )
+
+        mock_classify.assert_awaited_once()
+        assert res["action"] == "superseded"

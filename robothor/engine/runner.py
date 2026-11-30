@@ -930,11 +930,11 @@ class AgentRunner(
             "hit" if _prompt_cache.get(agent_config.id) else "miss",
         )
 
-        # ── [TOOLSET] Adapters, then this run's tools and prompt wrapping ──
+        # ── [TOOLSET] Adapters, then this run's tools and mode context ──
         # robothor/engine/toolset_prep.py. Adapter loading is non-fatal there
-        # (a dead MCP server costs its own tools, not the run), and plan mode
-        # sandwiches the prompt — constraints BEFORE the identity, reminder
-        # AFTER — so plan rules are not buried mid-SOUL.md.
+        # (a dead MCP server costs its own tools, not the run), and plan/deep
+        # plan rules travel in mode_context (ENGINE_CONTEXT_ROLE) so the static
+        # system prompt stays byte-identical for prefix caching.
         _prepared = await prepare_toolset(
             self.registry,
             agent_config,

@@ -179,7 +179,7 @@ models:
 ```
 
 Engine subsystems resolve models in order **explicit override → configured tier → caller fallback**:
-- **Planner, replanner, verifier (`v2.verification_model`), compaction (`model.compaction`), router simple preset, LiteLLM memory generation, and lightweight workflow `llm`/`classify` steps** default to `models.tiers.fast`.
+- **Planner, replanner, verifier (`v2.verification_model`), compaction (`model.compaction`), LiteLLM memory generation, and lightweight workflow `llm`/`classify` steps** default to `models.tiers.fast`. (`RouteConfig.model_tier` and `resolve_route_model()` expose an opt-in helper for callers that want tier-based routing on simple turns without changing default main-loop models.)
 - **Judge and buddy critic** resolve `models.tiers.reasoning` (or `models.tiers.standard`) before falling back to their built-in defaults.
 - **Prefix-cache preservation**: plan-mode, deep-plan, and execution-mode preambles are delivered in the `developer` (`ENGINE_CONTEXT_ROLE`) turn instead of mutating the static `system` message, and background review forks reuse the parent session's cached system prompt via `system_prompt_override`.
 

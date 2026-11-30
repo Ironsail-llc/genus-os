@@ -504,6 +504,30 @@ def _in_tool_exchange(messages: list[dict[str, Any]]) -> list[bool]:
 DEFAULT_PROTECT_FIRST_N = 3
 
 
+def _is_mode_context(msg: dict[str, Any]) -> bool:
+    """True for an ENGINE_CONTEXT_ROLE turn carrying plan or execution mode rules."""
+    from robothor.engine.prompts import (
+        DEEP_PLAN_PREAMBLE,
+        EXECUTION_MODE_PREAMBLE,
+        PLAN_MODE_PREAMBLE,
+    )
+    from robothor.engine.session import ENGINE_CONTEXT_ROLE
+
+    if msg.get("role") != ENGINE_CONTEXT_ROLE:
+        return False
+    content = msg.get("content")
+    if not isinstance(content, str):
+        return False
+    return any(
+        marker in content
+        for marker in (
+            PLAN_MODE_PREAMBLE[:40],
+            DEEP_PLAN_PREAMBLE[:40],
+            EXECUTION_MODE_PREAMBLE[:40],
+        )
+    )
+
+
 def _split_for_summary(
     messages: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -516,11 +540,12 @@ def _split_for_summary(
     """
     head_len = protected_prefix_len(messages)
     tail = messages[head_len:]
-    # Hoist the engine's pinned request into the protected head — but never out
-    # of a tool exchange. A pin that sits inside one stays where it is; it is
-    # already protected by its own exchange staying whole.
+    # Hoist the engine's pinned request and active mode directives into the
+    # protected head — but never out of a tool exchange.
     inside = _in_tool_exchange(tail)
-    hoisted = {i for i, m in enumerate(tail) if _is_pinned(m) and not inside[i]}
+    hoisted = {
+        i for i, m in enumerate(tail) if (_is_pinned(m) or _is_mode_context(m)) and not inside[i]
+    }
     active = [m for i, m in enumerate(tail) if i in hoisted]
     rest = [m for i, m in enumerate(tail) if i not in hoisted]
     return (
@@ -1423,7 +1448,9 @@ async def compact(
         summary = previous
         new_facts: list[CompactionFact] = []
         for chunk in _slice_chunks(old_messages):
-            summary, chunk_facts = await summarize_and_extract(summary, chunk, chain)
+            chunk_summary, chunk_facts = await summarize_and_extract(summary, chunk, chain)
+            if chunk_summary:
+                summary = chunk_summary
             new_facts.extend(chunk_facts)
         if not summary:
             raise RuntimeError("nothing in the slice to summarise")
