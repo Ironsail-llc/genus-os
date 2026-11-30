@@ -61,14 +61,15 @@ async def test_interactive_runs_are_not(trigger):
     assert verdict.blocked is False
 
 
-async def test_the_scan_sees_the_system_prompt_and_the_message():
-    """The injection is usually in recalled memory folded into the SYSTEM
-    prompt, not in the message."""
+async def test_the_scan_screens_untrusted_inputs_and_skips_static_system_prompt():
+    """Trusted static system instructions are excluded; untrusted message and
+    recalled memory are scanned."""
     with patch("robothor.engine.cron_safety.screen_cron_prompt", return_value="") as scan:
         await _screen(_session())
 
     scanned = scan.call_args.args[0]
-    assert "SOUL" in scanned and "do the thing" in scanned
+    assert "SOUL" not in scanned
+    assert "do the thing" in scanned
 
 
 # ── A clean run ───────────────────────────────────────────────────────

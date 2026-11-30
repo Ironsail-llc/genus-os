@@ -30,9 +30,12 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from robothor.engine.sanitize import sanitize_log as _sanitize
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -55,10 +58,20 @@ async def screen_run_prompt(
     *,
     agent_id: str,
     trigger_type: Any,
-    system_prompt: str,
+    system_prompt: str = "",
     message: str,
+    recalled_memory: str = "",
+    external_payloads: Sequence[str] = (),
 ) -> ScreenVerdict:
-    """Screen an unattended run's prompt. Never raises."""
+    """Screen untrusted inputs of an unattended run. Never raises.
+
+    Only untrusted inputs (``message`` — which carries the warmup/recalled
+    preamble and trigger payload — plus optional ``recalled_memory`` and
+    ``external_payloads``) are scanned. Trusted static ``system_prompt``
+    instructions (which include security rules mentioning injection phrases)
+    are intentionally excluded to avoid self-blocking false positives.
+    """
+    del system_prompt  # Trusted static platform/manifest prompt — not untrusted input.
     from robothor.engine.models import TriggerType
 
     unattended = (TriggerType.CRON, TriggerType.HOOK, TriggerType.WORKFLOW)
@@ -70,10 +83,11 @@ async def screen_run_prompt(
         screen_cron_prompt,
     )
 
+    untrusted_parts = [p for p in (recalled_memory, message, *external_payloads) if p]
+    payload = "\n".join(untrusted_parts)
+
     try:
-        finding = screen_cron_prompt(
-            f"{system_prompt}\n{message}", context=f"{trigger_type.value}:{agent_id}"
-        )
+        finding = screen_cron_prompt(payload, context=f"{trigger_type.value}:{agent_id}")
     except CronPromptInjectionBlockedError as exc:
         return await _block(session, exc)
 
