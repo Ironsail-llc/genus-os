@@ -53,6 +53,7 @@ raises a `critical` alert, which is how the stop of a scheduled run is heard.
 |---|---|---|
 | Fleet hourly cost cap (`hourly_cost_cap`) | `ROBOTHOR_HOURLY_COST_CAP_USD` (5.0; 0 turns the report off) | Scheduled runs are still admitted. The run carries a `budget_stop` step with mode `observe`, and a warning alert is raised (at most once an hour). |
 | Runaway-token hard cap (`runaway_token_cap`) | `ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS` (5,000,000) | The run stops before its next model call. It is recorded with `budget_exhausted`, the reason as its error message, an ERROR step and the `budget_stop` step (mode `enforce`), and the critical alert is raised. No wrap-up call is made. The person who asked gets a plain answer: the request grew too large; narrow it or split it. |
+| Runaway-cost circuit breaker (`runaway_cost_cap`) | `ROBOTHOR_RUNAWAY_COST_USD` (25.0; 0 turns it off) | Stops a single runaway run cleanly once its spend reaches the ceiling (honoring any larger per-agent `max_cost_usd` and skipping `continuous` agents without a cap). Records `budget_exhausted`, an ERROR step, a `budget_stop` step (mode `enforce`), and raises a critical alert. |
 | Runaway-token alert (`ROBOTHOR_RUNAWAY_ALERT_TOKENS`) | 500,000 | An alert, batched to one page an hour. The run continues. |
 
 The hourly cap's number is a threshold for the report: setting it, in the
@@ -93,6 +94,8 @@ or workflow run partway through.
 | Stop | Where | Setting (default) | Mid-run? | What you see | Kind | `budget_stop` |
 |---|---|---|---|---|---|---|
 | Runaway-token hard cap | `loop_guards.py` `_runaway` | See above | Yes, at 5,000,000 tokens | "I had to stop: this request grew too large…", `budget_exhausted`, the step and a critical alert | Budget (stop) | yes, `runaway_token_cap`, enforce |
+| Runaway-cost circuit breaker | `loop_guards.py` `_runaway_cost` | `ROBOTHOR_RUNAWAY_COST_USD` (25.0; 0 = off) | Yes, at $25 (or larger `max_cost_usd`) | "I had to stop: this run reached the emergency spend circuit-breaker…", `budget_exhausted`, the step and a critical alert | Control (safety) | yes, `runaway_cost_cap`, enforce |
+| Stuck-loop circuit breaker | `loop_guards.py` `_stuck_loop` | `ROBOTHOR_STUCK_LOOP_THRESHOLD` (5; 0 = off) | Yes, at 5 identical calls | "I had to stop: the same tool call repeated without making progress…", `budget_exhausted`, the step | Control (safety) | yes, `stuck_loop`, enforce |
 | Runaway-token soft alert | `loop_guards.py` `_runaway` | `ROBOTHOR_RUNAWAY_ALERT_TOKENS` (500,000) | No; alert only | Alert "Runaway-token alert" | Budget (alert) | no |
 | Per-agent cost cap | `runner.py` `_run_loop` hard-budget check | `v2.hard_budget` (false) and `v2.max_cost_usd` (0) | No; off unless the manifest sets both | A forced final summary, "Hard budget limit reached (explicit cost cap).", `budget_exhausted` | Budget (explicit) | yes, `hard_budget`, enforce |
 | Per-agent cost pre-flight | `runner.py` `_run_loop` | Same as the per-agent cost cap | No; off by default | Tools removed for the next call | Budget (explicit) | no |

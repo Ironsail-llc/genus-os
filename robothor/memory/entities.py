@@ -20,6 +20,7 @@ from psycopg2.extras import RealDictCursor
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
+from robothor.engine.json_utils import parse_llm_json
 from robothor.memory import generation
 
 logger = logging.getLogger(__name__)
@@ -141,7 +142,7 @@ Text: {text}"""
             format=ENTITY_EXTRACTION_SCHEMA,
         )
 
-        parsed = json.loads(raw.strip())
+        parsed = parse_llm_json(raw, expect=dict)
 
         entities = parsed.get("entities", [])
         if not isinstance(entities, list):
@@ -719,7 +720,7 @@ async def infer_relations(
                 format=RELATION_INFERENCE_SCHEMA,
             )
 
-            parsed = json.loads(raw.strip())
+            parsed = parse_llm_json(raw, expect=dict)
             relations = parsed.get("relations", [])
             if not isinstance(relations, list):
                 continue

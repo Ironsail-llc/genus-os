@@ -346,7 +346,7 @@ class RunLifecycleMixin:
                 {
                     "agent_id": action.agent_id or "main",
                     "message": action.message,
-                    "max_iterations": 5,
+                    "max_iterations": max(agent_config.sub_agent_max_iterations or 0, 10),
                 },
                 ctx=ToolContext(
                     agent_id=agent_config.id,

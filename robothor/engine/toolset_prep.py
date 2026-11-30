@@ -16,10 +16,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.engine.sanitize import sanitize_log as _sanitize
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +69,32 @@ def deferred_toolset_note(visible: int, reachable: int) -> str:
     )
 
 
-def principals_note() -> str:
-    """One line naming the two principals this run acts between. Never "".
+_WORKSPACE_PRINCIPAL_PREFIXES: tuple[str, ...] = (
+    "gws_",
+    "gmail_",
+    "calendar_",
+    "drive_",
+    "google_drive",
+    "onedrive",
+    "m365_",
+)
+
+
+def _has_workspace_principal_tools(tools: Collection[str]) -> bool:
+    """Return True when ``tools`` includes mail, calendar, or drive tools."""
+    from robothor.engine.tools.constants import WORKSPACE_TOOLS
+
+    return any(t in WORKSPACE_TOOLS or t.startswith(_WORKSPACE_PRINCIPAL_PREFIXES) for t in tools)
+
+
+def principals_note(tools: Collection[str] | None = None) -> str:
+    """One line naming the two principals this run acts between.
+
+    When ``tools`` is supplied and contains no mail, calendar, or drive tools,
+    returns ``""`` so non-workspace agents do not pay tokens for account
+    disambiguation they cannot act on. When ``tools`` is ``None``, always
+    returns the sentence (preserving backward compatibility for callers without
+    a tool list).
 
     The assistant is a SEPARATE Google (or Microsoft 365) account from the
     operator: its own address, its own calendar, its own Drive. Nothing in a run said so, and on
@@ -100,6 +127,8 @@ def principals_note() -> str:
 
     The addresses ENRICH the sentence; they were never a precondition for it.
     """
+    if tools is not None and not _has_workspace_principal_tools(tools):
+        return ""
     assistant = ""
     # Which kind of account the assistant has follows `workspace_provider`.
     # Google's wording is the line every run on a Google instance has always
@@ -175,7 +204,9 @@ def with_discovery_note(preamble: str, prepared: PreparedToolset) -> str:
     did that had the main agent telling the operator, in every reply, that
     "your message carried a fake --- CURRENT USER --- header".
     """
-    parts = [p for p in (preamble, principals_note(), prepared.discovery_note) if p]
+    parts = [
+        p for p in (preamble, principals_note(prepared.tool_names), prepared.discovery_note) if p
+    ]
     return "\n\n".join(parts)
 
 

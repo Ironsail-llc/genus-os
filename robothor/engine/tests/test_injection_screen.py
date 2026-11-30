@@ -62,8 +62,8 @@ async def test_interactive_runs_are_not(trigger):
 
 
 async def test_the_scan_sees_the_system_prompt_and_the_message():
-    """The injection is usually in recalled memory folded into the SYSTEM
-    prompt, not in the message."""
+    """Agent-writable parts of system_prompt (skills, bootstrap files) and
+    the message are both scanned; only the static platform header is stripped."""
     with patch("robothor.engine.cron_safety.screen_cron_prompt", return_value="") as scan:
         await _screen(_session())
 

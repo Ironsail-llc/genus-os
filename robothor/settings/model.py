@@ -610,6 +610,25 @@ class ProviderSettings(SettingsGroup):
         "somewhere to land when the cloud providers are down. Manifest "
         "validation checks each chain ends here.",
     )
+    anthropic_cache_ttl: str = declare(
+        "",
+        "ROBOTHOR_ANTHROPIC_CACHE_TTL",
+        "Optional TTL for Anthropic prompt-cache breakpoints ('1h' for extended "
+        "1-hour ephemeral cache; leave empty for the default 5-minute TTL).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    runaway_cost_usd: float = declare(
+        25.0,
+        "ROBOTHOR_RUNAWAY_COST_USD",
+        "Emergency per-run USD spend circuit-breaker. Stops a single runaway "
+        "run cleanly with a critical alert once its cost reaches this ceiling "
+        "(0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
     hourly_cost_cap_usd: float = declare(
         5.0,
         "ROBOTHOR_HOURLY_COST_CAP_USD",
@@ -840,6 +859,15 @@ class EngineSettings(SettingsGroup):
         "auth guard refuses the insecure dev mode on any other address.",
     )
     port: int = declare(18800, "ROBOTHOR_ENGINE_PORT", "Engine HTTP port.")
+    stuck_loop_threshold: int = declare(
+        5,
+        "ROBOTHOR_STUCK_LOOP_THRESHOLD",
+        "Consecutive identical (tool, arguments, result) calls with zero state "
+        "progress before the stuck-loop circuit-breaker stops the run (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
     event_consumer_group: str = declare(
         "engine",
         "GENUS_EVENT_CONSUMER_GROUP",

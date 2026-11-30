@@ -105,7 +105,9 @@ class TestLegacyCatalogRip3Disabled:
                 ],
             )
         }
-        with patch.dict(os.environ, {}, clear=True):  # rip 3 off
+        with patch.dict(
+            os.environ, {"ROBOTHOR_RIP_3_ENABLED": "0"}, clear=True
+        ):  # rip 3 explicitly off
             out = build_skill_catalog(skills)
         # Legacy format: bold name + signature in parens.
         assert "**code-review**" in out

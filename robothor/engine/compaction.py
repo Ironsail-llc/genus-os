@@ -25,6 +25,7 @@ from typing import Any
 # resolve the provider key from the environment, which on 2026-08-27 meant
 # this path kept hammering a credential the pool had already retired and
 # could not rotate to a spare. No-op for unpooled providers.
+from robothor.engine.json_utils import parse_llm_json
 from robothor.engine.llm_attempts import (
     REASONING_ONLY_NUDGE,
     describe_completion,
@@ -404,7 +405,7 @@ async def extract_facts(
         if not raw:
             return []
 
-        parsed = json.loads(raw)
+        parsed = parse_llm_json(raw, expect=dict)
         raw_facts = parsed.get("facts", [])
 
         seen: set[str] = set()
@@ -1113,8 +1114,9 @@ async def _summary_chain(
         except Exception as e:  # noqa: BLE001 — no chain is reported by the caller
             logger.warning("Compaction: fleet chain unreadable (%s)", sanitize_log(str(e)))
             chain = []
-    usable = [m for m in chain if m not in (broken_models or set())] or chain
-    if preferred_model and preferred_model in usable:
+    broken = broken_models or set()
+    usable = [m for m in chain if m not in broken] or chain
+    if preferred_model and preferred_model not in broken:
         usable = [preferred_model, *(m for m in usable if m != preferred_model)]
     return usable
 

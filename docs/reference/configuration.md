@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-518 settings in 18 groups.
+521 settings in 18 groups.
 
 ## autonomy
 
@@ -241,6 +241,7 @@ Cloud model routing, budgets and the failure controls around them.
 | Variable | Type | Default | Restart | Secret | Since | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `OPENROUTER_API_BASE` | str | _(empty)_ | no | no | unreleased | OpenAI-compatible endpoint every `openrouter/*` model is dialled at, instead of https://openrouter.ai/api/v1. Point it at a corporate gateway, a recording proxy, or the acceptance gate's mock server. Declared here so the knob is documented and inventoried, but litellm reads the ENVIRONMENT VARIABLE itself -- setting this key in config.yaml alone changes nothing. |
+| `ROBOTHOR_ANTHROPIC_CACHE_TTL` | str | _(empty)_ | no | no | unreleased | Optional TTL for Anthropic prompt-cache breakpoints ('1h' for extended 1-hour ephemeral cache; leave empty for the default 5-minute TTL). |
 | `ROBOTHOR_COMPACTION_MIN_GAP_ITERATIONS` | int | `3` | no | no | unreleased | The fewest agent-loop iterations between two compactions of one run. A context that grows by one tool result must not be summarised again on the next iteration; the hard context ceiling is still enforced every iteration. |
 | `ROBOTHOR_COMPACTION_PROTECT_FIRST_N` | int | `3` | no | no | unreleased | How many messages at the head of a conversation compaction may never summarise away. The statement of the task lives there, and a run that loses it invents the shape of its own output. |
 | `ROBOTHOR_COMPACTION_TRIGGER_TOKENS` | int | `80000` | no | no | legacy | Absolute prompt-token budget above which a run compacts its context. |
@@ -260,6 +261,7 @@ Cloud model routing, budgets and the failure controls around them.
 | `ROBOTHOR_RLM_MAX_TIMEOUT` | int | `240` | `robothor-engine` | no | legacy | Wall-clock seconds a single recursive language model call may take. |
 | `ROBOTHOR_RLM_ROOT_MODEL` | str | `openrouter/anthropic/claude-sonnet-4.6` | `robothor-engine` | no | legacy | Model the recursive language model tool runs its root call on. |
 | `ROBOTHOR_RLM_SUB_MODEL` | str | `openrouter/anthropic/claude-haiku-4.5` | `robothor-engine` | no | legacy | Model the recursive language model tool runs child calls on. |
+| `ROBOTHOR_RUNAWAY_COST_USD` | float | `25.0` | no | no | unreleased | Emergency per-run USD spend circuit-breaker. Stops a single runaway run cleanly with a critical alert once its cost reaches this ceiling (0 disables). |
 | `ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS` | int | `5000000` | `robothor-engine` | no | legacy | Per-run token count (input plus output) at which the runaway guard stops the run: a budget_stop step (mode enforce), budget_exhausted, a critical page, and a plain answer telling the person to narrow or split the request. The engine takes the number from the environment variable. |
 | `ROBOTHOR_VISION_BATCH_CONCURRENCY` | int | `4` | no | no | unreleased | Ceiling on the vision calls `analyze_image` keeps in flight at once. An agent may ask for fewer and never for more, so an operator on a single-GPU box can hold it at 1 or 2 without an agent overruling them. Four is what one local VLM serves without queueing into its own timeout; a remote backend takes more, up to the platform's own 16. |
 | `ROBOTHOR_VISION_BATCH_DEADLINE` | float | `600.0` | no | no | unreleased | Seconds one whole `analyze_image` call gets. Images not reached by then come back as errors rather than answers. Without it a backend that hangs for EVERY image would hold a single tool call open for the per-image timeout times 200 divided by the concurrency. |
@@ -342,6 +344,7 @@ The agent execution layer: bind address, concurrency, pacing, sandbox.
 | `ROBOTHOR_SANDBOX_NETWORK` | str | `none` | `robothor-engine` | no | legacy | Container network for sandboxed exec. 'none' is the default; only 'bridge' gives sandboxed commands network access. |
 | `ROBOTHOR_SANDBOX_START_RETRIES` | int | `1` | `robothor-engine` | no | legacy | Retries when the sandbox container fails to start. |
 | `ROBOTHOR_SANDBOX_START_RETRY_SECONDS` | int | `3` | `robothor-engine` | no | legacy | Seconds between sandbox container start retries. |
+| `ROBOTHOR_STUCK_LOOP_THRESHOLD` | int | `5` | no | no | unreleased | Consecutive identical (tool, arguments, result) calls with zero state progress before the stuck-loop circuit-breaker stops the run (0 disables). |
 | `ROBOTHOR_TIMEZONE` | str | `America/New_York` | `robothor-engine` | no | legacy | IANA timezone schedules and human-facing timestamps are rendered in. |
 | `ROBOTHOR_TRAJECTORY_SAMPLE` | float | `0.0` | no | no | legacy | Fraction of runs (0.0-1.0) whose full trajectory is recorded for later analysis. Clamped into range. |
 | `ROBOTHOR_WEBHOOKS_CONFIG` | str | _(empty)_ | `robothor-engine` | no | unreleased | Where the webhook ingress reads its channels: a YAML file (its sibling <stem>.d/ drop-ins are merged after it), or a directory holding webhooks.yaml and webhooks.d/. Read by the engine and by the standalone receiver (python -m robothor.engine.hooks_server). Empty means <workspace>/docs/webhooks.yaml. |
