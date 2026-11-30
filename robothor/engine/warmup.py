@@ -154,6 +154,17 @@ def _collect_context_hooks() -> str:
     return "--- SITUATIONAL CONTEXT ---\n" + "\n".join(results)
 
 
+def sender_name_for(trigger_detail: str | None, operator_name: str | None) -> str:
+    """The name an interactive warm-up addresses.
+
+    The sender in the trigger detail (``chat:123|sender:Name``), else the
+    operator's configured name for the primary chat, else nothing.
+    """
+    if trigger_detail and "|sender:" in trigger_detail:
+        return trigger_detail.split("|sender:", 1)[1]
+    return operator_name or ""
+
+
 def wants_cron_warmup(config: AgentConfig) -> bool:
     """Whether a scheduled run of this agent should build a warmth preamble.
 

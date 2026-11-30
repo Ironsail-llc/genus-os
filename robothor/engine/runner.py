@@ -779,19 +779,14 @@ class AgentRunner(
         elif warmup_kind == "interactive":
             from robothor.engine.warmup import (
                 build_interactive_preamble,
+                sender_name_for,
                 set_warmup_kind,
             )
 
             _extra_blocks = agent_config.warmup_memory_blocks or []
             _tenant = resolved_tenant
 
-            # Extract sender name from trigger_detail (format: "chat:123|sender:Name")
-            # Falls back to operator_name from config for the primary chat.
-            _sender = ""
-            if trigger_detail and "|sender:" in trigger_detail:
-                _sender = trigger_detail.split("|sender:", 1)[1]
-            elif self.config.operator_name:
-                _sender = self.config.operator_name
+            _sender = sender_name_for(trigger_detail, self.config.operator_name)
 
             _private_reader = private_reader_for_run(  # the only private reader
                 trigger_type, trigger_detail, effective_user_id, effective_identity
