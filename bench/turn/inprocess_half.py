@@ -16,6 +16,7 @@ Two things are observed from outside the runner, without changing it:
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -87,6 +88,7 @@ def _step_dicts(run: Any) -> list[dict[str, Any]]:
 async def _run(
     *,
     runs: int,
+    warmup: int,
     agent: str,
     message: str,
     model: str,
@@ -119,6 +121,13 @@ async def _run(
     meta: list[dict[str, Any]] = []
     try:
         for i in range(runs):
+            if i == warmup:
+                # A full collection pauses the whole process (over 100 ms on
+                # a CI runner) and comes round every few dozen turns. Which
+                # turn it lands in depends on the heap, not on the turn, and
+                # with 20 samples one such turn moves p95. Collecting here
+                # puts the next one beyond a default-length measured window.
+                gc.collect()
             llm.calls.clear()
             setup.values.clear()
             before = counter.snapshot()
@@ -185,6 +194,7 @@ async def _run(
 def run_inprocess(
     *,
     runs: int,
+    warmup: int,
     agent: str,
     message: str,
     model: str,
@@ -195,6 +205,7 @@ def run_inprocess(
     return asyncio.run(
         _run(
             runs=runs,
+            warmup=warmup,
             agent=agent,
             message=message,
             model=model,
