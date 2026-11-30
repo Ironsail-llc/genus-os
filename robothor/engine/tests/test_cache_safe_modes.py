@@ -37,6 +37,7 @@ class TestCacheSafeModeTransitions:
             system_prompt=identity,
             readonly_mode=True,
             deep_plan=False,
+            agent_id="worker",
         )
         deep = await prepare_toolset(
             registry=reg,
@@ -44,6 +45,7 @@ class TestCacheSafeModeTransitions:
             system_prompt=identity,
             readonly_mode=True,
             deep_plan=True,
+            agent_id="worker",
         )
 
         # System prompt stays byte-identical across modes for prefix caching
@@ -71,8 +73,9 @@ class TestCacheSafeModeTransitions:
             tools_provided=["read_file"],
             engine_context=combined,
         )
-        # System message is unpolluted; mode directive lives in ENGINE_CONTEXT_ROLE
-        assert session.messages[0]["content"] == "STATIC IDENTITY PROMPT"
+        # System message is unpolluted by execution-mode preamble; mode directive lives in ENGINE_CONTEXT_ROLE
+        assert session.messages[0]["content"].startswith("STATIC IDENTITY PROMPT")
+        assert EXECUTION_MODE_PREAMBLE.strip() not in session.messages[0]["content"]
         assert session._cached_system_prompt == "STATIC IDENTITY PROMPT"
         dev_msgs = [m for m in session.messages if m["role"] == ENGINE_CONTEXT_ROLE]
         assert len(dev_msgs) == 1

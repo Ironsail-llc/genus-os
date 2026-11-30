@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import yaml
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 from robothor.engine import buddy_critic, config, judge, router
 from robothor.engine.manifest_schema import validate as validate_manifest
@@ -85,7 +88,10 @@ class TestSubsystemTierWiring:
         cfg = AgentConfig(id="worker", name="Worker")
         models = ["openai/gpt-5", "anthropic/claude-sonnet-4-6"]
 
-        assert resolve_planning_model(cfg, models, manifest_dir=tmp_path) == "vertex_ai/gemini-2.5-flash"
+        assert (
+            resolve_planning_model(cfg, models, manifest_dir=tmp_path)
+            == "vertex_ai/gemini-2.5-flash"
+        )
         assert cfg.planning_model == ""  # must not break explicit-opt-in detection
 
         assert (
@@ -102,7 +108,9 @@ class TestSubsystemTierWiring:
             verification_model="anthropic/claude-sonnet-4-6",
             model_compaction="openai/gpt-4o-mini",
         )
-        assert resolve_planning_model(cfg_override, models, manifest_dir=tmp_path) == "openai/o3-mini"
+        assert (
+            resolve_planning_model(cfg_override, models, manifest_dir=tmp_path) == "openai/o3-mini"
+        )
         assert (
             resolve_verification_model(cfg_override, models, manifest_dir=tmp_path)
             == "anthropic/claude-sonnet-4-6"
@@ -113,6 +121,12 @@ class TestSubsystemTierWiring:
         manifest = {
             "id": "demo",
             "name": "Demo",
+            "description": "Demo agent",
+            "version": "1.0.0",
+            "department": "operations",
+            "model": {"primary": "openai/gpt-5"},
+            "schedule": {"cron": ""},
+            "delivery": {"mode": "none"},
             "models": {
                 "tiers": {
                     "fast": "vertex_ai/gemini-2.5-flash",
@@ -151,13 +165,13 @@ class TestSubsystemTierWiring:
 
     def test_router_simple_preset_maps_to_fast_tier(self, tmp_path: Path) -> None:
         _write_defaults(tmp_path, {"models": {"tiers": {"fast": "vertex_ai/gemini-2.5-flash"}}})
-        simple = router.get_route_config("simple")
+        simple = router.get_route_config("Hi", tool_count=2, manual_override="simple")
         assert simple.model_tier == "fast"
         assert (
             router.resolve_route_model(simple, ["openai/gpt-5"], manifest_dir=tmp_path)
             == "vertex_ai/gemini-2.5-flash"
         )
-        complex_route = router.get_route_config("complex")
+        complex_route = router.get_route_config("Design", tool_count=10, manual_override="complex")
         assert (
             router.resolve_route_model(complex_route, ["openai/gpt-5"], manifest_dir=tmp_path)
             == "openai/gpt-5"

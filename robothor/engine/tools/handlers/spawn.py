@@ -354,18 +354,21 @@ async def _handle_spawn_agent(
         sem = _get_spawn_semaphore()
         async with sem:
             with watch:
-                run = await runner.execute(
-                    agent_id=child_agent_id,
-                    message=message,
-                    trigger_type=TriggerType.SUB_AGENT,
-                    trigger_detail=f"spawned_by:{agent_id}",
-                    correlation_id=spawn_ctx.correlation_id,
-                    agent_config=child_config,
-                    spawn_context=child_spawn_ctx,
-                    user_id=ctx.user_id if ctx else "",
-                    user_role=ctx.user_role if ctx else "",
-                    tenant_id=ctx.tenant_id if ctx else "",
-                )
+                exec_kwargs: dict[str, Any] = {
+                    "agent_id": child_agent_id,
+                    "message": message,
+                    "trigger_type": TriggerType.SUB_AGENT,
+                    "trigger_detail": f"spawned_by:{agent_id}",
+                    "correlation_id": spawn_ctx.correlation_id,
+                    "agent_config": child_config,
+                    "spawn_context": child_spawn_ctx,
+                    "user_id": ctx.user_id if ctx else "",
+                    "user_role": ctx.user_role if ctx else "",
+                    "tenant_id": ctx.tenant_id if ctx else "",
+                }
+                if args.get("system_prompt_override") is not None:
+                    exec_kwargs["system_prompt_override"] = args["system_prompt_override"]
+                run = await runner.execute(**exec_kwargs)
     except (asyncio.CancelledError, TimeoutError):
         # Synchronous on purpose: no suspension point means nothing can
         # interrupt the write. And it re-raises — absorbing the cancel would

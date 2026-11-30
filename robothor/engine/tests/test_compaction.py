@@ -219,32 +219,27 @@ class TestCompact:
         """The slice is summarised and its facts are kept as retained context."""
         messages = _make_large_conversation(n_pairs=60)
 
-        facts_json = json.dumps(
-            {"facts": [{"category": "decision", "text": "Chose PostgreSQL", "priority": 5}]}
+        combined_json = json.dumps(
+            {
+                "summary": "Segment summary text. The agent read the inputs, recorded the key numbers and file paths, and has the remaining steps still to do.",
+                "facts": [{"category": "decision", "text": "Chose PostgreSQL", "priority": 5}],
+            }
         )
-        mock_fact_resp = MagicMock()
-        mock_fact_resp.choices = [MagicMock()]
-        mock_fact_resp.choices[0].message.content = facts_json
-
-        mock_summary_resp = MagicMock()
-        mock_summary_resp.choices = [MagicMock()]
-        mock_summary_resp.choices[
-            0
-        ].message.content = "Segment summary text. The agent read the inputs, recorded the key numbers and file paths, and has the remaining steps still to do."
+        mock_combined_resp = MagicMock()
+        mock_combined_resp.choices = [MagicMock()]
+        mock_combined_resp.choices[0].message.content = combined_json
 
         call_count = 0
 
         async def mock_acompletion(**kwargs):
             nonlocal call_count
             call_count += 1
-            # First call is fact extraction (has response_format)
-            if "response_format" in kwargs:
-                return mock_fact_resp
-            return mock_summary_resp
+            return mock_combined_resp
 
         with patch("litellm.acompletion", new_callable=AsyncMock, side_effect=mock_acompletion):
             result = await compact(messages, models=[MODEL], threshold=100, drain_to=50_000)
 
+        assert call_count >= 1
         assert result.passes_used == 3
         assert len(result.facts_extracted) == 1
         assert result.facts_extracted[0].text == "Chose PostgreSQL"

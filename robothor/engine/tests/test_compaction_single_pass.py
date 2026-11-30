@@ -32,7 +32,11 @@ class TestSinglePassCompaction:
         payload = {
             "summary": "Alice reviewed the database schema and picked PostgreSQL with pgvector for vector recall.",
             "facts": [
-                {"category": "decision", "text": "Selected PostgreSQL with pgvector", "priority": 5},
+                {
+                    "category": "decision",
+                    "text": "Selected PostgreSQL with pgvector",
+                    "priority": 5,
+                },
                 {"category": "file_path", "text": "Edited robothor/memory/facts.py", "priority": 4},
             ],
         }
@@ -56,7 +60,7 @@ class TestSinglePassCompaction:
                     "role": "user" if i % 2 == 0 else "assistant",
                     "content": f"Turn {i}: " + ("detailed work on Acme migration " * 12),
                 }
-                for i in range(14)
+                for i in range(28)
             ],
         ]
         combined_payload = json.dumps(
@@ -72,7 +76,7 @@ class TestSinglePassCompaction:
         )
         mock_acomp = AsyncMock(return_value=_make_response(combined_payload))
         with patch("robothor.engine.compaction.pooled_acompletion", mock_acomp):
-            res = await compact(messages, models=[MODEL], threshold=100, drain_to=50_000)
+            res = await compact(messages, models=[MODEL], threshold=100, drain_to=100)
 
         # Single LLM call instead of 2 (update_summary + extract_facts)
         assert mock_acomp.await_count == 1

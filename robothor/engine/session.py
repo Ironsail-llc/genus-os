@@ -473,6 +473,7 @@ class AgentSession:
 
         session_registry.announce(self)
         self.run.system_prompt_chars = len(system_prompt)
+        self._cached_system_prompt = system_prompt
         # Counts what the turn puts on the wire for the model, engine context
         # included — the same total the old prepend produced.
         self.run.user_prompt_chars = len(user_message) + len(engine_context or "")

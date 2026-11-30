@@ -419,15 +419,19 @@ async def spawn_background_review(
 
     provenance_token = set_current_write_origin(BACKGROUND_REVIEW)
     try:
+        spawn_payload: dict[str, object] = {
+            "agent_id": reviewer_agent_id,
+            "message": message,
+            "mode": "background_review",
+            # Cap iterations conservatively — review is a single
+            # focused pass, not a wide search.
+            "max_iterations": 16,
+        }
+        cached_prompt = getattr(session, "_cached_system_prompt", None)
+        if cached_prompt:
+            spawn_payload["system_prompt_override"] = cached_prompt
         result = await _handle_spawn_agent(
-            {
-                "agent_id": reviewer_agent_id,
-                "message": message,
-                "mode": "background_review",
-                # Cap iterations conservatively — review is a single
-                # focused pass, not a wide search.
-                "max_iterations": 16,
-            },
+            spawn_payload,
             agent_id=session.run.agent_id,
         )
     except Exception as exc:  # noqa: BLE001 — background, never propagate

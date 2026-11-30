@@ -69,7 +69,9 @@ class TestJointFactEntityExtraction:
             return {"action": "stored", "new_id": 11}
 
         with (
-            patch.object(ingestion, "extract_facts", new_callable=AsyncMock, return_value=extracted),
+            patch.object(
+                ingestion, "extract_facts", new_callable=AsyncMock, return_value=extracted
+            ),
             patch.object(ingestion, "resolve_and_store", side_effect=fake_resolve),
             patch.object(ingestion, "extract_entities_batch", mock_batch),
             patch.object(ingestion, "store_joint_entities_and_relations", mock_store_joint),
@@ -98,7 +100,9 @@ class TestDuplicateShortCircuit:
         }
         mock_classify = AsyncMock()
         with (
-            patch.object(conflicts, "find_similar_facts", new_callable=AsyncMock, return_value=[existing]),
+            patch.object(
+                conflicts, "find_similar_facts", new_callable=AsyncMock, return_value=[existing]
+            ),
             patch.object(conflicts, "classify_relationship", mock_classify),
             patch.object(conflicts, "record_conflict_decision"),
         ):
@@ -126,7 +130,9 @@ class TestDuplicateShortCircuit:
         }
         mock_classify = AsyncMock()
         with (
-            patch.object(conflicts, "find_similar_facts", new_callable=AsyncMock, return_value=[existing]),
+            patch.object(
+                conflicts, "find_similar_facts", new_callable=AsyncMock, return_value=[existing]
+            ),
             patch.object(conflicts, "classify_relationship", mock_classify),
             patch.object(conflicts, "record_conflict_decision"),
         ):
@@ -156,7 +162,9 @@ class TestDuplicateShortCircuit:
             return_value={"classification": "update", "reasoning": "budget changed"}
         )
         with (
-            patch.object(conflicts, "find_similar_facts", new_callable=AsyncMock, return_value=[existing]),
+            patch.object(
+                conflicts, "find_similar_facts", new_callable=AsyncMock, return_value=[existing]
+            ),
             patch.object(conflicts, "classify_relationship", mock_classify),
             patch.object(conflicts, "store_fact", new_callable=AsyncMock, return_value=99),
             patch.object(conflicts, "supersede_with_validity", MagicMock()),

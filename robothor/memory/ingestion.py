@@ -17,7 +17,7 @@ from typing import Any
 from robothor.db.connection import get_connection
 from robothor.engine.sanitize import sanitize_log
 from robothor.memory.conflicts import resolve_and_store
-from robothor.memory.entities import extract_entities_batch
+from robothor.memory.entities import extract_entities_batch, store_joint_entities_and_relations
 from robothor.memory.facts import extract_facts, store_fact
 
 logger = logging.getLogger(__name__)
@@ -75,7 +75,8 @@ async def ingest_content(
     facts = await extract_facts(content)
     logger.info("Extracted %d facts", len(facts))
 
-    stored_ids = []
+    stored_ids: list[int] = []
+    stored_fact_pairs: list[tuple[int, dict[str, Any]]] = []
     skipped = 0
     kept_confirmed = 0
 
@@ -97,6 +98,7 @@ async def ingest_content(
                 logger.info("Kept operator-confirmed fact %s", result.get("existing_id"))
             elif result.get("new_id"):
                 stored_ids.append(result["new_id"])
+                stored_fact_pairs.append((result["new_id"], fact))
                 _set_source_channel(result["new_id"], source_channel, metadata)
                 logger.info("Stored fact %d: %s", result["new_id"], fact["fact_text"][:80])
             else:
@@ -106,13 +108,23 @@ async def ingest_content(
             logger.warning("Conflict resolution failed (%s), storing directly", e)
             fact_id = await store_fact(fact, content, content_type, metadata, tenant_id=tenant_id)
             stored_ids.append(fact_id)
+            stored_fact_pairs.append((fact_id, fact))
             _set_source_channel(fact_id, source_channel, metadata)
 
-    # Run batch entity extraction on all stored facts
+    # Persist joint entities/relations emitted during extraction without a second
+    # LLM pass; fall back to batch entity extraction only when none were emitted.
     entity_results: dict[str, Any] = {"entities_stored": 0, "relations_stored": 0}
     if stored_ids:
+        has_joint_graph = any(
+            f.get("entity_details") or f.get("relations") for _, f in stored_fact_pairs
+        )
         try:
-            entity_results = await extract_entities_batch(stored_ids, tenant_id=tenant_id)
+            if has_joint_graph:
+                entity_results = await store_joint_entities_and_relations(
+                    stored_fact_pairs, tenant_id=tenant_id
+                )
+            else:
+                entity_results = await extract_entities_batch(stored_ids, tenant_id=tenant_id)
             logger.info(
                 "Entity extraction: %d entities, %d relations",
                 entity_results.get("entities_stored", 0),

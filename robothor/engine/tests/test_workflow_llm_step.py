@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from robothor.engine.config import EngineConfig
 from robothor.engine.models import WorkflowStepStatus, WorkflowStepType
 from robothor.engine.workflow import WorkflowEngine, parse_workflow
 
@@ -82,16 +83,17 @@ class TestWorkflowLLMStepExecution:
                         "type": "condition",
                         "input": "{{ steps.classify_msg.output_text }}",
                         "branches": [
-                            {"when": "urgent", "goto": "fast_path"},
+                            {"when": "value == 'urgent'", "goto": "fast_path"},
                             {"otherwise": True, "goto": "normal_path"},
                         ],
                     },
-                    {"id": "fast_path", "type": "noop"},
-                    {"id": "normal_path", "type": "noop"},
+                    {"id": "fast_path", "type": "noop", "next": "done"},
+                    {"id": "normal_path", "type": "noop", "next": "done"},
+                    {"id": "done", "type": "noop"},
                 ],
             }
         )
-        engine = WorkflowEngine(runner=AsyncMock())
+        engine = WorkflowEngine(config=EngineConfig(), runner=AsyncMock())
         engine._workflows[wf.id] = wf
 
         mock_pool = AsyncMock(
@@ -111,7 +113,9 @@ class TestWorkflowLLMStepExecution:
             patch.object(engine, "_persist_step_start"),
             patch.object(engine, "_persist_step"),
         ):
-            run = await engine.execute(wf.id, trigger_type="manual", context={"text": "Site down!"})
+            run = await engine.execute(
+                wf.id, trigger_type="manual", initial_context={"trigger": {"text": "Site down!"}}
+            )
 
         # Zero agent invocations!
         engine.runner.execute.assert_not_awaited()
@@ -142,7 +146,7 @@ class TestWorkflowLLMStepExecution:
                 ],
             }
         )
-        engine = WorkflowEngine(runner=AsyncMock())
+        engine = WorkflowEngine(config=EngineConfig(), runner=AsyncMock())
         engine._workflows[wf.id] = wf
 
         mock_pool = AsyncMock(return_value=_fake_llm_resp('{"name": "Alice"}'))
@@ -158,7 +162,9 @@ class TestWorkflowLLMStepExecution:
             patch.object(engine, "_persist_step_start"),
             patch.object(engine, "_persist_step"),
         ):
-            run = await engine.execute(wf.id, trigger_type="manual", context={"text": "Hi Alice"})
+            run = await engine.execute(
+                wf.id, trigger_type="manual", initial_context={"trigger": {"text": "Hi Alice"}}
+            )
 
         assert run.context["steps"]["extract"]["status"] == WorkflowStepStatus.COMPLETED.value
         assert run.context["steps"]["extract"]["tool_output"] == {"name": "Alice"}

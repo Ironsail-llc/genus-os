@@ -302,21 +302,18 @@ async def resolve_and_store(
         return {"action": "stored", "new_id": fact_id}
 
     best_match = similar[0]
+    best_similarity = float(best_match.get("similarity") or 0)
+    best_text = best_match.get("fact_text") or ""
+    same_numbers = not numbers_differ(fact["fact_text"], best_text)
 
     # WS-3 reinforce-not-fork: a near-identical, same-category match is the same
     # event re-reported, not a new one. Reinforce it and skip the LLM classify
     # (which is biased to "new") so re-ingested briefings stop minting copies.
     if (
         _write_dedup_enabled()
-        and float(best_match.get("similarity") or 0) >= _REINFORCE_THRESHOLD
+        and best_similarity >= _REINFORCE_THRESHOLD
         and (best_match.get("category") or "") == (fact.get("category") or "")
-        # A number change is not a re-report, it IS the update. "$100 -> $150"
-        # scores 0.9882 cosine, sails over the threshold, and reverses the
-        # fact's meaning. Without this guard the update was discarded and the
-        # STALE value had its importance bumped, so the wrong number surfaced
-        # more often over time. Falls through to the LLM classifier, which
-        # correctly returns "update" and supersedes.
-        and not numbers_differ(fact["fact_text"], best_match.get("fact_text") or "")
+        and same_numbers
     ):
         _reinforce_fact(best_match["id"], tenant_id=tenant_id)
         # Recorded too: an error rate needs the cases where nothing was
@@ -328,14 +325,42 @@ async def resolve_and_store(
             new_fact_id=None,
             existing_fact_id=best_match["id"],
             reasoning="similarity >= reinforce threshold, same category",
-            similarity=float(best_match.get("similarity") or 0),
+            similarity=best_similarity,
             new_fact_text=fact["fact_text"],
-            existing_fact_text=best_match["fact_text"],
+            existing_fact_text=best_text,
         )
         return {
             "action": "reinforced",
             "existing_id": best_match["id"],
-            "similarity": round(float(best_match.get("similarity") or 0), 4),
+            "similarity": round(best_similarity, 4),
+        }
+
+    # Short-circuit obvious duplicates (exact normalized text or cosine >= 0.95
+    # with matching numbers) without paying an LLM classify_relationship call.
+    norm_new = " ".join(fact["fact_text"].strip().lower().split())
+    norm_existing = " ".join(best_text.strip().lower().split())
+    if same_numbers and (norm_new == norm_existing or best_similarity >= 0.95):
+        reason = (
+            "exact normalized text match"
+            if norm_new == norm_existing
+            else "similarity >= 0.95 with matching numbers"
+        )
+        record_conflict_decision(
+            tenant_id=tenant_id or DEFAULT_TENANT,
+            classification="duplicate",
+            action="skipped",
+            new_fact_id=None,
+            existing_fact_id=best_match["id"],
+            reasoning=reason,
+            similarity=best_similarity or None,
+            new_fact_text=fact["fact_text"],
+            existing_fact_text=best_text,
+        )
+        return {
+            "action": "skipped",
+            "existing_id": best_match["id"],
+            "classification": "duplicate",
+            "reasoning": reason,
         }
 
     # The same extraction, already overruled by this confirmed fact on an

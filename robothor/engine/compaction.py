@@ -1121,6 +1121,81 @@ async def _summary_chain(
     return usable
 
 
+COMBINED_COMPACTION_PROMPT = (
+    "You maintain the running summary AND key retained facts of a long agent run. "
+    "Update the previous summary with the new conversation slice (keep decisions, "
+    "findings, numbers, file paths, and unfinished work; drop superseded items; "
+    "at most 300 words) AND extract durable facts from the slice. "
+    'Respond with a single JSON object: {"summary": "<updated summary>", '
+    '"facts": [{"category": "decision|constraint|file_path|error|metric|task_state", '
+    '"text": "<concise fact>", "priority": <1-5>}]}.'
+)
+
+
+_COMPACTION_FACT_CATEGORIES = frozenset(
+    {"decision", "constraint", "file_path", "error", "metric", "task_state"}
+)
+
+
+def _parse_combined_compaction(raw: str) -> tuple[str, list[CompactionFact]]:
+    """Parse combined summary + facts JSON, falling back to plain-text summary."""
+    from robothor.engine.json_utils import parse_llm_json
+
+    try:
+        parsed = parse_llm_json(raw, expect=dict)
+    except Exception:  # noqa: BLE001
+        parsed = None
+    if not isinstance(parsed, dict):
+        return raw.strip(), []
+    summary = str(parsed.get("summary") or "").strip()
+    raw_facts = parsed.get("facts") or []
+    facts: list[CompactionFact] = []
+    if isinstance(raw_facts, list):
+        for item in raw_facts:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            category = str(item.get("category") or "decision").strip()
+            if category not in _COMPACTION_FACT_CATEGORIES:
+                category = "decision"
+            try:
+                priority = max(1, min(5, int(item.get("priority", 3))))
+            except (TypeError, ValueError):
+                priority = 3
+            facts.append(CompactionFact(category=category, text=text, priority=priority))
+    if not summary and not facts:
+        return raw.strip(), []
+    return summary, facts
+
+
+async def summarize_and_extract(
+    previous: str, slice_text: str, chain: list[str]
+) -> tuple[str, list[CompactionFact]]:
+    """Single-pass compaction: update summary and extract facts in one LLM call."""
+    response = await _acompletion_over_chain(
+        chain,
+        messages=[
+            {"role": "system", "content": COMBINED_COMPACTION_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    f"Previous summary:\n{previous or '(none)'}\n\n"
+                    f"New conversation slice:\n{slice_text}"
+                ),
+            },
+        ],
+        temperature=0.1,
+        max_tokens=1600,
+        response_format={"type": "json_object"},
+    )
+    text: str | None = response.choices[0].message.content
+    if not text or not text.strip():
+        raise RuntimeError("summary model returned no content")
+    return _parse_combined_compaction(text)
+
+
 async def update_summary(previous: str, slice_text: str, chain: list[str]) -> str:
     """One call: the previous summary plus one chunk of the slice. Raises on failure."""
     response = await _acompletion_over_chain(
@@ -1343,11 +1418,13 @@ async def compact(
     try:
         if not chain:
             raise RuntimeError("no model chain to summarise with")
-        # Folded chunk by chunk, the summary carried forward, so a slice over
-        # the per-call cap is summarised in full rather than from its newest end.
+        # Single-pass chunked compaction: update running summary and extract
+        # durable facts together in one structured LLM call per chunk.
         summary = previous
+        new_facts: list[CompactionFact] = []
         for chunk in _slice_chunks(old_messages):
-            summary = await update_summary(summary, chunk, chain)
+            summary, chunk_facts = await summarize_and_extract(summary, chunk, chain)
+            new_facts.extend(chunk_facts)
         if not summary:
             raise RuntimeError("nothing in the slice to summarise")
     except Exception as e:  # noqa: BLE001 — freeze, never drop the middle
@@ -1371,13 +1448,6 @@ async def compact(
         shrunk, _ = await asyncio.to_thread(_shrink_largest, working, drain_to, model=sizing)
         return await result(await fold(shrunk, head_len, protect), 1, degraded=True)
 
-    # Extraction reads at most FACT_INPUT_MESSAGES messages per call
-    # (`build_extraction_input`), so it walks the slice the same way.
-    new_facts: list[CompactionFact] = []
-    for i in range(0, len(old_messages), FACT_INPUT_MESSAGES):
-        new_facts.extend(
-            await extract_facts(old_messages[i : i + FACT_INPUT_MESSAGES], model=chain)
-        )
     facts = _merge_retained_facts(new_facts, retained_msgs)
 
     result_msgs = list(head_msgs)
