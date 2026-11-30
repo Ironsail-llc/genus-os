@@ -586,7 +586,7 @@ async def test_the_previous_entity_and_fact_paths_run_unchanged(migrated) -> Non
 
 
 def test_migration_182_analyzes_the_graph_tables_and_applies_twice(scratch_db) -> None:
-    """The graph tables 176 creates and fills (evidence copied from every edge)
+    """The graph tables 185 creates and fills (evidence copied from every edge)
     get planner statistics in the migration chain, not when autovacuum gets to
     them: the graph walk plans badly without them."""
     from pathlib import Path

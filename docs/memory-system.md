@@ -1055,7 +1055,7 @@ It is applied in every reader that returns fact text:
   walk (`memory_activate`) reads as one id, the person's, else the member's
   (`visibility.graph_reader`); a bare person id is read as `person:{id}`.
 - `entities.get_all_about` and warm-up's name-matched lines (migration
-  `crm/migrations/181_memory_fact_scope_readers.sql` gives
+  `crm/migrations/190_memory_fact_scope_readers.sql` gives
   `entity_facts_for_candidates` the shared-only rule, same signature).
 - Everything derived for every reader reads shared facts only: insight
   discovery, episodes, preferences, the working context, intents, gap
