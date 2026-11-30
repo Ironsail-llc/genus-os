@@ -257,7 +257,6 @@ def _drive(args: argparse.Namespace, half: str, db_url: str) -> dict[str, Any]:
 
         raw = run_inprocess(
             runs=total,
-            warmup=args.warmup,
             agent=args.agent,
             message=args.message,
             model=args.model,

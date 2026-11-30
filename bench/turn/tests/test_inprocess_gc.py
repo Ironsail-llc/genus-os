@@ -50,10 +50,9 @@ def events(monkeypatch) -> list[str]:
     return seen
 
 
-def _run(warmup: int, runs: int) -> None:
+def _run(runs: int) -> None:
     half.run_inprocess(
         runs=runs,
-        warmup=warmup,
         agent="",
         message="hi",
         model="",
@@ -64,7 +63,7 @@ def _run(warmup: int, runs: int) -> None:
 
 
 def test_every_turn_starts_from_a_fresh_collection(events) -> None:
-    _run(warmup=1, runs=3)
+    _run(runs=3)
     assert events == [
         "collect",
         "telegram:bench-0",
@@ -73,18 +72,3 @@ def test_every_turn_starts_from_a_fresh_collection(events) -> None:
         "collect",
         "telegram:bench-2",
     ]
-
-
-def test_the_cli_passes_its_warmup_count(monkeypatch) -> None:
-    from bench.turn import cli
-
-    got: dict[str, Any] = {}
-
-    def fake(**kw: Any) -> dict[str, Any]:
-        got.update(kw)
-        return {"turns": [], "meta": [], "notes": {}}
-
-    monkeypatch.setattr(half, "run_inprocess", fake)
-    args = cli.build_parser().parse_args(["--half", "inprocess", "--runs", "3", "--warmup", "2"])
-    cli._drive(args, "inprocess", "")
-    assert got["runs"] == 5 and got["warmup"] == 2

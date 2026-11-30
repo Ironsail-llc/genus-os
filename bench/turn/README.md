@@ -66,12 +66,12 @@ moves this way.
 
 Each half first runs `--warmup` turns (default 1, the cold first turn, which
 on CI takes ten times as long as the rest) and leaves them out of the summary;
-they are kept under `warmup` in the JSON. The in-process half then runs one
-full garbage collection before the measured turns: a full collection pauses
-the process for over 100 ms on a CI runner, comes round every few dozen
-turns, and would otherwise land in whichever measured turn the heap size
-dictates. A measured window much longer than the default 20 turns will still
-contain one. Every run then prints p50 and p95 per metric (linear interpolation; turns that did
+they are kept under `warmup` in the JSON. The in-process half runs a full
+garbage collection before every turn, outside its timing: a full collection
+pauses the process for over 100 ms on a CI runner, comes round every few
+dozen turns, and would otherwise land in whichever measured turn the heap
+size dictates. A long-running engine still pays that pause; the benchmark
+compares turn with turn. Every run then prints p50 and p95 per metric (linear interpolation; turns that did
 not record a metric are left out of it) and, with `--out FILE`, writes the
 JSON result: the summary, every turn's numbers, each turn's `run_id` and
 status, and `notes`. With `--half both`, `--out` and `--baseline` get `-http`

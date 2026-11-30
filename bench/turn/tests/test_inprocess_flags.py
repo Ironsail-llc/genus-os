@@ -63,10 +63,9 @@ def flag_reads(monkeypatch) -> list[str]:
     store.invalidate()
 
 
-def _statements(runs: int, warmup: int) -> list[int]:
+def _statements(runs: int) -> list[int]:
     result = half.run_inprocess(
         runs=runs,
-        warmup=warmup,
         agent="",
         message="hi",
         model="",
@@ -78,9 +77,9 @@ def _statements(runs: int, warmup: int) -> list[int]:
 
 
 def test_each_turn_counts_its_flag_reads_although_the_cache_is_still_fresh(flag_reads) -> None:
-    assert _statements(runs=4, warmup=1) == [len(FLAGS)] * 4
+    assert _statements(runs=4) == [len(FLAGS)] * 4
 
 
 def test_a_new_flag_read_on_the_turn_path_shows_in_every_turn(flag_reads, monkeypatch) -> None:
     monkeypatch.setattr(f"{__name__}.FLAGS", (*FLAGS, "ROBOTHOR_EXAMPLE_C_MODE"))
-    assert _statements(runs=3, warmup=0) == [len(FLAGS)] * 3
+    assert _statements(runs=3) == [len(FLAGS)] * 3
