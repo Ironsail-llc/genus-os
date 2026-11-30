@@ -1,4 +1,4 @@
--- Migration 177: memory_segments -- raw conversation, segmented by topic.
+-- Migration 186: memory_segments -- raw conversation, segmented by topic.
 --
 -- A segment is a contiguous run of turns from one source (a chat session
 -- today), split where the subject changes (robothor/memory/segments.py). Its
