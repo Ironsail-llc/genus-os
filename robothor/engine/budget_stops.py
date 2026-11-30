@@ -41,6 +41,8 @@ EVENT_TYPE = "agent.budget_stop"
 
 HOURLY_COST_CAP = "hourly_cost_cap"
 RUNAWAY_TOKEN_CAP = "runaway_token_cap"
+RUNAWAY_COST_CAP = "runaway_cost_cap"
+STUCK_LOOP = "stuck_loop"
 
 #: Stops noted before their run exists (admission happens before the run row
 #: is created). Held in the task's context, so they reach exactly the run the
@@ -242,6 +244,47 @@ RUNAWAY_CAP_ANSWER = (
     "Please narrow it (fewer items, a shorter period, one part at a time) "
     "or split it into smaller requests, and ask again."
 )
+
+
+STUCK_LOOP_ANSWER = (
+    "I had to stop: the same tool call repeated without making progress. "
+    "Please inspect the tool inputs or system state and try again."
+)
+
+RUNAWAY_COST_ANSWER = (
+    "I had to stop: this run reached the emergency spend circuit-breaker. "
+    "Please review the run trace or break the request into smaller parts."
+)
+
+
+def stop_at_circuit_breaker(
+    session: Any,
+    *,
+    stop: str,
+    setting: str,
+    limit: Any,
+    observed: Any,
+    reason: str,
+    answer: str,
+) -> None:
+    """Record and terminate a run cleanly when a circuit-breaker trips. Never raises."""
+    record(
+        session,
+        stop=stop,
+        reason=reason,
+        setting=setting,
+        limit=limit,
+        observed=observed,
+        mode="enforce",
+    )
+    try:
+        session.run.budget_exhausted = True
+        if not getattr(session.run, "error_message", None):
+            session.run.error_message = reason
+        session.record_error(reason)
+        session.messages.append({"role": "assistant", "content": answer})
+    except Exception:  # noqa: BLE001 - the stop itself must still happen
+        logger.debug("circuit-breaker stop bookkeeping failed", exc_info=True)
 
 
 def stop_at_runaway_cap(session: Any, cap: int, used: int, reason: str) -> None:

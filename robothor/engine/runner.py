@@ -173,6 +173,10 @@ _LONG_RUNNING_TOOLS = LONG_RUNNING_TOOLS
 _resolve_tool_timeout = resolve_tool_timeout
 
 
+#: Plan-mode exploration ceiling (high enough for multi-file discovery without
+#: artificial premature clipping).
+PLAN_MODE_MAX_ITERATIONS = 25
+
 #: How stale an interactive preamble may be before the next turn re-warms.
 #: The old gate was "history is empty", which never fires on a persistent
 #: session: main.yaml sets session_target: persistent and that session holds
@@ -1173,7 +1177,7 @@ class AgentRunner(
                     max_iterations = min(max_iterations, route.max_iterations_override)
                 # Cap exploration cost in plan mode
                 if readonly_mode:
-                    max_iterations = min(max_iterations, 10)
+                    max_iterations = min(max_iterations, PLAN_MODE_MAX_ITERATIONS)
 
                 # ── [CHECKPOINT] Resume from checkpoint if requested ──
                 resumed_scratchpad = None

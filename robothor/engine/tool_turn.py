@@ -365,6 +365,12 @@ class ToolTurnMixin:
             state=req.guard_state,
         )
 
+        from robothor.engine.loop_guards import (
+            record_tool_outcome as record_guard_tool_outcome,
+        )
+
+        record_guard_tool_outcome(req.guard_state, call.inner[0], call.tool_args, result)
+
         await self._dispatch_post_tool_hook(call, req, redact_tool_result(result))
 
         # ── [COST] Propagate tool-reported costs (e.g., deep_reason RLM) ──

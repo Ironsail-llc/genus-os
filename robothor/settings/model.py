@@ -619,6 +619,16 @@ class ProviderSettings(SettingsGroup):
         restart_units=(),
         since="unreleased",
     )
+    runaway_cost_usd: float = declare(
+        25.0,
+        "ROBOTHOR_RUNAWAY_COST_USD",
+        "Emergency per-run USD spend circuit-breaker. Stops a single runaway "
+        "run cleanly with a critical alert once its cost reaches this ceiling "
+        "(0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
     hourly_cost_cap_usd: float = declare(
         5.0,
         "ROBOTHOR_HOURLY_COST_CAP_USD",
@@ -849,6 +859,15 @@ class EngineSettings(SettingsGroup):
         "auth guard refuses the insecure dev mode on any other address.",
     )
     port: int = declare(18800, "ROBOTHOR_ENGINE_PORT", "Engine HTTP port.")
+    stuck_loop_threshold: int = declare(
+        5,
+        "ROBOTHOR_STUCK_LOOP_THRESHOLD",
+        "Consecutive identical (tool, arguments, result) calls with zero state "
+        "progress before the stuck-loop circuit-breaker stops the run (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
     event_consumer_group: str = declare(
         "engine",
         "GENUS_EVENT_CONSUMER_GROUP",

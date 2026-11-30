@@ -25,6 +25,8 @@ resumed run and be applied at a moment the operator never chose.
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -42,13 +44,48 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class GuardState:
-    """One-shot notices retained across iterations; checks continue after notice."""
+    """One-shot notices and circuit-breaker state retained across iterations."""
 
     runaway_alerted: bool = False
     runaway_cap_observed: bool = False  # the hard cap records once
     #: Whether the agent has already been told a credential was found. The
     #: REDACTION that accompanies it is not latched — only the notice is.
     secret_notified: bool = False
+    #: Stuck-loop detector: last ``(tool_name, args_hash, result_hash)`` signature.
+    last_tool_signature: tuple[str, str, str] | None = None
+    consecutive_identical_calls: int = 0
+    stuck_loop_tripped: bool = False
+    runaway_cost_tripped: bool = False
+
+
+def _stable_hash(value: Any) -> str:
+    """Deterministic digest for tool args/results in stuck-loop detection."""
+    try:
+        encoded = json.dumps(value, sort_keys=True, default=str, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        encoded = repr(value)
+    return hashlib.sha256(encoded.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def record_tool_outcome(
+    state: GuardState | None,
+    tool_name: str,
+    tool_args: Any,
+    result: Any,
+) -> int:
+    """Track consecutive identical ``(tool_name, args_hash, result_hash)`` calls.
+
+    Returns the updated consecutive identical call count (0 if ``state`` is None).
+    """
+    if state is None:
+        return 0
+    signature = (tool_name, _stable_hash(tool_args), _stable_hash(result))
+    if signature == state.last_tool_signature:
+        state.consecutive_identical_calls += 1
+    else:
+        state.last_tool_signature = signature
+        state.consecutive_identical_calls = 1
+    return state.consecutive_identical_calls
 
 
 def check_iteration_guards(
@@ -66,7 +103,12 @@ def check_iteration_guards(
     absorb_operator_steer(session)
     if _interrupted(session) or _watchdog_aborted(session, watchdog):
         return True
-    if stop_pursuit(session) or _runaway(session, agent_config, state):
+    if (
+        stop_pursuit(session)
+        or _stuck_loop(session, agent_config, state)
+        or _runaway_cost(session, agent_config, state)
+        or _runaway(session, agent_config, state)
+    ):
         return True
     # Last: a chat follow-up is taken only by a run that goes on to answer it.
     # Taken and then stopped, it would be answered by nobody and never requeued.
@@ -127,6 +169,106 @@ def _watchdog_aborted(session: Any, watchdog: Any) -> bool:
     logger.warning("Run loop aborting: watchdog flagged abort — %s", watchdog.abort_reason)
     session.record_error(watchdog.abort_reason)
     return True
+
+
+def _stuck_loop(session: Any, agent_config: Any, state: GuardState) -> bool:
+    """Stop when the agent repeats identical (tool, args, result) calls with zero progress."""
+    if state.stuck_loop_tripped or state.consecutive_identical_calls <= 0:
+        return False
+    threshold = 5
+    try:
+        from robothor.settings import get_settings
+
+        threshold = int(get_settings().engine.stuck_loop_threshold)
+    except Exception:  # noqa: BLE001 - fall back to safe default
+        threshold = 5
+    if threshold <= 0 or state.consecutive_identical_calls < threshold:
+        return False
+
+    tool_name = state.last_tool_signature[0] if state.last_tool_signature else "unknown"
+    reason = (
+        f"stuck_loop_circuit_breaker ({tool_name} repeated "
+        f"{state.consecutive_identical_calls}/{threshold} times with identical args and result)"
+    )
+    logger.error(
+        "Stuck-loop circuit-breaker tripped: agent=%s run=%s tool=%s count=%d/%d",
+        agent_config.id,
+        session.run_id,
+        tool_name,
+        state.consecutive_identical_calls,
+        threshold,
+    )
+    state.stuck_loop_tripped = True
+    budget_stops.stop_at_circuit_breaker(
+        session,
+        stop=budget_stops.STUCK_LOOP,
+        setting="ROBOTHOR_STUCK_LOOP_THRESHOLD",
+        limit=threshold,
+        observed=state.consecutive_identical_calls,
+        reason=reason,
+        answer=budget_stops.STUCK_LOOP_ANSWER,
+    )
+    return True
+
+
+def _runaway_cost(session: Any, agent_config: Any, state: GuardState) -> bool:
+    """Emergency per-run USD spend circuit-breaker (default $25; 0 disables)."""
+    if state.runaway_cost_tripped:
+        return False
+    cap = 25.0
+    try:
+        from robothor.settings import get_settings
+
+        cap = float(get_settings().providers.runaway_cost_usd)
+    except Exception:  # noqa: BLE001 - fall back to safe default
+        cap = 25.0
+    if cap <= 0:
+        return False
+
+    cost = float(getattr(session.run, "total_cost_usd", 0.0) or 0.0)
+    if cost < cap:
+        return False
+
+    reason = f"runaway_cost_circuit_breaker (${cost:.2f}/${cap:.2f})"
+    logger.error(
+        "Runaway-cost circuit-breaker tripped: agent=%s run=%s cost=$%.4f cap=$%.2f",
+        agent_config.id,
+        session.run_id,
+        cost,
+        cap,
+    )
+    _spawn_runaway_cost_alert(session, agent_config, cost, cap)
+    state.runaway_cost_tripped = True
+    budget_stops.stop_at_circuit_breaker(
+        session,
+        stop=budget_stops.RUNAWAY_COST_CAP,
+        setting="ROBOTHOR_RUNAWAY_COST_USD",
+        limit=cap,
+        observed=round(cost, 4),
+        reason=reason,
+        answer=budget_stops.RUNAWAY_COST_ANSWER,
+    )
+    return True
+
+
+def _spawn_runaway_cost_alert(session: Any, agent_config: Any, cost: float, cap: float) -> None:
+    """Fire-and-forget critical alert for emergency spend circuit-breaker."""
+    try:
+        from robothor.engine import alerts
+        from robothor.engine.task_registry import get_task_registry
+
+        get_task_registry().spawn(
+            alerts.alert(
+                "critical",
+                f"Runaway-cost circuit breaker: {agent_config.id}",
+                f"run_id={session.run_id} cost=${cost:.2f} cap=${cap:.2f} "
+                f"model={session.run.model_used}. Run stopped cleanly.",
+                **alerts.run_scope(session),
+            ),
+            name=f"runaway-cost-alert:{agent_config.id}",
+        )
+    except Exception:
+        logger.debug("Runaway-cost alert dispatch failed", exc_info=True)
 
 
 def _runaway(session: Any, agent_config: Any, state: GuardState) -> bool:
