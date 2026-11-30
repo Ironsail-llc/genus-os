@@ -412,6 +412,12 @@ async def write_facts(
     items = [dict(f) for f in facts if str(f.get("fact_text") or "").strip()]
     if not items:
         return result
+    # Once, here, so the embedding, the conflict check, the stored row and the
+    # graph write (mentions, relations) all see the same text. Stripped only in
+    # ``store_fact``, a NUL in a mention still failed the graph write.
+    items, source_content, _, _ = _facts._strip_nul_for_write(
+        "write_facts", items, source_content, context.content_type, None
+    )
     vectors = await _embed([f["fact_text"] for f in items])
     for fact, vector in zip(items, vectors, strict=True):
         meta = {**_caller_metadata(context.metadata), **_caller_metadata(fact.get("metadata"))}
