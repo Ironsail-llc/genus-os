@@ -177,13 +177,28 @@ class _ScopeState:
     state: str = "closed"  # "closed" | "open" | "half_open"
     open_until: float = 0.0
     manual: bool = False
-    persisted_pause: bool = False
     probe_in_flight: bool = False
     probe_started_at: float = 0.0
     trip_reason: str = ""
     trip_setting: str = ""
     trip_observed: float | int | None = None
     trip_limit: float | int | None = None
+    pause_task_created: bool = False
+
+
+@dataclass
+class _PersistedPauseState:
+    """Persisted ``agent_schedules.consecutive_errors`` pause state for a schedule key.
+
+    Tracked independently from :class:`_ScopeState` so live hook/sub-schedule
+    outcomes on a shared bare ``agent_id`` neither clear a cron schedule's
+    persisted pause nor inherit its DB error streak.
+    """
+
+    consecutive_errors: int = 0
+    threshold: int = 5
+    trip_reason: str = ""
+    trip_setting: str = "ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS"
     pause_task_created: bool = False
 
 
@@ -248,6 +263,7 @@ class AgentErrorBreaker:
         self._now = now
         self._lock = threading.Lock()
         self._scopes: dict[str, _ScopeState] = {}
+        self._persisted_pauses: dict[str, _PersistedPauseState] = {}
 
     def _config(self) -> tuple[int, int, float, int, int, int]:
         defaults = _engine_breaker_settings()
@@ -313,6 +329,37 @@ class AgentErrorBreaker:
         now_ts = self._now()
         with self._lock:
             st = self._scopes.get(scope)
+            pp = self._persisted_pauses.get(scope) if include_persisted_pause else None
+            if st is not None:
+                self._prune(st, now_ts, window_seconds)
+                if st.state == "open" and st.manual:
+                    return BreakerDecision(
+                        allowed=False,
+                        state="open",
+                        mode="enforce",
+                        breaker=budget_stops.AGENT_ERROR_BREAKER,
+                        scope=scope,
+                        reason=st.trip_reason,
+                        setting=st.trip_setting,
+                        observed=st.trip_observed,
+                        limit=st.trip_limit,
+                        manual=True,
+                    )
+
+            if pp is not None:
+                return BreakerDecision(
+                    allowed=False,
+                    state="open",
+                    mode="enforce",
+                    breaker=budget_stops.AGENT_ERROR_BREAKER,
+                    scope=scope,
+                    reason=pp.trip_reason,
+                    setting=pp.trip_setting,
+                    observed=pp.consecutive_errors,
+                    limit=pp.threshold,
+                    manual=False,
+                )
+
             if st is None:
                 return BreakerDecision(
                     allowed=True,
@@ -321,7 +368,6 @@ class AgentErrorBreaker:
                     breaker=budget_stops.AGENT_ERROR_BREAKER,
                     scope=scope,
                 )
-            self._prune(st, now_ts, window_seconds)
 
             if st.state == "closed":
                 return BreakerDecision(
@@ -333,26 +379,14 @@ class AgentErrorBreaker:
                 )
 
             if st.state == "open":
-                if (
-                    not include_persisted_pause
-                    and st.persisted_pause
-                    and not st.manual
-                    and now_ts >= st.open_until
-                ):
-                    return BreakerDecision(
-                        allowed=True,
-                        state="closed",
-                        mode="enforce",
-                        breaker=budget_stops.AGENT_ERROR_BREAKER,
-                        scope=scope,
-                    )
-                if not st.manual and not st.persisted_pause and now_ts >= st.open_until:
+                if not st.manual and now_ts >= st.open_until:
                     st.state = "half_open"
                     st.probe_in_flight = True
                     st.probe_started_at = now_ts
-                    metrics.set_circuit_breaker_state(
-                        budget_stops.AGENT_ERROR_BREAKER, scope, "half_open"
-                    )
+                    if scope not in self._persisted_pauses:
+                        metrics.set_circuit_breaker_state(
+                            budget_stops.AGENT_ERROR_BREAKER, scope, "half_open"
+                        )
                     return BreakerDecision(
                         allowed=True,
                         state="half_open",
@@ -408,11 +442,13 @@ class AgentErrorBreaker:
                 limit=st.trip_limit,
             )
 
-    def is_blocked(self, scope: str) -> bool:
+    def is_blocked(self, scope: str, *, include_persisted_pause: bool = True) -> bool:
         """Return True when ``scope`` is blocked without mutating state or claiming a probe."""
         _, _, _, _, window_seconds, cooldown_seconds = self._config()
         now_ts = self._now()
         with self._lock:
+            if include_persisted_pause and scope in self._persisted_pauses:
+                return True
             st = self._scopes.get(scope)
             if st is None:
                 return False
@@ -420,7 +456,7 @@ class AgentErrorBreaker:
             if st.state == "closed":
                 return False
             if st.state == "open":
-                return st.manual or st.persisted_pause or now_ts < st.open_until
+                return st.manual or now_ts < st.open_until
             probe_ttl = float(max(cooldown_seconds, 60))
             probe_expired = (
                 st.probe_in_flight
@@ -466,45 +502,46 @@ class AgentErrorBreaker:
 
         with self._lock:
             if threshold <= 0 or consecutive_errors < threshold:
-                st = self._scopes.get(scope)
-                if st is not None and st.persisted_pause and not st.manual:
-                    st.persisted_pause = False
-                    st.consecutive_errors = max(0, consecutive_errors)
-                    st.consecutive_identical_errors = 0
-                    st.last_error_signature = ""
-                    st.state = "closed"
-                    st.open_until = 0.0
-                    st.probe_in_flight = False
-                    st.probe_started_at = 0.0
-                    st.trip_reason = ""
-                    st.trip_setting = ""
-                    st.trip_observed = None
-                    st.trip_limit = None
-                    st.pause_task_created = False
-                    emit_breaker_recovery(
-                        breaker=budget_stops.AGENT_ERROR_BREAKER,
-                        scope=scope,
-                        reason="persisted_schedule_reset",
-                    )
-                return
-
-            st = self._scopes.setdefault(scope, _ScopeState())
-            st.consecutive_errors = max(st.consecutive_errors, consecutive_errors)
-            st.persisted_pause = True
-            if st.manual or st.state == "open":
+                pp = self._persisted_pauses.pop(scope, None)
+                if pp is not None:
+                    st = self._scopes.get(scope)
+                    if st is None or st.state == "closed":
+                        emit_breaker_recovery(
+                            breaker=budget_stops.AGENT_ERROR_BREAKER,
+                            scope=scope,
+                            reason="persisted_schedule_reset",
+                        )
+                    elif st.state == "half_open":
+                        metrics.set_circuit_breaker_state(
+                            budget_stops.AGENT_ERROR_BREAKER, scope, "half_open"
+                        )
                 return
 
             reason = f"consecutive_errors ({consecutive_errors}/{threshold})"
-            self._open_scope(
-                scope,
-                st,
-                reason=reason,
-                setting="ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS",
-                observed=consecutive_errors,
-                limit=threshold,
-                cooldown_seconds=0,
+            pp = self._persisted_pauses.get(scope)
+            if pp is not None:
+                pp.consecutive_errors = max(pp.consecutive_errors, consecutive_errors)
+                pp.threshold = threshold
+                pp.trip_reason = reason
+                return
+
+            st = self._scopes.get(scope)
+            already_open = st is not None and st.state == "open"
+            self._persisted_pauses[scope] = _PersistedPauseState(
+                consecutive_errors=consecutive_errors,
+                threshold=threshold,
+                trip_reason=reason,
             )
-            st.open_until = 0.0
+            if not already_open:
+                emit_breaker_trip(
+                    breaker=budget_stops.AGENT_ERROR_BREAKER,
+                    scope=scope,
+                    mode="enforce",
+                    reason=reason,
+                    observed=consecutive_errors,
+                    limit=threshold,
+                    state="open",
+                )
 
     def record_outcome(
         self,
@@ -546,11 +583,12 @@ class AgentErrorBreaker:
                     st.pause_task_created = False
                     st.outcomes.clear()
                     st.outcomes.append((now_ts, True, ""))
-                    emit_breaker_recovery(
-                        breaker=budget_stops.AGENT_ERROR_BREAKER,
-                        scope=scope,
-                        reason="probe_succeeded",
-                    )
+                    if scope not in self._persisted_pauses:
+                        emit_breaker_recovery(
+                            breaker=budget_stops.AGENT_ERROR_BREAKER,
+                            scope=scope,
+                            reason="probe_succeeded",
+                        )
                 else:
                     st.outcomes.append((now_ts, True, ""))
                 return BreakerDecision(
@@ -681,8 +719,10 @@ class AgentErrorBreaker:
         """Explicitly close and clear breaker state for ``scope``."""
         with self._lock:
             st = self._scopes.get(scope)
+            pp = self._persisted_pauses.pop(scope, None)
+            was_not_closed = pp is not None
             if st is not None:
-                was_not_closed = st.state != "closed" or st.manual
+                was_not_closed = was_not_closed or st.state != "closed" or st.manual
                 st.outcomes.clear()
                 st.consecutive_errors = 0
                 st.consecutive_identical_errors = 0
@@ -690,7 +730,6 @@ class AgentErrorBreaker:
                 st.state = "closed"
                 st.open_until = 0.0
                 st.manual = False
-                st.persisted_pause = False
                 st.probe_in_flight = False
                 st.probe_started_at = 0.0
                 st.trip_reason = ""
@@ -698,12 +737,12 @@ class AgentErrorBreaker:
                 st.trip_observed = None
                 st.trip_limit = None
                 st.pause_task_created = False
-                if was_not_closed:
-                    emit_breaker_recovery(
-                        breaker=budget_stops.AGENT_ERROR_BREAKER,
-                        scope=scope,
-                        reason=reason,
-                    )
+            if was_not_closed:
+                emit_breaker_recovery(
+                    breaker=budget_stops.AGENT_ERROR_BREAKER,
+                    scope=scope,
+                    reason=reason,
+                )
             return {
                 "scope": scope,
                 "state": "closed",
@@ -716,6 +755,20 @@ class AgentErrorBreaker:
         """Return True the first time a pause task is requested for the current open cycle."""
         with self._lock:
             st = self._scopes.get(scope)
+            pp = self._persisted_pauses.get(scope)
+            if st is not None and st.state == "open" and pp is not None:
+                if st.pause_task_created or pp.pause_task_created:
+                    st.pause_task_created = True
+                    pp.pause_task_created = True
+                    return False
+                st.pause_task_created = True
+                pp.pause_task_created = True
+                return True
+            if pp is not None:
+                if pp.pause_task_created:
+                    return False
+                pp.pause_task_created = True
+                return True
             if st is None:
                 return True
             if st.pause_task_created:
@@ -726,29 +779,51 @@ class AgentErrorBreaker:
     def _scope_snapshot(
         self,
         scope: str,
-        st: _ScopeState,
+        st: _ScopeState | None,
         now_ts: float,
         window_seconds: int,
     ) -> dict[str, Any]:
-        self._prune(st, now_ts, window_seconds)
-        total = len(st.outcomes)
-        errors = sum(1 for _, ok_flag, _ in st.outcomes if not ok_flag)
-        remaining: float | None = None
-        if st.state == "open":
-            remaining = (
-                None
-                if (st.manual or st.persisted_pause)
-                else max(0.0, round(st.open_until - now_ts, 1))
-            )
+        pp = self._persisted_pauses.get(scope)
+        if st is not None:
+            self._prune(st, now_ts, window_seconds)
+            total = len(st.outcomes)
+            errors = sum(1 for _, ok_flag, _ in st.outcomes if not ok_flag)
+            state = st.state
+            manual = st.manual
+            reason = st.trip_reason
+            consec_errors = st.consecutive_errors
+            consec_ident = st.consecutive_identical_errors
+            remaining: float | None = None
+            if st.state == "open":
+                remaining = None if st.manual else max(0.0, round(st.open_until - now_ts, 1))
+        else:
+            total = 0
+            errors = 0
+            state = "closed"
+            manual = False
+            reason = ""
+            consec_errors = 0
+            consec_ident = 0
+            remaining = None
+
+        if pp is not None:
+            consec_errors = max(consec_errors, pp.consecutive_errors)
+            if state != "open":
+                state = "open"
+                reason = pp.trip_reason
+                remaining = None
+            elif not manual:
+                remaining = None
+
         return {
             "scope": scope,
-            "state": st.state,
+            "state": state,
             "mode": "enforce",
-            "manual": st.manual,
-            "persisted_pause": st.persisted_pause,
-            "reason": st.trip_reason,
-            "consecutive_errors": st.consecutive_errors,
-            "consecutive_identical_errors": st.consecutive_identical_errors,
+            "manual": manual,
+            "persisted_pause": pp is not None,
+            "reason": reason,
+            "consecutive_errors": consec_errors,
+            "consecutive_identical_errors": consec_ident,
             "window_total": total,
             "window_errors": errors,
             "error_rate": round(errors / total, 4) if total else 0.0,
@@ -760,9 +835,10 @@ class AgentErrorBreaker:
         _, _, _, _, window_seconds, _ = self._config()
         now_ts = self._now()
         with self._lock:
+            all_scopes = sorted(set(self._scopes.keys()) | set(self._persisted_pauses.keys()))
             return {
-                scope: self._scope_snapshot(scope, st, now_ts, window_seconds)
-                for scope, st in sorted(self._scopes.items())
+                scope: self._scope_snapshot(scope, self._scopes.get(scope), now_ts, window_seconds)
+                for scope in all_scopes
             }
 
 

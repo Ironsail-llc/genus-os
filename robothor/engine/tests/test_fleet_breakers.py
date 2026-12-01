@@ -907,9 +907,37 @@ class TestSchedulerAndHooksWiring:
             patch("robothor.engine.tracking.get_schedule", return_value=None),
         ):
             assert check_scheduled_breaker("db-agent:heartbeat", agent, tenant_id="t1") is False
-        from robothor.engine.fleet_breakers import check_hook_breaker
+        from robothor.engine.fleet_breakers import check_hook_breaker, record_run_outcome
 
         assert check_hook_breaker("db-agent", tenant_id="t1") is False
+
+        # Passing hook on a DB-paused agent MUST NOT flap the persisted cron pause,
+        # emit recovery/re-trip telemetry, or spawn duplicate CRM pause tasks.
+        trips_before_hook = metrics.CIRCUIT_BREAKER_TRIPS_TOTAL.labels(
+            breaker="agent_error_breaker", scope="db-agent", mode="enforce"
+        )._value.get()
+        with (
+            patch("robothor.engine.fleet_breakers.emit_breaker_recovery") as mock_recovery,
+            patch("robothor.engine.tracking.get_schedule", return_value=old_schedule),
+            patch("robothor.crm.dal.create_task", MagicMock(return_value="task-dup")) as mock_dup,
+        ):
+            record_run_outcome("db-agent", agent_id="db-agent", ok=True)
+            mock_recovery.assert_not_called()
+            assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is True
+            mock_dup.assert_not_called()
+        trips_after_hook = metrics.CIRCUIT_BREAKER_TRIPS_TOTAL.labels(
+            breaker="agent_error_breaker", scope="db-agent", mode="enforce"
+        )._value.get()
+        assert trips_after_hook == trips_before_hook
+        assert fleet.agent_breaker.snapshot()["db-agent"]["persisted_pause"] is True
+        assert fleet.agent_breaker.snapshot()["db-agent"]["state"] == "open"
+
+        # A single failing hook MUST NOT inherit the cron's DB consecutive_errors
+        # streak and prematurely lock out hooks or heartbeats.
+        record_run_outcome("db-agent", agent_id="db-agent", ok=False, error="transient timeout")
+        assert check_hook_breaker("db-agent", tenant_id="t1") is False
+        with patch("robothor.engine.tracking.get_schedule", return_value=None):
+            assert check_scheduled_breaker("db-agent:heartbeat", agent, tenant_id="t1") is False
 
         # Manual kill-switch on bare agent_id STILL blocks heartbeat and hooks
         fleet.agent_breaker.manual_trip("db-agent", "operator kill-switch")
