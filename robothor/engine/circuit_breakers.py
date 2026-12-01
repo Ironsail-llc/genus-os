@@ -253,10 +253,20 @@ def check_spend_velocity(session: Any, agent_config: Any, state: Any) -> bool:
     if state.spend_velocity_tripped:
         return False
     try:
+        import sys
+
+        total_cost = float(getattr(session.run, "total_cost_usd", 0.0) or 0.0)
+        fb_mod = sys.modules.get("robothor.engine.fleet_breakers")
+        if fb_mod is None and total_cost <= 0:
+            from robothor.settings import get_settings
+
+            prov = get_settings().providers
+            if prov.daily_cost_cap_usd <= 0.0 and prov.agent_hourly_cost_cap_usd <= 0.0:
+                return False
+
         from robothor.engine.fleet_breakers import get_fleet_breakers
 
         spend_breaker = get_fleet_breakers().spend_breaker
-        total_cost = float(getattr(session.run, "total_cost_usd", 0.0) or 0.0)
         if total_cost > 0:
             spend_breaker.sync_run_cost(
                 getattr(session, "run_id", None), agent_config.id, total_cost
