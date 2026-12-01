@@ -391,6 +391,51 @@ class TestCheckToolDegradationExcludesSandboxDenials:
         assert flagged[0]["tool_name"] == "write_file"
 
 
+def _the_outage_query(sink: list) -> tuple:
+    """The recorded statement that reads ``agent_tool_events``."""
+    matches = [entry for entry in sink if "FROM agent_tool_events" in entry[0]]
+    assert len(matches) == 1, sink
+    return matches[0]
+
+
+class TestCheckToolOutageSeesBenchmarkRunsUnderRls:
+    """Benchmark runs are written as the benchmark-sandbox tenant. With RLS on,
+    a read bound to the production tenant cannot see those ``agent_runs`` rows,
+    so the LEFT JOIN yields NULL, both benchmark-exclusion filters pass, and
+    every sandbox event reads as a production outage. The outage query must
+    widen to every tenant first, in the same transaction.
+    """
+
+    def test_the_widening_runs_on_the_same_connection_before_the_outage_query(self) -> None:
+        sink: list = []
+        conn = _FakeConn([], sink)
+        with (
+            patch("robothor.db.connection.get_connection", return_value=conn),
+            patch("robothor.db.connection._rls_enabled", return_value=True),
+        ):
+            detectors.check_tool_outage()
+
+        statements = [sql for sql, _ in sink]
+        widen = [i for i, sql in enumerate(statements) if "set_config('app.tenant_id', ''" in sql]
+        outage = [i for i, sql in enumerate(statements) if "FROM agent_tool_events" in sql]
+        assert widen, "the outage query must widen RLS to every tenant first"
+        assert outage and widen[0] < outage[0], statements
+
+    def test_a_failed_widening_is_not_swallowed(self) -> None:
+        """A detector that believes it sees every tenant and cannot would
+        silently report sandbox events as outages again."""
+        conn = _FakeConn([], [])
+        with (
+            patch("robothor.db.connection.get_connection", return_value=conn),
+            patch(
+                "robothor.db.connection.read_every_tenant_in_transaction",
+                side_effect=RuntimeError("cannot widen"),
+            ),
+            pytest.raises(RuntimeError, match="cannot widen"),
+        ):
+            detectors.check_tool_outage()
+
+
 class TestCheckToolOutageExcludesSandboxDenials:
     """Same false alarm as TestCheckToolDegradationExcludesSandboxDenials, but
     over check_tool_outage's 7-day window: a low-traffic tool whose only
@@ -399,13 +444,19 @@ class TestCheckToolOutageExcludesSandboxDenials:
     actually wrong with.
     """
 
-    def test_the_sql_excludes_sandbox_denied_rows(self) -> None:
+    @pytest.mark.parametrize("rls_on", [False, True])
+    def test_the_sql_excludes_sandbox_denied_rows(self, rls_on: bool) -> None:
         sink: list = []
         conn = _FakeConn([], sink)
-        with patch("robothor.db.connection.get_connection", return_value=conn):
+        with (
+            patch("robothor.db.connection.get_connection", return_value=conn),
+            patch("robothor.db.connection._rls_enabled", return_value=rls_on),
+        ):
             detectors.check_tool_outage()
 
-        sql, params = sink[0]
+        # With RLS on, the widening's set_config runs first, so pick the
+        # outage query by what it reads rather than by position.
+        sql, params = _the_outage_query(sink)
         assert "error_type" in sql and ("<>" in sql or "!=" in sql or "NOT IN" in sql.upper()), (
             "the SQL must filter agent_tool_events on error_type, or a tool "
             "correctly refused by the benchmark sandbox pages as a dead dependency"
