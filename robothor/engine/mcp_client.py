@@ -272,17 +272,25 @@ class McpClientSession:
         return await self._send_request("resources/read", {"uri": uri})
 
 
-#: Key on a status-only OAuth error result: whether the server said the MCP
-#: session expired. Read by ``_is_session_error`` instead of the message text.
-_SESSION_EXPIRED = "_session_expired"
-
-
 class McpAuthError(RuntimeError):
     """An http MCP server's OAuth token could not be minted or was refused.
 
     Raised rather than returned so discovery never caches it as "no tools".
     The message never carries the client secret or a token.
     """
+
+
+class McpHttpStatusError(RuntimeError):
+    """An OAuth http MCP server answered outside 2xx; the body is not kept.
+
+    *session_expired* is the client's own reading of the status (a 404 to a
+    request that carried a session id), never anything the server's JSON
+    said, so no response body can make a tool call run again.
+    """
+
+    def __init__(self, message: str, *, session_expired: bool = False) -> None:
+        super().__init__(message)
+        self.session_expired = session_expired
 
 
 class McpHttpSession:
@@ -357,12 +365,14 @@ class McpHttpSession:
             status_only = f"MCP server '{self.config.name}' answered HTTP {r.status_code}"
             if r.status_code in (401, 403):
                 raise McpAuthError(status_only)
-            # The expiry signal rides beside the message, never inside it, so
-            # neither the server's body nor the adapter's name decides it: a
-            # 404 to a request that carried a session id means that session
+            # Raised, not returned: the expiry signal is carried on the
+            # exception, so neither a body nor the adapter's name decides it.
+            # A 404 to a request that carried a session id means that session
             # is gone (MCP streamable HTTP).
-            expired = r.status_code == 404 and "Mcp-Session-Id" in headers
-            return {"error": status_only, _SESSION_EXPIRED: expired}
+            raise McpHttpStatusError(
+                status_only,
+                session_expired=r.status_code == 404 and "Mcp-Session-Id" in headers,
+            )
 
         if not self.config.stateless and (sid := r.headers.get("Mcp-Session-Id")):
             self._session_id = sid
@@ -454,22 +464,28 @@ class McpHttpSession:
         """
         try:
             return await self._call_tool(name, arguments)
-        except McpAuthError as exc:
+        except (McpAuthError, McpHttpStatusError) as exc:
             return {"error": str(exc)}
 
     async def _call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         await self._ensure_initialized()
-        result = await self._send(
-            {
-                "jsonrpc": "2.0",
-                "id": self._next_id(),
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments or {}},
-            }
-        )
+        expired = False
+        try:
+            result = await self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": self._next_id(),
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments or {}},
+                }
+            )
+        except McpHttpStatusError as exc:
+            if not exc.session_expired:
+                raise
+            expired, result = True, {}
         # Auto-recover from expired MCP sessions — stateless servers have no
         # session to expire, so any error there is just a plain error.
-        if not self.config.stateless and self._is_session_error(result):
+        if not self.config.stateless and (expired or self._is_session_error(result)):
             self._session_id = None
             self._initialized = False
             self._epoch += 1
@@ -498,21 +514,21 @@ class McpHttpSession:
 
     async def read_resource(self, uri: str) -> Any:
         """Read a resource from this MCP server."""
-        await self._ensure_initialized()
-        return await self._send(
-            {
-                "jsonrpc": "2.0",
-                "id": self._next_id(),
-                "method": "resources/read",
-                "params": {"uri": uri},
-            }
-        )
+        try:
+            await self._ensure_initialized()
+            return await self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": self._next_id(),
+                    "method": "resources/read",
+                    "params": {"uri": uri},
+                }
+            )
+        except (McpAuthError, McpHttpStatusError) as exc:
+            return {"error": str(exc)}
 
     @staticmethod
     def _is_session_error(result: dict[str, Any]) -> bool:
-        if _SESSION_EXPIRED in result:
-            # A status-only OAuth error: the flag decides, not the text.
-            return bool(result[_SESSION_EXPIRED])
         err = result.get("error", "")
         if isinstance(err, dict):
             err = err.get("message", "")

@@ -258,10 +258,11 @@ How it behaves:
   carries the HTTP status and the OAuth `error` code only when it is one RFC
   6749 defines (`invalid_client`, `invalid_scope` and the like), never
   `error_description`, since servers echo the rejected credential there.
-- **A token failure never hides the adapter's tools.** A failed mint, or a
-  401 or 403 that survives the retry, fails tool discovery instead of looking
-  like a server with no tools, so nothing is cached and the next run tries
-  again. A tool call gets the same failure as an error result.
+- **A failure never hides the adapter's tools.** A failed mint, or any
+  response outside 2xx (after the 401 retry), fails tool discovery instead of
+  looking like a server with no tools, so nothing is cached and the next run
+  tries again. A tool call or resource read gets the same failure as an error
+  result.
 - **Neither the secret nor a token is ever logged.** The engine log names the
   adapter and the client id only.
 - **Exportable.** `genus agent export --include-adapters` keeps `type` and
