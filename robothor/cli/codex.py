@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import subprocess
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -16,7 +18,11 @@ def _env_without_api_key() -> dict[str, str]:
     for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT"):
         env.pop(key, None)
     if os.environ.get("ROBOTHOR_CODEX_HOME"):
-        env["CODEX_HOME"] = os.environ["ROBOTHOR_CODEX_HOME"]
+        codex_home = Path(os.environ["ROBOTHOR_CODEX_HOME"]).expanduser()
+        codex_home.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            codex_home.chmod(0o700)
+        env["CODEX_HOME"] = str(codex_home)
     return env
 
 
@@ -26,6 +32,8 @@ def cmd_codex(args: Namespace) -> int:
         cmd = ["codex", "login"]
         if getattr(args, "with_access_token", False):
             cmd.append("--with-access-token")
+        if getattr(args, "device_auth", False):
+            cmd.append("--device-auth")
         print("Starting Codex login. Use ChatGPT sign-in for subscription-backed billing.")
         return subprocess.call(cmd, env=_env_without_api_key())
 

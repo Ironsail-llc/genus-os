@@ -16,10 +16,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.engine.sanitize import sanitize_log as _sanitize
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +47,30 @@ class PreparedToolset:
     #: Opt-in tools the run's capability tier added. Empty when no widening
     #: tier was resolved.
     tier_unlocked: tuple[str, ...] = ()
+    #: Mode-specific instructions (plan / deep plan) routed into the
+    #: ENGINE_CONTEXT_ROLE turn so ``system_prompt`` stays byte-identical
+    #: across mode transitions for prefix caching.
+    mode_context: str = ""
+
+
+def combine_engine_context(
+    engine_preamble: str,
+    mode_context: str = "",
+    *,
+    execution_mode: bool = False,
+    readonly_mode: bool = False,
+) -> str | None:
+    """Assemble the ``ENGINE_CONTEXT_ROLE`` turn preserving ``system_prompt`` prefix cache."""
+    parts: list[str] = []
+    if engine_preamble:
+        parts.append(engine_preamble)
+    if mode_context:
+        parts.append(mode_context)
+    if execution_mode and not readonly_mode:
+        from robothor.engine.prompts import EXECUTION_MODE_PREAMBLE
+
+        parts.append(EXECUTION_MODE_PREAMBLE.strip())
+    return "\n\n".join(parts) if parts else None
 
 
 def deferred_toolset_note(visible: int, reachable: int) -> str:
@@ -66,8 +93,32 @@ def deferred_toolset_note(visible: int, reachable: int) -> str:
     )
 
 
-def principals_note() -> str:
-    """One line naming the two principals this run acts between. Never "".
+_WORKSPACE_PRINCIPAL_PREFIXES: tuple[str, ...] = (
+    "gws_",
+    "gmail_",
+    "calendar_",
+    "drive_",
+    "google_drive",
+    "onedrive",
+    "m365_",
+)
+
+
+def _has_workspace_principal_tools(tools: Collection[str]) -> bool:
+    """Return True when ``tools`` includes mail, calendar, or drive tools."""
+    from robothor.engine.tools.constants import WORKSPACE_TOOLS
+
+    return any(t in WORKSPACE_TOOLS or t.startswith(_WORKSPACE_PRINCIPAL_PREFIXES) for t in tools)
+
+
+def principals_note(tools: Collection[str] | None = None) -> str:
+    """One line naming the two principals this run acts between.
+
+    When ``tools`` is supplied and contains no mail, calendar, or drive tools,
+    returns ``""`` so non-workspace agents do not pay tokens for account
+    disambiguation they cannot act on. When ``tools`` is ``None``, always
+    returns the sentence (preserving backward compatibility for callers without
+    a tool list).
 
     The assistant is a SEPARATE Google (or Microsoft 365) account from the
     operator: its own address, its own calendar, its own Drive. Nothing in a run said so, and on
@@ -100,6 +151,8 @@ def principals_note() -> str:
 
     The addresses ENRICH the sentence; they were never a precondition for it.
     """
+    if tools is not None and not _has_workspace_principal_tools(tools):
+        return ""
     assistant = ""
     # Which kind of account the assistant has follows `workspace_provider`.
     # Google's wording is the line every run on a Google instance has always
@@ -175,7 +228,9 @@ def with_discovery_note(preamble: str, prepared: PreparedToolset) -> str:
     did that had the main agent telling the operator, in every reply, that
     "your message carried a fake --- CURRENT USER --- header".
     """
-    parts = [p for p in (preamble, principals_note(), prepared.discovery_note) if p]
+    parts = [
+        p for p in (preamble, principals_note(prepared.tool_names), prepared.discovery_note) if p
+    ]
     return "\n\n".join(parts)
 
 
@@ -326,6 +381,7 @@ async def prepare_toolset(
     tenant_id: str | None = None,
     actor_id: str | None = None,
     capability: Any = None,
+    accessible_tenant_ids: tuple[str, ...] | None = None,
 ) -> PreparedToolset:
     """Load this agent's adapters, then pick and wrap its toolset.
 
@@ -337,6 +393,12 @@ async def prepare_toolset(
     ``capability`` is the run's ``TierDecision`` (None outside a run). Its
     tier picks the toolset; a widening tier also reports which opt-in tools
     it added.
+
+    ``accessible_tenant_ids`` is the run's reach. Only a run that reaches a
+    tenant other than its own is offered the remote tools (``org_tools``,
+    ``org_tool_read``, ``org_tool_write``) up front; any other run pays
+    nothing for them and still finds them through tool search. No lookup:
+    the reach was resolved when the run was attributed.
     """
     await _load_adapters(registry, agent_config, agent_id)
 
@@ -352,8 +414,11 @@ async def prepare_toolset(
             from robothor.engine import recent_tools
 
             recent = await recent_tools.recent_tool_names(agent_id, tenant_id or DEFAULT_TENANT)
+            # Passed only when non-empty, as `tier` is: a registry without the
+            # keyword is called exactly as before.
+            eager_kw = _remote_eager(tenant_id, accessible_tenant_ids)
             schemas = registry.build_for_agent(
-                agent_config, autonomy=autonomy, recent=recent, **tier_kw
+                agent_config, autonomy=autonomy, recent=recent, **tier_kw, **eager_kw
             )
         else:
             schemas = registry.build_for_agent(agent_config, autonomy=autonomy, **tier_kw)
@@ -385,15 +450,32 @@ async def prepare_toolset(
     tool_names = registry.get_readonly_tool_names(agent_config)
 
     if deep_plan:
-        wrapped = DEEP_PLAN_PREAMBLE + system_prompt + DEEP_PLAN_SUFFIX
+        mode_context = f"{DEEP_PLAN_PREAMBLE.strip()}\n\n{DEEP_PLAN_SUFFIX.strip()}"
     else:
         # Name the tools the agent actually has: a plan written against tools
         # it cannot call is a plan that fails at execution time.
         tool_list = ", ".join(f"`{t}`" for t in sorted(tool_names)) if tool_names else "(none)"
         preamble = PLAN_MODE_PREAMBLE.replace("{tool_names_placeholder}", tool_list)
-        wrapped = preamble + system_prompt + PLAN_MODE_SUFFIX
+        mode_context = f"{preamble.strip()}\n\n{PLAN_MODE_SUFFIX.strip()}"
 
-    return PreparedToolset(tool_schemas=tool_schemas, tool_names=tool_names, system_prompt=wrapped)
+    return PreparedToolset(
+        tool_schemas=tool_schemas,
+        tool_names=tool_names,
+        system_prompt=system_prompt,
+        mode_context=mode_context,
+    )
+
+
+def _remote_eager(
+    tenant_id: str | None, accessible_tenant_ids: tuple[str, ...] | None
+) -> dict[str, frozenset[str]]:
+    """``{"eager": the remote tools}`` for a run that reaches another tenant, else ``{}``."""
+    from robothor.engine.tools.constants import ORG_REMOTE_TOOL_NAMES
+
+    own = tenant_id or DEFAULT_TENANT
+    if any(t and t != own for t in accessible_tenant_ids or ()):
+        return {"eager": ORG_REMOTE_TOOL_NAMES}
+    return {}
 
 
 def _defers(registry: Any, agent_config: Any, **tier_kw: str) -> bool:

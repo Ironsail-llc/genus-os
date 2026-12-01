@@ -78,6 +78,7 @@ _HOME_SECRETS: tuple[str, ...] = (
     ".config",
     ".claude",
     ".claude.json",
+    ".codex",
     ".robothor",
     ".local/share/keyrings",
 )
@@ -108,10 +109,11 @@ _CREDENTIAL_FILE_SETTINGS: tuple[tuple[str, str], ...] = (
     ("ops", "instance_env"),
 )
 
-#: Settings naming a credential DIRECTORY (the Workspace CLI's token cache).
-#: The Workspace credential file's own directory is denied with it.
+#: Settings naming a credential DIRECTORY (the Workspace CLI's token cache and
+#: Codex CLI subscription auth home).
 _CREDENTIAL_DIR_SETTINGS: tuple[tuple[str, str], ...] = (
     ("channels", "google_workspace_config_dir"),
+    ("paths", "codex_home"),
 )
 
 #: Read-only git commands, in Claude Code's permission-rule syntax. No
@@ -270,6 +272,50 @@ def _git_write_paths(paths: JobPaths) -> tuple[list[str], list[str]]:
         allow.append(str(paths.git_admin_dir))
     deny = [str(common / "hooks"), str(common / "config")]
     return allow, deny
+
+
+def collapse_paths(raw_paths: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    """Deduplicate absolute paths and drop descendants covered by a parent path.
+
+    On Linux, Codex's ``bwrap`` masks each ``"none"`` entry with an empty
+    read-only mountpoint; listing a child path inside an already-masked parent
+    (e.g. ``/etc/genus/gws`` after ``/etc/genus``) fails with
+    ``bwrap: Can't create file ...: Read-only file system``. Top-level
+    non-existent paths are kept intact so the deny list stays fail-closed.
+    """
+    candidates: list[Path] = []
+    for raw in raw_paths:
+        text = str(raw).strip()
+        if not text.startswith("/"):
+            continue
+        candidates.append(Path(text))
+    candidates.sort(key=lambda p: (len(p.parts), str(p)))
+    kept: list[Path] = []
+    for p in candidates:
+        if any(p == parent or parent in p.parents for parent in kept):
+            continue
+        kept.append(p)
+    return tuple(str(p) for p in kept)
+
+
+def codex_filesystem_rules(mode: str, paths: JobPaths) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """``(denied_read_paths, writable_paths)`` for Codex's ``permissions`` profile.
+
+    Reuses the exact same secret-path deny list and git-commit write allowlist
+    as :func:`build_sandbox_settings` so Codex jobs carry the same OS-level
+    filesystem boundary as Claude Code jobs, collapsed to top-most parent
+    paths so Linux ``bwrap`` never tries to mount a child inside an
+    already-masked directory.
+    """
+    if mode not in MODES:
+        raise ValueError(f"unknown mode {mode!r}")
+    deny_read = collapse_paths(_job_secret_paths(paths))
+    if mode == "code":
+        git_allow, _ = _git_write_paths(paths)
+        writable = tuple(dict.fromkeys([str(paths.worktree), *git_allow]))
+    else:
+        writable = ()
+    return deny_read, writable
 
 
 def build_sandbox_settings(
@@ -464,5 +510,17 @@ def unwritable_login_paths(home: Path | None = None) -> list[str]:
     return [
         str(path)
         for path in (base / ".claude", base / ".claude.json")
+        if path.exists() and not os.access(path, os.W_OK)
+    ]
+
+
+def unwritable_codex_home_paths(codex_home: Path | None = None) -> list[str]:
+    """Codex auth paths this process cannot write (Codex refreshes ``auth.json``)."""
+    from robothor.engine.coding.env import resolve_codex_home
+
+    base = codex_home if codex_home is not None else resolve_codex_home()
+    return [
+        str(path)
+        for path in (base, base / "auth.json")
         if path.exists() and not os.access(path, os.W_OK)
     ]

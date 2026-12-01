@@ -768,6 +768,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         safety_cap=int(schedule.get("safety_cap", v2.get("safety_cap", 200))),
         **_spawn_options(v2),
         workspace_inventory=bool(v2.get("workspace_inventory", False)),
+        prompt_minimal=bool(v2.get("prompt_minimal", False)),
         mcp_servers=v2.get("mcp_servers", []),
         # v2 enhancements
         error_feedback=v2.get("error_feedback", True),
@@ -785,14 +786,14 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         checkpoint_enabled=v2.get("checkpoint_enabled", True),
         verification_enabled=v2.get("verification_enabled", False),
         verification_prompt=v2.get("verification_prompt", ""),
+        verification_model=str(v2.get("verification_model", "") or ""),
         difficulty_class=v2.get("difficulty_class", ""),
         lifecycle_hooks=v2.get("lifecycle_hooks", []),
         sandbox=v2.get("sandbox", "local"),
         credential_tier=str(v2.get("credentials", "") or "").strip().lower(),
-        # Fleet default via env (ROBOTHOR_EAGER_TOOL_COMPRESSION); an explicit
-        # manifest value — including False as opt-out — always wins. Pairs
-        # with tool_offload_threshold: with offloading configured, thinning
-        # spills to disk and stays lossless (session.thin_previous_tool_results).
+        # Fleet default via env (ROBOTHOR_EAGER_TOOL_COMPRESSION); explicit
+        # manifest value wins. Pairs with tool_offload_threshold so thinning
+        # spills to disk losslessly (session.thin_previous_tool_results).
         eager_tool_compression=_eager_tool_compression(v2),
         # Fleet default via env so staging the offload does not mean editing
         # every manifest; an explicit manifest value (including 0 = opt out)
@@ -1623,10 +1624,10 @@ SECURITY_PREAMBLE = (
 )
 
 
-#: agent id -> (newest source mtime, capability block, assembled body). The
-#: capability block is part of the stamp: it comes from settings rather than a
-#: file, so a settings change must rebuild the body although no mtime moved.
-_prompt_cache: dict[str, tuple[float, str, str]] = {}
+#: agent id -> (stamp, assembled body). The stamp includes source file mtimes,
+#: skill directory mtimes/files, the capability block, and the granted toolset
+#: so any manifest, setting, or skill change rebuilds the cached prompt.
+_prompt_cache: dict[str, tuple[tuple[Any, ...], str]] = {}
 #: (agent id, manifest path) pairs already warned about as missing, so a stale
 #: path is reported once per process instead of on every prompt rebuild.
 _warned_missing_prompt_files: set[tuple[str, str]] = set()
@@ -1701,11 +1702,18 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
             max_mtime = max(max_mtime, fp.stat().st_mtime)
 
     from robothor.engine.capabilities import capability_block
+    from robothor.engine.skills import skill_catalog_fingerprint
+    from robothor.engine.tools.registry import get_registry
 
+    granted_tools = frozenset(get_registry().get_tool_names(config))
+    interactive = config.delivery_mode != DeliveryMode.NONE or not config.cron_expr
     capabilities = capability_block(config)
+    skill_stamp = skill_catalog_fingerprint()
+    stamp: tuple[Any, ...] = (max_mtime, skill_stamp, capabilities, granted_tools, interactive)
+
     cached = _prompt_cache.get(cache_key)
-    if cached and cached[0] == max_mtime and cached[1] == capabilities:
-        body = cached[2]
+    if cached and cached[0] == stamp:
+        body = cached[1]
     else:
         # Build from files
         parts: list[str] = []
@@ -1715,10 +1723,10 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
         parts.append(SECURITY_PREAMBLE)
         total_chars += len(SECURITY_PREAMBLE)
 
-        # Behavioral rules — fleet-wide invariants injected after security preamble
+        # Behavioral rules — capability-scoped invariants injected after security preamble
         from robothor.engine.prompts import behavioral_rules
 
-        rules = behavioral_rules()
+        rules = behavioral_rules(tools=granted_tools, interactive=interactive)
         parts.append(rules)
         total_chars += len(rules)
 
@@ -1760,13 +1768,14 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
         # What this agent can do here, and what gates the rest. After the
         # instructions so it reads as this instance's facts about them; outside
         # the bootstrap limit because it is the platform's text, not the agent's.
-        parts.append(capabilities)
+        if capabilities:
+            parts.append(capabilities)
 
-        # Skill catalog (if skills exist)
+        # Skill catalog (if skills exist and agent has skill tools)
         try:
             from robothor.engine.skills import build_skill_catalog
 
-            skill_section = build_skill_catalog()
+            skill_section = build_skill_catalog(granted_tools=granted_tools)
             if skill_section:
                 parts.append(skill_section)
                 total_chars += len(skill_section)
@@ -1774,15 +1783,17 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
             logger.debug("Skill catalog failed: %s", e)
 
         body = "\n\n---\n\n".join(parts)
-        _prompt_cache[cache_key] = (max_mtime, capabilities, body)
+        _prompt_cache[cache_key] = (stamp, body)
 
     return _prompt_with_time(body, config.timezone)
 
 
 def _snapshot_prompt_body(config: AgentConfig) -> str:
     """Use captured release knowledge without filesystem or legacy cache reads."""
+    from robothor.engine.capabilities import capability_block
     from robothor.engine.prompts import behavioral_rules
     from robothor.engine.skills import build_skill_catalog
+    from robothor.engine.tools.registry import get_registry
 
     files = dict(config.knowledge_snapshot or ())
     references = [config.instruction_file, *config.bootstrap_files]
@@ -1790,15 +1801,17 @@ def _snapshot_prompt_body(config: AgentConfig) -> str:
         path and path not in files for path in [*references, *config.warmup_context_files]
     ):
         raise ValueError("Prompt references content outside its verified fleet snapshot")
-    parts = [SECURITY_PREAMBLE, behavioral_rules()]
+    granted_tools = frozenset(get_registry().get_tool_names(config))
+    interactive = config.delivery_mode != DeliveryMode.NONE or not config.cron_expr
+    parts = [SECURITY_PREAMBLE, behavioral_rules(tools=granted_tools, interactive=interactive)]
     parts.extend(files[path] for path in references if path)
     if sum(map(len, parts)) > BOOTSTRAP_TOTAL_MAX_CHARS:
         raise ValueError("Fleet snapshot system prompt exceeds the bootstrap character limit")
-    from robothor.engine.capabilities import capability_block
-
-    parts.append(capability_block(config))
+    capabilities = capability_block(config)
+    if capabilities:
+        parts.append(capabilities)
     try:
-        catalog = build_skill_catalog()
+        catalog = build_skill_catalog(granted_tools=granted_tools)
         if catalog:
             parts.append(catalog)
     except Exception as exc:

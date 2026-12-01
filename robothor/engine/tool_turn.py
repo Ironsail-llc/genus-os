@@ -315,6 +315,7 @@ class ToolTurnMixin:
             "task_author_override": req.agent_config.task_author_override,
             "is_benchmark": req.session.run.is_benchmark,
             "identity": getattr(req.session, "identity", None),
+            "trace_id": getattr(req.session, "trace_id", ""),
         }
         if req.trace:
             with req.trace.span("tool_call", tool=call.tool_name):
@@ -364,13 +365,10 @@ class ToolTurnMixin:
             state=req.guard_state,
         )
 
-        await self._dispatch_post_tool_hook(call, req, redact_tool_result(result))
+        from robothor.engine.circuit_breakers import record_tool_step
 
-        # ── [COST] Propagate tool-reported costs (e.g., deep_reason RLM) ──
-        if isinstance(result, dict) and not error_msg:
-            tool_cost = result.get("cost_usd")
-            if tool_cost and isinstance(tool_cost, (int, float)) and tool_cost > 0:
-                session.run.total_cost_usd += tool_cost
+        await self._dispatch_post_tool_hook(call, req, redact_tool_result(result))
+        record_tool_step(req.guard_state, session, call.inner[0], call.tool_args, result, error_msg)
 
         await self._emit_tool_end(call, req, result, error_msg)
 

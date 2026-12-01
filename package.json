@@ -1,6 +1,6 @@
 {
   "name": "genus-os",
-  "version": "1.138.3",
+  "version": "1.145.0",
   "private": true,
   "description": "Release automation tooling for Genus OS (semantic-release + commitlint + husky). The product itself lives in the Python package `robothor/` and the Next.js app in `app/`.",
   "scripts": {
@@ -20,5 +20,8 @@
     "husky": "^9.1.7",
     "semantic-release": "^25.0.5",
     "semantic-release-jira-notes": "^4.0.2"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.2"
   }
 }

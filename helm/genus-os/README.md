@@ -309,6 +309,24 @@ switching work while row-level security is inert, which leaves each query's
 own `WHERE` clause as the only tenant boundary. Turn it on deliberately, if at
 all.
 
+**Remote tools.** A parent tenant's agent can use the tools a child company's
+plugins declare remote: the bridge forwards each call and the child's engine
+admits it. There is no mode to set; what a child offers is its plugins'
+`remote` declarations, its per-tool grants and its roles. One attestation list
+is read by the bridge and every engine, so the chart renders it on the bridge,
+the root engine and every cell, beside the switch mode. A component's own
+`env`, or a cell's `env`, still wins.
+
+| Value | Renders | Default |
+|-------|---------|---------|
+| `tenancy.remoteAttestations` | `GENUS_ORG_REMOTE_ATTESTATIONS`, the list comma-joined | `[]`, which renders nothing (no attestations) |
+
+Attestations are lowercase tokens (a letter, then letters, digits or `_`, at
+most 32 characters) naming what this deployment attests for the parent side,
+such as a signed agreement a child company's tool requires; any other entry
+fails at template time. The bridge's own list is the one presented to the
+child.
+
 **Shared vault key.** Credentials in the vault are encrypted with one master
 key, and a credential the bridge stores while acting in a child tenant is read
 back by that child's engine. So the bridge, the root engine and every cell
@@ -662,7 +680,7 @@ The chart wires the rest when `engine.coding.enabled` is on:
 
 | Value | Default | Meaning |
 |-------|---------|---------|
-| `engine.coding.enabled` | `false` | Sets `ROBOTHOR_CODING_REPO_ROOTS=<workspace.mountPath>/<dir>`, `ROBOTHOR_CODING_WORKSPACE=<…>/repos` (clones, and each job's private home under `repos/.home`), `ROBOTHOR_PR_REVIEW_CLONE_ROOT=<…>/pr-review` and `ROBOTHOR_CLAUDE_CODE_AUTH=token`. `engine.env` overrides any of them. Refused on a read-only or ConfigMap workspace. |
+| `engine.coding.enabled` | `false` | Sets `ROBOTHOR_CODING_REPO_ROOTS=<workspace.mountPath>/<dir>`, `ROBOTHOR_CODING_WORKSPACE=<…>/repos` (clones, and each job's private home under `repos/.home`), `ROBOTHOR_PR_REVIEW_CLONE_ROOT=<…>/pr-review`, `ROBOTHOR_CODEX_HOME=<…>/.codex` and `ROBOTHOR_CLAUDE_CODE_AUTH=token`. `engine.env` overrides any of them. Refused on a read-only or ConfigMap workspace. |
 | `engine.coding.dir` | `coding` | The directory under `workspace.mountPath`. Must be relative and stay inside it. |
 | `engine.coding.sandbox.relaxPodSecurity` | `false` | See below. Takes effect only with `engine.coding.enabled`. |
 | `engine.coding.sandbox.seccompProfile` | `{type: Unconfined}` | The engine container's seccomp profile while `relaxPodSecurity` is on. |
@@ -674,10 +692,14 @@ engine, give that cell's `tenants[]` entry its own `coding` block with the same
 keys; the paths land on the cell's own workspace volume, and
 `sandbox.relaxPodSecurity` then applies to that cell's engine alone.
 
-**Credentials.** Both go in the `engine-providers` class, never in `engine.env`:
+**Credentials.** Put `GITHUB_TOKEN` (for cloning, pushing and reviews) in the
+`engine-providers` class, never in `engine.env`. For Claude Code jobs, also put
 `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`; the chart selects token
-auth, because there is no interactive login in a pod) and `GITHUB_TOKEN` for
-the account that clones, pushes and reviews.
+auth) in `engine-providers`. For Codex CLI jobs (`ROBOTHOR_CODING_BACKEND=codex`),
+sign in once inside the engine pod with `genus codex login --device-auth`, which
+writes ChatGPT subscription auth (`auth.json`) to `ROBOTHOR_CODEX_HOME` on the
+persistent workspace volume; `OPENAI_API_KEY` is stripped from Codex jobs so
+they never switch to API billing.
 
 **The sandbox and pod security.** Every job's Bash runs in Claude Code's
 sandbox, which is bubblewrap: an unprivileged user namespace plus a fresh

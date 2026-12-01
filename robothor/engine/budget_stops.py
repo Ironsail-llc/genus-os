@@ -41,6 +41,10 @@ EVENT_TYPE = "agent.budget_stop"
 
 HOURLY_COST_CAP = "hourly_cost_cap"
 RUNAWAY_TOKEN_CAP = "runaway_token_cap"
+RUNAWAY_COST_CAP = "runaway_cost_cap"
+STUCK_LOOP = "stuck_loop"
+AGENT_ERROR_BREAKER = "agent_error_breaker"
+SPEND_VELOCITY_CAP = "spend_velocity_cap"
 
 #: Stops noted before their run exists (admission happens before the run row
 #: is created). Held in the task's context, so they reach exactly the run the
@@ -165,6 +169,12 @@ def record(
         sanitize_log(session.run_id),
         sanitize_log(reason),
     )
+    try:
+        from robothor.engine.metrics import record_budget_stop
+
+        record_budget_stop(stop, mode)
+    except Exception:  # noqa: BLE001 - metrics are never load-bearing
+        logger.debug("budget_stop metric increment failed", exc_info=True)
     publish(session.run_id, session.run.agent_id, session.run.tenant_id or "", detail)
     return step
 
@@ -242,6 +252,52 @@ RUNAWAY_CAP_ANSWER = (
     "Please narrow it (fewer items, a shorter period, one part at a time) "
     "or split it into smaller requests, and ask again."
 )
+
+
+STUCK_LOOP_ANSWER = (
+    "I had to stop: the same tool call repeated without making progress. "
+    "Please inspect the tool inputs or system state and try again."
+)
+
+RUNAWAY_COST_ANSWER = (
+    "I had to stop: this run reached the emergency spend circuit-breaker. "
+    "Please review the run trace or break the request into smaller parts."
+)
+
+SPEND_VELOCITY_ANSWER = (
+    "I had to stop: the fleet or agent spend velocity circuit-breaker tripped. "
+    "Please review recent spend or retry once the rolling window cools down."
+)
+
+
+def stop_at_circuit_breaker(
+    session: Any,
+    *,
+    stop: str,
+    setting: str,
+    limit: Any,
+    observed: Any,
+    reason: str,
+    answer: str,
+) -> None:
+    """Record and terminate a run cleanly when a circuit-breaker trips. Never raises."""
+    record(
+        session,
+        stop=stop,
+        reason=reason,
+        setting=setting,
+        limit=limit,
+        observed=observed,
+        mode="enforce",
+    )
+    try:
+        session.run.budget_exhausted = True
+        if not getattr(session.run, "error_message", None):
+            session.run.error_message = reason
+        session.record_error(reason)
+        session.messages.append({"role": "assistant", "content": answer})
+    except Exception:  # noqa: BLE001 - the stop itself must still happen
+        logger.debug("circuit-breaker stop bookkeeping failed", exc_info=True)
 
 
 def stop_at_runaway_cap(session: Any, cap: int, used: int, reason: str) -> None:
