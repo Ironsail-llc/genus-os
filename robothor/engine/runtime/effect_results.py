@@ -26,13 +26,13 @@ def record(
     """Only the dispatched owner can atomically store a returned response."""
     with tenant_scope(context.tenant_id), effects.get_connection() as conn, conn.cursor() as cur:
         cur.execute(
-            """UPDATE agent_runtime_effects SET state=%s,resolution=%s,
+            """UPDATE agent_runtime_effects SET resolution=%s,state=%s,
                version=version+1,updated_at=now()
                WHERE id=%s AND tenant_id=%s AND principal_id=%s AND request_id=%s
                  AND run_id=%s AND state='dispatching'""",
             (
-                state,
                 Json({"source": "tool_response", "result": redact_tool_result(result)}),
+                state,
                 effect_id,
                 context.tenant_id,
                 context.principal_id,
