@@ -279,8 +279,10 @@ def _collapse_adapter(name: str, data: dict[str, Any]) -> tuple[dict[str, Any], 
         if key == "auth" and isinstance(value, dict):
             collapsed[key] = {
                 inner: (
-                    parameterise(name, str(inner), raw, always=True)
-                    if inner in _ADAPTER_AUTH_FIELDS
+                    # A scalar of any type: an unquoted numeric client_id is a
+                    # string at runtime, and must not ship as the source's own.
+                    parameterise(name, str(inner), str(raw), always=True)
+                    if inner in _ADAPTER_AUTH_FIELDS and isinstance(raw, str | int | float)
                     else raw
                 )
                 for inner, raw in value.items()

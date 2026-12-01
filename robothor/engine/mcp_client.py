@@ -28,6 +28,7 @@ from robothor.engine.oauth_client_credentials import (
     OAuthClientCredentials,
     OAuthClientCredentialsTokenSource,
     OAuthTokenError,
+    trusts_env_proxies,
 )
 
 logger = logging.getLogger(__name__)
@@ -271,6 +272,11 @@ class McpClientSession:
         return await self._send_request("resources/read", {"uri": uri})
 
 
+#: Key on a status-only OAuth error result: whether the server said the MCP
+#: session expired. Read by ``_is_session_error`` instead of the message text.
+_SESSION_EXPIRED = "_session_expired"
+
+
 class McpAuthError(RuntimeError):
     """An http MCP server's OAuth token could not be minted or was refused.
 
@@ -345,13 +351,18 @@ class McpHttpSession:
                 f"MCP server '{self.config.name}' authentication failed: {exc}"
             ) from None
 
-        if self._token_source is not None and r.status_code >= 400:
+        if self._token_source is not None and not 200 <= r.status_code < 300:
             # Status only: a server may echo the presented bearer in its body.
             # A refusal raises, so discovery does not cache it as "no tools".
             status_only = f"MCP server '{self.config.name}' answered HTTP {r.status_code}"
             if r.status_code in (401, 403):
                 raise McpAuthError(status_only)
-            return {"error": status_only}
+            # The expiry signal rides beside the message, never inside it, so
+            # neither the server's body nor the adapter's name decides it: a
+            # 404 to a request that carried a session id means that session
+            # is gone (MCP streamable HTTP).
+            expired = r.status_code == 404 and "Mcp-Session-Id" in headers
+            return {"error": status_only, _SESSION_EXPIRED: expired}
 
         if not self.config.stateless and (sid := r.headers.get("Mcp-Session-Id")):
             self._session_id = sid
@@ -380,7 +391,10 @@ class McpHttpSession:
             request_headers["Authorization"] = f"Bearer {token}"
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
-                timeout=float(self.config.timeout_seconds), transport=self._transport
+                timeout=float(self.config.timeout_seconds),
+                transport=self._transport,
+                # A plaintext OAuth URL (loopback only) never goes via a proxy.
+                trust_env=self._token_source is None or trusts_env_proxies(self.config.url),
             )
         response: httpx.Response = await self._client.post(
             self.config.url, headers=request_headers, json=message
@@ -496,6 +510,9 @@ class McpHttpSession:
 
     @staticmethod
     def _is_session_error(result: dict[str, Any]) -> bool:
+        if _SESSION_EXPIRED in result:
+            # A status-only OAuth error: the flag decides, not the text.
+            return bool(result[_SESSION_EXPIRED])
         err = result.get("error", "")
         if isinstance(err, dict):
             err = err.get("message", "")

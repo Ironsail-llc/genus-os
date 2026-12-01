@@ -249,9 +249,12 @@ How it behaves:
 - **A 401 from the MCP server** drops the token that request carried (not one
   another request has minted since), mints a new one and retries the request
   **once**.
-- **Errors are reported by HTTP status only.** Any unsuccessful response from
-  the MCP server reaches the agent as `answered HTTP <status>`, never with the
-  server's body, which may echo the token. A refusal from the token endpoint
+- **Errors are reported by HTTP status only.** Any response from the MCP
+  server outside 2xx (a redirect included; redirects are never followed)
+  reaches the agent as `answered HTTP <status>`, never with the server's body,
+  which may echo the token. A 404 to a request that carried an
+  `Mcp-Session-Id` still counts as an expired session: the engine opens a new
+  one and retries the call once. No other status is retried. A refusal from the token endpoint
   carries the HTTP status and the OAuth `error` code only when it is one RFC
   6749 defines (`invalid_client`, `invalid_scope` and the like), never
   `error_description`, since servers echo the rejected credential there.
@@ -280,7 +283,8 @@ unauthenticated adapter):
   allowed only to a loopback host (`localhost`, `127.0.0.0/8`, `::1`), for a
   sidecar or a local development server: the secret rides the token request
   and the token rides every MCP request, so neither may cross a network in
-  the clear.
+  the clear. A plaintext loopback request always connects directly, ignoring
+  `HTTP_PROXY` and `ALL_PROXY`; `https` requests honour them as usual.
 
 ## Verify
 

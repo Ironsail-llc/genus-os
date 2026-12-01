@@ -28,6 +28,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -139,7 +140,10 @@ class OAuthClientCredentialsTokenSource:
 
         try:
             async with httpx.AsyncClient(
-                transport=self._transport, timeout=TIMEOUT_SECONDS, follow_redirects=False
+                transport=self._transport,
+                timeout=TIMEOUT_SECONDS,
+                follow_redirects=False,
+                trust_env=trusts_env_proxies(creds.token_url),
             ) as client:
                 response = await client.post(
                     creds.token_url, data=form, headers={"Accept": "application/json"}
@@ -166,6 +170,16 @@ class OAuthClientCredentialsTokenSource:
         self._expires_at = self._clock() + _cache_seconds(payload.get("expires_in"))
         logger.info("oauth client_credentials: token minted for client %s", creds.client_id)
         return token
+
+
+def trusts_env_proxies(url: str) -> bool:
+    """Whether a request to *url* may go through an environment proxy.
+
+    Only ``https``: a proxy then sees a tunnel, not the request. A plaintext
+    URL (which an OAuth adapter allows only to loopback) connects directly, so
+    the secret or bearer in it never leaves the host through ``HTTP_PROXY``.
+    """
+    return urlsplit(url).scheme == "https"
 
 
 def _cache_seconds(raw: Any) -> float:
