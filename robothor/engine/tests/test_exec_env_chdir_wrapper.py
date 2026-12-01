@@ -390,6 +390,10 @@ def test_a_dot_dot_after_a_symlink_is_resolved_the_way_chdir_does(
         "sudo -Q ls cat ~/.ssh/id_rsa",
         "nice -Q ls cat ~/.ssh/id_rsa",
         "timeout --frobnicate ls cat ~/.ssh/id_rsa",
+        "sudo -h ls cat ~/.ssh/id_rsa",
+        "sudo -Eh ls cat ~/.ssh/id_rsa",
+        "sudo -e ls ~/.ssh/id_rsa",
+        "sudo --edit ls ~/.ssh/id_rsa",
     ],
 )
 def test_an_option_value_never_becomes_a_metadata_command_word(
@@ -414,4 +418,113 @@ def test_sudos_other_options_still_check_the_command(project: Path, command: str
 
 @pytest.mark.parametrize("command", ["sudo -i cat server.key", "sudo --login cat server.key"])
 def test_a_sudo_login_shell_leaves_the_directory_unknown(project: Path, command: str) -> None:
+    _refused_in(project, command)
+
+
+# ── modes in which a wrapper does not run its operand as a command ────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "time -o ~/.aws/credentials ls",
+        "/usr/bin/time --output=~/.aws/credentials true",
+        "time -ao ~/.aws/credentials true",
+    ],
+)
+def test_a_timing_output_file_is_checked_as_a_write(
+    home: Path, project: Path, command: str
+) -> None:
+    _write(home / ".aws" / "credentials")
+    _refused_in(project, command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "/usr/bin/time -o .plugins/sitecustomize.py -f 'import os' true",
+        "time --output=.robothor/plugins.lock true",
+        "sudo -e ls .plugins/sitecustomize.py",
+        "sudo -h ls rm .plugins/sitecustomize.py",
+    ],
+)
+def test_a_wrapper_writing_a_managed_file_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    from robothor.engine.plugin_paths import exec_writes_managed
+    from robothor.settings import reset_settings
+
+    ws = tmp_path / "plugin-ws"
+    (ws / ".plugins").mkdir(parents=True)
+    (ws / ".robothor").mkdir()
+    monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(ws))
+    monkeypatch.setenv("ROBOTHOR_PLUGIN_DIR", str(ws / ".plugins"))
+    monkeypatch.setenv("ROBOTHOR_PLUGIN_LOCKFILE", str(ws / ".robothor" / "plugins.lock"))
+    reset_settings()
+    assert exec_writes_managed(command, cwd=str(ws)) is not None, command
+
+
+@pytest.mark.parametrize("command", ["command -v env", "command -V env", "command -v printenv"])
+def test_a_command_lookup_is_not_an_environment_dump(project: Path, command: str) -> None:
+    assert exec_reads_secret(command, cwd=str(project)) is None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["command -v cd; cat server.key", "command -V cd && cat server.key"],
+)
+def test_a_command_lookup_does_not_change_directory(project: Path, command: str) -> None:
+    _write(project / "server.key")
+    _refused_in(project, command)
+
+
+# ── a wrapper run from a relative path is not trusted to be the real one ──────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "./env ls ~/.ssh/id_rsa",
+        "bin/sudo stat ~/.ssh/id_rsa",
+        "./nice -n 5 ls ~/.ssh/id_rsa",
+    ],
+)
+def test_a_relative_wrapper_gets_no_metadata_exemption(
+    home: Path, project: Path, command: str
+) -> None:
+    _write(home / ".ssh" / "id_rsa")
+    _refused_in(project, command)
+
+
+def test_a_relative_wrapper_gets_no_plugin_reader_exemption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.engine.plugin_paths import exec_writes_managed
+    from robothor.settings import reset_settings
+
+    ws = tmp_path / "plugin-ws"
+    (ws / ".plugins").mkdir(parents=True)
+    monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(ws))
+    monkeypatch.setenv("ROBOTHOR_PLUGIN_DIR", str(ws / ".plugins"))
+    reset_settings()
+    assert exec_writes_managed("./env cat .plugins/sitecustomize.py", cwd=str(ws)) is not None
+
+
+# ── tar's -C applies only to the members after it ─────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -C sub tar -chf /dev/null notes -C inner other",
+        "tar -chf /dev/null notes -C sub other",
+    ],
+)
+def test_a_tar_member_before_its_dash_c_is_resolved_where_it_is_read(
+    home: Path, project: Path, command: str
+) -> None:
+    target = _write(home / ".aws" / "credentials")
+    (project / "sub" / "inner").mkdir(parents=True)
+    (project / "sub" / "notes").symlink_to(target)
+    (project / "notes").symlink_to(target)
     _refused_in(project, command)
