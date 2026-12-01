@@ -909,9 +909,11 @@ remove:                 # optional: without a detach, remove takes back what ins
   the owner's render plus those patches, whichever plugins a sync touched and
   in whatever order; an agent that already matches is not rewritten, and an
   agent no other plugin patches is written exactly as rendered. When a
-  patching plugin writes to such an agent (installed later, or upgraded), the
-  plugin that ships the agent re-renders it straight after, so the agent
-  settles on that one order. On an agent no plugin ships, items are added at
+  patching plugin writes to such an agent (installed later, or upgraded), that
+  agent alone is re-rendered straight after, so it settles on that one order;
+  the shipping plugin's other files wait for its own sync, and nothing is
+  re-rendered while its manifest cannot be read or its installed release has
+  not been synced. On an agent no plugin ships, items are added at
   the end in the order the plugins were installed. Only plugins that are
   installed and not disabled are applied this way; a disabled or removed plugin's patch is not
   carried over a re-render, and `genus plugin enable` plus a sync puts it back.
@@ -922,10 +924,14 @@ remove:                 # optional: without a detach, remove takes back what ins
   its plugin leaves an agent the operator made in the meantime untouched. A
   waiting patch the agent refuses (an `append:` to an allowlist it does not
   have) fails `genus plugin sync --strict` whichever plugin a sync reaches first.
+* **An upgrade that drops a patch file** retires that file's patch, matched by
+  agent and file name; what the release still claims on the agent through
+  another patch (a list item it appends, a key it sets) is left in place.
 * **Checking.** `genus plugin sync --check` writes nothing and exits `1`,
   naming the agent and the plugin, when an installed, enabled plugin's patch is
   not in effect, or its list items on a plugin-shipped agent are not in the
-  order the re-render gives — read from the
+  order the re-render gives, or a patch the installed release dropped is still
+  on its agent — read from the
   installed plugins, so one installed but not yet synced counts; `genus plugin
   sync` puts it back. It exits `2` when an installed plugin's manifest cannot be
   read.
