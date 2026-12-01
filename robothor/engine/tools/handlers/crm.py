@@ -1299,6 +1299,12 @@ async def _set_affiliation(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
     attributes = args.get("attributes")
     if attributes is not None and not isinstance(attributes, dict):
         return {"error": "attributes must be an object"}
+    # The write returns the person's row, so it follows the read rule: a
+    # restricted caller in enforce mode may set only its own person's roles.
+    if not _scope_people_rows(
+        [{"personId": person_id}], ctx, tool_name="set_affiliation", id_key="personId"
+    ):
+        return {"error": "this session may set affiliations only for its own person"}
     try:
         return cast(
             "dict[str, Any]",
