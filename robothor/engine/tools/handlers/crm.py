@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 from robothor.constants import SANDBOX_DENIAL_PREFIX
@@ -1287,11 +1288,22 @@ def _scope_people_rows(
     return [r for r in rows if r.get(id_key) == scope.person_id]
 
 
+def _canonical_uuid(value: str) -> str:
+    """``value`` in the canonical UUID form when it parses as one, else as given.
+
+    The id guard accepts braced and hyphen-less spellings; the scope check
+    compares against the identity's canonical id, so they are compared as one."""
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        return value
+
+
 @_handler("set_affiliation")
 async def _set_affiliation(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from robothor.crm.dal import set_affiliation
 
-    person_id = (args.get("personId") or "").strip()
+    person_id = _canonical_uuid((args.get("personId") or "").strip())
     company_id = (args.get("companyId") or "").strip()
     role = (args.get("role") or "").strip()
     if not role:
