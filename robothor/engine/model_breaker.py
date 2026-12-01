@@ -160,6 +160,19 @@ class ModelBreaker:
         st.open_until = 0.0
         st.alerted = False
 
+    def reset(self, model: str) -> bool:
+        """Clear failure streak and open state for ``model``.
+
+        Returns True when ``model`` was tracked and reset, False otherwise.
+        """
+        st = self._models.get(model)
+        if st is None:
+            return False
+        st.consecutive_failures = 0
+        st.open_until = 0.0
+        st.alerted = False
+        return True
+
 
 def _in_pytest() -> bool:
     """True when running inside a pytest session (seam for the alert guard)."""

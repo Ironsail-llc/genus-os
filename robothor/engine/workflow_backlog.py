@@ -324,6 +324,7 @@ class WorkflowBacklog:
         cursor = "-"
         slots: asyncio.Semaphore | None = None
         ha = _ha()
+        breaker_stopped = False
         while True:
             if ha and not self._leader():
                 # Another replica leads and runs this backlog. Start over from
@@ -382,7 +383,28 @@ class WorkflowBacklog:
             if slots is None:
                 slots = asyncio.Semaphore(MAX_CONCURRENT_RUNS if wf.concurrent else 1)
             await slots.acquire()
-            stamp = await self._admit(wf)
+            from robothor.engine.fleet_breakers import (
+                check_workflow_breaker,
+                release_breaker_probe,
+            )
+
+            if check_workflow_breaker(
+                f"workflow:{workflow_id}",
+                tenant_id=self.tenant_id,
+                record_stop=not breaker_stopped,
+            ):
+                breaker_stopped = True
+                slots.release()
+                cursor = before
+                await _wake_or_sleep(wake, ERROR_RETRY_SECONDS)
+                continue
+            breaker_stopped = False
+            try:
+                stamp = await self._admit(wf)
+            except BaseException:
+                release_breaker_probe(f"workflow:{workflow_id}")
+                slots.release()
+                raise
             inflight.add(msg_id)
             task = asyncio.create_task(
                 self._run(wf, msg_id, fields, stamp), name=f"workflow-backlog-run:{workflow_id}"
@@ -403,6 +425,10 @@ class WorkflowBacklog:
         self, wf: Any, stream: str, event_type: str, envelope: dict[str, Any]
     ) -> None:
         """Run one event outside the backlog (Redis refused the write). Not ordered, not kept."""
+        from robothor.engine.fleet_breakers import check_workflow_breaker
+
+        if check_workflow_breaker(f"workflow:{wf.id}", tenant_id=self.tenant_id):
+            return
         await self._execute(wf, stream, event_type, dict(envelope), None)
 
     async def _run(self, wf: Any, msg_id: str, fields: dict[str, str], stamp: float | None) -> None:
@@ -462,6 +488,8 @@ class WorkflowBacklog:
                 return False
             return claim["won"]
 
+        from robothor.engine.fleet_breakers import record_workflow_outcome, release_breaker_probe
+
         try:
             while True:
                 claim.clear()
@@ -477,8 +505,10 @@ class WorkflowBacklog:
                 )
                 if claim.get("won") is False and not claim.get("error"):
                     engine.release_first_step(wf, stamp)
+                    release_breaker_probe(f"workflow:{wf.id}")
                     return False
                 if run.status != RunStatus.SKIPPED or getattr(run, "rate_limited", False):
+                    record_workflow_outcome(f"workflow:{wf.id}", run=run)
                     break
                 # A cron or manual run holds the workflow: this event waits its
                 # turn instead of being dropped, and gives its slot back meanwhile.
@@ -486,8 +516,10 @@ class WorkflowBacklog:
                 await asyncio.sleep(LOCK_WAIT_SECONDS)
                 stamp = await self._admit(wf)
         except asyncio.CancelledError:
+            release_breaker_probe(f"workflow:{wf.id}")
             raise  # the engine is stopping: the entry stays for the next start
         except Exception as e:
+            record_workflow_outcome(f"workflow:{wf.id}", error=str(e))
             logger.error(
                 "Workflow %s failed (hook %s:%s): %s", wf.id, stream, event_type, e, exc_info=True
             )
