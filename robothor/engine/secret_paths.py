@@ -617,17 +617,24 @@ _SHELL_KEYWORDS = frozenset(
 
 class _Options(NamedTuple):
     """How one wrapper reads its own options, the way getopt does: a short option
-    in *values* takes a value (attached or the next word), a long option takes
-    one when *long* says so, and any unambiguous prefix of a long option names it
-    (``--ch`` is ``--chdir``)."""
+    in *values* takes a value (attached or the next word), one in *optional*
+    takes a value only when attached, one in *flags* takes none; a long option
+    takes one when *long* says so, and any unambiguous prefix of a long option
+    names it (``--ch`` is ``--chdir``).
+
+    An option not listed may take a value the walk cannot see, so its value
+    could pass for the command word. For ``env`` (*strict*) it leaves the
+    directory unknown; for every other wrapper the walk stops on it, and the
+    option itself is taken as the command word."""
 
     values: frozenset[str]
     long: dict[str, bool]
     chdir: frozenset[str] = frozenset()  # its value is the directory the command runs in
     unknown_dir: frozenset[str] = frozenset()  # the command's directory cannot be known
     split: frozenset[str] = frozenset()  # the command is spelled inside the value
-    flags: frozenset[str] | None = None  # when set, any other letter is not understood
-    strict: bool = False  # an option not listed is not understood
+    flags: frozenset[str] = frozenset()
+    optional: frozenset[str] = frozenset()
+    strict: bool = False
 
 
 #: The options of every wrapper the walk passes through (GNU coreutils and sudo).
@@ -655,8 +662,10 @@ _WRAPPER_OPTIONS: dict[str, _Options] = {
         strict=True,
     ),
     "sudo": _Options(
-        frozenset("CDgpRrtTUu"),
+        frozenset("aCcDgpRrtTUu"),
         {
+            "auth-type": True,
+            "login-class": True,
             "close-from": True,
             "chdir": True,
             "group": True,
@@ -680,15 +689,22 @@ _WRAPPER_OPTIONS: dict[str, _Options] = {
             "preserve-groups": False,
             "remove-timestamp": False,
             "reset-timestamp": False,
+            "set-home": False,
             "shell": False,
             "stdin": False,
             "validate": False,
             "version": False,
         },
         chdir=frozenset({"D", "chdir"}),
-        unknown_dir=frozenset({"R", "chroot"}),
+        unknown_dir=frozenset({"R", "chroot", "i", "login"}),
+        flags=frozenset("AbBEeHiKklNnPSsVv"),
+        optional=frozenset("h"),
     ),
-    "nice": _Options(frozenset("n"), {"adjustment": True, "help": False, "version": False}),
+    "nice": _Options(
+        frozenset("n"),
+        {"adjustment": True, "help": False, "version": False},
+        flags=frozenset("0123456789"),  # the old `nice -5` spelling
+    ),
     "timeout": _Options(
         frozenset("ks"),
         {
@@ -700,6 +716,7 @@ _WRAPPER_OPTIONS: dict[str, _Options] = {
             "help": False,
             "version": False,
         },
+        flags=frozenset("fpv"),
     ),
     "time": _Options(
         frozenset("fo"),
@@ -713,8 +730,10 @@ _WRAPPER_OPTIONS: dict[str, _Options] = {
             "help": False,
             "version": False,
         },
+        flags=frozenset("apqvV"),
     ),
-    "exec": _Options(frozenset("a"), {}),
+    "exec": _Options(frozenset("a"), {}, flags=frozenset("cl")),
+    "command": _Options(frozenset(), {}, flags=frozenset("pvV")),
 }
 _NO_OPTIONS = _Options(frozenset(), {})
 
@@ -728,10 +747,11 @@ class _Wrapped(NamedTuple):
     split: bool  # env -S: the command is spelled inside one string
 
 
-def _wrapper_options(tokens: list[str], i: int, name: str) -> tuple[int, _Wrapped]:
+def _wrapper_options(tokens: list[str], i: int, name: str) -> tuple[int, _Wrapped, bool]:
     """Read the options of a wrapper whose first option is ``tokens[i]``.
 
-    Returns the index after the options and what they say. Values are consumed
+    Returns the index after the options, what they say, and whether the walk
+    stopped on an option it does not know (the index is then that option's). Values are consumed
     the way getopt consumes them, so ``env -u -C`` unsets a variable named
     ``-C``, a later ``-C`` replaces an earlier one, and ``--`` ends the options.
     """
@@ -752,7 +772,7 @@ def _wrapper_options(tokens: list[str], i: int, name: str) -> tuple[int, _Wrappe
         if tok == "--":
             i += 1
             break
-        if tok == "-" and spec.flags is not None:
+        if tok == "-" and spec.strict:
             i += 1  # env's `-` is -i
             continue
         if not tok.startswith("-") or tok == "-":
@@ -763,7 +783,9 @@ def _wrapper_options(tokens: list[str], i: int, name: str) -> tuple[int, _Wrappe
             matches = [option] if option in spec.long else []
             matches = matches or [o for o in spec.long if o.startswith(option)]
             if len(matches) != 1:
-                understood = understood and not spec.strict
+                if not spec.strict:
+                    return i, _Wrapped(name, chdir, understood, split), True
+                understood = False
             else:
                 if spec.long[matches[0]] and not eq:
                     value, i = nxt, i + 1
@@ -771,16 +793,19 @@ def _wrapper_options(tokens: list[str], i: int, name: str) -> tuple[int, _Wrappe
             i += 1
             continue
         for j, ch in enumerate(tok[1:], start=1):
-            if ch in spec.values:
+            if ch in spec.values or ch in spec.optional:
                 value = tok[j + 1 :]
-                if not value:
+                if not value and ch in spec.values:
                     value, i = nxt, i + 1
                 take(ch, value)
                 break
-            if spec.flags is not None and ch not in spec.flags:
+            if ch not in spec.flags:
+                if not spec.strict:
+                    return i, _Wrapped(name, chdir, understood, split), True
                 understood = False
+            take(ch, "")
         i += 1
-    return i, _Wrapped(name, chdir, understood, split)
+    return i, _Wrapped(name, chdir, understood, split), False
 
 
 def _wrapper_name(tok: str) -> str:
@@ -808,8 +833,10 @@ def _command_prefix(tokens: list[str]) -> tuple[int, list[_Wrapped]]:
         name = _wrapper_name(tok)
         if name not in _WRAPPERS and name != "env":
             break
-        i, seen = _wrapper_options(tokens, i + 1, name)
+        i, seen, stopped = _wrapper_options(tokens, i + 1, name)
         wrapped.append(seen)
+        if stopped:
+            break
         if name == "timeout" and i < len(tokens):
             i += 1  # its duration
         if name == "env":
