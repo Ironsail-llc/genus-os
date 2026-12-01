@@ -324,6 +324,7 @@ class WorkflowBacklog:
         cursor = "-"
         slots: asyncio.Semaphore | None = None
         ha = _ha()
+        breaker_stopped = False
         while True:
             if ha and not self._leader():
                 # Another replica leads and runs this backlog. Start over from
@@ -387,11 +388,17 @@ class WorkflowBacklog:
                 release_breaker_probe,
             )
 
-            if check_workflow_breaker(f"workflow:{workflow_id}", tenant_id=self.tenant_id):
+            if check_workflow_breaker(
+                f"workflow:{workflow_id}",
+                tenant_id=self.tenant_id,
+                record_stop=not breaker_stopped,
+            ):
+                breaker_stopped = True
                 slots.release()
                 cursor = before
                 await _wake_or_sleep(wake, ERROR_RETRY_SECONDS)
                 continue
+            breaker_stopped = False
             try:
                 stamp = await self._admit(wf)
             except BaseException:

@@ -881,19 +881,30 @@ class TestSchedulerAndHooksWiring:
         assert trips_after == trips_before + 1.0
         assert mock_create_task.call_count == 1
 
-        # Advance past cooldown -> allows single half-open probe, blocks concurrent 2nd tick
+        # Advance past cooldown -> persisted DB pause stays OPEN (does NOT auto-lift for
+        # slower hourly/daily cron jobs), matching agent_schedules.consecutive_errors and
+        # the Automations reset-breaker contract.
         clock.advance(901.0)
         with patch("robothor.engine.tracking.get_schedule", return_value=recent_schedule):
-            assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is False
             assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is True
 
-        # Cold-start with last_run_at already older than cooldown admits probe directly
+        # Cold-start with an hourly/daily job whose last_run_at is 2 hours ago MUST stay skipped
         fleet.agent_breaker.reset("db-agent")
         old_schedule = {
             "consecutive_errors": 5,
-            "last_run_at": datetime.now(UTC) - timedelta(seconds=1200),
+            "last_run_at": datetime.now(UTC) - timedelta(seconds=7200),
         }
-        with patch("robothor.engine.tracking.get_schedule", return_value=old_schedule):
+        with (
+            patch("robothor.engine.tracking.get_schedule", return_value=old_schedule),
+            patch("robothor.crm.dal.create_task", MagicMock(return_value="task-2")) as mock_task2,
+        ):
+            assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is True
+            assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is True
+            assert mock_task2.call_count == 1
+
+        # Operator resets DB consecutive_errors via Automations dashboard -> unpauses cleanly
+        reset_schedule = {"consecutive_errors": 0, "last_run_at": datetime.now(UTC)}
+        with patch("robothor.engine.tracking.get_schedule", return_value=reset_schedule):
             assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is False
 
     @pytest.mark.asyncio
@@ -982,6 +993,11 @@ class TestSchedulerAndHooksWiring:
         )
 
         # Trip BEFORE resuming a non-empty backlog (simulates kill-switch on queued work)
+        from robothor.engine import metrics
+
+        stops_before = metrics.BUDGET_STOPS_TOTAL.labels(
+            stop="agent_error_breaker", mode="enforce"
+        )._value.get()
         get_fleet_breakers().agent_breaker.manual_trip("workflow:demo", "kill-switch active")
         backlog = workflow_backlog.WorkflowBacklog("test-tenant", lambda: wf_engine)
         await fake_redis.xadd(
@@ -998,6 +1014,11 @@ class TestSchedulerAndHooksWiring:
             await asyncio.sleep(0.08)
             assert wf_engine.execute.await_count == 0
             assert await fake_redis.xlen(backlog.key("demo")) == 1
+            # Multiple 0.02s retry polls must emit only ONE admission budget_stop, not one per poll
+            stops_after = metrics.BUDGET_STOPS_TOTAL.labels(
+                stop="agent_error_breaker", mode="enforce"
+            )._value.get()
+            assert stops_after == stops_before + 1.0
 
             # Reset breaker -> queued entry now drains and executes once
             get_fleet_breakers().agent_breaker.reset("workflow:demo")

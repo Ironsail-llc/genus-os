@@ -177,6 +177,7 @@ class _ScopeState:
     state: str = "closed"  # "closed" | "open" | "half_open"
     open_until: float = 0.0
     manual: bool = False
+    persisted_pause: bool = False
     probe_in_flight: bool = False
     probe_started_at: float = 0.0
     trip_reason: str = ""
@@ -326,7 +327,7 @@ class AgentErrorBreaker:
                 )
 
             if st.state == "open":
-                if not st.manual and now_ts >= st.open_until:
+                if not st.manual and not st.persisted_pause and now_ts >= st.open_until:
                     st.state = "half_open"
                     st.probe_in_flight = True
                     st.probe_started_at = now_ts
@@ -400,7 +401,7 @@ class AgentErrorBreaker:
             if st.state == "closed":
                 return False
             if st.state == "open":
-                return st.manual or now_ts < st.open_until
+                return st.manual or st.persisted_pause or now_ts < st.open_until
             probe_ttl = float(max(cooldown_seconds, 60))
             probe_expired = (
                 st.probe_in_flight
@@ -433,45 +434,48 @@ class AgentErrorBreaker:
     ) -> None:
         """Synchronize persisted ``agent_schedules`` error counts into breaker state.
 
-        Emits a trip at most once on the ``closed -> open`` transition and honors
-        ``cooldown_seconds`` against ``last_run_at`` so scheduled jobs recover via
-        a single ``half_open`` probe after cooldown instead of staying wedged.
-        Respects ``ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS=0`` as disabled.
+        Persisted DB schedule pauses stay open until an operator resets the
+        schedule (via ``POST /api/breakers/{scope}/reset`` or the Automations
+        ``reset-breaker`` endpoint), matching ``agent_schedules.consecutive_errors``
+        so slower hourly/daily jobs are never silently unpaused after cooldown.
+        Emits a trip at most once per open episode and respects
+        ``ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS=0`` as disabled.
         """
-        consec_limit, _, _, _, _, cooldown_seconds = self._config()
+        _ = last_run_at
+        consec_limit, _, _, _, _, _ = self._config()
         threshold = consec_limit if consec_limit >= 0 else db_error_threshold
-        if threshold <= 0 or consecutive_errors < threshold:
-            return
-
-        now_ts = self._now()
-        elapsed = _elapsed_since_last_run(last_run_at)
-        reason = f"consecutive_errors ({consecutive_errors}/{threshold})"
 
         with self._lock:
+            if threshold <= 0 or consecutive_errors < threshold:
+                st = self._scopes.get(scope)
+                if st is not None and st.persisted_pause and not st.manual:
+                    st.persisted_pause = False
+                    st.consecutive_errors = max(0, consecutive_errors)
+                    st.consecutive_identical_errors = 0
+                    st.last_error_signature = ""
+                    st.state = "closed"
+                    st.open_until = 0.0
+                    st.probe_in_flight = False
+                    st.probe_started_at = 0.0
+                    st.trip_reason = ""
+                    st.trip_setting = ""
+                    st.trip_observed = None
+                    st.trip_limit = None
+                    st.pause_task_created = False
+                    emit_breaker_recovery(
+                        breaker=budget_stops.AGENT_ERROR_BREAKER,
+                        scope=scope,
+                        reason="persisted_schedule_reset",
+                    )
+                return
+
             st = self._scopes.setdefault(scope, _ScopeState())
-            if st.manual or st.state in ("open", "half_open"):
-                return
-
             st.consecutive_errors = max(st.consecutive_errors, consecutive_errors)
-            if elapsed is not None and cooldown_seconds > 0:
-                remaining = max(0.0, float(cooldown_seconds) - elapsed)
-            else:
-                remaining = float(max(1, cooldown_seconds))
-
-            if remaining <= 0.0:
-                # Cooldown already elapsed since last_run_at: prime open_until so
-                # check(scope) transitions directly to half_open for a single probe.
-                st.state = "open"
-                st.manual = False
-                st.probe_in_flight = False
-                st.probe_started_at = 0.0
-                st.open_until = now_ts
-                st.trip_reason = reason
-                st.trip_setting = "ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS"
-                st.trip_observed = consecutive_errors
-                st.trip_limit = threshold
+            st.persisted_pause = True
+            if st.manual or st.state == "open":
                 return
 
+            reason = f"consecutive_errors ({consecutive_errors}/{threshold})"
             self._open_scope(
                 scope,
                 st,
@@ -479,7 +483,7 @@ class AgentErrorBreaker:
                 setting="ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS",
                 observed=consecutive_errors,
                 limit=threshold,
-                cooldown_seconds=remaining,
+                cooldown_seconds=0,
             )
 
     def record_outcome(
@@ -666,6 +670,7 @@ class AgentErrorBreaker:
                 st.state = "closed"
                 st.open_until = 0.0
                 st.manual = False
+                st.persisted_pause = False
                 st.probe_in_flight = False
                 st.probe_started_at = 0.0
                 st.trip_reason = ""
@@ -710,12 +715,17 @@ class AgentErrorBreaker:
         errors = sum(1 for _, ok_flag, _ in st.outcomes if not ok_flag)
         remaining: float | None = None
         if st.state == "open":
-            remaining = None if st.manual else max(0.0, round(st.open_until - now_ts, 1))
+            remaining = (
+                None
+                if (st.manual or st.persisted_pause)
+                else max(0.0, round(st.open_until - now_ts, 1))
+            )
         return {
             "scope": scope,
             "state": st.state,
             "mode": "enforce",
             "manual": st.manual,
+            "persisted_pause": st.persisted_pause,
             "reason": st.trip_reason,
             "consecutive_errors": st.consecutive_errors,
             "consecutive_identical_errors": st.consecutive_identical_errors,
@@ -1234,23 +1244,32 @@ def is_workflow_breaker_blocked(workflow_id: str) -> bool:
     return not fleet.spend_breaker.check(scope).allowed
 
 
-def check_workflow_breaker(workflow_id: str, *, tenant_id: str) -> bool:
+def check_workflow_breaker(
+    workflow_id: str,
+    *,
+    tenant_id: str,
+    record_stop: bool = True,
+) -> bool:
     """Check AgentErrorBreaker and SpendVelocityBreaker for ``workflow:<id>``.
 
-    Returns True when the workflow run should be skipped.
+    Returns True when the workflow run should be skipped. Pass ``record_stop=False``
+    on high-frequency retry loops (such as backlog drain polls) once an admission
+    stop has already been emitted for the current open episode.
     """
     scope = _workflow_scope(workflow_id)
     fleet = get_fleet_breakers()
     decision = fleet.agent_breaker.check(scope)
     admitted_probe = decision.state == "half_open" and decision.allowed
     if decision.state == "open" or not decision.allowed:
-        _publish_admission_stop(decision, agent_id=scope, tenant_id=tenant_id)
+        if record_stop:
+            _publish_admission_stop(decision, agent_id=scope, tenant_id=tenant_id)
         if not decision.allowed:
             return True
 
     spend_decision = fleet.spend_breaker.check(scope)
     if spend_decision.state == "open" or not spend_decision.allowed:
-        _publish_admission_stop(spend_decision, agent_id=scope, tenant_id=tenant_id)
+        if record_stop:
+            _publish_admission_stop(spend_decision, agent_id=scope, tenant_id=tenant_id)
         if not spend_decision.allowed:
             if admitted_probe:
                 fleet.agent_breaker.release_probe(scope)

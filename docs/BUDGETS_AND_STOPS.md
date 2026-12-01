@@ -148,9 +148,11 @@ or turn limits, the engine uses rolling anomaly circuit-breakers in
   transition to `half_open` after `ROBOTHOR_AGENT_BREAKER_COOLDOWN_SECONDS`
   (default `900`), admitting a single probe run; a passing probe closes the
   circuit and clears the pre-recovery failure window, while a failing probe
-  re-opens it. Persisted `agent_schedules.consecutive_errors` rows are
-  synchronized into the breaker on check and honor the same cooldown and
-  single-probe recovery.
+  re-opens it. Persisted `agent_schedules.consecutive_errors` pauses stay
+  `open` until explicitly reset via `POST /api/breakers/{scope}/reset` or the
+  Automations `reset-breaker` endpoint, matching the dashboard's
+  `breaker_tripped` state so slower hourly/daily jobs are never silently
+  unpaused after cooldown.
   * **Enforced paths**: `agent_id` (and `<agent_id>:<kind>`) scopes are enforced
     on scheduled agent runs (cron, heartbeat, worker, ambient) and event-hook
     agent triggers (hook events skipped by an open breaker are delayed-requeued
