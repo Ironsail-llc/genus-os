@@ -1,3 +1,9 @@
+## [1.143.0](https://github.com/Ironsail-llc/genus-os/compare/v1.142.0...v1.143.0) (2026-12-01)
+
+### Features
+
+* **engine:** add tiers, litellm memory, and llm steps (GEN-1027) ([#960](https://github.com/Ironsail-llc/genus-os/issues/960)) ([c67b32f](https://github.com/Ironsail-llc/genus-os/commit/c67b32ffc912d9096e26f2f06bd0b3b18f3960bb))
+
 ## [1.142.0](https://github.com/Ironsail-llc/genus-os/compare/v1.141.0...v1.142.0) (2026-11-30)
 
 ### Features
