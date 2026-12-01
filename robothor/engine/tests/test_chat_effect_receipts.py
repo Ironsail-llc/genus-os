@@ -125,3 +125,51 @@ def test_operator_reconciliation_keeps_its_wording(records, monkeypatch):  # noq
     (receipt,) = result["effects"]
     assert receipt["operator_reconciled"] and not receipt["expired"]
     assert "An operator recorded reconciliation" in result["text"]
+
+
+async def test_missing_parent_rejection_keeps_its_receipt(records, monkeypatch):  # noqa: F811
+    """A create_task refused for a missing parent stays visible to the operator."""
+    from types import SimpleNamespace
+
+    from robothor.crm.dal import classify_create_task_error
+    from robothor.engine.runtime.current import active_context
+    from robothor.engine.tools import dispatch
+
+    class ParentForeignKeyError(Exception):
+        pgcode = "23503"
+        diag = SimpleNamespace(constraint_name="crm_tasks_parent_task_id_fkey")
+
+    auth, client = identity(), str(uuid4())
+    run = insert(records, auth, client, status="failed", verified_status=None)
+    monkeypatch.setattr(effects, "get_connection", records)
+    parent = "00000000-0000-4000-8000-000000000001"
+
+    async def create_task(args, tool_context):
+        return classify_create_task_error(ParentForeignKeyError(), parent)
+
+    monkeypatch.setattr(dispatch, "_get_handlers", lambda: {"create_task": create_task})
+    monkeypatch.setattr(
+        "robothor.engine.tools.get_registry",
+        lambda: SimpleNamespace(get_adapter_route=lambda name: None),
+    )
+    ctx = ExecutionContext(auth.tenant_id, auth.user_id, str(uuid4()))
+    token = active_context.set(ctx)
+    try:
+        result = await dispatch._execute_tool(
+            "create_task",
+            {"title": "Child", "parentTaskId": parent},
+            agent_id="main",
+            run_id=run,
+            tenant_id=auth.tenant_id,
+            user_id=auth.user_id,
+            user_role="service",
+        )
+    finally:
+        active_context.reset(token)
+    assert result["code"] == "invalid_parent_task"
+
+    outcome = chat_recovery.read_outcome(auth, "web:main", client)
+    (receipt,) = outcome["effects"]
+    assert receipt["status"] == "not_applied" and not receipt["verified"]
+    assert not outcome["reconciliation_pending"]
+    assert "The audit confirms that this action was not applied." in outcome["text"]
