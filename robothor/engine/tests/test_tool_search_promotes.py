@@ -292,3 +292,43 @@ class TestTheRecheckIsTheRunsOwnAllowSet:
             ), "a published allow-set is the boundary, not the manifest's own"
         finally:
             clear_deferred_allowed(token)
+
+
+class TestASubAgentDoesNotInheritItsParentsPromotionSink:
+    """``spawn_agent`` awaits the child's run inline in the parent's task, so
+    the child starts with the parent's context, promotion sink included. A
+    child that is not deferred has no sink of its own: its searches promote
+    nothing, the parent's sink is not written to, and the parent's sink is
+    back in place once the child has finished."""
+
+    @staticmethod
+    def _registry(defer: bool, grant: set[str]):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            should_defer=lambda config, **_: defer,
+            deferred_whitelist=lambda config, **_: frozenset(grant),
+        )
+
+    def test_a_non_deferred_child_of_a_deferred_parent_promotes_nothing(self) -> None:
+        from robothor.engine.tools.dispatch import (
+            get_promoted_tools,
+            promote_tools,
+        )
+        from robothor.engine.toolset_prep import publish_toolset, withdraw_toolset
+
+        parent_cfg = _config({"id": "parent", "name": "parent", "tools_allowed": ["exec"]})
+        child_cfg = _config({"id": "child", "name": "child", "tools_allowed": ["read_file"]})
+        parent = publish_toolset(self._registry(True, {"exec", "tool_call"}), parent_cfg, ["exec"])
+        try:
+            assert promote_tools(["exec"]) == ["exec"], "precondition: the parent has a sink"
+            child = publish_toolset(self._registry(False, set()), child_cfg, ["read_file"])
+            try:
+                assert get_promoted_tools() == frozenset()
+                assert promote_tools(["read_file"]) == []
+            finally:
+                withdraw_toolset(child)
+            assert get_promoted_tools() == frozenset({"exec"})
+        finally:
+            withdraw_toolset(parent)
+        assert get_promoted_tools() == frozenset()
