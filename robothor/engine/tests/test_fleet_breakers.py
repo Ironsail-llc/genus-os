@@ -902,6 +902,24 @@ class TestSchedulerAndHooksWiring:
             assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is True
             assert mock_task2.call_count == 1
 
+        # Cron persisted pause on bare agent_id MUST NOT block heartbeat or hook triggers
+        with (
+            patch("robothor.engine.tracking.get_schedule", return_value=None),
+        ):
+            assert check_scheduled_breaker("db-agent:heartbeat", agent, tenant_id="t1") is False
+        from robothor.engine.fleet_breakers import check_hook_breaker
+
+        assert check_hook_breaker("db-agent", tenant_id="t1") is False
+
+        # Manual kill-switch on bare agent_id STILL blocks heartbeat and hooks
+        fleet.agent_breaker.manual_trip("db-agent", "operator kill-switch")
+        with patch("robothor.engine.tracking.get_schedule", return_value=None):
+            assert check_scheduled_breaker("db-agent:heartbeat", agent, tenant_id="t1") is True
+        assert check_hook_breaker("db-agent", tenant_id="t1") is True
+        fleet.agent_breaker.reset("db-agent")
+        with patch("robothor.engine.tracking.get_schedule", return_value=old_schedule):
+            assert check_scheduled_breaker("db-agent", agent, tenant_id="t1") is True
+
         # Operator resets DB consecutive_errors via Automations dashboard -> unpauses cleanly
         reset_schedule = {"consecutive_errors": 0, "last_run_at": datetime.now(UTC)}
         with patch("robothor.engine.tracking.get_schedule", return_value=reset_schedule):

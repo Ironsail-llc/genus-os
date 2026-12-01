@@ -301,8 +301,14 @@ class AgentErrorBreaker:
                 state="open",
             )
 
-    def check(self, scope: str) -> BreakerDecision:
-        """Evaluate whether ``scope`` may start a run right now."""
+    def check(self, scope: str, *, include_persisted_pause: bool = True) -> BreakerDecision:
+        """Evaluate whether ``scope`` may start a run right now.
+
+        Pass ``include_persisted_pause=False`` when checking a parent ``agent_id``
+        from a distinct execution path (e.g. heartbeat/worker/hook) so a cron
+        job's persisted ``agent_schedules.consecutive_errors`` latch only pauses
+        that schedule key without freezing unrelated paths on the same agent.
+        """
         _, _, _, _, window_seconds, cooldown_seconds = self._config()
         now_ts = self._now()
         with self._lock:
@@ -327,6 +333,19 @@ class AgentErrorBreaker:
                 )
 
             if st.state == "open":
+                if (
+                    not include_persisted_pause
+                    and st.persisted_pause
+                    and not st.manual
+                    and now_ts >= st.open_until
+                ):
+                    return BreakerDecision(
+                        allowed=True,
+                        state="closed",
+                        mode="enforce",
+                        breaker=budget_stops.AGENT_ERROR_BREAKER,
+                        scope=scope,
+                    )
                 if not st.manual and not st.persisted_pause and now_ts >= st.open_until:
                     st.state = "half_open"
                     st.probe_in_flight = True
@@ -485,6 +504,7 @@ class AgentErrorBreaker:
                 limit=threshold,
                 cooldown_seconds=0,
             )
+            st.open_until = 0.0
 
     def record_outcome(
         self,
@@ -1179,11 +1199,12 @@ def check_scheduled_breaker(
     except Exception as exc:  # noqa: BLE001 - DB read failure lets in-memory checks continue
         logger.warning("Circuit breaker check failed for %s: %s", dedup_key, exc)
 
-    # 2. In-memory AgentErrorBreaker (check both dedup_key and bare agent_id)
+    # 2. In-memory AgentErrorBreaker (check both dedup_key and bare agent_id;
+    # persisted DB schedule pause applies only to the schedule's own dedup_key)
     scopes = (dedup_key,) if dedup_key == agent_config.id else (dedup_key, agent_config.id)
     probed_scopes: list[str] = []
-    for scope in scopes:
-        decision = fleet.agent_breaker.check(scope)
+    for idx, scope in enumerate(scopes):
+        decision = fleet.agent_breaker.check(scope, include_persisted_pause=(idx == 0))
         if decision.state == "half_open" and decision.allowed:
             probed_scopes.append(scope)
         if decision.state == "open" or not decision.allowed:
@@ -1214,10 +1235,13 @@ def check_scheduled_breaker(
 def check_hook_breaker(agent_id: str, *, tenant_id: str) -> bool:
     """Check AgentErrorBreaker and SpendVelocityBreaker before a hook run.
 
-    Returns True when the hook run should be skipped.
+    Returns True when the hook run should be skipped. A cron schedule's
+    persisted ``agent_schedules.consecutive_errors`` pause does not block
+    inbound hook triggers on the same agent; manual kill-switches and live
+    in-memory trips still apply.
     """
     fleet = get_fleet_breakers()
-    decision = fleet.agent_breaker.check(agent_id)
+    decision = fleet.agent_breaker.check(agent_id, include_persisted_pause=False)
     admitted_probe = decision.state == "half_open" and decision.allowed
     if decision.state == "open" or not decision.allowed:
         _publish_admission_stop(decision, agent_id=agent_id, tenant_id=tenant_id)
