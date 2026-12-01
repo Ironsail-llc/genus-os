@@ -157,6 +157,17 @@ class TestCache:
         assert await source.token() == "tok-2"
         assert len(seen) == 2
 
+    async def test_forgetting_a_stale_token_keeps_the_fresh_one(self):
+        transport, seen = _token_server(["tok-1", "tok-2", "tok-3"])
+        source = OAuthClientCredentialsTokenSource(_creds(), transport=transport)
+
+        assert await source.token() == "tok-1"
+        source.forget("tok-1")
+        assert await source.token() == "tok-2"
+        source.forget("tok-1")  # a late 401 for the old token
+        assert await source.token() == "tok-2"
+        assert len(seen) == 2
+
     async def test_token_without_lifetime_is_not_cached(self):
         transport, seen = _token_server(["tok-1", "tok-2"], expires_in=0)
         source = OAuthClientCredentialsTokenSource(_creds(), transport=transport)
@@ -228,6 +239,39 @@ class TestSecretsNeverLeak:
             await source.token()
 
         assert SECRET not in str(info.value)
+
+    async def test_code_shaped_but_unknown_error_is_not_echoed(self, caplog):
+        # Lowercase letters only: the shape of an OAuth code, not a known one.
+        echoed = "abcdefghsecretvalue"
+        transport, _ = _token_server([], status=401, body={"error": echoed})
+        source = OAuthClientCredentialsTokenSource(_creds(), transport=transport)
+
+        with caplog.at_level(logging.DEBUG), pytest.raises(OAuthTokenError) as info:
+            await source.token()
+
+        assert echoed not in str(info.value)
+        assert echoed not in caplog.text
+        assert "HTTP 401" in str(info.value)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "invalid_request",
+            "invalid_client",
+            "invalid_grant",
+            "unauthorized_client",
+            "unsupported_grant_type",
+            "invalid_scope",
+        ],
+    )
+    async def test_known_oauth_error_codes_are_kept(self, code):
+        transport, _ = _token_server([], status=400, body={"error": code})
+        source = OAuthClientCredentialsTokenSource(_creds(), transport=transport)
+
+        with pytest.raises(OAuthTokenError) as info:
+            await source.token()
+
+        assert code in str(info.value)
 
     async def test_transport_failure_message_carries_no_secret(self, caplog):
         def handler(request: httpx.Request) -> httpx.Response:

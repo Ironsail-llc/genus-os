@@ -8,6 +8,7 @@ both the token endpoint and the MCP endpoint.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -19,6 +20,7 @@ import pytest
 from robothor.engine import adapters
 from robothor.engine.adapters import _parse_adapter
 from robothor.engine.mcp_client import (
+    McpAuthError,
     McpClientPool,
     McpHttpSession,
     McpServerConfig,
@@ -119,6 +121,40 @@ class TestParseAuth:
 
     def test_non_http_token_url_is_refused(self):
         assert _parse_adapter(_adapter_yaml(token_url="file:///etc/passwd")) is None
+
+    def test_explicitly_empty_auth_block_is_refused(self):
+        # `auth:` with no value is a declared block the engine cannot honour,
+        # not an omitted one: it must not load as an unauthenticated adapter.
+        data = _adapter_yaml()
+        data["auth"] = None
+        assert _parse_adapter(data) is None
+
+    def test_plaintext_remote_token_url_is_refused(self):
+        assert _parse_adapter(_adapter_yaml(token_url="http://auth.example.com/token")) is None
+
+    def test_plaintext_remote_mcp_url_is_refused_with_auth(self):
+        data = _adapter_yaml()
+        data["url"] = "http://mcp.example.com/_mcp"
+        assert _parse_adapter(data) is None
+
+    @pytest.mark.parametrize(
+        "host", ["localhost.attacker.example", "127.0.0.1.attacker.example", "10.0.0.5"]
+    )
+    def test_plaintext_lookalike_or_private_host_is_refused(self, host):
+        assert _parse_adapter(_adapter_yaml(token_url=f"http://{host}/token")) is None
+
+    @pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+    def test_plaintext_loopback_is_allowed(self, host):
+        data = _adapter_yaml(token_url=f"http://{host}:8080/token")
+        data["url"] = f"http://{host}:9000/_mcp"
+        adapter = _parse_adapter(data)
+        assert adapter is not None and adapter.auth is not None
+
+    def test_plaintext_url_without_auth_is_unchanged(self):
+        data = _adapter_yaml()
+        del data["auth"]
+        data["url"] = "http://mcp.example.com/_mcp"
+        assert _parse_adapter(data) is not None
 
     def test_auth_on_a_stdio_adapter_is_refused(self):
         data = _adapter_yaml()
@@ -283,6 +319,66 @@ class TestSessionAuth:
         assert request.headers.get_list("Authorization") == ["Bearer tok-1"]
         assert request.headers["X-Static"] == "kept"
 
+    async def test_403_is_reported_by_status_only(self):
+        server = _Server(mcp_statuses=[403])
+        session = _session(server)
+
+        result = await session.call_tool("a", {})
+
+        assert result == {"error": "MCP server 'platform' answered HTTP 403"}
+
+    async def test_late_401_does_not_evict_a_freshly_minted_token(self):
+        # Two requests present tok-1 together. The first 401 re-mints tok-2 and
+        # its retry succeeds; only then does the second 401 for tok-1 arrive,
+        # and it must not evict tok-2.
+        mints = 0
+        rejected = 0
+        both_sent = asyncio.Event()
+        fresh_used = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal mints, rejected
+            if str(request.url) == TOKEN_URL:
+                mints += 1
+                return httpx.Response(
+                    200, json={"access_token": f"tok-{mints}", "expires_in": 3600}
+                )
+            if request.headers["Authorization"] == "Bearer tok-1":
+                rejected += 1
+                if rejected == 1:
+                    await both_sent.wait()
+                else:
+                    both_sent.set()
+                    await fresh_used.wait()
+                return httpx.Response(401, json={"error": "revoked"})
+            fresh_used.set()
+            body = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body.get("id"),
+                    "result": {"content": [{"type": "text", "text": json.dumps({"ok": True})}]},
+                },
+            )
+
+        config = McpServerConfig(
+            name="platform",
+            url=MCP_URL,
+            protocol="2026-07-28",
+            auth=OAuthClientCredentials(
+                token_url=TOKEN_URL, client_id="client-123", client_secret="the-secret"
+            ),
+        )
+        session = McpHttpSession(config, transport=httpx.MockTransport(handler))
+
+        results = await asyncio.wait_for(
+            asyncio.gather(session.call_tool("a", {}), session.call_tool("b", {})), timeout=5
+        )
+
+        assert results == [{"ok": True}, {"ok": True}]
+        assert mints == 2
+
     async def test_no_auth_sends_no_authorization_header(self):
         server = _Server()
         config = McpServerConfig(name="plain", url=MCP_URL, protocol="2026-07-28")
@@ -393,3 +489,148 @@ class TestSessionNeverLeaksCredentials:
 
         assert self.SECRET not in caplog.text
         assert "tok-1" not in caplog.text
+
+
+class TestDiscoveryCache:
+    """A token failure during discovery must not be cached as "no tools"."""
+
+    async def test_token_failure_is_not_cached_as_an_empty_tool_list(self):
+        token_up = False
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == TOKEN_URL:
+                if not token_up:
+                    return httpx.Response(503, json={"error": "temporarily_unavailable"})
+                return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+            body = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body.get("id"),
+                    "result": {"tools": [{"name": "search_actions"}]},
+                },
+            )
+
+        pool = McpClientPool()
+        pool.register(
+            McpServerConfig(
+                name="platform",
+                url=MCP_URL,
+                protocol="2026-07-28",
+                auth=OAuthClientCredentials(
+                    token_url=TOKEN_URL, client_id="client-123", client_secret="the-secret"
+                ),
+            )
+        )
+        session = await pool.get_session("platform")
+        session._transport = httpx.MockTransport(handler)  # type: ignore[union-attr]
+        session._token_source._transport = session._transport  # type: ignore[union-attr]
+
+        with pytest.raises(McpAuthError):
+            await pool.list_tools_cached("platform")
+
+        token_up = True
+        tools = await pool.list_tools_cached("platform")
+        assert [t["name"] for t in tools] == ["search_actions"]
+
+    async def test_refused_token_during_discovery_raises(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+            return httpx.Response(401, json={"error": "unauthorized"})
+
+        config = McpServerConfig(
+            name="platform",
+            url=MCP_URL,
+            protocol="2026-07-28",
+            auth=OAuthClientCredentials(
+                token_url=TOKEN_URL, client_id="client-123", client_secret="the-secret"
+            ),
+        )
+        session = McpHttpSession(config, transport=httpx.MockTransport(handler))
+
+        with pytest.raises(McpAuthError):
+            await session.list_tools()
+
+
+class TestSessionLeakPathsBeyond401:
+    """Every unsuccessful OAuth response, and every discovery failure, carries
+    neither the client secret nor a minted token into logs or error text."""
+
+    SECRET = "the-client-secret-value"
+    TOKEN = "minted-bearer-value"
+
+    def _session(self, mcp: Any) -> McpHttpSession:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(200, json={"access_token": self.TOKEN, "expires_in": 3600})
+            return mcp(request)
+
+        config = McpServerConfig(
+            name="platform",
+            url=MCP_URL,
+            protocol="2026-07-28",
+            auth=OAuthClientCredentials(
+                token_url=TOKEN_URL, client_id="client-123", client_secret=self.SECRET
+            ),
+        )
+        return McpHttpSession(config, transport=httpx.MockTransport(handler))
+
+    def _assert_clean(self, *texts: str) -> None:
+        for text in texts:
+            assert self.SECRET not in text
+            assert self.TOKEN not in text
+
+    @pytest.mark.parametrize("status", [403, 500])
+    async def test_json_echo_of_the_bearer(self, status, caplog):
+        session = self._session(
+            lambda r: httpx.Response(status, json={"error": r.headers["Authorization"]})
+        )
+        with caplog.at_level(logging.DEBUG):
+            result = await session.call_tool("a", {})
+        assert str(status) in json.dumps(result)
+        self._assert_clean(json.dumps(result), caplog.text)
+
+    async def test_plain_text_echo_of_the_bearer(self, caplog):
+        session = self._session(
+            lambda r: httpx.Response(
+                403,
+                text=f"denied {r.headers['Authorization']}",
+                headers={"content-type": "text/plain"},
+            )
+        )
+        with caplog.at_level(logging.DEBUG):
+            result = await session.call_tool("a", {})
+        self._assert_clean(json.dumps(result), caplog.text)
+
+    async def test_discovery_failure_text(self, caplog):
+        session = self._session(
+            lambda r: httpx.Response(401, json={"error": r.headers["Authorization"]})
+        )
+        with caplog.at_level(logging.DEBUG), pytest.raises(McpAuthError) as info:
+            await session.list_tools()
+        self._assert_clean(str(info.value), repr(info.value), caplog.text)
+
+    async def test_token_endpoint_echoing_a_code_shaped_secret(self, caplog):
+        code_shaped = "lowercasesecretvalue"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(401, json={"error": code_shaped})
+            raise AssertionError("MCP endpoint must not be called without a token")
+
+        config = McpServerConfig(
+            name="platform",
+            url=MCP_URL,
+            protocol="2026-07-28",
+            auth=OAuthClientCredentials(
+                token_url=TOKEN_URL, client_id="client-123", client_secret=code_shaped
+            ),
+        )
+        session = McpHttpSession(config, transport=httpx.MockTransport(handler))
+        with caplog.at_level(logging.DEBUG):
+            result = await session.call_tool("a", {})
+        assert "error" in result
+        assert code_shaped not in json.dumps(result)
+        assert code_shaped not in caplog.text
