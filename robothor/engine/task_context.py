@@ -34,18 +34,19 @@ def make_context(
         and not m.get("author_agent_id")
         and isinstance(m.get("content"), str)
     ]
-    return {
+    record: dict[str, Any] = {
         "version": 1,
         "request": request,
-        "objective": request,
-        "recent_context": [
-            {"role": m["role"], "content": m["content"][-8000:]} for m in turns[-4:]
-        ],
         "mode": mode,
         "plan_id": plan_id,
         "run_id": run_id,
         "steering": [],
     }
+    if turns:
+        record["recent_context"] = [
+            {"role": m["role"], "content": m["content"][-8000:]} for m in turns[-4:]
+        ]
+    return record
 
 
 def read_context(messages: list[dict[str, Any]]) -> dict[str, Any] | None:

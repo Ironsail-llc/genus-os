@@ -66,6 +66,8 @@ _CONTROL_PATHS = (
     re.compile(r"^/api/workflows/[^/]+/execute$"),
     # A run's step detail carries every tool input and output the run saw.
     re.compile(r"^/api/workflows/runs/[^/]+$"),
+    # Operator circuit-breaker kill-switch and reset controls (allows slash-containing model IDs).
+    re.compile(r"^/api/breakers/.+/(?:reset|trip)$"),
 )
 
 

@@ -350,6 +350,16 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             # parallel step instead.
             raise ValueError(f"step {s.get('id')!r}: approval steps cannot run inside parallel")
 
+        if step_type in (WorkflowStepType.LLM, WorkflowStepType.CLASSIFY):
+            if not s.get("prompt"):
+                raise ValueError(f"step {s.get('id')!r}: {step_type.value} steps require a prompt")
+            if step_type == WorkflowStepType.CLASSIFY:
+                cats = s.get("categories")
+                if not isinstance(cats, list) or not [c for c in cats if str(c).strip()]:
+                    raise ValueError(
+                        f"step {s.get('id')!r}: classify steps require non-empty categories"
+                    )
+
         if step_type == WorkflowStepType.APPROVAL:
             if not s.get("prompt"):
                 raise ValueError(f"step {s.get('id')!r}: approval steps require a prompt")
@@ -393,6 +403,12 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             parallel_steps=parallel_steps,
             max_concurrent=s.get("max_concurrent", 0),
             prompt=s.get("prompt", ""),
+            system_prompt=s.get("system_prompt", ""),
+            model=str(s.get("model", "") or ""),
+            categories=[str(c) for c in (s.get("categories") or [])],
+            output_schema=s.get("output_schema"),
+            temperature=float(s.get("temperature", 0.0)),
+            max_tokens=int(s.get("max_tokens", 512)),
             approval_timeout_hours=s.get("approval_timeout_hours", 24),
             on_timeout=s.get("on_timeout", "abort"),
             on_reject=s.get("on_reject", ""),
@@ -1017,7 +1033,12 @@ class WorkflowEngine:
             from robothor.engine.task_registry import get_task_registry
 
             get_task_registry().spawn(
-                alert("critical", f"Workflow failed: {run.workflow_id}", error),
+                alert(
+                    "critical",
+                    f"Workflow failed: {run.workflow_id}",
+                    error,
+                    tenant_id=getattr(run, "tenant_id", ""),
+                ),
                 name=f"workflow-failure-alert:{run.workflow_id}",
             )
         except Exception as e:
@@ -1336,6 +1357,14 @@ class WorkflowEngine:
                     self._run_transform_step(step, run, result)
                 elif step.type == WorkflowStepType.APPROVAL:
                     await self._run_approval_step(step, run, result)
+                elif step.type == WorkflowStepType.LLM:
+                    from robothor.engine.workflow_llm import run_llm_step
+
+                    await run_llm_step(step, run.context, result, _render_template)
+                elif step.type == WorkflowStepType.CLASSIFY:
+                    from robothor.engine.workflow_llm import run_classify_step
+
+                    await run_classify_step(step, run.context, result, _render_template)
                 elif step.type == WorkflowStepType.NOOP:
                     result.status = WorkflowStepStatus.COMPLETED
         except workflow_budget.WorkflowDeadlineError as e:
@@ -1906,6 +1935,7 @@ class WorkflowEngine:
                     "critical",
                     f"Approval needed: {run.workflow_id}",
                     f"{req.prompt}\n\n{req.detail}",
+                    tenant_id=getattr(run, "tenant_id", ""),
                 ),
                 name=f"workflow-approval-alert:{run.workflow_id}",
             )
@@ -2195,8 +2225,11 @@ class WorkflowEngine:
 
 
 def _log_step_failure(run: WorkflowRun, result: WorkflowStepResult) -> None:
-    """One ``event=workflow_step_failed`` line with the step's redacted error."""
-    from robothor.engine.log_fields import kv_line, short_reason
+    """One ``event=workflow_step_failed`` line with the step's redacted error.
+
+    A workflow run has no trace of its own, so the line names its tenant only.
+    """
+    from robothor.engine.log_fields import kv_line, scope_fields, short_reason
 
     with contextlib.suppress(Exception):
         logger.warning(
@@ -2210,5 +2243,6 @@ def _log_step_failure(run: WorkflowRun, result: WorkflowStepResult) -> None:
                 tool=result.tool_name,
                 duration_ms=result.duration_ms,
                 reason=short_reason(result.error_message),
+                **scope_fields(run.tenant_id),
             ),
         )

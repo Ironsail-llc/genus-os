@@ -648,9 +648,89 @@ _PLUGIN_SCHEMAS: dict[str, dict[str, Any]] = {
     },
 }
 
+_REMOTE_TENANT = {
+    "type": "string",
+    "description": "The child tenant's id, as org_tools lists it.",
+}
+_REMOTE_TOOL = {"type": "string", "description": "The child tenant's tool, as org_tools names it."}
+_REMOTE_ARGS = {
+    "type": "object",
+    "description": "That tool's own arguments (org_tools with `tenant` and `tool` shows them).",
+}
+
+#: A child company's OWN tools, through the bridge (``handlers/org_remote.py``).
+#: They declare ``tenant`` themselves, so the engine's generic ``tenant``
+#: property is not stamped on them.
+_ORG_REMOTE_SCHEMAS: dict[str, dict[str, Any]] = {
+    "org_tools": {
+        "type": "function",
+        "function": {
+            "name": "org_tools",
+            "description": (
+                "The tools each child tenant's own connectors offer you: per tenant, its "
+                "plugins, its tools (name, read or write, short description) and their "
+                "health checks. `tenant`: that one only. `tenant` + `tool`: that tool's "
+                "parameters and notes. Read-only. Use it when the answer lives in a child's "
+                "system this tenant has no connector for; then org_tool_read."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"tenant": _REMOTE_TENANT, "tool": _REMOTE_TOOL},
+            },
+        },
+    },
+    "org_tool_read": {
+        "type": "function",
+        "function": {
+            "name": "org_tool_read",
+            "description": (
+                "Run one of a child tenant's read tools in that tenant (see org_tools) "
+                "and return its result. Read-only. For tools this tenant has itself, call "
+                "them directly; for CRM, task and run data in a child, pass `tenant` to "
+                "those tools instead."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tenant": _REMOTE_TENANT,
+                    "tool": _REMOTE_TOOL,
+                    "args": _REMOTE_ARGS,
+                },
+                "required": ["tenant", "tool"],
+            },
+        },
+    },
+    "org_tool_write": {
+        "type": "function",
+        "function": {
+            "name": "org_tool_write",
+            "description": (
+                "Run one of a child tenant's write tools in that tenant (see org_tools). "
+                "Changes that tenant's systems: only for the verified owner, in chat, "
+                "never on a scheduled run. `dry_run: true` returns what it would do without "
+                "doing it; preview first when unsure."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tenant": _REMOTE_TENANT,
+                    "tool": _REMOTE_TOOL,
+                    "args": _REMOTE_ARGS,
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "true: describe the change without making it.",
+                    },
+                },
+                "required": ["tenant", "tool"],
+            },
+        },
+    },
+}
+
 #: The organisation rollup (``handlers/org.py``). Its own block, outside
 #: ``get_engine_schemas``, for the size-ratchet reason above.
 _ORG_SCHEMAS: dict[str, dict[str, Any]] = {
+    **_ORG_REMOTE_SCHEMAS,
     "org_overview": {
         "type": "function",
         "function": {
@@ -1861,6 +1941,229 @@ _N8N_SCHEMAS: dict[str, dict[str, Any]] = {
                         "description": "Only this n8n workflow id (from n8n_list_workflows).",
                     },
                 },
+            },
+        },
+    },
+}
+
+
+_DATADOG_WINDOW = {
+    "start": {
+        "type": "string",
+        "description": "Window start: ISO-8601 or Datadog relative such as now-15m, now-1d "
+        "(default now-1h).",
+    },
+    "end": {"type": "string", "description": "Window end, same forms (default now)."},
+}
+_DATADOG_QUERY = {
+    "type": "string",
+    "description": "Datadog log search syntax, e.g. 'status:error service:shop-api' or "
+    "'@http.status_code:>=500'. Empty = every log your organization may read.",
+}
+
+_DATADOG_SCHEMAS: dict[str, dict[str, Any]] = {
+    "datadog_logs_search": {
+        "type": "function",
+        "function": {
+            "name": "datadog_logs_search",
+            "description": (
+                "Search your organization's application and infrastructure logs in Datadog "
+                "(read-only; only your organization's logs are ever searched). Returns log "
+                "lines with timestamp, service, status, host, message, env/version tags, "
+                "trace_id/span_id when the line belongs to a trace, and attributes; personal "
+                "data is masked. Not for what a Genus agent run did: "
+                "use the agent run tools for that."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": _DATADOG_QUERY,
+                    **_DATADOG_WINDOW,
+                    "limit": {"type": "integer", "description": "Rows per page (default 50)."},
+                    "cursor": {
+                        "type": "string",
+                        "description": "next_cursor from the previous page, with the same "
+                        "query and the start/end from that page's window.",
+                    },
+                    "newest_first": {
+                        "type": "boolean",
+                        "description": "Newest log first (default true).",
+                    },
+                },
+            },
+        },
+    },
+    "datadog_logs_aggregate": {
+        "type": "function",
+        "function": {
+            "name": "datadog_logs_aggregate",
+            "description": (
+                "Count your organization's Datadog logs, grouped by facets such as service, "
+                "status or @http.status_code (read-only, scoped to your organization). Use it "
+                "for 'how many errors, from which service' before reading lines."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": _DATADOG_QUERY,
+                    **_DATADOG_WINDOW,
+                    "group_by": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Facets to group by, e.g. ['service', 'status']. Empty = "
+                        "one total.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Groups per facet, largest first (default 25).",
+                    },
+                },
+            },
+        },
+    },
+    "datadog_spans_search": {
+        "type": "function",
+        "function": {
+            "name": "datadog_spans_search",
+            "description": (
+                "Search your organization's APM spans in Datadog (read-only; only your "
+                "organization's spans are ever searched). Returns spans with time, service, "
+                "resource, operation, duration_ms, status/error, trace_id, span_id and env; "
+                "personal data is masked. Use it for slow or failing requests; pass a trace_id "
+                "to datadog_trace_get to see the whole request."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Datadog span search syntax, e.g. 'service:shop-api "
+                        "status:error' or '@duration:>1s'. Empty = every span your "
+                        "organization may read.",
+                    },
+                    **_DATADOG_WINDOW,
+                    "limit": {"type": "integer", "description": "Spans per page (default 50)."},
+                    "cursor": {
+                        "type": "string",
+                        "description": "next_cursor from the previous page, with the same "
+                        "query and window.",
+                    },
+                    "newest_first": {
+                        "type": "boolean",
+                        "description": "Newest span first (default true).",
+                    },
+                },
+            },
+        },
+    },
+    "datadog_trace_get": {
+        "type": "function",
+        "function": {
+            "name": "datadog_trace_get",
+            "description": (
+                "Every span of one trace in your organization's Datadog APM, ordered by start "
+                "time with parent_id so you can read the call tree (read-only). Take the "
+                "trace_id from a log line or a span. A trace that is not your organization's "
+                "reads as not found."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "trace_id": {
+                        "type": "string",
+                        "description": "The trace id: hex or decimal digits.",
+                    },
+                    "start": {
+                        "type": "string",
+                        "description": "Window start: ISO-8601 or relative such as now-2d "
+                        "(default now-1d).",
+                    },
+                    "end": _DATADOG_WINDOW["end"],
+                },
+                "required": ["trace_id"],
+            },
+        },
+    },
+    "datadog_monitors_list": {
+        "type": "function",
+        "function": {
+            "name": "datadog_monitors_list",
+            "description": (
+                "List your organization's Datadog monitors with status (Alert, Warn, No Data, "
+                "OK), type, tags and when each last triggered (read-only). only_firing=true "
+                "answers 'is anything alerting right now?'."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Monitor search syntax, e.g. 'type:metric', "
+                        "'tag:\"team:checkout\"', 'status:alert' or free text in the name. "
+                        "Empty = every monitor your organization may read.",
+                    },
+                    "only_firing": {
+                        "type": "boolean",
+                        "description": "Only unmuted monitors in Alert, Warn or No Data (default false).",
+                    },
+                    "limit": {"type": "integer", "description": "Monitors per page (default 50)."},
+                    "page": {
+                        "type": "integer",
+                        "description": "Page number from 0; the result's next_page.",
+                    },
+                },
+            },
+        },
+    },
+    "datadog_metrics_query": {
+        "type": "function",
+        "function": {
+            "name": "datadog_metrics_query",
+            "description": (
+                "Query one Datadog metric for your organization as time series (read-only). "
+                "Built from parts, not query text: metric, aggregator, tags, group_by. "
+                "Returns each series with its group tags and [epoch_ms, value] points; long "
+                "series are down-sampled to fit."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "metric": {
+                        "type": "string",
+                        "description": "Metric name, e.g. trace.http.request.hits or "
+                        "system.cpu.user.",
+                    },
+                    "aggregator": {
+                        "type": "string",
+                        "enum": ["avg", "sum", "min", "max"],
+                        "description": "How series are combined (default avg).",
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Extra tag filters ANDed in, e.g. ['env:prod'].",
+                    },
+                    "group_by": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Tag keys to split series by, e.g. ['host'].",
+                    },
+                    "start": {
+                        "type": "string",
+                        "description": "Window start: ISO-8601, now, or now-<n> with s, m, h "
+                        "or d (default now-1h).",
+                    },
+                    "end": {
+                        "type": "string",
+                        "description": "Window end, same forms (default now).",
+                    },
+                    "as_count": {
+                        "type": "boolean",
+                        "description": "Counts per interval instead of a rate (for count "
+                        "metrics such as hits or errors).",
+                    },
+                },
+                "required": ["metric"],
             },
         },
     },
@@ -4913,7 +5216,7 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
         },
     }
 
-    schemas.update(_N8N_SCHEMAS)
+    schemas.update(_N8N_SCHEMAS | _DATADOG_SCHEMAS)
 
     schemas["buddy_refresh"] = {
         "type": "function",

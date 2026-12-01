@@ -1183,6 +1183,7 @@ def current_reasoning_effort() -> str:
 # Per-run service tier, carried the same way as the reasoning effort: set by
 # the runner at run start, read wherever a call's kwargs are finished.
 _service_tier_ctx: ContextVar[str] = ContextVar("service_tier", default="default")
+_prompt_cache_key_ctx: ContextVar[str] = ContextVar("prompt_cache_key", default="")
 
 
 def set_service_tier(tier: str) -> None:
@@ -1191,8 +1192,20 @@ def set_service_tier(tier: str) -> None:
 
 
 def current_service_tier() -> str:
-    """The service tier of the current run: ``default`` or ``priority``."""
+    """The service tier of the current run: ``default``, ``priority``, or ``flex``."""
     return _service_tier_ctx.get()
+
+
+def set_prompt_cache_key(tenant_id: str, agent_id: str) -> None:
+    """Set the OpenAI prompt-cache routing key (``tenant_id:agent_id``) for this run."""
+    t = (tenant_id or "").strip()
+    a = (agent_id or "").strip()
+    _prompt_cache_key_ctx.set(f"{t}:{a}" if t and a else "")
+
+
+def current_prompt_cache_key() -> str:
+    """The OpenAI prompt-cache key for the current run, or ``""`` when unset."""
+    return _prompt_cache_key_ctx.get()
 
 
 def apply_run_model_settings(agent_config: AgentConfig) -> None:
@@ -1223,12 +1236,15 @@ def run_scoped(run: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
 
     @wraps(run)
     async def scoped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-        effort, tier = _reasoning_effort_ctx.get(), _service_tier_ctx.get()
+        effort = _reasoning_effort_ctx.get()
+        tier = _service_tier_ctx.get()
+        cache_key = _prompt_cache_key_ctx.get()
         try:
             return await run(*args, **kwargs)
         finally:
             _reasoning_effort_ctx.set(effort)
             _service_tier_ctx.set(tier)
+            _prompt_cache_key_ctx.set(cache_key)
 
     scoped.__run_scoped__ = True  # type: ignore[attr-defined]
     return scoped

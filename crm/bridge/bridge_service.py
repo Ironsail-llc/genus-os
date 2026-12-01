@@ -63,6 +63,7 @@ from routers.n8n import router as n8n_router
 from routers.notes_tasks import router as notes_tasks_router
 from routers.notifications import router as notifications_router
 from routers.org import router as org_router
+from routers.org_remote import router as org_remote_router
 from routers.people import router as people_router
 from routers.plugins import router as plugins_router
 from routers.providers import router as providers_router
@@ -74,6 +75,7 @@ from routers.secrets import router as secrets_router
 from routers.settings import router as settings_router
 from routers.setup import router as setup_router
 from routers.system_health import router as system_health_router
+from routers.telemetry import router as telemetry_router
 from routers.tenants import router as tenants_router
 from routers.users import router as users_router
 from routers.workflows import router as workflows_router
@@ -215,6 +217,8 @@ app.include_router(routines_router)
 app.include_router(notifications_router)
 app.include_router(tenants_router)
 app.include_router(org_router)
+# Remote tools: a parent's agent using a descendant's connectors (routers/org_remote.py).
+app.include_router(org_remote_router)
 app.include_router(integration_router)
 app.include_router(installed_agents_router)
 # Agent manifests: the Helm's agent builder. Beside installed_agents because
@@ -243,6 +247,9 @@ app.include_router(system_health_router)
 # both answer "what is this appliance doing right now" — one as numbers, one as
 # the lines the processes actually printed.
 app.include_router(logs_router)
+# The organization's own lines in the shared Datadog account, bounded by the
+# acting tenant's scope. Beside journald: the same question for a tenant.
+app.include_router(telemetry_router)
 app.include_router(workflows_router)
 # External n8n: the operator's own automations outside the engine, as the
 # poller last saw them. Beside workflows for the same reason as automations.

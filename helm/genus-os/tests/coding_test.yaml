@@ -36,6 +36,9 @@ tests:
           content: {name: ROBOTHOR_PR_REVIEW_CLONE_ROOT, value: /workspace/coding/pr-review}
       - contains:
           path: spec.template.spec.containers[0].env
+          content: {name: ROBOTHOR_CODEX_HOME, value: /workspace/coding/.codex}
+      - contains:
+          path: spec.template.spec.containers[0].env
           content: {name: ROBOTHOR_CLAUDE_CODE_AUTH, value: token}
 
   - it: follows workspace.mountPath and coding.dir
@@ -273,6 +276,9 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].env
           content: {name: ROBOTHOR_PR_REVIEW_CLONE_ROOT, value: /workspace/coding/pr-review}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: ROBOTHOR_CODEX_HOME, value: /workspace/coding/.codex}
       - contains:
           path: spec.template.spec.containers[0].env
           content: {name: ROBOTHOR_CLAUDE_CODE_AUTH, value: token}

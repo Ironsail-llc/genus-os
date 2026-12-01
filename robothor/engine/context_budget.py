@@ -57,8 +57,10 @@ async def keep_context_within_budget(
     # first call reads the compaction model from here.
     state = control.get()
     if state is not None:
+        from robothor.engine.model_tiers import resolve_compaction_model
+
         state.iteration = iteration
-        state.compaction_model = str(getattr(agent_config, "model_compaction", "") or "")
+        state.compaction_model = resolve_compaction_model(agent_config)
     if iteration <= 0:
         return
     _thin(session, agent_config, pre_iteration_msg_idx)
@@ -142,12 +144,14 @@ async def _compact_and_enforce(
             {"est_tokens": est_tokens, "threshold": threshold, "message_count": pre_len},
         )
 
+        from robothor.engine.model_tiers import resolve_compaction_model
+
         session.messages[:] = await maybe_compress(
             session.messages,
             models,
             threshold=threshold,
             broken_models=broken_models,
-            preferred_model=str(getattr(agent_config, "model_compaction", "") or "") or None,
+            preferred_model=resolve_compaction_model(agent_config) or None,
         )
         _log_outcome(iteration, pre_len, est_tokens, session.messages, fit)
 

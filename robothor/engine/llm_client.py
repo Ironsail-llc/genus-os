@@ -807,8 +807,9 @@ def apply_service_tier(model: str, kwargs: dict[str, Any]) -> dict[str, Any]:
     """
     from robothor.engine.model_registry import current_service_tier
 
-    if current_service_tier() == "priority" and _is_openai_direct(model):
-        kwargs["service_tier"] = "priority"
+    tier = current_service_tier()
+    if tier in ("priority", "flex") and _is_openai_direct(model):
+        kwargs["service_tier"] = tier
     else:
         kwargs.pop("service_tier", None)
     return kwargs
@@ -1896,6 +1897,8 @@ class LLMClient:
             agent_id=str(getattr(session.run, "agent_id", "") or ""),
             run_id=str(getattr(session.run, "id", "") or ""),
             streamed=bool(on_content or on_stream_event),
+            tenant_id=str(getattr(session.run, "tenant_id", "") or ""),
+            trace_id=str(getattr(session, "trace_id", "") or ""),
         )
         format_token = _response_format_var.set(
             "json_object"
@@ -2274,7 +2277,7 @@ class LLMClient:
                     {
                         "type": "text",
                         "text": sys_content,
-                        "cache_control": {"type": "ephemeral"},
+                        "cache_control": cache_layout.anthropic_cache_control(),
                     }
                 ]
                 messages[0] = sys_msg
@@ -2363,6 +2366,12 @@ class LLMClient:
         )
         drop_unsupported_sampling(model, kwargs)
         apply_service_tier(model, kwargs)
+        if _is_openai_direct(model):
+            from robothor.engine.model_registry import current_prompt_cache_key
+
+            cache_key = current_prompt_cache_key()
+            if cache_key:
+                kwargs["prompt_cache_key"] = cache_key
         from robothor.engine.provider_routing import apply_provider_order
 
         apply_provider_order(model, kwargs)

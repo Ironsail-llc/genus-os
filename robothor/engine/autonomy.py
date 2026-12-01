@@ -136,15 +136,18 @@ def _parse_markdown_defaults(text: str) -> dict[str, Any]:
     and empty bodies by returning platform defaults.
     """
     import json
-    import re
 
-    m = re.search(r"```json\s*\n(.*?)\n```", text, flags=re.DOTALL)
-    if not m:
+    from robothor.engine.json_utils import parse_llm_json
+
+    if not text or not text.strip():
         return _default_budget()
     try:
-        parsed = json.loads(m.group(1))
+        parsed = parse_llm_json(text, expect=dict)
     except json.JSONDecodeError as e:
-        logger.warning("autonomy_defaults.md has invalid JSON: %s", e)
+        if "```json" in text:
+            logger.warning("autonomy_defaults.md has invalid JSON: %s", e)
+        return _default_budget()
+    if not isinstance(parsed, dict):
         return _default_budget()
     default = _default_budget()
     default.update({k: v for k, v in parsed.items() if k in default})
