@@ -786,14 +786,14 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         checkpoint_enabled=v2.get("checkpoint_enabled", True),
         verification_enabled=v2.get("verification_enabled", False),
         verification_prompt=v2.get("verification_prompt", ""),
+        verification_model=str(v2.get("verification_model", "") or ""),
         difficulty_class=v2.get("difficulty_class", ""),
         lifecycle_hooks=v2.get("lifecycle_hooks", []),
         sandbox=v2.get("sandbox", "local"),
         credential_tier=str(v2.get("credentials", "") or "").strip().lower(),
-        # Fleet default via env (ROBOTHOR_EAGER_TOOL_COMPRESSION); an explicit
-        # manifest value — including False as opt-out — always wins. Pairs
-        # with tool_offload_threshold: with offloading configured, thinning
-        # spills to disk and stays lossless (session.thin_previous_tool_results).
+        # Fleet default via env (ROBOTHOR_EAGER_TOOL_COMPRESSION); explicit
+        # manifest value wins. Pairs with tool_offload_threshold so thinning
+        # spills to disk losslessly (session.thin_previous_tool_results).
         eager_tool_compression=_eager_tool_compression(v2),
         # Fleet default via env so staging the offload does not mean editing
         # every manifest; an explicit manifest value (including 0 = opt out)

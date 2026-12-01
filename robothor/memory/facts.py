@@ -215,13 +215,18 @@ def _event_time(value: Any) -> str | None:
 def _mentions(item: dict[str, Any]) -> list[dict[str, Any]]:
     """Typed mentions of one extracted fact, de-duplicated, in order.
 
-    A legacy item (``entities`` names, no ``mentions``) yields untyped mentions.
-    An unknown type is kept as ``None`` rather than guessed.
+    An item in the older joint shape (``entity_details`` of ``name`` and
+    ``type``, no ``mentions``) yields the same typed mentions. A legacy item
+    (``entities`` names only) yields untyped mentions. An unknown type is kept
+    as ``None`` rather than guessed.
     """
     raw = item.get("mentions")
+    details = item.get("entity_details")
     pairs: list[tuple[Any, Any]]
     if isinstance(raw, list):
         pairs = [(m.get("surface_form"), m.get("entity_type")) for m in raw if isinstance(m, dict)]
+    elif isinstance(details, list):
+        pairs = [(d.get("name"), d.get("type")) for d in details if isinstance(d, dict)]
     else:
         names = item.get("entities")
         pairs = [(str(n), None) for n in names if n] if isinstance(names, list) else []
@@ -247,7 +252,8 @@ def _relations(item: dict[str, Any]) -> list[dict[str, str]]:
     for r in raw:
         if not isinstance(r, dict):
             continue
-        parts = [r.get(k) for k in ("source", "relation", "target")]
+        # ``relation_type`` is the older joint shape's name for the phrase.
+        parts = [r.get("source"), r.get("relation") or r.get("relation_type"), r.get("target")]
         if all(isinstance(p, str) and p.strip() for p in parts):
             source, relation, target = (str(p).strip() for p in parts)
             out.append({"source": source, "relation": relation, "target": target})

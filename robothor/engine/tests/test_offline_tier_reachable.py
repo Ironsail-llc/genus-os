@@ -98,14 +98,11 @@ async def test_compact_hands_the_whole_chain_down_not_just_the_primary():
     """compact() picked models[0] with no awareness of the rest."""
     seen: dict[str, object] = {}
 
-    async def fake_extract(messages, model):
-        seen["model"] = model
-        return []
+    async def fake_combined(previous, slice_text, chain):
+        seen["model"] = chain
+        return _SUMMARY, []
 
-    with (
-        patch.object(compaction, "extract_facts", fake_extract),
-        patch.object(compaction, "update_summary", AsyncMock(return_value=_SUMMARY)),
-    ):
+    with patch.object(compaction, "summarize_and_extract", fake_combined):
         await compaction.compact(
             [{"role": "user", "content": "x " * 200} for _ in range(40)],
             models=CHAIN,
@@ -261,14 +258,11 @@ async def test_compaction_skips_models_the_client_already_knows_are_dead():
     """
     seen: dict[str, object] = {}
 
-    async def fake_extract(messages, model):
-        seen["model"] = model
-        return []
+    async def fake_combined(previous, slice_text, chain):
+        seen["model"] = chain
+        return _SUMMARY, []
 
-    with (
-        patch.object(compaction, "extract_facts", fake_extract),
-        patch.object(compaction, "update_summary", AsyncMock(return_value=_SUMMARY)),
-    ):
+    with patch.object(compaction, "summarize_and_extract", fake_combined):
         await compaction.compact(
             [{"role": "user", "content": "x " * 200} for _ in range(40)],
             models=CHAIN,

@@ -125,11 +125,17 @@ class TestDeepPlanPreamble:
             deep_plan=True,
         )
 
-        # Verify the system prompt contains deep plan preamble
+        # Verify the deep plan preamble lives in ENGINE_CONTEXT_ROLE, not messages[0]
+        from robothor.engine.session import ENGINE_CONTEXT_ROLE
+
         assert len(captured_sessions) >= 1
         system_msg = captured_sessions[0].messages[0]
         assert system_msg["role"] == "system"
-        assert "DEEP PLAN MODE" in system_msg["content"]
+        assert "DEEP PLAN MODE" not in system_msg["content"]
+        dev_msgs = [
+            m for m in captured_sessions[0].messages if m.get("role") == ENGINE_CONTEXT_ROLE
+        ]
+        assert any("DEEP PLAN MODE" in str(m.get("content", "")) for m in dev_msgs)
 
     @pytest.mark.asyncio
     @patch("robothor.engine.runner.create_run")
@@ -170,10 +176,17 @@ class TestDeepPlanPreamble:
             deep_plan=False,
         )
 
+        from robothor.engine.session import ENGINE_CONTEXT_ROLE
+
         assert len(captured_sessions) >= 1
         system_msg = captured_sessions[0].messages[0]
-        assert "PLAN MODE — STRATEGIC PAUSE" in system_msg["content"]
+        assert "PLAN MODE — STRATEGIC PAUSE" not in system_msg["content"]
         assert "DEEP PLAN MODE" not in system_msg["content"]
+        dev_msgs = [
+            m for m in captured_sessions[0].messages if m.get("role") == ENGINE_CONTEXT_ROLE
+        ]
+        assert any("PLAN MODE — STRATEGIC PAUSE" in str(m.get("content", "")) for m in dev_msgs)
+        assert not any("DEEP PLAN MODE" in str(m.get("content", "")) for m in dev_msgs)
 
 
 # ─── Runner Tests — execute_deep with context_override ──────────────

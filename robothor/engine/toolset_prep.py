@@ -47,6 +47,30 @@ class PreparedToolset:
     #: Opt-in tools the run's capability tier added. Empty when no widening
     #: tier was resolved.
     tier_unlocked: tuple[str, ...] = ()
+    #: Mode-specific instructions (plan / deep plan) routed into the
+    #: ENGINE_CONTEXT_ROLE turn so ``system_prompt`` stays byte-identical
+    #: across mode transitions for prefix caching.
+    mode_context: str = ""
+
+
+def combine_engine_context(
+    engine_preamble: str,
+    mode_context: str = "",
+    *,
+    execution_mode: bool = False,
+    readonly_mode: bool = False,
+) -> str | None:
+    """Assemble the ``ENGINE_CONTEXT_ROLE`` turn preserving ``system_prompt`` prefix cache."""
+    parts: list[str] = []
+    if engine_preamble:
+        parts.append(engine_preamble)
+    if mode_context:
+        parts.append(mode_context)
+    if execution_mode and not readonly_mode:
+        from robothor.engine.prompts import EXECUTION_MODE_PREAMBLE
+
+        parts.append(EXECUTION_MODE_PREAMBLE.strip())
+    return "\n\n".join(parts) if parts else None
 
 
 def deferred_toolset_note(visible: int, reachable: int) -> str:
@@ -426,15 +450,20 @@ async def prepare_toolset(
     tool_names = registry.get_readonly_tool_names(agent_config)
 
     if deep_plan:
-        wrapped = DEEP_PLAN_PREAMBLE + system_prompt + DEEP_PLAN_SUFFIX
+        mode_context = f"{DEEP_PLAN_PREAMBLE.strip()}\n\n{DEEP_PLAN_SUFFIX.strip()}"
     else:
         # Name the tools the agent actually has: a plan written against tools
         # it cannot call is a plan that fails at execution time.
         tool_list = ", ".join(f"`{t}`" for t in sorted(tool_names)) if tool_names else "(none)"
         preamble = PLAN_MODE_PREAMBLE.replace("{tool_names_placeholder}", tool_list)
-        wrapped = preamble + system_prompt + PLAN_MODE_SUFFIX
+        mode_context = f"{preamble.strip()}\n\n{PLAN_MODE_SUFFIX.strip()}"
 
-    return PreparedToolset(tool_schemas=tool_schemas, tool_names=tool_names, system_prompt=wrapped)
+    return PreparedToolset(
+        tool_schemas=tool_schemas,
+        tool_names=tool_names,
+        system_prompt=system_prompt,
+        mode_context=mode_context,
+    )
 
 
 def _remote_eager(

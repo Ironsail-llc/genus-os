@@ -50,6 +50,10 @@ logger = logging.getLogger(__name__)
 # rather than fork a near-duplicate row.
 _REINFORCE_THRESHOLD = 0.92
 
+# At or above this similarity a match carrying the same values and polarity is
+# the same fact in any category: skipped as a duplicate without a model call.
+_DUPLICATE_THRESHOLD = 0.95
+
 # Numbers, including decimals and thousands separators. Currency symbols and
 # units are deliberately excluded — "$100" and "100 dollars" carry the same
 # quantity and the digits are what matters.
@@ -546,6 +550,21 @@ def values_differ(a: str, b: str) -> bool:
         return True
     wa, wb = re.findall(r"\w+", (a or "").lower()), re.findall(r"\w+", (b or "").lower())
     return sorted(wa) == sorted(wb) and wa != wb
+
+
+_NEGATION_RE = re.compile(
+    r"\b(?:not|no|never|none|neither|nor|without|cannot|can't|won't|don't|doesn't|didn't|"
+    r"isn't|aren't|wasn't|weren't|hasn't|haven't|hadn't|cancelled|canceled|stopped|"
+    r"revoked|declined|denied|rejected|disabled|removed)\b",
+    re.IGNORECASE,
+)
+
+
+def _negation_differs(a: str, b: str) -> bool:
+    """True when two texts disagree on negation/polarity tokens."""
+    return sorted(m.lower() for m in _NEGATION_RE.findall(a or "")) != sorted(
+        m.lower() for m in _NEGATION_RE.findall(b or "")
+    )
 
 
 # JSON schema for conflict classification structured output.
@@ -2031,13 +2050,15 @@ async def resolve_and_store(
         return {"action": "stored", "new_id": fact_id}
 
     best_match = similar[0]
+    best_similarity = float(best_match.get("similarity") or 0)
+    best_text = best_match.get("fact_text") or ""
 
     # WS-3 reinforce-not-fork: a near-identical, same-category match is the same
     # event re-reported, not a new one. Reinforce it and skip the LLM classify
     # (which is biased to "new") so re-ingested briefings stop minting copies.
     if (
         _write_dedup_enabled()
-        and float(best_match.get("similarity") or 0) >= _REINFORCE_THRESHOLD
+        and best_similarity >= _REINFORCE_THRESHOLD
         and (best_match.get("category") or "") == (fact.get("category") or "")
         # A number change is not a re-report, it IS the update. "$100 -> $150"
         # scores 0.9882 cosine, sails over the threshold, and reverses the
@@ -2056,6 +2077,43 @@ async def resolve_and_store(
             tenant_id=tenant_id,
             reasoning="similarity >= reinforce threshold, same category",
         )
+
+    # An obvious duplicate needs no model call: the same text once case and
+    # spacing are normalised, or a near-identical one (cosine >= 0.95) that
+    # carries the same values and the same polarity. A different number or
+    # name, the same words reordered, or a negation on one side only is a
+    # candidate change and goes on to the classifier.
+    norm_new = " ".join(fact["fact_text"].strip().lower().split())
+    norm_existing = " ".join(best_text.strip().lower().split())
+    exact_match = norm_new == norm_existing
+    if exact_match or (
+        best_similarity >= _DUPLICATE_THRESHOLD
+        and not values_differ(fact["fact_text"], best_text)
+        and not _negation_differs(norm_new, norm_existing)
+    ):
+        reason = (
+            "exact normalized text match"
+            if exact_match
+            else "similarity >= 0.95 with matching values and polarity"
+        )
+        await asyncio.to_thread(
+            record_conflict_decision,
+            tenant_id=tenant_id or DEFAULT_TENANT,
+            classification="duplicate",
+            action="skipped",
+            new_fact_id=None,
+            existing_fact_id=best_match["id"],
+            reasoning=reason,
+            similarity=best_similarity or None,
+            new_fact_text=fact["fact_text"],
+            existing_fact_text=best_text,
+        )
+        return {
+            "action": "skipped",
+            "existing_id": best_match["id"],
+            "classification": "duplicate",
+            "reasoning": reason,
+        }
 
     # The same extraction, already overruled by this confirmed fact on an
     # earlier pass: record the decision against that row and stop, before the
