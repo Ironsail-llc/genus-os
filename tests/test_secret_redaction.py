@@ -894,3 +894,24 @@ class TestSecretNamedJsonMemberRoundThree:
         assert secret not in cleaned
         inner = json.loads(json.loads(cleaned)["credentials"])
         assert inner == {"client_secret": PLACEHOLDER}
+
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    @pytest.mark.parametrize("name", ["escrowKey", "growKey", "throwKey", "unsortKey"])
+    def test_a_noun_inside_a_longer_word_does_not_keep_the_value(self, redactor, name):
+        """The noun is a whole camelCase word: ``escrowKey`` is not a ``rowKey``."""
+        import json
+
+        from robothor.secrets import redaction
+
+        cleaned = getattr(redaction, redactor)(json.dumps({name: self.VALUE}))
+        assert json.loads(cleaned) == {name: PLACEHOLDER}
+
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    @pytest.mark.parametrize("name", ["rowKey", "userRowKey", "idempotencyKey", "naturalKey"])
+    def test_a_whole_noun_word_before_key_keeps_the_value(self, redactor, name):
+        import json
+
+        from robothor.secrets import redaction
+
+        text = json.dumps({name: self.VALUE})
+        assert getattr(redaction, redactor)(text) == text
