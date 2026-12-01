@@ -81,6 +81,16 @@ def isolated_model_breaker(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_fleet_breakers(monkeypatch: pytest.MonkeyPatch):
+    """Give every engine test a clean fleet circuit-breaker registry."""
+    from robothor.engine import fleet_breakers
+
+    fresh = fleet_breakers.FleetBreakers()
+    monkeypatch.setattr(fleet_breakers, "_FLEET_BREAKERS", fresh)
+    yield fresh
+
+
+@pytest.fixture(autouse=True)
 def no_systemctl_in_engine_tests(monkeypatch: pytest.MonkeyPatch):
     """No engine test may shell out to the host's service manager.
 

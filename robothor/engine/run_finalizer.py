@@ -38,6 +38,7 @@ from collections import OrderedDict
 from typing import Any
 
 from robothor.engine.early_done import apply_output_policies
+from robothor.engine.fleet_breakers import sync_final_run_cost
 from robothor.engine.interactive_recency import (  # noqa: F401
     INTERACTIVE_WARMUP_MAX_AGE_S,
     _seconds_since_last_interactive_run,
@@ -78,11 +79,6 @@ from robothor.engine.tracking import create_step, create_steps_batch, update_run
 # are killed immediately.  Prevents the "stuck in initialization"
 # failure mode where runs sit for 30+ minutes with 0 tokens consumed.
 INIT_TIMEOUT_SECONDS = 60
-
-# Defined before the env-tunable constants below: _int_env_with_fallback and
-# the soft>=hard sanity check run AT IMPORT TIME, so the logger must already
-# exist on a fresh import (reload-based tests mask this — the old module dict
-# keeps a stale binding alive).
 
 logger = logging.getLogger(__name__)
 
@@ -372,6 +368,7 @@ class RunFinalizationMixin:
         # ── [TELEMETRY] Every exit path publishes the run's trace, once ──
         self._publish_run_telemetry(trace, run)
         log_run_end(run, trace)
+        sync_final_run_cost(run)
 
         capture_pending_items(run, session)
         # ── [GUARDRAIL] Post-run checks (require finished run + config) ──
@@ -767,6 +764,7 @@ class RunFinalizationMixin:
             # Context propagates into the persistence task and its worker thread.
             # Keep auxiliary/uncertain attempts visible in the stored run too.
             run.total_cost_usd = max(run.total_cost_usd, budget.charged_units / 1e6)
+            sync_final_run_cost(run)
         # Assess outcome for interactive runs before persisting
         self._assess_outcome(run)
 
