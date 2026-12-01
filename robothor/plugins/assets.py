@@ -158,9 +158,10 @@ class Report:
 
     lines: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-    #: (plugin, reason) for another plugin's patch this apply could not put
-    #: back on an agent it rendered. Sync reports that plugin as failed.
-    refused: list[tuple[str, str]] = field(default_factory=list)
+    #: (plugin, agent, reason) for another plugin's patch this apply could not
+    #: put back on an agent it rendered. Sync reports that plugin as failed
+    #: while the patch it still declares is refused.
+    refused: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -1585,7 +1586,7 @@ def _manifest_data(path: Path) -> dict[str, Any] | None:
 def _refuse_foreign(report: Report, dist: str, agent_id: str, reason: str) -> None:
     message = f"{dist}'s patch on {agent_id!r} was not re-applied: {reason}"
     report.warnings.append(message)
-    report.refused.append((dist, message))
+    report.refused.append((dist, agent_id, message))
 
 
 def _reapply_foreign(
@@ -1604,8 +1605,10 @@ def _reapply_foreign(
                 continue
             if recorded.get("skipped"):
                 _backup_once(manifest, dist, root)
+            new = _added(_manifest_data(manifest) or {}, section)
             _patch_manifest(manifest, section)
             recorded.pop("skipped", None)
+            recorded["added"] = _merge_added(recorded, section, new)
             report.lines.append(f"patched  docs/agents/{agent_id}.yaml (kept {dist}'s patch)")
         except AssetError as exc:
             _refuse_foreign(report, dist, agent_id, str(exc))
@@ -1873,9 +1876,7 @@ def apply(
     if not isinstance(before_agent_files, dict):
         before_agent_files = {}
     before_files: dict[str, Any] = dict(previous.get("files") or {})
-    before_patches = {
-        p.get("agent"): p for p in previous.get("patches") or [] if isinstance(p, dict)
-    }
+    before_patches = _records_by_agent(previous)
 
     entry: dict[str, Any] = {
         "version": version,
@@ -1918,15 +1919,15 @@ def apply(
             recorded = _write_file(item, dist, root, before_files.get(item.dest), report)
             if recorded is not None:
                 entry["files"][item.dest] = recorded
-        for patch in assets.patches:
+        for patch, previous_patch in _paired(assets.patches, before_patches):
             target = workspace_path(
                 root,
                 f"docs/agents/{patch.agent}.yaml",
                 allowed_prefix="docs/agents",
                 label="patched manifest",
             )
-            previous_patch = before_patches.get(patch.agent)
             wrote = False
+            new: dict[str, list[Any]] = {}
             if not target.is_file():
                 # Recorded all the same: the plugin that ships the agent applies
                 # it the moment it renders the agent (see _foreign_patches).
@@ -1937,7 +1938,7 @@ def apply(
             else:
                 kept: list[str] = []
                 section = _in_name_order(
-                    _with_dropped(patch.install, before_patches.get(patch.agent), target, kept),
+                    _with_dropped(patch.install, previous_patch, target, kept),
                     patch.install,
                     [
                         f
@@ -1950,6 +1951,7 @@ def apply(
                     if previous_patch is None or previous_patch.get("skipped"):
                         # First write to this agent (one it was waiting for counts).
                         _backup_once(target, dist, root)
+                    new = _added(_manifest_data(target) or {}, section)
                     _patch_manifest(target, section)
                     wrote = True
                     report.lines.append(f"patched  docs/agents/{patch.agent}.yaml")
@@ -1967,6 +1969,7 @@ def apply(
                 recorded["skipped"] = True
             if patch.install.get("append"):
                 recorded["appended"] = patch.install["append"]
+                recorded["added"] = _merge_added(previous_patch, patch.install, new)
             entry["patches"].append(recorded)
 
         # What an upgrade stopped shipping is retired like a removal would.
@@ -1975,7 +1978,7 @@ def apply(
             "agents": sorted(before_agents - set(entry["agents"])),
             "agent_files": before_agent_files,
             "files": {k: v for k, v in before_files.items() if k not in entry["files"]},
-            "patches": [p for a, p in before_patches.items() if a not in patched],
+            "patches": [p for a, ps in before_patches.items() if a not in patched for p in ps],
         }
         _undo(stale, dist, root, instance, report, retired)
 
@@ -2045,17 +2048,84 @@ def _with_dropped(
     return section
 
 
+def _records_by_agent(entry: Any) -> dict[str, list[dict[str, Any]]]:
+    """A ledger entry's patch records, grouped by agent, in declaration order."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    patches = entry.get("patches") if isinstance(entry, dict) else None
+    for recorded in patches or []:
+        if isinstance(recorded, dict):
+            grouped.setdefault(str(recorded.get("agent")), []).append(recorded)
+    return grouped
+
+
+def _paired(
+    patches: tuple[Any, ...] | list[Any], records: dict[str, list[dict[str, Any]]]
+) -> list[tuple[Any, dict[str, Any] | None]]:
+    """Each declared patch with its own record from the last apply: the n-th
+    patch on an agent with the n-th record on it (apply records them in
+    declaration order), so two patches on one agent never read each other's."""
+    seen: dict[str, int] = {}
+    paired: list[tuple[Any, dict[str, Any] | None]] = []
+    for patch in patches:
+        index = seen.get(patch.agent, 0)
+        seen[patch.agent] = index + 1
+        mine = records.get(patch.agent) or []
+        paired.append((patch, mine[index] if index < len(mine) else None))
+    return paired
+
+
+def _added(document: dict[str, Any], section: dict[str, Any]) -> dict[str, list[Any]]:
+    """The items *section* appends that *document*'s lists do not have yet --
+    what it adds, as opposed to an item it updates where it already is."""
+    added: dict[str, list[Any]] = {}
+    for key, items in (section.get("append") or {}).items():
+        try:
+            current = _list_at(document, key, create=False) or []
+        except AssetError:
+            current = []
+        have = {_identity(key, item) for item in current}
+        new = [item for item in items if _identity(key, item) not in have]
+        if new:
+            added[key] = new
+    return added
+
+
+def _merge_added(
+    previous: Any, install: dict[str, Any], new: dict[str, list[Any]]
+) -> dict[str, list[Any]]:
+    """What a patch has added to its agent's lists: what it added before (that
+    it still appends) plus what it added now. A record from before this was
+    kept counts everything it appended as added."""
+    if isinstance(previous, dict) and isinstance(previous.get("added"), dict):
+        before = previous["added"]
+    elif isinstance(previous, dict) and isinstance(previous.get("appended"), dict):
+        before = previous["appended"]
+    else:
+        before = {}
+    merged: dict[str, list[Any]] = {}
+    for key, items in (install.get("append") or {}).items():
+        ids = {_identity(key, item) for item in [*(before.get(key) or []), *(new.get(key) or [])]}
+        kept = [item for item in items if _identity(key, item) in ids]
+        if kept:
+            merged[key] = kept
+    return merged
+
+
 def _in_name_order(
     section: dict[str, Any], install: dict[str, Any], later: list[Foreign]
 ) -> dict[str, Any]:
-    """*section*, then the items that plugins sorting after this one appended
-    to the same lists moved back to the end, in name order -- the order an
+    """*section*, then the items that plugins sorting after this one ADDED to
+    the same lists moved back to the end, in name order -- the order an
     owner's re-render gives -- so installing a plugin last does not put its
-    items after theirs."""
+    items after theirs. An item a later plugin only updated in place (the
+    agent already had it) keeps its place, as it does in a re-render."""
     order: dict[str, list[Any]] = {}
     for key in install.get("append") or {}:
-        for _, raw, _ in later:
-            items = (raw.get("append") or {}).get(key) if isinstance(raw, dict) else None
+        for _, raw, recorded in later:
+            source = recorded.get("added")
+            if not isinstance(source, dict):
+                source = raw.get("append") if isinstance(raw, dict) else None
+            items = (source or {}).get(key)
             if isinstance(items, list):
                 order.setdefault(key, []).extend(items)
     if not order:
@@ -2285,6 +2355,32 @@ def retire(dist: str, *, workspace: Path | None = None, instance_dir: Path | Non
 # ---------------------------------------------------------------------------
 
 
+def _lists_manifest(dist: Any) -> bool:
+    """Whether the distribution's ``RECORD`` lists a manifest. Read raw:
+    ``Distribution.files`` leaves out a listed file that is missing."""
+    try:
+        record = dist.read_text("RECORD") or ""
+    except Exception:  # noqa: BLE001 - unreadable metadata lists nothing
+        return False
+    return any(
+        pathlib.PurePosixPath(line.split(",", 1)[0]).name == MANIFEST_NAME
+        for line in record.splitlines()
+    )
+
+
+def _still_refused(root: Path, instance: Path, patcher: str, agent_id: str) -> bool:
+    """Whether *patcher*'s recorded patch onto *agent_id* is refused there now."""
+    target = root / "docs" / "agents" / f"{agent_id}.yaml"
+    if not target.is_file():
+        return False
+    for recorded in _records_by_agent(read_ledger(instance).get(patcher)).get(agent_id, []):
+        try:
+            _patch_would_change(target, _patch_section(recorded.get("install"), "recorded patch"))
+        except AssetError:
+            return True
+    return False
+
+
 @dataclass
 class MissingPatch:
     """An installed plugin's patch that is not in effect on its agent."""
@@ -2315,18 +2411,22 @@ def missing_patches(
     found = lockfile.installed_distributions() if distributions is None else distributions
     lock = lockfile.read_lockfile()
     missing: list[MissingPatch] = []
+    from robothor.plugins.manifest import read_manifest_text
+
+    eligible = {
+        canonical(n)
+        for n, d in found.items()
+        if lockfile.refusal_for(d, lock) != lockfile.DISABLED_REASON
+    }
     for name, dist in sorted(found.items()):
-        if lockfile.refusal_for(dist, lock) == lockfile.DISABLED_REASON:
+        if canonical(name) not in eligible:
             continue
         name = canonical(name)
+        if read_manifest_text(dist) is None and _lists_manifest(dist):
+            raise AssetError(f"{name}: its {MANIFEST_NAME} is installed but could not be read.")
         declared = declaration_from_distribution(dist)
-        entry = ledger.get(name)
-        before = {
-            p.get("agent"): p
-            for p in (entry.get("patches") or [] if isinstance(entry, dict) else [])
-            if isinstance(p, dict)
-        }
-        for patch in declared.patches:
+        before = _records_by_agent(ledger.get(name))
+        for patch, previous in _paired(declared.patches, before):
             try:
                 target = workspace_path(
                     root,
@@ -2336,7 +2436,15 @@ def missing_patches(
                 )
                 if not target.is_file():
                     continue
-                section = _with_dropped(patch.install, before.get(patch.agent), target)
+                section = _in_name_order(
+                    _with_dropped(patch.install, previous, target),
+                    patch.install,
+                    [
+                        f
+                        for f in _foreign_patches(ledger, patch.agent, name, eligible)
+                        if f[0] > name
+                    ],
+                )
                 if _patch_would_change(target, section):
                     missing.append(MissingPatch(name, patch.agent))
             except (TemplateSecurityError, AssetError):
@@ -2400,6 +2508,7 @@ def sync_installed(
     eligible = {
         canonical(name) for name, dist in found.items() if lockfile.refusal_for(dist, lock) is None
     }
+    refusals: list[tuple[str, str, str]] = []
     for name, dist in sorted(found.items()):
         try:
             declared = declaration_from_distribution(dist)
@@ -2431,13 +2540,20 @@ def sync_installed(
             continue
         if report.lines or report.warnings:
             results.append(SyncedPlugin(name, report=report))
-        for patcher, reason in report.refused:
-            # The patcher's own failure, whichever plugin a sync reached first.
-            if not any(r.name == patcher and r.failed for r in results):
-                results.append(SyncedPlugin(patcher, skipped=reason, failed=True))
+        refusals.extend(report.refused)
 
     raw = workspace if workspace is not None else default_workspace_root()
     instance = _instance_dir(Path(raw), instance_dir)
+    # A replay refusal is the patching plugin's failure, whichever plugin a
+    # sync reached first -- while the patch it declares NOW is still refused
+    # (an upgrade that dropped the patch has nothing left to fail).
+    for patcher, agent_id, reason in refusals:
+        if (
+            patcher in eligible
+            and not any(r.name == patcher and r.failed for r in results)
+            and _still_refused(_workspace(raw), instance, patcher, agent_id)
+        ):
+            results.append(SyncedPlugin(patcher, skipped=reason, failed=True))
     if instance.is_dir():
         present = {canonical(n) for n in found}
         results.extend(
