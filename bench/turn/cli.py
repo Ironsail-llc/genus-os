@@ -262,6 +262,7 @@ def _drive(args: argparse.Namespace, half: str, db_url: str) -> dict[str, Any]:
             model=args.model,
             db_url=db_url,
             settle_ms=args.settle_ms,
+            warmup=args.warmup,
         )
     turns, meta, warm = split_warmup(raw["turns"], raw.get("meta") or [], args.warmup)
     summary = summarize(turns)

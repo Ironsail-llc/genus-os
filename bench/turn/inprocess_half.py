@@ -16,6 +16,7 @@ Two things are observed from outside the runner, without changing it:
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -93,6 +94,7 @@ async def _run(
     db_url: str,
     settle_ms: int,
     log: Callable[[str], None],
+    warmup: int = 1,
 ) -> dict[str, Any]:
     from robothor.engine.config import EngineConfig
     from robothor.engine.models import TriggerType
@@ -175,6 +177,11 @@ async def _run(
                 f"inprocess turn {i + 1}/{runs}: done {turn['done_ms']:.0f} ms, "
                 f"setup {turn['setup_ms']} ms, status {status}"
             )
+            if warmup > 0 and i == warmup - 1:
+                # Clear startup/import garbage accumulated during warmup so
+                # measured turns start with clean GC generation counters rather
+                # than tripping a Gen-2 pause mid-run when imports shift.
+                gc.collect()
     finally:
         llm.uninstall()
         runner_logger.removeHandler(setup)
@@ -191,6 +198,7 @@ def run_inprocess(
     db_url: str,
     settle_ms: int,
     log: Callable[[str], None] = print,
+    warmup: int = 1,
 ) -> dict[str, Any]:
     return asyncio.run(
         _run(
@@ -201,5 +209,6 @@ def run_inprocess(
             db_url=db_url,
             settle_ms=settle_ms,
             log=log,
+            warmup=warmup,
         )
     )
