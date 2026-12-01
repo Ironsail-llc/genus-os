@@ -82,10 +82,7 @@ from robothor.engine.models import (
 )
 from robothor.engine.output_validation import validated_completion
 from robothor.engine.plan_integrity import nudge_for_plan_research
-from robothor.engine.prompts import (
-    EXECUTION_MODE_PREAMBLE,
-    with_surface_note,
-)
+from robothor.engine.prompts import with_surface_note
 from robothor.engine.request_runtime import observe_request
 from robothor.engine.run_attribution import attribute_run
 from robothor.engine.run_budget import (  # noqa: E402
@@ -149,6 +146,7 @@ from robothor.engine.tool_timeouts import (  # noqa: E402
 from robothor.engine.tool_turn import ToolTurnMixin, ToolTurnRequest  # noqa: E402
 from robothor.engine.tools import get_registry
 from robothor.engine.toolset_prep import (
+    combine_engine_context,
     planner_tool_names,
     prepare_toolset,
     promote_into,
@@ -158,7 +156,7 @@ from robothor.engine.toolset_prep import (
 )
 from robothor.engine.tracking import create_run
 from robothor.engine.tracking import update_run as update_run
-from robothor.engine.warmup_steps import record_warmup_steps
+from robothor.engine.warmup_steps import record_tools_built_step, record_warmup_steps
 from robothor.engine.workflow_budget import propagates_to_caller
 from robothor.engine.workflow_completion import finish_after_tools, host_rendered_output
 from robothor.operations.proposer import mark_proposer_run, reset_proposer
@@ -575,12 +573,13 @@ class AgentRunner(
         user_images: list[dict[str, Any]] | None = None,
         on_complete: Callable[[AgentRun], Awaitable[None]] | None = None,
         typed_message: str | None = None,
+        system_prompt_override: str | None = None,
     ) -> AgentRun:
         """Execute an agent with the given message.
 
         Args:
-            execution_mode: When True, prepend EXECUTION_MODE_PREAMBLE to
-                system prompt to enforce plan execution (no re-planning).
+            execution_mode: When True, emit EXECUTION_MODE_PREAMBLE in the
+                ENGINE_CONTEXT_ROLE turn to enforce plan execution (no re-planning).
             identity: Unified identity context (``robothor.identity``) for the
                 human on the other end of an interactive run. Precedence when
                 unset: WEBCHAT triggers resolve it from ``user_id``/``tenant_id``
@@ -754,8 +753,12 @@ class AgentRunner(
             warmup_kind = "interactive"
 
         # Launch system prompt build + warmup concurrently
-        sys_prompt_future = loop.run_in_executor(
-            None, build_system_prompt, agent_config, self.config.workspace
+        sys_prompt_future = (
+            None
+            if system_prompt_override is not None
+            else loop.run_in_executor(
+                None, build_system_prompt, agent_config, self.config.workspace
+            )
         )
 
         warmup_future: asyncio.Future[tuple[str, dict[str, float]] | None] | None = None
@@ -814,13 +817,14 @@ class AgentRunner(
             warmup_future = loop.run_in_executor(None, _build_interactive_warmup)
 
         # Await both concurrently
-        import uuid as _uuid  # noqa: PLC0415
-
         t_sys_prompt_start = time.monotonic()
-        system_prompt_parts = await sys_prompt_future  # SystemPromptParts
+        system_prompt = (
+            system_prompt_override
+            if system_prompt_override is not None
+            else (await sys_prompt_future).full_text()  # type: ignore[misc]
+        )
         t_sys_prompt_ms = int((time.monotonic() - t_sys_prompt_start) * 1000)
         watchdog.touch("system_prompt_built")
-        system_prompt = system_prompt_parts.full_text()  # str for mode wrapping
         # Session-goal injection moved into the warmup pipeline (build_warmth_preamble
         # / build_interactive_preamble). Owner-only scoping is enforced there so
         # workers don't see other agents' goals, and the warmup_section:session_goal
@@ -926,11 +930,11 @@ class AgentRunner(
             "hit" if _prompt_cache.get(agent_config.id) else "miss",
         )
 
-        # ── [TOOLSET] Adapters, then this run's tools and prompt wrapping ──
+        # ── [TOOLSET] Adapters, then this run's tools and mode context ──
         # robothor/engine/toolset_prep.py. Adapter loading is non-fatal there
-        # (a dead MCP server costs its own tools, not the run), and plan mode
-        # sandwiches the prompt — constraints BEFORE the identity, reminder
-        # AFTER — so plan rules are not buried mid-SOUL.md.
+        # (a dead MCP server costs its own tools, not the run), and plan/deep
+        # plan rules travel in mode_context (ENGINE_CONTEXT_ROLE) so the static
+        # system prompt stays byte-identical for prefix caching.
         _prepared = await prepare_toolset(
             self.registry,
             agent_config,
@@ -955,36 +959,26 @@ class AgentRunner(
         watchdog.touch("adapters_loaded")
 
         watchdog.touch("tools_built")
-        try:
-            _wp_step = RunStep(
-                id=str(_uuid.uuid4()),
-                run_id=session.run.id,
-                step_number=0,
-                step_type=StepType.WARMUP_PHASE,
-                tool_name="tools_built",
-                tool_input={},
-                tool_output={
-                    "total_setup_ms": int((time.monotonic() - t_setup_start) * 1000),
-                    "tool_count": len(tool_names) if tool_names else 0,
-                },
-                duration_ms=int((time.monotonic() - t_setup_start) * 1000),
-            )
-            session.run.steps.append(_wp_step)
-        except Exception as _wp_err:
-            logger.debug("warmup_phase step record failed (tools_built): %s", _wp_err)
+        record_tools_built_step(
+            session,
+            int((time.monotonic() - t_setup_start) * 1000),
+            len(tool_names) if tool_names else 0,
+        )
 
-        # Execution mode: prepend enforcement preamble (full tools already loaded above)
-        if execution_mode and not readonly_mode:
-            system_prompt = EXECUTION_MODE_PREAMBLE + system_prompt
-
-        # Start session
+        # Start session (mode preambles live in ENGINE_CONTEXT_ROLE to preserve prefix cache)
+        _eng_ctx = combine_engine_context(
+            engine_preamble,
+            _prepared.mode_context,
+            execution_mode=execution_mode,
+            readonly_mode=readonly_mode,
+        )
         session.start(
             system_prompt=system_prompt,
             user_message=message,
             tools_provided=tool_names,
             delivery_mode=agent_config.delivery_mode.value,
             conversation_history=conversation_history,
-            engine_context=engine_preamble or None,
+            engine_context=_eng_ctx,
             autonomy_active=_prepared.autonomy_active,
             user_images=user_images,
         )
