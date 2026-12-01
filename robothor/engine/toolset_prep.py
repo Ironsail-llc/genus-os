@@ -261,6 +261,10 @@ def publish_toolset(
     * the run's capability tier (``capability``, the run's ``TierDecision``,
       None outside a run), which dispatch copies onto ``ToolContext``.
 
+    The promotion sink follows the allow-set: a fresh set on a deferred run,
+    ``None`` on any other, so a child that is not deferred neither reads nor
+    fills its parent's.
+
     A ``readonly`` (plan-mode) run is never published as deferred: it is shown
     its whole read-only set, so a search there answers from that set and
     promotes nothing, rather than from an allow-set full of writes.
@@ -284,7 +288,7 @@ def publish_toolset(
         if deferred and advertised is not None
         else None
     )
-    promoted_token = set_promotion_sink(set()) if deferred else None
+    promoted_token = set_promotion_sink(set() if deferred else None)
     return (
         defer_token,
         set_agent_toolset(frozenset(tool_names)),
@@ -305,8 +309,7 @@ def withdraw_toolset(tokens: tuple[Any, ...]) -> None:
     )
 
     defer_token, toolset_token, advertised_token, tier_token, promoted_token = tokens
-    if promoted_token is not None:
-        clear_promotion_sink(promoted_token)
+    clear_promotion_sink(promoted_token)
     if advertised_token is not None:
         clear_advertised_toolset(advertised_token)
     if defer_token is not None:
