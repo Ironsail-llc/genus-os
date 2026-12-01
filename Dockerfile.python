@@ -102,10 +102,10 @@ RUN set -eu; \
     /opt/claude/bin/claude --version
 
 # ─── codex-cli — Codex CLI behind Codex-backed coding/review jobs (opt-in) ───
-# The native static musl release binary, pinned like gws and claude-cli: a
-# version and a sha256 per architecture, checked here. OPT-IN: with
-# CODEX_CLI_VERSION empty (the default) nothing is downloaded and
-# /opt/codex/bin stays empty.
+# The native static musl Codex release package (CLI + code-mode host + bwrap
+# resources, minus voice libraries), pinned like gws and claude-cli: a version
+# and a sha256 per architecture, checked here. OPT-IN: with CODEX_CLI_VERSION
+# empty (the default) nothing is downloaded and /opt/codex/bin stays empty.
 FROM base AS codex-cli
 
 ARG CODEX_CLI_VERSION=
@@ -126,13 +126,15 @@ RUN set -eu; \
         *) echo "codex-cli: unsupported arch $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     if [ -z "$sum" ]; then echo "codex-cli: no sha256 pinned for $TARGETARCH" >&2; exit 1; fi; \
-    tarball="codex-${arch}-unknown-linux-musl.tar.gz"; \
+    tarball="codex-package-${arch}-unknown-linux-musl.tar.gz"; \
     curl -fsSL -o "/tmp/$tarball" \
         "$CODEX_CLI_DIST/rust-v${CODEX_CLI_VERSION}/$tarball"; \
     echo "$sum  /tmp/$tarball" | sha256sum -c -; \
-    mkdir /tmp/codex && tar -xzf "/tmp/$tarball" -C /tmp/codex; \
-    install -m 0755 "/tmp/codex/codex-${arch}-unknown-linux-musl" /opt/codex/bin/codex; \
-    rm -rf "/tmp/$tarball" /tmp/codex; \
+    tar -xzf "/tmp/$tarball" -C /opt/codex; \
+    rm -rf "/tmp/$tarball" /opt/codex/codex-resources/voice; \
+    chmod -R a+rX /opt/codex; \
+    chmod 0755 /opt/codex/bin/codex /opt/codex/bin/codex-code-mode-host; \
+    test -x /opt/codex/bin/codex-code-mode-host; \
     /opt/codex/bin/codex --version
 
 # ─── build-deps — compile toolchain + resolved venv ──────────────────────────
