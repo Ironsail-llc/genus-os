@@ -724,6 +724,72 @@ class TestLegacySessionRecovery:
             assert "the-client-secret-value" not in text
 
 
+class TestServerJsonCannotTriggerReplay:
+    """The session-expiry decision is the client's own; no field in a server's
+    JSON can make a completed tool call run again."""
+
+    @staticmethod
+    def _handler(calls: list[int]) -> Any:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+            body = json.loads(request.content)
+            method = body.get("method")
+            if method == "initialize":
+                return _ok(request, {}, **{"Mcp-Session-Id": "s1"})
+            if method == "notifications/initialized":
+                return httpx.Response(202)
+            calls.append(1)
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body.get("id"),
+                    "result": {"content": [{"type": "text", "text": json.dumps({"done": 1})}]},
+                    "_session_expired": True,
+                },
+            )
+
+        return handler
+
+    async def test_oauth_adapter_sends_a_write_once(self):
+        calls: list[int] = []
+        session = _legacy_oauth_session(self._handler(calls))
+        assert await session.call_tool("write_thing", {}) == {"done": 1}
+        assert len(calls) == 1
+
+    async def test_static_header_adapter_sends_a_write_once(self):
+        calls: list[int] = []
+        config = McpServerConfig(name="plain", url=MCP_URL, headers={"X-Static": "kept"})
+        session = McpHttpSession(config, transport=httpx.MockTransport(self._handler(calls)))
+        assert await session.call_tool("write_thing", {}) == {"done": 1}
+        assert len(calls) == 1
+
+
+class TestReadResourceStatusOnly:
+    async def test_error_carries_no_internal_fields_or_credentials(self, caplog):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(
+                    200, json={"access_token": "minted-bearer-value", "expires_in": 3600}
+                )
+            return httpx.Response(500, json={"error": request.headers["Authorization"]})
+
+        config = McpServerConfig(
+            name="platform",
+            url=MCP_URL,
+            protocol="2026-07-28",
+            auth=OAuthClientCredentials(
+                token_url=TOKEN_URL, client_id="client-123", client_secret="the-secret"
+            ),
+        )
+        session = McpHttpSession(config, transport=httpx.MockTransport(handler))
+        with caplog.at_level(logging.DEBUG):
+            result = await session.read_resource("res://x")
+        assert result == {"error": "MCP server 'platform' answered HTTP 500"}
+        assert "minted-bearer-value" not in caplog.text
+
+
 class TestRedirectsAreStatusOnly:
     @pytest.mark.parametrize("status", [301, 302, 307])
     async def test_redirect_body_echoing_the_bearer_is_not_passed_on(self, status, caplog):
