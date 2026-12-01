@@ -393,8 +393,8 @@ def test_collapse_paths_drops_descendants_and_duplicates_but_keeps_missing_paths
             "/etc/genus",
             "/etc/genus/",
             "/etc/genus/gws",
-            "/home/user/.config/gws",
-            "/home/user/.config",
+            "/srv/agent/.config/gws",
+            "/srv/agent/.config",
             "/nonexistent/secret/.vault-key",
             "relative/ignored",
             "",
@@ -402,8 +402,8 @@ def test_collapse_paths_drops_descendants_and_duplicates_but_keeps_missing_paths
     )
     assert result == (
         "/etc/genus",
-        "/home/user/.config",
         "/nonexistent/secret/.vault-key",
+        "/srv/agent/.config",
     )
 
 
