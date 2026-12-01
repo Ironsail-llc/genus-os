@@ -605,6 +605,19 @@ class TestFanOutOnlyWhenItPays:
             _build()
         assert threads[-5:] == [caller] * 5, threads[-5:]
 
+    def test_a_fast_fanned_out_warmup_returns_at_once(self, db: FakeDB) -> None:
+        """A fanned-out section can only be slower than in place, so a fast
+        fanned-out warmup already shows in place is fast: the next one runs
+        there, without waiting for the periodic recheck."""
+        threads = _hook_thread_recorder(db)
+        caller = threading.current_thread().name
+        _build(fan_out=False)  # slow, in place: learned
+        db.delay = 0.001
+        _build()
+        assert threads[-1] != caller  # fanned out, and fast
+        _build()
+        assert threads[-1] == caller
+
     def test_the_fanned_out_hooks_still_see_the_warmup_kind(self, db: FakeDB) -> None:
         seen: list[str | None] = []
 
