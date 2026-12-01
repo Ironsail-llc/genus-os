@@ -211,6 +211,10 @@ EXTERNAL_DATA_TOOLS: frozenset[str] = frozenset(
         "org_tools",
         "org_tool_read",
         "org_tool_write",
+        # Remote GitHub repository contents and search snippets: controlled by
+        # repository authors and treated as untrusted external content.
+        "github_search_code",
+        "github_read_file",
     }
 )
 
