@@ -256,8 +256,12 @@ def log_crm_mutation(
     actor: str = "robothor",
     details: dict[str, Any] | None = None,
     status: str = "ok",
+    tenant_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Convenience wrapper for CRM mutations.
+
+    ``tenant_id`` files the event under the tenant the mutation changed; when
+    omitted, the enclosing tenant scope decides, as for :func:`log_event`.
 
     operation: create, update, delete, merge
     entity_type: person, company, note, task, conversation, message
@@ -275,6 +279,7 @@ def log_crm_mutation(
         details=details,
         status=status,
         category="crm",
+        tenant_id=tenant_id,
     )
 
 

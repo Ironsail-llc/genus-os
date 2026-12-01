@@ -324,6 +324,35 @@ def delete_person(person_id: str, tenant_id: str = DEFAULT_TENANT) -> bool:
             return False
 
 
+def _same_record(keeper_id: str, loser_id: str) -> bool:
+    """Whether two ids name one record. A merge of a record into itself would
+    fold its own links into themselves and delete them."""
+    try:
+        return uuid.UUID(str(keeper_id)) == uuid.UUID(str(loser_id))
+    except (TypeError, ValueError):
+        return str(keeper_id) == str(loser_id)
+
+
+def _lock_merge_pair(
+    cur: Any, table: str, keeper_id: str, loser_id: str, tenant_id: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Read and row-lock a merge's keeper and loser, in id order.
+
+    The locks make a concurrent affiliation write or outside-id upsert on
+    either row wait for the merge (or the merge wait for it); id order keeps
+    two merges of the same pair from deadlocking.
+    """
+    rows: dict[str, dict[str, Any] | None] = {}
+    for row_id in sorted((str(keeper_id), str(loser_id))):
+        cur.execute(
+            f"SELECT * FROM {table} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s "  # noqa: S608 - constant table
+            "FOR UPDATE",
+            (row_id, tenant_id),
+        )
+        rows[row_id] = cur.fetchone()
+    return rows[str(keeper_id)], rows[str(loser_id)]
+
+
 def merge_people(
     keeper_id: str, loser_id: str, tenant_id: str = DEFAULT_TENANT
 ) -> dict[str, Any] | None:
@@ -336,19 +365,13 @@ def merge_people(
     4. Soft-delete loser
     5. Create merge note on keeper
     """
+    if _same_record(keeper_id, loser_id):
+        logger.error("merge_people: keeper and loser are the same record")
+        return None
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
-            cur.execute(
-                "SELECT * FROM crm_people WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
-                (keeper_id, tenant_id),
-            )
-            keeper = cur.fetchone()
-            cur.execute(
-                "SELECT * FROM crm_people WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
-                (loser_id, tenant_id),
-            )
-            loser = cur.fetchone()
+            keeper, loser = _lock_merge_pair(cur, "crm_people", keeper_id, loser_id, tenant_id)
 
             if not keeper or not loser:
                 logger.error("merge_people: keeper or loser not found")
@@ -479,20 +502,14 @@ def merge_companies(
        re-parent its children onto the keeper without making a loop
     3. Soft-delete loser
     """
+    if _same_record(keeper_id, loser_id):
+        logger.error("merge_companies: keeper and loser are the same record")
+        return None
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             _lock_hierarchy(cur, tenant_id)
-            cur.execute(
-                "SELECT * FROM crm_companies WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
-                (keeper_id, tenant_id),
-            )
-            keeper = cur.fetchone()
-            cur.execute(
-                "SELECT * FROM crm_companies WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
-                (loser_id, tenant_id),
-            )
-            loser = cur.fetchone()
+            keeper, loser = _lock_merge_pair(cur, "crm_companies", keeper_id, loser_id, tenant_id)
 
             if not keeper or not loser:
                 logger.error("merge_companies: keeper or loser not found")
@@ -1049,14 +1066,21 @@ def _differs(current: Any, wanted: Any) -> bool:
     return str(current) != str(wanted)
 
 
-def _require_row(cur: Any, table: str, row_id: str, tenant_id: str, what: str) -> None:
-    """Refuse an id that is not a live row of this tenant (``ValueError``)."""
+def _require_row(
+    cur: Any, table: str, row_id: str, tenant_id: str, what: str, *, share: bool = False
+) -> None:
+    """Refuse an id that is not a live row of this tenant (``ValueError``).
+
+    ``share`` keeps the row share-locked until the transaction ends, so a
+    merge cannot move the row's links and delete it in between.
+    """
     try:
         uuid.UUID(str(row_id))
     except (TypeError, ValueError):
         raise ValueError(f"{what} id {row_id!r} is not a valid id") from None
+    lock = " FOR SHARE" if share else ""
     cur.execute(
-        f"SELECT 1 FROM {table} WHERE id = %s AND tenant_id = %s AND deleted_at IS NULL",  # noqa: S608 - constant table
+        f"SELECT 1 FROM {table} WHERE id = %s AND tenant_id = %s AND deleted_at IS NULL{lock}",  # noqa: S608 - constant table
         (str(row_id), tenant_id),
     )
     if cur.fetchone() is None:
@@ -1081,6 +1105,30 @@ def _lock_hierarchy(cur: Any, tenant_id: str) -> None:
         "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
         (f"crm_company_hierarchy:{tenant_id or ''}",),
     )
+
+
+def _lock_mapped_row(
+    cur: Any, table: str, owner_sql: str, owner_params: tuple[Any, ...], row_id: str, tenant_id: str
+) -> tuple[dict[str, Any] | None, str]:
+    """Lock the row an outside id maps to, following the id if it moves.
+
+    A merge may move the outside id to its keeper while this waits for the
+    row. After the lock, the mapping is read again; if it now names another
+    row, that row is locked instead. Returns ``(row, row_id)``.
+    """
+    for _attempt in range(3):
+        cur.execute(
+            f"SELECT * FROM {table} WHERE id = %s AND tenant_id = %s FOR UPDATE",  # noqa: S608 - constant table
+            (row_id, tenant_id),
+        )
+        row = cur.fetchone()
+        cur.execute(owner_sql, owner_params)
+        mapped = cur.fetchone()
+        owner = str(mapped["owner"]) if mapped and mapped["owner"] else None
+        if owner is None or owner == row_id:
+            return row, row_id
+        row_id = owner
+    raise RuntimeError("the outside id kept moving between records; retry the write")
 
 
 def _ancestor_ids(cur: Any, company_id: str) -> list[str]:
@@ -1126,8 +1174,10 @@ def upsert_company_by_identifier(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         # Checks first, outside the write: a refusal leaves nothing to roll back.
         if parent_company_id is not None:
-            _require_row(cur, "crm_companies", parent_company_id, tenant_id, "parent company")
+            # The lock first, so a concurrent delete cannot remove the parent
+            # between the check and the write.
             _lock_hierarchy(cur, tenant_id)
+            _require_row(cur, "crm_companies", parent_company_id, tenant_id, "parent company")
         try:
             company_id: str | None = None
             for _attempt in range(3):
@@ -1166,6 +1216,7 @@ def upsert_company_by_identifier(
                         "create",
                         "company",
                         new_id,
+                        tenant_id=tenant_id,
                         details={
                             "name": name,
                             "via": "upsert_by_identifier",
@@ -1179,11 +1230,15 @@ def upsert_company_by_identifier(
             if company_id is None:
                 raise RuntimeError("could not settle the company identifier after 3 attempts")
 
-            cur.execute(
-                "SELECT * FROM crm_companies WHERE id = %s AND tenant_id = %s FOR UPDATE",
-                (company_id, tenant_id),
+            row, company_id = _lock_mapped_row(
+                cur,
+                "crm_companies",
+                "SELECT company_id AS owner FROM crm_company_identifiers "
+                "WHERE tenant_id = %s AND system = %s AND identifier = %s",
+                (tenant_id, system, identifier),
+                company_id,
+                tenant_id,
             )
-            row = cur.fetchone()
             if row is None:
                 raise ValueError(f"identifier maps to company {company_id} outside this tenant")
             deleted = row["deleted_at"] is not None
@@ -1210,6 +1265,7 @@ def upsert_company_by_identifier(
                     "restore" if deleted else "update",
                     "company",
                     company_id,
+                    tenant_id=tenant_id,
                     details={"fields": sorted(changes), "via": "upsert_by_identifier"},
                 )
             return {
@@ -1249,12 +1305,16 @@ def upsert_person_by_identifier(
     first_name = scrub_null_string(_required_text(first_name, "first_name")) or ""
     if last_name is not None:
         last_name = scrub_null_string(last_name.strip()) or ""
-    if email is not None:
-        email = normalize_email(email)
     fields = _check_fields(fields, PERSON_UPSERT_FIELDS, "person")
-    valid, reason = validate_person_input(first_name, last_name or "", email)
+    # Validate the address as given: normalizing first would turn a malformed
+    # one into None, which reads as "leave the stored address as it is".
+    valid, reason = validate_person_input(
+        first_name, last_name or "", email.strip() if email else None
+    )
     if not valid:
         raise ValueError(reason)
+    if email is not None:
+        email = normalize_email(email)
     display = f"{first_name} {last_name or ''}".strip()
 
     with get_connection() as conn:
@@ -1313,6 +1373,7 @@ def upsert_person_by_identifier(
                         "create",
                         "person",
                         new_id,
+                        tenant_id=tenant_id,
                         details={
                             "via": "upsert_by_identifier",
                             "system": system,
@@ -1324,11 +1385,15 @@ def upsert_person_by_identifier(
             if person_id is None:
                 raise RuntimeError("could not settle the person identifier after 3 attempts")
 
-            cur.execute(
-                "SELECT * FROM crm_people WHERE id = %s AND tenant_id = %s FOR UPDATE",
-                (person_id, tenant_id),
+            row, person_id = _lock_mapped_row(
+                cur,
+                "crm_people",
+                "SELECT person_id AS owner FROM contact_identifiers "
+                "WHERE tenant_id = %s AND channel = %s AND identifier = %s",
+                key,
+                person_id,
+                tenant_id,
             )
-            row = cur.fetchone()
             if row is None:
                 raise ValueError(f"identifier maps to person {person_id} outside this tenant")
             deleted = row["deleted_at"] is not None
@@ -1358,6 +1423,7 @@ def upsert_person_by_identifier(
                     "restore" if deleted else "update",
                     "person",
                     person_id,
+                    tenant_id=tenant_id,
                     details={"fields": sorted(changes), "via": "upsert_by_identifier"},
                 )
             return {
@@ -1460,6 +1526,7 @@ def set_company_parent(
             "update",
             "company",
             company_id,
+            tenant_id=tenant_id,
             details={"fields": ["parent_company_id"], "parent_company_id": parent_company_id},
         )
     return ok
@@ -1508,8 +1575,8 @@ def get_company_parent_chain(
 _AFFILIATION_SELECT = """
     SELECT a.*, p.first_name, p.last_name, c.name AS company_name
     FROM crm_affiliations a
-    JOIN crm_people p ON p.id = a.person_id
-    JOIN crm_companies c ON c.id = a.company_id
+    JOIN crm_people p ON p.id = a.person_id AND p.tenant_id = a.tenant_id
+    JOIN crm_companies c ON c.id = a.company_id AND c.tenant_id = a.tenant_id
 """
 
 
@@ -1550,8 +1617,9 @@ def set_affiliation(
 
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        _require_row(cur, "crm_people", person_id, tenant_id, "person")
-        _require_row(cur, "crm_companies", company_id, tenant_id, "company")
+        # Company before person, the order a company merge locks them in.
+        _require_row(cur, "crm_companies", company_id, tenant_id, "company", share=True)
+        _require_row(cur, "crm_people", person_id, tenant_id, "person", share=True)
         try:
             cur.execute(
                 """
@@ -1597,6 +1665,7 @@ def set_affiliation(
             "create" if created else "update",
             "affiliation",
             result["id"],
+            tenant_id=tenant_id,
             details={
                 "person_id": str(person_id),
                 "company_id": str(company_id),
@@ -1632,7 +1701,9 @@ def close_affiliation(
             conn.rollback()
             raise
     if closed and result:
-        _safe_audit("close", "affiliation", result["id"], details={"role": role})
+        _safe_audit(
+            "close", "affiliation", result["id"], tenant_id=tenant_id, details={"role": role}
+        )
     return result
 
 
@@ -1719,8 +1790,8 @@ def count_affiliations(
         cur = conn.cursor()
         cur.execute(
             "SELECT count(*) FROM crm_affiliations a "
-            "JOIN crm_people p ON p.id = a.person_id "
-            "JOIN crm_companies c ON c.id = a.company_id" + where,
+            "JOIN crm_people p ON p.id = a.person_id AND p.tenant_id = a.tenant_id "
+            "JOIN crm_companies c ON c.id = a.company_id AND c.tenant_id = a.tenant_id" + where,
             params,
         )
         row = cur.fetchone()

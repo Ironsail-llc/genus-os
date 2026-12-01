@@ -155,6 +155,24 @@ CREATE TABLE IF NOT EXISTS crm_affiliations (
 
 CREATE INDEX IF NOT EXISTS idx_crm_affiliations_company
     ON crm_affiliations (tenant_id, company_id, role);
+
+-- An affiliation and its person stay in one tenant. The trigger below checks
+-- that on the affiliation's own writes; this key also holds when the person
+-- is the row that changes (an account moved to another tenant), and the
+-- foreign key's row lock closes the window between the two writes.
+CREATE UNIQUE INDEX IF NOT EXISTS crm_people_tenant_id_id_key ON crm_people (tenant_id, id);
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'crm_affiliations_person_tenant_fkey'
+          AND conrelid = 'crm_affiliations'::regclass
+    ) THEN
+        ALTER TABLE crm_affiliations ADD CONSTRAINT crm_affiliations_person_tenant_fkey
+            FOREIGN KEY (tenant_id, person_id) REFERENCES crm_people (tenant_id, id)
+            ON DELETE CASCADE;
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_crm_affiliations_person
     ON crm_affiliations (person_id);
 
@@ -174,6 +192,7 @@ CREATE POLICY tenant_isolation ON crm_affiliations
 
 -- Rollback:
 --   DROP TABLE IF EXISTS crm_affiliations;
+--   DROP INDEX IF EXISTS crm_people_tenant_id_id_key;
 --   DROP TABLE IF EXISTS crm_company_identifiers;
 --   DROP FUNCTION IF EXISTS crm_link_tenant_guard();
 --   DROP TRIGGER IF EXISTS crm_companies_parent_guard ON crm_companies;
