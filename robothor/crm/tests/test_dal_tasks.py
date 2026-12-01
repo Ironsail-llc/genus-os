@@ -886,14 +886,14 @@ class TestCreateTaskErrorOutcomeIsSettled:
     """A bad parent_task_id is a known input error, not an unknown outcome.
 
     Reporting it as ``outcome_unknown`` fences every later create_task for that
-    principal with no sanctioned way to settle the effect (task b81d34e8).
+    principal with no sanctioned way to settle the effect.
     """
 
     @patch("robothor.crm.dal.get_connection")
     def test_parent_fk_violation_reports_known_outcome(self, mock_get_conn):
         from robothor.crm.dal import create_task
 
-        parent = "0ae4f0e0-0000-4000-8000-000000000000"
+        parent = "00000000-0000-4000-8000-000000000001"
         mock_get_conn.return_value = _failing_conn(
             _FakePgError("23503", "crm_tasks_parent_task_id_fkey")
         )

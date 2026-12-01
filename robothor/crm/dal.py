@@ -1277,7 +1277,7 @@ def classify_create_task_error(
     A ``parent_task_id`` foreign-key violation means the INSERT wrote nothing, so
     the outcome is fully known. Returning ``None`` for it would make the tool
     handler report ``outcome_unknown``, which fences every later ``create_task``
-    for that principal with no sanctioned way to settle it (task b81d34e8).
+    for that principal with no sanctioned way to settle it.
     Anything we cannot classify stays ``None``, leaving recovery unchanged.
     """
     if not parent_task_id or getattr(exc, "pgcode", None) != _FK_VIOLATION:
