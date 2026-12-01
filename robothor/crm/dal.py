@@ -340,13 +340,16 @@ def _lock_merge_pair(
 
     The locks make a concurrent affiliation write or outside-id upsert on
     either row wait for the merge (or the merge wait for it); id order keeps
-    two merges of the same pair from deadlocking.
+    two merges of the same pair from deadlocking. ``FOR NO KEY UPDATE`` is
+    what the merge's own updates take (it never changes a key), so a foreign
+    key check on either row, such as a person moving to the keeper, still
+    goes through while the merge holds it.
     """
     rows: dict[str, dict[str, Any] | None] = {}
     for row_id in sorted((str(keeper_id), str(loser_id))):
         cur.execute(
             f"SELECT * FROM {table} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s "  # noqa: S608 - constant table
-            "FOR UPDATE",
+            "FOR NO KEY UPDATE",
             (row_id, tenant_id),
         )
         rows[row_id] = cur.fetchone()
@@ -510,6 +513,13 @@ def merge_companies(
         try:
             _lock_hierarchy(cur, tenant_id)
             keeper, loser = _lock_merge_pair(cur, "crm_companies", keeper_id, loser_id, tenant_id)
+            # Every company the merge writes is locked before any person, the
+            # order an affiliation write takes them in (company, then person).
+            cur.execute(
+                "SELECT id FROM crm_companies WHERE parent_company_id = %s AND tenant_id = %s "
+                "ORDER BY id FOR NO KEY UPDATE",
+                (loser_id, tenant_id),
+            )
 
             if not keeper or not loser:
                 logger.error("merge_companies: keeper or loser not found")
