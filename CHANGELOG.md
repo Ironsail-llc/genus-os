@@ -1,3 +1,9 @@
+## [1.144.1](https://github.com/Ironsail-llc/genus-os/compare/v1.144.0...v1.144.1) (2026-12-01)
+
+### Bug Fixes
+
+* **coding:** bundle codex-package and collapse bwrap paths (GEN-1063) ([#963](https://github.com/Ironsail-llc/genus-os/issues/963)) ([e7a826a](https://github.com/Ironsail-llc/genus-os/commit/e7a826ad8a0fab4bb7fcc4b069ce9116cf50a0d7))
+
 ## [1.144.0](https://github.com/Ironsail-llc/genus-os/compare/v1.143.0...v1.144.0) (2026-12-01)
 
 ### Features
