@@ -919,6 +919,85 @@ class TestHandshakeAndStatelessEdges:
         assert [t["name"] for t in tools] == ["search_actions"]
 
 
+def _content(request: httpx.Request, payload: dict[str, Any]) -> httpx.Response:
+    return _ok(request, {"content": [{"type": "text", "text": json.dumps(payload)}]})
+
+
+class TestConcurrentSessionCallers:
+    """Callers sharing one pooled legacy session must not undo each other's
+    handshake or miss a renewal another caller already made."""
+
+    async def test_overlapping_handshakes_with_one_failure_keep_the_session(self):
+        inits = 0
+        first_done = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal inits
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+            method = json.loads(request.content).get("method")
+            sid = request.headers.get("Mcp-Session-Id")
+            if method == "initialize":
+                inits += 1
+                if inits == 2:
+                    await first_done.wait()
+                    return httpx.Response(503, json={"error": "busy"})
+                await asyncio.sleep(0.01)  # still mid-handshake when the other caller looks
+                return _ok(request, {}, **{"Mcp-Session-Id": "s1"})
+            if method == "notifications/initialized":
+                return httpx.Response(202)
+            first_done.set()
+            if sid != "s1":
+                return httpx.Response(400, json={"error": "missing session"})
+            return _content(request, {"ok": 1})
+
+        session = _legacy_oauth_session(handler)
+        results = await asyncio.wait_for(
+            asyncio.gather(session.call_tool("a", {}), session.call_tool("b", {})), timeout=5
+        )
+
+        assert results == [{"ok": 1}, {"ok": 1}]
+        assert inits == 1
+        assert await session.call_tool("c", {}) == {"ok": 1}
+
+    async def test_late_404_retries_on_the_renewed_session(self):
+        inits = 0
+        expired_404s = 0
+        both_sent = asyncio.Event()
+        renewed_used = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal inits, expired_404s
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+            method = json.loads(request.content).get("method")
+            sid = request.headers.get("Mcp-Session-Id")
+            if method == "initialize":
+                inits += 1
+                return _ok(request, {}, **{"Mcp-Session-Id": f"s{inits}"})
+            if method == "notifications/initialized":
+                return httpx.Response(202)
+            if sid == "s1":
+                expired_404s += 1
+                if expired_404s == 1:
+                    await both_sent.wait()
+                else:
+                    both_sent.set()
+                    await renewed_used.wait()
+                return httpx.Response(404, json={"error": "Session not found"})
+            renewed_used.set()
+            return _content(request, {"ok": sid})
+
+        session = _legacy_oauth_session(handler)
+        await session.initialize()  # s1, which the server then forgets
+        results = await asyncio.wait_for(
+            asyncio.gather(session.call_tool("a", {}), session.call_tool("b", {})), timeout=5
+        )
+
+        assert results == [{"ok": "s2"}, {"ok": "s2"}]
+        assert inits == 2
+
+
 class TestRedirectsAreStatusOnly:
     @pytest.mark.parametrize("status", [301, 302, 307])
     async def test_redirect_body_echoing_the_bearer_is_not_passed_on(self, status, caplog):
