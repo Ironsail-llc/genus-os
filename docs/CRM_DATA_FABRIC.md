@@ -272,9 +272,12 @@ with no parent takes the loser's unless that would make a loop. A merge of a
 record into itself is refused before anything is written.
 
 Merges and the sync writes take their locks in one order, so neither loses
-the other's work. A merge row-locks its keeper and loser before moving
-anything; `set_affiliation` share-locks the company, then the person, before
-it writes. An affiliation written while its company is being merged away
+the other's work. The order is the tenant's hierarchy lock, then companies,
+then people. A company merge locks its keeper and loser, then the loser's
+child companies, before it moves any person; `set_affiliation` share-locks
+the company, then the person, before it writes. A merge's row locks are
+`FOR NO KEY UPDATE`, the strength of its own updates, so a foreign key check
+on the keeper (a person moving to it meanwhile) is not held up. An affiliation written while its company is being merged away
 either lands before the merge moves the links, or is refused once the company
 is gone. An upsert by outside id reads the mapping again after it locks the
 row and follows the id to the merge's keeper. Every sync write is audited
