@@ -612,8 +612,8 @@ class TestGithubSearchCode:
             )
         assert res["truncated"] is True
         assert "total_count" not in res
-        serialized_bytes = len(json.dumps(res["items"], ensure_ascii=False).encode("utf-8"))
-        assert serialized_bytes <= 16_000
+        serialized_bytes = len(json.dumps(res).encode("utf-8"))
+        assert serialized_bytes <= 16_384
         assert res["returned"] == len(res["items"])
         assert res["returned"] < 20
         for item in res["items"]:
@@ -644,6 +644,55 @@ class TestGithubSearchCode:
             )
         assert res == {"returned": 0, "items": [], "truncated": False}
         assert "total_count" not in res
+
+    @pytest.mark.asyncio
+    async def test_truncated_never_leaks_protected_matches_on_full_page(self):
+        gh = FakeGitHubCode()
+        gh.search_body = {
+            "total_count": 2,
+            "incomplete_results": False,
+            "items": [
+                {
+                    "path": ".env",
+                    "sha": "1",
+                    "html_url": f"https://github.com/{_REPO}/blob/main/.env",
+                    "repository": {"full_name": _REPO},
+                    "text_matches": [{"fragment": "SECRET=1"}],
+                }
+            ],
+        }
+        p_client, p_tok = _patch_github(gh)
+        with p_client, p_tok:
+            res = await github_api.HANDLERS["github_search_code"](
+                {"query": "SECRET", "repo": _REPO, "per_page": 1}, _ctx()
+            )
+        assert res == {"returned": 0, "items": [], "truncated": False}
+
+    @pytest.mark.asyncio
+    async def test_bounds_complete_response_under_default_ascii_json_for_non_ascii(self):
+        gh = FakeGitHubCode()
+        cjk_fragment = "日本語テスト" * 90  # > 500 chars; 6 ASCII bytes per char in json.dumps
+        gh.search_body = {
+            "total_count": 6,
+            "incomplete_results": False,
+            "items": [
+                {
+                    "path": f"docs/ガイド_{i}.md",
+                    "sha": f"sha{i:036d}",
+                    "html_url": f"https://github.com/{_REPO}/blob/main/docs/guide_{i}.md",
+                    "repository": {"full_name": _REPO},
+                    "text_matches": [{"fragment": cjk_fragment}],
+                }
+                for i in range(6)
+            ],
+        }
+        p_client, p_tok = _patch_github(gh)
+        with p_client, p_tok:
+            res = await github_api.HANDLERS["github_search_code"](
+                {"query": "日本語", "repo": _REPO, "per_page": 10}, _ctx()
+            )
+        assert res["truncated"] is True
+        assert len(json.dumps(res).encode("utf-8")) <= 16_384
 
     @pytest.mark.asyncio
     async def test_refuses_benchmark_run_before_token_lookup(self):

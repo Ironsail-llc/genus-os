@@ -1411,7 +1411,12 @@ _CODE_SEARCH_MAX_PER_PAGE = 20
 _CODE_SEARCH_MAX_SCOPED_REPOS = 10
 _CODE_SEARCH_MAX_FRAGMENTS_PER_ITEM = 3
 _CODE_SEARCH_MAX_FRAGMENT_CHARS = 500
-_CODE_SEARCH_OUTPUT_BUDGET_CHARS = 16_000
+_SEARCH_OUTPUT_BUDGET_BYTES = 16 * 1024
+_SEARCH_ENVELOPE_BYTES = len(
+    json.dumps({"returned": _CODE_SEARCH_MAX_PER_PAGE, "items": [], "truncated": False}).encode(
+        "utf-8"
+    )
+)
 
 _CODE_READ_MAX_FILE_BYTES = 512 * 1024
 _CODE_READ_MAX_LINES = 250
@@ -1542,7 +1547,8 @@ def _format_qualifier(key: str, value: str) -> str | dict[str, Any]:
 
 
 def _json_byte_len(obj: Any) -> int:
-    return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+    """Serialized byte length under default ASCII JSON escaping (matching session.py)."""
+    return len(json.dumps(obj, ensure_ascii=True).encode("utf-8"))
 
 
 def _fit_fragment(frag: str, budget: int) -> str:
@@ -1571,8 +1577,8 @@ def _extract_search_items(
     from robothor.engine.secret_paths import is_secret_path
 
     items: list[dict[str, Any]] = []
-    # Reserve 2 bytes for outer JSON list brackets `[]`.
-    remaining_budget = _CODE_SEARCH_OUTPUT_BUDGET_CHARS - 2
+    # Reserve space for the outer response envelope (`{"returned": ..., "items": [], "truncated": false}`).
+    remaining_budget = _SEARCH_OUTPUT_BUDGET_BYTES - _SEARCH_ENVELOPE_BYTES
     capped = False
 
     for item in raw_items:
@@ -1739,12 +1745,10 @@ async def _github_search_code(args: dict[str, Any], ctx: ToolContext) -> dict[st
         requested_repo=repo,
         allowed_lower=allowed_lower,
     )
-    more_pages = len(raw_items) >= per_page and int(data.get("total_count") or 0) > len(raw_items)
-    truncated = bool(data.get("incomplete_results")) or more_pages or output_capped
     return {
         "returned": len(items),
         "items": items,
-        "truncated": truncated,
+        "truncated": bool(output_capped),
     }
 
 
