@@ -1419,7 +1419,7 @@ _CODE_READ_MAX_OUTPUT_BYTES = 32 * 1024
 _CODE_READ_MAX_DIR_ENTRIES = 100
 
 #: Reject repo:/org:/user: qualifiers inside the search query when scoping is active.
-_SEARCH_SCOPE_QUALIFIER_RE = re.compile(r"(?:^|\s)-?(?:repo|org|user):", re.IGNORECASE)
+_SEARCH_SCOPE_QUALIFIER_RE = re.compile(r"(?:^|[\s(])-?(?:repo|org|user):", re.IGNORECASE)
 
 
 def _check_interactive_code_gate(tool_name: str, ctx: ToolContext) -> dict[str, Any] | None:
@@ -1712,9 +1712,19 @@ async def _github_search_code(args: dict[str, Any], ctx: ToolContext) -> dict[st
     }
 
 
+def _split_lines_exact(text: str) -> list[str]:
+    """Split on ``\\n`` only (stripping trailing ``\\r``), keeping line numbers
+    aligned with GitHub ``#L...`` links even when lines contain ``\\x0c``,
+    ``\\x0b``, or ``\\u2028``.
+    """
+    if not text:
+        return []
+    return [line.rstrip("\r") for line in text.removesuffix("\n").split("\n")]
+
+
 def _slice_file_content(text: str, start_line: int, end_line: int) -> tuple[str, int, int, bool]:
     """Slice 1-based lines within max window and max byte output budget."""
-    lines = text.splitlines()
+    lines = _split_lines_exact(text)
     total_lines = len(lines)
     if total_lines == 0:
         return "", 0, 0, False
@@ -1854,9 +1864,37 @@ async def _github_read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str,
     if isinstance(data, list):
         return _format_dir_response(repo, path, ref, data)
 
+    if isinstance(data, dict) and data.get("type") == "symlink":
+        target = str(data.get("target") or "")
+        if target and is_secret_path(target):
+            return refusal(
+                refusal_for(target),
+                gate="policy",
+                name="secret_path",
+                unlock="Secret and credential files cannot be read through GitHub code tools",
+            )
+        return {"error": "Unsupported GitHub content type: 'symlink'"}
+
     if not isinstance(data, dict) or data.get("type") != "file":
         ctype = data.get("type") if isinstance(data, dict) else type(data).__name__
         return {"error": f"Unsupported GitHub content type: {ctype!r}"}
+
+    # Guard against symlink targets followed by GitHub's Contents API: refuse
+    # if the resolved response path or filename matches a secret/credential path.
+    resolved_path = str(data.get("path") or "")
+    resolved_name = str(data.get("name") or "")
+    if (resolved_path and is_secret_path(resolved_path)) or (
+        resolved_name and is_secret_path(resolved_name)
+    ):
+        offending = (
+            resolved_path if (resolved_path and is_secret_path(resolved_path)) else resolved_name
+        )
+        return refusal(
+            refusal_for(offending),
+            gate="policy",
+            name="secret_path",
+            unlock="Secret and credential files cannot be read through GitHub code tools",
+        )
 
     size = data.get("size")
     if isinstance(size, int) and size > _CODE_READ_MAX_FILE_BYTES:

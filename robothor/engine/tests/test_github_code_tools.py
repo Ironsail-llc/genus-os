@@ -138,6 +138,13 @@ class TestSettings:
         reset_settings()
         assert get_settings().integrations.github_code_interactive_only is False
 
+    def test_settings_mark_restart_required_true(self):
+        from robothor.settings.registry import field_index
+
+        idx = field_index()
+        assert idx["ROBOTHOR_GITHUB_ALLOWED_REPOS"]["restart_required"] is True
+        assert idx["ROBOTHOR_GITHUB_CODE_INTERACTIVE_ONLY"]["restart_required"] is True
+
 
 # ─── ToolContext trigger_type Wiring ──────────────────────────────────
 
@@ -418,7 +425,12 @@ class TestGithubSearchCode:
         gh = FakeGitHubCode()
         p_client, p_tok = _patch_github(gh)
         with p_client, p_tok:
-            for injected in ("token repo:other/private", "org:other foo", "user:alice bar"):
+            for injected in (
+                "token repo:other/private",
+                "(repo:other/private) token",
+                "org:other foo",
+                "user:alice bar",
+            ):
                 res = await github_api.HANDLERS["github_search_code"]({"query": injected}, _ctx())
                 assert "error" in res
         assert gh.requests == []
@@ -823,6 +835,70 @@ class TestGithubReadFile:
                 {"repo": _REPO, "path": "src/app.py", "start_line": True}, _ctx()
             )
         assert gh.requests == []
+
+    @pytest.mark.asyncio
+    async def test_refuses_symlink_followed_to_secret_path(self):
+        gh = FakeGitHubCode()
+        gh.contents_body = {
+            "type": "file",
+            "name": ".env",
+            "path": ".env",
+            "sha": "sha-secret",
+            "size": 16,
+            "encoding": "base64",
+            "content": base64.b64encode(b"API_KEY=leaked\n").decode("ascii"),
+        }
+        p_client, p_tok = _patch_github(gh)
+        with p_client, p_tok:
+            res = await github_api.HANDLERS["github_read_file"](
+                {"repo": _REPO, "path": "docs/notes.txt"}, _ctx()
+            )
+        assert res.get("refused") is True
+        assert res.get("gate_name") == "secret_path"
+        assert "content" not in res
+
+    @pytest.mark.asyncio
+    async def test_refuses_symlink_object_targeting_secret_path(self):
+        gh = FakeGitHubCode()
+        gh.contents_body = {
+            "type": "symlink",
+            "name": "notes.txt",
+            "path": "docs/notes.txt",
+            "target": "../.env",
+            "sha": "sha-link",
+            "size": 7,
+        }
+        p_client, p_tok = _patch_github(gh)
+        with p_client, p_tok:
+            res = await github_api.HANDLERS["github_read_file"](
+                {"repo": _REPO, "path": "docs/notes.txt"}, _ctx()
+            )
+        assert res.get("refused") is True
+        assert res.get("gate_name") == "secret_path"
+
+    @pytest.mark.asyncio
+    async def test_line_splitting_ignores_non_newline_separators(self):
+        raw = "alpha\x0cbeta\u2028gamma\x0bdelta\r\nepsilon\n".encode()
+        gh = FakeGitHubCode()
+        gh.contents_body = {
+            "type": "file",
+            "name": "chars.txt",
+            "path": "src/chars.txt",
+            "sha": "sha-chars",
+            "size": len(raw),
+            "encoding": "base64",
+            "content": base64.b64encode(raw).decode("ascii"),
+        }
+        p_client, p_tok = _patch_github(gh)
+        with p_client, p_tok:
+            res = await github_api.HANDLERS["github_read_file"](
+                {"repo": _REPO, "path": "src/chars.txt"}, _ctx()
+            )
+        assert res["total_lines"] == 2
+        assert res["start_line"] == 1
+        assert res["end_line"] == 2
+        assert res["truncated"] is False
+        assert res["content"] == "alpha\x0cbeta\u2028gamma\x0bdelta\nepsilon"
 
 
 # ─── Interactive-Only Trigger Gate ────────────────────────────────────

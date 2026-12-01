@@ -4112,7 +4112,6 @@ class IntegrationSettings(SettingsGroup):
         "(github_search_code, github_read_file), matched case-insensitively. Empty allows any "
         "repository the tenant's GITHUB_TOKEN can read; non-empty fails closed on any repository "
         "outside the list.",
-        restart_required=False,
         since="unreleased",
     )
     github_code_interactive_only: bool = declare(
@@ -4122,7 +4121,6 @@ class IntegrationSettings(SettingsGroup):
         "for github_search_code and github_read_file. True refuses autonomous triggers (cron, "
         "hook, event, workflow, sub_agent, federation, channel_event, webhook) and empty or "
         "unknown triggers before making any GitHub API request.",
-        restart_required=False,
         since="unreleased",
     )
 
