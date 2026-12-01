@@ -1105,7 +1105,7 @@ def test_a_merge_lets_a_person_move_to_the_keeper_meanwhile(committed_tenant, db
         move_to_the_keeper,
     )
     assert error is None and result is not None
-    assert get_person(alice, committed_tenant)["companyId"] == tree["keeper"]
+    assert get_person(alice, committed_tenant)["company"]["id"] == tree["keeper"]
 
 
 def test_a_merge_locks_the_children_before_it_moves_people(committed_tenant, db_dsn):
