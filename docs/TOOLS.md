@@ -337,10 +337,13 @@ reads the branch back from every push URL of `origin` (`git remote get-url
 
 A detached `HEAD` is refused before anything is sent. The readbacks share one
 20s budget, and their errors never carry a URL's credentials. An uncertain
-`git_push` is held like any other: until an operator resolves it (or 24 hours
-pass), later `git_push` calls from the same principal and other writes in the
-same request are refused, so settle it with `genus effects resolve` once you
-have checked the remote.
+`git_push` is held like any other: until it is settled, later `git_push` calls
+from the same principal and other writes in the same request are refused.
+Outside a goal, settle it with `genus effects resolve` once you have checked
+the remote, or let the 24-hour expiry release it. A push made under a goal is
+settled by the goal's reconciliation control instead
+([Runtime recovery](features/runtime-recovery.md)); neither the command nor
+the expiry touches it.
 
 A `git_push` result is never replayed: every call in a request pushes and
 checks again, because each one pushes whatever `HEAD` is at that moment. The
