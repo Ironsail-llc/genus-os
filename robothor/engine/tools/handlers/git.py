@@ -182,7 +182,7 @@ async def _git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     set_upstream = args.get("set_upstream", True)
 
     def _run() -> dict[str, Any]:
-        # Check current branch - reject push on protected branches
+        # Check current branch — reject push on protected branches
         try:
             branch_proc = subprocess.run(
                 ["git", "rev-parse", "--abbrev-ref", "HEAD"],
