@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -306,75 +307,151 @@ class TestGitCommitExecutor:
 
 
 class TestGitPushExecutor:
-    def test_push_success(self):
-        branch_result = MagicMock(stdout="nightwatch/fix", returncode=0)
-        push_result = MagicMock(returncode=0, stdout="pushed", stderr="")
-        head_result = MagicMock(stdout="abc1234567890", returncode=0)
-        lsremote_result = MagicMock(stdout="abc1234567890 refs/heads/nightwatch/fix", returncode=0)
+    BRANCH = "nightwatch/fix"
+    HEAD = "abc1234567890"
 
-        call_count = 0
+    def _run_push(self, *results, args=None):
+        """Run git_push with subprocess results in call order; return (result, commands)."""
+        commands: list[list[str]] = []
+        queue = list(results)
 
-        def side_effect(*args, **kwargs):
-            nonlocal call_count
-            r = [branch_result, push_result, head_result, lsremote_result][call_count]
-            call_count += 1
+        def side_effect(cmd, *a, **kwargs):
+            commands.append(cmd)
+            r = queue.pop(0)
+            if isinstance(r, BaseException):
+                raise r
             return r
 
         with patch("robothor.engine.tools.handlers.git.subprocess.run", side_effect=side_effect):
             from robothor.engine.tools import _handle_sync_tool
 
-            result = _handle_sync_tool("git_push", {}, workspace="/tmp/repo")
-            assert result["pushed"] is True
-            assert result["verified"] is True
-            assert result["branch"] == "nightwatch/fix"
+            return _handle_sync_tool("git_push", args or {}, workspace="/tmp/repo"), commands
+
+    def _branch(self):
+        return MagicMock(stdout=f"{self.BRANCH}\n", returncode=0)
+
+    def _pushed(self):
+        return MagicMock(returncode=0, stdout="pushed\n", stderr="")
+
+    def _head(self, sha=None, returncode=0):
+        return MagicMock(stdout=f"{sha or self.HEAD}\n", returncode=returncode, stderr="")
+
+    def _remote(self, sha=None, returncode=0, stderr=""):
+        out = f"{sha}\trefs/heads/{self.BRANCH}\n" if sha else ""
+        return MagicMock(stdout=out, returncode=returncode, stderr=stderr)
+
+    def test_push_success(self):
+        result, commands = self._run_push(
+            self._branch(), self._pushed(), self._head(), self._remote(self.HEAD)
+        )
+        assert result["pushed"] is True
+        assert result["verified"] is True
+        assert result["branch"] == self.BRANCH
+
+    def test_push_checks_the_ref_it_pushed(self):
+        _, commands = self._run_push(
+            self._branch(), self._pushed(), self._head(), self._remote(self.HEAD)
+        )
+        assert commands[1] == ["git", "push", "-u", "origin", self.BRANCH]
+        assert commands[3] == ["git", "ls-remote", "origin", f"refs/heads/{self.BRANCH}"]
+
+    def test_push_without_upstream_targets_the_ref_it_verifies(self):
+        """set_upstream=False must still push origin <branch>, the ref the check reads."""
+        result, commands = self._run_push(
+            self._branch(),
+            self._pushed(),
+            self._head(),
+            self._remote(self.HEAD),
+            args={"set_upstream": False},
+        )
+        assert commands[1] == ["git", "push", "origin", self.BRANCH]
+        assert commands[3] == ["git", "ls-remote", "origin", f"refs/heads/{self.BRANCH}"]
+        assert result["verified"] is True
 
     def test_push_unverified_when_remote_head_mismatch(self):
         """A zero exit code must not be reported as a landed push."""
-        branch_result = MagicMock(stdout="nightwatch/fix", returncode=0)
-        push_result = MagicMock(returncode=0, stdout="pushed", stderr="")
-        head_result = MagicMock(stdout="abc1234567890", returncode=0)
-        lsremote_result = MagicMock(stdout="deadbeef0000 refs/heads/nightwatch/fix", returncode=0)
-
-        call_count = 0
-
-        def side_effect(*args, **kwargs):
-            nonlocal call_count
-            r = [branch_result, push_result, head_result, lsremote_result][call_count]
-            call_count += 1
-            return r
-
-        with patch("robothor.engine.tools.handlers.git.subprocess.run", side_effect=side_effect):
-            from robothor.engine.tools import _handle_sync_tool
-
-            result = _handle_sync_tool("git_push", {}, workspace="/tmp/repo")
-            assert result["pushed"] is False
-            assert result["verified"] is False
-            assert "error" in result
+        result, _ = self._run_push(
+            self._branch(), self._pushed(), self._head(), self._remote("deadbeef0000")
+        )
+        assert result["pushed"] is False
+        assert result["verified"] is False
+        assert "did not land" in result["error"]
 
     def test_push_unverified_when_branch_absent_remotely(self):
         """An empty ls-remote (branch never reached the remote) is not success."""
-        branch_result = MagicMock(stdout="nightwatch/fix", returncode=0)
-        push_result = MagicMock(returncode=0, stdout="pushed", stderr="")
-        head_result = MagicMock(stdout="abc1234567890", returncode=0)
-        lsremote_result = MagicMock(stdout="", returncode=0)
+        result, _ = self._run_push(self._branch(), self._pushed(), self._head(), self._remote())
+        assert result["pushed"] is False
+        assert result["verified"] is False
+        assert "did not land" in result["error"]
 
-        call_count = 0
+    def test_failed_ls_remote_is_unknown_not_a_missed_push(self):
+        """A failed ls-remote says nothing about the push; report verification failed."""
+        result, _ = self._run_push(
+            self._branch(),
+            self._pushed(),
+            self._head(),
+            self._remote(returncode=128, stderr="fatal: could not read from remote"),
+        )
+        assert result["pushed"] is False
+        assert result["verified"] is False
+        assert "verification failed" in result["error"]
+        assert "could not read from remote" in result["error"]
+        assert "did not land" not in result["error"]
 
-        def side_effect(*args, **kwargs):
-            nonlocal call_count
-            r = [branch_result, push_result, head_result, lsremote_result][call_count]
-            call_count += 1
-            return r
+    def test_failed_rev_parse_is_unknown_not_a_missed_push(self):
+        result, _ = self._run_push(
+            self._branch(),
+            self._pushed(),
+            self._head(sha=" ", returncode=128),
+            self._remote(self.HEAD),
+        )
+        assert result["verified"] is False
+        assert "verification failed" in result["error"]
+        assert "did not land" not in result["error"]
+
+    def test_ls_remote_timeout_is_unknown_not_a_missed_push(self):
+        result, _ = self._run_push(
+            self._branch(),
+            self._pushed(),
+            self._head(),
+            subprocess.TimeoutExpired(["git", "ls-remote"], 20),
+        )
+        assert result["pushed"] is False
+        assert result["verified"] is False
+        assert "verification failed" in result["error"]
+
+    def test_push_and_verification_fit_inside_the_tool_deadline(self):
+        """The handler's own timeouts must end before the registry cancels the call.
+
+        An outer cancellation records the push as uncertain and fences later
+        writes; the handler's own timeout returns a clean error instead.
+        """
+        from robothor.engine.models import AgentConfig
+        from robothor.engine.tool_timeouts import resolve_tool_timeout
+
+        timeouts: list[float] = []
+
+        def side_effect(cmd, *a, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            return {
+                "rev-parse": self._head() if "--abbrev-ref" not in cmd else self._branch(),
+                "push": self._pushed(),
+                "ls-remote": self._remote(self.HEAD),
+            }[cmd[1]]
 
         with patch("robothor.engine.tools.handlers.git.subprocess.run", side_effect=side_effect):
             from robothor.engine.tools import _handle_sync_tool
 
-            result = _handle_sync_tool("git_push", {}, workspace="/tmp/repo")
-            assert result["pushed"] is False
-            assert result["verified"] is False
+            _handle_sync_tool("git_push", {}, workspace="/tmp/repo")
+
+        deadline = resolve_tool_timeout(
+            "git_push", AgentConfig.__dataclass_fields__["tool_timeout_seconds"].default
+        )
+        assert len(timeouts) == 4
+        assert sum(timeouts) < deadline
 
     def test_push_rejects_main(self):
-        branch_result = MagicMock(stdout="main", returncode=0)
+        branch_result = MagicMock(stdout="main\n", returncode=0)
 
         with patch("robothor.engine.tools.handlers.git.subprocess.run", return_value=branch_result):
             from robothor.engine.tools import _handle_sync_tool
@@ -384,7 +461,7 @@ class TestGitPushExecutor:
             assert "protected" in result["error"]
 
     def test_push_rejects_master(self):
-        branch_result = MagicMock(stdout="master", returncode=0)
+        branch_result = MagicMock(stdout="master\n", returncode=0)
 
         with patch("robothor.engine.tools.handlers.git.subprocess.run", return_value=branch_result):
             from robothor.engine.tools import _handle_sync_tool

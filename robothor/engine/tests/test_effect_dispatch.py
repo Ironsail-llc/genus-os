@@ -102,6 +102,28 @@ async def test_reported_success_survives_replacement_without_claiming_independen
     assert len(writes) == 2
 
 
+async def test_git_push_success_is_never_replayed_within_a_request(gateway, monkeypatch):
+    """Each git_push pushes whatever HEAD is now, so a cached success is a false claim.
+
+    The agent calls git_push with the same (usually empty) arguments after every
+    commit; replaying the first push's result would report a later commit as
+    pushed when it never left the machine.
+    """
+    ctx, writes, call = gateway
+
+    async def handler(args, tool_context):
+        writes.append(args)
+        return {"pushed": True, "verified": True, "sha": f"sha-{len(writes)}"}
+
+    monkeypatch.setattr(dispatch, "_get_handlers", lambda: {"git_push": handler})
+    first = await call("git_push", {})
+    second = await call("git_push", {})
+    assert len(writes) == 2, "A second push in the request replayed the first push's result"
+    assert first["sha"] == "sha-1"
+    assert second["sha"] == "sha-2"
+    assert not second.get("recovered")
+
+
 async def test_reported_response_persistence_failure_keeps_replay_fence(gateway, monkeypatch):
     from robothor.engine.runtime import effect_results
 
