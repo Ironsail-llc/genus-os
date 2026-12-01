@@ -24,7 +24,6 @@ Disable them all via env: ROBOTHOR_DETECTORS_ENABLED=0
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import os
@@ -454,7 +453,7 @@ def _workflow_timeout_seconds(workflow_id: str, default: int = 900) -> int:
     ``WorkflowEngine`` in ``workflow_registry``; when no engine is registered
     (CLI, tests, a worker without workflows) the caller's default stands.
     """
-    with contextlib.suppress(Exception):
+    try:
         from robothor.engine.workflow_registry import get_workflow_engine
 
         engine = get_workflow_engine()
@@ -463,6 +462,10 @@ def _workflow_timeout_seconds(workflow_id: str, default: int = 900) -> int:
             configured = getattr(wf, "timeout_seconds", None)
             if configured:
                 return int(configured)
+    except Exception as e:
+        logger.debug(
+            "workflow timeout lookup failed for %s, using %ss: %s", workflow_id, default, e
+        )
     return default
 
 
@@ -491,9 +494,11 @@ def check_stuck_workflow_runs(
                    EXTRACT(EPOCH FROM (NOW() - started_at))::int AS age_s
             FROM workflow_runs
             WHERE status = 'running'
+              AND started_at < NOW() - make_interval(secs => %s)
             ORDER BY started_at ASC
             LIMIT 50
             """,
+            (grace_seconds,),
         )
         rows = [dict(r) for r in cur.fetchall()]
 
