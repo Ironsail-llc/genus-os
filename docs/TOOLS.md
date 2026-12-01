@@ -1408,10 +1408,16 @@ treats every `NAME=VALUE` after its options as an assignment. `env -C`/
 the last one wins, nested wrappers resolve in turn, a path with `..` is
 resolved through the filesystem as `chdir()` does, and a wrapped program's own
 `-C` applies inside that directory. An `env` that is just an argument of
-another command moves nothing; an option `env` does not have, or
-`sudo --chroot`, leaves that command's directory unknown. `env -S`/
-`--split-string` is refused: it spells the command inside one string, which
-the guard does not read.
+another command moves nothing; an option `env` does not have, `sudo --chroot`
+or a `sudo` login shell leaves that command's directory unknown. For any
+other wrapper, an option it does not list stops the walk there, and so do the
+modes that do not run their operand as a command (`sudo -e`, `command -v`).
+A wrapper run from a relative path (`./env`), or one that writes a file
+itself (`time -o FILE`), leaves the wrapped command's operands checked even
+when that command is a metadata verb or a reader. A `tar` that moves with
+`-C` is also checked where it started, where the members before `-C` are
+read. `env -S`/`--split-string` is refused: it spells the command inside one
+string, which the guard does not read.
 After a `cd` to a directory the text does not spell, a printing command's
 relative glob that could match a secret's name (`*.key`, `id_*`, `*`) is
 refused; one that could not (`*.txt`) runs. The printing gate lets a bare `*.key`-shaped word
