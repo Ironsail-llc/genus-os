@@ -40,7 +40,12 @@ from robothor.engine.shutdown_budget import (
     EVENT_WRITER_FLUSH_TIMEOUT_SECONDS,
     POLLING_STOP_TIMEOUT_SECONDS,
 )
-from robothor.engine.startup import StartupClock, warm_db_pool, warm_system_prompts
+from robothor.engine.startup import (
+    StartupClock,
+    freeze_startup_gc,
+    warm_db_pool,
+    warm_system_prompts,
+)
 from robothor.engine.telegram import TelegramBot
 from robothor.engine.workflow import WorkflowEngine
 from robothor.engine.workflow_registry import set_workflow_engine
@@ -1516,6 +1521,7 @@ async def _recover_scan_and_restore(runner: Any, config: Any, clock: StartupCloc
     chat.init_chat(runner, config, restore=False)
     if sessions is not None:
         chat_restore.apply_restored_sessions(sessions)
+    await clock.step("gc_freeze", asyncio.to_thread(freeze_startup_gc))
     return scan
 
 
