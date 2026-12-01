@@ -67,8 +67,8 @@ stops adding once the run is wrapping up. `tool_call` stays as the fallback,
 `tool_describe` is unchanged, and a promoted tool the agent calls counts
 toward its recent tools like any other direct call. A run that never searches
 is shown exactly its core. Only a deferred run promotes: a sub-agent that is
-not deferred promotes nothing, even under a deferred parent, and never adds to
-the parent's promoted tools.
+not deferred promotes nothing of its own and does not see its deferred parent's
+promoted tools.
 
 **`tool_search` and `tool_describe` are reads.** They are in `READONLY_TOOLS`,
 so they make no effect reservation and work when the effect store is
