@@ -322,6 +322,14 @@ An uncertain write is settled by:
 - **Time**, for a tool nothing can read back: 24 hours after the call the sweep
   releases it as expired (an audit entry, not a finding).
 
+`git_push` checks its own outcome instead of trusting the exit code. After
+`git push` exits 0 it compares the local `HEAD` with the remote branch head
+(`git ls-remote origin refs/heads/<branch>`). Only a match returns
+`pushed: true, verified: true` with the pushed `sha`; a missing or different
+remote head returns `pushed: false, verified: false` with `local_head`,
+`remote_head` and an error, so the agent pushes again rather than reporting
+work that never reached origin.
+
 ## The catalogue
 
 ### Cases: `list_tasks` with `overdue` and `unowned`
