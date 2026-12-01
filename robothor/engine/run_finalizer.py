@@ -38,6 +38,7 @@ from collections import OrderedDict
 from typing import Any
 
 from robothor.engine.early_done import apply_output_policies
+from robothor.engine.fleet_breakers import sync_final_run_cost
 from robothor.engine.interactive_recency import (  # noqa: F401
     INTERACTIVE_WARMUP_MAX_AGE_S,
     _seconds_since_last_interactive_run,
@@ -367,10 +368,7 @@ class RunFinalizationMixin:
         # ── [TELEMETRY] Every exit path publishes the run's trace, once ──
         self._publish_run_telemetry(trace, run)
         log_run_end(run, trace)
-        if getattr(run, "total_cost_usd", 0.0) > 0:
-            from robothor.engine.fleet_breakers import sync_final_run_cost
-
-            sync_final_run_cost(run)
+        sync_final_run_cost(run)
 
         capture_pending_items(run, session)
         # ── [GUARDRAIL] Post-run checks (require finished run + config) ──
@@ -766,10 +764,7 @@ class RunFinalizationMixin:
             # Context propagates into the persistence task and its worker thread.
             # Keep auxiliary/uncertain attempts visible in the stored run too.
             run.total_cost_usd = max(run.total_cost_usd, budget.charged_units / 1e6)
-            if run.total_cost_usd > 0:
-                from robothor.engine.fleet_breakers import sync_final_run_cost
-
-                sync_final_run_cost(run)
+            sync_final_run_cost(run)
         # Assess outcome for interactive runs before persisting
         self._assess_outcome(run)
 
