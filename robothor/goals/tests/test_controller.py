@@ -408,3 +408,74 @@ async def test_a_child_stopped_short_of_the_parent_ceiling_does_not_blame_it(db)
     _, child = await _run_child_under_a_nearly_spent_parent(db, spend=3)
     assert child["status"] == "blocked"
     assert child["blocker"] == "execution budget exhausted"
+
+
+@pytest.mark.asyncio
+async def test_a_parent_too_spent_to_admit_one_request_is_named(db):  # noqa: F811
+    """The parent has 100 tokens left; one request's framing allowance alone is
+    more. Provider admission refuses before reserving anything, so nothing is
+    spent -- and the blocker still has to say which goal needs a higher ceiling.
+    """
+    from robothor.engine.request_budget import RequestBudgetError
+    from robothor.engine.runtime.provider_budget import goal_completion
+
+    parent = store.create(
+        db,
+        CreateGoal(
+            objective="Ship the quarter",
+            success_criteria=["Shipped"],
+            kind="long",
+            token_budget=100,
+        ),
+        "operator",
+    )
+    child = store.create(
+        db,
+        CreateGoal(
+            objective="Deliver report",
+            success_criteria=["Delivered"],
+            token_budget=100_000,
+            parent_goal_id=parent["id"],
+        ),
+        "operator",
+    )
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE pursuit_goals SET priority=9 WHERE tenant_id=%s AND id=%s",
+            (db, child["id"]),
+        )
+    claimed, attempt = store.claim(db)
+    assert claimed["id"] == child["id"]
+    provider = AsyncMock()
+
+    async def execute(**kwargs):
+        run = AgentRun(
+            agent_id="main",
+            tenant_id=db,
+            trigger_detail=kwargs["trigger_detail"],
+            status=RunStatus.COMPLETED,
+        )
+        attach_run(run)
+        try:
+            await goal_completion(
+                provider,
+                {"messages": [{"role": "user", "content": "Draft the report"}]},
+                binding.get().provider_budget,
+            )
+        except RequestBudgetError as exc:
+            run.status = RunStatus.FAILED
+            run.error_message = str(exc)
+        return run
+
+    controller = GoalController(
+        SimpleNamespace(execute=execute), SimpleNamespace(tenant_id=db, manifest_dir="unused")
+    )
+    with (
+        patch("robothor.engine.config.load_agent_config_or_broken", return_value=SimpleNamespace()),
+        patch("robothor.goals.events.capture"),
+    ):
+        await controller.execute(claimed, attempt)
+    provider.assert_not_called()
+    result = store.get(db, child["id"])
+    assert result["status"] == "blocked"
+    assert f"bound by parent goal {parent['id']}" in result["blocker"]

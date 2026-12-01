@@ -300,6 +300,8 @@ class TestTheJournalLine:
             "TOKEN_BUDGET=50000",
             "token_budget=50000",
             "ROBOTHOR_GOAL_TOKEN_BUDGET=1000000",
+            "ROBOTHOR_PR_REVIEW_BUDGET_USD=25",
+            "ROBOTHOR_KEY_BUDGET=3",
         ],
     )
     def test_a_name_about_a_credential_is_not_one(self, innocent: str) -> None:

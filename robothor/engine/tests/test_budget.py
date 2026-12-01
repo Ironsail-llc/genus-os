@@ -72,11 +72,10 @@ class TestBudgetAgentRun:
 class TestSharedBudget:
     """One call's overrun must not poison the whole shared envelope.
 
-    Regression for task f227bd47: goals were blocked with "shared budget
-    exhausted" while >90% of the token budget was unspent. The bound passed to
-    reserve() is a heuristic estimate (context_fit.estimate_for), so a real
-    provider tokenizer can legitimately exceed it; that must be recorded, not
-    latched into a permanent refusal.
+    Goals were blocked with "shared budget exhausted" while >90% of the token
+    budget was unspent. The bound passed to reserve() is a heuristic estimate
+    (context_fit.estimate_for), so a real provider tokenizer can legitimately
+    exceed it; that must be recorded, not latched into a permanent refusal.
     """
 
     def test_reserve_charges_and_refuses_when_limit_would_be_exceeded(self):
@@ -96,6 +95,16 @@ class TestSharedBudget:
         assert budget.charged == 100
         with pytest.raises(ValueError, match="shared budget exhausted"):
             budget.reserve("c", 1)
+
+    def test_an_overrun_is_logged_with_the_call_and_both_figures(self, caplog):
+        budget = SharedBudget(100)
+        budget.reserve("call-a", 60)
+        with caplog.at_level("INFO", logger="robothor.engine.runtime.budget"):
+            budget.settle("call-a", 70)
+        assert any(
+            "call-a" in r.getMessage() and "60" in r.getMessage() and "70" in r.getMessage()
+            for r in caplog.records
+        ), caplog.text
 
     def test_genuine_exhaustion_still_stops(self):
         budget = SharedBudget(100)
