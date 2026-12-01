@@ -336,3 +336,75 @@ async def test_controller_failure_stops_runner_before_releasing_lease(db):  # no
     ):
         await controller.execute(g, attempt)
     assert stopped.is_set()
+
+
+async def _run_child_under_a_nearly_spent_parent(db, spend):  # noqa: F811
+    """Run a child with a generous ceiling under a parent with 10 tokens left.
+
+    The child's run spends ``spend`` tokens and stops itself at the budget if
+    it reached it, the way the runtime's step hook does.
+    """
+    parent = store.create(
+        db,
+        CreateGoal(
+            objective="Ship the quarter", success_criteria=["Shipped"], kind="long", token_budget=10
+        ),
+        "operator",
+    )
+    child = store.create(
+        db,
+        CreateGoal(
+            objective="Deliver report",
+            success_criteria=["Delivered"],
+            token_budget=1_000,
+            parent_goal_id=parent["id"],
+        ),
+        "operator",
+    )
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE pursuit_goals SET priority=9 WHERE tenant_id=%s AND id=%s",
+            (db, child["id"]),
+        )
+    claimed, attempt = store.claim(db)
+    assert claimed["id"] == child["id"]
+
+    async def execute(**kwargs):
+        run = AgentRun(
+            agent_id="main",
+            tenant_id=db,
+            trigger_detail=kwargs["trigger_detail"],
+            input_tokens=spend,
+            output_tokens=0,
+            status=RunStatus.COMPLETED,
+        )
+        attach_run(run)
+        if not stop_at_budget(SimpleNamespace(run=run, record_error=lambda note: None)):
+            # Stopped for a reason of its own -- an agent's smaller per-run
+            # budget, say -- not by the goal ceiling.
+            run.budget_exhausted = True
+        return run
+
+    controller = GoalController(
+        SimpleNamespace(execute=execute), SimpleNamespace(tenant_id=db, manifest_dir="unused")
+    )
+    with (
+        patch("robothor.engine.config.load_agent_config_or_broken", return_value=SimpleNamespace()),
+        patch("robothor.goals.events.capture"),
+    ):
+        await controller.execute(claimed, attempt)
+    return parent, store.get(db, child["id"])
+
+
+@pytest.mark.asyncio
+async def test_a_child_exhausted_mid_run_by_its_parent_names_the_parent(db):  # noqa: F811
+    parent, child = await _run_child_under_a_nearly_spent_parent(db, spend=11)
+    assert child["status"] == "blocked"
+    assert f"bound by parent goal {parent['id']}" in child["blocker"]
+
+
+@pytest.mark.asyncio
+async def test_a_child_stopped_short_of_the_parent_ceiling_does_not_blame_it(db):  # noqa: F811
+    _, child = await _run_child_under_a_nearly_spent_parent(db, spend=3)
+    assert child["status"] == "blocked"
+    assert child["blocker"] == "execution budget exhausted"
