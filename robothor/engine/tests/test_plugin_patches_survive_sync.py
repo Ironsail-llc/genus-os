@@ -59,9 +59,18 @@ delivery:
 """
 
 
-def _owner(dist: str, *, version: str = "1.0.0", description: str = "Watches a desk") -> dict:
+def _owner(
+    dist: str,
+    *,
+    version: str = "1.0.0",
+    description: str = "Watches a desk",
+    allowlist: bool = True,
+) -> dict:
     pkg = dist.replace("-", "_")
     bundle = f"{pkg}/agents/{AGENT}"
+    manifest = _AGENT_MANIFEST.format(version=version, description=description)
+    if not allowlist:
+        manifest = manifest.replace("tools_allowed:\n  - list_tasks\n  - create_note\n", "")
     return {
         "dist": dist,
         "version": version,
@@ -71,15 +80,20 @@ def _owner(dist: str, *, version: str = "1.0.0", description: str = "Watches a d
         ),
         "files": {
             f"{bundle}/setup.yaml": _SETUP.format(version=version),
-            f"{bundle}/manifest.template.yaml": _AGENT_MANIFEST.format(
-                version=version, description=description
-            ),
+            f"{bundle}/manifest.template.yaml": manifest,
             f"{bundle}/instructions.template.md": "# Desk Monitor\n\nWatch the desk.\n",
         },
     }
 
 
-def _patcher(dist: str, tools: list[str], *, target: str = AGENT, version: str = "1.0.0") -> dict:
+def _patcher(
+    dist: str,
+    tools: list[str],
+    *,
+    target: str = AGENT,
+    version: str = "1.0.0",
+    remove: str = "",
+) -> dict:
     pkg = dist.replace("-", "_")
     items = "".join(f"      - {t}\n" for t in tools)
     return {
@@ -90,7 +104,9 @@ def _patcher(dist: str, tools: list[str], *, target: str = AGENT, version: str =
             f"patches:\n  - agent: {target}\n    file: patches/agent.patch.yaml\n"
         ),
         "files": {
-            f"{pkg}/patches/agent.patch.yaml": f"install:\n  append:\n    tools_allowed:\n{items}",
+            f"{pkg}/patches/agent.patch.yaml": (
+                f"install:\n  append:\n    tools_allowed:\n{items}{remove}"
+            ),
         },
     }
 
@@ -168,6 +184,9 @@ class Fleet:
         """What an install, reinstall or upgrade of one plugin does to the workspace."""
         found = self.dists[dist]
         return assets.apply(assets.declaration_from_distribution(found), dist, str(found.version))
+
+    def disable(self, dist: str) -> int:
+        return cmd_plugin(argparse.Namespace(plugin_command="disable", name=dist))
 
     def check(self) -> int:
         return cmd_plugin(argparse.Namespace(plugin_command="sync", check=True, strict=False))
@@ -324,3 +343,96 @@ def test_a_waiting_patch_backs_up_an_operator_agent_the_first_time_it_writes(fle
     assert fleet.tools() == [*BASE, "card_lookup"]
     backup = fleet.ws / f"{AGENT_YAML}.pre-alpha-patcher"
     assert backup.read_text() == original
+
+
+# --- a waiting patch: undo, gate, backup, strict, check and order -----------
+
+_REMOVE_ESCALATION = "remove:\n  delete:\n    - escalation\n"
+
+
+def test_removing_a_patcher_whose_patch_never_ran_leaves_the_operator_agent_alone(fleet) -> None:
+    """A patch recorded while its target was missing never wrote anything, so
+    its ``remove:`` must not run against the agent the operator made since."""
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"], remove=_REMOVE_ESCALATION))
+    fleet.sync_one("alpha-patcher")
+    original = _AGENT_MANIFEST.format(version="1.0.0", description="Hand made") + (
+        "escalation:\n  channel: ops\n"
+    )
+    (fleet.ws / AGENT_YAML).write_text(original)
+    assets.retire("alpha-patcher")
+    assert (fleet.ws / AGENT_YAML).read_text() == original
+
+
+def test_a_patch_applied_by_the_owner_replay_is_undone_on_removal(fleet, capsys) -> None:
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
+    fleet.sync_one("alpha-patcher")
+    fleet.put(_owner("omega-owner"))
+    fleet.sync_one("omega-owner")
+    assert fleet.tools() == [*BASE, "card_lookup"]
+    assets.retire("alpha-patcher")
+    assert fleet.tools() == BASE
+
+
+def test_the_owner_does_not_replay_a_disabled_patchers_waiting_patch(fleet, capsys) -> None:
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
+    assert fleet.sync_all() == 0
+    assert fleet.disable("alpha-patcher") == 0
+    fleet.put(_owner("omega-owner"))
+    assert fleet.sync_all() == 0, capsys.readouterr().err
+    assert fleet.tools() == BASE
+    fleet.sync_one("omega-owner")
+    assert fleet.tools() == BASE
+
+
+def test_the_owner_does_not_replay_a_patch_whose_plugin_is_gone(fleet, capsys) -> None:
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
+    assert fleet.sync_all() == 0
+    fleet.drop("alpha-patcher")
+    fleet.put(_owner("omega-owner"))
+    fleet.sync_all()
+    assert fleet.tools() == BASE
+
+
+def test_sync_check_reports_an_installed_patch_that_was_never_synced(fleet, capsys) -> None:
+    fleet.put(_owner("omega-owner"))
+    assert fleet.sync_all() == 0
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"]))  # on the path, not yet synced
+    capsys.readouterr()
+    assert fleet.check() == 1
+    out = capsys.readouterr().out
+    assert "alpha-patcher" in out and "out of sync" in out
+
+
+def test_the_owner_backs_up_its_render_before_first_replaying_a_waiting_patch(fleet) -> None:
+    fleet.put(_owner("omega-owner"))
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
+    assert fleet.sync_all() == 0
+    assert fleet.tools() == [*BASE, "card_lookup"]
+    backup = fleet.ws / f"{AGENT_YAML}.pre-alpha-patcher"
+    assert backup.is_file()
+    assert yaml.safe_load(backup.read_text())["tools_allowed"] == BASE
+
+
+@pytest.mark.parametrize(
+    ("owner", "patcher"),
+    [("alpha-owner", "omega-patcher"), ("omega-owner", "alpha-patcher")],
+    ids=["owner-sorts-first", "owner-sorts-last"],
+)
+def test_a_refused_patch_fails_strict_sync_in_either_name_order(
+    fleet, capsys, owner, patcher
+) -> None:
+    """An allowlist append onto an agent with no allowlist is refused; strict
+    sync must say so whichever plugin a sync reaches first."""
+    fleet.put(_owner(owner, allowlist=False))
+    fleet.put(_patcher(patcher, ["card_lookup"]))
+    assert fleet.sync_all() == 3
+    assert "tools_allowed" not in yaml.safe_load((fleet.ws / AGENT_YAML).read_text())
+
+
+def test_installing_an_earlier_sorting_patcher_last_keeps_name_order(fleet, capsys) -> None:
+    fleet.put(_owner("middle-owner"))
+    fleet.put(_patcher("omega-patcher", ["ledger_read"]))
+    assert fleet.sync_all() == 0, capsys.readouterr().err
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
+    fleet.sync_one("alpha-patcher")  # what `genus plugin install alpha-patcher` writes
+    assert fleet.tools() == [*BASE, "card_lookup", "ledger_read"]
