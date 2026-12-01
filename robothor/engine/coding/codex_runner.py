@@ -171,11 +171,19 @@ def _build_filesystem_toml(inv: CodexInvocation) -> str:
             path = str(raw).strip()
             if path.startswith("/"):
                 entries[path] = "write"
+    denied: list[Path] = []
     for raw in inv.denied_read_paths:
         path = str(raw).strip()
         if path.startswith("/"):
-            # Deny wins over any broader read/write rule.
-            entries[path] = "none"
+            denied.append(Path(path))
+    denied.sort(key=lambda p: (len(p.parts), str(p)))
+    kept_denied: list[Path] = []
+    for p in denied:
+        if any(p == parent or parent in p.parents for parent in kept_denied):
+            continue
+        kept_denied.append(p)
+        # Deny wins over any broader read/write rule.
+        entries[str(p)] = "none"
     parts = [f"{json.dumps(k)} = {json.dumps(v)}" for k, v in entries.items()]
     return "{ " + ", ".join(parts) + " }"
 

@@ -274,16 +274,43 @@ def _git_write_paths(paths: JobPaths) -> tuple[list[str], list[str]]:
     return allow, deny
 
 
+def _collapse_paths(raw_paths: list[str], *, existing_only: bool) -> tuple[str, ...]:
+    """Deduplicate paths and drop descendants already covered by a parent path.
+
+    On Linux with a read-only container rootfs, Codex's ``bwrap`` masks each
+    ``"none"`` entry with a mountpoint: non-existent paths and child paths
+    under an already-masked parent fail with ``Read-only file system``.
+    """
+    candidates: list[Path] = []
+    for raw in raw_paths:
+        text = str(raw).strip()
+        if not text.startswith("/"):
+            continue
+        p = Path(text)
+        if existing_only and not p.exists():
+            continue
+        candidates.append(p)
+    candidates.sort(key=lambda p: (len(p.parts), str(p)))
+    kept: list[Path] = []
+    for p in candidates:
+        if any(p == parent or parent in p.parents for parent in kept):
+            continue
+        kept.append(p)
+    return tuple(str(p) for p in kept)
+
+
 def codex_filesystem_rules(mode: str, paths: JobPaths) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """``(denied_read_paths, writable_paths)`` for Codex's ``permissions`` profile.
 
     Reuses the exact same secret-path deny list and git-commit write allowlist
     as :func:`build_sandbox_settings` so Codex jobs carry the same OS-level
-    filesystem boundary as Claude Code jobs.
+    filesystem boundary as Claude Code jobs, filtered to existing top-most
+    paths so Linux ``bwrap`` never tries to create mountpoints on a read-only
+    root filesystem or inside an already-masked parent directory.
     """
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}")
-    deny_read = tuple(_job_secret_paths(paths))
+    deny_read = _collapse_paths(_job_secret_paths(paths), existing_only=True)
     if mode == "code":
         git_allow, _ = _git_write_paths(paths)
         writable = tuple(dict.fromkeys([str(paths.worktree), *git_allow]))
