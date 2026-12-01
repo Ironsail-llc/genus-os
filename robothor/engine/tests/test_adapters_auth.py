@@ -9,6 +9,7 @@ both the token endpoint and the MCP endpoint.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -263,6 +264,25 @@ class TestSessionAuth:
         assert "invalid_client" in result["error"]
         assert "the-secret" not in result["error"]
 
+    async def test_bearer_replaces_a_static_authorization_of_any_case(self):
+        server = _Server()
+        config = McpServerConfig(
+            name="platform",
+            url=MCP_URL,
+            headers={"authorization": "Bearer stale-static", "X-Static": "kept"},
+            protocol="2026-07-28",
+            auth=OAuthClientCredentials(
+                token_url=TOKEN_URL, client_id="client-123", client_secret="the-secret"
+            ),
+        )
+        session = McpHttpSession(config, transport=httpx.MockTransport(server.handler))
+
+        await session.call_tool("a", {})
+
+        request = server.mcp_requests[0]
+        assert request.headers.get_list("Authorization") == ["Bearer tok-1"]
+        assert request.headers["X-Static"] == "kept"
+
     async def test_no_auth_sends_no_authorization_header(self):
         server = _Server()
         config = McpServerConfig(name="plain", url=MCP_URL, protocol="2026-07-28")
@@ -281,3 +301,95 @@ class TestSessionAuth:
         await session.call_tool("a", {})
 
         assert len(server.mcp_requests) == 1
+
+
+class TestSessionNeverLeaksCredentials:
+    """The client secret and a minted token reach neither a log line nor the
+    error text an agent sees, on every failure path of the session."""
+
+    SECRET = "the-client-secret-value"
+
+    def _config(self) -> McpServerConfig:
+        return McpServerConfig(
+            name="platform",
+            url=MCP_URL,
+            protocol="2026-07-28",
+            auth=OAuthClientCredentials(
+                token_url=TOKEN_URL, client_id="client-123", client_secret=self.SECRET
+            ),
+        )
+
+    async def test_token_endpoint_refusal(self, caplog):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(
+                    401,
+                    json={"error": "invalid_client", "error_description": f"got {self.SECRET}"},
+                )
+            raise AssertionError("MCP endpoint must not be called without a token")
+
+        session = McpHttpSession(self._config(), transport=httpx.MockTransport(handler))
+        with caplog.at_level(logging.DEBUG):
+            result = await session.call_tool("a", {})
+
+        assert self.SECRET not in json.dumps(result)
+        assert self.SECRET not in caplog.text
+
+    async def test_token_endpoint_unreachable(self, caplog):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == TOKEN_URL:
+                raise httpx.ConnectError(request.content.decode(), request=request)
+            raise AssertionError("MCP endpoint must not be called without a token")
+
+        session = McpHttpSession(self._config(), transport=httpx.MockTransport(handler))
+        with caplog.at_level(logging.DEBUG):
+            result = await session.call_tool("a", {})
+
+        assert "error" in result
+        assert self.SECRET not in json.dumps(result)
+        assert self.SECRET not in caplog.text
+
+    async def test_refused_token_is_not_echoed_back(self, caplog):
+        # An MCP server that echoes the presented bearer in its 401 body: the
+        # agent's error text must not carry the token.
+        mints = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal mints
+            if str(request.url) == TOKEN_URL:
+                mints += 1
+                return httpx.Response(
+                    200, json={"access_token": f"minted-token-{mints}", "expires_in": 3600}
+                )
+            return httpx.Response(
+                401, json={"error": f"rejected {request.headers['Authorization']}"}
+            )
+
+        session = McpHttpSession(self._config(), transport=httpx.MockTransport(handler))
+        with caplog.at_level(logging.DEBUG):
+            result = await session.call_tool("a", {})
+
+        text = json.dumps(result)
+        assert "error" in result
+        assert "401" in text
+        for leaked in ("minted-token-1", "minted-token-2", self.SECRET):
+            assert leaked not in text
+            assert leaked not in caplog.text
+
+    async def test_successful_calls_log_no_credential(self, caplog):
+        server = _Server()
+        config = McpServerConfig(
+            name="platform",
+            url=MCP_URL,
+            protocol="2026-07-28",
+            auth=OAuthClientCredentials(
+                token_url=TOKEN_URL, client_id="client-123", client_secret=self.SECRET
+            ),
+        )
+        session = McpHttpSession(config, transport=httpx.MockTransport(server.handler))
+        with caplog.at_level(logging.DEBUG):
+            await session.call_tool("a", {})
+            await session.list_tools()
+
+        assert self.SECRET not in caplog.text
+        assert "tok-1" not in caplog.text

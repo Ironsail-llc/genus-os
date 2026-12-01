@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from robothor.engine.oauth_client_credentials import (
+    DEFAULT_LIFETIME_SECONDS,
     REFRESH_SKEW_SECONDS,
     OAuthClientCredentials,
     OAuthClientCredentialsTokenSource,
@@ -163,6 +164,84 @@ class TestCache:
         await source.token()
         await source.token()
         assert len(seen) == 2
+
+
+    async def test_missing_expires_in_is_cached_for_a_default_lifetime(self):
+        # RFC 6749 only recommends expires_in. Without it a token must not be
+        # re-minted on every request, which trips token-endpoint rate limits.
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json={"access_token": f"tok-{len(seen)}"})
+
+        clock = _Clock()
+        source = OAuthClientCredentialsTokenSource(
+            _creds(), transport=httpx.MockTransport(handler), clock=clock
+        )
+
+        assert await source.token() == "tok-1"
+        clock.now += DEFAULT_LIFETIME_SECONDS - REFRESH_SKEW_SECONDS - 1
+        assert await source.token() == "tok-1"
+        assert len(seen) == 1
+
+        clock.now += 2
+        assert await source.token() == "tok-2"
+        assert len(seen) == 2
+
+    async def test_short_lived_token_is_cached_for_half_its_lifetime(self):
+        transport, seen = _token_server(["tok-1", "tok-2"], expires_in=30)
+        clock = _Clock()
+        source = OAuthClientCredentialsTokenSource(_creds(), transport=transport, clock=clock)
+
+        assert await source.token() == "tok-1"
+        clock.now += 14
+        assert await source.token() == "tok-1"
+        assert len(seen) == 1
+
+        clock.now += 2
+        assert await source.token() == "tok-2"
+        assert len(seen) == 2
+
+
+class TestSecretsNeverLeak:
+    async def test_refusal_log_and_error_carry_neither_secret_nor_description(self, caplog):
+        transport, _ = _token_server(
+            [],
+            status=400,
+            body={"error": "invalid_client", "error_description": f"secret was {SECRET}"},
+        )
+        source = OAuthClientCredentialsTokenSource(_creds(), transport=transport)
+
+        with caplog.at_level(logging.DEBUG), pytest.raises(OAuthTokenError) as info:
+            await source.token()
+
+        for text in (caplog.text, str(info.value), repr(info.value)):
+            assert SECRET not in text
+            assert "secret was" not in text
+
+    async def test_non_oauth_error_code_is_not_echoed(self):
+        # A server that puts the credential in the `error` field itself.
+        transport, _ = _token_server([], status=401, body={"error": SECRET})
+        source = OAuthClientCredentialsTokenSource(_creds(), transport=transport)
+
+        with pytest.raises(OAuthTokenError) as info:
+            await source.token()
+
+        assert SECRET not in str(info.value)
+
+    async def test_transport_failure_message_carries_no_secret(self, caplog):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError(f"boom {request.content.decode()}", request=request)
+
+        source = OAuthClientCredentialsTokenSource(_creds(), transport=httpx.MockTransport(handler))
+        with caplog.at_level(logging.DEBUG), pytest.raises(OAuthTokenError) as info:
+            await source.token()
+
+        assert SECRET not in str(info.value)
+        assert SECRET not in caplog.text
+        assert info.value.__cause__ is None
+        assert info.value.__suppress_context__ is True
 
 
 class TestRepr:
