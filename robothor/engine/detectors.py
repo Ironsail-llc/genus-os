@@ -496,12 +496,13 @@ def check_stuck_workflow_runs(
             WHERE status = 'running'
               AND started_at < NOW() - make_interval(secs => %s)
             ORDER BY started_at ASC
-            LIMIT 50
             """,
             (grace_seconds,),
         )
         rows = [dict(r) for r in cur.fetchall()]
 
+    # Each workflow's budget is applied before the cap: a row limit in SQL
+    # would let older healthy long-budget runs hide an overdue short one.
     stuck: list[dict[str, Any]] = []
     for row in rows:
         age = row.get("age_s")
