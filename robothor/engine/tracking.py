@@ -222,11 +222,21 @@ def update_run(
     )
 
 
-def get_run(run_id: str) -> dict[str, Any] | None:
-    """Get a single run by ID."""
+def get_run(run_id: str, tenant_id: str | None = None) -> dict[str, Any] | None:
+    """Get a single run by ID; with ``tenant_id``, only a run of that tenant.
+
+    Agent-facing reads pass the run's tenant, so isolation does not rest on
+    row-level security alone. ``None`` keeps the engine's own lookups (resume,
+    attachments) exactly as they were.
+    """
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute("SELECT * FROM agent_runs WHERE id = %s", (run_id,))
+        if tenant_id is None:
+            cur.execute("SELECT * FROM agent_runs WHERE id = %s", (run_id,))
+        else:
+            cur.execute(
+                "SELECT * FROM agent_runs WHERE id = %s AND tenant_id = %s", (run_id, tenant_id)
+            )
         row = cur.fetchone()
         return dict(row) if row else None
 
@@ -530,11 +540,17 @@ def list_steps(run_id: str) -> list[dict[str, Any]]:
 # ─── Schedules ────────────────────────────────────────────────────────
 
 
-def get_schedule(agent_id: str) -> dict[str, Any] | None:
-    """Get schedule state for an agent."""
+def get_schedule(agent_id: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any] | None:
+    """Get schedule state for one job of one tenant.
+
+    ``agent_id`` is a job id, and only unique within a tenant: tenants share them.
+    """
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute("SELECT * FROM agent_schedules WHERE agent_id = %s", (agent_id,))
+        cur.execute(
+            "SELECT * FROM agent_schedules WHERE agent_id = %s AND tenant_id = %s",
+            (agent_id, tenant_id),
+        )
         row = cur.fetchone()
         return dict(row) if row else None
 
@@ -564,8 +580,7 @@ def upsert_schedule(
                 timeout_seconds, model_primary, model_fallbacks,
                 delivery_mode, delivery_channel, delivery_to, session_target
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (agent_id) DO UPDATE SET
-                tenant_id = EXCLUDED.tenant_id,
+            ON CONFLICT (tenant_id, agent_id) DO UPDATE SET
                 enabled = EXCLUDED.enabled,
                 cron_expr = EXCLUDED.cron_expr,
                 timezone = EXCLUDED.timezone,
@@ -599,6 +614,7 @@ def upsert_schedule(
 def update_schedule_state(
     agent_id: str,
     *,
+    tenant_id: str = DEFAULT_TENANT,
     last_run_at: datetime | None = None,
     last_run_id: str | None = None,
     last_status: str | None = None,
@@ -624,8 +640,8 @@ def update_schedule_state(
             updates.append(f"{col} = %s")
             values.append(val)
 
-    values.append(agent_id)
-    sql = f"UPDATE agent_schedules SET {', '.join(updates)} WHERE agent_id = %s"
+    values.extend([agent_id, tenant_id])
+    sql = f"UPDATE agent_schedules SET {', '.join(updates)} WHERE agent_id = %s AND tenant_id = %s"
 
     with get_connection() as conn:
         cur = conn.cursor()
@@ -823,8 +839,19 @@ def log_guardrail_event(
     has repeatedly shipped a control that does nothing. The row is re-written
     as ``warned`` — the guardrail NAME is what the evidence queries key on, and
     it is unchanged — and the operator is told once which migration to run.
+
+    The INSERT is queued to the engine's event writer (``event_writer.py``) so
+    it never runs on the event loop; rows keep their order, and with no running
+    loop the row is written before this returns.
     """
+    from robothor.engine.event_writer import get_event_writer
+
     row = (run_id, step_number, guardrail_name, action, tool_name, reason, mode)
+    get_event_writer().submit(_write_guardrail_event, row, action)
+
+
+def _write_guardrail_event(row: tuple[Any, ...], action: str) -> None:
+    """INSERT one guardrail row, degrading an action the CHECK refuses."""
     try:
         _insert_guardrail_event(row)
         return
@@ -855,27 +882,38 @@ def _degrade_guardrail_action(row: tuple[Any, ...], action: str) -> None:
         logger.debug("Failed to log degraded guardrail event: %s", e)
 
 
-def get_tool_stats(hours: int = 24) -> list[dict[str, Any]]:
-    """Get aggregated tool stats over the last N hours."""
+def get_tool_stats(hours: int = 24, tenant_id: str | None = None) -> list[dict[str, Any]]:
+    """Get aggregated tool stats over the last N hours.
+
+    ``tenant_id`` limits the stats to that tenant's runs; ``None`` counts every
+    tenant, as before.
+    """
+    tenant_join = "JOIN agent_runs r ON r.id = e.run_id AND r.tenant_id = %s" if tenant_id else ""
+    params: tuple[Any, ...] = (
+        (tenant_id, hours, SANDBOX_DENIED_ERROR_TYPE)
+        if tenant_id
+        else (hours, SANDBOX_DENIED_ERROR_TYPE)
+    )
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
-            """
+            f"""
             SELECT
-                tool_name,
+                e.tool_name,
                 COUNT(*) as total_calls,
-                COUNT(*) FILTER (WHERE success) as successes,
-                COUNT(*) FILTER (WHERE NOT success) as failures,
-                AVG(duration_ms) as avg_duration_ms,
-                MAX(duration_ms) as max_duration_ms,
-                PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms) as p95_duration_ms
-            FROM agent_tool_events
-            WHERE created_at > NOW() - INTERVAL '%s hours'
-              AND (error_type IS NULL OR error_type <> %s)
-            GROUP BY tool_name
+                COUNT(*) FILTER (WHERE e.success) as successes,
+                COUNT(*) FILTER (WHERE NOT e.success) as failures,
+                AVG(e.duration_ms) as avg_duration_ms,
+                MAX(e.duration_ms) as max_duration_ms,
+                PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY e.duration_ms) as p95_duration_ms
+            FROM agent_tool_events e
+            {tenant_join}
+            WHERE e.created_at > NOW() - INTERVAL '%s hours'
+              AND (e.error_type IS NULL OR e.error_type <> %s)
+            GROUP BY e.tool_name
             ORDER BY total_calls DESC
-            """,
-            (hours, SANDBOX_DENIED_ERROR_TYPE),
+            """,  # noqa: S608 — tenant_join is a literal, not user input
+            params,
         )
         return [dict(r) for r in cur.fetchall()]
 

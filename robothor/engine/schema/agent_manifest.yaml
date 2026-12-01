@@ -46,6 +46,13 @@ recommended:
       example: "openrouter/z-ai/glm-5"
     fallbacks:
       type: list[string]
+    compaction:
+      type: string
+      description: >
+        The chain member context compaction summarises with first, typically
+        the chain's small/fast model. Must also appear as primary or in
+        fallbacks; anything else is ignored.
+      example: "openai/gpt-5-mini"
     temperature:
       type: number
       default: 0.3
@@ -62,6 +69,15 @@ recommended:
       type: string
       default: medium
       description: Effort hint passed to models that accept one (low/medium/high)
+    service_tier:
+      type: string
+      enum: [default, priority, flex]
+      default: default
+      description: >
+        The provider lane this agent's calls ask for. priority requests the
+        provider's faster per-request lane, at the provider's premium, for
+        every call a run makes; it is sent only to routes that sell one
+        (the OpenAI API today) and changes nothing for the others.
     payload_alias:
       type: string
       description: >
@@ -191,6 +207,15 @@ recommended:
       `tools_allowed`. An agent with an explicit `tools_allowed` names opt-in
       tools there instead. `tools_denied` still wins.
     example: ["claude_code_start", "claude_code_wait"]
+  tools_eager:
+    type: list[string]
+    default: []
+    description: >
+      Tools always shown to the model on a deferred run (more tools than
+      ROBOTHOR_DEFERRED_TOOLS_THRESHOLD), whether or not the agent called them
+      recently, so an everyday tool costs no tool_search round-trip. Each name
+      must also be one the agent may use; one it may not is ignored.
+    example: ["list_tasks", "get_task"]
   secrets:
     type: list[string]
     default: []
@@ -212,6 +237,26 @@ recommended:
     description: Shared context files appended after instruction
 
 optional:
+  models:
+    type: object
+    description: >
+      Fleet-defaults model tier assignments (`_defaults.yaml`). Subsystems
+      (planner, verifier, compaction, judge, critic, router, memory generation,
+      lightweight workflow steps) resolve their model from `tiers` before
+      falling back to an agent's primary model.
+    properties:
+      tiers:
+        type: object
+        properties:
+          fast:
+            type: string
+            description: Fast/low-cost tier for classification, planning, verification, compaction, and extraction
+          standard:
+            type: string
+            description: Default general-purpose tier
+          reasoning:
+            type: string
+            description: High-reasoning tier for judging, critique, and complex tasks
   reports_to:
     type: string
     description: Agent ID this reports to
@@ -338,12 +383,20 @@ optional:
   when:
     type: list[WhenClause]
     description: >
-      Conditional overrides applied for one trigger type, then dropped from
-      the manifest. Later clauses win.
+      Conditional overrides applied per run. A run whose trigger type matches
+      a clause gets that clause's overrides deep-merged over the agent's
+      config (fleet defaults, manifest, project and environment overrides
+      first), then the block is dropped. Later clauses win. A load that is not
+      for a run (scans, the doctor, admin pages) reads the manifest without
+      them.
     items:
       trigger_type:
         type: string
-        description: Trigger this clause applies to (e.g. "hook", "cron")
+        description: >
+          Trigger this clause applies to: cron (scheduled, heartbeat, worker
+          and ambient runs), hook, event, manual, telegram, webchat, slack,
+          workflow, sub_agent, federation, webhook, ide, channel_event or
+          channel.
       overrides:
         type: object
         description: Manifest fragment deep-merged over the agent's config
@@ -366,6 +419,50 @@ optional:
     wake_preamble_history_lines:
       type: integer
       default: 8
+  # ── Ambient follow-ups (opt-in: the block itself is the only switch) ─
+  # See docs/AMBIENT.md. Watches what this agent already reads, finds threads
+  # where a person wrote and nobody answered, and proposes follow-ups, each
+  # held to its tier. A tier left out is approve (reply_on_behalf: never):
+  # nothing is sent without the approval gate unless a tier here says auto.
+  ambient:
+    watch:
+      type: list[string]
+      description: >-
+        Sources to watch. "inbox" is the CRM conversation inbox;
+        "stream:<name>" is a Redis stream this agent already lists in
+        streams.read, whose events carry thread_id and direction
+        (inbound/outbound). Anything else is rejected.
+    stalled_after:
+      type: string
+      description: >-
+        Required. How long a person's message may wait for a reply before the
+        thread counts as stalled: a duration such as 30m, 4h, 1d or 1h30m.
+    digest_at:
+      type: string
+      description: >-
+        Required. When the ambient pass runs: a 5-field cron expression
+        ("0 9,15 * * *") or comma-separated HH:MM times ("09:00, 15:30") in
+        the agent's schedule timezone. One scheduler job per agent.
+    tiers:
+      # Per action kind. Unstated kinds take the default below; none
+      # defaults to auto.
+      nudge_thread:
+        type: string
+        enum: [auto, approve, never]
+        default: approve
+        description: Tell the operator (the agent's delivery target) that a thread is waiting.
+      send_digest:
+        type: string
+        enum: [auto, approve, never]
+        default: approve
+        description: Send the operator one digest of every stalled thread.
+      reply_on_behalf:
+        type: string
+        enum: [auto, approve, never]
+        default: never
+        description: >-
+          Reply in the thread itself, as us. Inbox threads only. auto sends
+          alone, approve asks the approval gate first, never is not proposed.
   # ── Worker (a second cron lane with its own instruction + budget) ─
   # Same shape as heartbeat. Inherits model + tools from the parent agent.
   worker:
@@ -611,6 +708,16 @@ optional:
       type: integer
       default: 0
       description: Tool-call ceiling per minute for this agent (0 = engine default).
+    child_tenant_access:
+      type: boolean
+      default: false
+      description: >-
+        Let this agent's unattended runs (cron, hook, event, workflow) reach the
+        child tenants of its tenant, for the allowlisted cross-tenant reads and
+        for creating a task or a notification there. Takes effect only when the
+        tenant's crm_tenants.child_data_access is also true. Sub-agent and
+        benchmark runs never reach another tenant. See
+        docs/runbooks/TENANT_HIERARCHY.md.
     tool_timeout_seconds:
       type: integer
       default: 120
@@ -628,6 +735,10 @@ optional:
       type: boolean
       default: false
       description: Prepend a workspace inventory to the system prompt.
+    prompt_minimal:
+      type: boolean
+      default: false
+      description: Suppress the capability block for lean or zero-tool agents.
     guardrails_opt_out:
       type: boolean
       default: false
@@ -712,6 +823,9 @@ optional:
     verification_prompt:
       type: string
       description: Custom success criteria for verification
+    verification_model:
+      type: string
+      description: Optional model override for post-execution verification (defaults to models.tiers.fast)
     difficulty_class:
       type: string
       enum: [simple, moderate, complex, ""]

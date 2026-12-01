@@ -7,6 +7,7 @@ and last run per agent.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import logging
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from robothor import __version__
 from robothor.engine.models import TriggerType
 from robothor.engine.sanitize import sanitize_log
+from robothor.engine.startup import startup_ms
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -125,6 +127,17 @@ def validate_engine_auth_configuration() -> None:
     )
 
 
+def _execution_lanes_block() -> dict[str, Any]:
+    """Lane occupancy for /health. Never raises."""
+    try:
+        from robothor.engine.lanes import get_lanes
+
+        return get_lanes().snapshot()
+    except Exception:
+        logger.warning("Execution lanes snapshot failed", exc_info=True)
+        return {"available": False}
+
+
 def _execution_mode_block() -> dict[str, Any]:
     """Which economics are in force, and why we believe the numbers.
 
@@ -169,7 +182,11 @@ def _install_engine_auth(app: FastAPI, config: EngineConfig) -> None:
 
     @app.middleware("http")
     async def _authenticate_engine_request(request: Request, call_next: Any) -> Any:
-        from robothor.engine.auth import authenticate_http_request
+        from robothor.engine.auth import (
+            SESSION_NO_LONGER_VALID,
+            authenticate_http_request,
+            session_stands,
+        )
 
         try:
             context = authenticate_http_request(request, tenant_id=config.tenant_id)
@@ -179,6 +196,9 @@ def _install_engine_auth(app: FastAPI, config: EngineConfig) -> None:
                 status_code=error.status_code,
             )
         if context is not None:
+            # Off the loop: a cache miss is a SELECT.
+            if not await asyncio.to_thread(session_stands, context):
+                return JSONResponse({"error": SESSION_NO_LONGER_VALID}, status_code=401)
             request.state.auth = context
         return await call_next(request)
 
@@ -188,6 +208,7 @@ def _mount_subsystem_routers(
     config: EngineConfig,
     runner: AgentRunner | None,
     scheduler: Any = None,
+    restore_sessions: bool = True,
 ) -> None:
     """Attach every subsystem that owns its own router.
 
@@ -216,8 +237,11 @@ def _mount_subsystem_routers(
         from robothor.engine.ide import init_ide
         from robothor.engine.ide import router as ide_router
 
-        init_chat(runner, config)
+        init_chat(runner, config, restore=restore_sessions)
         app.include_router(chat_router)
+        from robothor.engine.chat_steer import router as chat_steer_router
+
+        app.include_router(chat_steer_router)  # /chat/steer, /chat/interrupt
         init_ide(runner, config)
         app.include_router(ide_router)
 
@@ -259,7 +283,9 @@ def _mount_subsystem_routers(
 
     # The agent fleet's files. The workspace is mounted on THIS process, so the
     # Helm's agent builder reads, writes, validates and runs through here; a
-    # bridge with no workspace volume would otherwise see an empty fleet.
+    # bridge with no workspace volume would otherwise see an empty fleet. One
+    # engine per tenant cell: a child tenant's builder calls reach its own
+    # cell's engine, and ``engine/auth.py`` refuses another tenant's token.
     from robothor.engine.admin_manifests import register as register_admin_manifests
 
     register_admin_manifests(app, scheduler, runner)
@@ -284,6 +310,19 @@ def _mount_subsystem_routers(
 
     register_admin_tools(app)
 
+    # Remote tools: a parent tenant's agent running a tool a plugin here
+    # declared remote. The plugins, the registry and the dispatch live in THIS
+    # process, so the bridge forwards the parent's call here.
+    from robothor.engine.admin_remote_tools import register as register_admin_remote_tools
+
+    register_admin_remote_tools(app)
+
+    # Workspace routes that start runs (a period's edition). The run lives in
+    # THIS process; the bridge serves the rest of /api/rooms.
+    from robothor.engine.rooms_api import register as register_rooms_api
+
+    register_rooms_api(app)
+
     # The receiving half of an armed plugin channel. `Channel.inbound_router`
     # has been a declared-and-empty slot since the channel protocol landed, and
     # a channel that receives over HTTP cannot mount itself. Only channels the
@@ -293,6 +332,11 @@ def _mount_subsystem_routers(
     from robothor.engine.channels.routers import mount_plugin_channel_routers
 
     mount_plugin_channel_routers(app, runner=runner, tenant_id=config.tenant_id)
+
+    # Uniform fleet circuit-breaker inspection and operator kill-switch API.
+    from robothor.engine.routers.breakers import register as register_breakers
+
+    register_breakers(app)
 
 
 async def _sales_runtime_readiness(scheduler: Any) -> str:
@@ -413,14 +457,19 @@ def create_health_app(
     runner: AgentRunner | None = None,
     workflow_engine: Any = None,
     scheduler: Any = None,
+    restore_sessions: bool = True,
 ) -> Any:
-    """Create a lightweight FastAPI health app."""
+    """Create a lightweight FastAPI health app.
+
+    ``restore_sessions=False`` skips the synchronous webchat session restore;
+    :func:`serve_health` then restores them in a thread before it serves.
+    """
     from fastapi import FastAPI
 
     app = FastAPI(title="Genus OS Agent Engine", docs_url=None, redoc_url=None)
 
     _install_engine_auth(app, config)
-    _mount_subsystem_routers(app, config, runner, scheduler)
+    _mount_subsystem_routers(app, config, runner, scheduler, restore_sessions)
 
     # ── Buddy / KAIROS / Extensions API routes ───────────────────────────
 
@@ -1057,6 +1106,9 @@ def create_health_app(
                 "bot_configured": bool(config.bot_token),
                 "agents": agents,
                 "execution_mode": _execution_mode_block(),
+                # Milliseconds this process took to reach READY=1; null before.
+                "startup_ms": startup_ms(),
+                "execution_lanes": _execution_lanes_block(),
             }
         except Exception:
             logger.exception("Health check failed")
@@ -1760,8 +1812,12 @@ async def serve_health(
     runner: AgentRunner | None = None,
     workflow_engine: Any = None,
     scheduler: Any = None,
+    restore_sessions: bool = True,
 ) -> None:
     """Start the health endpoint server.
+
+    ``restore_sessions=False`` when the caller has already restored the
+    webchat sessions (the daemon does, off the loop, before any channel).
 
     ``scheduler`` is the live :class:`CronScheduler` — threaded through so
     ``POST /api/admin/scheduler/reconcile`` acts on THIS process's job registry
@@ -1772,7 +1828,11 @@ async def serve_health(
     import uvicorn
 
     app = create_health_app(
-        config, runner=runner, workflow_engine=workflow_engine, scheduler=scheduler
+        config,
+        runner=runner,
+        workflow_engine=workflow_engine,
+        scheduler=scheduler,
+        restore_sessions=restore_sessions,
     )
     uvi_config = uvicorn.Config(
         app,

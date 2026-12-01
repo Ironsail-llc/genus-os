@@ -65,6 +65,39 @@ FACT_EXTRACTION_SCHEMA = {
                 "enum": VALID_CATEGORIES,
             },
             "entities": {"type": "array", "items": {"type": "string"}},
+            "entity_details": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "type": {
+                            "type": "string",
+                            "enum": [
+                                "person",
+                                "project",
+                                "organization",
+                                "technology",
+                                "location",
+                                "event",
+                            ],
+                        },
+                    },
+                    "required": ["name", "type"],
+                },
+            },
+            "relations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string"},
+                        "target": {"type": "string"},
+                        "relation_type": {"type": "string"},
+                    },
+                    "required": ["source", "target", "relation_type"],
+                },
+            },
             "confidence": {"type": "number"},
         },
         "required": ["fact_text", "category", "entities", "confidence"],
@@ -82,6 +115,7 @@ Rules:
 - Each fact MUST be specific to this content — NOT generic knowledge anyone would know
 - Include temporal context when present (dates, "yesterday", "next week", etc.)
 - Categorize each fact: decision (someone decided X), preference (someone prefers X), event (X happened), resolution (someone resolved/closed/confirmed an open item, alert, or question), contact (relationship info), project (work/technical), personal (personal life), technical (system/code)
+- Include `entity_details` (`[{{"name": "...", "type": "person|project|organization|technology|location|event"}}]`) and `relations` (`[{{"source": "...", "target": "...", "relation_type": "..."}}]`) for entities mentioned in each fact when clear from the content
 
 Skip:
 - Greetings, filler, partial sentences
@@ -108,27 +142,12 @@ def parse_extraction_response(raw: str) -> list[dict[str, Any]]:
     if not raw or not raw.strip():
         return []
 
-    text = raw.strip()
-
-    # Strip markdown code fences
-    text = re.sub(r"^```(?:json)?\s*\n?", "", text)
-    text = re.sub(r"\n?```\s*$", "", text)
-    text = text.strip()
-
-    if not text:
-        return []
+    from robothor.engine.json_utils import parse_llm_json
 
     try:
-        parsed = json.loads(text)
+        parsed = parse_llm_json(raw)
     except json.JSONDecodeError:
-        match = re.search(r"\[.*\]", text, re.DOTALL)
-        if match:
-            try:
-                parsed = json.loads(match.group())
-            except json.JSONDecodeError:
-                return []
-        else:
-            return []
+        return []
 
     if isinstance(parsed, dict):
         parsed = [parsed]
@@ -161,14 +180,43 @@ def parse_extraction_response(raw: str) -> list[dict[str, Any]]:
             entities = []
         entities = [str(e) for e in entities if e]
 
-        valid_facts.append(
-            {
-                "fact_text": fact_text.strip(),
-                "category": category,
-                "entities": entities,
-                "confidence": confidence,
-            }
+        raw_details = item.get("entity_details")
+        entity_details: list[dict[str, str]] = (
+            [
+                {
+                    "name": str(det["name"]).strip(),
+                    "type": str(det.get("type") or "person").strip().lower(),
+                }
+                for det in raw_details
+                if isinstance(det, dict) and det.get("name")
+            ]
+            if isinstance(raw_details, list)
+            else []
         )
+
+        raw_relations = item.get("relations")
+        relations: list[dict[str, str]] = []
+        if isinstance(raw_relations, list):
+            for rel in raw_relations:
+                if not isinstance(rel, dict):
+                    continue
+                src = str(rel.get("source") or "").strip()
+                tgt = str(rel.get("target") or "").strip()
+                rtype = str(rel.get("relation_type") or rel.get("relation") or "").strip()
+                if src and tgt and rtype:
+                    relations.append({"source": src, "target": tgt, "relation_type": rtype})
+
+        fact_row: dict[str, Any] = {
+            "fact_text": fact_text.strip(),
+            "category": category,
+            "entities": entities,
+            "confidence": confidence,
+        }
+        if entity_details:
+            fact_row["entity_details"] = entity_details
+        if relations:
+            fact_row["relations"] = relations
+        valid_facts.append(fact_row)
 
     # Hard quality filters — reject garbage before it enters the database
     filtered = []
@@ -879,15 +927,15 @@ async def _append_auxiliary(
         try:
             insights = await search_insights(query, limit=3, tenant_id=tenant_id)
             result.extend(insights)
-        except Exception:
-            pass  # Insight search is best-effort
+        except Exception as e:  # noqa: BLE001 - best-effort leg; the facts still return
+            logger.warning("search_facts: insight leg failed: %s: %s", type(e).__name__, e)
     if include_episodes:
         try:
             from robothor.memory.episodes import search_episodes
 
             result.extend(await search_episodes(query, limit=3, tenant_id=tenant_id))
-        except Exception:
-            pass  # Episode search is best-effort
+        except Exception as e:  # noqa: BLE001 - best-effort leg; the facts still return
+            logger.warning("search_facts: episode leg failed: %s: %s", type(e).__name__, e)
     if include_chat_turns and embedding is not None:
         try:
             from robothor.engine.chat_store import search_chat_turns
@@ -901,8 +949,8 @@ async def _append_auxiliary(
                 t["confidence"] = 0.5
                 t["rrf_score"] = 0.3 * float(t.get("similarity", 0))
             result.extend(turns)
-        except Exception:
-            pass  # Chat turn search is best-effort
+        except Exception as e:  # noqa: BLE001 - best-effort leg; the facts still return
+            logger.warning("search_facts: chat turn leg failed: %s: %s", type(e).__name__, e)
     return result
 
 
@@ -1162,11 +1210,16 @@ async def search_facts(
                 )
             elif include_insights:
                 # Legacy reranked-path behaviour (flag off): insights only.
-                try:
-                    insights = await search_insights(query, limit=3, tenant_id=tenant_id)
-                    reranked.extend(insights)
-                except Exception:
-                    pass
+                reranked = await _append_auxiliary(
+                    reranked,
+                    query=query,
+                    embedding=embedding,
+                    tenant_id=tenant_id,
+                    _tenant=_tenant,
+                    include_insights=True,
+                    include_episodes=False,
+                    include_chat_turns=False,
+                )
             return _mark_degraded(reranked)
         except Exception as e:
             logger.warning("search_facts rerank failed, falling back: %s", e)

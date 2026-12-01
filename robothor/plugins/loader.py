@@ -139,6 +139,15 @@ class PluginSet:
     #: WRITE, which is the safe default and today's behaviour: a plugin
     #: that says nothing must never be assumed harmless.
     read_only: set[str] = field(default_factory=set)
+    #: Tool name -> ``effect_tools.EffectSpec``: what each of a plugin's OWN
+    #: write tools acts on, and its read-back verifier. Absent means the
+    #: engine derives the target and nothing can read the write back.
+    effects: dict[str, Any] = field(default_factory=dict)
+    #: Tool name -> ``{access, attestations, notes, plugin}``: which of a
+    #: plugin's OWN tools a parent tenant's agent may run in this tenant
+    #: (``robothor.engine.remote_tools``). Absent means not remote: a plugin
+    #: that says nothing offers nothing.
+    remote: dict[str, dict[str, Any]] = field(default_factory=dict)
     loaded: list[Any] = field(default_factory=list)
     failures: list[PluginFailure] = field(default_factory=list)
 
@@ -333,6 +342,8 @@ def load_plugins(
     entry_points: list[Any] | None = None,
     reserved_names: set[str] | None = None,
     lockfile_path: Path | None = None,
+    *,
+    read_grants: bool = True,
 ) -> PluginSet:
     """Load every installed plugin, refusing anything that does not fit.
 
@@ -351,6 +362,11 @@ def load_plugins(
     `lockfile_path` is likewise injectable, and it is what keeps a test off the
     operator's real `plugins.lock`: the default resolves through the config-dir
     setting to a file that exists on any box where `genus plugin sync` has run.
+
+    `read_grants=False` applies the root tenant's grants from their persisted
+    record only (`grants.persisted_forced_off`): no database read and no log
+    line, for the CLI's start-up verb registration. Engines and `genus plugin`
+    keep the default and read the grants.
     """
     result = PluginSet()
     per_group_reserved = reserved_names is None
@@ -370,6 +386,13 @@ def load_plugins(
     except Exception as exc:  # noqa: BLE001 - governance must never block boot
         logger.warning("Plugin lockfile could not be read (%s); ignoring it", type(exc).__name__)
         lock = _lockfile.Lockfile()
+
+    # The root tenant's grants for this engine's tenant, cached per generation
+    # in `grants.forced_states` (no database read per call), and fail closed:
+    # a read that errors keeps the last forced-off set refused.
+    from robothor.plugins import grants as _grants
+
+    forced_by_root = _grants.forced_states() if read_grants else _grants.persisted_forced_off()
 
     # One manifest digest per DISTRIBUTION, not per entry point. `genus-hostinfo`
     # publishes into three groups, so the un-memoized version read and hashed
@@ -397,7 +420,19 @@ def load_plugins(
         # has already run. A distribution with no row is unconstrained -- the
         # lockfile governs what it has been told about, and `genus plugin sync`
         # is what tells it.
-        refusal = _lockfile.refusal_for(getattr(ep, "dist", None), lock, digests=digests)
+        # The ROOT's decision before the child's: a plugin forced off is
+        # refused whatever the child's lockfile says (a missing row included),
+        # and one forced on skips only the row's `enabled: false`.
+        forced = forced_by_root.get(_grants.canonical(distribution)) if distribution else None
+        if forced == "off":
+            result.failures.append(
+                PluginFailure(name, group, _grants.ROOT_DISABLED_REASON, distribution)
+            )
+            logger.info("Plugin %r not loaded: %s", name, _grants.ROOT_DISABLED_REASON)
+            continue
+        refusal = _lockfile.refusal_for(
+            getattr(ep, "dist", None), lock, digests=digests, ignore_disabled=forced == "on"
+        )
         if refusal is not None:
             result.failures.append(PluginFailure(name, group, refusal, distribution))
             logger.info("Plugin %r not loaded: %s", name, refusal)
@@ -568,10 +603,170 @@ def load_plugins(
                 continue
             declared_ro = set(raw)
 
+        declared_effects: dict[str, Any] = {}
+        if group == "genus.tools" and "effects" in payload:
+            parsed = _effect_specs(payload.get("effects"), set(contributions))
+            if isinstance(parsed, str):
+                result.failures.append(PluginFailure(name, group, parsed, distribution))
+                logger.warning("Plugin %r effect declaration refused: %s", name, parsed)
+                continue
+            declared_effects = parsed
+
+        declared_remote: dict[str, dict[str, Any]] = {}
+        if group == "genus.tools" and "remote" in payload:
+            try:
+                remote = _remote_specs(
+                    payload.get("remote"), set(contributions), declared_ro, distribution or name
+                )
+            except Exception as exc:  # noqa: BLE001 - one plugin's shape never stops the load
+                remote = f"remote declaration could not be read ({type(exc).__name__}) — refused"
+            if isinstance(remote, str) or not remote:
+                pass
+            elif manifest is None or manifest.remote_tools is None:
+                # The pre-install scan reads only the manifest: a wheel whose
+                # payload exposes tools must show them there.
+                remote = (
+                    "remote is declared in the payload but the manifest has no "
+                    "remote_tools mirror — refused"
+                )
+            if isinstance(remote, str):
+                result.failures.append(PluginFailure(name, group, remote, distribution))
+                logger.warning("Plugin %r remote declaration refused: %s", name, remote)
+                continue
+            declared_remote = remote
+        if group == "genus.tools" and manifest is not None and manifest.remote_tools is not None:
+            mismatch = _remote_mismatch(declared_remote, manifest.remote_tools, set(contributions))
+            if mismatch:
+                result.failures.append(PluginFailure(name, group, mismatch, distribution))
+                logger.warning("Plugin %r remote declaration refused: %s", name, mismatch)
+                continue
+
         # All-or-nothing: validated above, applied here.
         target.update(contributions)
         result.read_only |= declared_ro
+        result.effects.update(declared_effects)
+        result.remote.update(declared_remote)
         result.loaded.append(ep)
         logger.info("Plugin %r loaded %d %s", name, len(contributions), _GROUPS[group])
 
     return result
+
+
+_EFFECT_KEYS = frozenset({"target", "fence", "verify"})
+
+
+def _effect_specs(raw: Any, provided: set[str]) -> dict[str, Any] | str:
+    """A plugin's ``effects`` declaration, validated; or why it is refused.
+
+    The same rule as ``read_only``: a plugin speaks only for tools it provides
+    -- declaring how another package's write is fenced or read back would be
+    privilege escalation, not extension.
+    """
+    from robothor.engine.runtime.effect_tools import FENCES, EffectSpec
+
+    if not isinstance(raw, dict):
+        return "effects must map tool names to declarations — refused"
+    foreign = sorted(set(raw) - provided)
+    if foreign:
+        return f"effects names {foreign} are not provided by this plugin — refused"
+    specs: dict[str, Any] = {}
+    for tool, declaration in raw.items():
+        if not isinstance(declaration, dict) or set(declaration) - _EFFECT_KEYS:
+            return f"effects[{tool!r}] takes only {sorted(_EFFECT_KEYS)} — refused"
+        target = declaration.get("target")
+        if target is not None and (
+            not isinstance(target, list | tuple)
+            or not target
+            or not all(isinstance(key, str) and key for key in target)
+        ):
+            return f"effects[{tool!r}].target must be a non-empty list of argument names — refused"
+        fence = declaration.get("fence", "target")
+        if fence not in FENCES:
+            return f"effects[{tool!r}].fence must be one of {sorted(FENCES)} — refused"
+        verify = declaration.get("verify")
+        if verify is not None and not callable(verify):
+            return f"effects[{tool!r}].verify must be callable — refused"
+        specs[tool] = EffectSpec(
+            target=tuple(target) if target is not None else None, fence=fence, verify=verify
+        )
+    return specs
+
+
+_REMOTE_KEYS = frozenset({"access", "attestations", "notes"})
+
+
+def _remote_specs(
+    raw: Any, provided: set[str], read_only: set[str], plugin: str
+) -> dict[str, dict[str, Any]] | str:
+    """A plugin's ``remote`` declaration, validated; or why it is refused.
+
+    The ``read_only`` rule again: a plugin offers only tools it provides, and
+    it may offer one for READ only when it declared that tool read-only. A
+    plugin naming another package's tool, or calling a write a read, would be
+    opening someone else's door.
+    """
+    from robothor.tenancy.remote_contract import (
+        ACCESS_READ,
+        ACCESS_VALUES,
+        ATTESTATION_TOKEN_RE,
+        NOTES_MAX_CHARS,
+    )
+
+    if not isinstance(raw, dict):
+        return "remote must map tool names to declarations — refused"
+    if not all(isinstance(tool, str) for tool in raw):
+        return "remote must be keyed by tool names — refused"
+    foreign = sorted(str(tool) for tool in set(raw) - provided)
+    if foreign:
+        return f"remote names {foreign} are not provided by this plugin — refused"
+    specs: dict[str, dict[str, Any]] = {}
+    for tool, declaration in raw.items():
+        if (
+            not isinstance(declaration, dict)
+            or not all(isinstance(key, str) for key in declaration)
+            or set(declaration) - _REMOTE_KEYS
+        ):
+            return f"remote[{tool!r}] takes only {sorted(_REMOTE_KEYS)} — refused"
+        access = declaration.get("access")
+        if not isinstance(access, str) or access not in ACCESS_VALUES:
+            return f"remote[{tool!r}].access must be one of {sorted(ACCESS_VALUES)} — refused"
+        if access == ACCESS_READ and tool not in read_only:
+            return f"remote[{tool!r}] is offered for read but is not in read_only — refused"
+        attestations = declaration.get("attestations", [])
+        if not isinstance(attestations, list | tuple) or not all(
+            isinstance(token, str) and ATTESTATION_TOKEN_RE.fullmatch(token)
+            for token in attestations
+        ):
+            return (
+                f"remote[{tool!r}].attestations must be a list of tokens matching "
+                f"{ATTESTATION_TOKEN_RE.pattern} — refused"
+            )
+        notes = declaration.get("notes", "")
+        if not isinstance(notes, str) or len(notes) > NOTES_MAX_CHARS:
+            return f"remote[{tool!r}].notes must be text of at most {NOTES_MAX_CHARS} characters — refused"
+        specs[tool] = {
+            "access": access,
+            "attestations": list(dict.fromkeys(attestations)),
+            "notes": notes,
+            "plugin": plugin,
+        }
+    return specs
+
+
+def _remote_mismatch(
+    declared: dict[str, dict[str, Any]], manifest: dict[str, set[str]], provided: set[str]
+) -> str | None:
+    """Why a payload's ``remote`` differs from its manifest's ``remote_tools``, or None.
+
+    Compared over THIS entry point's tools only: a distribution publishing two
+    tool entry points has one manifest covering both.
+    """
+    for access in ("read", "write"):
+        promised = manifest.get(access, set()) & provided
+        offered = {tool for tool, spec in declared.items() if spec["access"] == access}
+        if promised != offered:
+            differ = sorted(promised ^ offered)
+            return (
+                f"remote {access} tools {differ} differ from the manifest's remote_tools — refused"
+            )
+    return None

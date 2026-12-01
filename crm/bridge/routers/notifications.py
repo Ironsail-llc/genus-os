@@ -13,6 +13,8 @@ provides on the other. See :func:`_refuse_foreign_inbox`.
 
 from __future__ import annotations
 
+import uuid
+
 from deps import get_tenant_id
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
@@ -21,6 +23,7 @@ from models import SendNotificationRequest
 from robothor.crm.dal import (
     acknowledge_notification,
     get_agent_inbox,
+    get_notification,
     list_notifications,
     mark_notification_read,
     send_notification,
@@ -60,6 +63,7 @@ def api_send_notification(
                 "tenant_id": tenant_id,
             },
             source="bridge",
+            tenant_id=tenant_id,
         )
         return {"id": notification_id, "subject": body.subject}
     return JSONResponse({"error": "failed to send notification"}, status_code=500)
@@ -74,7 +78,7 @@ def _refuse_foreign_inbox(request: Request, agent_id: str) -> JSONResponse | Non
     for a human session (which is what the webchat channel addresses a delivery
     to) and the agent id for a service token.
 
-    A missing ``auth`` is not a hole here: ``AuthMiddleware`` answers 401 before
+    A missing ``auth`` is not a hole here: ``BridgeMiddleware`` answers 401 before
     any route is reached whenever authentication is enforced, so ``None`` means
     the bridge is in loopback-only insecure development mode, where no route is
     gated at all. Deciding otherwise would 403 every request in that mode
@@ -113,11 +117,38 @@ def api_get_inbox(
     }
 
 
+def _refuse_foreign_notification(
+    request: Request, notification_id: str, tenant_id: str
+) -> JSONResponse | None:
+    """``None`` when this caller may mark ``notification_id``, else a refusal.
+
+    Only its recipient (``toAgent`` is their own ``actor_id``) may mark a
+    notification read or acknowledged; an operator may mark any, as they may
+    read any inbox (:func:`_refuse_foreign_inbox`). A missing one is 404 and
+    one that belongs to somebody else 403, before any write."""
+    auth = getattr(request.state, "auth", None)
+    if auth is None or auth.role in OPERATOR_ROLES:  # no auth: insecure development mode
+        return None
+    try:
+        row = get_notification(str(uuid.UUID(notification_id)), tenant_id=tenant_id)
+    except ValueError:
+        row = None
+    if row is None:
+        return JSONResponse({"error": "notification not found"}, status_code=404)
+    if row.get("toAgent") == auth.actor_id:
+        return None
+    return JSONResponse({"error": "that notification belongs to somebody else"}, status_code=403)
+
+
 @router.post("/{notification_id}/read")
 def api_mark_read(
     notification_id: str,
+    request: Request,
     tenant_id: str = Depends(get_tenant_id),
 ):
+    refusal = _refuse_foreign_notification(request, notification_id, tenant_id)
+    if refusal is not None:
+        return refusal
     if mark_notification_read(notification_id, tenant_id=tenant_id):
         return {"success": True, "id": notification_id}
     return JSONResponse({"error": "notification not found"}, status_code=404)
@@ -126,8 +157,12 @@ def api_mark_read(
 @router.post("/{notification_id}/ack")
 def api_acknowledge(
     notification_id: str,
+    request: Request,
     tenant_id: str = Depends(get_tenant_id),
 ):
+    refusal = _refuse_foreign_notification(request, notification_id, tenant_id)
+    if refusal is not None:
+        return refusal
     if acknowledge_notification(notification_id, tenant_id=tenant_id):
         return {"success": True, "id": notification_id}
     return JSONResponse({"error": "notification not found"}, status_code=404)

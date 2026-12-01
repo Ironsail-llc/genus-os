@@ -29,17 +29,58 @@ def _handler(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     return decorator
 
 
-def _get_token() -> str:
-    """The GitHub credential, vault first.
+def _get_token(tenant_id: str) -> str:
+    """The GitHub credential of the tenant making the call, vault first.
 
     Through the accessor rather than the process environment, because the
     environment is a snapshot of a root-owned file taken at boot: an expired
     token in it used to shadow the replacement the assistant had just written
     into the vault, and no amount of rotating fixed that without a restart.
+
+    ``tenant_id`` has no default on purpose. The vault binds every read to the
+    tenant it names, and one that named none read the root's row, so a token
+    the operator stored for the root served every tenant's GitHub calls.
     """
     from robothor.secrets import get_secret
 
-    return get_secret("GITHUB_TOKEN") or ""
+    return get_secret("GITHUB_TOKEN", tenant_id=tenant_id) or ""
+
+
+async def _no_token(ctx: ToolContext) -> dict[str, Any]:
+    """The refusal every GitHub tool returns when no token resolves.
+
+    The unlock names vault_set only where vault_set would be admitted for this
+    caller; elsewhere it would send the agent into a second refusal.
+    """
+    from robothor.engine.capabilities import github_token_unlock
+    from robothor.engine.refusal import refusal
+
+    return refusal(
+        "GITHUB_TOKEN not configured",
+        gate="runtime",
+        name="GITHUB_TOKEN",
+        unlock=github_token_unlock(await _vault_set_admitted(ctx)),
+    )
+
+
+async def _vault_set_admitted(ctx: ToolContext) -> bool:
+    """Whether this caller's vault_set would pass the credential gate. Fails closed."""
+    import asyncio as _asyncio
+
+    from robothor.engine.capabilities import credential_intake
+    from robothor.engine.tools.handlers import vault
+    from robothor.settings import get_settings
+
+    agent_id = str(getattr(ctx, "agent_id", "") or "")
+    role = str(getattr(ctx, "user_role", "") or "").lower()
+    chat_agent = get_settings().engine.default_chat_agent or "main"
+    if credential_intake() and agent_id == chat_agent and role in ("owner", "admin"):
+        return True
+    try:
+        # The tier is read from the manifest file: off the event loop.
+        return await _asyncio.to_thread(vault.credential_tier, agent_id) == "operator"
+    except Exception:  # noqa: BLE001 - an unreadable manifest is not a grant
+        return False
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -106,9 +147,9 @@ async def _paginate(
 @_handler("github_list_prs")
 async def _github_list_prs(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """List pull requests for a repository."""
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     repo = args.get("repo", "")
     if not repo:
@@ -147,9 +188,9 @@ async def _github_list_prs(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
 @_handler("github_get_pr")
 async def _github_get_pr(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Get a single PR with review timeline and details."""
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     repo = args.get("repo", "")
     pr_number = args.get("pr_number")
@@ -296,9 +337,9 @@ async def _github_pr_stats(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
     then fans out per-PR detail fetches for cycle time / size / merged_by.
     Server-side date filtering means high-churn repos no longer undercount.
     """
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     repo = args.get("repo", "")
     if not repo:
@@ -412,9 +453,9 @@ async def _github_pr_stats(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
 @_handler("github_commit_activity")
 async def _github_commit_activity(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Get commit frequency by contributor."""
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     repo = args.get("repo", "")
     if not repo:
@@ -481,9 +522,9 @@ async def _github_commit_activity(args: dict[str, Any], ctx: ToolContext) -> dic
 @_handler("github_review_stats")
 async def _github_review_stats(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Get code review participation stats."""
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     repo = args.get("repo", "")
     if not repo:
@@ -741,9 +782,9 @@ async def _github_pr_diff(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
     if isinstance(parsed, dict):
         return parsed
     repo, number = parsed
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     headers = {**_headers(token), "Accept": "application/vnd.github.diff"}
     try:
@@ -777,9 +818,9 @@ async def _github_pr_files(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
     if isinstance(parsed, dict):
         return parsed
     repo, number = parsed
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     try:
         async with _client() as client:
@@ -812,9 +853,9 @@ async def _github_compare(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         return {"error": "repo, base and head are required"}
     if not _valid_repo(repo):
         return {"error": f"repo must be in owner/repo format, got {repo!r}"}
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     url = f"{_GITHUB_API}/repos/{repo}/compare/{quote(base, safe='')}...{quote(head, safe='')}"
     try:
@@ -1033,9 +1074,9 @@ async def _github_create_review(args: dict[str, Any], ctx: ToolContext) -> dict[
     commit_id = str(args.get("commit_id") or "")
     if not commit_id:
         return {"error": "commit_id is required (the head SHA the review was written against)"}
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     headers = _headers(token)
     pr_url = f"{_GITHUB_API}/repos/{repo}/pulls/{number}"
@@ -1211,9 +1252,9 @@ async def _github_reply_review_comment(args: dict[str, Any], ctx: ToolContext) -
         comment_id = int(args.get("comment_id"))  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return {"error": "comment_id must be an integer"}
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     try:
         async with _client() as client:
@@ -1307,9 +1348,9 @@ async def _github_resolve_threads(args: dict[str, Any], ctx: ToolContext) -> dic
         return {"error": "review_ids must be a list of integer review ids"}
     if not review_ids:
         return {"error": "review_ids is required — only threads from these reviews are resolved"}
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     owner, name = repo.split("/", 1)
     headers = _headers(token)

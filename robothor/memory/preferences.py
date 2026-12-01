@@ -27,6 +27,7 @@ from psycopg2.extras import RealDictCursor
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
+from robothor.engine.json_utils import parse_llm_json
 from robothor.memory import generation
 from robothor.memory.blocks import read_block, write_block
 
@@ -185,7 +186,7 @@ async def extract_preferences_from_facts(
                 format=schema,
                 think=False,
             )
-            data = json.loads(raw) if raw else {}
+            data = parse_llm_json(raw, expect=dict) if raw else {}
         except Exception as e:
             logger.debug("preference extract failed for fact %s: %s", fact["id"], e)
             stats["skipped"] += 1

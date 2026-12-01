@@ -6,6 +6,12 @@ agents when matching events arrive.
 
 Publishers (event_bus.py) write to "robothor:events:<stream>" keys.
 This consumer subscribes to those same prefixed keys.
+
+One engine runs per tenant, all on one Redis. Each engine reads with its own
+consumer group (``EngineConfig.event_group``) so every engine sees every
+event once, and acts only on the events whose envelope ``tenant_id`` is its
+own. An event with no tenant predates tagging and belongs to the root
+tenant, whose engine is the one on the historical ``engine`` group.
 """
 
 from __future__ import annotations
@@ -15,16 +21,20 @@ import contextlib
 import json
 import logging
 import os
-import re
 import time
 from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from robothor.engine.dedup import release, try_acquire
+from robothor.constants import DEFAULT_TENANT
+from robothor.engine.config import ROOT_EVENT_GROUP
+from robothor.engine.dedup import is_running, release, try_acquire
+from robothor.engine.deferrals import DeferredRuns
 from robothor.engine.delivery import deliver
-from robothor.engine.models import RunStatus, TriggerType
+from robothor.engine.models import TriggerType
 from robothor.engine.task_registry import get_task_registry
+from robothor.engine.untrusted import neutralise_boundary
+from robothor.engine.workflow_backlog import WorkflowBacklog, workflow_event
 
 MAX_RETRIES = 3
 
@@ -39,7 +49,10 @@ MAX_BUSY_REQUEUES = 80
 # Retry copies name the agents they are for, so the agents that already
 # handled the event (and the workflows already dispatched) do not run again.
 RETRY_AGENTS_FIELD = "_retry_agents"
-# A busy workflow's requeued copy names the workflows it is for, and no agents.
+# A copy addressed to workflows names them, and no agents. Workflow events now
+# wait in the workflow's backlog (robothor.engine.workflow_backlog) instead of
+# being requeued; copies an older engine left on the retry stream still arrive
+# and go to the backlog of the workflows they name.
 RETRY_WORKFLOWS_FIELD = "_retry_workflows"
 
 # Events handled at once. Each event runs off the consumer loop, so a long
@@ -55,6 +68,45 @@ STOP_DRAIN_SECONDS = 20
 # would otherwise come back on every start). Either way it is dead-lettered.
 REPLAY_MAX_AGE_SECONDS = 3600
 REPLAY_MAX_DELIVERIES = 3
+
+# Another tenant's consumer that read a group this recently is still running.
+# A live reader blocks EVENT_BUS_BLOCK_MS (2 s) per read, so its idle time stays
+# far below this; a consumer entry outlives its engine, so an old one is stale.
+GROUP_RIVAL_ACTIVE_MS = 60_000
+# How often every engine looks again at who else reads its group.
+GROUP_RIVAL_RECHECK_SECONDS = 60
+# Which root tenant owns the root group: claimed by a root of the tenant tree
+# when nobody holds it, and refreshed by the owner from its own task, so a slow
+# read or a stalled dispatch cannot let it lapse. Three missed refreshes and it
+# lapses, so a dead or re-parented owner's claim passes to another root within
+# minutes. Deleting it hands the group over at once.
+ROOT_GROUP_OWNER_KEY = "robothor:events:group-owner:" + ROOT_EVENT_GROUP
+ROOT_GROUP_OWNER_REFRESH_SECONDS = 60
+ROOT_GROUP_OWNER_TTL_SECONDS = 3 * ROOT_GROUP_OWNER_REFRESH_SECONDS
+# Consecutive failed tenant-tree lookups an already verified engine rides out on
+# its last verdict; the next one, or any for an engine never verified, fails closed.
+TREE_LOOKUP_FAILURES_TOLERATED = 3
+# Delete the owner record only if it still names this tenant: never another's.
+_RELEASE_IF_MINE = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) "
+    "else return 0 end"
+)
+# Extend the owner record only if it still names this tenant, in one step, so
+# a claim released and re-taken by another root between a GET and an EXPIRE is
+# never extended on that root's behalf.
+_REFRESH_IF_MINE = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "return redis.call('expire', KEYS[1], ARGV[2]) else return 0 end"
+)
+
+# Bound on an engine's own retry stream (copies are acked as they are handled).
+RETRY_STREAM_MAXLEN = 10_000
+
+
+def retry_stream_key(stream: str, group: str) -> str:
+    """The stream only ``group`` reads, for its retries of ``stream``'s events."""
+    return f"{stream}:retry:{group}"
+
 
 # Cap on the payload text an ``include_payload`` hook appends to its message.
 MAX_PAYLOAD_CHARS = 8000
@@ -100,12 +152,15 @@ _LEGACY_EVENT_TRIGGERS: dict[str, list[dict[str, Any]]] = {
 }
 
 
-def build_event_triggers(manifest_dir: Any) -> dict[str, list[dict[str, Any]]]:
+def build_event_triggers(
+    manifest_dir: Any, manifests: list[dict[str, Any]] | None = None
+) -> dict[str, list[dict[str, Any]]]:
     """Build event trigger map from agent manifests.
 
     Scans all manifests for `hooks` entries and aggregates them into a
     stream → triggers dict. Falls back to _LEGACY_EVENT_TRIGGERS if no
-    manifests define hooks.
+    manifests define hooks. ``manifests`` is an already-read fleet (the
+    daemon's startup scan); without it the directory is read here.
     """
     from pathlib import Path
 
@@ -118,7 +173,8 @@ def build_event_triggers(manifest_dir: Any) -> dict[str, list[dict[str, Any]]]:
         logger.warning("Manifest dir not found for hooks: %s", manifest_dir)
         return dict(_LEGACY_EVENT_TRIGGERS)
 
-    manifests = load_all_manifests(manifest_dir)
+    if manifests is None:
+        manifests = load_all_manifests(manifest_dir)
     for raw in manifests:
         config = manifest_to_agent_config(raw)
         for hook in config.hooks:
@@ -168,12 +224,38 @@ def build_event_triggers(manifest_dir: Any) -> dict[str, list[dict[str, Any]]]:
     return dict(_LEGACY_EVENT_TRIGGERS)
 
 
-_BOUNDARY_CLOSE = re.compile(r"</\s*(untrusted_content)", re.IGNORECASE)
+async def _handle_datadog_event(
+    decoded: dict[str, Any], redis_client: Any, message_id: str, hooks: Any
+) -> None:
+    from robothor.engine.datadog_delivery import handle_stream_event
+
+    await handle_stream_event(decoded, redis_client, hooks, message_id=message_id)
 
 
-def _neutralise_boundary(text: str) -> str:
-    """Stop external text from closing the untrusted-content boundary early."""
-    return _BOUNDARY_CLOSE.sub(r"<\\/\1", text)
+#: Streams the platform itself handles, whatever the manifests say: stream ->
+#: ``async handler(decoded envelope, redis client, stream entry id, the
+#: EventHooks)``. Only the engine that owns an event runs its handler. A
+#: handler that raises has the event moved to ``<stream>:dlq``.
+_PLATFORM_STREAM_HANDLERS: dict[str, Any] = {"datadog": _handle_datadog_event}
+
+
+def _datadog_in_use() -> bool:
+    from robothor.settings import get_settings
+
+    return bool(get_settings().integrations.datadog_scopes.strip())
+
+
+def platform_streams() -> tuple[str, ...]:
+    """The platform streams this engine reads, on top of its manifests' hooks.
+
+    ``datadog`` (monitor alerts) is read once the instance uses Datadog, that
+    is once ``ROBOTHOR_DATADOG_SCOPES`` is set; an instance without it adds no
+    stream and no consumer group.
+    """
+    return ("datadog",) if _datadog_in_use() else ()
+
+
+_neutralise_boundary = neutralise_boundary
 
 
 def _format_event_block(stream: str, event_type: str, envelope: dict[str, Any]) -> str:
@@ -211,20 +293,7 @@ def busy_requeue_delay(count: int) -> int:
     return int(min(BUSY_REQUEUE_DELAY_SECONDS * 2 ** (count // 10), MAX_BUSY_REQUEUE_DELAY_SECONDS))
 
 
-def _workflow_event(stream: str, envelope: dict[str, Any]) -> dict[str, Any]:
-    """The event as a workflow run's context: the payload parsed when it is JSON."""
-    raw = envelope.get("payload", "")
-    try:
-        payload: Any = json.loads(raw) if raw else {}
-    except (TypeError, ValueError):
-        payload = raw
-    return {
-        "id": envelope.get("id", ""),
-        "type": envelope.get("type", ""),
-        "stream": stream,
-        "delivery_id": envelope.get("delivery_id", ""),
-        "payload": payload,
-    }
+_workflow_event = workflow_event
 
 
 def _requeues_when_busy(wf: Any, stream: str, event_type: str) -> bool:
@@ -248,6 +317,10 @@ class EventHooks:
         self.workflow_engine = workflow_engine
         self._stop_event = asyncio.Event()
         self._prefixed_to_bare: dict[str, str] = {}
+        # Every key this engine reads -> its own retry stream for that source
+        # stream, and each retry stream -> the shared stream it retries.
+        self._retry_key: dict[str, str] = {}
+        self._source_key: dict[str, str] = {}
         self._event_triggers: dict[str, list[dict[str, Any]]] = {}
         self._in_flight: set[asyncio.Task[None]] = set()
         self._slots = asyncio.Semaphore(MAX_IN_FLIGHT_EVENTS)
@@ -255,6 +328,38 @@ class EventHooks:
         self._agent_lanes: dict[str, asyncio.Lock] = {}
         # Hook agent runs share the fleet's concurrency limit.
         self._agent_runs = asyncio.Semaphore(max(1, config.max_concurrent_agents))
+        # Events another tenant's engine handles; read and acked, never run.
+        self.foreign_events_dropped = 0
+        # Said once: a tenant with no crm_tenants row is treated as a root.
+        self._warned_no_row = False
+        # The last tenant-tree verdict read successfully, and failures since.
+        self._verified = False
+        self._verified_parent: str | None = None
+        self._tree_failures = 0
+        # Set while this engine holds the root group; its refresh task reads it.
+        self._holds_root_group = False
+        tenant = getattr(config, "tenant_id", "") or DEFAULT_TENANT
+        # Every hook workflow event, kept in Redis and run in arrival order.
+        self.backlog = WorkflowBacklog(
+            tenant, lambda: self.workflow_engine, lambda: self.deferred_runs
+        )
+        # Workflow runs the tool-call rate limit deferred, counted per window,
+        # each summary line carrying the workflow's backlog.
+        self.deferred_runs = DeferredRuns(tenant, backlog=self.backlog.stats)
+        # Events reach the backlog in the order the consumer read them.
+        self._enqueue_order = asyncio.Lock()
+
+    def _owns_event(self, decoded: dict[str, Any]) -> bool:
+        """Whether this engine's tenant is the one the event belongs to.
+
+        Untagged (or empty-tagged) events were published before tenant
+        tagging and belong to the root tenant: only the root-group engine
+        takes them, so the upgrade changes nothing for a single engine.
+        """
+        tenant = decoded.get("tenant_id", "")
+        if tenant:
+            return bool(tenant == self.config.tenant_id)
+        return (self.config.event_group or ROOT_EVENT_GROUP) == ROOT_EVENT_GROUP
 
     async def _dispatch(
         self,
@@ -279,6 +384,290 @@ class EventHooks:
                 logger.error("Event hook error: %s", t.exception())
 
         task.add_done_callback(_done)
+
+    async def _rival_consumers(
+        self, redis_client: Any, group: str, consumer: str, streams: list[str]
+    ) -> set[str]:
+        """Other tenants' engines that recently read ``group`` on any of ``streams``.
+
+        Consumer names are ``engine-<tenant>``, so a different name is a
+        different tenant; HA replicas of this engine share its name.
+        """
+        rivals: set[str] = set()
+        for stream in streams:
+            try:
+                infos = await redis_client.xinfo_consumers(stream, group)
+            except Exception as e:  # an unreadable group is not evidence of a rival
+                logger.debug("XINFO CONSUMERS %s %s failed: %s", stream, group, e)
+                continue
+            for info in infos or []:
+                name = info.get("name", info.get(b"name", b""))
+                name = name.decode() if isinstance(name, bytes) else str(name)
+                idle = int(info.get("idle", info.get(b"idle", 0)) or 0)
+                if name and name != consumer and idle < GROUP_RIVAL_ACTIVE_MS:
+                    rivals.add(name)
+        return rivals
+
+    async def _parent_tenant(self) -> tuple[bool, str | None]:
+        """``(known, parent)`` for this engine's tenant in ``crm_tenants``.
+
+        Read on every check, so a row created or re-parented later takes
+        effect without a restart. A tenant with no row has no parent, so it is
+        a root -- a single-engine install that never created its row keeps
+        working -- and that is logged once. When the tree cannot be read, an
+        engine already verified keeps its last verdict for up to
+        ``TREE_LOOKUP_FAILURES_TOLERATED - 1`` consecutive failures, so a blip
+        does not leave its events unread for an interval; after that, or if it
+        was never verified, ``known`` is False and the caller claims and reads
+        nothing.
+        """
+        try:
+            from robothor.crm import dal
+
+            row = await asyncio.to_thread(dal.get_tenant, self.config.tenant_id)
+        except Exception as e:
+            self._tree_failures += 1
+            if self._verified and self._tree_failures < TREE_LOOKUP_FAILURES_TOLERATED:
+                logger.warning(
+                    "Cannot read tenant %r from the tenant tree (%s; failure %d of %d), "
+                    "keeping its last verdict for event consumer group %r.",
+                    self.config.tenant_id,
+                    e,
+                    self._tree_failures,
+                    TREE_LOOKUP_FAILURES_TOLERATED,
+                    ROOT_EVENT_GROUP,
+                )
+                return True, self._verified_parent
+            logger.warning(
+                "Cannot read tenant %r from the tenant tree (%s; failure %d), so this "
+                "engine will not claim or read event consumer group %r. Checking again "
+                "in %ds.",
+                self.config.tenant_id,
+                e,
+                self._tree_failures,
+                ROOT_EVENT_GROUP,
+                GROUP_RIVAL_RECHECK_SECONDS,
+            )
+            return False, None
+        if row is None and not self._warned_no_row:
+            self._warned_no_row = True
+            logger.warning(
+                "Tenant %r has no row in crm_tenants, so it is treated as a root "
+                "tenant and may hold event consumer group %r. Create its row (with "
+                "its parent, if it has one) to make that explicit.",
+                self.config.tenant_id,
+                ROOT_EVENT_GROUP,
+            )
+        self._verified = True
+        self._verified_parent = (row or {}).get("parentTenantId") or None
+        self._tree_failures = 0
+        return True, self._verified_parent
+
+    async def _root_group_owner(self, redis_client: Any) -> str | None:
+        """The tenant that owns the root group, claiming it if nobody does.
+
+        Called only for a root of the tenant tree; the record breaks the tie
+        between roots. An engine whose ``ROBOTHOR_TENANT_ID`` differs from its
+        ``ROBOTHOR_DEFAULT_TENANT`` does not claim either: its connections and
+        its writes disagree about which tenant it is. ``""`` means unclaimed;
+        None means Redis could not say.
+        """
+        from robothor.constants import tenant_env_conflict
+
+        def _text(raw: Any) -> str:
+            if isinstance(raw, bytes):
+                return raw.decode()
+            return raw if isinstance(raw, str) else ""
+
+        try:
+            owner = _text(await redis_client.get(ROOT_GROUP_OWNER_KEY))
+            if owner == self.config.tenant_id:
+                await redis_client.expire(ROOT_GROUP_OWNER_KEY, ROOT_GROUP_OWNER_TTL_SECONDS)
+            elif not owner and not tenant_env_conflict():
+                if await redis_client.set(
+                    ROOT_GROUP_OWNER_KEY,
+                    self.config.tenant_id,
+                    nx=True,
+                    ex=ROOT_GROUP_OWNER_TTL_SECONDS,
+                ):
+                    logger.info(
+                        "Tenant %r now owns event consumer group %r (Redis key %s)",
+                        self.config.tenant_id,
+                        ROOT_EVENT_GROUP,
+                        ROOT_GROUP_OWNER_KEY,
+                    )
+                    owner = self.config.tenant_id
+                else:
+                    owner = _text(await redis_client.get(ROOT_GROUP_OWNER_KEY))
+        except Exception as e:
+            logger.warning("Could not read the owner of group %r: %s", ROOT_EVENT_GROUP, e)
+            return None
+        self._holds_root_group = owner == self.config.tenant_id
+        return owner
+
+    async def _refresh_root_group_claim(self, redis_client: Any) -> None:
+        """Keep this engine's claim on the root group alive, off the read loop.
+
+        Runs for the life of the hook loop and refreshes the claim every
+        ``ROOT_GROUP_OWNER_REFRESH_SECONDS`` while this engine holds the group,
+        so a read that blocks, or a dispatch that waits for a free slot, can
+        never let it lapse. It only extends a claim that is still this
+        engine's: a lost one is left for the next check to notice.
+        """
+        while not self._stop_event.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), ROOT_GROUP_OWNER_REFRESH_SECONDS)
+            if self._stop_event.is_set() or not self._holds_root_group:
+                continue
+            try:
+                if not await redis_client.eval(
+                    _REFRESH_IF_MINE,
+                    1,
+                    ROOT_GROUP_OWNER_KEY,
+                    self.config.tenant_id,
+                    ROOT_GROUP_OWNER_TTL_SECONDS,
+                ):
+                    self._holds_root_group = False
+            except Exception as e:
+                logger.warning("Could not refresh the claim on group %r: %s", ROOT_EVENT_GROUP, e)
+
+    async def _release_root_group(self, redis_client: Any) -> None:
+        """Give up this engine's claim on the root group, if it has one.
+
+        For an engine no longer entitled to the group (re-parented, or failing
+        closed): the refresher stops extending the claim, and the record is
+        deleted if -- and only if -- it still names this tenant, so another
+        root can claim at once rather than after a TTL. Another owner's record
+        is never touched.
+
+        Only a claim this process held is released: the record names a
+        tenant, not a process, so a replica that never verified itself or
+        never held the group here (a twin of the owning tenant, a restarted
+        root that has not claimed yet) leaves it to the live holder or the TTL.
+        """
+        held = self._holds_root_group
+        self._holds_root_group = False
+        if not held:
+            return
+        try:
+            if await redis_client.eval(
+                _RELEASE_IF_MINE, 1, ROOT_GROUP_OWNER_KEY, self.config.tenant_id
+            ):
+                logger.warning(
+                    "Tenant %r released event consumer group %r (deleted Redis key %s)",
+                    self.config.tenant_id,
+                    ROOT_EVENT_GROUP,
+                    ROOT_GROUP_OWNER_KEY,
+                )
+        except Exception as e:
+            logger.warning(
+                "Could not release the claim on group %r (it lapses %ds after the last "
+                "refresh): %s",
+                ROOT_EVENT_GROUP,
+                ROOT_GROUP_OWNER_TTL_SECONDS,
+                e,
+            )
+
+    async def _may_hold_root_group(self, redis_client: Any, rivals: set[str]) -> bool:
+        """Whether this engine may read the root group ``engine``. Logs why not.
+
+        Decided by the tenant tree, not by start order: only a tenant with no
+        parent may hold it, and among roots the recorded owner does. A child
+        on ``engine`` -- whatever its setting says -- stops and is told which
+        setting to give it instead.
+        """
+        tenant = self.config.tenant_id
+        known, parent = await self._parent_tenant()
+        if not known:
+            await self._release_root_group(redis_client)
+            return False
+        if parent is not None:
+            await self._release_root_group(redis_client)
+            logger.error(
+                "Event consumer group %r belongs to the root tenant, and tenant %r is "
+                "a child of %r, so this engine will not read it. Give it its own "
+                "group: GENUS_EVENT_CONSUMER_GROUP=engine-%s. Checking again in %ds.",
+                ROOT_EVENT_GROUP,
+                tenant,
+                parent,
+                tenant,
+                GROUP_RIVAL_RECHECK_SECONDS,
+            )
+            return False
+        owner = await self._root_group_owner(redis_client)
+        if owner == tenant or (owner is None and not rivals):
+            return True
+        if owner:
+            logger.error(
+                "Event consumer group %r is owned by tenant %r (consumer engine-%s), "
+                "recorded at Redis key %s, so this engine (tenant %r) will not read it. "
+                "The claim lapses %ds after its owner stops refreshing it. If tenant %r "
+                "should own the root group now, delete that key; otherwise give this "
+                "engine its own group: GENUS_EVENT_CONSUMER_GROUP=engine-%s.",
+                ROOT_EVENT_GROUP,
+                owner,
+                owner,
+                ROOT_GROUP_OWNER_KEY,
+                tenant,
+                ROOT_GROUP_OWNER_TTL_SECONDS,
+                tenant,
+                tenant,
+            )
+        else:
+            logger.error(
+                "Tenant %r is a root tenant but will not claim event consumer group %r "
+                "(Redis key %s): %s",
+                tenant,
+                ROOT_EVENT_GROUP,
+                ROOT_GROUP_OWNER_KEY,
+                "its ROBOTHOR_TENANT_ID and ROBOTHOR_DEFAULT_TENANT disagree"
+                if owner == ""
+                else "the owner record could not be read while another tenant reads it",
+            )
+        return False
+
+    async def _may_read_group(
+        self, redis_client: Any, group: str, consumer: str, streams: list[str]
+    ) -> bool:
+        """Whether this engine should read ``group`` now. Logs why not, and who to fix.
+
+        Two tenants on one group split every stream between them, and each
+        acks and drops the other's half, so those events are lost. The engines
+        are not equals: the root group belongs to a root of the tenant tree
+        (its recorded owner among several), and an ``engine-<tenant>`` group to
+        that tenant, so the engine that keeps reading is the one entitled to
+        the group, and the one told to change its setting is the one that is
+        not.
+        """
+        tenant = self.config.tenant_id
+        rivals = await self._rival_consumers(redis_client, group, consumer, streams)
+        if group == ROOT_EVENT_GROUP:
+            if not await self._may_hold_root_group(redis_client, rivals):
+                return False
+        elif group != f"engine-{tenant}" and rivals:
+            logger.error(
+                "Event consumer group %r is not this engine's (tenant %r) and %s "
+                "reading it, so it will not read it: two tenants on one group split "
+                "the events and drop each other's. Give this engine its own group, "
+                "GENUS_EVENT_CONSUMER_GROUP=engine-%s. Checking again in %ds.",
+                group,
+                tenant,
+                ", ".join(sorted(rivals)),
+                tenant,
+                GROUP_RIVAL_RECHECK_SECONDS,
+            )
+            return False
+        for rival in sorted(rivals):
+            logger.error(
+                "Event consumer group %r belongs to tenant %r, but %s is also "
+                "reading it and drops this tenant's events. Give that engine its "
+                "own group: GENUS_EVENT_CONSUMER_GROUP=%s.",
+                group,
+                tenant,
+                rival,
+                rival,
+            )
+        return True
 
     async def _replay_pending(
         self, redis_client: Any, group: str, consumer: str, streams: list[str]
@@ -359,8 +748,12 @@ class EventHooks:
             await asyncio.gather(*tasks, return_exceptions=True)
             self._in_flight.difference_update(tasks)
 
-    async def start(self) -> None:
-        """Start consuming Redis streams."""
+    async def start(self, manifests: list[dict[str, Any]] | None = None) -> None:
+        """Start consuming Redis streams.
+
+        ``manifests`` is the daemon's startup scan, so the event triggers are
+        built without reading the manifest directory again.
+        """
         try:
             import redis.asyncio as aioredis
         except ImportError:
@@ -386,33 +779,75 @@ class EventHooks:
             await self._idle()
             return
 
-        consumer_group = "engine"
+        consumer_group = self.config.event_group or ROOT_EVENT_GROUP
         consumer_name = f"engine-{self.config.tenant_id}"
 
         # Build triggers from manifests (with legacy fallback)
-        self._event_triggers = build_event_triggers(self.config.manifest_dir)
+        self._event_triggers = build_event_triggers(self.config.manifest_dir, manifests)
+        for platform_stream in platform_streams():
+            self._event_triggers.setdefault(platform_stream, [])
         bare_streams = list(self._event_triggers.keys())
 
         # Build prefixed stream keys and a reverse lookup
         prefixed_streams = [f"{STREAM_PREFIX}{s}" for s in bare_streams]
         self._prefixed_to_bare = {f"{STREAM_PREFIX}{s}": s for s in bare_streams}
 
-        # Create consumer groups on the prefixed keys
+        # Retry and busy-requeue copies go to a stream only this engine reads,
+        # never back onto the shared one where every other engine would read
+        # and drop each copy.
+        retry_streams = []
+        for prefixed in prefixed_streams:
+            retry = retry_stream_key(prefixed, consumer_group)
+            retry_streams.append(retry)
+            self._retry_key[prefixed] = self._retry_key[retry] = retry
+            self._source_key[retry] = prefixed
+            self._prefixed_to_bare[retry] = self._prefixed_to_bare[prefixed]
+
+        # Create consumer groups on the prefixed keys, and on this engine's
+        # retry streams from their start so no copy written before is missed
         for prefixed in prefixed_streams:
             with contextlib.suppress(Exception):
                 await r.xgroup_create(prefixed, consumer_group, id="$", mkstream=True)
+        for retry in retry_streams:
+            with contextlib.suppress(Exception):
+                await r.xgroup_create(retry, consumer_group, id="0", mkstream=True)
 
         logger.info("Listening on streams: %s", ", ".join(prefixed_streams))
-
-        # Events read before a restart but never acknowledged come first
         try:
-            await self._replay_pending(r, consumer_group, consumer_name, prefixed_streams)
+            await self.resume_workflow_backlog(r)
         except Exception as e:
-            logger.error("Replaying pending hook events failed: %s", e, exc_info=True)
+            logger.error("Resuming the workflow backlog failed: %s", e, exc_info=True)
+        # Rivals matter only on the shared streams; replay and reads cover both.
+        shared_streams = prefixed_streams
+        prefixed_streams = prefixed_streams + retry_streams
 
-        # Read loop — subscribe to prefixed keys
+        # Read loop — subscribe to prefixed keys. Who else reads the group is
+        # checked before the first read and again every recheck interval.
         stream_keys = dict.fromkeys(prefixed_streams, ">")
+        reading = False
+        replayed = False
+        next_check = 0.0
+        refresher = asyncio.create_task(
+            self._refresh_root_group_claim(r), name="hook-root-group-claim"
+        )
         while not self._stop_event.is_set():
+            if time.monotonic() >= next_check:
+                reading = await self._may_read_group(
+                    r, consumer_group, consumer_name, shared_streams
+                )
+                next_check = time.monotonic() + GROUP_RIVAL_RECHECK_SECONDS
+            if not reading:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stop_event.wait(), GROUP_RIVAL_RECHECK_SECONDS)
+                next_check = 0.0
+                continue
+            if not replayed:
+                replayed = True
+                # Events read before a restart but never acknowledged come first
+                try:
+                    await self._replay_pending(r, consumer_group, consumer_name, prefixed_streams)
+                except Exception as e:
+                    logger.error("Replaying pending hook events failed: %s", e, exc_info=True)
             try:
                 results = await r.xreadgroup(
                     consumer_group,
@@ -421,6 +856,7 @@ class EventHooks:
                     count=5,
                     block=int(os.environ.get("EVENT_BUS_BLOCK_MS", "2000")),
                 )
+                self.deferred_runs.flush()
                 if not results:
                     continue
 
@@ -437,7 +873,11 @@ class EventHooks:
                 logger.error("Event hook error: %s", e, exc_info=True)
                 await asyncio.sleep(5)
 
+        refresher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await refresher
         await self._stop_in_flight()
+        await self.stop_workflow_backlog()
         await r.aclose()
 
     async def _handle_event(
@@ -459,6 +899,22 @@ class EventHooks:
         # event_bus._make_envelope() stores the event type under "type"
         event_type = decoded.get("type", "")
 
+        if not self._owns_event(decoded):
+            self.foreign_events_dropped += 1
+            logger.debug(
+                "Dropping %s on %s for tenant %r (this engine: %r, %d dropped)",
+                event_type,
+                stream,
+                decoded.get("tenant_id", ""),
+                self.config.tenant_id,
+                self.foreign_events_dropped,
+            )
+            try:
+                await redis_client.xack(stream, group, msg_id)
+            except Exception as e:
+                logger.warning("Failed to ack message %s: %s", msg_id, e)
+            return
+
         # Strip prefix to get bare stream name for trigger lookup
         bare_stream = self._prefixed_to_bare.get(stream, stream)
         triggers = self._event_triggers.get(bare_stream, [])
@@ -468,26 +924,40 @@ class EventHooks:
         retry_workflows = {w for w in decoded.get(RETRY_WORKFLOWS_FIELD, "").split(",") if w}
         addressed = bool(retry_agents or retry_workflows)
 
-        # Dispatch matching workflows first, so the event's agent
-        # runs below never delay them (fire-and-forget).
+        # The platform's own handler for this stream (a copy addressed to
+        # agents or workflows was already handled the first time).
+        # Only a stream this instance subscribes to as a platform stream: a
+        # manifest's own stream that happens to share the name is left alone.
+        platform_handler = _PLATFORM_STREAM_HANDLERS.get(bare_stream)
+        if platform_handler is not None and not addressed and bare_stream in platform_streams():
+            try:
+                entry_id = msg_id.decode() if isinstance(msg_id, bytes) else str(msg_id)
+                await platform_handler(decoded, redis_client, entry_id, self)
+            except Exception as e:
+                logger.error(
+                    "Platform handler for %s failed (%s); moving the event to the DLQ",
+                    bare_stream,
+                    type(e).__name__,
+                )
+                await self._dead_letter(
+                    redis_client, self._source_key.get(stream, stream), decoded, event_type
+                )
+
+        # Matching workflows first: the event goes to each one's backlog, in
+        # the order events were read, before it is acknowledged; the backlog
+        # runs it, so the event's agent runs below never delay it.
         # A retry copy addressed to agents was already dispatched once.
         if self.workflow_engine and (not addressed or retry_workflows):
             matching_workflows = self.workflow_engine.get_workflows_for_event(
                 bare_stream, event_type
             )
-            for wf in matching_workflows:
-                if retry_workflows and wf.id not in retry_workflows:
-                    continue
-                logger.info(
-                    "Hook triggering workflow: %s via %s:%s",
-                    wf.id,
-                    bare_stream,
-                    event_type,
-                )
-                get_task_registry().spawn(
-                    self._run_workflow(wf, bare_stream, event_type, decoded, redis_client, stream),
-                    name=f"hook-workflow:{wf.id}:{bare_stream}:{event_type}",
-                )
+            async with self._enqueue_order:
+                for wf in matching_workflows:
+                    if retry_workflows and wf.id not in retry_workflows:
+                        continue
+                    await self._run_workflow(
+                        wf, bare_stream, event_type, decoded, redis_client, stream
+                    )
 
         failed_agents: list[str] = []
         busy_agents: list[str] = []
@@ -507,6 +977,11 @@ class EventHooks:
             )
         )
 
+        # Copies go to this engine's own retry stream; the dead letter to the
+        # source stream's DLQ, which no engine reads.
+        requeue_to = self._retry_key.get(stream, stream)
+        dlq_of = self._source_key.get(stream, stream)
+
         # Retry failed runs; dead-letter once the budget is spent
         if failed_agents:
             retry_count = int(decoded.get("_retry_count", "0"))
@@ -514,7 +989,9 @@ class EventHooks:
             if retry_count < MAX_RETRIES:
                 try:
                     retry_data["_retry_count"] = str(retry_count + 1)
-                    await redis_client.xadd(stream, retry_data)
+                    await redis_client.xadd(
+                        requeue_to, retry_data, maxlen=RETRY_STREAM_MAXLEN, approximate=True
+                    )
                     logger.info(
                         "Retrying %s:%s (attempt %d/%d)",
                         stream,
@@ -525,7 +1002,7 @@ class EventHooks:
                 except Exception as e:
                     logger.warning("Failed to re-queue for retry: %s", e)
             else:
-                await self._dead_letter(redis_client, stream, retry_data, event_type)
+                await self._dead_letter(redis_client, dlq_of, retry_data, event_type)
 
         # Requeue for busy agents on their own budget, off the consumer loop
         if busy_agents:
@@ -535,12 +1012,12 @@ class EventHooks:
                 busy_data["_busy_requeue_count"] = str(busy_count + 1)
                 get_task_registry().spawn(
                     self._delayed_requeue(
-                        redis_client, stream, busy_data, busy_requeue_delay(busy_count)
+                        redis_client, requeue_to, busy_data, busy_requeue_delay(busy_count)
                     ),
                     name=f"hook-requeue:{bare_stream}:{event_type}",
                 )
             else:
-                await self._dead_letter(redis_client, stream, busy_data, event_type)
+                await self._dead_letter(redis_client, dlq_of, busy_data, event_type)
 
         # Acknowledge the original message
         try:
@@ -573,8 +1050,21 @@ class EventHooks:
 
             try:
                 from robothor.engine.config import load_agent_config
+                from robothor.engine.fleet_breakers import check_hook_breaker, record_run_outcome
 
-                agent_config = load_agent_config(agent_id, self.config.manifest_dir)
+                if check_hook_breaker(agent_id, tenant_id=self.config.tenant_id):
+                    logger.warning(
+                        "Hook requeued: circuit breaker open for %s (%s:%s)",
+                        agent_id,
+                        bare_stream,
+                        event_type,
+                    )
+                    busy_agents.append(agent_id)
+                    return
+
+                agent_config = load_agent_config(
+                    agent_id, self.config.manifest_dir, trigger_type=TriggerType.HOOK
+                )
 
                 # Warmup is handled centrally by runner.execute()
                 message = trigger["message"]
@@ -592,7 +1082,17 @@ class EventHooks:
                 if agent_config:
                     await deliver(agent_config, run)
 
-                if run.status.value in ("failed", "timeout"):
+                failed_flag = run.status.value in ("failed", "timeout")
+                record_run_outcome(
+                    agent_id,
+                    agent_id=agent_id,
+                    ok=not failed_flag,
+                    error=getattr(run, "error_message", None) if failed_flag else None,
+                    run_id=getattr(run, "id", None),
+                    cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
+                )
+
+                if failed_flag:
                     failed_agents.append(agent_id)
                 elif (
                     run.status.value == "completed"
@@ -620,6 +1120,12 @@ class EventHooks:
             except Exception as e:
                 logger.error("Hook execution failed for %s: %s", agent_id, e)
                 failed_agents.append(agent_id)
+                try:
+                    from robothor.engine.fleet_breakers import record_run_outcome
+
+                    record_run_outcome(agent_id, agent_id=agent_id, ok=False, error=str(e))
+                except Exception:  # noqa: BLE001 - best-effort breaker tracking
+                    logger.debug("Hook breaker failure recording failed", exc_info=True)
             finally:
                 await release(agent_id)
 
@@ -644,7 +1150,7 @@ class EventHooks:
         """Re-add a busy agent's event after a pause, without holding the consumer loop."""
         await asyncio.sleep(delay)
         try:
-            await redis_client.xadd(stream, data)
+            await redis_client.xadd(stream, data, maxlen=RETRY_STREAM_MAXLEN, approximate=True)
         except Exception as e:
             logger.warning("Failed to re-queue busy event: %s", e)
 
@@ -665,9 +1171,21 @@ class EventHooks:
 
         try:
             from robothor.engine.config import load_agent_config
+            from robothor.engine.fleet_breakers import (
+                check_hook_breaker,
+                record_run_outcome,
+                release_breaker_probe,
+            )
 
-            agent_config = load_agent_config(agent_id, self.config.manifest_dir)
+            if check_hook_breaker(agent_id, tenant_id=self.config.tenant_id):
+                logger.warning("Downstream hook skipped: circuit breaker open for %s", agent_id)
+                return
+
+            agent_config = load_agent_config(
+                agent_id, self.config.manifest_dir, trigger_type=TriggerType.HOOK
+            )
             if not agent_config:
+                release_breaker_probe(agent_id)
                 logger.warning("Downstream agent config not found: %s", agent_id)
                 return
 
@@ -687,6 +1205,16 @@ class EventHooks:
 
             await deliver(agent_config, run)
 
+            failed_flag = run.status.value in ("failed", "timeout")
+            record_run_outcome(
+                agent_id,
+                agent_id=agent_id,
+                ok=not failed_flag,
+                error=getattr(run, "error_message", None) if failed_flag else None,
+                run_id=getattr(run, "id", None),
+                cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
+            )
+
             logger.info(
                 "Downstream complete: %s status=%s",
                 agent_id,
@@ -694,6 +1222,12 @@ class EventHooks:
             )
         except Exception as e:
             logger.error("Downstream execution failed for %s: %s", agent_id, e)
+            try:
+                from robothor.engine.fleet_breakers import record_run_outcome
+
+                record_run_outcome(agent_id, agent_id=agent_id, ok=False, error=str(e))
+            except Exception:  # noqa: BLE001 - best-effort breaker tracking
+                logger.debug("Downstream breaker failure recording failed", exc_info=True)
         finally:
             await release(agent_id)
 
@@ -706,55 +1240,85 @@ class EventHooks:
         redis_client: Any,
         prefixed_stream: str,
     ) -> None:
-        """Execute a workflow triggered by an event (fire-and-forget).
+        """Hand an event to the workflow's backlog, which runs it in turn.
 
         The event is the run's ``event`` context, so steps can template its
-        fields. A run skipped because the workflow was already running is
-        re-added for that workflow when its trigger sets ``requeue_if_busy``;
-        a run deferred by the tool-call rate limit is re-added always.
+        fields. A workflow that is neither ``concurrent`` nor
+        ``requeue_if_busy`` on this trigger keeps its old contract: an event
+        that arrives while a run of it is in flight is dropped. Every other
+        event waits in the backlog, in arrival order, for as long as the
+        workflow is busy or the tool-call rate limit is full.
         """
         workflow_id = wf.id
-        try:
-            run = await self.workflow_engine.execute(
-                workflow_id=workflow_id,
-                trigger_type="hook",
-                trigger_detail=f"{stream}:{event_type}",
-                initial_context={"event": _workflow_event(stream, envelope)},
-                user_id=f"service:workflow:{workflow_id}",
-                user_role="service",
-                requeue_on_rate_limit=True,
+        from robothor.engine.fleet_breakers import is_workflow_breaker_blocked
+
+        if is_workflow_breaker_blocked(f"workflow:{workflow_id}"):
+            logger.warning(
+                "Hook workflow skipped: circuit breaker open for workflow:%s (%s:%s)",
+                workflow_id,
+                stream,
+                event_type,
             )
+            await self._dead_letter(
+                redis_client,
+                self._source_key.get(prefixed_stream, prefixed_stream),
+                {**envelope, RETRY_WORKFLOWS_FIELD: workflow_id},
+                event_type,
+            )
+            return
+        if (
+            not wf.concurrent
+            and not _requeues_when_busy(wf, stream, event_type)
+            and is_running(f"workflow:{workflow_id}")
+        ):
+            logger.info("Workflow %s already running, skipping duplicate", workflow_id)
+            return
+        logger.info("Hook triggering workflow: %s via %s:%s", workflow_id, stream, event_type)
+        try:
+            accepted = await self.backlog.enqueue(redis_client, wf, stream, event_type, envelope)
         except Exception as e:
+            # Redis refused the write: run it now, as before the backlog, so
+            # the event is not left to the restart replay alone.
             logger.error(
-                "Workflow %s failed (hook %s:%s): %s",
+                "Could not queue workflow %s for %s:%s, running it directly: %s",
                 workflow_id,
                 stream,
                 event_type,
                 e,
             )
+            get_task_registry().spawn(
+                self.backlog.run_now(wf, stream, event_type, envelope),
+                name=f"hook-workflow:{workflow_id}:{stream}:{event_type}",
+            )
             return
+        if not accepted:
+            logger.error(
+                "Workflow %s backlog is full: %s:%s goes to the dead-letter stream",
+                workflow_id,
+                stream,
+                event_type,
+            )
+            await self._dead_letter(
+                redis_client,
+                self._source_key.get(prefixed_stream, prefixed_stream),
+                {**envelope, RETRY_WORKFLOWS_FIELD: workflow_id},
+                event_type,
+            )
 
-        # A busy workflow is requeued when its trigger asks for it; a run the
-        # tool-call rate limit deferred always is, so a burst slows down
-        # instead of losing events. Both spend the same busy-requeue budget.
-        if run.status != RunStatus.SKIPPED:
+    async def resume_workflow_backlog(self, redis_client: Any) -> None:
+        """Pick up the backlog a previous engine left, for every loaded hook workflow."""
+        if not self.workflow_engine:
             return
-        if not run.rate_limited and not _requeues_when_busy(wf, stream, event_type):
-            return
-        busy_count = int(envelope.get("_busy_requeue_count", "0"))
-        busy_data = {k: v for k, v in envelope.items() if k != RETRY_AGENTS_FIELD}
-        busy_data[RETRY_WORKFLOWS_FIELD] = workflow_id
-        if busy_count < MAX_BUSY_REQUEUES:
-            reason = "rate limited" if run.rate_limited else "busy"
-            logger.info(
-                "Requeueing %s:%s — workflow %s %s", stream, event_type, workflow_id, reason
-            )
-            busy_data["_busy_requeue_count"] = str(busy_count + 1)
-            await self._delayed_requeue(
-                redis_client, prefixed_stream, busy_data, busy_requeue_delay(busy_count)
-            )
-        else:
-            await self._dead_letter(redis_client, prefixed_stream, busy_data, event_type)
+        ids = [
+            wf.id
+            for wf in self.workflow_engine.list_workflows()
+            if any(t.type == "hook" for t in wf.triggers)
+        ]
+        await self.backlog.resume(redis_client, ids)
+
+    async def stop_workflow_backlog(self) -> None:
+        """Stop the backlog's drainers; what has not run stays in Redis."""
+        await self.backlog.stop()
 
     async def _idle(self) -> None:
         """Idle loop when Redis is not available."""

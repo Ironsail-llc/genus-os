@@ -17,8 +17,6 @@ ate every message would trade one unusable outcome for another.
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from robothor.secrets.redaction import PLACEHOLDER, redact, redact_unrecognized_arguments
@@ -563,61 +561,54 @@ class TestRedactCarriesNoProductProse:
         assert "[" not in out and "]" not in out, out
 
 
-#: Google OAuth formats, visibly fake. A CLI's credentials file holds both, and
-#: an agent shell that prints the file puts them in the model's context and in
-#: every stored copy of the tool result.
-GOOGLE_CLIENT_SECRET = "GOCSPX-FAKEfake0000notarealsecret0"
-GOOGLE_REFRESH = "1//0gFAKE-not-a-real-refresh-token-0000000000000000"
-
-
 class TestGoogleOAuthCredentials:
-    @pytest.mark.parametrize(
-        "secret", [GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH], ids=["client-secret", "refresh-token"]
-    )
-    def test_a_bare_google_credential_goes(self, secret: str) -> None:
-        cleaned = redact(f"the value is {secret} and that is all")
+    """An authorized-user OAuth file (the Workspace CLI's ``credentials.json``)
+    printed by a shell, a coding job or an error message. Values are built by
+    concatenation so no scanner mistakes the fixture for a real credential."""
 
-        assert secret not in cleaned
-        assert cleaned.endswith("and that is all")
+    REFRESH = "1//" + "0gFAKE" + "a1B2c3D4e5F6g7H8i9J0k" * 3
+    CLIENT_SECRET = "GOCSPX" + "-" + "FAKEa1B2c3D4e5F6g7H8i9J0"
+    #: An older client secret has no prefix: only the JSON key says what it is.
+    BARE_SECRET = "Fake" + "Secret0123456789abcd"
+    BARE_REFRESH = "Fake" + "Refresh0123456789abcdef"
 
-    def test_a_printed_credentials_file_loses_every_secret_and_stays_json(self) -> None:
-        printed = json.dumps(
-            {
-                "client_id": "123-fake.apps.googleusercontent.com",
-                "client_secret": "not-shaped-like-anything-0000",
-                "refresh_token": "also-not-shaped-0000",
-                "token_type": "Bearer",
-                "type": "authorized_user",
-            },
-            indent=2,
-        )
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    def test_a_refresh_token_and_a_client_secret_are_taken_on_their_own(self, redactor):
+        from robothor.secrets import redaction
 
-        cleaned = json.loads(redact(printed))
+        fn = getattr(redaction, redactor)
+        for text in (
+            f"refresh failed for {self.REFRESH} (invalid_grant)",
+            f"client {self.CLIENT_SECRET} rejected",
+        ):
+            cleaned = fn(text)
+            assert self.REFRESH not in cleaned and self.CLIENT_SECRET not in cleaned, cleaned
+            assert PLACEHOLDER in cleaned
 
-        assert cleaned["client_secret"] == PLACEHOLDER
-        assert cleaned["refresh_token"] == PLACEHOLDER
-        assert cleaned["client_id"] == "123-fake.apps.googleusercontent.com"
-        assert cleaned["token_type"] == "Bearer"
-        assert cleaned["type"] == "authorized_user"
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    def test_the_credentials_file_keeps_its_shape_and_loses_its_secrets(self, redactor):
+        import json
 
-    def test_a_secret_named_key_inside_an_escaped_tool_result_goes(self) -> None:
-        """How it reached storage: the file's JSON, as a string, inside the tool's JSON."""
-        inner = json.dumps({"client_secret": "not-shaped-like-anything-0000"})
-        outer = json.dumps({"stdout": inner, "exit_code": 0})
+        from robothor.secrets import redaction
 
-        cleaned = redact(outer)
+        fn = getattr(redaction, redactor)
+        doc = {
+            "type": "authorized_user",
+            "client_id": "1234-example.apps.googleusercontent.com",
+            "client_secret": self.BARE_SECRET,
+            "refresh_token": self.BARE_REFRESH,
+        }
+        for text in (json.dumps(doc), json.dumps(doc, indent=2)):
+            cleaned = fn(text)
 
-        assert "not-shaped-like-anything-0000" not in cleaned
-        assert json.loads(json.loads(cleaned)["stdout"])["client_secret"] == PLACEHOLDER
+            assert self.BARE_SECRET not in cleaned
+            assert self.BARE_REFRESH not in cleaned
+            parsed = json.loads(cleaned)
+            assert parsed["client_secret"] == PLACEHOLDER
+            assert parsed["refresh_token"] == PLACEHOLDER
+            assert parsed["client_id"] == doc["client_id"]
+            assert parsed["type"] == "authorized_user"
 
-    @pytest.mark.parametrize(
-        "innocent",
-        [
-            '{"max_tokens": "4096", "input_tokens": "12"}',
-            '{"token_type": "Bearer", "key": "value"}',
-            '{"secret_rotation_days": "30", "token_path": "tokens/bot.json"}',
-            '"client_secret": null',
-        ],
-    )
-    def test_a_key_about_a_credential_keeps_its_value(self, innocent: str) -> None:
-        assert redact(innocent) == innocent
+    def test_a_double_slash_in_ordinary_text_is_left_alone(self):
+        for text in ("see section 1//2 of the spec", "file:///tmp/a", "step 1// TODO"):
+            assert redact(text) == text

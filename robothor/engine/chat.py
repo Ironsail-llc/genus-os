@@ -39,14 +39,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
-
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from starlette.responses import StreamingResponse
+from starlette.responses import StreamingResponse  # noqa: TC002 - FastAPI reads route annotations
 
 from robothor.constants import DEFAULT_TENANT
+from robothor.engine import chat_rooms
 from robothor.engine.chat_attachments import AttachmentRefusal, prepare_turn
 from robothor.engine.chat_delivery import deliver_interruption, deliver_plan_interruption
 from robothor.engine.chat_delivery import final_result as delivery_result
@@ -68,26 +66,34 @@ from robothor.engine.chat_plan_claim import (
 )
 from robothor.engine.chat_plan_helpers import _extract_plan_text, _plan_is_expired, _plan_to_dict
 from robothor.engine.chat_result import result_text
+from robothor.engine.chat_service_session import service_session_key
 from robothor.engine.chat_session_cache import SessionCache
+from robothor.engine.chat_sse import sse_response
 from robothor.engine.chat_store import (
     clear_plan_state_async as clear_plan_state_async,
 )
 from robothor.engine.chat_store import (
     clear_session_async,
-    load_all_sessions,
     load_session,
     save_exchange_async,
     save_message_async,
     save_plan_state_async,
 )
+
+# Re-exported on purpose: chat_restore calls it through this module, so tests
+# that patch ``chat.load_all_sessions`` reach the startup restore.
+from robothor.engine.chat_store import load_all_sessions as load_all_sessions
+from robothor.engine.early_done import EarlyRelease, chat_done_event
 from robothor.engine.feature_flags import per_user_sessions_mode
 from robothor.engine.live_inbox import LiveInbox, history_text
 from robothor.engine.models import DeepRunState, PlanState, RunStatus, TriggerType
 from robothor.engine.runtime.chat_control import start, stop
 from robothor.engine.sanitize import sanitize_log
+from robothor.rooms.keys import parse_room_key
 
 if TYPE_CHECKING:
     from robothor.engine.config import EngineConfig
+    from robothor.engine.models import AgentRun
     from robothor.engine.runner import AgentRunner
     from robothor.identity import IdentityContext
 
@@ -107,16 +113,14 @@ def _require_chat_auth(request: Request) -> None:
     """Route-level auth so the router is safe even when mounted standalone."""
 
     from robothor.auth.deps import AuthContext
-    from robothor.engine.auth import authenticate_http_request
+    from robothor.engine import auth as engine_auth
 
     if isinstance(getattr(request.state, "auth", None), AuthContext):
         return
     if _config is None:
         raise HTTPException(status_code=503, detail="Chat not initialized")
-    context = authenticate_http_request(request, tenant_id=_config.tenant_id)
-    if context is None:
-        raise HTTPException(status_code=401, detail="authentication required")
-    request.state.auth = context
+    context = engine_auth.authenticate_http_request(request, tenant_id=_config.tenant_id)
+    request.state.auth = engine_auth.require_standing(context)  # sync: runs in the threadpool
 
 
 def _auth_context(request: Request) -> Any:
@@ -159,9 +163,9 @@ def _effective_session_key(auth: Any, requested_key: str) -> str:
     same-tenant caller with no ownership check. This is the fix, gated by
     ``ROBOTHOR_PER_USER_SESSIONS`` (see ``feature_flags.per_user_sessions_mode``):
 
-    - Service-typ tokens (ops tooling, the Telegram bridge writing into
-      main's session) always keep ``requested_key`` verbatim, in every flag
-      mode — there is no human on the other end to isolate.
+    - Service-typ tokens (ops tooling, probes, benchmark turns) keep a
+      ``requested_key`` verbatim, in every flag mode. One that sends NO key
+      gets its own (``chat_service_session``), never the main session.
     - The tenant owner always keeps ``requested_key`` verbatim, in every
       flag mode — the operator's webchat<->Telegram shared-session
       continuity (``telegram.py``'s ``main_session_key``) and existing
@@ -178,15 +182,15 @@ def _effective_session_key(auth: Any, requested_key: str) -> str:
     - ``off`` always returns ``requested_key`` unchanged. It is the escape
       hatch, not the default: ``enforce`` is what a fresh instance runs.
 
-    An EMPTY ``requested_key`` is the main session key. The Helm stopped
-    sending one at all (there is nothing a browser could say here that the
-    server does not already know better), and every rule below then applies to
-    that key exactly as it would to one that arrived over the wire — so
-    omitting the field is no more a way to choose a session than forging it is.
+    For a human, an EMPTY ``requested_key`` is the main session key. The Helm
+    stopped sending one (the server knows better than a browser), and every
+    rule below applies to that key as to one that arrived over the wire.
     """
-    requested_key = requested_key or get_main_session_key()
     if getattr(auth, "is_service", False):
-        return requested_key
+        return requested_key or service_session_key(get_main_session_key(), auth.user_id)
+    if parse_room_key(requested_key) is not None:  # rooms are authorised by chat_rooms.resolve
+        raise HTTPException(status_code=404, detail="room_not_found")
+    requested_key = requested_key or get_main_session_key()
 
     mode = per_user_sessions_mode()
     if mode == "off":
@@ -210,6 +214,9 @@ def _effective_session_key(auth: Any, requested_key: str) -> str:
 
     return derived
 
+
+#: Which session (and room) a request reaches: ``chat_rooms.resolve``.
+_target = chat_rooms.resolve
 
 router = APIRouter(prefix="/chat", dependencies=[Depends(_require_chat_auth)])
 
@@ -314,57 +321,25 @@ def get_main_session_key() -> str:
 
 
 def _restore_sessions(config: EngineConfig) -> None:
-    """Restore webchat sessions from PostgreSQL at startup."""
-    try:
-        sessions = load_all_sessions(
-            limit_per_session=MAX_HISTORY,
-            tenant_id=config.tenant_id,
-        )
-        restored = 0
-        for key, data in sessions.items():
-            session = _get_session(key)
-            history = data.get("history", [])
-            if history:
-                session.history = history
-            model = data.get("model_override")
-            if model:
-                session.model_override = model
-            # Hydrate pending plan if present and not expired
-            plan_data = data.get("plan_state")
-            if plan_data and isinstance(plan_data, dict):
-                plan = PlanState(
-                    plan_id=plan_data.get("plan_id", ""),
-                    plan_text=plan_data.get("plan_text", ""),
-                    original_message=plan_data.get("original_message", ""),
-                    status=plan_data.get("status", "pending"),
-                    created_at=plan_data.get("created_at", ""),
-                    exploration_run_id=plan_data.get("exploration_run_id", ""),
-                    approval_request_id=plan_data.get("approval_request_id", ""),
-                    rejection_feedback=plan_data.get("rejection_feedback", ""),
-                    plan_hash=plan_data.get("plan_hash", ""),
-                    task_context=plan_data.get("task_context", {}),
-                    creator_sender_info=plan_data.get("creator_sender_info"),
-                    deep_plan=plan_data.get("deep_plan", False),
-                    revision_count=plan_data.get("revision_count", 0),
-                    revision_history=plan_data.get("revision_history", []),
-                    execution_run_id=plan_data.get("execution_run_id", ""),
-                )
-                if plan.status == "pending" and not _plan_is_expired(plan):
-                    session.active_plan = plan
-                    logger.info("Restored pending plan %s for session %s", plan.plan_id, key)
-            restored += 1
-        if restored:
-            logger.info("Restored %d chat sessions from DB", restored)
-    except Exception as e:
-        logger.warning("Failed to load persisted webchat sessions: %s", e)
+    """Restore webchat sessions from PostgreSQL at startup (``chat_restore``)."""
+    from robothor.engine.chat_restore import apply_restored_sessions, load_persisted_sessions
+
+    sessions = load_persisted_sessions(config)
+    if sessions is not None:
+        apply_restored_sessions(sessions)
 
 
-def init_chat(runner: AgentRunner, config: EngineConfig) -> None:
-    """Initialize module with shared runner and config. Called once from daemon."""
+def init_chat(runner: AgentRunner, config: EngineConfig, restore: bool = True) -> None:
+    """Initialize module with shared runner and config. Called once from daemon.
+
+    ``restore=False`` leaves the session restore to the caller: the daemon
+    reads and applies them through ``chat_restore`` before any channel starts.
+    """
     global _runner, _config
     _runner = runner
     _config = config
-    _restore_sessions(config)
+    if restore:
+        _restore_sessions(config)
     logger.info("Chat endpoints initialized")
 
 
@@ -374,16 +349,18 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
     if _runner is None or _config is None:
         return JSONResponse({"error": "Chat not initialized"}, status_code=503)
     auth = _auth_context(request)
-    identity = _resolve_webchat_identity(auth)
+    identity = await asyncio.to_thread(_resolve_webchat_identity, auth)
 
     body = await request.json()
-    session_key: str = body.get("session_key", "")
+    received_at = datetime.now(UTC)  # the user row's stored time (chat_store.save_exchange)
     message: str = body.get("message", "")
 
     if not message and not body.get("attachments"):
         return JSONResponse({"error": "message required"}, status_code=400)
 
-    session_key = _effective_session_key(auth, session_key)
+    if isinstance(target := await _target(auth, body, "post"), JSONResponse):
+        return target
+    session_key, name = target.key, chat_rooms.display_name(identity)
     session = _get_session(session_key)
     try:  # files ride with the turn: kept in the inbox, named in the note
         attached = await prepare_turn(
@@ -399,10 +376,13 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
     pending: list[str] = []
 
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    if target.room is not None:  # first, so the browser can check where it is
+        queue.put_nowait({"event": "room", "data": target.echo({})})
 
     async def run_agent() -> None:
         """Execute agent in background, push events to queue."""
         try:
+            await chat_rooms.refresh(target, session)
             last_sent_len = 0
 
             async def on_interim(text: str) -> None:
@@ -431,48 +411,62 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
             if len(parts) >= 2:
                 agent_id = parts[1]
 
+            async def send_done(run: AgentRun) -> dict[str, Any]:
+                pending.extend(seal_live_inbox(session, inbox))  # nothing joins a finished run
+                delivered = await delivery_result(run, auth)
+                await queue.put(chat_done_event(run, delivered))
+                return delivered
+
+            early = EarlyRelease(send_done)
             run = await _runner.execute(
                 agent_id=agent_id,
-                message=message,
+                message=target.speaker(name, message),
                 trigger_type=TriggerType.WEBCHAT,
                 trigger_detail=f"webchat:{session_key}",
                 on_content=on_content,
                 on_tool=on_tool,
                 on_status=on_status,
                 model_override=session.model_override,
-                conversation_history=list(session.history),
+                conversation_history=target.for_model(session.history),
                 tenant_id=auth.tenant_id,
                 user_id=auth.user_id,
                 user_role=auth.role,
                 identity=identity,
                 live_inbox=inbox,
                 user_images=attached.images or None,
+                on_complete=early.callback(),
+                typed_message=attached.typed,
             )
             pending.extend(seal_live_inbox(session, inbox))
 
-            delivered = await delivery_result(run, auth)
+            delivered = (
+                early.result if early.result is not None else await delivery_result(run, auth)
+            )
             final_text = delivered["text"]
             # Always record user message (plus what joined mid-run) in session history
             append_turn(
                 session,
                 user_message=history_text(message, inbox.taken),
                 assistant_text=final_text or None,
-                user_extras=attached.extras,
+                user_extras=target.author(auth, name, attached.extras),
             )
 
-            # Persist to DB (fire-and-forget)
+            # Persist to DB: fire-and-forget, except a room's turn holds its lock until saved
             if final_text and _config:
-                asyncio.create_task(
-                    save_exchange_async(
-                        session_key,
-                        history_text(message, inbox.taken),
-                        final_text,
-                        channel="webchat",
-                        model_override=session.model_override,
-                        tenant_id=auth.tenant_id,
-                        user_extras=attached.extras,
-                    )
+                saving = save_exchange_async(
+                    session_key,
+                    history_text(message, inbox.taken),
+                    final_text,
+                    channel="webchat",
+                    model_override=session.model_override,
+                    tenant_id=auth.tenant_id,
+                    user_extras=target.author(auth, name, attached.extras),
+                    user_at=received_at,
                 )
+                if target.room is None:
+                    early.spawn(saving, name=f"chat-save:{session_key}")
+                else:
+                    await chat_rooms.saved(target, saving)
 
             # Ingest conversation to memory (fire-and-forget)
             if len(session.history) >= 4 and _config:
@@ -493,22 +487,8 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                     name=f"conv-ingest:{session_key}",
                 )
 
-            # Signal completion with metadata
-            await queue.put(
-                {
-                    "event": "done",
-                    "data": {
-                        **delivered,
-                        "status": run.status.value,
-                        "model": run.model_used,
-                        "input_tokens": run.input_tokens,
-                        "output_tokens": run.output_tokens,
-                        "duration_ms": run.duration_ms,
-                        "total_cost_usd": round(run.total_cost_usd, 4),
-                        "run_id": run.id,
-                    },
-                }
-            )
+            if not early.released:  # signal completion with metadata
+                await queue.put(chat_done_event(run, delivered))
         except asyncio.CancelledError:
             turn = history_text(message, inbox.taken)
             if await deliver_interruption(queue, session, auth, session_key, turn, aborted=True):
@@ -536,57 +516,34 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
             if session.active_task is asyncio.current_task():
                 session.active_task = None
 
-    # Start agent as background task
-    task = start(session, run_agent, auth, session_key, body.get("request_id"))
+    # Start agent as background task (one at a time in a room)
+    task = await chat_rooms.start_turn(
+        target,
+        name,
+        lambda: start(
+            session, run_agent, auth, session_key, body.get("request_id"), steerable=True
+        ),
+    )
+    if isinstance(task, JSONResponse):
+        return task
     register_live_inbox(session, auth, inbox)  # before any await: see chat_live.py
 
-    async def sse_generator() -> AsyncGenerator[str, None]:
-        """Yield SSE events from the queue, with keepalive comments."""
-        import json
-
-        try:
-            while True:
-                try:
-                    item = await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_INTERVAL)
-                except TimeoutError:
-                    yield ": keepalive\n\n"
-                    continue
-                if item is None:
-                    break
-                event = item["event"]
-                data = json.dumps(item["data"])
-                yield f"event: {event}\ndata: {data}\n\n"
-        except asyncio.CancelledError:
-            # Client disconnected
-            task.cancel()
-        finally:
-            if not task.done():
-                task.cancel()
-
-    return StreamingResponse(
-        sse_generator(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
-    )
+    return sse_response(queue, task, SSE_KEEPALIVE_INTERVAL)
 
 
 @router.get("/history")
-async def chat_history(request: Request, session_key: str = "", limit: int = 50) -> JSONResponse:
-    """Return conversation history for a session."""
+async def chat_history(request: Request, limit: int = 50) -> JSONResponse:
+    """Return conversation history for a session (a page of it: chat_history_page.py)."""
     auth = _auth_context(request)
-    session_key = _effective_session_key(auth, session_key)
+    if isinstance(target := await _target(auth, request.query_params), JSONResponse):
+        return target
+    session_key = target.key
     session = _get_session(session_key)
-    messages = session.history[-limit:] if limit > 0 else session.history
+    from robothor.engine.chat_history_page import history_response
 
-    from robothor.engine.runtime.chat_control import recovery_scope
-
+    body = await history_response(session.history, session_key, limit, request.query_params, auth)
     return JSONResponse(
-        {
-            "sessionKey": session_key,
-            "messages": messages,
-            "recoveryScope": recovery_scope(auth, session_key),
-        },
-        headers={"Cache-Control": "no-store"},
+        chat_rooms.history_body(target, body), headers={"Cache-Control": "no-store"}
     )
 
 
@@ -595,14 +552,15 @@ async def chat_inject(request: Request) -> JSONResponse:
     """Add a system message to the session history."""
     auth = _auth_context(request)
     body = await request.json()
-    session_key: str = body.get("session_key", "")
     message: str = body.get("message", "")
     label: str = body.get("label", "")
 
     if not message:
         return JSONResponse({"error": "message required"}, status_code=400)
-
-    session_key = _effective_session_key(auth, session_key)
+    # In a room a system row steers everyone's turns: for those who manage it.
+    if isinstance(target := await _target(auth, body, "edit_definition"), JSONResponse):
+        return target
+    session_key = target.key
     session = _get_session(session_key)
     # Operator-supplied text, so it gets the same pass `append_turn` gives a
     # user turn: this row is persisted and replayed for the life of the session.
@@ -632,13 +590,15 @@ async def chat_inject(request: Request) -> JSONResponse:
 
 @router.get("/outcome")
 async def chat_outcome(
-    request: Request, background_tasks: BackgroundTasks, request_id: str, session_key: str = ""
+    request: Request, background_tasks: BackgroundTasks, request_id: str
 ) -> JSONResponse:
     """Read only the authenticated caller's original request record."""
     from robothor.engine.chat_recovery import read_outcome
 
     auth = _auth_context(request)
-    key = _effective_session_key(auth, session_key)
+    if isinstance(target := await _target(auth, request.query_params), JSONResponse):
+        return target
+    key = target.key
     result = await asyncio.to_thread(read_outcome, auth, key, request_id)
     from robothor.engine.chat_plan_recovery import attach_plan
     from robothor.engine.runtime.chat_control import request_key
@@ -648,23 +608,24 @@ async def chat_outcome(
         from robothor.engine.calendar_reconciliation import reconcile_outcome
 
         background_tasks.add_task(reconcile_outcome, auth, key, request_id)
-    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    return JSONResponse(target.echo(result), headers={"Cache-Control": "no-store"})
 
 
 @router.post("/abort")
 async def chat_abort(request: Request) -> JSONResponse:
-    """Cancel the running response for a session."""
+    """Cancel the running response for a session, or a room's own run."""
     body = await request.json()
-    session_key: str = body.get("session_key", "")
-
     auth = _auth_context(request)
-    session_key = _effective_session_key(auth, session_key)
-    session = _get_session(session_key)
+    if isinstance(target := await _target(auth, body, "post"), JSONResponse):
+        return target
+    if (stopped := await chat_rooms.stop_room_run(auth, target)) is not None:
+        return stopped
+    session = _get_session(target.key)
     stopped_request = session.active_request_id
-    result = await stop(session, auth, session_key, body.get("request_id"))
+    result = await stop(session, auth, target.key, body.get("request_id"))
     if result.get("aborted"):  # only a run that was actually cancelled
         drop_live_inbox(session, stopped_request)
-    return JSONResponse(result)
+    return JSONResponse(target.echo(result))
 
 
 @router.post("/clear")
@@ -672,9 +633,10 @@ async def chat_clear(request: Request) -> JSONResponse:
     """Reset session history."""
     auth = _auth_context(request)
     body = await request.json()
-    session_key: str = body.get("session_key", "")
-
-    session_key = _effective_session_key(auth, session_key)
+    # In a room this wipes everyone's history: for those who manage it.
+    if isinstance(target := await _target(auth, body, "edit_definition"), JSONResponse):
+        return target
+    session_key = target.key
     session = _get_session(session_key)
 
     # Cancel any active task first
@@ -704,12 +666,13 @@ async def chat_clear(request: Request) -> JSONResponse:
 @router.get("/export")
 async def chat_export(request: Request) -> JSONResponse:
     """Export session as markdown or JSON."""
-    session_key = request.query_params.get("session_key", "")
     format_ = request.query_params.get("format", "markdown")
 
     auth = _auth_context(request)
-    session_key = _effective_session_key(auth, session_key)
-    session = _get_session(session_key)
+    if isinstance(target := await _target(auth, request.query_params), JSONResponse):
+        return target
+    session_key = target.label  # a room's export names the room, never its key
+    session = _get_session(target.key)
 
     if format_ == "json":
         return JSONResponse(
@@ -738,10 +701,9 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
             {"error": "Chat not initialized", "request_admitted": False}, status_code=503
         )
     auth = _auth_context(request)
-    identity = _resolve_webchat_identity(auth)
+    identity = await asyncio.to_thread(_resolve_webchat_identity, auth)
 
     body = await request.json()
-    session_key: str = body.get("session_key", "")
     message: str = body.get("message", "")
     deep_plan: bool = body.get("deep_plan", False)
 
@@ -750,7 +712,9 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
             {"error": "message required", "request_admitted": False}, status_code=400
         )
 
-    session_key = _effective_session_key(auth, session_key)
+    if isinstance(target := await _target(auth, body, "post"), JSONResponse):
+        return target
+    session_key = target.key
     session = _get_session(session_key)
 
     # Expire stale plan if any
@@ -878,34 +842,15 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
             if session.active_task is asyncio.current_task():
                 session.active_task = None
 
-    task = start(session, run_plan_agent, auth, session_key, body.get("request_id"))
-
-    async def sse_generator() -> AsyncGenerator[str, None]:
-        import json as _json
-
-        try:
-            while True:
-                try:
-                    item = await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_INTERVAL)
-                except TimeoutError:
-                    yield ": keepalive\n\n"
-                    continue
-                if item is None:
-                    break
-                event = item["event"]
-                data = _json.dumps(item["data"])
-                yield f"event: {event}\ndata: {data}\n\n"
-        except asyncio.CancelledError:
-            task.cancel()
-        finally:
-            if not task.done():
-                task.cancel()
-
-    return StreamingResponse(
-        sse_generator(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    task = await chat_rooms.start_turn(
+        target,
+        chat_rooms.display_name(identity),
+        lambda: start(session, run_plan_agent, auth, session_key, body.get("request_id")),
     )
+    if isinstance(task, JSONResponse):
+        return task
+
+    return sse_response(queue, task, SSE_KEEPALIVE_INTERVAL)
 
 
 @router.post("/plan/approve", response_model=None)
@@ -914,20 +859,23 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
     if _runner is None or _config is None:
         return JSONResponse({"error": "Chat not initialized"}, status_code=503)
     auth = _auth_context(request)
-    identity = _resolve_webchat_identity(auth)
+    identity = await asyncio.to_thread(_resolve_webchat_identity, auth)
 
     body = await request.json()
-    session_key: str = body.get("session_key", "")
     plan_id: str = body.get("plan_id", "")
 
     if not plan_id:
         return JSONResponse({"error": "plan_id required"}, status_code=400)
 
-    session_key = _effective_session_key(auth, session_key)
+    if isinstance(target := await _target(auth, body, "post"), JSONResponse):
+        return target
+    session_key = target.key
     session = _get_session(session_key)
 
     if retry := await approval_retry(auth, session_key, body.get("request_id")):
         return retry
+    if busy := chat_rooms.busy(target):  # before the plan is claimed, not after
+        return busy
     if refusal := approval_refusal(session, plan_id):
         return await approval_retry(auth, session_key, body.get("request_id")) or refusal
 
@@ -1143,34 +1091,15 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
             if session.active_task is asyncio.current_task():
                 session.active_task = None
 
-    task = start(session, run_approved, auth, session_key, client_id)
-
-    async def sse_generator() -> AsyncGenerator[str, None]:
-        import json as _json
-
-        try:
-            while True:
-                try:
-                    item = await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_INTERVAL)
-                except TimeoutError:
-                    yield ": keepalive\n\n"
-                    continue
-                if item is None:
-                    break
-                event = item["event"]
-                data = _json.dumps(item["data"])
-                yield f"event: {event}\ndata: {data}\n\n"
-        except asyncio.CancelledError:
-            task.cancel()
-        finally:
-            if not task.done():
-                task.cancel()
-
-    return StreamingResponse(
-        sse_generator(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    task = await chat_rooms.start_turn(
+        target,
+        chat_rooms.display_name(identity),
+        lambda: start(session, run_approved, auth, session_key, client_id),
     )
+    if isinstance(task, JSONResponse):
+        return task
+
+    return sse_response(queue, task, SSE_KEEPALIVE_INTERVAL)
 
 
 @router.post("/plan/reject")
@@ -1178,14 +1107,15 @@ async def plan_reject(request: Request) -> JSONResponse:
     """Reject a pending plan, optionally with feedback."""
     auth = _auth_context(request)
     body = await request.json()
-    session_key: str = body.get("session_key", "")
     plan_id: str = body.get("plan_id", "")
     feedback: str = body.get("feedback", "")
 
     if not plan_id:
         return JSONResponse({"error": "plan_id required"}, status_code=400)
 
-    session_key = _effective_session_key(auth, session_key)
+    if isinstance(target := await _target(auth, body, "post"), JSONResponse):
+        return target
+    session_key = target.key
     session = _get_session(session_key)
 
     return await reject_plan(session, auth, session_key, plan_id, feedback)
@@ -1197,17 +1127,18 @@ async def plan_iterate(request: Request) -> StreamingResponse | JSONResponse:
     if _runner is None or _config is None:
         return JSONResponse({"error": "Chat not initialized"}, status_code=503)
     auth = _auth_context(request)
-    identity = _resolve_webchat_identity(auth)
+    identity = await asyncio.to_thread(_resolve_webchat_identity, auth)
 
     body = await request.json()
-    session_key: str = body.get("session_key", "")
     plan_id: str = body.get("plan_id", "")
     feedback: str = body.get("feedback", "")
 
     if not plan_id or not feedback:
         return JSONResponse({"error": "plan_id and feedback required"}, status_code=400)
 
-    session_key = _effective_session_key(auth, session_key)
+    if isinstance(target := await _target(auth, body, "post"), JSONResponse):
+        return target
+    session_key = target.key
     session = _get_session(session_key)
 
     if refusal := approval_refusal(session, plan_id):
@@ -1311,41 +1242,24 @@ async def plan_iterate(request: Request) -> StreamingResponse | JSONResponse:
             if session.active_task is asyncio.current_task():
                 session.active_task = None
 
-    task = start(session, run_iteration, auth, session_key, body.get("request_id"))
-
-    async def sse_generator() -> AsyncGenerator[str, None]:
-        import json as _json
-
-        try:
-            while True:
-                try:
-                    item = await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_INTERVAL)
-                except TimeoutError:
-                    yield ": keepalive\n\n"
-                    continue
-                if item is None:
-                    break
-                event = item["event"]
-                data = _json.dumps(item["data"])
-                yield f"event: {event}\ndata: {data}\n\n"
-        except asyncio.CancelledError:
-            task.cancel()
-        finally:
-            if not task.done():
-                task.cancel()
-
-    return StreamingResponse(
-        sse_generator(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    task = await chat_rooms.start_turn(
+        target,
+        chat_rooms.display_name(identity),
+        lambda: start(session, run_iteration, auth, session_key, body.get("request_id")),
     )
+    if isinstance(task, JSONResponse):
+        return task
+
+    return sse_response(queue, task, SSE_KEEPALIVE_INTERVAL)
 
 
 @router.get("/plan/status")
-async def plan_status(request: Request, session_key: str = "") -> JSONResponse:
+async def plan_status(request: Request) -> JSONResponse:
     """Check plan state for a session."""
     auth = _auth_context(request)
-    session_key = _effective_session_key(auth, session_key)
+    if isinstance(target := await _target(auth, request.query_params), JSONResponse):
+        return target
+    session_key = target.key
     session = _get_session(session_key)
 
     # Auto-expire stale plans
@@ -1366,39 +1280,23 @@ async def plan_status(request: Request, session_key: str = "") -> JSONResponse:
 # ─── Deep Mode Endpoints ─────────────────────────────────────────────
 
 
-def _deep_to_dict(deep: DeepRunState) -> dict[str, Any]:
-    """Serialize DeepRunState for JSON responses."""
-    return {
-        "deep_id": deep.deep_id,
-        "query": deep.query,
-        "status": deep.status,
-        "started_at": deep.started_at,
-        "completed_at": deep.completed_at,
-        "response": deep.response,
-        "execution_time_s": deep.execution_time_s,
-        "cost_usd": deep.cost_usd,
-        "context_chars": deep.context_chars,
-        "trajectory_file": deep.trajectory_file,
-        "error": deep.error,
-    }
-
-
 @router.post("/deep/start", response_model=None)
 async def deep_start(request: Request) -> StreamingResponse | JSONResponse:
     """Start deep reasoning: call RLM directly, return SSE stream with progress."""
     if _runner is None or _config is None:
         return JSONResponse({"error": "Chat not initialized"}, status_code=503)
     auth = _auth_context(request)
-    identity = _resolve_webchat_identity(auth)
+    identity = await asyncio.to_thread(_resolve_webchat_identity, auth)
 
     body = await request.json()
-    session_key: str = body.get("session_key", "")
     query: str = (body.get("query", "") or body.get("message", "")).strip()
 
     if not query:
         return JSONResponse({"error": "query required"}, status_code=400)
 
-    session_key = _effective_session_key(auth, session_key)
+    if isinstance(target := await _target(auth, body, "post"), JSONResponse):
+        return target
+    session_key = target.key
     session = _get_session(session_key)
 
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
@@ -1508,48 +1406,31 @@ async def deep_start(request: Request) -> StreamingResponse | JSONResponse:
                 session.active_task = None
             session.active_deep = None
 
-    task = start(session, run_deep, auth, session_key, body.get("request_id"))
-
-    async def sse_generator() -> AsyncGenerator[str, None]:
-        import json as _json
-
-        try:
-            while True:
-                try:
-                    item = await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_INTERVAL)
-                except TimeoutError:
-                    yield ": keepalive\n\n"
-                    continue
-                if item is None:
-                    break
-                event = item["event"]
-                data = _json.dumps(item["data"])
-                yield f"event: {event}\ndata: {data}\n\n"
-        except asyncio.CancelledError:
-            task.cancel()
-        finally:
-            if not task.done():
-                task.cancel()
-
-    return StreamingResponse(
-        sse_generator(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    task = await chat_rooms.start_turn(
+        target,
+        chat_rooms.display_name(identity),
+        lambda: start(session, run_deep, auth, session_key, body.get("request_id")),
     )
+    if isinstance(task, JSONResponse):
+        return task
+
+    return sse_response(queue, task, SSE_KEEPALIVE_INTERVAL)
 
 
 @router.get("/deep/status")
-async def deep_status(request: Request, session_key: str = "") -> JSONResponse:
+async def deep_status(request: Request) -> JSONResponse:
     """Check deep reasoning state for a session."""
     auth = _auth_context(request)
-    session_key = _effective_session_key(auth, session_key)
+    if isinstance(target := await _target(auth, request.query_params), JSONResponse):
+        return target
+    session_key = target.key
     session = _get_session(session_key)
 
     if session.active_deep:
         return JSONResponse(
             {
                 "active": True,
-                "deep": _deep_to_dict(session.active_deep),
+                "deep": session.active_deep.to_dict(),
             }
         )
     return JSONResponse({"active": False, "deep": None})

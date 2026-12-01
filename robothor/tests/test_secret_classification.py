@@ -66,6 +66,23 @@ def test_the_variables_that_open_the_vault_are_bootstrap_structurally(name):
 @pytest.mark.parametrize(
     "name",
     [
+        "GENUS_VAULT_KEY_FILE",
+        "ROBOTHOR_VAULT_KEY_FILE",
+        "GENUS_FINGERPRINT_SALT_FILE",
+        "ROBOTHOR_FINGERPRINT_SALT_FILE",
+    ],
+)
+def test_the_declared_key_and_salt_file_settings_are_bootstrap(name):
+    """Declared settings now carry the vault key file (and the fingerprint salt
+    beside it). A declaration must not undo the structural rule: the vault
+    cannot be asked where its own key is."""
+    assert is_bootstrap(name)
+    assert name in bootstrap_names()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
         "GITHUB_TOKEN",
         "GH_TOKEN",
         "OPENROUTER_API_KEY",
@@ -138,3 +155,13 @@ def test_non_secret_names_exclude_every_declared_secret():
             )
     assert "ROBOTHOR_DB_HOST" in safe
     assert "ROBOTHOR_WORKSPACE" in safe
+
+
+@pytest.mark.parametrize("name", ["AUTH_JWT_SIGNING_KEY", "AUTH_MFA_ENCRYPTION_KEY"])
+def test_the_exports_of_auth_rows_are_bootstrap_structurally(name):
+    """``auth/*`` vault rows hold the session signing key and its kin; they
+    export as ``AUTH_*``. Removing or rotating one from a tool or a dashboard
+    signs everybody out and strands every stored MFA secret, so the whole
+    family is bootstrap, by prefix, like ``ROBOTHOR_VAULT_*``."""
+    assert is_bootstrap(name)
+    assert name.startswith(BOOTSTRAP_PREFIXES)

@@ -73,7 +73,9 @@ def plugin_commands() -> dict[str, dict[str, Any]]:
     try:
         from robothor.plugins import load_plugins
 
-        loaded = load_plugins(reserved_names=builtin_command_names())
+        # Persisted grants only: every `genus` command (even --help) passes
+        # here, and must not dial the database or warn when it cannot.
+        loaded = load_plugins(reserved_names=builtin_command_names(), read_grants=False)
     except Exception as exc:  # noqa: BLE001 - a plugin must not break the CLI
         logger.warning("Plugin commands unavailable: %s", exc)
         return {}
@@ -111,6 +113,25 @@ def _register_plugin_commands(parser: argparse.ArgumentParser) -> dict[str, dict
                 subparsers.add_parser(verb, help=str(spec.get("help", "")))
         break
     return commands
+
+
+def cli_actor() -> str:
+    """``cli:<user>``, the actor a command records for the shell that ran it.
+
+    ``getpass.getuser()`` already consults ``LOGNAME``/``USER`` (and two more
+    variables) before the passwd database, and raises only when all of those
+    are missing, as in a container with no passwd entry for its uid. That must
+    not crash the command, so it falls back to the uid itself: still the
+    account that ran it, and still reconcilable against the box's own logs.
+    """
+    import getpass
+    import os
+
+    try:
+        user = getpass.getuser()
+    except Exception:  # noqa: BLE001 - no user name is not a reason to refuse
+        user = f"uid{os.getuid()}"
+    return f"cli:{user}"
 
 
 def _invoked_name() -> str:
@@ -652,6 +673,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--category", default=None, metavar="C", help="Run one category, e.g. database"
     )
     doctor_parser.add_argument(
+        "--agent",
+        default=None,
+        metavar="ID",
+        help="Per-agent checks (e.g. --category capabilities) report only this agent",
+    )
+    doctor_parser.add_argument(
         "--offline",
         action="store_true",
         help="Make no upstream call; the provider completion check is skipped",
@@ -671,6 +698,9 @@ def _build_parser() -> argparse.ArgumentParser:
     from robothor.cli.pursuit import add_parser as add_pursuit_parser
 
     add_pursuit_parser(subparsers)
+    from robothor.cli.effects import add_parser as add_effects_parser
+
+    add_effects_parser(subparsers)
 
     # goal — long-running session goal (operator objective).
     # Backed by a crm_task with the session_goal tag; see migration 065.
@@ -1138,6 +1168,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     user_add.add_argument("--telegram-id", default=None, help="Telegram user id")
     user_add.add_argument("--email", default=None, help="Email address")
+    user_add.add_argument(
+        "--sso",
+        action="store_true",
+        help="Create the account for SSO sign-in: active, with no password, ready for "
+        "`auth grant-binding` (the same shape as the Helm's SSO invite)",
+    )
     user_add_person = user_add.add_mutually_exclusive_group()
     user_add_person.add_argument(
         "--person-id", default=None, help="Link to an existing crm_people row"
@@ -1226,7 +1262,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # tenant — multi-tenant administration
-    tenant_parser = subparsers.add_parser("tenant", help="Create, list, and inspect tenants")
+    tenant_parser = subparsers.add_parser(
+        "tenant",
+        help="Create, list, and inspect tenants; claim SSO domains; move accounts and workloads",
+    )
     tenant_sub = tenant_parser.add_subparsers(dest="tenant_command")
     tenant_create = tenant_sub.add_parser("create", help="Create a new tenant")
     tenant_create.add_argument("id", help="Tenant ID (e.g. acme)")
@@ -1240,6 +1279,67 @@ def _build_parser() -> argparse.ArgumentParser:
         "status", help="Show tenant details, memory stats, and recent run counts"
     )
     tenant_status.add_argument("tenant_id", help="Tenant ID")
+    tenant_domains = tenant_sub.add_parser(
+        "set-domains",
+        help="Set the email domains whose new SSO users are provisioned into this tenant",
+    )
+    tenant_domains.add_argument("tenant_id", help="Tenant ID")
+    tenant_domains.add_argument(
+        "domains",
+        nargs="*",
+        help="Email domains (e.g. example.com); none clears the tenant's claim",
+    )
+    tenant_move = tenant_sub.add_parser(
+        "move-account",
+        help="Move an account and every row linked to it to another tenant",
+    )
+    tenant_move.add_argument("--email", required=True, help="The account's email address")
+    tenant_move.add_argument("--to", required=True, help="Target tenant ID")
+    tenant_move.add_argument(
+        "--from",
+        dest="from_tenant",
+        default=None,
+        help="Source tenant ID, when the address has an account in more than one tenant",
+    )
+    tenant_move.add_argument(
+        "--role",
+        choices=["admin", "member", "viewer"],
+        default=None,
+        help="Role in the target tenant (default: keep it; an owner moving into a "
+        "child tenant needs --role admin)",
+    )
+    tenant_move.add_argument(
+        "--detach-person",
+        action="store_true",
+        help="Leave the account's CRM contact and its history in the source tenant and "
+        "give the account a new contact in the target (required when that contact has history)",
+    )
+    tenant_move.add_argument(
+        "--dry-run", action="store_true", help="Show what would move; change nothing"
+    )
+    tenant_move.add_argument("--json", action="store_true", help="Print the report as JSON")
+    tenant_workload = tenant_sub.add_parser(
+        "move-workload",
+        help="Move the history of named agents and workflows to another tenant",
+    )
+    tenant_workload.add_argument(
+        "--from", dest="from_tenant", required=True, help="Tenant the workload ran in"
+    )
+    tenant_workload.add_argument(
+        "--to",
+        required=True,
+        help="Target tenant ID: a descendant or sibling under the same root",
+    )
+    tenant_workload.add_argument(
+        "--agent", action="append", default=[], help="Agent ID to move (repeatable)"
+    )
+    tenant_workload.add_argument(
+        "--workflow", action="append", default=[], help="Workflow ID to move (repeatable)"
+    )
+    tenant_workload.add_argument(
+        "--dry-run", action="store_true", help="Show what would move; change nothing"
+    )
+    tenant_workload.add_argument("--json", action="store_true", help="Print the report as JSON")
 
     # engine
     # run -- quick single-shot agent execution
@@ -1275,6 +1375,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--with-access-token",
         action="store_true",
         help="Read CODEX_ACCESS_TOKEN from stdin via codex login",
+    )
+    codex_login.add_argument(
+        "--device-auth",
+        action="store_true",
+        help="Use ChatGPT device-code sign-in (for headless servers and pods)",
     )
     codex_sub.add_parser("status", help="Show Codex login status")
     codex_sub.add_parser("doctor", help="Validate ChatGPT subscription auth for codex/* models")
@@ -1367,6 +1472,14 @@ def _build_parser() -> argparse.ArgumentParser:
     eng_history = eng_sub.add_parser("history", help="Show recent agent runs")
     eng_history.add_argument("--agent", help="Filter by agent ID")
     eng_history.add_argument("--limit", type=int, default=20, help="Max results")
+    eng_failures = eng_sub.add_parser(
+        "failures",
+        help="Failed, refused and denied tool calls and failed workflow steps, grouped",
+    )
+    eng_failures.add_argument("--hours", type=int, default=24, help="Window in hours (default 24)")
+    eng_failures.add_argument("--json", action="store_true", help="Print JSON")
+    eng_failures.add_argument("--tenant", default=None, help="Tenant id (default: this one)")
+    eng_failures.add_argument("--limit", type=int, default=50, help="Max groups printed")
 
     # engine workflow subcommands
     eng_wf = eng_sub.add_parser("workflow", help="Manage workflows")
@@ -1455,6 +1568,10 @@ def main(argv: list[str] | None = None) -> int:
         from robothor.cli.pursuit import cmd_goals
 
         return cmd_goals(args)
+    if args.command == "effects":
+        from robothor.cli.effects import cmd_effects
+
+        return cmd_effects(args)
     if args.command in {"goal", "legacy-goal"}:
         from robothor.cli.goal import cmd_goal
 

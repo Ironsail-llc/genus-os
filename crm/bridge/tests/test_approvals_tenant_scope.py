@@ -273,11 +273,21 @@ def test_a_proposal_without_a_body_shows_its_whole_payload(child_admin, stores, 
     assert json.loads(action["detail"]) == big
 
 
-@pytest.mark.parametrize("fixture", ["child_member", "child_viewer"])
-def test_members_and_viewers_cannot_list(fixture, request, stores):
-    client = request.getfixturevalue(fixture)
-    assert client.get("/api/approvals").status_code == 403
+def test_viewers_cannot_list(child_viewer, stores):
+    assert child_viewer.get("/api/approvals").status_code == 403
     assert stores == {}
+
+
+def test_members_cannot_list_the_tenants_inbox(child_member, stores, ops):
+    """A member gets only their own eligible actions (``scope: "own"``,
+    ``test_approvals_member.py``); the tenant's workflow approvals, questions
+    and ledger are never read for them. This token names no account (``bob``),
+    so nothing is eligible."""
+    response = child_member.get("/api/approvals")
+    assert response.status_code == 200
+    assert response.json() == {"count": 0, "pending": [], "scope": "own"}
+    assert stores == {}
+    assert ops.instances == []
 
 
 # ─── Deciding ───────────────────────────────────────────────────────
@@ -432,12 +442,18 @@ def test_members_and_viewers_cannot_decide(fixture, kind, item_id, body, request
     assert ops.instances == []
 
 
-def test_an_engine_escalation_stays_platform_only(child_admin):
+def test_an_engine_escalation_is_answered_on_the_acting_tenants_engine(child_admin):
+    """An escalation lives in the engine process that raised it, and with one
+    engine per tenant that is the ACTING tenant's engine: the proxy names the
+    tenant, so the engine client reaches that cell (and mints the control
+    token for it, which any other engine refuses)."""
     engine = AsyncMock(return_value=(200, {"resolved": True}))
     with patch("routers.approvals.engine_request", engine), patch("routers._audit.log_event"):
         response = child_admin.post(
             "/api/approvals/escalation/a1b2c3d4e5f6", json={"approved": True}
         )
 
-    assert response.status_code == 403
-    engine.assert_not_awaited()
+    assert response.status_code == 200, response.text
+    engine.assert_awaited_once()
+    assert engine.await_args.kwargs["tenant"] == CHILD
+    assert engine.await_args.args[1] == "/api/admin/approvals/escalation/a1b2c3d4e5f6"
