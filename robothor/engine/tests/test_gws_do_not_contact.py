@@ -732,28 +732,58 @@ class TestTheRunnerAlwaysNamesATenant:
         from robothor.engine import tool_proxy as proxy_mod
         from robothor.engine import tool_turn as turn_mod
 
-        sites = []
+        def _is_run_execute_kwargs_call(expr: ast.AST) -> bool:
+            if not isinstance(expr, ast.Call):
+                return False
+            if isinstance(expr.func, ast.Name):
+                return expr.func.id == "run_execute_kwargs"
+            if isinstance(expr.func, ast.Attribute):
+                return expr.func.attr == "run_execute_kwargs"
+            return False
+
+        def _splat_uses_run_execute_kwargs(
+            func_node: ast.FunctionDef | ast.AsyncFunctionDef, site: ast.Call
+        ) -> bool:
+            splats = [kw.value for kw in site.keywords if kw.arg is None]
+            if not splats:
+                return False
+            assigned_from_helper = {
+                target.id
+                for stmt in ast.walk(func_node)
+                if isinstance(stmt, ast.Assign) and _is_run_execute_kwargs_call(stmt.value)
+                for target in stmt.targets
+                if isinstance(target, ast.Name)
+            }
+            return any(
+                _is_run_execute_kwargs_call(expr)
+                or (isinstance(expr, ast.Name) and expr.id in assigned_from_helper)
+                for expr in splats
+            )
+
+        sites: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef, ast.Call]] = []
         for module in (turn_mod, proxy_mod):
             tree = ast.parse(Path(inspect.getfile(module)).read_text())
-            sites += [
-                (module.__name__, node)
-                for node in ast.walk(tree)
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "execute"
-                and isinstance(node.func.value, ast.Attribute)
-                and node.func.value.attr == "registry"
-            ]
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                sites.extend(
+                    (module.__name__, node, child)
+                    for child in ast.walk(node)
+                    if isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Attribute)
+                    and child.func.attr == "execute"
+                    and isinstance(child.func.value, ast.Attribute)
+                    and child.func.value.attr == "registry"
+                )
 
         assert sites, "no registry.execute(...) call found — did the dispatch move?"
-        for module_name, site in sites:
+        for module_name, func_node, site in sites:
             names = {kw.arg for kw in site.keywords}
             if None in names:
-                # `registry.execute(name, args, **kwargs)` — the dict is built
-                # above the call, and `test_the_turns_dispatch_kwargs_name_the_tenant`
-                # reads it there. Skipping it HERE rather than passing it is the
-                # point: a splat that this walk silently accepted would be a
-                # dispatch site nothing checks.
+                assert _splat_uses_run_execute_kwargs(func_node, site), (
+                    f"{module_name}:{site.lineno} splats kwargs into registry.execute without "
+                    "building them via run_execute_kwargs(...) — tenant_id is not guaranteed"
+                )
                 continue
             assert "tenant_id" in names, (
                 f"{module_name}:{site.lineno} dispatches a tool without tenant_id — "
@@ -762,18 +792,47 @@ class TestTheRunnerAlwaysNamesATenant:
             )
 
     def test_the_turns_dispatch_kwargs_name_the_tenant(self):
-        """`tool_turn` builds its kwargs as a dict literal and splats it, so
-        the walk above cannot read them off the call. Read the dict."""
+        """`tool_turn` and `tool_proxy` build their kwargs via `run_execute_kwargs`
+        and splat them. Verify both its source and runtime return value set
+        `tenant_id` from `session.run.tenant_id`."""
+        import ast
         import inspect
-        from pathlib import Path
+        from types import SimpleNamespace
 
-        from robothor.engine import tool_turn as turn_mod
+        from robothor.engine.session import AgentSession
+        from robothor.engine.tools.dispatch import run_execute_kwargs
 
-        body = Path(inspect.getfile(turn_mod)).read_text()
-        assert '"tenant_id": req.session.run.tenant_id,' in body, (
-            "tool_turn dispatches without naming the tenant — the do-not-contact "
-            "guard refuses a tenant-less call, so this takes out all outbound email"
+        # Source check: `run_execute_kwargs` explicitly maps `"tenant_id": run.tenant_id`.
+        tree = ast.parse(inspect.getsource(run_execute_kwargs))
+        tenant_values = [
+            val
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Dict)
+            for key, val in zip(node.keys, node.values, strict=True)
+            if isinstance(key, ast.Constant) and key.value == "tenant_id"
+        ]
+        assert any(
+            isinstance(v, ast.Attribute)
+            and v.attr == "tenant_id"
+            and isinstance(v.value, ast.Name)
+            and v.value.id == "run"
+            for v in tenant_values
+        ), (
+            "run_execute_kwargs does not set 'tenant_id': run.tenant_id — the "
+            "do-not-contact guard refuses a tenant-less call, taking out outbound email"
         )
+
+        # Behavioural check: carries the run's tenant on both default and explicit tenants.
+        agent_cfg = SimpleNamespace(id="a", task_author_override="")
+        for explicit in (None, "tenant-a"):
+            session = (
+                AgentSession(agent_id="a")
+                if explicit is None
+                else AgentSession(agent_id="a", tenant_id=explicit)
+            )
+            kw = run_execute_kwargs(session, agent_cfg, workspace="/tmp/ws", timeout=30)
+            assert kw["tenant_id"] == session.run.tenant_id
+            assert kw["tenant_id"]
 
     @pytest.mark.asyncio
     async def test_the_dispatched_tool_context_has_a_non_empty_tenant(self):
