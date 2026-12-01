@@ -35,9 +35,17 @@ def record(context: ExecutionContext, effect_id: Any, run_id: str, result: Any) 
         return bool(cur.rowcount == 1)
 
 
-def cacheable(result: Any) -> bool:
+#: Tools whose identical call does new work each time, because what it acts on
+#: is read when it runs: ``git_push`` pushes whatever HEAD is then, and an agent
+#: calls it with the same (usually empty) arguments after every commit. Replaying
+#: the first push's result would report a later commit as pushed.
+NEVER_REPLAYED_TOOLS = frozenset({"git_push"})
+
+
+def cacheable(result: Any, tool_name: str | None = None) -> bool:
     return (
-        isinstance(result, dict)
+        tool_name not in NEVER_REPLAYED_TOOLS
+        and isinstance(result, dict)
         and not result.get("error")
         and result.get("success") is not False
         and result.get("ok") is not False
