@@ -50,8 +50,8 @@ def _ledger_refusal(exc: ValueError) -> RequestBudgetError:
 
     ``DurableAttemptBudget`` raises a bare ``ValueError`` once the goal lease
     stops authorizing spend. Bare, the model-fallback loop cannot tell it from a
-    provider fault: it retries the whole chain and opens a breaker per rung. On
-    2026-10-24 one lapsed lease tripped four breakers and escalated "check the
+    provider fault: it retries the whole chain and opens a breaker per rung, so
+    one lapsed lease can trip a breaker on every model and escalate "check the
     provider key/account" for a key that was never the problem.
 
     A ``RequestBudgetError`` is the run's hard stop -- the loop re-raises it

@@ -109,6 +109,9 @@ class DurableAttemptBudget:
             reservations = cur.fetchall()
             if any(r["call_id"] == call_id for r in reservations):
                 raise ValueError("provider call already reserved; do not redispatch")
+            # Unlike SharedBudget, which only logs a per-call overrun (the bound
+            # is an estimate), this ledger still treats one as fatal. It is not
+            # wired into production; align the two before wiring it in.
             if any(r["actual"] is not None and r["actual"] > r["reserved"] for r in reservations):
                 raise ValueError("provider overrun closes further admission")
             budgets = [goal]

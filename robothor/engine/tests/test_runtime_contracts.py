@@ -124,7 +124,7 @@ def test_usage_is_idempotent_unknown_stays_charged_and_overruns_are_visible():
         budget.reserve("one", 30)
     budget.reserve("two", 50)
     # A single call reporting more than the heuristic bound it reserved is
-    # RECORDED, not raised (task f227bd47): the bound is
+    # RECORDED, not raised: the bound is
     # context_fit.estimate_for(), an estimate, not a provider contract. The true
     # usage still lands in _charges, so the overrun is visible via charged();
     # the cumulative check in reserve() remains the hard stop.
@@ -263,8 +263,8 @@ async def test_goal_lease_refusal_is_an_admission_error_not_a_provider_fault():
 
     ``DurableAttemptBudget`` raises a bare ``ValueError`` once the goal lease
     lapses. The model-fallback loop cannot tell that from a provider fault, so it
-    retries the whole chain and opens a breaker per rung; on 2026-10-24 one
-    lapsed lease tripped four breakers and escalated "check the provider
+    retries the whole chain and opens a breaker per rung, so one lapsed lease
+    can trip a breaker on every model and escalate "check the provider
     key/account" for a key that was never the problem. The refusal has to arrive
     as a ``RequestBudgetError`` -- the run's hard stop, which the loop re-raises
     without blaming a model -- so no rung is advanced and no provider is called.
