@@ -638,16 +638,24 @@ _ENV_LONG_OPTIONS: dict[str, bool] = {
 }
 
 
-def _env_options(tokens: list[str], i: int) -> tuple[int, str | None, bool]:
+class _EnvWrapper(NamedTuple):
+    """One ``env`` the command word is reached through."""
+
+    chdir: str | None  # its last -C/--chdir value
+    understood: bool  # False when an option is not one ``env`` has
+    split: bool  # -S/--split-string: the command is spelled inside one string
+
+
+def _env_options(tokens: list[str], i: int) -> tuple[int, _EnvWrapper]:
     """Read the options of an ``env`` whose first option is ``tokens[i]``.
 
-    Returns ``(index after the options, the -C/--chdir value, understood)``.
-    Values are consumed the way ``env`` consumes them, so ``-u -C`` unsets a
-    variable named ``-C`` and a later ``-C`` replaces an earlier one.
-    *understood* is False when an option is not one ``env`` has.
+    Returns the index after the options and what they say. Values are consumed
+    the way ``env`` consumes them, so ``-u -C`` unsets a variable named ``-C``
+    and a later ``-C`` replaces an earlier one.
     """
     chdir: str | None = None
     understood = True
+    split = False
     while i < len(tokens):
         tok = tokens[i]
         if tok in ("-", "--") or ("=" in tok and not tok.startswith("-")):
@@ -667,6 +675,7 @@ def _env_options(tokens: list[str], i: int) -> tuple[int, str | None, bool]:
                     value, i = nxt, i + 1
                 if matches[0] == "chdir":
                     chdir = value
+                split = split or matches[0] == "split-string"
             i += 1
             continue
         for j, ch in enumerate(tok[1:], start=1):
@@ -676,18 +685,26 @@ def _env_options(tokens: list[str], i: int) -> tuple[int, str | None, bool]:
                     value, i = nxt, i + 1
                 if ch == "C":
                     chdir = value
+                split = split or ch == "S"
                 break
             if ch not in _ENV_SHORT_FLAGS:
                 understood = False
         i += 1
-    return i, chdir, understood
+    return i, _EnvWrapper(chdir, understood, split)
 
 
-def _command_prefix(tokens: list[str]) -> tuple[int, list[tuple[str | None, bool]]]:
+def _wrapper_name(tok: str) -> str:
+    """The name a command word runs by: its last path component, with any
+    backslash escape the loose lexer left in place removed. ``/usr/bin/env``,
+    ``./env`` and ``"/usr/bin/env"`` all run ``env``."""
+    return tok.rsplit("/", 1)[-1].replace("\\", "")
+
+
+def _command_prefix(tokens: list[str]) -> tuple[int, list[_EnvWrapper]]:
     """Where a segment's command word sits, past shell keywords, wrappers and
-    VAR=val, and each ``env`` wrapper walked through on the way: its
-    ``(-C/--chdir value, understood)`` from :func:`_env_options`."""
-    envs: list[tuple[str | None, bool]] = []
+    VAR=val, and each ``env`` wrapper walked through on the way. A wrapper is
+    known by :func:`_wrapper_name`, so a path spelling of one is walked too."""
+    envs: list[_EnvWrapper] = []
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -697,15 +714,16 @@ def _command_prefix(tokens: list[str]) -> tuple[int, list[tuple[str | None, bool
         if "=" in tok and not tok.startswith("-") and not tok.startswith("/"):
             i += 1  # FOO=bar prefix
             continue
-        if tok in _WRAPPERS:
+        name = _wrapper_name(tok)
+        if name in _WRAPPERS:
             i += 1
-            if tok == "timeout" and i < len(tokens):
+            if name == "timeout" and i < len(tokens):
                 i += 1  # its duration
             continue
-        if tok == "env":
+        if name == "env":
             # `env FOO=1 cmd` and `env -u X cmd` wrap a command; bare `env` prints.
-            i, chdir, understood = _env_options(tokens, i + 1)
-            envs.append((chdir, understood))
+            i, env = _env_options(tokens, i + 1)
+            envs.append(env)
             continue
         break
     return i, envs
@@ -845,7 +863,7 @@ def _env_chdir_dir(tokens: list[str], base: str | None) -> tuple[bool, str | Non
     does not have leaves the directory unknown. ``env`` wraps one command, so
     this moves only its own segment."""
     found, here = False, base
-    for chdir, understood in _command_prefix(tokens)[1]:
+    for chdir, understood, _split in _command_prefix(tokens)[1]:
         if not understood:
             return True, None
         if chdir is not None:
@@ -1676,6 +1694,11 @@ def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
     expandable = _expandable_words(command)
     dirs = _segment_dirs(segments, cwd or str(Path.cwd()), command)
     for tokens, here in zip(segments, dirs, strict=True):
+        if any(env.split for env in _command_prefix(tokens)[1]):
+            return (
+                "refused: `env -S` runs a command spelled inside one string, which this "
+                "guard does not read. Run the command directly instead."
+            )
         word, args = _command_word(tokens)
         if word is None:
             continue
