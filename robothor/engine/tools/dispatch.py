@@ -773,6 +773,15 @@ async def _execute_tool(
         capability_tier=capability_tier or current_run_tier(),
         trace_id=trace_id,
     )
+    # ── CRM id arguments in their final form, before anything fingerprints them ──
+    # The CRM handler's id guard strips and clears blank optional ids in place.
+    # Doing it here first keeps the effect fingerprint taken at admission equal
+    # to the one the handler's readback identity check recomputes.
+    from robothor.crm.tool_ids import CRM_TOOLS, normalize_id_arguments
+
+    if name in CRM_TOOLS:
+        normalize_id_arguments(name, args)
+
     # ── A `tenant` argument: may this call act in that tenant? ──
     # Decided against the run's OWN context, before anything is reserved or
     # run. The swap itself happens around the handler (cross_tenant.run_handler).
