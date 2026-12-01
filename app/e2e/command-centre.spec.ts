@@ -270,7 +270,9 @@ test.describe("command centre", () => {
     await setupMocks(page, { home: "acme-child-a", accessible: [{ ...CHILD_A, is_home: true }] });
 
     await page.goto("/?v=tasks");
-    await expect(page.getByTestId("header-title")).toHaveText("Tasks");
+    // Visible only: until the streamed server render is swapped in, a hidden
+    // copy of the shell, titled "Chat", sits beside the live one.
+    await expect(page.getByTestId("header-title").filter({ visible: true })).toHaveText("Tasks");
 
     await expect(page.getByTestId("nav-org")).toHaveCount(0);
   });
