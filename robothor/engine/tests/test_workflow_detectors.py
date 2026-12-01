@@ -316,3 +316,46 @@ class TestCheckQueries:
         ):
             assert detectors._workflow_timeout_seconds("some-wf", 900) == 900
         assert any("some-wf" in r.getMessage() for r in caplog.records)
+
+    def test_check_stuck_workflow_runs_finds_overdue_run_behind_healthy_ones(self) -> None:
+        """An overdue short-budget run is found even behind 50 older healthy runs."""
+        import re
+
+        healthy = [
+            {"id": f"h{i}", "workflow_id": "long-wf", "started_at": None, "age_s": 1800}
+            for i in range(50)
+        ]
+        overdue = {"id": "late", "workflow_id": "short-wf", "started_at": None, "age_s": 1200}
+        rows = [*healthy, overdue]  # oldest first; the overdue run is row 51
+
+        class _Cur:
+            def __init__(self) -> None:
+                self.limit: int | None = None
+
+            def execute(self, sql, params=None):
+                m = re.search(r"LIMIT\s+(\d+)", sql)
+                self.limit = int(m.group(1)) if m else None
+
+            def fetchall(self):
+                return rows if self.limit is None else rows[: self.limit]
+
+        class _Conn:
+            def cursor(self, **kw):
+                return _Cur()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        budgets = {"long-wf": 3600, "short-wf": 300}
+        engine = SimpleNamespace(
+            get_workflow=lambda wid: SimpleNamespace(timeout_seconds=budgets[wid])
+        )
+        with (
+            patch("robothor.db.connection.get_connection", return_value=_Conn()),
+            patch("robothor.engine.workflow_registry.get_workflow_engine", return_value=engine),
+        ):
+            stuck = detectors.check_stuck_workflow_runs()
+        assert [s["id"] for s in stuck] == ["late"]
