@@ -322,13 +322,22 @@ An uncertain write is settled by:
 - **Time**, for a tool nothing can read back: 24 hours after the call the sweep
   releases it as expired (an audit entry, not a finding).
 
-`git_push` checks its own outcome instead of trusting the exit code. After
-`git push` exits 0 it compares the local `HEAD` with the remote branch head
-(`git ls-remote origin refs/heads/<branch>`). Only a match returns
-`pushed: true, verified: true` with the pushed `sha`; a missing or different
-remote head returns `pushed: false, verified: false` with `local_head`,
-`remote_head` and an error, so the agent pushes again rather than reporting
-work that never reached origin.
+`git_push` checks its own outcome instead of trusting the exit code. It always
+pushes `origin <branch>` (adding `-u` unless `set_upstream` is false), then
+compares the local `HEAD` with that remote branch head
+(`git ls-remote origin refs/heads/<branch>`):
+
+| What the check finds | Result |
+|---|---|
+| The remote head equals `HEAD` | `pushed: true, verified: true`, with the pushed `sha` |
+| The remote head is missing or different | `pushed: false, verified: false`, with `local_head`, `remote_head` and "the push did not land" |
+| `rev-parse` or `ls-remote` fails or times out | `pushed: false, verified: false`, with "verification failed" and the git error: whether the push landed is unknown |
+
+A `git_push` result is never replayed: every call in a request pushes and
+checks again, because each one pushes whatever `HEAD` is at that moment. Its
+own timeouts (75s push, 30s for the checks) end before the 120s per-tool
+deadline, so a slow push returns an error instead of being recorded as an
+uncertain write.
 
 ## The catalogue
 
