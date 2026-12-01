@@ -534,9 +534,7 @@ def test_budget_blocker_names_the_binding_parent_goal(db):
     claimed = store.claim(db)
     assert claimed is not None and claimed[0]["id"] == child["id"]
 
-    store.finish(
-        db, child["id"], claimed[1], budget_exhausted=True, budget_bound_by=parent["id"]
-    )
+    store.finish(db, child["id"], claimed[1], budget_exhausted=True, budget_bound_by=parent["id"])
     blocked = store.get(db, child["id"])
     assert blocked["status"] == "blocked"
     assert "bound by parent goal" in blocked["blocker"]
@@ -549,9 +547,7 @@ def test_budget_blocker_stays_plain_when_the_goal_itself_bound(db):
     claimed = store.claim(db)
     assert claimed is not None and claimed[0]["id"] == goal["id"]
 
-    store.finish(
-        db, goal["id"], claimed[1], budget_exhausted=True, budget_bound_by=goal["id"]
-    )
+    store.finish(db, goal["id"], claimed[1], budget_exhausted=True, budget_bound_by=goal["id"])
     blocked = store.get(db, goal["id"])
     assert blocked["status"] == "blocked"
     assert blocked["blocker"] == "execution budget exhausted"

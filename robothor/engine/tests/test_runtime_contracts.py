@@ -298,7 +298,6 @@ async def test_goal_lease_lapsing_after_admission_is_also_an_admission_error():
 
     from robothor.engine.request_budget import RequestBudgetError
     from robothor.engine.runtime.provider_budget import goal_completion
-
     from robothor.goals.runtime import binding
 
     ledger = SimpleNamespace(
@@ -307,9 +306,7 @@ async def test_goal_lease_lapsing_after_admission_is_also_an_admission_error():
         settle_async=AsyncMock(),
     )
     provider = AsyncMock(return_value={"usage": {"total_tokens": 100}})
-    token = binding.set(
-        SimpleNamespace(tenant="tenant", goal_id="goal", attempt="attempt")
-    )
+    token = binding.set(SimpleNamespace(tenant="tenant", goal_id="goal", attempt="attempt"))
     try:
         with patch(
             "robothor.goals.store.reserve_provider_usage",
