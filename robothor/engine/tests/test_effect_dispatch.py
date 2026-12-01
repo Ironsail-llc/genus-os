@@ -155,9 +155,9 @@ async def test_unverifiable_git_push_is_held_uncertain(gateway, monkeypatch):
     ctx, writes, call = gateway
 
     def git(cmd, *a, **kwargs):
-        if cmd[1:3] == ["rev-parse", "--abbrev-ref"]:
-            return MagicMock(stdout="feature/x\n", returncode=0, stderr="")
-        if cmd[1:] == ["rev-parse", "HEAD"]:
+        if cmd[1] == "symbolic-ref":
+            return MagicMock(stdout="refs/heads/feature/x\n", returncode=0, stderr="")
+        if cmd[1] == "rev-parse":
             return MagicMock(stdout="a" * 40 + "\n", returncode=0, stderr="")
         if cmd[1] == "push":
             return MagicMock(stdout="", returncode=0, stderr="")

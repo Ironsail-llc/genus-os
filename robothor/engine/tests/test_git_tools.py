@@ -313,11 +313,17 @@ class FakeGit:
     SHA = "abc1234567890abc1234567890abc1234567890a"
     FETCH_URL = "https://example.com/upstream/repo.git"
 
-    def __init__(self, *, remote_sha=SHA, push_urls=None, fail=None, head_rc=0):
+    def __init__(
+        self, *, remote_sha=SHA, push_urls=None, fail=None, head_rc=0, detached=False, slow=False
+    ):
         self.remote_sha = remote_sha
         self.push_urls = push_urls or [self.FETCH_URL]
         self.fail = fail or {}
         self.head_rc = head_rc
+        self.detached = detached
+        # slow: every call takes its whole timeout on the fake clock
+        self.slow = slow
+        self.now = 1000.0
         self.calls: list[tuple[list[str], float]] = []
 
     def _ok(self, stdout="", returncode=0, stderr=""):
@@ -325,15 +331,21 @@ class FakeGit:
 
     def __call__(self, cmd, *a, **kwargs):
         self.calls.append((cmd, kwargs.get("timeout")))
+        if self.slow:
+            self.now += kwargs.get("timeout") or 0
         verb = cmd[1]
         failure = self.fail.get(verb)
+        if callable(failure) and not isinstance(failure, BaseException):
+            failure = failure(cmd)
         if isinstance(failure, BaseException):
             raise failure
         if failure:
             return self._ok(returncode=128, stderr=failure)
-        if cmd[1:3] == ["rev-parse", "--abbrev-ref"]:
-            return self._ok(f"{self.BRANCH}\n")
-        if cmd[1:] == ["rev-parse", "HEAD"]:
+        if cmd[1:] == ["symbolic-ref", "-q", "HEAD"]:
+            if self.detached:
+                return self._ok(returncode=1)
+            return self._ok(f"refs/heads/{self.BRANCH}\n")
+        if cmd[1:] == ["rev-parse", "--verify", f"refs/heads/{self.BRANCH}^{{commit}}"]:
             return self._ok(f"{self.SHA}\n", returncode=self.head_rc)
         if verb == "push":
             return self._ok("pushed\n")
@@ -351,7 +363,10 @@ class FakeGit:
 
 
 def _push(fake, args=None):
-    with patch("robothor.engine.tools.handlers.git.subprocess.run", side_effect=fake):
+    with (
+        patch("robothor.engine.tools.handlers.git.subprocess.run", side_effect=fake),
+        patch("robothor.engine.tools.handlers.git.time.monotonic", side_effect=lambda: fake.now),
+    ):
         from robothor.engine.tools import _handle_sync_tool
 
         return _handle_sync_tool("git_push", args or {}, workspace="/tmp/repo")
@@ -367,18 +382,65 @@ class TestGitPushExecutor:
         assert result["verified"] is True
         assert result["branch"] == self.BRANCH
 
-    def test_push_sends_the_commit_captured_before_pushing(self):
-        """The push names the commit, so a commit made meanwhile is not what is verified."""
+    def test_push_pins_the_commit_of_the_branch_it_publishes(self):
+        """Branch and commit come from one symbolic ref, so they cannot disagree."""
         fake = FakeGit()
         _push(fake)
-        verbs = [c[1] for c, _ in fake.calls]
-        assert verbs.index("rev-parse", 1) < verbs.index("push")
-        assert fake.commands("push") == [
-            ["git", "push", "origin", f"{self.SHA}:refs/heads/{self.BRANCH}"]
+        assert [c for c, _ in fake.calls][:3] == [
+            ["git", "symbolic-ref", "-q", "HEAD"],
+            ["git", "rev-parse", "--verify", f"refs/heads/{self.BRANCH}^{{commit}}"],
+            ["git", "push", "origin", f"{self.SHA}:refs/heads/{self.BRANCH}"],
         ]
-        assert [c for c, _ in fake.calls if c[1:] == ["rev-parse", "HEAD"]] == [
-            ["git", "rev-parse", "HEAD"]
-        ], "HEAD is read once, before the push"
+        assert not [c for c, _ in fake.calls if c[1:] == ["rev-parse", "HEAD"]]
+
+    def test_detached_head_pushes_nothing(self):
+        """A detached HEAD has no branch to publish; it must not create refs/heads/HEAD."""
+        fake = FakeGit(detached=True)
+        result = _push(fake)
+        assert fake.commands("push") == []
+        assert "error" in result
+        assert result.get("pushed") is not True
+
+    def test_push_url_with_a_space_is_one_destination(self):
+        mirror = "../release mirror.git"
+        fake = FakeGit(push_urls=[mirror])
+        result = _push(fake)
+        assert fake.commands("ls-remote") == [
+            ["git", "ls-remote", mirror, f"refs/heads/{self.BRANCH}"]
+        ]
+        assert result["verified"] is True
+
+    def test_readback_of_many_push_urls_shares_one_time_budget(self):
+        """Six slow push URLs may not take longer than the readback's reserved time."""
+        from robothor.engine.tools.handlers.git import VERIFY_REMOTE_TIMEOUT_S
+
+        urls = [f"https://example.com/mirror-{i}/repo.git" for i in range(6)]
+        fake = FakeGit(push_urls=urls, slow=True)
+        result = _push(fake)
+        readback = sum(t for c, t in fake.calls if c[1] == "ls-remote")
+        assert readback <= VERIFY_REMOTE_TIMEOUT_S
+        assert result["verified"] is False
+        assert result["outcome_unknown"] is True
+
+    def test_readback_errors_never_carry_url_credentials(self):
+        """A push URL's userinfo must not reach the tool error (or any other field)."""
+        urls = [
+            "https://alice:s3cret-pass@example.com/a/repo.git",
+            "https://ghp_tokenonly0123456789@example.com/b/repo.git",
+        ]
+        for url in urls:
+            secret = url.split("//")[1].split("@")[0]
+            timed_out = FakeGit(
+                push_urls=[url],
+                fail={"ls-remote": lambda cmd: subprocess.TimeoutExpired(cmd, 20)},
+            )
+            refused = FakeGit(
+                push_urls=[url], fail={"ls-remote": f"fatal: unable to access '{url}/': 403"}
+            )
+            for fake in (timed_out, refused):
+                result = _push(fake)
+                assert result["outcome_unknown"] is True
+                assert secret not in repr(result)
 
     def test_push_verifies_every_push_url(self):
         """origin's push URL (a fork, say) is where the ref landed, not its fetch URL."""
