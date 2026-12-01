@@ -1628,6 +1628,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Read CODEX_ACCESS_TOKEN from stdin via codex login",
     )
+    codex_login.add_argument(
+        "--device-auth",
+        action="store_true",
+        help="Use ChatGPT device-code sign-in (for headless servers and pods)",
+    )
     codex_sub.add_parser("status", help="Show Codex login status")
     codex_sub.add_parser("doctor", help="Validate ChatGPT subscription auth for codex/* models")
     codex_test = codex_sub.add_parser("test", help="Run a small codex/* provider call")

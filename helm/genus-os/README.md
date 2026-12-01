@@ -684,7 +684,7 @@ The chart wires the rest when `engine.coding.enabled` is on:
 
 | Value | Default | Meaning |
 |-------|---------|---------|
-| `engine.coding.enabled` | `false` | Sets `ROBOTHOR_CODING_REPO_ROOTS=<workspace.mountPath>/<dir>`, `ROBOTHOR_CODING_WORKSPACE=<…>/repos` (clones, and each job's private home under `repos/.home`), `ROBOTHOR_PR_REVIEW_CLONE_ROOT=<…>/pr-review` and `ROBOTHOR_CLAUDE_CODE_AUTH=token`. `engine.env` overrides any of them. Refused on a read-only or ConfigMap workspace. |
+| `engine.coding.enabled` | `false` | Sets `ROBOTHOR_CODING_REPO_ROOTS=<workspace.mountPath>/<dir>`, `ROBOTHOR_CODING_WORKSPACE=<…>/repos` (clones, and each job's private home under `repos/.home`), `ROBOTHOR_PR_REVIEW_CLONE_ROOT=<…>/pr-review`, `ROBOTHOR_CODEX_HOME=<…>/.codex` and `ROBOTHOR_CLAUDE_CODE_AUTH=token`. `engine.env` overrides any of them. Refused on a read-only or ConfigMap workspace. |
 | `engine.coding.dir` | `coding` | The directory under `workspace.mountPath`. Must be relative and stay inside it. |
 | `engine.coding.sandbox.relaxPodSecurity` | `false` | See below. Takes effect only with `engine.coding.enabled`. |
 | `engine.coding.sandbox.seccompProfile` | `{type: Unconfined}` | The engine container's seccomp profile while `relaxPodSecurity` is on. |
@@ -696,10 +696,14 @@ engine, give that cell's `tenants[]` entry its own `coding` block with the same
 keys; the paths land on the cell's own workspace volume, and
 `sandbox.relaxPodSecurity` then applies to that cell's engine alone.
 
-**Credentials.** Both go in the `engine-providers` class, never in `engine.env`:
+**Credentials.** Put `GITHUB_TOKEN` (for cloning, pushing and reviews) in the
+`engine-providers` class, never in `engine.env`. For Claude Code jobs, also put
 `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`; the chart selects token
-auth, because there is no interactive login in a pod) and `GITHUB_TOKEN` for
-the account that clones, pushes and reviews.
+auth) in `engine-providers`. For Codex CLI jobs (`ROBOTHOR_CODING_BACKEND=codex`),
+sign in once inside the engine pod with `genus codex login --device-auth`, which
+writes ChatGPT subscription auth (`auth.json`) to `ROBOTHOR_CODEX_HOME` on the
+persistent workspace volume; `OPENAI_API_KEY` is stripped from Codex jobs so
+they never switch to API billing.
 
 **The sandbox and pod security.** Every job's Bash runs in Claude Code's
 sandbox, which is bubblewrap: an unprivileged user namespace plus a fresh

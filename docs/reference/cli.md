@@ -1759,11 +1759,12 @@ Usage: `genus codex {login,status,doctor,test}`
 
 Log in to Codex with ChatGPT.
 
-Usage: `genus codex login [--with-access-token]`
+Usage: `genus codex login [--with-access-token] [--device-auth]`
 
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
 | `--with-access-token` | — | off | Read CODEX_ACCESS_TOKEN from stdin via codex login |
+| `--device-auth` | — | off | Use ChatGPT device-code sign-in (for headless servers and pods) |
 
 ### `genus codex status`
 
