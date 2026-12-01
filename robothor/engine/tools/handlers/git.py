@@ -18,13 +18,17 @@ if TYPE_CHECKING:
 
 HANDLERS: dict[str, Any] = {}
 
-# git_push's own subprocess timeouts. With the 5s branch check they total
-# 110s, under the registry's 120s default per-tool deadline, so a slow push
-# ends in this handler's clean error rather than an outer cancellation (which
-# records the push as uncertain and fences later writes).
-PUSH_TIMEOUT_S = 75
-VERIFY_HEAD_TIMEOUT_S = 10
-VERIFY_REMOTE_TIMEOUT_S = 20
+# git_push's own subprocess timeouts. Every step but the push is fixed; the
+# push gets what is left of the tool's deadline after them (at most
+# PUSH_TIMEOUT_S), so a slow push ends in this handler's clean error rather
+# than an outer cancellation, which records the push as uncertain and fences
+# later writes. With the 120s default deadline the steps total 110s.
+PUSH_TIMEOUT_S = 70
+GIT_STEP_TIMEOUT_S = 5  # branch, HEAD, push URLs, upstream
+VERIFY_REMOTE_TIMEOUT_S = 20  # ls-remote, shared across origin's push URLs
+_FIXED_STEPS_S = 4 * GIT_STEP_TIMEOUT_S + VERIFY_REMOTE_TIMEOUT_S
+_DEADLINE_MARGIN_S = 5
+MIN_PUSH_TIMEOUT_S = 10
 
 
 def _handler(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -184,100 +188,146 @@ async def _git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     return await asyncio.to_thread(_run)
 
 
+def _git(cmd: list[str], timeout: float, cwd: str | None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *cmd], capture_output=True, text=True, timeout=timeout, cwd=cwd)
+
+
+def _remote_heads(repo_path: str | None, branch: str) -> list[str] | Exception:
+    """The head of ``branch`` at each of origin's push URLs ("" where it is absent).
+
+    ``git push origin`` writes to origin's push URLs, which may differ from
+    its fetch URL (a fork), so each one is read. Any git failure is returned,
+    not raised: it leaves the push's outcome unknown.
+    """
+    try:
+        urls_proc = _git(
+            ["remote", "get-url", "--push", "--all", "origin"], GIT_STEP_TIMEOUT_S, repo_path
+        )
+        if urls_proc.returncode != 0:
+            return RuntimeError(f"git remote get-url: {urls_proc.stderr.strip()}")
+        urls = [u for u in urls_proc.stdout.split() if u]
+        if not urls:
+            return RuntimeError("origin has no push URL")
+        per_url = max(GIT_STEP_TIMEOUT_S, VERIFY_REMOTE_TIMEOUT_S // len(urls))
+        heads: list[str] = []
+        for url in urls:
+            proc = _git(["ls-remote", url, f"refs/heads/{branch}"], per_url, repo_path)
+            if proc.returncode != 0:
+                return RuntimeError(f"git ls-remote: {proc.stderr.strip()}")
+            out = proc.stdout.strip()
+            heads.append(out.split()[0] if out else "")
+    except Exception as e:
+        return e
+    return heads
+
+
 @_handler("git_push")
 async def _git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    from robothor.engine.spawn_cancel import tool_seconds_left
+
     repo_path = args.get("path") or ctx.workspace or None
     set_upstream = args.get("set_upstream", True)
+
+    push_timeout: float = PUSH_TIMEOUT_S
+    left = tool_seconds_left()
+    if left is not None:
+        push_timeout = min(PUSH_TIMEOUT_S, left - _FIXED_STEPS_S - _DEADLINE_MARGIN_S)
+        if push_timeout < MIN_PUSH_TIMEOUT_S:
+            return {
+                "error": (
+                    f"Not pushed: {left:.0f}s left under this tool's deadline is too short "
+                    "to push and verify; raise the agent's tool_timeout_seconds"
+                ),
+                "retryable": False,
+            }
 
     def _run() -> dict[str, Any]:
         # Check current branch — reject push on protected branches
         try:
-            branch_proc = subprocess.run(
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                cwd=repo_path,
-            )
+            branch_proc = _git(["rev-parse", "--abbrev-ref", "HEAD"], GIT_STEP_TIMEOUT_S, repo_path)
             current_branch = branch_proc.stdout.strip()
             if current_branch in PROTECTED_BRANCHES:
                 return {"error": f"Cannot push to protected branch: {current_branch}"}
         except Exception as e:
             return {"error": f"Failed to determine current branch: {e}"}
 
-        # Push origin <branch> explicitly, with or without -u, so the ref the
-        # verification below reads is the ref this push wrote.
-        cmd = ["git", "push", *(["-u"] if set_upstream else []), "origin", current_branch]
+        # Capture the commit before sending it and push that commit, so a commit
+        # made in this checkout meanwhile is neither sent nor checked by mistake.
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=PUSH_TIMEOUT_S,
-                cwd=repo_path,
+            head_proc = _git(["rev-parse", "HEAD"], GIT_STEP_TIMEOUT_S, repo_path)
+            sha = head_proc.stdout.strip()
+            if head_proc.returncode != 0 or not sha:
+                return {"error": f"Not pushed: cannot read HEAD: {head_proc.stderr.strip()}"}
+        except Exception as e:
+            return {"error": f"Not pushed: cannot read HEAD: {e}"}
+
+        try:
+            proc = _git(
+                ["push", "origin", f"{sha}:refs/heads/{current_branch}"], push_timeout, repo_path
             )
             if proc.returncode != 0:
                 return {"error": f"git push failed: {proc.stderr.strip()}"}
         except Exception as e:
             return {"error": f"git push failed: {e}"}
 
-        # A zero exit code is not proof the push landed. Verify against the
-        # remote before reporting success: local HEAD must equal the remote
-        # branch head. (A replayed result never reaches this handler; the
-        # effect layer does not cache git_push results, see effect_results.)
-        try:
-            head_proc = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                capture_output=True,
-                text=True,
-                timeout=VERIFY_HEAD_TIMEOUT_S,
-                cwd=repo_path,
-            )
-            if head_proc.returncode != 0:
-                raise RuntimeError(f"git rev-parse HEAD: {head_proc.stderr.strip()}")
-            remote_proc = subprocess.run(
-                ["git", "ls-remote", "origin", f"refs/heads/{current_branch}"],
-                capture_output=True,
-                text=True,
-                timeout=VERIFY_REMOTE_TIMEOUT_S,
-                cwd=repo_path,
-            )
-            if remote_proc.returncode != 0:
-                raise RuntimeError(f"git ls-remote: {remote_proc.stderr.strip()}")
-            local_head = head_proc.stdout.strip()
-            remote_out = remote_proc.stdout.strip()
-            remote_head = remote_out.split()[0] if remote_out else ""
-        except Exception as e:
+        # A zero exit code is not proof the push landed: read the branch back
+        # from where it was pushed. (A replayed result never reaches this
+        # handler; the effect layer never replays git_push, see effects.)
+        heads = _remote_heads(repo_path, current_branch)
+        if isinstance(heads, Exception):
             return {
                 "pushed": False,
                 "verified": False,
+                "outcome_unknown": True,
                 "branch": current_branch,
+                "sha": sha[:12],
                 "error": (
-                    f"push reported success but verification failed: {e}. "
+                    f"push reported success but verification failed: {heads}. "
                     "Whether the push landed is unknown."
                 ),
             }
-
-        if not remote_head or remote_head != local_head:
+        if not all(heads):
             return {
                 "pushed": False,
                 "verified": False,
                 "branch": current_branch,
-                "local_head": local_head[:12],
-                "remote_head": remote_head[:12] or None,
+                "local_head": sha[:12],
+                "remote_head": None,
+                "error": "push reported success but the branch is absent on origin - the push did not land",
+            }
+        other = next((h for h in heads if h != sha), None)
+        if other:
+            return {
+                "pushed": False,
+                "verified": False,
+                "branch": current_branch,
+                "local_head": sha[:12],
+                "remote_head": other[:12],
                 "error": (
-                    "push reported success but the remote branch head does not "
-                    "match local HEAD - the push did not land"
+                    f"origin's {current_branch} is at {other[:12]}, not the pushed commit "
+                    f"{sha[:12]}: the push did not land, or the branch moved since"
                 ),
             }
 
-        return {
+        result: dict[str, Any] = {
             "pushed": True,
             "verified": True,
             "branch": current_branch,
-            "sha": local_head[:12],
+            "sha": sha[:12],
             "output": proc.stdout.strip()[:1000],
         }
+        if set_upstream:
+            # Pushing a commit (not the branch) does not set tracking; set it here.
+            try:
+                up = _git(
+                    ["branch", f"--set-upstream-to=origin/{current_branch}", current_branch],
+                    GIT_STEP_TIMEOUT_S,
+                    repo_path,
+                )
+                result["upstream_set"] = up.returncode == 0
+            except Exception:
+                result["upstream_set"] = False
+        return result
 
     return await asyncio.to_thread(_run)
 

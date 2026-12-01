@@ -169,6 +169,15 @@ def _stored(result: Any) -> Any:
     return redact_tool_result(result)
 
 
+#: Tools whose identical call does new work each time, because what it acts on
+#: is read when it runs: ``git_push`` pushes whatever HEAD is then, and an agent
+#: calls it with the same (usually empty) arguments after every commit. Replaying
+#: the first push's result would report a later commit as pushed, so its
+#: result is never stored as a receipt (effect_results.cacheable) and a
+#: receipt an older release stored is never looked up (begin).
+NEVER_REPLAYED_TOOLS = frozenset({"git_push"})
+
+
 def fingerprint(tool_name: str, arguments: Any) -> str:
     if tool_name == "create_task" and isinstance(arguments, dict):
         # Presentation does not change the business action or its retry identity.
@@ -207,16 +216,17 @@ def begin(
         conn.cursor(cursor_factory=RealDictCursor) as cur,
     ):
         _lock(cur, context)
-        cur.execute(
-            """SELECT * FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
-               AND request_id=%s AND fingerprint=%s AND (state='confirmed'
-                 OR state='finished' AND resolution->>'source' IN ('tool_response','operator'))
-               ORDER BY created_at DESC LIMIT 1""",
-            (context.tenant_id, context.principal_id, context.request_id, digest),
-        )
-        confirmed = cur.fetchone()
-        if confirmed:
-            return dict(confirmed)
+        if tool_name not in NEVER_REPLAYED_TOOLS:
+            cur.execute(
+                """SELECT * FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
+                   AND request_id=%s AND fingerprint=%s AND (state='confirmed'
+                     OR state='finished' AND resolution->>'source' IN ('tool_response','operator'))
+                   ORDER BY created_at DESC LIMIT 1""",
+                (context.tenant_id, context.principal_id, context.request_id, digest),
+            )
+            confirmed = cur.fetchone()
+            if confirmed:
+                return dict(confirmed)
         # Three fences, each with its reason:
         # 1. the identical call (same tool and arguments) while unresolved, in
         #    any request, for as long as it is unresolved: never send twice;
