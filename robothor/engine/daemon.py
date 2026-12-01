@@ -30,6 +30,7 @@ from robothor.engine.config import EngineConfig
 from robothor.engine.health import serve_health, validate_engine_auth_configuration
 from robothor.engine.hooks import EventHooks
 from robothor.engine.lanes import install_lane_executor
+from robothor.engine.room_outbound import start_room_outbound
 from robothor.engine.runner import AgentRunner
 from robothor.engine.sanitize import sanitize_log as _sanitize
 from robothor.engine.scheduler import CronScheduler
@@ -39,7 +40,12 @@ from robothor.engine.shutdown_budget import (
     EVENT_WRITER_FLUSH_TIMEOUT_SECONDS,
     POLLING_STOP_TIMEOUT_SECONDS,
 )
-from robothor.engine.startup import StartupClock, warm_db_pool, warm_system_prompts
+from robothor.engine.startup import (
+    StartupClock,
+    freeze_startup_gc,
+    warm_db_pool,
+    warm_system_prompts,
+)
 from robothor.engine.telegram import TelegramBot
 from robothor.engine.workflow import WorkflowEngine
 from robothor.engine.workflow_registry import set_workflow_engine
@@ -404,9 +410,14 @@ def _set_daemon_start_ts() -> None:
     global _DAEMON_START_TS
     from datetime import datetime
 
-    ts = datetime.now(UTC).isoformat()
+    now = datetime.now(UTC)
+    ts = now.isoformat()
     _DAEMON_START_TS = ts
     os.environ["ROBOTHOR_DAEMON_START_TS"] = ts
+    # Settings are cached before this runs, so workspace recovery is told directly.
+    from robothor.rooms.recovery import record_boot
+
+    record_boot(now)
 
 
 def classify_reap_reason(
@@ -1428,6 +1439,20 @@ async def _bootstrap_owner_links() -> None:
         logger.exception("bootstrap_owner_person_links failed (non-fatal)")
 
 
+async def _reap_room_editions(config: Any) -> None:
+    """Fail workspace editions the previous process left ``building``: their
+    run died with it, and each holds its period until it is failed."""
+    try:
+        from robothor.rooms.recovery import reap_stale_editions
+
+        booted = datetime.fromisoformat(_DAEMON_START_TS) if _DAEMON_START_TS else None
+        reaped = await asyncio.to_thread(reap_stale_editions, config.tenant_id, booted_at=booted)
+        if reaped:
+            logger.info("Startup: failed %d orphaned workspace editions", len(reaped))
+    except Exception as e:  # noqa: BLE001 - recovery is best effort; the lazy reap remains
+        logger.warning("Startup workspace edition sweep failed: %s", _sanitize(e))
+
+
 async def _recover_interrupted_work(runner: Any, config: Any) -> None:
     """Resume interrupted runs, reap what is left, then recover repairs.
 
@@ -1448,6 +1473,8 @@ async def _recover_interrupted_work(runner: Any, config: Any) -> None:
     cleaned = await asyncio.to_thread(_cleanup_stale_runs, config.tenant_id)
     if cleaned:
         logger.info("Startup: cleaned %d stale agent runs", cleaned)
+
+    await _reap_room_editions(config)
 
     from robothor.engine.repair_recovery import recover as recover_repairs
 
@@ -1473,27 +1500,42 @@ async def _scan_fleet_and_warm_prompts(config: Any, clock: StartupClock) -> Any:
     return scan
 
 
+async def _warm_fleet_breakers(tenant_id: str) -> int:
+    """Best-effort warm-start of the rolling 24h SpendVelocityBreaker from agent_runs."""
+    from robothor.engine.fleet_breakers import get_fleet_breakers
+
+    seeded = await asyncio.to_thread(
+        get_fleet_breakers().spend_breaker.seed_from_runs,
+        tenant_id=tenant_id,
+    )
+    if seeded:
+        logger.info("Startup: warmed SpendVelocityBreaker from %d recent run(s)", seeded)
+    return seeded
+
+
 async def _recover_scan_and_restore(runner: Any, config: Any, clock: StartupClock) -> Any:
     """The concurrent middle of startup; returns the one manifest scan.
 
-    Recovery, coding jobs, the manifest scan (with the system-prompt warm)
-    and the webchat session read do not depend on one another, so they run
-    together. The sessions are then applied on the loop, with the chat
-    config in place so the cache pins THIS engine's main session key:
-    Telegram, Slack and inbound channels share that cache, and none of them
-    has started yet.
+    Recovery, coding jobs, the manifest scan (with the system-prompt warm),
+    fleet spend-breaker warm-start, and the webchat session read do not depend
+    on one another, so they run together. The sessions are then applied on the
+    loop, with the chat config in place so the cache pins THIS engine's main
+    session key: Telegram, Slack and inbound channels share that cache, and
+    none of them has started yet.
     """
     from robothor.engine import chat, chat_restore
 
-    _recovered, _coding, scan, sessions = await clock.together(
+    _recovered, _coding, scan, sessions, _seeded = await clock.together(
         recovery=_recover_interrupted_work(runner, config),
         coding_jobs=_start_coding_jobs(),  # resume interrupted Claude Code jobs, reap old ones
         manifests=_scan_fleet_and_warm_prompts(config, clock),
         sessions=asyncio.to_thread(chat_restore.load_persisted_sessions, config),
+        fleet_breakers=_warm_fleet_breakers(config.tenant_id),
     )
     chat.init_chat(runner, config, restore=False)
     if sessions is not None:
         chat_restore.apply_restored_sessions(sessions)
+    await clock.step("gc_freeze", asyncio.to_thread(freeze_startup_gc))
     return scan
 
 
@@ -1587,7 +1629,7 @@ async def main() -> int:
 
     scan = await _recover_scan_and_restore(runner, config, clock)
 
-    _spawn_mcp_prewarm()
+    _spawn_background_starts(config)
 
     _init_fleet_capacity(config)
 
@@ -1906,6 +1948,13 @@ async def _stop_coding_jobs() -> None:
         logger.debug("Coding job shutdown failed: %s", e)
 
 
+def _spawn_background_starts(config: EngineConfig) -> None:
+    """Background work started once at boot, never awaited."""
+    _spawn_mcp_prewarm()
+    # Approved workspace emails of this engine's tenant (robothor/engine/room_outbound.py).
+    start_room_outbound(config)
+
+
 def _spawn_mcp_prewarm() -> None:
     """Start the adapter pre-warm in the background, never awaited: a slow MCP
     server must not delay startup."""
@@ -2184,6 +2233,15 @@ async def _run_tick_detectors(tick_count: int, tenant_id: str) -> None:
                 logger.info("Detectors: %d tool-degradation alerts fired", fired)
         except Exception as e:  # noqa: BLE001 - the alarm's own failure is a WARNING; next tick retries
             logger.warning("Detectors: pattern checks failed: %s", e)
+
+        # Datadog watch for this engine's own tenant (datadog_watch.py says
+        # why). It calls a vendor, so it runs in the background, not inline.
+        try:
+            from robothor.engine.datadog_watch import start_datadog_watch
+
+            start_datadog_watch(tenant_id)
+        except Exception as e:  # noqa: BLE001 - the alarm's own failure is a WARNING; next tick retries
+            logger.warning("Detectors: datadog watch not started: %s", e)
 
     # Zombie runner: every 20 ticks = 10 minutes
     if tick_count % 20 == 0:

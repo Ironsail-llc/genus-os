@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from robothor.engine.json_utils import strip_llm_wrappers
 from robothor.engine.task_registry import get_task_registry
 
 if TYPE_CHECKING:
@@ -557,7 +558,11 @@ class HookRegistry:
 
             if run.output_text:
                 try:
-                    data = json.loads(run.output_text)
+                    # Security decision: accept only whole-response or fenced JSON
+                    # (never extract embedded spans from surrounding prose).
+                    data = json.loads(strip_llm_wrappers(run.output_text))
+                    if not isinstance(data, dict):
+                        raise ValueError("Agent hook output must be a JSON object")
                     action = HookAction(data.get("action", "allow"))
                     return HookResult(
                         action=action,

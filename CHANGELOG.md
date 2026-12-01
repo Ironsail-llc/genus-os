@@ -1,3 +1,80 @@
+## [1.145.0](https://github.com/Ironsail-llc/genus-os/compare/v1.144.1...v1.145.0) (2026-12-01)
+
+### Features
+
+* **engine:** add uniform fleet circuit breakers (GEN-1028) ([#962](https://github.com/Ironsail-llc/genus-os/issues/962)) ([d64fd4f](https://github.com/Ironsail-llc/genus-os/commit/d64fd4ff6b5aa3da35fc54a3e5209d43c5f395fb))
+
+### Performance Improvements
+
+* **engine:** freeze startup GC objects and reset bench warmup (GEN-1072) ([#967](https://github.com/Ironsail-llc/genus-os/issues/967)) ([6a37032](https://github.com/Ironsail-llc/genus-os/commit/6a3703290d594344c6fdb2e8770576b17ac44e06))
+
+## [1.144.1](https://github.com/Ironsail-llc/genus-os/compare/v1.144.0...v1.144.1) (2026-12-01)
+
+### Bug Fixes
+
+* **coding:** bundle codex-package and collapse bwrap paths (GEN-1063) ([#963](https://github.com/Ironsail-llc/genus-os/issues/963)) ([e7a826a](https://github.com/Ironsail-llc/genus-os/commit/e7a826ad8a0fab4bb7fcc4b069ce9116cf50a0d7))
+
+## [1.144.0](https://github.com/Ironsail-llc/genus-os/compare/v1.143.0...v1.144.0) (2026-12-01)
+
+### Features
+
+* **coding:** add Codex CLI backend for coding and review jobs (GEN-1063) ([#961](https://github.com/Ironsail-llc/genus-os/issues/961)) ([d64ef34](https://github.com/Ironsail-llc/genus-os/commit/d64ef348cd08e5bf865b8e846365b8e6c8adf256))
+
+## [1.143.0](https://github.com/Ironsail-llc/genus-os/compare/v1.142.0...v1.143.0) (2026-12-01)
+
+### Features
+
+* **engine:** add tiers, litellm memory, and llm steps (GEN-1027) ([#960](https://github.com/Ironsail-llc/genus-os/issues/960)) ([c67b32f](https://github.com/Ironsail-llc/genus-os/commit/c67b32ffc912d9096e26f2f06bd0b3b18f3960bb))
+
+## [1.142.0](https://github.com/Ironsail-llc/genus-os/compare/v1.141.0...v1.142.0) (2026-11-30)
+
+### Features
+
+* **engine:** optimize prompts, json parsing, guardrails, and breakers (GEN-1022) ([#957](https://github.com/Ironsail-llc/genus-os/issues/957)) ([ff46d16](https://github.com/Ironsail-llc/genus-os/commit/ff46d164bf1ea95ed0893080a76a8b818390cddf))
+
+## [1.141.0](https://github.com/Ironsail-llc/genus-os/compare/v1.140.0...v1.141.0) (2026-11-28)
+
+### Features
+
+* **engine:** let a parent tenant's agent run a child's tools (GEN-925) ([#949](https://github.com/Ironsail-llc/genus-os/issues/949)) ([28a4321](https://github.com/Ironsail-llc/genus-os/commit/28a4321d02c84dbb29d5f3ff57435ecc329c3a89))
+
+## [1.140.0](https://github.com/Ironsail-llc/genus-os/compare/v1.139.0...v1.140.0) (2026-11-26)
+
+### Features
+
+* **engine:** deliver datadog findings and alerts per tenant (GEN-899) ([#943](https://github.com/Ironsail-llc/genus-os/issues/943)) ([6ad5dae](https://github.com/Ironsail-llc/genus-os/commit/6ad5daea3567eeb64034ea6d39ba7687b0d86d4b))
+
+## [1.139.0](https://github.com/Ironsail-llc/genus-os/compare/v1.138.3...v1.139.0) (2026-11-26)
+
+### Features
+
+* **engine:** datadog tools, logs page, watch and alert intake (GEN-888) ([#939](https://github.com/Ironsail-llc/genus-os/issues/939)) ([0767519](https://github.com/Ironsail-llc/genus-os/commit/07675190fc7dcac48dc62ef3562ed8e49bebecf0)), closes [#932](https://github.com/Ironsail-llc/genus-os/issues/932) [#930](https://github.com/Ironsail-llc/genus-os/issues/930) [#934](https://github.com/Ironsail-llc/genus-os/issues/934) [#931](https://github.com/Ironsail-llc/genus-os/issues/931) [#935](https://github.com/Ironsail-llc/genus-os/issues/935) [#928](https://github.com/Ironsail-llc/genus-os/issues/928) [#927](https://github.com/Ironsail-llc/genus-os/issues/927) [#933](https://github.com/Ironsail-llc/genus-os/issues/933) [#929](https://github.com/Ironsail-llc/genus-os/issues/929) [#926](https://github.com/Ironsail-llc/genus-os/issues/926)
+* **engine:** read datadog per tenant behind a scope filter (GEN-889) ([#926](https://github.com/Ironsail-llc/genus-os/issues/926)) ([79dca75](https://github.com/Ironsail-llc/genus-os/commit/79dca753d03d41cfd724d27750d5ceacd628496a))
+
+## [1.138.3](https://github.com/Ironsail-llc/genus-os/compare/v1.138.2...v1.138.3) (2026-11-23)
+
+### Bug Fixes
+
+* **engine:** name each block's props in the publish tool (GEN-858) ([#907](https://github.com/Ironsail-llc/genus-os/issues/907)) ([080aea4](https://github.com/Ironsail-llc/genus-os/commit/080aea43dd251344ae3d6ef2b68ae41ceef3b6cd))
+
+## [1.138.2](https://github.com/Ironsail-llc/genus-os/compare/v1.138.1...v1.138.2) (2026-11-22)
+
+### Bug Fixes
+
+* **engine:** hand a workspace run its publish tool (GEN-857) ([#906](https://github.com/Ironsail-llc/genus-os/issues/906)) ([0720f64](https://github.com/Ironsail-llc/genus-os/commit/0720f6449f2c5f1ec2cd1365c67211fb7c2d4eb4))
+
+## [1.138.1](https://github.com/Ironsail-llc/genus-os/compare/v1.138.0...v1.138.1) (2026-11-22)
+
+### Bug Fixes
+
+* **crm:** ask the platform company's engine for its agents (GEN-856) ([#905](https://github.com/Ironsail-llc/genus-os/issues/905)) ([873f5f7](https://github.com/Ironsail-llc/genus-os/commit/873f5f7ef84e720f5453107c8ec4cb9dc41366b8))
+
+## [1.138.0](https://github.com/Ironsail-llc/genus-os/compare/v1.137.0...v1.138.0) (2026-11-22)
+
+### Features
+
+* **engine:** shared workspaces for reports, agents and tasks (GEN-841) ([#900](https://github.com/Ironsail-llc/genus-os/issues/900)) ([ee9720e](https://github.com/Ironsail-llc/genus-os/commit/ee9720e691dc3ecd377475a60d5f5024b8a1157e))
+
 ## [1.137.0](https://github.com/Ironsail-llc/genus-os/compare/v1.136.2...v1.137.0) (2026-11-19)
 
 ### Features

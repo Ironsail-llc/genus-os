@@ -353,14 +353,42 @@ Or in chat: a delivery agent with the `list_pending_approvals` /
 `approve_workflow_step` / `reject_workflow_step` tools relays the operator's
 answer, and the engine picks it up on the next watchdog tick (≤1 min).
 
+#### Lightweight LLM and classification steps
+
+When a workflow step only needs a single completion, extraction, or classification —
+not a multi-turn tool loop — use `type: llm` or `type: classify`:
+
+```yaml
+  - id: triage
+    type: classify
+    model: fast
+    prompt: "Classify this message: {{ trigger.body }}"
+    categories: [billing, support, spam]
+
+  - id: summarize
+    type: llm
+    model: fast
+    prompt: "Summarize in one sentence: {{ trigger.body }}"
+    max_tokens: 128
+```
+
+- Both step types resolve `model` via `models.tiers` in `_defaults.yaml` (defaulting to the `fast` tier), call the pooled completion layer directly, and are safe inside `parallel` steps and `concurrent: true` workflows.
+- `classify` normalizes the chosen label into `steps.<id>.output_text` and writes `{category, confidence, reasoning}` to `steps.<id>.tool_output`.
+- `llm` writes the response to `steps.<id>.output_text` and, when `output_schema` is provided or a JSON object is returned, writes the parsed object to `steps.<id>.tool_output`.
+
 Or from the Helm: `GET /api/approvals` lists everything waiting on a person —
 workflow steps, `ask_user` questions and proposed actions (`operation_actions`
 in review, `kind: "action"`) in one list — and
 `POST /api/approvals/{kind}/{id}` answers one. Both are scoped to the tenant
 the session acts in: an owner or admin of that tenant sees and decides only
-its rows, an id from another tenant is a 404, and members and viewers get a
-403. Each decision records `operator:<user>` on the row and in the audit log
-with the tenant.
+its rows, an id from another tenant is a 404, and viewers get a 403. Each
+decision records `operator:<user>` on the row and in the audit log with the
+tenant. The one exception is a member's own proposed action: a `member` or
+`user` gets `{count, pending, scope: "own"}` holding only the actions their
+own interactive turn proposed in a task workspace they can still post in,
+whose task is assigned to them, and may decide only those (recorded as
+`member:<user>`); everything else stays operator-only (see "Answering from
+the Helm" in [System architecture](SYSTEM_ARCHITECTURE.md)).
 
 A **tool-permission escalation** is the third kind and is deliberately not in
 that list: it lives in the engine's memory with a coroutine blocked on it, so a

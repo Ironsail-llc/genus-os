@@ -240,6 +240,9 @@ class ToolContext:
     # user_role, trigger and identity. Read from the run's published toolset
     # (capability_tier.current_run_tier) when the call is dispatched.
     capability_tier: str = ""
+    # The run's trace id, "" outside a traced run. Carried so a call made on
+    # the caller's behalf (``tool_call``) names the same trace on its log line.
+    trace_id: str = ""
 
 
 def get_db() -> Any:
@@ -283,6 +286,8 @@ def builtin_handlers() -> dict[str, Any]:
         code_exec,
         config_tools,
         crm,
+        datadog_logs,
+        datadog_more,
         desktop,
         devops_metrics,
         experiment,
@@ -305,11 +310,17 @@ def builtin_handlers() -> dict[str, Any]:
         n8n,
         observability,
         org,
+        org_remote,
         pdf,
         plugins,
         pr_review,
         reasoning,
         reports,
+        room_editions,
+        room_periods,
+        room_runs,
+        room_tasks,
+        rooms,
         sales,
         skills,
         spawn,
@@ -360,8 +371,12 @@ def builtin_handlers() -> dict[str, Any]:
         github_api,
         devops_metrics,
         n8n,
+        datadog_logs,
+        datadog_more,
         identity,
         reports,
+        rooms,
+        room_periods,
         sales,
         mcp_client,
         timing,
@@ -376,6 +391,10 @@ def builtin_handlers() -> dict[str, Any]:
         workflows,
         plugins,
         org,
+        org_remote,
+        room_editions,
+        room_runs,
+        room_tasks,
     ]:
         all_handlers.update(mod.HANDLERS)
 
@@ -725,6 +744,7 @@ async def _execute_tool(
     is_benchmark: bool = False,
     identity: IdentityContext | None = None,
     capability_tier: str = "",
+    trace_id: str = "",
 ) -> dict[str, Any]:
     """Route tool call to the correct handler.
 
@@ -751,6 +771,7 @@ async def _execute_tool(
         identity=identity,
         # An explicit tier is a caller's (tool_call's call_kwargs); else the run's.
         capability_tier=capability_tier or current_run_tier(),
+        trace_id=trace_id,
     )
     # ── A `tenant` argument: may this call act in that tenant? ──
     # Decided against the run's OWN context, before anything is reserved or
@@ -835,7 +856,10 @@ async def _dispatch_admitted(
                 status="ok" if decision.action == "answered" else "denied",
                 error=decision.note if decision.action == "refused" else None,
             )
-            if decision.action == "answered" and crossing is not None:
+            # A crossing answered from the guard is still a crossing. The
+            # remote tools admit themselves (crossing None), so asked too;
+            # `audit_answered` writes nothing for a call that crossed nothing.
+            if decision.action == "answered":
                 from robothor.engine.tools.cross_tenant import audit_answered
 
                 audit_answered(name, args, ctx, "repeat")

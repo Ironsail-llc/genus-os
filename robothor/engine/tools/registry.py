@@ -16,6 +16,7 @@ from robothor.engine.tools.constants import (
     CORE_TOOLS,
     GOAL_TOOLS,
     OPT_IN_TOOLS,
+    ROOM_TOOLS,
     SPAWN_TOOLS,
     TODO_TOOLS,
     TOOLSEARCH_TOOLS,
@@ -588,6 +589,27 @@ def _score_tool(
     return total, covered
 
 
+#: What a workspace run is always handed, advertised with its schema: the tool
+#: the run exists to call. Reaching it through ``tool_search`` is not enough,
+#: because a scheduled run's service role may not be allowed to search.
+_ROOM_RUN_TOOLS = frozenset({"room_publish_edition"})
+
+
+def _room_run_tools(agent_id: str) -> frozenset[str]:
+    """``_ROOM_RUN_TOOLS`` for the workspace's own agent inside its run, else nothing.
+
+    A sub-agent runs inside its parent's run and inherits the carrier, but can
+    never publish, so it is not offered the tool."""
+    try:
+        from robothor.rooms.run_context import current_room_run
+    except ImportError:  # the rooms package is optional to the tool registry
+        return frozenset()
+    run = current_room_run()
+    if run is None or not run.session_key.startswith(f"agent:{agent_id}:room:"):
+        return frozenset()
+    return _ROOM_RUN_TOOLS
+
+
 class ToolRegistry:
     """Registry of available tools with schema filtering per agent."""
 
@@ -858,6 +880,7 @@ class ToolRegistry:
         autonomy: bool = False,
         recent: frozenset[str] = frozenset(),
         tier: str = "",
+        eager: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """Return filtered tool schemas for an agent based on allow/deny lists.
 
@@ -880,15 +903,23 @@ class ToolRegistry:
 
         ``tier`` is the run's capability tier (``capability_tier``);
         see :meth:`get_tool_names`.
+
+        ``eager`` adds this run's own up-front tools to the manifest's
+        ``tools_eager`` (the remote tools, for a run that reaches another
+        tenant). Like ``recent``, it never widens reach.
         """
         self._refresh_plugin_schemas_if_stale()
         names = self._get_filtered_names(config, tier)
         if self.should_defer(config, tier=tier):
             seen: set[str] = set()
             advertised: list[str] = []
-            eager = set(getattr(config, "tools_eager", None) or ())
+            up_front = (
+                set(getattr(config, "tools_eager", None) or ())
+                | _room_run_tools(config.id)
+                | set(eager)
+            )
             for n in [*names, *sorted(TOOLSEARCH_TOOLS)]:
-                in_core = n in CORE_TOOLS or n in TOOLSEARCH_TOOLS or n in recent or n in eager
+                in_core = n in CORE_TOOLS or n in TOOLSEARCH_TOOLS or n in recent or n in up_front
                 if in_core and n in self._schemas and n not in seen:
                     seen.add(n)
                     advertised.append(n)
@@ -1154,11 +1185,12 @@ class ToolRegistry:
             from robothor.goals.tools import TOOL_NAMES
 
             names.extend(n for n in sorted(TOOL_NAMES) if n in self._schemas and n not in names)
+            # The workspace tools are the main agent's, for every staff role.
+            names.extend(n for n in sorted(ROOM_TOOLS) if n in self._schemas and n not in names)
 
-        if config.id == "main":
-            from robothor.goals.tools import TOOL_NAMES
-
-            names.extend(n for n in sorted(TOOL_NAMES) if n in self._schemas and n not in names)
+        # A workspace run exists to publish: its tool is part of the toolset
+        # for the agent the workspace uses (a manifest deny still wins).
+        names.extend(n for n in _room_run_tools(config.id) if n in self._schemas and n not in names)
 
         if config.tools_denied:
             # Support glob patterns (e.g. "mcp_*", "gws_*") in tools_denied
@@ -1234,6 +1266,7 @@ class ToolRegistry:
         is_benchmark: bool = False,
         identity: IdentityContext | None = None,
         capability_tier: str = "",
+        trace_id: str = "",
     ) -> dict[str, Any]:
         """Execute a tool and return the result dict.
 
@@ -1250,6 +1283,8 @@ class ToolRegistry:
             capability_tier: The role capability tier the call runs under.
                 Empty (every ordinary caller) means the run's effective tier;
                 ``tool_call`` passes its caller's through ToolContext.call_kwargs.
+            trace_id: The run's trace id, named on the call's ``event=tool_call``
+                line. Empty outside a traced run (a workflow step).
         """
         # Match supplied argument names to this tool's declared parameters,
         # ignoring case and underscores. 82 tools are snake_case and 26 are
@@ -1292,6 +1327,7 @@ class ToolRegistry:
                             is_benchmark=is_benchmark,
                             identity=identity,
                             capability_tier=capability_tier,
+                            trace_id=trace_id,
                         )
             else:
                 return await _execute_tool(
@@ -1308,6 +1344,7 @@ class ToolRegistry:
                     is_benchmark=is_benchmark,
                     identity=identity,
                     capability_tier=capability_tier,
+                    trace_id=trace_id,
                 )
         except (WorkflowDeadlineError, RuntimeDeadlineError):
             # NOT this tool's timeout. `spawn_agent` runs a child

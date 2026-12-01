@@ -95,6 +95,14 @@ JUSTIFIED_WITHOUT_OPERATOR_GATE: dict[str, str] = {
         "/api/auth/sso|refresh|logout and _authorization_denial() returns None for "
         "/api/auth/*; requiring an operator session to *create* a session is circular."
     ),
+    "/api/org/remote": (
+        "Engine-to-engine remote tool calls, never a person: _authorization_denial() "
+        "refuses any caller that is not a service token carrying org:remote, and "
+        "routers/org_remote.py repeats that check, takes the home tenant from the "
+        "token, requires the target to be a descendant, an acting owner for a write "
+        "and the parent's child data access for a person-less read. Covered by "
+        "crm/bridge/tests/test_org_remote.py."
+    ),
     "/api/people": (
         "Tenant CRM data written by member sessions and agent tokens — "
         "_authorization_denial() requires the bridge:write scope and BridgeMiddleware "
@@ -123,6 +131,14 @@ JUSTIFIED_WITHOUT_OPERATOR_GATE: dict[str, str] = {
     "/api/routines": (
         "Tenant-scoped scheduled work (every DAL call takes tenant_id) — bridge:write "
         "scope + BridgeMiddleware tenant pinning, same as /api/people."
+    ),
+    "/api/rooms": (
+        "Workspaces are per-room, not per-tenant, so no tenant-wide operator gate "
+        "fits: bridge:write scope + BridgeMiddleware tenant pinning, and every "
+        "handler opens with _guard(request, ...) or _human(request), which refuse "
+        "service tokens and ask robothor.rooms.access (404 without access, 403 "
+        "without the action). Admin-only routes (reassign, unarchive, scope=all) "
+        "need the tenant owner/admin role there. test_rooms_router_gates.py pins it."
     ),
     "/api/tasks": (
         "Tenant CRM data under bridge:write; the authority-bearing actions "
@@ -319,6 +335,9 @@ EXPECTED_ROUTER_MODULES = frozenset(
         # contributing routes, the prefix would keep the count honest while the
         # one gated route under it disappeared.
         "routers.memory_facts",
+        # Workspaces: on the allowlist above, so named here for the same reason
+        # as memory_facts -- the prefix must not outlive the routes it excuses.
+        "routers.rooms",
     }
 )
 

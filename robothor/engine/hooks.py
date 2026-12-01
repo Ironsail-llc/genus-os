@@ -21,7 +21,6 @@ import contextlib
 import json
 import logging
 import os
-import re
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +33,7 @@ from robothor.engine.deferrals import DeferredRuns
 from robothor.engine.delivery import deliver
 from robothor.engine.models import TriggerType
 from robothor.engine.task_registry import get_task_registry
+from robothor.engine.untrusted import neutralise_boundary
 from robothor.engine.workflow_backlog import WorkflowBacklog, workflow_event
 
 MAX_RETRIES = 3
@@ -224,12 +224,38 @@ def build_event_triggers(
     return dict(_LEGACY_EVENT_TRIGGERS)
 
 
-_BOUNDARY_CLOSE = re.compile(r"</\s*(untrusted_content)", re.IGNORECASE)
+async def _handle_datadog_event(
+    decoded: dict[str, Any], redis_client: Any, message_id: str, hooks: Any
+) -> None:
+    from robothor.engine.datadog_delivery import handle_stream_event
+
+    await handle_stream_event(decoded, redis_client, hooks, message_id=message_id)
 
 
-def _neutralise_boundary(text: str) -> str:
-    """Stop external text from closing the untrusted-content boundary early."""
-    return _BOUNDARY_CLOSE.sub(r"<\\/\1", text)
+#: Streams the platform itself handles, whatever the manifests say: stream ->
+#: ``async handler(decoded envelope, redis client, stream entry id, the
+#: EventHooks)``. Only the engine that owns an event runs its handler. A
+#: handler that raises has the event moved to ``<stream>:dlq``.
+_PLATFORM_STREAM_HANDLERS: dict[str, Any] = {"datadog": _handle_datadog_event}
+
+
+def _datadog_in_use() -> bool:
+    from robothor.settings import get_settings
+
+    return bool(get_settings().integrations.datadog_scopes.strip())
+
+
+def platform_streams() -> tuple[str, ...]:
+    """The platform streams this engine reads, on top of its manifests' hooks.
+
+    ``datadog`` (monitor alerts) is read once the instance uses Datadog, that
+    is once ``ROBOTHOR_DATADOG_SCOPES`` is set; an instance without it adds no
+    stream and no consumer group.
+    """
+    return ("datadog",) if _datadog_in_use() else ()
+
+
+_neutralise_boundary = neutralise_boundary
 
 
 def _format_event_block(stream: str, event_type: str, envelope: dict[str, Any]) -> str:
@@ -758,6 +784,8 @@ class EventHooks:
 
         # Build triggers from manifests (with legacy fallback)
         self._event_triggers = build_event_triggers(self.config.manifest_dir, manifests)
+        for platform_stream in platform_streams():
+            self._event_triggers.setdefault(platform_stream, [])
         bare_streams = list(self._event_triggers.keys())
 
         # Build prefixed stream keys and a reverse lookup
@@ -896,6 +924,25 @@ class EventHooks:
         retry_workflows = {w for w in decoded.get(RETRY_WORKFLOWS_FIELD, "").split(",") if w}
         addressed = bool(retry_agents or retry_workflows)
 
+        # The platform's own handler for this stream (a copy addressed to
+        # agents or workflows was already handled the first time).
+        # Only a stream this instance subscribes to as a platform stream: a
+        # manifest's own stream that happens to share the name is left alone.
+        platform_handler = _PLATFORM_STREAM_HANDLERS.get(bare_stream)
+        if platform_handler is not None and not addressed and bare_stream in platform_streams():
+            try:
+                entry_id = msg_id.decode() if isinstance(msg_id, bytes) else str(msg_id)
+                await platform_handler(decoded, redis_client, entry_id, self)
+            except Exception as e:
+                logger.error(
+                    "Platform handler for %s failed (%s); moving the event to the DLQ",
+                    bare_stream,
+                    type(e).__name__,
+                )
+                await self._dead_letter(
+                    redis_client, self._source_key.get(stream, stream), decoded, event_type
+                )
+
         # Matching workflows first: the event goes to each one's backlog, in
         # the order events were read, before it is acknowledged; the backlog
         # runs it, so the event's agent runs below never delay it.
@@ -1003,6 +1050,17 @@ class EventHooks:
 
             try:
                 from robothor.engine.config import load_agent_config
+                from robothor.engine.fleet_breakers import check_hook_breaker, record_run_outcome
+
+                if check_hook_breaker(agent_id, tenant_id=self.config.tenant_id):
+                    logger.warning(
+                        "Hook requeued: circuit breaker open for %s (%s:%s)",
+                        agent_id,
+                        bare_stream,
+                        event_type,
+                    )
+                    busy_agents.append(agent_id)
+                    return
 
                 agent_config = load_agent_config(
                     agent_id, self.config.manifest_dir, trigger_type=TriggerType.HOOK
@@ -1024,7 +1082,17 @@ class EventHooks:
                 if agent_config:
                     await deliver(agent_config, run)
 
-                if run.status.value in ("failed", "timeout"):
+                failed_flag = run.status.value in ("failed", "timeout")
+                record_run_outcome(
+                    agent_id,
+                    agent_id=agent_id,
+                    ok=not failed_flag,
+                    error=getattr(run, "error_message", None) if failed_flag else None,
+                    run_id=getattr(run, "id", None),
+                    cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
+                )
+
+                if failed_flag:
                     failed_agents.append(agent_id)
                 elif (
                     run.status.value == "completed"
@@ -1052,6 +1120,12 @@ class EventHooks:
             except Exception as e:
                 logger.error("Hook execution failed for %s: %s", agent_id, e)
                 failed_agents.append(agent_id)
+                try:
+                    from robothor.engine.fleet_breakers import record_run_outcome
+
+                    record_run_outcome(agent_id, agent_id=agent_id, ok=False, error=str(e))
+                except Exception:  # noqa: BLE001 - best-effort breaker tracking
+                    logger.debug("Hook breaker failure recording failed", exc_info=True)
             finally:
                 await release(agent_id)
 
@@ -1097,11 +1171,21 @@ class EventHooks:
 
         try:
             from robothor.engine.config import load_agent_config
+            from robothor.engine.fleet_breakers import (
+                check_hook_breaker,
+                record_run_outcome,
+                release_breaker_probe,
+            )
+
+            if check_hook_breaker(agent_id, tenant_id=self.config.tenant_id):
+                logger.warning("Downstream hook skipped: circuit breaker open for %s", agent_id)
+                return
 
             agent_config = load_agent_config(
                 agent_id, self.config.manifest_dir, trigger_type=TriggerType.HOOK
             )
             if not agent_config:
+                release_breaker_probe(agent_id)
                 logger.warning("Downstream agent config not found: %s", agent_id)
                 return
 
@@ -1121,6 +1205,16 @@ class EventHooks:
 
             await deliver(agent_config, run)
 
+            failed_flag = run.status.value in ("failed", "timeout")
+            record_run_outcome(
+                agent_id,
+                agent_id=agent_id,
+                ok=not failed_flag,
+                error=getattr(run, "error_message", None) if failed_flag else None,
+                run_id=getattr(run, "id", None),
+                cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
+            )
+
             logger.info(
                 "Downstream complete: %s status=%s",
                 agent_id,
@@ -1128,6 +1222,12 @@ class EventHooks:
             )
         except Exception as e:
             logger.error("Downstream execution failed for %s: %s", agent_id, e)
+            try:
+                from robothor.engine.fleet_breakers import record_run_outcome
+
+                record_run_outcome(agent_id, agent_id=agent_id, ok=False, error=str(e))
+            except Exception:  # noqa: BLE001 - best-effort breaker tracking
+                logger.debug("Downstream breaker failure recording failed", exc_info=True)
         finally:
             await release(agent_id)
 
@@ -1150,6 +1250,22 @@ class EventHooks:
         workflow is busy or the tool-call rate limit is full.
         """
         workflow_id = wf.id
+        from robothor.engine.fleet_breakers import is_workflow_breaker_blocked
+
+        if is_workflow_breaker_blocked(f"workflow:{workflow_id}"):
+            logger.warning(
+                "Hook workflow skipped: circuit breaker open for workflow:%s (%s:%s)",
+                workflow_id,
+                stream,
+                event_type,
+            )
+            await self._dead_letter(
+                redis_client,
+                self._source_key.get(prefixed_stream, prefixed_stream),
+                {**envelope, RETRY_WORKFLOWS_FIELD: workflow_id},
+                event_type,
+            )
+            return
         if (
             not wf.concurrent
             and not _requeues_when_busy(wf, stream, event_type)

@@ -310,6 +310,19 @@ def _mount_subsystem_routers(
 
     register_admin_tools(app)
 
+    # Remote tools: a parent tenant's agent running a tool a plugin here
+    # declared remote. The plugins, the registry and the dispatch live in THIS
+    # process, so the bridge forwards the parent's call here.
+    from robothor.engine.admin_remote_tools import register as register_admin_remote_tools
+
+    register_admin_remote_tools(app)
+
+    # Workspace routes that start runs (a period's edition). The run lives in
+    # THIS process; the bridge serves the rest of /api/rooms.
+    from robothor.engine.rooms_api import register as register_rooms_api
+
+    register_rooms_api(app)
+
     # The receiving half of an armed plugin channel. `Channel.inbound_router`
     # has been a declared-and-empty slot since the channel protocol landed, and
     # a channel that receives over HTTP cannot mount itself. Only channels the
@@ -319,6 +332,11 @@ def _mount_subsystem_routers(
     from robothor.engine.channels.routers import mount_plugin_channel_routers
 
     mount_plugin_channel_routers(app, runner=runner, tenant_id=config.tenant_id)
+
+    # Uniform fleet circuit-breaker inspection and operator kill-switch API.
+    from robothor.engine.routers.breakers import register as register_breakers
+
+    register_breakers(app)
 
 
 async def _sales_runtime_readiness(scheduler: Any) -> str:
