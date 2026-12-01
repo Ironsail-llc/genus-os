@@ -28,6 +28,10 @@ class Binding:
     token_remaining: int | None = None
     run_id: str = ""
     yield_requested: bool = False
+    # Set when provider admission refused a request because the remaining
+    # ceiling could not cover even its input bound: nothing was spent, yet the
+    # run is stopped by the budget all the same.
+    admission_refused: bool = False
     runs: dict[str, AgentRun] = field(default_factory=dict)
     provider_budget: Any = field(default=None, init=False)
 

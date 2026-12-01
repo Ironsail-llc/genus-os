@@ -272,10 +272,15 @@ class GoalController:
                 run_id=run.id if run else current.run_id or None,
                 tokens=spent,
                 cost=sum(r.total_cost_usd for r in all_runs),
-                budget_exhausted=any(r.budget_exhausted for r in all_runs),
-                # Only blame the parent when its clamped ceiling is what the run
-                # actually reached; a run stopped by something smaller is its own.
-                budget_bound_by=bound_by if spent >= remaining else goal["id"],
+                budget_exhausted=(
+                    current.admission_refused or any(r.budget_exhausted for r in all_runs)
+                ),
+                # Only blame the parent when its clamped ceiling is what stopped
+                # the run: either it was reached, or it could not admit even one
+                # request. A run stopped by something smaller is its own.
+                budget_bound_by=(
+                    bound_by if spent >= remaining or current.admission_refused else goal["id"]
+                ),
                 checkpoint=live_run.output_text or "" if live_run else "",
                 interrupted=run is None,
                 error=error,

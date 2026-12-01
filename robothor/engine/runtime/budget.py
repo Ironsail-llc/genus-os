@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import threading
+
+logger = logging.getLogger(__name__)
 
 
 class SharedBudget:
@@ -13,7 +16,6 @@ class SharedBudget:
         self._charges: dict[str, int] = {}
         self._settled: dict[str, int] = {}
         self._lock = threading.Lock()
-        self._overrun = False
 
     @property
     def charged(self) -> int:
@@ -47,11 +49,15 @@ class SharedBudget:
                 # A single call reporting more than its ESTIMATED bound is
                 # tokenizer variance, not a provider contract violation: the
                 # bound is context_fit.estimate_for(), a heuristic, and a real
-                # provider tokenizer can legitimately exceed it. Record the
+                # provider tokenizer can legitimately exceed it. Log the
                 # overrun, but do NOT poison the budget and do NOT raise --
                 # _charges[call_id] already holds the true usage, so the
                 # cumulative check in reserve() remains a correct hard stop.
                 # Latching here (and raising) blocked goals at 1-21% of budget
-                # spent with the misleading "shared budget exhausted" message;
-                # see task f227bd47.
-                self._overrun = True
+                # spent with the misleading "shared budget exhausted" message.
+                logger.info(
+                    "provider call %s used %d tokens against an estimated %d",
+                    call_id,
+                    actual,
+                    reserved,
+                )

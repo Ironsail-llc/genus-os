@@ -134,6 +134,11 @@ async def goal_completion(call: Any, kwargs: dict[str, Any], budget: Any) -> Any
     if remaining is not None:
         output_bound = min(output_bound, remaining - input_bound)
     if output_bound <= 0:
+        from robothor.goals.runtime import binding as goal_binding
+
+        refused = goal_binding.get()
+        if refused:
+            refused.admission_refused = True
         raise RequestBudgetError("Goal budget cannot cover the request's conservative input bound")
     call_id = str(uuid4())
     await _authorized_operation(budget, "reserve", call_id, input_bound + output_bound)
