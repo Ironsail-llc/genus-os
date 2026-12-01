@@ -72,6 +72,12 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         # blocking parts they still own (the psycopg2 vault write, the
         # _defaults.yaml read-modify-write) go through asyncio.to_thread
         # inside the handler rather than making the route synchronous.
+        # Remote tools await other tenants' engines over HTTP, concurrently on
+        # the connections page; their blocking reads (hierarchy, acting role,
+        # child data access, tenant names) go through asyncio.to_thread.
+        ("GET", "/api/org/connections"),
+        ("GET", "/api/org/remote/catalogue"),
+        ("POST", "/api/org/remote/call"),
         ("GET", "/api/providers"),
         ("GET", "/api/models"),
         ("PUT", "/api/providers/{provider_id}/keys/{position}"),
@@ -173,6 +179,11 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         # remains is the right shape. Written `def` they would occupy a worker
         # thread for the whole export instead of releasing it.
         ("POST", "/api/installed-agents/{agent_id}/export"),
+        # The two engine-backed workspace routes await the engine (run now,
+        # another period). The access check and the audit write go through
+        # asyncio.to_thread; every other rooms route is `def`.
+        ("POST", "/api/rooms/{room_id}/run"),
+        ("POST", "/api/rooms/{room_id}/periods"),
         ("GET", "/api/installed-agents/{agent_id}/export/plan"),
         # Answering a waiting question. One of its three kinds — a permission
         # escalation — is an asyncio.Event inside the ENGINE process, so the

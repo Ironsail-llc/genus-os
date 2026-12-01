@@ -240,6 +240,9 @@ class ToolContext:
     # user_role, trigger and identity. Read from the run's published toolset
     # (capability_tier.current_run_tier) when the call is dispatched.
     capability_tier: str = ""
+    # The run's trace id, "" outside a traced run. Carried so a call made on
+    # the caller's behalf (``tool_call``) names the same trace on its log line.
+    trace_id: str = ""
 
 
 def get_db() -> Any:
@@ -283,6 +286,8 @@ def builtin_handlers() -> dict[str, Any]:
         code_exec,
         config_tools,
         crm,
+        datadog_logs,
+        datadog_more,
         desktop,
         devops_metrics,
         experiment,
@@ -304,11 +309,18 @@ def builtin_handlers() -> dict[str, Any]:
         messaging,
         n8n,
         observability,
+        org,
+        org_remote,
         pdf,
         plugins,
         pr_review,
         reasoning,
         reports,
+        room_editions,
+        room_periods,
+        room_runs,
+        room_tasks,
+        rooms,
         sales,
         skills,
         spawn,
@@ -359,8 +371,12 @@ def builtin_handlers() -> dict[str, Any]:
         github_api,
         devops_metrics,
         n8n,
+        datadog_logs,
+        datadog_more,
         identity,
         reports,
+        rooms,
+        room_periods,
         sales,
         mcp_client,
         timing,
@@ -374,6 +390,11 @@ def builtin_handlers() -> dict[str, Any]:
         pr_review,
         workflows,
         plugins,
+        org,
+        org_remote,
+        room_editions,
+        room_runs,
+        room_tasks,
     ]:
         all_handlers.update(mod.HANDLERS)
 
@@ -511,6 +532,7 @@ def _audit_tool_call(
     user_id: str = "",
     status: str = "ok",
     error: str | None = None,
+    dry_run: bool = False,
 ) -> None:
     """Record a tool invocation in the audit log. Never raises.
 
@@ -526,6 +548,8 @@ def _audit_tool_call(
         details: dict[str, Any] = {"tenant_id": tenant_id}
         if user_id:
             details["user_id"] = user_id
+        if dry_run:
+            details["dry_run"] = True
         if error:
             # Redacted, defence in depth. An audit row outlives the run and is
             # exported wholesale into a support bundle, and this `error` is
@@ -534,7 +558,9 @@ def _audit_tool_call(
             # credential arrives from outside and the process is not holding
             # anything to compare it against. The arguments were never here;
             # this closes the one field that could carry a value.
-            details["error"] = redact(error)[:500]
+            # Bounded before redaction: redacting megabytes of text on the
+            # event loop stalls it, and only 500 characters are kept.
+            details["error"] = redact(error[:4096])[:500]
         get_event_writer().submit(
             log_event,
             event_type="agent.tool_call",
@@ -547,6 +573,25 @@ def _audit_tool_call(
         )
     except Exception:
         pass
+
+
+def _audit_own_dry_run(
+    name: str, crossing: Any, ctx: ToolContext, result: dict[str, Any]
+) -> dict[str, Any]:
+    """An own-tenant dry run leaves the tool-call row its real call would,
+    marked as a dry run. A cross-tenant one is audited by ``cross_tenant.dry_run``."""
+    if crossing.target is None:
+        error = result.get("error")
+        _audit_tool_call(
+            name,
+            ctx.agent_id,
+            ctx.tenant_id,
+            user_id=ctx.user_id,
+            status="error" if error else "ok",
+            error=str(error) if error else None,
+            dry_run=True,
+        )
+    return result
 
 
 def _rbac_unlock(user_role: str, name: str, denied: str) -> str:
@@ -699,6 +744,7 @@ async def _execute_tool(
     is_benchmark: bool = False,
     identity: IdentityContext | None = None,
     capability_tier: str = "",
+    trace_id: str = "",
 ) -> dict[str, Any]:
     """Route tool call to the correct handler.
 
@@ -725,17 +771,36 @@ async def _execute_tool(
         identity=identity,
         # An explicit tier is a caller's (tool_call's call_kwargs); else the run's.
         capability_tier=capability_tier or current_run_tier(),
+        trace_id=trace_id,
     )
+    # ── A `tenant` argument: may this call act in that tenant? ──
+    # Decided against the run's OWN context, before anything is reserved or
+    # run. The swap itself happens around the handler (cross_tenant.run_handler).
+    from robothor.engine.tools import cross_tenant
+
+    crossing = cross_tenant.admit(name, args, ctx)
+    if isinstance(crossing, dict):
+        return crossing
     denial = await _runtime_denial(name, args, ctx)
     if denial:
         return denial
+    if crossing is not None and crossing.dry_run:
+        # Admitted exactly as the real call; nothing reserved, nothing run.
+        return _audit_own_dry_run(
+            name, crossing, ctx, await cross_tenant.dry_run(name, crossing, ctx)
+        )
 
     from robothor.engine.runtime.effect_dispatch import invoke
 
-    return await invoke(name, args, ctx, lambda: _dispatch_admitted(name, args, ctx))
+    return await invoke(name, args, ctx, lambda: _dispatch_admitted(name, args, ctx, crossing))
 
 
-async def _dispatch_admitted(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+async def _dispatch_admitted(
+    name: str,
+    args: dict[str, Any],
+    ctx: ToolContext,
+    crossing: Any = None,
+) -> dict[str, Any]:
     agent_id, run_id, tenant_id = ctx.agent_id, ctx.run_id, ctx.tenant_id
     user_id, workspace, is_benchmark = ctx.user_id, ctx.workspace, ctx.is_benchmark
     from robothor.engine.tools import get_registry
@@ -791,6 +856,13 @@ async def _dispatch_admitted(name: str, args: dict[str, Any], ctx: ToolContext) 
                 status="ok" if decision.action == "answered" else "denied",
                 error=decision.note if decision.action == "refused" else None,
             )
+            # A crossing answered from the guard is still a crossing. The
+            # remote tools admit themselves (crossing None), so asked too;
+            # `audit_answered` writes nothing for a call that crossed nothing.
+            if decision.action == "answered":
+                from robothor.engine.tools.cross_tenant import audit_answered
+
+                audit_answered(name, args, ctx, "repeat")
             return decision.result
 
     # Benchmark sandbox: mirror ctx.is_benchmark into the CRM DAL's
@@ -809,7 +881,12 @@ async def _dispatch_admitted(name: str, args: dict[str, Any], ctx: ToolContext) 
     # 30-min reaper fired. Returning a structured error lets the LLM decide
     # whether to retry, skip, or surface to the operator.
     try:
-        result = cast("dict[str, Any]", await handler(args, ctx))
+        if crossing is None:
+            result = cast("dict[str, Any]", await handler(args, ctx))
+        else:
+            from robothor.engine.tools.cross_tenant import run_handler
+
+            result = await run_handler(name, handler, crossing, ctx)
     except httpx.HTTPStatusError as e:
         # A backing service responded with an error status. Map to a short
         # structured error: the raw exception text embeds the internal
@@ -860,6 +937,12 @@ async def _dispatch_admitted(name: str, args: dict[str, Any], ctx: ToolContext) 
     if guard is not None:
         await asyncio.to_thread(guard.after, name, args, result, workspace=workspace)
 
+    # `as_of` and a per-row `ageDays` on the list tools. After the guard, so a
+    # repeat is still recognised although `as_of` moves on every call.
+    from robothor.engine.tools.cross_tenant import annotate_ages
+
+    result = annotate_ages(name, result)
+
     # ── Post-condition verification (grade the environment, not the transcript) ──
     # The single choke point every tool call passes through, AFTER the handler
     # has returned successfully. Bookkeeping only: verify_tool_result never
@@ -867,9 +950,17 @@ async def _dispatch_admitted(name: str, args: dict[str, Any], ctx: ToolContext) 
     # try/except guards the import itself, so even a broken verification module
     # cannot fail an agent's real work.
     try:
-        from robothor.engine.tools import verification
+        from robothor.engine.tools import cross_tenant, verification
 
-        result = await verification.verify_tool_result(name, args, result, ctx)
+        # A cross-tenant write is read back where it landed: as the target,
+        # in its scope, with the arguments the handler saw.
+        with cross_tenant.target_scope(crossing):
+            result = await verification.verify_tool_result(
+                name,
+                cross_tenant.handler_args(args, crossing),
+                result,
+                cross_tenant.target_context(ctx, crossing),
+            )
     except Exception as e:  # noqa: BLE001
         logger.warning("Post-condition verification skipped for %s: %s", name, e)
 

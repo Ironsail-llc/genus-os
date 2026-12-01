@@ -267,16 +267,13 @@ class TestAgentRunnerExecute:
         assert messages[1]["content"] == "First message"
         assert messages[2]["role"] == "assistant"
         assert messages[2]["content"] == "First reply"
-        # The engine's own context turns sit between the history and the user's
-        # words — never inside them (#547). The first carries who the two
-        # principals are, and on a deferred run how to reach the rest of the
-        # toolset; the second is the per-run time and task record the prompt-cache
-        # layout moves out of the system prompt (see cache_layout).
+        # The engine's own context turn sits between the history and the user's
+        # words — never inside them (#547). Non-workspace agents skip the
+        # principals note and receive only the per-run time/task turn.
         assert messages[3]["role"] == ENGINE_CONTEXT_ROLE
-        assert messages[4]["role"] == ENGINE_CONTEXT_ROLE
-        assert "Current time:" in messages[4]["content"]
-        assert messages[5]["role"] == "user"
-        assert messages[5]["content"] == "Follow-up"
+        assert "Current time:" in messages[3]["content"]
+        assert messages[4]["role"] == "user"
+        assert messages[4]["content"] == "Follow-up"
 
     @pytest.mark.asyncio
     async def test_an_unconfigured_instance_still_gets_the_context_turn(
@@ -289,19 +286,16 @@ class TestAgentRunnerExecute:
     ):
         """No owner file, no assistant address — the CI machine's condition.
 
-        This is the shape that broke: `principals_note()` returned "", so
-        `AgentSession.start` emitted no engine-context turn, so every index
-        after the history shifted by one and
-        `test_conversation_history_passed` failed with
-        `assert 'user' == 'developer'` on CI while passing on a configured box.
-
-        The run must complete and the turn must be there, saying the one thing
-        that is true without either address: the accounts are separate.
+        A workspace-tool-bearing agent must still receive the principals context
+        turn when unconfigured so the wire shape stays identical on CI and on
+        configured boxes.
         """
         monkeypatch.setenv("ROBOTHOR_OWNER_CONFIG", str(tmp_path / "absent.yaml"))
         monkeypatch.delenv("ROBOTHOR_OWNER_EMAIL", raising=False)
         monkeypatch.setenv("ROBOTHOR_AI_EMAIL", "")
 
+        sample_agent_config.tools_allowed = ["list_tasks", "gws_calendar_list"]
+        runner.registry.get_tool_names.return_value = ["list_tasks", "gws_calendar_list"]
         response = mock_litellm_response(content="Done")
         history = [
             {"role": "user", "content": "First message"},
@@ -1054,13 +1048,17 @@ class TestBrokenModelTracking:
         sample_agent_config.max_iterations = 3  # check-in interval
         sample_agent_config.safety_cap = 5  # hard safety valve
 
-        tc = MagicMock()
-        tc.id = "call_1"
-        tc.function.name = "list_tasks"
-        tc.function.arguments = "{}"
+        # Always return tool calls with distinct args so the loop exercises
+        # safety_cap rather than the identical-call stuck-loop circuit breaker.
+        llm_call_count = 0
 
-        # Always return tool calls so the loop keeps going (simulates runaway)
-        async def mock_completion(**kwargs):
+        async def counting_mock(**kwargs):
+            nonlocal llm_call_count
+            llm_call_count += 1
+            tc = MagicMock()
+            tc.id = f"call_{llm_call_count}"
+            tc.function.name = "list_tasks"
+            tc.function.arguments = f'{{"page": {llm_call_count}}}'
             resp = mock_litellm_response(content=None, tool_calls=[tc])
             resp.choices[0].message.content = None
             return resp
@@ -1070,13 +1068,6 @@ class TestBrokenModelTracking:
             {"type": "function", "function": {"name": "list_tasks"}}
         ]
         runner.registry.get_tool_names.return_value = ["list_tasks"]
-
-        llm_call_count = 0
-
-        async def counting_mock(**kwargs):
-            nonlocal llm_call_count
-            llm_call_count += 1
-            return await mock_completion(**kwargs)
 
         with patch("robothor.engine.runner.create_run"):
             with patch("robothor.engine.runner.update_run"):

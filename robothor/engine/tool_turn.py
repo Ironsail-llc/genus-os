@@ -45,8 +45,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine.parallel_tools import parallel_limit, plan_batches
-from robothor.engine.post_execution import apply_post_execution_guardrails
-from robothor.engine.repeat_guard import drain_repeat_notes
+from robothor.engine.post_execution import apply_post_execution_guardrails, drain_engine_notes
 from robothor.engine.sanitize import sanitize_log as _sanitize
 from robothor.engine.session import ENGINE_CONTEXT_ROLE
 from robothor.engine.tool_outcome import error_text, record_tool_outcome
@@ -209,7 +208,7 @@ class ToolTurnMixin:
                     await self._record(call, req, iteration_errors, batch_id=batch_id)
 
         # ── [REPEAT GUARD] After every tool result, never between them ──
-        for note in drain_repeat_notes(req.session):
+        for note in drain_engine_notes(req.session):
             req.session.messages.append({"role": ENGINE_CONTEXT_ROLE, "content": note})
 
         await self._emit_tools_done(req)
@@ -316,6 +315,7 @@ class ToolTurnMixin:
             "task_author_override": req.agent_config.task_author_override,
             "is_benchmark": req.session.run.is_benchmark,
             "identity": getattr(req.session, "identity", None),
+            "trace_id": getattr(req.session, "trace_id", ""),
         }
         if req.trace:
             with req.trace.span("tool_call", tool=call.tool_name):
@@ -365,13 +365,10 @@ class ToolTurnMixin:
             state=req.guard_state,
         )
 
-        await self._dispatch_post_tool_hook(call, req, redact_tool_result(result))
+        from robothor.engine.circuit_breakers import record_tool_step
 
-        # ── [COST] Propagate tool-reported costs (e.g., deep_reason RLM) ──
-        if isinstance(result, dict) and not error_msg:
-            tool_cost = result.get("cost_usd")
-            if tool_cost and isinstance(tool_cost, (int, float)) and tool_cost > 0:
-                session.run.total_cost_usd += tool_cost
+        await self._dispatch_post_tool_hook(call, req, redact_tool_result(result))
+        record_tool_step(req.guard_state, session, call.inner[0], call.tool_args, result, error_msg)
 
         await self._emit_tool_end(call, req, result, error_msg)
 

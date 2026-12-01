@@ -139,6 +139,21 @@ async def test_execute_runs_its_lookups_off_the_loop(
             lambda *a, **k: (sample_agent_config, None),
         )
     monkeypatch.setattr(target, probe)
+    if target == "robothor.engine.permissions.resolve_accessible_tenants":
+        # Descendant reach is resolved for an attended run: a verified human.
+        # Without one the run is unattended and never asks (run_identity.py).
+        from robothor.identity import IdentityContext
+
+        monkeypatch.setattr(
+            "robothor.identity.resolve_identity",
+            lambda *a, **k: IdentityContext(
+                tenant_id="test-tenant",
+                channel="webchat",
+                identifier="alice",
+                verified=True,
+                role="owner",
+            ),
+        )
 
     # Interactive runs resolve their manifest at admission, already off the
     # loop (runtime/profile_lookup.py); a scheduled or manual run reads it here.
@@ -330,5 +345,93 @@ async def test_finish_run_bookkeeping_runs_off_the_loop(request, monkeypatch, si
 
     assert finished is run
     assert returned_after < 0.05, f"_finish_run held its caller {returned_after * 1000:.0f} ms"
+    await probe.settle()
+    probe.assert_loop_free()
+
+
+# ── workspace runs (robothor/rooms/runs.py) and what they reach ───────────
+
+
+async def test_a_room_run_prepares_its_edition_off_the_loop(monkeypatch):
+    from robothor.rooms import runs
+
+    probe = SlowProbe(asyncio.get_running_loop(), result=None)
+    monkeypatch.setattr(runs, "_prepare", probe)
+
+    assert await runs.execute_room_run("test-tenant", "r", trigger="schedule") is None
+    await probe.settle()
+    probe.assert_loop_free()
+
+
+async def test_the_room_schedule_tick_reads_its_rows_off_the_loop(monkeypatch):
+    from robothor.engine import user_cron
+    from robothor.engine.room_schedule import tick_room_cronjobs
+
+    probe = SlowProbe(asyncio.get_running_loop(), result=[])
+    monkeypatch.setattr(user_cron, "list_due_room_cronjobs", probe)
+
+    await tick_room_cronjobs("test-tenant", MagicMock())
+    await probe.settle()
+    probe.assert_loop_free()
+
+
+async def test_a_fan_out_reads_its_audience_off_the_loop(monkeypatch):
+    from robothor.rooms import fanout
+
+    probe = SlowProbe(asyncio.get_running_loop(), result=[])
+    monkeypatch.setattr(fanout, "_audience", probe)
+    room = MagicMock(tenant_id="test-tenant", id="r")
+
+    assert await fanout.fan_out_note(room, "hello", metadata={}) == []
+    await probe.settle()
+    probe.assert_loop_free()
+
+
+async def test_a_room_delivery_reads_its_room_off_the_loop(monkeypatch):
+    import uuid
+
+    from robothor.engine.channels.room import RoomChannel
+    from robothor.rooms import dal
+
+    probe = SlowProbe(asyncio.get_running_loop(), result=None)
+    monkeypatch.setattr(dal, "get_room", probe)
+    run = MagicMock(tenant_id="test-tenant")
+
+    receipt = await RoomChannel().send(str(uuid.uuid4()), "x", config=MagicMock(), run=run)
+    assert receipt.status == "failed:room_unknown_target"
+    await probe.settle()
+    probe.assert_loop_free()
+
+
+# ── routers/breakers.py: schedule state reset DB write ────────────────────
+
+
+async def test_breaker_reset_updates_schedule_state_off_the_loop(monkeypatch):
+    from robothor.auth.deps import AuthContext
+    from robothor.engine.routers.breakers import get_breakers_router
+
+    probe = SlowProbe(asyncio.get_running_loop(), result=True)
+    monkeypatch.setattr("robothor.engine.tracking.update_schedule_state", probe)
+    auth = AuthContext(
+        user_id="alice",
+        tenant_id="test-tenant",
+        role="admin",
+        typ="user",
+        scopes=frozenset({"engine:control"}),
+    )
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def authenticate(request, call_next):
+        request.state.auth = auth
+        return await call_next(request)
+
+    app.include_router(get_breakers_router())
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/api/breakers/example-agent/reset")
+
+    assert response.status_code == 200
     await probe.settle()
     probe.assert_loop_free()

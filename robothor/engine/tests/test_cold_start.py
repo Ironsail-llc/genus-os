@@ -80,6 +80,8 @@ class _Harness:
         self.scans = 0
         self.pool_created_at: float | None = None
         self.pool_at_ready: bool = False
+        self.gc_freeze_calls = 0
+        self.gc_frozen_at_ready: bool = False
         self.prompt_cache_at_ready: set[str] = set()
         self.scheduler_start_args: tuple[Any, ...] = ()
         self.scheduler_start_kwargs: dict[str, Any] = {}
@@ -189,6 +191,7 @@ def harness(monkeypatch: pytest.MonkeyPatch, fleet: Path) -> Iterator[_Harness]:
         if state == "READY=1":
             h.ready_at = time.perf_counter()
             h.pool_at_ready = h.pool_created_at is not None
+            h.gc_frozen_at_ready = h.gc_freeze_calls > 0
             h.prompt_cache_at_ready = set(config_mod._prompt_cache)
             raise _ReachedReady
 
@@ -256,6 +259,12 @@ def harness(monkeypatch: pytest.MonkeyPatch, fleet: Path) -> Iterator[_Harness]:
     m(daemon, "CronScheduler", FakeScheduler)
     m(daemon, "_attach_sales_runtime", lambda *_a: None)
     m(daemon, "EventHooks", FakeEventHooks)
+
+    def fake_freeze_gc() -> int:
+        h.gc_freeze_calls += 1
+        return 0
+
+    m(daemon, "freeze_startup_gc", fake_freeze_gc)
     m(daemon, "_start_federation", _noop)
     m(daemon, "_background_workers", lambda _t: [])
 
@@ -366,6 +375,13 @@ class TestWarmBeforeReady:
         await _run_to_ready(harness)
 
         assert harness.prompt_cache_at_ready >= {"main", "bob"}
+
+    @pytest.mark.asyncio
+    async def test_startup_gc_is_frozen_before_ready(self, harness):
+        await _run_to_ready(harness)
+
+        assert harness.gc_frozen_at_ready
+        assert harness.gc_freeze_calls == 1
 
 
 class TestStartupTiming:
@@ -479,6 +495,9 @@ class TestSessionRestoreIsOffTheLoop:
             chat, "load_all_sessions", lambda **_k: {ALICE_KEY: {"history": list(ALICE_HISTORY)}}
         )
         monkeypatch.setattr("robothor.engine.ide.init_ide", lambda *_a: None)
+        # init_chat sets these module globals; restore them after the test.
+        monkeypatch.setattr(chat, "_config", None)
+        monkeypatch.setattr(chat, "_runner", None)
         chat._cache.sessions.pop(ALICE_KEY, None)
         config = MagicMock()
         config.tenant_id = "test-tenant"

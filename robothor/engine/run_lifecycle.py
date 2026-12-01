@@ -346,7 +346,7 @@ class RunLifecycleMixin:
                 {
                     "agent_id": action.agent_id or "main",
                     "message": action.message,
-                    "max_iterations": 5,
+                    "max_iterations": max(agent_config.sub_agent_max_iterations or 0, 10),
                 },
                 ctx=ToolContext(
                     agent_id=agent_config.id,
@@ -409,11 +409,12 @@ class RunLifecycleMixin:
     ) -> Any:
         """Run the planning phase. Returns PlanResult or None."""
         try:
+            from robothor.engine.model_tiers import resolve_planning_model
             from robothor.engine.planner import generate_plan
             from robothor.engine.provider_routing import provider_order_scope
             from robothor.engine.runtime.automatic_planning import run as automatic_plan
 
-            plan_model = agent_config.planning_model or models[0]
+            plan_model = resolve_planning_model(agent_config, models)
             with provider_order_scope(getattr(agent_config, "provider_order", {})):
                 return await automatic_plan(
                     agent_config,
@@ -421,7 +422,6 @@ class RunLifecycleMixin:
                         message,
                         tool_names,
                         plan_model,
-                        # Retain the entire configured fallback chain.
                         fallback_models=models[1:],
                     ),
                 )
@@ -439,10 +439,8 @@ class RunLifecycleMixin:
         try:
             from robothor.engine.telemetry import TraceContext
 
-            kwargs: dict[str, Any] = {
-                "run_id": session.run_id,
-                "agent_id": agent_config.id,
-            }
+            kwargs: dict[str, Any] = {"run_id": session.run_id, "agent_id": agent_config.id}
+            kwargs["tenant_id"] = session.run.tenant_id
             # Reuse parent's trace_id for unified cross-run traces
             if spawn_context and spawn_context.parent_trace_id:
                 kwargs["trace_id"] = spawn_context.parent_trace_id
@@ -450,6 +448,7 @@ class RunLifecycleMixin:
                 kwargs["parent_span_id"] = spawn_context.parent_span_id
 
             trace = TraceContext(**kwargs)
+            session.trace_id = trace.trace_id
             started = getattr(session.run, "started_at", None)
             trace.start_run(started.timestamp() if started else None)
             return trace
@@ -570,20 +569,19 @@ class RunLifecycleMixin:
                 verify_output,
             )
 
-            # Attempt rows are excluded: a retried LLM call that the same
-            # model then answered is latency, not a run error, and the default
-            # criteria ("… without errors") turns one into a failed verdict
-            # and a SECOND full agent loop. On event-triggered runs the
-            # reasoning-only retry is the common path, not an edge.
+            # Exclude attempt rows so retried LLM calls don't count as run errors
+            # and trigger a redundant verification retry loop.
             error_count = sum(
                 1 for s in session.run.steps if s.error_message and not is_attempt_step(s)
             )
+            from robothor.engine.model_tiers import resolve_verification_model
+
             with provider_order_scope(getattr(agent_config, "provider_order", {})):
                 result = await verify_output(
                     output_text or "",
                     agent_config.verification_prompt,
                     error_count,
-                    models[0],
+                    resolve_verification_model(agent_config, models),
                     fallback_models=models[1:],
                 )
             if result.passed:

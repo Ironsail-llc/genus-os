@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -20,7 +21,10 @@ import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +144,23 @@ def _parse_skill_file(path: Path) -> SkillDefinition | None:
     )
 
 
+def skill_catalog_fingerprint(skills_dir: Path | None = None) -> tuple[float, tuple[str, ...]]:
+    """Return ``(max_mtime, sorted_skill_paths)`` across skill search directories."""
+    dirs = (skills_dir,) if skills_dir is not None else skill_search_paths()
+    present = [d for d in dirs if d.exists()]
+    if not present:
+        return (0.0, ())
+
+    max_mtime = 0.0
+    skill_files: list[Path] = []
+    for directory in present:
+        skill_files.extend(sorted(directory.glob("*/SKILL.md")))
+    for fp in skill_files:
+        with contextlib.suppress(OSError):
+            max_mtime = max(max_mtime, fp.stat().st_mtime)
+    return (max_mtime, tuple(str(fp) for fp in skill_files))
+
+
 def load_skills(skills_dir: Path | None = None) -> dict[str, SkillDefinition]:
     """Load every skill both trees offer, cached by mtime.
 
@@ -154,20 +175,13 @@ def load_skills(skills_dir: Path | None = None) -> dict[str, SkillDefinition]:
     if not present:
         return {}
 
-    # Check mtimes for cache invalidation
-    max_mtime = 0.0
-    skill_files: list[Path] = []
-    for directory in present:
-        skill_files.extend(sorted(directory.glob("*/SKILL.md")))
-    for fp in skill_files:
-        with contextlib.suppress(OSError):
-            max_mtime = max(max_mtime, fp.stat().st_mtime)
-
     # The file list is part of the key: a removed skill leaves the surviving
     # mtimes untouched, so mtime alone would keep serving a deleted skill.
-    cache_key = (max_mtime, tuple(str(fp) for fp in skill_files))
+    cache_key = skill_catalog_fingerprint(skills_dir)
     if _skills_cache and _skills_cache[0] == cache_key:
         return _skills_cache[1]
+
+    skill_files = [Path(p) for p in cache_key[1]]
 
     skills: dict[str, SkillDefinition] = {}
     for fp in skill_files:
@@ -199,23 +213,53 @@ def get_skill_content(name: str) -> str | None:
     return defn.content if defn else None
 
 
-def build_skill_catalog(skills: dict[str, SkillDefinition] | None = None) -> str:
+_SKILL_INVOCATION_TOOLS: frozenset[str] = frozenset({"invoke_skill", "skill_view"})
+
+
+def _lean_skill_catalog_enabled() -> bool:
+    """Return True when the Rip 3 lean skill catalog should be emitted.
+
+    Defaults to ON unless ``ROBOTHOR_DISABLE_ALL_RIPS`` is set or
+    ``ROBOTHOR_RIP_3_ENABLED`` is explicitly disabled (``0``/``false``/``no``/``off``).
+    """
+    from robothor.engine.feature_flags import _disabled_all, _resolve_raw
+
+    if _disabled_all():
+        return False
+    raw = _resolve_raw("ROBOTHOR_RIP_3_ENABLED", "").strip().lower()
+    if not raw:
+        return True
+    return raw in ("1", "true", "yes", "on")
+
+
+def build_skill_catalog(
+    skills: dict[str, SkillDefinition] | None = None,
+    *,
+    granted_tools: Collection[str] | None = None,
+) -> str:
     """Build a system prompt section listing available skills.
+
+    When ``granted_tools`` is provided:
+    * If neither ``invoke_skill`` nor ``skill_view`` is granted, emits ``""``.
+    * Filters skills to those whose ``tools_required`` are a subset of
+      ``granted_tools``.
 
     Two modes:
 
-    * **Rip 3 lean catalog** (``ROBOTHOR_RIP_3_ENABLED=1``) — emits
-      one line per skill: ``- /name — description``. Description is
+    * **Rip 3 lean catalog** (default ON; disable via ``ROBOTHOR_RIP_3_ENABLED=0``)
+      — emits one line per skill: ``- /name — description``. Description is
       truncated to 100 chars (agentskills.io frontmatter convention).
-      No signatures, no triggers, no per-skill bullet structure. The
-      agent loads bodies on demand via the ``skill_view`` tool. This
-      keeps the per-turn system prompt small and scales to hundreds
-      of skills.
 
-    * **Legacy catalog** (default, when Rip 3 off) — full per-skill
-      description plus parameter signature plus trigger phrases.
-      Preserves backwards compatibility while Rip 3 rolls out.
+    * **Legacy catalog** (when ``ROBOTHOR_RIP_3_ENABLED=0`` or
+      ``ROBOTHOR_DISABLE_ALL_RIPS=1``) — full per-skill description plus
+      parameter signature plus trigger phrases.
     """
+    granted: frozenset[str] | None = None
+    if granted_tools is not None:
+        granted = frozenset(granted_tools)
+        if not (granted & _SKILL_INVOCATION_TOOLS):
+            return ""
+
     if skills is None:
         skills = load_skills()
 
@@ -225,12 +269,16 @@ def build_skill_catalog(skills: dict[str, SkillDefinition] | None = None) -> str
     _now = datetime.now(UTC)
     skills = {n: d for n, d in skills.items() if not _skill_is_archived(n, _now)}
 
+    if granted is not None:
+        skills = {n: d for n, d in skills.items() if set(d.tools_required).issubset(granted)}
+
     if not skills:
         return ""
 
-    from robothor.engine.feature_flags import is_rip_enabled
-
-    if is_rip_enabled(3):
+    # Only instruct the agent to call `skill_view` when it actually holds `skill_view`
+    # (or when granted_tools is unknown for legacy direct callers).
+    use_lean = _lean_skill_catalog_enabled() and (granted is None or "skill_view" in granted)
+    if use_lean:
         lines = ["## Available Skills"]
         lines.append(
             "Call `skill_view(name=...)` to load any skill's full body before "
@@ -338,9 +386,56 @@ def instance_skills_dir() -> Path:
     return _skills_dir().parent.parent / "brain" / "skills"
 
 
+def platform_skills_dir(package_dir: Path | None = None) -> Path | None:
+    """The bundled skills shipped with the code (see :func:`_find_platform_skills_dir`).
+
+    The installed location cannot change while the process runs, so the
+    answer for this package is computed once.
+    """
+    if package_dir is None:
+        return _installed_platform_skills_dir()
+    return _find_platform_skills_dir(package_dir)
+
+
+@functools.cache
+def _installed_platform_skills_dir() -> Path | None:
+    return _find_platform_skills_dir(Path(__file__).resolve().parents[1])
+
+
+def _find_platform_skills_dir(package: Path) -> Path | None:
+    """The bundled skills that ship with the code itself, or None.
+
+    A wheel carries them as package data (``robothor/bundled_skills``, built
+    from ``agents/skills`` by ``hatch_build.py``); a checkout, the image's
+    ``/app`` included, has them at ``agents/skills`` beside the package. A
+    workspace with no ``agents/skills`` of its own still reads these.
+    """
+    packaged = package / "bundled_skills"
+    if packaged.is_dir():
+        return packaged
+    root = package.parent
+    checkout = root / "agents" / "skills"
+    if (root / "pyproject.toml").is_file() and checkout.is_dir():
+        return checkout
+    return None
+
+
+def _bundled_layers() -> tuple[Path, ...]:
+    """The bundled trees, lowest precedence first: the code's own, then the workspace's.
+
+    Layered per skill, not per directory: a workspace ``agents/skills``
+    holding one skill (a bundle install writes there) must not hide the rest.
+    """
+    workspace = _skills_dir()
+    shipped = platform_skills_dir()
+    if shipped is None or shipped.resolve() == workspace.resolve():
+        return (workspace,)
+    return (shipped, workspace)
+
+
 def skill_search_paths() -> tuple[Path, ...]:
     """Every directory a skill can be read from, lowest precedence first."""
-    return (_skills_dir(), instance_skills_dir())
+    return (*_bundled_layers(), instance_skills_dir())
 
 
 def skill_origin(meta: dict[str, Any] | None) -> str:
@@ -383,9 +478,10 @@ def _read_file_path(skill_name: str, filename: str, base: Path | None = None) ->
     instance = _contained(instance_skills_dir(), skill_name, filename)
     if instance.exists():
         return instance
-    bundled = _contained(_skills_dir(), skill_name, filename)
-    if bundled.exists():
-        return bundled
+    for layer in reversed(_bundled_layers()):
+        bundled = _contained(layer, skill_name, filename)
+        if bundled.exists():
+            return bundled
     return instance
 
 
@@ -418,7 +514,7 @@ def resolve_skill_dir(skill_name: str, base: Path | None = None) -> Path | None:
 def bundled_skill_exists(name: str) -> bool:
     """True when the platform ships a skill under this name."""
     try:
-        return _contained(_skills_dir(), name, "SKILL.md").is_file()
+        return any(_contained(layer, name, "SKILL.md").is_file() for layer in _bundled_layers())
     except ValueError:
         return False
 
@@ -735,7 +831,8 @@ def migrate_skill_runtime_state(base: Path | None = None) -> dict[str, list[str]
     are the ones this was written for, but a skill written by an engine that
     predates the state sidecar can equally be sitting in the instance tree.
     """
-    roots = (base,) if base is not None else skill_search_paths()
+    # Never the copy shipped with the code: it is read-only package data.
+    roots = (base,) if base is not None else (_skills_dir(), instance_skills_dir())
     result: dict[str, list[str]] = {"migrated": [], "unchanged": [], "errors": []}
     for root in roots:
         _migrate_runtime_state_in(root, result)

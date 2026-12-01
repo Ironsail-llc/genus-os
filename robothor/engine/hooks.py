@@ -21,17 +21,20 @@ import contextlib
 import json
 import logging
 import os
-import re
 import time
 from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from robothor.constants import DEFAULT_TENANT
 from robothor.engine.config import ROOT_EVENT_GROUP
-from robothor.engine.dedup import release, try_acquire
+from robothor.engine.dedup import is_running, release, try_acquire
+from robothor.engine.deferrals import DeferredRuns
 from robothor.engine.delivery import deliver
-from robothor.engine.models import RunStatus, TriggerType
+from robothor.engine.models import TriggerType
 from robothor.engine.task_registry import get_task_registry
+from robothor.engine.untrusted import neutralise_boundary
+from robothor.engine.workflow_backlog import WorkflowBacklog, workflow_event
 
 MAX_RETRIES = 3
 
@@ -46,7 +49,10 @@ MAX_BUSY_REQUEUES = 80
 # Retry copies name the agents they are for, so the agents that already
 # handled the event (and the workflows already dispatched) do not run again.
 RETRY_AGENTS_FIELD = "_retry_agents"
-# A busy workflow's requeued copy names the workflows it is for, and no agents.
+# A copy addressed to workflows names them, and no agents. Workflow events now
+# wait in the workflow's backlog (robothor.engine.workflow_backlog) instead of
+# being requeued; copies an older engine left on the retry stream still arrive
+# and go to the backlog of the workflows they name.
 RETRY_WORKFLOWS_FIELD = "_retry_workflows"
 
 # Events handled at once. Each event runs off the consumer loop, so a long
@@ -218,12 +224,38 @@ def build_event_triggers(
     return dict(_LEGACY_EVENT_TRIGGERS)
 
 
-_BOUNDARY_CLOSE = re.compile(r"</\s*(untrusted_content)", re.IGNORECASE)
+async def _handle_datadog_event(
+    decoded: dict[str, Any], redis_client: Any, message_id: str, hooks: Any
+) -> None:
+    from robothor.engine.datadog_delivery import handle_stream_event
+
+    await handle_stream_event(decoded, redis_client, hooks, message_id=message_id)
 
 
-def _neutralise_boundary(text: str) -> str:
-    """Stop external text from closing the untrusted-content boundary early."""
-    return _BOUNDARY_CLOSE.sub(r"<\\/\1", text)
+#: Streams the platform itself handles, whatever the manifests say: stream ->
+#: ``async handler(decoded envelope, redis client, stream entry id, the
+#: EventHooks)``. Only the engine that owns an event runs its handler. A
+#: handler that raises has the event moved to ``<stream>:dlq``.
+_PLATFORM_STREAM_HANDLERS: dict[str, Any] = {"datadog": _handle_datadog_event}
+
+
+def _datadog_in_use() -> bool:
+    from robothor.settings import get_settings
+
+    return bool(get_settings().integrations.datadog_scopes.strip())
+
+
+def platform_streams() -> tuple[str, ...]:
+    """The platform streams this engine reads, on top of its manifests' hooks.
+
+    ``datadog`` (monitor alerts) is read once the instance uses Datadog, that
+    is once ``ROBOTHOR_DATADOG_SCOPES`` is set; an instance without it adds no
+    stream and no consumer group.
+    """
+    return ("datadog",) if _datadog_in_use() else ()
+
+
+_neutralise_boundary = neutralise_boundary
 
 
 def _format_event_block(stream: str, event_type: str, envelope: dict[str, Any]) -> str:
@@ -261,20 +293,7 @@ def busy_requeue_delay(count: int) -> int:
     return int(min(BUSY_REQUEUE_DELAY_SECONDS * 2 ** (count // 10), MAX_BUSY_REQUEUE_DELAY_SECONDS))
 
 
-def _workflow_event(stream: str, envelope: dict[str, Any]) -> dict[str, Any]:
-    """The event as a workflow run's context: the payload parsed when it is JSON."""
-    raw = envelope.get("payload", "")
-    try:
-        payload: Any = json.loads(raw) if raw else {}
-    except (TypeError, ValueError):
-        payload = raw
-    return {
-        "id": envelope.get("id", ""),
-        "type": envelope.get("type", ""),
-        "stream": stream,
-        "delivery_id": envelope.get("delivery_id", ""),
-        "payload": payload,
-    }
+_workflow_event = workflow_event
 
 
 def _requeues_when_busy(wf: Any, stream: str, event_type: str) -> bool:
@@ -319,6 +338,16 @@ class EventHooks:
         self._tree_failures = 0
         # Set while this engine holds the root group; its refresh task reads it.
         self._holds_root_group = False
+        tenant = getattr(config, "tenant_id", "") or DEFAULT_TENANT
+        # Every hook workflow event, kept in Redis and run in arrival order.
+        self.backlog = WorkflowBacklog(
+            tenant, lambda: self.workflow_engine, lambda: self.deferred_runs
+        )
+        # Workflow runs the tool-call rate limit deferred, counted per window,
+        # each summary line carrying the workflow's backlog.
+        self.deferred_runs = DeferredRuns(tenant, backlog=self.backlog.stats)
+        # Events reach the backlog in the order the consumer read them.
+        self._enqueue_order = asyncio.Lock()
 
     def _owns_event(self, decoded: dict[str, Any]) -> bool:
         """Whether this engine's tenant is the one the event belongs to.
@@ -755,6 +784,8 @@ class EventHooks:
 
         # Build triggers from manifests (with legacy fallback)
         self._event_triggers = build_event_triggers(self.config.manifest_dir, manifests)
+        for platform_stream in platform_streams():
+            self._event_triggers.setdefault(platform_stream, [])
         bare_streams = list(self._event_triggers.keys())
 
         # Build prefixed stream keys and a reverse lookup
@@ -782,6 +813,10 @@ class EventHooks:
                 await r.xgroup_create(retry, consumer_group, id="0", mkstream=True)
 
         logger.info("Listening on streams: %s", ", ".join(prefixed_streams))
+        try:
+            await self.resume_workflow_backlog(r)
+        except Exception as e:
+            logger.error("Resuming the workflow backlog failed: %s", e, exc_info=True)
         # Rivals matter only on the shared streams; replay and reads cover both.
         shared_streams = prefixed_streams
         prefixed_streams = prefixed_streams + retry_streams
@@ -821,6 +856,7 @@ class EventHooks:
                     count=5,
                     block=int(os.environ.get("EVENT_BUS_BLOCK_MS", "2000")),
                 )
+                self.deferred_runs.flush()
                 if not results:
                     continue
 
@@ -841,6 +877,7 @@ class EventHooks:
         with contextlib.suppress(asyncio.CancelledError):
             await refresher
         await self._stop_in_flight()
+        await self.stop_workflow_backlog()
         await r.aclose()
 
     async def _handle_event(
@@ -887,26 +924,40 @@ class EventHooks:
         retry_workflows = {w for w in decoded.get(RETRY_WORKFLOWS_FIELD, "").split(",") if w}
         addressed = bool(retry_agents or retry_workflows)
 
-        # Dispatch matching workflows first, so the event's agent
-        # runs below never delay them (fire-and-forget).
+        # The platform's own handler for this stream (a copy addressed to
+        # agents or workflows was already handled the first time).
+        # Only a stream this instance subscribes to as a platform stream: a
+        # manifest's own stream that happens to share the name is left alone.
+        platform_handler = _PLATFORM_STREAM_HANDLERS.get(bare_stream)
+        if platform_handler is not None and not addressed and bare_stream in platform_streams():
+            try:
+                entry_id = msg_id.decode() if isinstance(msg_id, bytes) else str(msg_id)
+                await platform_handler(decoded, redis_client, entry_id, self)
+            except Exception as e:
+                logger.error(
+                    "Platform handler for %s failed (%s); moving the event to the DLQ",
+                    bare_stream,
+                    type(e).__name__,
+                )
+                await self._dead_letter(
+                    redis_client, self._source_key.get(stream, stream), decoded, event_type
+                )
+
+        # Matching workflows first: the event goes to each one's backlog, in
+        # the order events were read, before it is acknowledged; the backlog
+        # runs it, so the event's agent runs below never delay it.
         # A retry copy addressed to agents was already dispatched once.
         if self.workflow_engine and (not addressed or retry_workflows):
             matching_workflows = self.workflow_engine.get_workflows_for_event(
                 bare_stream, event_type
             )
-            for wf in matching_workflows:
-                if retry_workflows and wf.id not in retry_workflows:
-                    continue
-                logger.info(
-                    "Hook triggering workflow: %s via %s:%s",
-                    wf.id,
-                    bare_stream,
-                    event_type,
-                )
-                get_task_registry().spawn(
-                    self._run_workflow(wf, bare_stream, event_type, decoded, redis_client, stream),
-                    name=f"hook-workflow:{wf.id}:{bare_stream}:{event_type}",
-                )
+            async with self._enqueue_order:
+                for wf in matching_workflows:
+                    if retry_workflows and wf.id not in retry_workflows:
+                        continue
+                    await self._run_workflow(
+                        wf, bare_stream, event_type, decoded, redis_client, stream
+                    )
 
         failed_agents: list[str] = []
         busy_agents: list[str] = []
@@ -999,8 +1050,21 @@ class EventHooks:
 
             try:
                 from robothor.engine.config import load_agent_config
+                from robothor.engine.fleet_breakers import check_hook_breaker, record_run_outcome
 
-                agent_config = load_agent_config(agent_id, self.config.manifest_dir)
+                if check_hook_breaker(agent_id, tenant_id=self.config.tenant_id):
+                    logger.warning(
+                        "Hook requeued: circuit breaker open for %s (%s:%s)",
+                        agent_id,
+                        bare_stream,
+                        event_type,
+                    )
+                    busy_agents.append(agent_id)
+                    return
+
+                agent_config = load_agent_config(
+                    agent_id, self.config.manifest_dir, trigger_type=TriggerType.HOOK
+                )
 
                 # Warmup is handled centrally by runner.execute()
                 message = trigger["message"]
@@ -1018,7 +1082,17 @@ class EventHooks:
                 if agent_config:
                     await deliver(agent_config, run)
 
-                if run.status.value in ("failed", "timeout"):
+                failed_flag = run.status.value in ("failed", "timeout")
+                record_run_outcome(
+                    agent_id,
+                    agent_id=agent_id,
+                    ok=not failed_flag,
+                    error=getattr(run, "error_message", None) if failed_flag else None,
+                    run_id=getattr(run, "id", None),
+                    cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
+                )
+
+                if failed_flag:
                     failed_agents.append(agent_id)
                 elif (
                     run.status.value == "completed"
@@ -1046,6 +1120,12 @@ class EventHooks:
             except Exception as e:
                 logger.error("Hook execution failed for %s: %s", agent_id, e)
                 failed_agents.append(agent_id)
+                try:
+                    from robothor.engine.fleet_breakers import record_run_outcome
+
+                    record_run_outcome(agent_id, agent_id=agent_id, ok=False, error=str(e))
+                except Exception:  # noqa: BLE001 - best-effort breaker tracking
+                    logger.debug("Hook breaker failure recording failed", exc_info=True)
             finally:
                 await release(agent_id)
 
@@ -1091,9 +1171,21 @@ class EventHooks:
 
         try:
             from robothor.engine.config import load_agent_config
+            from robothor.engine.fleet_breakers import (
+                check_hook_breaker,
+                record_run_outcome,
+                release_breaker_probe,
+            )
 
-            agent_config = load_agent_config(agent_id, self.config.manifest_dir)
+            if check_hook_breaker(agent_id, tenant_id=self.config.tenant_id):
+                logger.warning("Downstream hook skipped: circuit breaker open for %s", agent_id)
+                return
+
+            agent_config = load_agent_config(
+                agent_id, self.config.manifest_dir, trigger_type=TriggerType.HOOK
+            )
             if not agent_config:
+                release_breaker_probe(agent_id)
                 logger.warning("Downstream agent config not found: %s", agent_id)
                 return
 
@@ -1113,6 +1205,16 @@ class EventHooks:
 
             await deliver(agent_config, run)
 
+            failed_flag = run.status.value in ("failed", "timeout")
+            record_run_outcome(
+                agent_id,
+                agent_id=agent_id,
+                ok=not failed_flag,
+                error=getattr(run, "error_message", None) if failed_flag else None,
+                run_id=getattr(run, "id", None),
+                cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
+            )
+
             logger.info(
                 "Downstream complete: %s status=%s",
                 agent_id,
@@ -1120,6 +1222,12 @@ class EventHooks:
             )
         except Exception as e:
             logger.error("Downstream execution failed for %s: %s", agent_id, e)
+            try:
+                from robothor.engine.fleet_breakers import record_run_outcome
+
+                record_run_outcome(agent_id, agent_id=agent_id, ok=False, error=str(e))
+            except Exception:  # noqa: BLE001 - best-effort breaker tracking
+                logger.debug("Downstream breaker failure recording failed", exc_info=True)
         finally:
             await release(agent_id)
 
@@ -1132,63 +1240,85 @@ class EventHooks:
         redis_client: Any,
         prefixed_stream: str,
     ) -> None:
-        """Execute a workflow triggered by an event (fire-and-forget).
+        """Hand an event to the workflow's backlog, which runs it in turn.
 
         The event is the run's ``event`` context, so steps can template its
-        fields. A run skipped because the workflow was already running is
-        re-added for that workflow when its trigger sets ``requeue_if_busy``;
-        a run deferred by the tool-call rate limit is re-added always.
+        fields. A workflow that is neither ``concurrent`` nor
+        ``requeue_if_busy`` on this trigger keeps its old contract: an event
+        that arrives while a run of it is in flight is dropped. Every other
+        event waits in the backlog, in arrival order, for as long as the
+        workflow is busy or the tool-call rate limit is full.
         """
         workflow_id = wf.id
-        try:
-            run = await self.workflow_engine.execute(
-                workflow_id=workflow_id,
-                trigger_type="hook",
-                trigger_detail=f"{stream}:{event_type}",
-                initial_context={"event": _workflow_event(stream, envelope)},
-                user_id=f"service:workflow:{workflow_id}",
-                user_role="service",
-                requeue_on_rate_limit=True,
+        from robothor.engine.fleet_breakers import is_workflow_breaker_blocked
+
+        if is_workflow_breaker_blocked(f"workflow:{workflow_id}"):
+            logger.warning(
+                "Hook workflow skipped: circuit breaker open for workflow:%s (%s:%s)",
+                workflow_id,
+                stream,
+                event_type,
             )
+            await self._dead_letter(
+                redis_client,
+                self._source_key.get(prefixed_stream, prefixed_stream),
+                {**envelope, RETRY_WORKFLOWS_FIELD: workflow_id},
+                event_type,
+            )
+            return
+        if (
+            not wf.concurrent
+            and not _requeues_when_busy(wf, stream, event_type)
+            and is_running(f"workflow:{workflow_id}")
+        ):
+            logger.info("Workflow %s already running, skipping duplicate", workflow_id)
+            return
+        logger.info("Hook triggering workflow: %s via %s:%s", workflow_id, stream, event_type)
+        try:
+            accepted = await self.backlog.enqueue(redis_client, wf, stream, event_type, envelope)
         except Exception as e:
+            # Redis refused the write: run it now, as before the backlog, so
+            # the event is not left to the restart replay alone.
             logger.error(
-                "Workflow %s failed (hook %s:%s): %s",
+                "Could not queue workflow %s for %s:%s, running it directly: %s",
                 workflow_id,
                 stream,
                 event_type,
                 e,
             )
-            return
-
-        # A busy workflow is requeued when its trigger asks for it; a run the
-        # tool-call rate limit deferred always is, so a burst slows down
-        # instead of losing events. Both spend the same busy-requeue budget.
-        if run.status != RunStatus.SKIPPED:
-            return
-        if not run.rate_limited and not _requeues_when_busy(wf, stream, event_type):
-            return
-        busy_count = int(envelope.get("_busy_requeue_count", "0"))
-        busy_data = {k: v for k, v in envelope.items() if k != RETRY_AGENTS_FIELD}
-        busy_data[RETRY_WORKFLOWS_FIELD] = workflow_id
-        if busy_count < MAX_BUSY_REQUEUES:
-            reason = "rate limited" if run.rate_limited else "busy"
-            logger.info(
-                "Requeueing %s:%s — workflow %s %s", stream, event_type, workflow_id, reason
+            get_task_registry().spawn(
+                self.backlog.run_now(wf, stream, event_type, envelope),
+                name=f"hook-workflow:{workflow_id}:{stream}:{event_type}",
             )
-            busy_data["_busy_requeue_count"] = str(busy_count + 1)
-            await self._delayed_requeue(
-                redis_client,
-                self._retry_key.get(prefixed_stream, prefixed_stream),
-                busy_data,
-                busy_requeue_delay(busy_count),
+            return
+        if not accepted:
+            logger.error(
+                "Workflow %s backlog is full: %s:%s goes to the dead-letter stream",
+                workflow_id,
+                stream,
+                event_type,
             )
-        else:
             await self._dead_letter(
                 redis_client,
                 self._source_key.get(prefixed_stream, prefixed_stream),
-                busy_data,
+                {**envelope, RETRY_WORKFLOWS_FIELD: workflow_id},
                 event_type,
             )
+
+    async def resume_workflow_backlog(self, redis_client: Any) -> None:
+        """Pick up the backlog a previous engine left, for every loaded hook workflow."""
+        if not self.workflow_engine:
+            return
+        ids = [
+            wf.id
+            for wf in self.workflow_engine.list_workflows()
+            if any(t.type == "hook" for t in wf.triggers)
+        ]
+        await self.backlog.resume(redis_client, ids)
+
+    async def stop_workflow_backlog(self) -> None:
+        """Stop the backlog's drainers; what has not run stays in Redis."""
+        await self.backlog.stop()
 
     async def _idle(self) -> None:
         """Idle loop when Redis is not available."""
