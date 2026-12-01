@@ -4,8 +4,18 @@
  */
 import type { ChatMessage } from "./types";
 import { bridgeAuthHeaders } from "@/lib/bridge-auth";
+import { engineUrlForAuthorization } from "@/lib/services/registry";
+import type { AttachmentPayload } from "@/lib/chat/attachments";
+import { EngineRefusal, REFUSAL_STATUSES, RoomBusy } from "./engine-refusal";
 
-const ENGINE_URL = process.env.ROBOTHOR_ENGINE_URL || "http://127.0.0.1:18800";
+/**
+ * The engine for the tenant this caller's bearer acts in. A session switched
+ * into a child tenant talks to that tenant's engine; the root tenant, and a
+ * caller with no bearer, talk to `ROBOTHOR_ENGINE_URL`.
+ */
+function engineBase(headers: Record<string, string>): string {
+  return engineUrlForAuthorization(headers.Authorization);
+}
 
 /**
  * A `session_key` field, or no field at all.
@@ -25,6 +35,22 @@ function keyed(sessionKey: string): { session_key?: string } {
 function keyedQuery(sessionKey: string): string {
   return sessionKey ? `&session_key=${encodeURIComponent(sessionKey)}` : "";
 }
+
+/**
+ * A room, named by id: the engine resolves its session key and the caller's
+ * access from it. Never sent alongside a key, and absent when no room is named,
+ * so every other request is byte-identical to before.
+ */
+function roomed(roomId?: string): { room_id?: string } {
+  return roomId ? { room_id: roomId } : {};
+}
+
+function roomedQuery(roomId?: string): string {
+  return roomId ? `&room_id=${encodeURIComponent(roomId)}` : "";
+}
+
+/** The engine's refusals of a room itself: no access is a 404, an action it may not take a 403. */
+const ROOM_REFUSAL_STATUSES = new Set([403, 404]);
 
 /** The same choice, as a whole query string. */
 function keyedOnlyQuery(sessionKey: string): string {
@@ -74,9 +100,10 @@ class EngineClient {
     systemPrompt: string,
     userPrompt: string,
   ): Promise<string> {
-    const res = await fetch(`${ENGINE_URL}/api/dashboard/completions`, {
+    const headers = await verifiedDashboardHeaders();
+    const res = await fetch(`${engineBase(headers)}/api/dashboard/completions`, {
       method: "POST",
-      headers: await verifiedDashboardHeaders(),
+      headers,
       body: JSON.stringify({
         purpose,
         system_prompt: systemPrompt,
@@ -105,19 +132,48 @@ class EngineClient {
    * Send a chat message. Returns the raw Response with SSE body.
    * Caller is responsible for reading the SSE stream.
    */
-  async chatSend(message: string, sessionKey = "", requestId?: string, joinRunning = false): Promise<Response> {
+  async chatSend(
+    message: string,
+    sessionKey = "",
+    requestId?: string,
+    joinRunning = false,
+    attachments?: AttachmentPayload[],
+    roomId?: string,
+    clientId?: string,
+  ): Promise<Response> {
     // `join_running`: sent while this session's turn works, so offer it to that
     // turn instead of starting another (robothor/engine/chat_live.py).
-    const res = await fetchStream(`${ENGINE_URL}/chat/send`, {
+    const headers = await engineHeaders(true);
+    const res = await fetchStream(`${engineBase(headers)}/chat/send`, {
       method: "POST",
-      headers: await engineHeaders(true),
+      headers,
       body: JSON.stringify({
         message,
         ...keyed(sessionKey),
+        ...roomed(roomId),
+        // A room message's outbox entry, for the stored row to name.
+        ...(roomId && clientId ? { client_id: clientId } : {}),
         ...(requestId ? { request_id: requestId } : {}),
         ...(joinRunning ? { join_running: true } : {}),
+        // Files attached to the turn ({name, mime, size, data}), checked by the
+        // route and again by the engine (robothor/engine/chat_attachments.py).
+        ...(attachments?.length ? { attachments } : {}),
       }),
     });
+    // The engine checked the request and said no (an attachment the route let
+    // through, say), or failed before it admitted a turn and said so
+    // (`request_admitted: false`, e.g. a file it could not keep): its words,
+    // not "Engine error", and never a turn to recover.
+    // The body is read only on failure, where nothing else will read it.
+    const payload = res.ok ? {} : await Promise.resolve().then(() => res.json()).catch(() => ({}));
+    if (roomId && res.status === 409 && payload?.error === "room_busy") {
+      throw new RoomBusy(typeof payload.answering === "string" ? payload.answering : "");
+    }
+    if (REFUSAL_STATUSES.has(res.status) || (roomId && ROOM_REFUSAL_STATUSES.has(res.status)) || (!res.ok && payload?.request_admitted === false)) {
+      const error = typeof payload?.error === "string" ? payload.error
+        : typeof payload?.detail === "string" ? payload.detail : `Engine refused the request (${res.status})`;
+      throw new EngineRefusal(res.status, error);
+    }
     if (!res.ok) {
       throw new Error(`Engine error: ${res.status} ${res.statusText}`);
     }
@@ -127,12 +183,25 @@ class EngineClient {
   /** Get conversation history for a session. */
   async chatHistory(
     limit = 50,
-    sessionKey = ""
-  ): Promise<{ sessionKey: string; messages: ChatMessage[]; recoveryScope?: string }> {
+    sessionKey = "",
+    page: { before?: number; offset?: number } = {},
+    roomId?: string,
+  ): Promise<{ sessionKey: string; messages: ChatMessage[]; recoveryScope?: string; hasMore?: boolean; roomId?: string }> {
+    const paging =
+      (page.before !== undefined ? `&before=${page.before}` : "") +
+      (page.offset !== undefined ? `&offset=${page.offset}` : "");
+    const headers = await engineHeaders();
     const res = await fetch(
-      `${ENGINE_URL}/chat/history?limit=${limit}${keyedQuery(sessionKey)}`,
-      { headers: await engineHeaders(), signal: AbortSignal.timeout(30_000) },
+      `${engineBase(headers)}/chat/history?limit=${limit}${paging}${keyedQuery(sessionKey)}${roomedQuery(roomId)}`,
+      { headers, signal: AbortSignal.timeout(30_000) },
     );
+    // A workspace the caller cannot see (404) or may not read (403) is the
+    // engine's refusal, with its status: the route answers it as such, not as
+    // a broken engine.
+    if (roomId && ROOM_REFUSAL_STATUSES.has(res.status)) {
+      const payload = await Promise.resolve().then(() => res.json()).catch(() => ({}));
+      throw new EngineRefusal(res.status, typeof payload?.error === "string" ? payload.error : `Engine refused the request (${res.status})`);
+    }
     if (!res.ok) {
       throw new Error(`Engine error: ${res.status} ${res.statusText}`);
     }
@@ -140,10 +209,11 @@ class EngineClient {
   }
 
   /** Read the original run after a delivery failure; never resubmit it. */
-  async chatOutcome(requestId: string, sessionKey = ""): Promise<unknown> {
+  async chatOutcome(requestId: string, sessionKey = "", roomId?: string): Promise<unknown> {
+    const headers = await engineHeaders();
     const res = await fetch(
-      `${ENGINE_URL}/chat/outcome?request_id=${encodeURIComponent(requestId)}${keyedQuery(sessionKey)}`,
-      { headers: await engineHeaders(), signal: AbortSignal.timeout(10_000), cache: "no-store" },
+      `${engineBase(headers)}/chat/outcome?request_id=${encodeURIComponent(requestId)}${keyedQuery(sessionKey)}${roomedQuery(roomId)}`,
+      { headers, signal: AbortSignal.timeout(10_000), cache: "no-store" },
     );
     if (!res.ok) throw new Error("Recorded chat outcome unavailable");
     return res.json();
@@ -151,9 +221,10 @@ class EngineClient {
 
   /** Inject a system message into a session. */
   async chatInject(message: string, label?: string): Promise<{ ok: boolean }> {
-    const res = await fetch(`${ENGINE_URL}/chat/inject`, {
+    const headers = await engineHeaders(true);
+    const res = await fetch(`${engineBase(headers)}/chat/inject`, {
       method: "POST",
-      headers: await engineHeaders(true),
+      headers,
       body: JSON.stringify({ message, label }),
       signal: AbortSignal.timeout(30_000),
     });
@@ -164,11 +235,12 @@ class EngineClient {
   }
 
   /** Cancel the running response for a session. */
-  async chatAbort(sessionKey = "", requestId?: string): Promise<{ ok: boolean; aborted: boolean; durable_stopped?: boolean }> {
-    const res = await fetch(`${ENGINE_URL}/chat/abort`, {
+  async chatAbort(sessionKey = "", requestId?: string, roomId?: string): Promise<{ ok: boolean; aborted: boolean; durable_stopped?: boolean }> {
+    const headers = await engineHeaders(true);
+    const res = await fetch(`${engineBase(headers)}/chat/abort`, {
       method: "POST",
-      headers: await engineHeaders(true),
-      body: JSON.stringify({ ...keyed(sessionKey), ...(requestId ? { request_id: requestId } : {}) }),
+      headers,
+      body: JSON.stringify({ ...keyed(sessionKey), ...(requestId ? { request_id: requestId } : {}), ...roomed(roomId) }),
       signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) {
@@ -179,9 +251,10 @@ class EngineClient {
 
   /** Clear session history. */
   async chatClear(sessionKey = ""): Promise<{ ok: boolean }> {
-    const res = await fetch(`${ENGINE_URL}/chat/clear`, {
+    const headers = await engineHeaders(true);
+    const res = await fetch(`${engineBase(headers)}/chat/clear`, {
       method: "POST",
-      headers: await engineHeaders(true),
+      headers,
       body: JSON.stringify(keyed(sessionKey)),
       signal: AbortSignal.timeout(30_000),
     });
@@ -195,9 +268,10 @@ class EngineClient {
 
   /** Start plan mode: explore with read-only tools. Returns SSE stream. */
   async planStart(message: string, deepPlan = false, sessionKey = "", requestId?: string): Promise<Response> {
-    const res = await fetchStream(`${ENGINE_URL}/chat/plan/start`, {
+    const headers = await engineHeaders(true);
+    const res = await fetchStream(`${engineBase(headers)}/chat/plan/start`, {
       method: "POST",
-      headers: await engineHeaders(true),
+      headers,
       body: JSON.stringify({ message, deep_plan: deepPlan, ...keyed(sessionKey), ...(requestId ? { request_id: requestId } : {}) }),
     });
     if (!res.ok) {
@@ -208,9 +282,10 @@ class EngineClient {
 
   /** Approve a pending plan. Returns SSE stream of execution. */
   async planApprove(planId: string, sessionKey = "", requestId?: string): Promise<Response> {
-    const res = await fetchStream(`${ENGINE_URL}/chat/plan/approve`, {
+    const headers = await engineHeaders(true);
+    const res = await fetchStream(`${engineBase(headers)}/chat/plan/approve`, {
       method: "POST",
-      headers: await engineHeaders(true),
+      headers,
       body: JSON.stringify({ plan_id: planId, ...keyed(sessionKey), ...(requestId ? { request_id: requestId } : {}) }),
     });
     return res;
@@ -222,9 +297,10 @@ class EngineClient {
     feedback?: string,
     sessionKey = ""
   ): Promise<{ ok: boolean }> {
-    const res = await fetch(`${ENGINE_URL}/chat/plan/reject`, {
+    const headers = await engineHeaders(true);
+    const res = await fetch(`${engineBase(headers)}/chat/plan/reject`, {
       method: "POST",
-      headers: await engineHeaders(true),
+      headers,
       body: JSON.stringify({ plan_id: planId, feedback, ...keyed(sessionKey) }),
       signal: AbortSignal.timeout(30_000),
     });
@@ -236,9 +312,10 @@ class EngineClient {
 
   /** Check plan state for a session. */
   async planStatus(sessionKey = ""): Promise<{ active: boolean; plan?: PlanState }> {
+    const headers = await engineHeaders();
     const res = await fetch(
-      `${ENGINE_URL}/chat/plan/status${keyedOnlyQuery(sessionKey)}`,
-      { headers: await engineHeaders(), signal: AbortSignal.timeout(30_000) },
+      `${engineBase(headers)}/chat/plan/status${keyedOnlyQuery(sessionKey)}`,
+      { headers, signal: AbortSignal.timeout(30_000) },
     );
     if (!res.ok) {
       throw new Error(`Engine error: ${res.status} ${res.statusText}`);
@@ -250,9 +327,10 @@ class EngineClient {
 
   /** Start deep reasoning. Returns SSE stream. */
   async deepStart(query: string, sessionKey = "", requestId?: string): Promise<Response> {
-    const res = await fetchStream(`${ENGINE_URL}/chat/deep/start`, {
+    const headers = await engineHeaders(true);
+    const res = await fetchStream(`${engineBase(headers)}/chat/deep/start`, {
       method: "POST",
-      headers: await engineHeaders(true),
+      headers,
       body: JSON.stringify({ query, ...keyed(sessionKey), ...(requestId ? { request_id: requestId } : {}) }),
     });
     if (!res.ok) {
@@ -263,9 +341,10 @@ class EngineClient {
 
   /** Check deep reasoning state for a session. */
   async deepStatus(sessionKey = ""): Promise<{ active: boolean; deep?: DeepState }> {
+    const headers = await engineHeaders();
     const res = await fetch(
-      `${ENGINE_URL}/chat/deep/status${keyedOnlyQuery(sessionKey)}`,
-      { headers: await engineHeaders(), signal: AbortSignal.timeout(30_000) },
+      `${engineBase(headers)}/chat/deep/status${keyedOnlyQuery(sessionKey)}`,
+      { headers, signal: AbortSignal.timeout(30_000) },
     );
     if (!res.ok) {
       throw new Error(`Engine error: ${res.status} ${res.statusText}`);

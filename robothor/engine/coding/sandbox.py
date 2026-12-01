@@ -23,6 +23,16 @@ Claude Code has two kinds of tool:
   under the worktree (``--permission-mode dontAsk`` refuses everything not
   allowed), and ``Read``/``Edit``/``Write`` explicitly denied on the same
   secret paths. Absolute paths in a rule take the ``//abs/path`` form.
+  Claude Code applies a ``Read`` deny rule to Grep and Glob as well: probed
+  against the CLI, a Grep or Glob aimed at a denied directory or file is
+  refused, and one over its parent leaves the denied entries out of the
+  results, so no separate Grep/Glob rule is written.
+
+The secret paths are fixed ones (credentials under the home, the instance's
+own state, ``/run/robothor``, ``/etc/robothor`` and the chart's credential
+mounts under ``/etc/genus``) plus whatever the engine's settings point at: the
+Google Workspace CLI's credential file, its directory and its token-cache
+directory, and the vault key, fingerprint salt and secrets env files.
 
 The sandbox governs only commands Claude Code runs; Claude Code itself (the
 unsandboxed parent) still reads its own login under ``~/.claude``.
@@ -37,6 +47,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from robothor.engine.coding.env import job_homes_root
 from robothor.engine.coding.runner import MODES
 
 __all__ = [
@@ -46,6 +57,7 @@ __all__ = [
     "build_sandbox_settings",
     "engine_unit_proc_problems",
     "live_workspace",
+    "required",
     "sandbox_problems",
     "secret_paths",
     "unwritable_login_paths",
@@ -66,15 +78,43 @@ _HOME_SECRETS: tuple[str, ...] = (
     ".config",
     ".claude",
     ".claude.json",
+    ".codex",
     ".robothor",
     ".local/share/keyrings",
 )
 
-#: Under the live workspace: agent memory and instance config.
-_WORKSPACE_SECRETS: tuple[str, ...] = ("brain", ".robothor", "local")
+#: Under the live workspace: agent memory, instance config, and the vault's
+#: master key and fingerprint salt where no setting moves them.
+_WORKSPACE_SECRETS: tuple[str, ...] = (
+    "brain",
+    ".robothor",
+    "local",
+    ".vault-key",
+    ".fingerprint-salt",
+)
 
-#: System-wide: decrypted secrets (tmpfs) and the instance env file.
-_SYSTEM_SECRETS: tuple[str, ...] = ("/run/robothor", "/etc/robothor")
+#: System-wide: decrypted secrets (tmpfs), the instance env file, and the Helm
+#: chart's read-only credential mounts (``/etc/genus``: the vault master key and
+#: salt, the Google Workspace OAuth file, the database CA).
+_SYSTEM_SECRETS: tuple[str, ...] = ("/run/robothor", "/etc/robothor", "/etc/genus")
+
+#: Settings naming a credential FILE: ``(group, field)``. The file is denied.
+_CREDENTIAL_FILE_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("channels", "google_workspace_credentials_file"),
+    ("secrets", "vault_key_file"),
+    ("secrets", "fingerprint_salt_file"),
+    ("secrets", "env_file"),
+    ("secrets", "backend_file"),
+    ("ops", "secrets_file"),
+    ("ops", "instance_env"),
+)
+
+#: Settings naming a credential DIRECTORY (the Workspace CLI's token cache and
+#: Codex CLI subscription auth home).
+_CREDENTIAL_DIR_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("channels", "google_workspace_config_dir"),
+    ("paths", "codex_home"),
+)
 
 #: Read-only git commands, in Claude Code's permission-rule syntax. No
 #: ``git grep`` (``-O``/``--open-files-in-pager`` runs a program; the Grep tool
@@ -139,13 +179,73 @@ def live_workspace() -> Path | None:
         return None
 
 
-def secret_paths(home: Path, workspace: Path | None) -> list[str]:
-    """Every path a job may not read, absolute."""
+def required() -> bool:
+    """False only when ``ROBOTHOR_CODING_SANDBOX`` is ``off``; anything else fails closed."""
+    from robothor.settings import get_settings
+
+    return str(get_settings().coding.sandbox or "").strip().lower() != "off"
+
+
+def _configured(group: str, field: str) -> Path | None:
+    from robothor.settings import get_settings
+
+    raw = str(getattr(getattr(get_settings(), group), field) or "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+def _dir_is_deniable(directory: Path, keep: tuple[Path, ...]) -> bool:
+    """False for ``/`` and any directory that is or holds one of ``keep`` (the
+    home, the workspace, the coding workspace, the job's worktree and git
+    directory): denying one of those would take away the job's own files."""
+    if directory == Path(directory.anchor):
+        return False
+    return not any(directory == k or directory in k.parents for k in keep)
+
+
+def _configured_secret_paths(keep: tuple[Path, ...]) -> list[str]:
+    """The credential files and directories the engine's settings name.
+
+    A credential file's directory is incidental, so it is also spared when it
+    is top-level (``/etc``, ``/tmp``) and only the file is denied. A configured
+    credential directory IS the credential and has no file to fall back on, so
+    it is denied even top-level.
+    """
+    found: list[str] = []
+    for group, field in _CREDENTIAL_FILE_SETTINGS:
+        path = _configured(group, field)
+        if path is not None:
+            found.append(str(path))
+    gws_file = _configured("channels", "google_workspace_credentials_file")
+    if gws_file is not None:
+        parent = gws_file.parent
+        if parent.parent != Path(parent.anchor) and _dir_is_deniable(parent, keep):
+            found.append(str(parent))
+    for group, field in _CREDENTIAL_DIR_SETTINGS:
+        directory = _configured(group, field)
+        if directory is not None and _dir_is_deniable(directory, keep):
+            found.append(str(directory))
+    return found
+
+
+def secret_paths(
+    home: Path, workspace: Path | None, *, keep: tuple[Path | None, ...] = ()
+) -> list[str]:
+    """Every path a job may not read, absolute. ``keep``: the job's own paths,
+    which no setting's directory may swallow."""
     found = [str(home / rel) for rel in _HOME_SECRETS]
     if workspace is not None:
         found += [str(workspace / rel) for rel in _WORKSPACE_SECRETS]
+    homes = job_homes_root()
+    if homes is not None:
+        found.append(str(homes))  # every job's private home, its own included
     found += list(_SYSTEM_SECRETS)
+    kept = (home, workspace, homes.parent if homes is not None else None, *keep)
+    found += _configured_secret_paths(tuple(k for k in kept if k is not None))
     return list(dict.fromkeys(found))
+
+
+def _job_secret_paths(paths: JobPaths) -> list[str]:
+    return secret_paths(paths.home, paths.workspace, keep=(paths.worktree, paths.git_common_dir))
 
 
 def allowed_domains() -> tuple[str, ...]:
@@ -174,13 +274,57 @@ def _git_write_paths(paths: JobPaths) -> tuple[list[str], list[str]]:
     return allow, deny
 
 
+def collapse_paths(raw_paths: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    """Deduplicate absolute paths and drop descendants covered by a parent path.
+
+    On Linux, Codex's ``bwrap`` masks each ``"none"`` entry with an empty
+    read-only mountpoint; listing a child path inside an already-masked parent
+    (e.g. ``/etc/genus/gws`` after ``/etc/genus``) fails with
+    ``bwrap: Can't create file ...: Read-only file system``. Top-level
+    non-existent paths are kept intact so the deny list stays fail-closed.
+    """
+    candidates: list[Path] = []
+    for raw in raw_paths:
+        text = str(raw).strip()
+        if not text.startswith("/"):
+            continue
+        candidates.append(Path(text))
+    candidates.sort(key=lambda p: (len(p.parts), str(p)))
+    kept: list[Path] = []
+    for p in candidates:
+        if any(p == parent or parent in p.parents for parent in kept):
+            continue
+        kept.append(p)
+    return tuple(str(p) for p in kept)
+
+
+def codex_filesystem_rules(mode: str, paths: JobPaths) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """``(denied_read_paths, writable_paths)`` for Codex's ``permissions`` profile.
+
+    Reuses the exact same secret-path deny list and git-commit write allowlist
+    as :func:`build_sandbox_settings` so Codex jobs carry the same OS-level
+    filesystem boundary as Claude Code jobs, collapsed to top-most parent
+    paths so Linux ``bwrap`` never tries to mount a child inside an
+    already-masked directory.
+    """
+    if mode not in MODES:
+        raise ValueError(f"unknown mode {mode!r}")
+    deny_read = collapse_paths(_job_secret_paths(paths))
+    if mode == "code":
+        git_allow, _ = _git_write_paths(paths)
+        writable = tuple(dict.fromkeys([str(paths.worktree), *git_allow]))
+    else:
+        writable = ()
+    return deny_read, writable
+
+
 def build_sandbox_settings(
     mode: str, paths: JobPaths, *, allowed_domains: tuple[str, ...] | list[str]
 ) -> dict[str, Any]:
     """The ``--settings`` object for one job: the sandbox block."""
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}")
-    deny_read = secret_paths(paths.home, paths.workspace)
+    deny_read = _job_secret_paths(paths)
     if mode == "code":
         git_allow, git_deny = _git_write_paths(paths)
         allow_write = [str(paths.worktree), *git_allow]
@@ -227,7 +371,7 @@ def build_permissions(mode: str, paths: JobPaths) -> tuple[tuple[str, ...], tupl
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}")
     secret_denies: list[str] = []
-    for secret in secret_paths(paths.home, paths.workspace):
+    for secret in _job_secret_paths(paths):
         for tool in ("Read", "Edit", "Write"):
             secret_denies += _file_rules(tool, secret)
     if mode == "code":
@@ -366,5 +510,17 @@ def unwritable_login_paths(home: Path | None = None) -> list[str]:
     return [
         str(path)
         for path in (base / ".claude", base / ".claude.json")
+        if path.exists() and not os.access(path, os.W_OK)
+    ]
+
+
+def unwritable_codex_home_paths(codex_home: Path | None = None) -> list[str]:
+    """Codex auth paths this process cannot write (Codex refreshes ``auth.json``)."""
+    from robothor.engine.coding.env import resolve_codex_home
+
+    base = codex_home if codex_home is not None else resolve_codex_home()
+    return [
+        str(path)
+        for path in (base, base / "auth.json")
         if path.exists() and not os.access(path, os.W_OK)
     ]

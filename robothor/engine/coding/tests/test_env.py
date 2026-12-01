@@ -49,6 +49,25 @@ def test_job_config_dir_lives_under_xdg_config_robothor(tmp_path):
     )
 
 
+def test_job_config_dir_lives_under_the_coding_workspace_when_set(tmp_path, monkeypatch):
+    """A read-only home (a container's /app) cannot hold the job's private home."""
+    monkeypatch.setenv("ROBOTHOR_CODING_WORKSPACE", str(tmp_path / "coding"))
+    base = {"XDG_CONFIG_HOME": str(tmp_path / "xdg"), "HOME": "/app"}
+    assert job_config_dir("job-1", base=base) == tmp_path / "coding" / ".home" / "job-1"
+    assert job_config_dir("job-1") == tmp_path / "coding" / ".home" / "job-1"
+
+
+def test_a_token_job_gets_its_home_in_the_coding_workspace(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROBOTHOR_CODING_WORKSPACE", str(tmp_path / "coding"))
+    base = dict(FLEET_ENV, XDG_CONFIG_HOME=str(tmp_path / "xdg"), HOME=str(tmp_path / "app"))
+    env = build_claude_env(job_id="job-1", oauth_token="sk-ant-oat01-" + "z" * 40, base=base)
+    home = tmp_path / "coding" / ".home" / "job-1"
+    assert env["HOME"] == str(home)
+    assert env["CLAUDE_CONFIG_DIR"] == str(home / ".claude")
+    assert (home / ".claude").is_dir()
+    assert not (tmp_path / "xdg").exists()  # the engine's own XDG root is untouched
+
+
 def test_job_config_dir_refuses_a_path_traversing_job_id(tmp_path):
     with pytest.raises(ValueError):
         job_config_dir("../../etc", base={"XDG_CONFIG_HOME": str(tmp_path)})
@@ -173,3 +192,28 @@ def test_host_login_present_reads_the_credentials_file(tmp_path):
     (tmp_path / ".claude").mkdir()
     (tmp_path / ".claude" / ".credentials.json").write_text("{}")
     assert host_login_present({"HOME": str(tmp_path)}) is True
+
+
+_WORKSPACE_CLI_ENV = {
+    "GOOGLE_WORKSPACE_CLI_TOKEN": "ya29." + "f" * 40,
+    "GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE": "/opt/gws-auth/credentials.json",
+    "GOOGLE_WORKSPACE_CLI_CONFIG_DIR": "/var/cache/gws-cli",
+}
+
+
+@pytest.mark.parametrize("auth", ["auto", "host"])
+def test_no_workspace_cli_credential_or_its_location_reaches_a_job(tmp_path, auth):
+    """The job never learns the Workspace token, nor where its credential file is."""
+    base = dict(
+        FLEET_ENV,
+        XDG_CONFIG_HOME=str(tmp_path),
+        ROBOTHOR_CLAUDE_CODE_AUTH=auth,
+        **_WORKSPACE_CLI_ENV,
+    )
+    for env in (
+        build_claude_env(job_id="j", oauth_token="t", base=base),
+        build_verify_env(job_id="j", base=base),
+    ):
+        assert not [name for name in env if name.startswith("GOOGLE_")]
+        for value in _WORKSPACE_CLI_ENV.values():
+            assert not any(value in v for v in env.values()), value

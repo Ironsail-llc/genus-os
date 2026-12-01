@@ -6,6 +6,11 @@ const mockVisual = vi.hoisted(() => ({
   viewStack: [] as Array<{ toolName: string; props: Record<string, unknown>; title: string }>,
   pendingAgentData: null as Record<string, unknown> | null,
 }));
+// The shell's live readers (tasks, workspaces) share one event stream; jsdom
+// has no EventSource, so it is stood in for here as in app-shell.test.tsx.
+vi.mock("@/lib/event-bus/use-event-stream", () => ({
+  useEventStream: () => ({ events: [], connected: false, synced: false }),
+}));
 vi.mock("@/hooks/use-visual-state", () => ({
   useVisualState: () => ({
     notifyConversationUpdate: vi.fn(),
@@ -47,7 +52,9 @@ vi.mock("@/hooks/use-agents", () => ({
   }),
 }));
 
-vi.mock("@/hooks/use-dashboard-agent", () => ({ useDashboardAgent: vi.fn() }));
+vi.mock("@/hooks/use-dashboard-agent", () => ({
+  useDashboardAgent: () => ({ error: null, retry: vi.fn(), dismiss: vi.fn() }),
+}));
 vi.mock("@/components/canvas/live-canvas", () => ({
   LiveCanvas: () => <div data-testid="live-canvas" />,
 }));
@@ -85,6 +92,10 @@ function desktopViewport() {
     dispatchEvent: vi.fn(),
   }));
 }
+
+// Views load on first visit; the first import of a real view module in a test
+// file includes its transform, which can outlast the default one second.
+const CHUNK_WAIT = { timeout: 5000 };
 
 async function renderShell() {
   const { AppShell } = await import("../app-shell");
@@ -164,14 +175,17 @@ describe("AppShell — URL-synced views", () => {
     await renderShell();
     // The owner must not be told the screen is not theirs before the role is known.
     expect(screen.queryByTestId("settings-restricted")).toBeNull();
-    expect(screen.getByTestId("settings-loading")).toBeInTheDocument();
+    expect(await screen.findByTestId("settings-loading", {}, CHUNK_WAIT)).toBeInTheDocument();
   });
 
   it("round-trips a settings sub-page", async () => {
     window.history.replaceState(null, "", "/?v=settings&s=flags");
     await renderShell();
     expect(screen.getByTestId("header-title").textContent).toBe("Settings");
-    expect(screen.getByTestId("settings-nav-flags")).toHaveAttribute("aria-current", "page");
+    expect(await screen.findByTestId("settings-nav-flags", {}, CHUNK_WAIT)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
   });
 
   it("shows the canvas as an optional rail on the chat view", async () => {
@@ -232,13 +246,13 @@ describe("AppShell — URL-synced views", () => {
     window.history.replaceState(null, "", "/?v=inbox");
     await renderShell();
     expect(screen.getByTestId("header-title").textContent).toBe("Inbox");
-    expect(screen.getByTestId("inbox-view")).toBeInTheDocument();
+    expect(await screen.findByTestId("inbox-view", {}, CHUNK_WAIT)).toBeInTheDocument();
     expect(screen.queryByTestId("coming-soon-inbox")).toBeNull();
   });
 
   /**
    * The three Observe screens were SOON placeholders until B14b. The shell has
-   * to mount the real views, and — because it mounts every view at once and
+   * to mount the real views, and — because it keeps every opened view mounted and
    * hides the inactive ones with `display: none` — it has to hand each of them
    * the role, so the two that are operator-only do not put an operator-gated
    * read on the bridge for a member who never navigated there.
@@ -251,7 +265,7 @@ describe("AppShell — URL-synced views", () => {
     window.history.replaceState(null, "", `/?v=${view}`);
     await renderShell();
     expect(screen.getByTestId("header-title").textContent).toBe(title);
-    expect(screen.getByTestId(`${view}-view`)).toBeInTheDocument();
+    expect(await screen.findByTestId(`${view}-view`, {}, CHUNK_WAIT)).toBeInTheDocument();
     expect(screen.queryByTestId(`coming-soon-${view}`)).toBeNull();
   });
 
@@ -259,7 +273,65 @@ describe("AppShell — URL-synced views", () => {
     mockSession.role = "member";
     window.history.replaceState(null, "", "/?v=audit");
     await renderShell();
-    expect(screen.getByTestId("audit-not-yours")).toBeInTheDocument();
+    expect(await screen.findByTestId("audit-not-yours", {}, CHUNK_WAIT)).toBeInTheDocument();
+  });
+
+  describe("command centre", () => {
+    const ACCESSIBLE = [
+      { id: "acme-parent", display_name: "Acme Holdings", parent_tenant_id: null, is_home: true },
+      { id: "acme-child-a", display_name: "Acme Child A", parent_tenant_id: "acme-parent", is_home: false },
+    ];
+
+    function routedFetch(accessible: unknown) {
+      global.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : String(input);
+        const body = url.includes("/api/tenants/accessible")
+          ? accessible
+          : url.includes("/api/org/overview")
+            ? { as_of: "2026-11-18T12:00:00+00:00", has_children: true, switching_enabled: false, tenants: [] }
+            : { messages: [], active: false };
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve(body),
+          text: () => Promise.resolve(JSON.stringify(body)),
+        });
+      }) as unknown as typeof fetch;
+    }
+
+    function accessibleCalls() {
+      return (global.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(([input]) =>
+        String(input).includes("/api/tenants/accessible"),
+      );
+    }
+
+    it("is in the nav for an owner whose account has child tenants, and opens at ?v=org", async () => {
+      routedFetch(ACCESSIBLE);
+      await renderShell();
+
+      fireEvent.click(await screen.findByTestId("nav-org"));
+
+      expect(window.location.search).toBe("?v=org");
+      expect(screen.getByTestId("header-title").textContent).toBe("Command centre");
+      expect(await screen.findByTestId("command-centre-view", {}, CHUNK_WAIT)).toBeInTheDocument();
+    });
+
+    it("is not in the nav for an owner with no child tenants", async () => {
+      routedFetch([ACCESSIBLE[0]]);
+      await renderShell();
+
+      await waitFor(() => expect(accessibleCalls().length).toBeGreaterThan(0));
+      expect(screen.queryByTestId("nav-org")).toBeNull();
+    });
+
+    it("asks for the accessible tenants once, for the nav and the tenant picker together", async () => {
+      routedFetch(ACCESSIBLE);
+      await renderShell();
+
+      await screen.findByTestId("nav-org");
+      await new Promise((r) => setTimeout(r, 50));
+      expect(accessibleCalls()).toHaveLength(1);
+    });
   });
 
   it("badges the sidebar Inbox from the same poll the view reads", async () => {

@@ -32,6 +32,10 @@ describe("kindLabel", () => {
     expect(kindLabel("workflow")).toBe("Approval");
     expect(kindLabel("question")).toBe("Question");
   });
+
+  it("names a proposed action as a proposal", () => {
+    expect(kindLabel("action")).toBe("Proposal");
+  });
 });
 
 describe("whoRaised", () => {
@@ -42,6 +46,13 @@ describe("whoRaised", () => {
   it("says workflow when no agent owns the row", () => {
     // The approvals route sends `agent_id: ""` for every workflow item.
     expect(whoRaised(item({ kind: "workflow", agent_id: "" }))).toBe("workflow");
+  });
+
+  it("names what a proposed action would do", () => {
+    expect(whoRaised(item({ kind: "action", agent_id: "", action_kind: "sales.email" }))).toBe(
+      "sales.email"
+    );
+    expect(whoRaised(item({ kind: "action", agent_id: "" }))).toBe("proposal");
   });
 });
 
@@ -127,6 +138,45 @@ describe("normalizePending", () => {
     expect(rows.map((row) => row.kind)).toEqual(["question"]);
   });
 
+  it("reads a proposed action in review alongside approvals and questions", () => {
+    const rows = normalizePending({
+      count: 3,
+      pending: [
+        { kind: "workflow", id: "22222222-2222-4222-8222-222222222222", question: "Send?" },
+        { kind: "question", id: "33333333-3333-4333-8333-333333333333", question: "Which?" },
+        {
+          kind: "action",
+          id: "44444444-4444-4444-8444-444444444444",
+          run_id: "",
+          agent_id: "",
+          action_kind: "sales.email",
+          question: "sales.email: Intro to Acme",
+          detail: '{"subject": "Intro to Acme"}',
+          options: [],
+          expires_at: "2026-06-16T11:00:00Z",
+          created_at: "2026-06-15T11:00:00Z",
+        },
+      ],
+    });
+
+    expect(rows.map((row) => row.kind)).toEqual(["workflow", "question", "action"]);
+    expect(rows[2].action_kind).toBe("sales.email");
+    expect(rows[2].question).toBe("sales.email: Intro to Acme");
+  });
+
+  it("keeps a proposal's envelope, and only its string fields", () => {
+    const [row] = normalizePending({
+      pending: [
+        {
+          kind: "action",
+          id: "44444444-4444-4444-8444-444444444444",
+          envelope: { sender: "agent@example.com", recipient: "bob@example.com", bad: 3 },
+        },
+      ],
+    });
+    expect(row.envelope).toEqual({ sender: "agent@example.com", recipient: "bob@example.com" });
+  });
+
   it("survives a body that is not the shape it promised", () => {
     expect(normalizePending(null)).toEqual([]);
     expect(normalizePending({ pending: "nope" })).toEqual([]);
@@ -183,4 +233,30 @@ describe("normalizePending", () => {
     expect(full.agent_id).toBe("");
     expect(full.expires_at).toBeNull();
   });
+
+  it("keeps the workspace and task a proposal belongs to", () => {
+    const [row] = normalizePending({
+      pending: [
+        {
+          kind: "action",
+          id: "77777777-7777-4777-8777-777777777777",
+          action_kind: "email.send",
+          room_id: "11111111-1111-4111-8111-111111111111",
+          task_id: "bbbbbbbb-0000-4000-8000-000000000002",
+        },
+      ],
+    });
+    expect(row.room_id).toBe("11111111-1111-4111-8111-111111111111");
+    expect(row.task_id).toBe("bbbbbbbb-0000-4000-8000-000000000002");
+  });
+
+  it("marks every row the caller's own when the route says it listed only theirs", () => {
+    const body = {
+      scope: "own",
+      pending: [{ kind: "action", id: "77777777-7777-4777-8777-777777777777", action_kind: "email.send" }],
+    };
+    expect(normalizePending(body)[0].mine).toBe(true);
+    expect(normalizePending({ pending: body.pending })[0].mine).toBeUndefined();
+  });
 });
+

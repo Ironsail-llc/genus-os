@@ -46,7 +46,6 @@ def _narrow_config() -> AgentConfig:
 def deferring(monkeypatch: pytest.MonkeyPatch) -> None:
     import robothor.engine.feature_flags as flags
 
-    monkeypatch.setattr(flags, "deferred_tools_enabled", lambda: True)
     monkeypatch.setattr(flags, "deferred_tools_threshold", lambda: 40)
 
 
@@ -221,13 +220,18 @@ class TestPrincipalsNote:
     async def test_a_non_deferred_run_still_learns_who_is_who(
         self, registry: ToolRegistry, deferring: None, identities: None
     ) -> None:
-        """Identity is not a deferral concern — every run needs it."""
+        """Identity is not a deferral concern — a non-deferred workspace agent still needs it."""
         from robothor.engine.toolset_prep import with_discovery_note
 
+        workspace_narrow = AgentConfig(
+            id="narrow-workspace-fixture",
+            name="Narrow Workspace",
+            tools_allowed=["read_file", "gws_calendar_list"],
+        )
         prepared = await prepare_toolset(
             registry,
-            _narrow_config(),
-            agent_id="narrow-fixture",
+            workspace_narrow,
+            agent_id="narrow-workspace-fixture",
             system_prompt="",
             readonly_mode=False,
             deep_plan=False,

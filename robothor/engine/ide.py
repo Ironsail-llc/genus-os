@@ -84,16 +84,41 @@ class IdeSession:
 
 @router.websocket("/ide/ws")
 async def ide_websocket(ws: WebSocket) -> None:
-    """WebSocket endpoint for IDE extensions."""
+    """WebSocket endpoint for IDE extensions.
+
+    The two refusals close differently, on purpose. A token that is missing,
+    invalid, for another tenant, short of scope, or whose account no longer
+    stands is closed BEFORE ``accept`` (4401): an unauthenticated peer never
+    gets a live channel, and a real server turns that into a bare HTTP 403
+    handshake rejection, which says nothing about why. A VALID acting token
+    refused because tenant switching is not enforced is accepted and then
+    closed with 4403 "tenant switching disabled": the caller is who it says,
+    and the reason is something its operator can act on — a close sent before
+    ``accept`` would never reach the client as a code at all.
+    """
     if _config is None:
         await ws.close(code=1013, reason="Engine not initialized")
         return
 
     from robothor.auth.tokens import TokenError
-    from robothor.engine.auth import authenticate_websocket
+    from robothor.engine.auth import (
+        SWITCHING_DISABLED,
+        SwitchingDisabledError,
+        authenticate_websocket,
+        session_stands,
+    )
 
     try:
         auth = authenticate_websocket(ws, tenant_id=_config.tenant_id)
+        # A disabled or moved account is refused like a bad token (off the loop).
+        if not await asyncio.to_thread(session_stands, auth):
+            raise TokenError("session no longer valid")
+    except SwitchingDisabledError:
+        # Authenticated, and refused for a reason the caller can act on —
+        # accepted first so the close code and reason reach the client.
+        await ws.accept()
+        await ws.close(code=4403, reason=SWITCHING_DISABLED)
+        return
     except TokenError:
         # Authenticate before accepting so an unauthenticated peer never gets a
         # live JSON-RPC channel.  Keep the close reason generic to avoid making
@@ -165,6 +190,7 @@ async def _handle_chat_send(
     from robothor.engine.models import TriggerType
 
     async def _run() -> None:
+        identity = await _signed_in_identity(session.auth)
         last_len = 0
 
         async def on_content(cumulative: str) -> None:
@@ -189,6 +215,8 @@ async def _handle_chat_send(
                 tenant_id=session.auth.tenant_id,
                 user_id=session.auth.user_id,
                 user_role=session.auth.role,
+                identity=identity,
+                typed_message=message,
             )
 
             # Update history
@@ -211,6 +239,25 @@ async def _handle_chat_send(
             await session.send_notification("chat/error", {"error": str(e)})
 
     session.active_task = asyncio.create_task(_run())
+
+
+async def _signed_in_identity(auth: AuthContext) -> Any:
+    """The person behind a user token, resolved as webchat resolves one.
+
+    The IDE authenticates with the same ``user_accounts`` token as webchat, so
+    the same resolver applies. A service token is no person: None.
+    """
+    if auth.is_service:
+        return None
+    from robothor import identity as identity_module
+
+    try:
+        return await asyncio.to_thread(
+            identity_module.resolve_identity, "webchat", auth.user_id, auth.tenant_id
+        )
+    except Exception as exc:  # noqa: BLE001 - no identity is the safe answer
+        logger.warning("IDE: could not resolve the signed-in identity (%s)", type(exc).__name__)
+        return None
 
 
 async def _handle_chat_abort(session: IdeSession, request_id: str | int | None) -> None:

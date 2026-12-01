@@ -19,7 +19,9 @@ conservative limits and is not offered anywhere a person picks a model.
 
 The instance's actual default lives in `docs/agents/_defaults.yaml` (instance
 data, not in git): `model.primary` and `model.fallbacks`. Change it there, or
-with `scripts/set-fleet-model.py`, and restart the engine. A per-chat override
+with `scripts/set-fleet-model.py`, and restart the engine — or use **Save
+default** on the dashboard's Providers page, which has the engine write the
+file into its own manifest directory and reload it, with no restart. A per-chat override
 (`chat_sessions.model_override`, set by the Telegram `/model` picker) beats the
 manifest for that chat until it is cleared.
 
@@ -60,8 +62,100 @@ model with no entry still gets the right shape. OpenRouter's `openrouter/openai/
 routes and `codex/…` are unaffected.
 
 OpenAI accepts at most 128 tools on one request. An agent with broad tool access
-can exceed that; deferred tool loading (`ROBOTHOR_RIP_16_ENABLED`) keeps the
+can exceed that; deferred tool loading keeps the
 advertised set small.
+
+The registry carries three models on the OpenAI API, each also under the bare id
+the API reports back on a response:
+
+| Model id | Window the engine sizes to | Output | Price per 1M tokens (input / cached input / cache write / output) |
+|---|---|---|---|
+| `openai/gpt-5.6-luna` | 922,000 | 128,000 | $0.20 / $0.02 / $0.25 / $1.20 |
+| `openai/gpt-6-luna` | 922,000 | 128,000 | $0.10 / $0.01 / $0.125 / $0.50 |
+| `openai/gpt-6.2-sol` | 272,000 | 128,000 | $2.00 / $0.10 / $2.50 / $10.00 |
+
+All three take images and are billed at twice these prices on the priority
+tier. GPT-6.2 Sol accepts up to 922,000 input tokens, but a request above
+272,000 is billed at twice the input rate and 1.5 times the output rate for the
+whole request. The registry has no field for a tiered price, so its entry sizes
+the window to that boundary: compaction fires long before it, and the ceiling
+the engine enforces after compaction keeps every request below it.
+
+### Service tier
+
+Shared pay-as-you-go capacity is first come, first served, so a standard
+request waits when the provider is busy. Some providers sell a faster lane per
+request. `model.service_tier: priority`, in a manifest or in the fleet defaults,
+asks for it on every call a run makes: the agent loop and the planning,
+verification and compaction calls around it.
+
+```yaml
+model:
+  primary: openai/gpt-6-luna
+  service_tier: priority   # default | priority
+```
+
+Today the setting reaches the OpenAI API only (`openai/…` and bare `gpt-…`
+ids), as `service_tier="priority"`; OpenAI bills that lane at a multiple of the
+standard price. A call is recorded at the tier its response reports, and at the
+tier the request asked for when the response does not say, which is the case for
+every agent turn that carries tools: recorded cost can overstate such a call if
+the provider served it on the standard lane, never understate it. That is
+decided where the call is sent, so a call on a route that was never sent the
+tier is never recorded as priority, whatever model id its response carries.
+Every other route is sent nothing, including a fallback in the same chain, so
+adding the setting to a mixed chain is safe. The dashboard canvas runs outside
+any agent's run and stays on the standard lane.
+
+### A different chain per trigger
+
+A manifest's `when:` clauses override its configuration for one trigger type,
+applied per run. An interactive chat can take a stronger model on the priority
+lane while the same agent's scheduled runs stay on the cheap chain:
+
+```yaml
+when:
+  - trigger_type: webchat
+    overrides:
+      model:
+        primary: openai/gpt-6.2-sol
+        fallbacks: [openai/gpt-6-luna]
+        service_tier: priority
+```
+
+A run of any other trigger type (here a hook, a cron or a manual run) keeps the
+chain from the manifest and the instance's fleet defaults. The trigger types are
+`cron` (scheduled, heartbeat, worker and ambient runs), `hook`, `event`,
+`manual`, `telegram`, `webchat`, `slack`, `workflow`, `sub_agent`,
+`federation`, `webhook`, `ide`, `channel_event` and `channel`. Pages that show an
+agent's configuration outside a run, such as the doctor or the admin pages,
+show it without the clauses.
+
+## Prompt caching
+
+Providers cache a request's prefix, so whatever changes from one run to the next
+has to come after whatever does not. The engine's system prompt ends with a
+`Current time:` line, and the session's system message also carries the per-run
+task-context record (run id, request, objective). On the wire both move out of
+the system prompt into one `[engine]` turn just before the latest user message,
+never into the operator's own text. The session keeps the record in its own
+system message, where compaction and its readers expect it; only the request
+sent to the provider changes. The system prompt (guardrail summary included),
+the tool list and the earlier conversation then stay byte-identical between
+turns. What each route gets on top:
+
+| Route | Caching | What the engine sends |
+|---|---|---|
+| Anthropic direct (`anthropic/…`) | explicit breakpoints | `cache_control` on the last tool, the system prompt, and the last user or tool message before the final two turns (three of the four allowed) |
+| Other Claude routes the library marks cacheable (`vertex_ai/claude…`, `bedrock/…`) | explicit | the system-prompt breakpoint only |
+| OpenAI (`openai/…`, `azure/…`, bare `gpt-…`) | automatic for prefixes of 1024+ tokens | no `cache_control` |
+| Gemini (`gemini/…`, `vertex_ai/gemini…`) | implicit | no `cache_control` (a marker would request explicit context caching, which Gemini refuses on agent calls) |
+| OpenRouter (`openrouter/…`) | whatever the upstream does | no `cache_control` |
+| Amazon Nova on Bedrock (`bedrock/…amazon.nova…`) | not requested | no `cache_control` (not measured on this route) |
+
+The time turn is sent as role `developer`; on Anthropic and Gemini it is
+rewritten to a user turn like every other engine turn. The cache-hit rate is in
+the run's `cache_read_tokens` and the emitted cache-hit-rate metric.
 
 ## Where models are chosen
 
@@ -70,7 +164,24 @@ advertised set small.
 | Telegram `/model` keyboard | `AVAILABLE_MODELS` in `robothor/engine/telegram_handlers.py` (checked against the registry by tests; deprecated ids are never listed) |
 | New-instance wizard default | `openrouter/xiaomi/mimo-v2.5` |
 | Benchmark judge default | `openrouter/xiaomi/mimo-v2.5-pro` (every shipped suite pins its judge explicitly) |
-| Fleet default | `docs/agents/_defaults.yaml` on the instance |
+| Fleet default | `docs/agents/_defaults.yaml` on the instance (`model.primary`, `model.fallbacks`, and optional `models.tiers.{fast,standard,reasoning}`) |
+
+### Unified model tiers (`models.tiers`)
+
+Instances can declare fleet-wide tier assignments in `docs/agents/_defaults.yaml`:
+
+```yaml
+models:
+  tiers:
+    fast: vertex_ai/gemini-2.5-flash
+    standard: openai/gpt-5
+    reasoning: anthropic/claude-sonnet-4-6
+```
+
+Engine subsystems resolve models in order **explicit override → configured tier → caller fallback**:
+- **Planner, replanner, verifier (`v2.verification_model`), compaction (`model.compaction`), LiteLLM memory generation, and lightweight workflow `llm`/`classify` steps** default to `models.tiers.fast`. (`RouteConfig.model_tier` and `resolve_route_model()` expose an opt-in helper for callers that want tier-based routing on simple turns without changing default main-loop models.)
+- **Judge and buddy critic** resolve `models.tiers.reasoning` (or `models.tiers.standard`) before falling back to their built-in defaults.
+- **Prefix-cache preservation**: plan-mode, deep-plan, and execution-mode preambles are delivered in the `developer` (`ENGINE_CONTEXT_ROLE`) turn instead of mutating the static `system` message, and background review forks reuse the parent session's cached system prompt via `system_prompt_override`.
 
 Changing the fleet default is decided by a matched benchmark through the real
 tools (`docs/benchmarks/`), never by a single run: run-to-run noise on this

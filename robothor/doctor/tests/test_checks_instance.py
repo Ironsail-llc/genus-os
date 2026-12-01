@@ -94,6 +94,24 @@ def test_a_defaults_fragment_is_not_judged_as_an_agent(manifest_dir) -> None:
     assert "1 manifest" in row.detail
 
 
+def test_a_canvas_model_in_the_fleet_defaults_validates(manifest_dir) -> None:
+    """``model.canvas`` is a fleet-defaults key (the visual canvas's model).
+    ``_defaults.yaml`` is merged into every agent, so an undeclared key here
+    would turn the strict scan red for the whole fleet the moment an operator
+    picked a canvas model."""
+    from robothor.engine import config as engine_config
+
+    engine_config.reset_defaults_cache()
+    _write(manifest_dir, "alice", _GOOD_MANIFEST)
+    (manifest_dir / "_defaults.yaml").write_text(
+        yaml.safe_dump(
+            {"model": {"primary": "openrouter/test/model", "canvas": "openrouter/test/fast"}}
+        )
+    )
+    row = _run(manifest_checks.CHECKS, "manifests.schema")[0]
+    assert row.status == "pass", row.detail
+
+
 def test_the_merged_document_is_what_is_judged(manifest_dir) -> None:
     """``enforce`` refuses the document a run BUILDS, defaults included, so a
     doctor validating the raw file would disagree with the loader."""
@@ -248,6 +266,44 @@ def test_a_tenant_mismatch_never_prescribes_creating_another_owner(monkeypatch) 
 
     assert "genus user add" not in row.detail
     assert "owner.yaml" in row.detail
+
+
+def test_a_child_tenant_engine_has_no_owner_by_design_and_passes(monkeypatch) -> None:
+    """A child tenant's most privileged account is an admin; the owner lives on
+    the root. An engine operating as a child (one cell per child) therefore
+    never sees an owner in its RLS scope, and failing there made every child
+    cell's doctor red on a correct deployment."""
+    monkeypatch.setenv("ROBOTHOR_TENANT_ID", "acme-child-a")
+    monkeypatch.setattr(
+        "robothor.owner_config.load_owner_config", lambda: _Owner(tenant_id="acme-child-a")
+    )
+    monkeypatch.setattr(identity_checks, "_first_run_is_pending", lambda _ctx: False)
+    # current_setting -> the child scope; crm_tenants -> its parent; no owners.
+    ctx = make_ctx(db_factory=fake_db([("acme-child-a",), ("acme-parent",)]))
+
+    row = _run(identity_checks.CHECKS, "identity.owner_account", ctx)[0]
+
+    assert row.status == "pass"
+    assert "not applicable" in row.detail
+    assert "acme-child-a" in row.detail and "acme-parent" in row.detail
+    assert "genus user add" not in row.detail
+
+
+def test_a_root_tenant_engine_without_an_owner_still_fails(monkeypatch) -> None:
+    """Only a CHILD is exempt. A root with no parent and no owner is the
+    instance nobody can sign in to, exactly as before."""
+    monkeypatch.setenv("ROBOTHOR_TENANT_ID", "acme-parent")
+    monkeypatch.setattr(
+        "robothor.owner_config.load_owner_config", lambda: _Owner(tenant_id="acme-parent")
+    )
+    monkeypatch.setattr(identity_checks, "_first_run_is_pending", lambda _ctx: False)
+    # current_setting -> unscoped; crm_tenants -> no parent; no owners.
+    ctx = make_ctx(db_factory=fake_db([(None,), (None,)]))
+
+    row = _run(identity_checks.CHECKS, "identity.owner_account", ctx)[0]
+
+    assert row.status == "fail"
+    assert "genus user add --role owner" in row.detail
 
 
 def test_the_owner_tenant_winning_is_not_disturbed_by_owners_elsewhere(monkeypatch) -> None:

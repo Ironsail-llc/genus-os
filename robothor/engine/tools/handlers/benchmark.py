@@ -38,10 +38,13 @@ from robothor.engine.models import TriggerType
 from robothor.engine.tools.constants import (
     BENCHMARK_TOOLS,
     CHAT_SEND_TOOLS,
+    DATADOG_TOOLS,
     DESKTOP_TOOLS,
     GOAL_TOOLS,
     GWS_TOOLS,
+    N8N_TOOLS,
     READONLY_TOOLS,
+    ROOM_TOOLS,
 )
 
 if TYPE_CHECKING:
@@ -210,9 +213,50 @@ _BENCHMARK_EXTRA_READS: frozenset[str] = frozenset(
 #:
 #: The Claude Code reads joined on 2026-10-05, when they were classified
 #: read-only: they read the operator's REAL coding jobs (and the handlers
-#: refuse a benchmark run anyway).
+#: refuse a benchmark run anyway). ``config_get`` (GEN-42) reads the
+#: instance's REAL settings; its handler refuses a benchmark run too.
+#:
+#: ``plugins_overview`` reads the instance's REAL installed plugins, ledger and
+#: agent registry, so a graded agent could describe the operator's deployment
+#: in its answer; it is withheld for ``config_get``'s reason.
+#:
+#: ``search_files`` and ``wait_seconds`` joined when they were classified
+#: read-only: both were already excluded from the benchmark (see the
+#: comments in ``_BENCHMARK_EXCLUDED_TOOLS``), and classification does not
+#: change that.
+#:
+#: The n8n reads (``N8N_TOOLS``) joined with the n8n monitor: they read the
+#: snapshot of the operator's REAL automations, so a graded run gets neither.
+#:
+#: The Datadog reads (``DATADOG_TOOLS``) read REAL application logs, which
+#: carry what customers and staff typed; a graded run gets neither.
 _BENCHMARK_WITHHELD_READS: frozenset[str] = frozenset(
-    DESKTOP_TOOLS | BENCHMARK_TOOLS | GWS_TOOLS | {"claude_code_status", "claude_code_wait"}
+    DESKTOP_TOOLS
+    | BENCHMARK_TOOLS
+    | GWS_TOOLS
+    | N8N_TOOLS
+    | DATADOG_TOOLS
+    | {
+        "claude_code_status",
+        "claude_code_wait",
+        "search_files",
+        "wait_seconds",
+        "config_get",
+        "plugins_overview",
+        # The REAL organisation: every reachable tenant's runs, costs, tasks.
+        "org_overview",
+        # A child company's REAL connectors, through the bridge.
+        "org_tools",
+        "org_tool_read",
+    }
+    # The instance's REAL workflows and their run history.
+    | {"list_workflows", "workflow_runs"}
+    # The deferred-loading reads: a graded sub-agent is handed its tools
+    # directly, so a search would only describe tools it may not call.
+    | {"tool_search", "tool_describe"}
+    # The company's REAL workspaces: their definitions, editions and
+    # conversations. The writes among them are withheld with the reads.
+    | ROOM_TOOLS
 )
 
 
@@ -296,6 +340,10 @@ _BENCHMARK_EXCLUDED_TOOLS: frozenset[str] = _BENCHMARK_WITHHELD_READS | frozense
         "leave_breadcrumb",
         "record_procedure",
         "report_procedure_outcome",
+        # Knowledge-base writes: fixture text stored as a curated reference
+        # document would be read back by later real runs as fact.
+        "kb_upsert_document",
+        "kb_delete_document",
         # Task-system writes beyond the sandbox CRM set.
         "approve_task",
         "reject_task",
@@ -308,6 +356,14 @@ _BENCHMARK_EXCLUDED_TOOLS: frozenset[str] = _BENCHMARK_WITHHELD_READS | frozense
         "approve_workflow_step",
         "reject_workflow_step",
         "list_pending_approvals",
+        # Starts a real workflow run on the instance.
+        "run_workflow",
+        # Reads the REAL organisation (as org_overview does) and, unless
+        # previewing, writes the parent's watch snapshot: a graded run would
+        # both see the operator's companies and swallow the next real change.
+        "org_watch",
+        # Changes a child company's REAL systems through its own connectors.
+        "org_tool_write",
         # Asking a person mid-run. A graded agent must not be able to page the
         # operator, and a benchmark run has nobody watching it anyway — the
         # handler's own trigger gate would refuse, but a tool the harness never
@@ -382,16 +438,24 @@ _BENCHMARK_EXCLUDED_TOOLS: frozenset[str] = _BENCHMARK_WITHHELD_READS | frozense
         "link_identity",
         # Cron registration.
         "register_user_cron",
+        # Publishing into a workspace writes a shared, notified edition.
+        "room_publish_edition",
+        # Starts a real workspace run that notifies its members.
+        "room_run",
+        # Starts a real workspace run that publishes to its members.
+        "room_request_period",
         # Arbitrary MCP invocation is an escape hatch by construction.
         "mcp_call_tool",
         "mcp_read_resource",
-        # Deferred-tool meta-layer: the registry strips these anyway, and
-        # tool_call would route around the allow-list.
-        "tool_search",
-        "tool_describe",
+        # Deferred-tool meta-layer: tool_call would route around the
+        # allow-list. Its two reads are withheld above.
         "tool_call",
         # Vault writes.
         "vault_set",
+        # The instance's real settings: changing them changes the box (the
+        # read, config_get, is withheld above). The handler refuses a
+        # benchmark run too.
+        "config_set",
         # Dials a real vendor endpoint with a real credential. Read-only as
         # far as this instance is concerned, and still excluded: a benchmark
         # run burning an operator's rate limit against their own account is a
@@ -1223,8 +1287,8 @@ async def _judge_output(output: str, rubric: list[str], model: str) -> JudgeOutc
                         if is_periodic_quota_exhausted(e)
                         else Retirement.CREDIT_EXHAUSTED,
                     )
-            except Exception:  # noqa: BLE001 — grading must not break on this
-                pass
+            except Exception as retire_exc:  # noqa: BLE001 — grading must not break on this
+                logger.warning("Judge key retirement failed for %s: %s", model, retire_exc)
             last_error = f"judge call failed: {detail}"
             logger.warning(
                 "Judge LLM call failed (attempt %d/%d): %s", attempt + 1, JUDGE_ATTEMPTS, detail

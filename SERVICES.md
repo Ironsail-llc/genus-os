@@ -64,7 +64,7 @@ about those.
 | CLI | Install | Purpose |
 |-----|---------|---------|
 | `gog` | Go binary (`go install`) | Legacy Google Workspace CLI (Gmail, Calendar) — used via `exec` tool |
-| `gws` | `npm install -g @googleworkspace/cli` | Google Workspace CLI v0.8+ — native engine tools (`gws_*`), MCP server for Claude Code |
+| `gws` | `npm install -g @googleworkspace/cli` on a host; baked into the container image at a pinned version (`Dockerfile.python`) | Google Workspace CLI v0.8+ — native engine tools (`gws_*`), MCP server for Claude Code. In Kubernetes its credentials come from `engine.googleWorkspace` (chart README) |
 | `gh` | `apt install gh` | GitHub CLI — used by `create_pull_request` tool |
 | `nlm` | `pip install notebooklm-cli` | NotebookLM CLI — research notebooks |
 
@@ -144,7 +144,7 @@ All camera/vision ports (`8554`, `8889`, `8890`, `8600`) are bound to `127.0.0.1
 | GET | `/costs?hours=24` | Per-agent cost breakdown |
 | GET | `/costs/deep?hours=24` | RLM deep reasoning cost tracking |
 | POST | `/chat/send` | SSE — chat with agent (delta, tool_start/end, done) |
-| GET | `/chat/history` | Session message history |
+| GET | `/chat/history` | Session message history from the message store (`limit`, `before`/`offset`; per-message `id`/`timestamp`, `hasMore`) |
 | POST | `/chat/abort` | Cancel running response |
 | POST | `/chat/clear` | Reset session history |
 | POST | `/chat/plan/start` | SSE — plan mode exploration |

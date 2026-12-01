@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +12,7 @@ from robothor.engine.exec_spill import shape_exec_result
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from robothor.engine.tools.dispatch import ToolContext
 
@@ -71,9 +73,22 @@ async def _exec(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     # Before the sandbox decision, so host and container paths refuse alike:
     # a command that PRINTS a secrets file (or the environment) never runs.
     # Sourcing the file to run an authenticated command is still allowed.
+    from robothor.engine import secret_paths
     from robothor.engine.secret_paths import exec_reads_secret
 
-    refused = exec_reads_secret(command)
+    # credential_path: named, globbed onto, or symlinked onto a listed path.
+    # Off the loop: expanding a glob and resolving a link read the filesystem.
+    roots = secret_paths.credential_roots(ctx.workspace)
+    if gate := await asyncio.to_thread(secret_paths.exec_names_credential, command, roots=roots):
+        return gate
+    refused = exec_reads_secret(command, cwd=getattr(ctx, "workspace", "") or None)
+    if refused:
+        return {"error": refused}
+    # Nor may it write what the engine imports: the plugin directory and the
+    # plugin lockfile (robothor/engine/plugin_paths.py).
+    from robothor.engine.plugin_paths import exec_writes_managed
+
+    refused = exec_writes_managed(command, cwd=getattr(ctx, "workspace", "") or None)
     if refused:
         return {"error": refused}
 
@@ -96,6 +111,13 @@ async def _exec(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         if clamp_note and isinstance(result, dict):
             result["timeout_note"] = clamp_note
         return result
+
+    # A refused execution plan never starts a subprocess, and every result
+    # says where it ran.
+    from robothor.engine.sandbox_policy import exec_refusal, stamp_location
+
+    if refusal := exec_refusal(run_id):
+        return refusal
 
     # An agent configured `sandbox: docker` must actually have its shell
     # commands run in the container. This used to go straight to subprocess.run
@@ -135,7 +157,7 @@ async def _exec(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
                 f"{', '.join(sandboxed_grants)} were not available to the "
                 "command."
             )
-        return _with_note(result)
+        return await stamp_location(_with_note(result), "sandbox", run_id)
 
     # The child's environment is built from an allowlist rather than inherited.
     # Without this, `subprocess.run` with no `env=` handed every shell command
@@ -180,15 +202,8 @@ async def _exec(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
     if host_execution.socket_path() and host_execution.eligible(ctx):
         result = await host_execution.execute(ctx, command, timeout, child_env.env)
-        return _with_grant_note(
-            _with_note(
-                shape_exec_result(
-                    result,
-                    workspace=ctx.workspace,
-                    run_id=run_id,
-                )
-            )
-        )
+        result = shape_exec_result(result, workspace=ctx.workspace, run_id=run_id)
+        return await stamp_location(_with_grant_note(_with_note(result)), "host_service", run_id)
 
     def _run() -> dict[str, Any]:
         try:
@@ -229,7 +244,8 @@ async def _exec(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         except Exception as e:
             return {"error": f"Command failed: {e}"}
 
-    return _with_grant_note(_with_note(await asyncio.to_thread(_run)))
+    result = _with_grant_note(_with_note(await asyncio.to_thread(_run)))
+    return await stamp_location(result, "host", run_id)
 
 
 _SEARCH_SKIP_DIRS = frozenset(
@@ -320,21 +336,85 @@ async def _search_files(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     return await asyncio.to_thread(_run)
 
 
+#: A dotenv file larger than this is not an env file anyone wrote by hand.
+_MASKED_READ_MAX_BYTES = 1_000_000
+
+
+def _masked_dotenv_read(path: Any, ctx: ToolContext) -> dict[str, Any]:
+    """``read_file`` for a plain dotenv secrets path: keys shown, credentials masked.
+
+    Synchronous; the caller is already off the event loop. Anything the masker
+    cannot vouch for -- SOPS ciphertext, a body that is not ``KEY=VALUE``
+    lines, an oversized file -- is refused with the ordinary refusal text.
+    """
+    from robothor.engine.attachments import is_inbox_secret
+    from robothor.engine.env_masking import mask_dotenv
+    from robothor.engine.secret_paths import refusal_for
+
+    if is_inbox_secret(path, workspace=ctx.workspace or None):
+        return {"error": refusal_for(path)}
+    try:
+        if path.stat().st_size > _MASKED_READ_MAX_BYTES:
+            return {"error": refusal_for(path)}
+        text = path.read_text()
+    except Exception as e:
+        return {"error": f"Failed to read file: {e}"}
+    masked = mask_dotenv(text)
+    if masked is None:
+        return {
+            "error": refusal_for(path)
+            + " (It is not a plain KEY=VALUE file, so it cannot be shown masked.)"
+        }
+    return {
+        "content": masked[:50000],
+        "path": str(path),
+        "chars": len(masked),
+        "masked": True,
+        "note": (
+            "Secret values are masked as **** plus their last 4 characters. Use "
+            "config_get for a setting's effective value and source, and vault_get "
+            "for whether a credential is configured."
+        ),
+    }
+
+
 @_handler("read_file")
 async def _read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from pathlib import Path
 
     def _run() -> dict[str, Any]:
-        from robothor.engine.secret_paths import is_secret_path, refusal_for
+        from robothor.engine.secret_paths import (
+            _expanduser,
+            credential_refusal,
+            is_credential_path,
+            is_maskable_dotenv_path,
+            is_secret_path,
+            refusal_for,
+        )
 
-        path = Path(args.get("path", "")).expanduser()
+        path = Path(_expanduser(args.get("path", "")))
         if not path.is_absolute() and ctx.workspace:
             path = Path(ctx.workspace) / path
+        # For every caller, the owner included: the spelled path, and its
+        # realpath, so a symlink to a listed file or a file under a symlinked
+        # directory cannot reach one (os.path.realpath resolves every component).
+        if is_credential_path(path) or is_credential_path(os.path.realpath(path)):
+            return credential_refusal(path)
         # Before touching the filesystem: the refusal must not reveal whether
         # the file exists, and a credential file is never opened for a model
         # (see robothor/engine/secret_paths.py for the live reads behind this).
+        # One exception: a plain dotenv file (the instance env file above all)
+        # is returned to the verified OWNER with every credential value masked,
+        # so the operator's assistant can say what its own settings are
+        # (robothor/engine/env_masking.py). The same owner rule as config_get:
+        # every other caller -- sub-agents, cron and service runs, other roles,
+        # benchmarks -- gets the plain refusal, as before GEN-42.
         if is_secret_path(path):
-            return {"error": refusal_for(path)}
+            from robothor.engine.owner_gate import is_verified_owner
+
+            if not is_maskable_dotenv_path(path) or not is_verified_owner(ctx):
+                return {"error": refusal_for(path)}
+            return _masked_dotenv_read(path, ctx)
         # The same question for a file the OPERATOR sent over a channel.
         # `secret_paths` cannot answer it: the inbox stores a sanitised name and
         # `.env` sanitises to `env`, so the rules see nothing to object to. The
@@ -346,13 +426,100 @@ async def _read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
         if is_inbox_secret(path, workspace=ctx.workspace or None):
             return {"error": refusal_for(path)}
-        try:
-            content = path.read_text()
-            return {"content": content[:50000], "path": str(path), "chars": len(content)}
-        except Exception as e:
-            return {"error": f"Failed to read file: {e}"}
+        return _read_any(path)
 
     return await asyncio.to_thread(_run)
+
+
+#: Characters of a file's text returned to the model, extracted or not.
+_READ_FILE_CHARS = 50_000
+
+#: Bytes sniffed for a NUL before a file of unknown type is decoded as text.
+_BINARY_SNIFF_BYTES = 8192
+
+
+def _read_any(path: Path) -> dict[str, Any]:
+    """Text for a text file, extracted text for a document, a note otherwise.
+
+    Called only after the secret-path refusals above: nothing here may run on
+    a file those would refuse.
+    """
+    from robothor.engine import attachments, file_extract
+
+    try:
+        if path.is_dir():
+            return _directory_listing(path)
+        doc_kind = file_extract.document_kind(path.suffix)
+        if doc_kind is not None:
+            if not path.is_file():
+                return {"error": f"Failed to read file: no such file: {path}"}
+            try:
+                text = file_extract.extract_path(path, doc_kind, max_chars=_READ_FILE_CHARS)
+            except file_extract.ExtractionError as e:
+                return {"error": f"Failed to read {doc_kind} file: {e}"}
+            out: dict[str, Any] = {
+                "content": text if file_extract.STOPPED_EARLY in text else text[:_READ_FILE_CHARS],
+                "path": str(path),
+                "chars": len(text),
+                "format": doc_kind,
+            }
+            if file_extract.STOPPED_EARLY in text:
+                # Extraction stopped at the cap: the true length is unknown.
+                out["truncated"] = True
+            return out
+        if attachments.kind_for("", path.name) == "image" and path.is_file():
+            return {
+                "path": str(path),
+                "image": True,
+                "size": path.stat().st_size,
+                "message": "This is an image. Call view_image with this path to look at it.",
+            }
+        with path.open("rb") as fh:
+            sample = fh.read(_BINARY_SNIFF_BYTES)
+        if file_extract.looks_binary(sample):
+            return file_extract.binary_summary(path)
+        try:
+            content = path.read_text()
+        except UnicodeDecodeError:
+            return file_extract.binary_summary(path)
+        return {"content": content[:_READ_FILE_CHARS], "path": str(path), "chars": len(content)}
+    except Exception as e:
+        return {"error": f"Failed to read file: {e}"}
+
+
+#: Entries ``read_file`` lists when it is handed a directory.
+_READ_DIR_ENTRIES = 200
+
+
+def _directory_listing(path: Path) -> dict[str, Any]:
+    """What ``read_file`` returns for a directory: its entries and a note.
+
+    A directory is a reasonable thing to ask about, and an instruction once
+    told an agent to read one on every turn; "Is a directory" taught it
+    nothing. The entries let it pick the file it meant.
+    """
+    entries = []
+    for p in sorted(path.iterdir()):
+        entries.append(
+            {
+                "name": p.name,
+                "type": "dir" if p.is_dir() else "file",
+                "size": p.stat().st_size if p.is_file() else 0,
+            }
+        )
+        if len(entries) >= _READ_DIR_ENTRIES:
+            break
+    return {
+        "path": str(path),
+        "is_directory": True,
+        "entries": entries,
+        "count": len(entries),
+        "truncated": len(entries) >= _READ_DIR_ENTRIES,
+        "note": (
+            "This path is a directory, not a file. Its entries are listed; call "
+            "read_file on one of them to read it, or list_directory to filter."
+        ),
+    }
 
 
 @_handler("list_directory")
@@ -360,7 +527,9 @@ async def _list_directory(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
     from pathlib import Path
 
     def _run() -> dict[str, Any]:
-        path = Path(args.get("path", "")).expanduser()
+        from robothor.engine.secret_paths import _expanduser
+
+        path = Path(_expanduser(args.get("path", "")))
         if not path.is_absolute() and ctx.workspace:
             path = Path(ctx.workspace) / path
         if not path.exists():
@@ -413,9 +582,16 @@ async def _write_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from pathlib import Path
 
     def _run() -> dict[str, Any]:
-        path = Path(args.get("path", "")).expanduser()
+        from robothor.engine.plugin_paths import REFUSAL, is_managed_path
+        from robothor.engine.secret_paths import _expanduser
+
+        path = Path(_expanduser(args.get("path", "")))
         if not path.is_absolute() and ctx.workspace:
             path = Path(ctx.workspace) / path
+        # What the engine imports is installed by the install Job, never by an
+        # agent: code there runs inside the engine (robothor/engine/plugin_paths.py).
+        if is_managed_path(path):
+            return {"error": REFUSAL}
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(args.get("content", ""))

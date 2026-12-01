@@ -43,7 +43,9 @@ import uuid
 from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING, Any, Protocol
 
-from robothor.engine.tools.constants import SPAWN_TOOLS
+from robothor.engine.proxy_denylist import PROXY_DENIED_TOOLS
+from robothor.engine.tool_call_log import logs_guard_refusals
+from robothor.engine.wrapped_call import inner_call
 
 if TYPE_CHECKING:
     from robothor.engine.tool_turn import ToolTurnRequest
@@ -59,17 +61,6 @@ __all__ = [
     "proxy_allow_set",
     "set_tool_proxy",
 ]
-
-#: Refused before admission is even asked, whatever the agent is granted.
-#:
-#: ``execute_code`` because a snippet that can start a snippet is an
-#: unbounded recursion the call cap does not bound (each level gets its own
-#: fresh cap). ``spawn_agent``/``spawn_agents`` because a spawn runs a whole
-#: child runner INLINE in the parent's task, and doing that from inside a
-#: subprocess's RPC handler nests two execution models with two deadlines.
-#: ``ask_user`` because it blocks on a person, and a loop that can page the
-#: operator two hundred times is a denial of service aimed at a human.
-PROXY_DENIED_TOOLS: frozenset[str] = frozenset({"execute_code", "ask_user"}) | SPAWN_TOOLS
 
 
 class ToolProxy(Protocol):
@@ -192,6 +183,7 @@ class RunToolProxy:
         #: second copy of two hundred responses in RAM is not a diagnostic.
         self.responses: list[tuple[str, tuple[str, ...]]] = []
 
+    @logs_guard_refusals("execute_code_call_cap", "execute_code_approval_cap")
     async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """One proxied tool call, through every gate a turn's call passes."""
         async with self._lock:
@@ -203,7 +195,8 @@ class RunToolProxy:
                     ),
                     "guard": "execute_code_call_cap",
                 }
-            approval_refusal = self._approval_budget_refusal(name)
+            # Judged as the call it wraps, like every gate a turn's call meets.
+            approval_refusal = self._approval_budget_refusal(inner_call(name, args)[0])
             if approval_refusal:
                 return approval_refusal
             self.calls_made += 1
@@ -235,9 +228,9 @@ class RunToolProxy:
     async def _dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         from robothor.engine.post_execution import apply_post_execution_guardrails
         from robothor.engine.runner import _resolve_tool_timeout
+        from robothor.engine.tool_outcome import error_text
 
-        req = self._req
-        session = req.session
+        req, session = self._req, self._req.session
         position = self.calls_made - 1
         tc = _SyntheticCall(f"code_{uuid.uuid4().hex[:16]}")
 
@@ -285,17 +278,18 @@ class RunToolProxy:
             task_author_override=req.agent_config.task_author_override,
             is_benchmark=session.run.is_benchmark,
             identity=getattr(session, "identity", None),
+            trace_id=getattr(session, "trace_id", ""),
         )
         elapsed_ms = int((asyncio.get_running_loop().time() - started) * 1000)
 
-        error_msg = result.get("error") if isinstance(result, dict) else None
+        error_msg = error_text(result)
         # Redaction applies to a proxied result exactly as it does to a turn's:
         # a credential the snippet prints lands in stdout, which lands in the
         # model's context, which is the leak this guardrail exists to stop.
         result = apply_post_execution_guardrails(
             session,
             req.guardrail_engine,
-            tool_name=name,
+            tool_name=inner_call(name, verdict.tool_args)[0],
             result=result,
             error_msg=error_msg,
             state=req.guard_state,

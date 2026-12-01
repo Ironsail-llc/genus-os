@@ -94,7 +94,7 @@ describe them generically instead:
 | Instead of                                      | Write                                                   |
 | ----------------------------------------------- | ------------------------------------------------------- |
 | Another application's name from the same estate | "another application in the same namespace"             |
-| An issue-tracker id (`ABC-1234`)                | the behaviour, and why it changed                       |
+| An issue-tracker id (`ABC-1234`)                | the behaviour, and why it changed (the one exception: the ticket key at the end of a PR title and commit subject, see `CLAUDE.md`) |
 | A deployment hostname                           | `<dashboard-host>`, or the values key that sets it      |
 | A cluster namespace or GitOps application name  | "the deployment namespace", "the deploying application" |
 | A secret-store path or database endpoint        | the values key, or the secret class name                |
@@ -148,8 +148,9 @@ Agents are built using a CLI + Claude Code workflow:
 
 The Helm's agent builder (`/api/agent-manifests`) is the same flow without the
 ssh session: it scaffolds from the same templates, validates with the same
-checks, writes the same files, and then calls the engine reconcile so the agent
-fires without a restart. See `docs/AGENT_BUILDER.md`.
+checks, writes the same files, and then reconciles the scheduler so the agent
+fires without a restart. The files are written by the engine, which mounts the
+workspace; the bridge only gates, audits and forwards. See `docs/AGENT_BUILDER.md`.
 
 Agent manifests and instructions are instance data — they stay in `docs/agents/` and `brain/agents/` (gitignored). Platform code provides the engine, tools, and templates.
 
@@ -175,8 +176,13 @@ its own.
 | `agents/skills/`                                 | Platform | Yes     | Humans, in a pull request. The engine only ever reads it.       |
 | `brain/skills/` (`ROBOTHOR_INSTANCE_SKILLS_DIR`) | Instance | No      | `create_skill`, `update_skill`, `skill_archive`, `genus import` |
 
-The engine reads the bundled directory first and the instance directory second,
-so a skill in the instance **shadows** a bundled one of the same name. That makes
+The bundled library also ships with the code: the wheel carries it as package
+data (`bundled_skills` inside the installed package, built by `hatch_build.py`) and the image at `/app/agents/skills`, so an
+engine whose workspace has no `agents/skills/` of its own still has every
+bundled skill. The engine reads per skill, lowest precedence first: the copy
+shipped with the code, then the workspace's `agents/skills/`, then the instance
+directory. A skill in the instance **shadows** a bundled one of the same name,
+and a workspace tree that holds only a few skills hides none of the rest. That makes
 `update_skill` on a bundled skill copy-on-write: the tracked file is never
 rewritten, and the revision lands in the instance tree. Retirement
 (`skill_archive`) moves a skill into the instance's `brain/skills/.archive/`,

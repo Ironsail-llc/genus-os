@@ -20,6 +20,7 @@ from psycopg2.extras import RealDictCursor
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
+from robothor.engine.json_utils import parse_llm_json
 from robothor.memory import generation
 
 logger = logging.getLogger(__name__)
@@ -141,7 +142,7 @@ Text: {text}"""
             format=ENTITY_EXTRACTION_SCHEMA,
         )
 
-        parsed = json.loads(raw.strip())
+        parsed = parse_llm_json(raw, expect=dict)
 
         entities = parsed.get("entities", [])
         if not isinstance(entities, list):
@@ -531,6 +532,37 @@ def _relation_rows(
     return rows
 
 
+async def store_joint_entities_and_relations(
+    stored_facts: list[tuple[int, dict[str, Any]]],
+    *,
+    tenant_id: str = "",
+) -> dict[str, Any]:
+    """Persist typed entities and relations already emitted during fact extraction."""
+    raw_entities: dict[str, dict[str, str]] = {}
+    relation_specs: list[tuple[int, dict[str, str]]] = []
+    for fact_id, fact in stored_facts:
+        for det in fact.get("entity_details") or []:
+            name = str(det.get("name") or "").strip()
+            etype = str(det.get("type") or "person").strip().lower()
+            if etype not in VALID_ENTITY_TYPES:
+                etype = "person"
+            if name and name not in raw_entities:
+                raw_entities[name] = {"name": name, "type": etype}
+        for rel in fact.get("relations") or []:
+            src = str(rel.get("source") or "").strip()
+            tgt = str(rel.get("target") or "").strip()
+            rtype = str(rel.get("relation_type") or rel.get("relation") or "").strip()
+            if src and tgt and rtype:
+                relation_specs.append((fact_id, {"source": src, "target": tgt, "relation": rtype}))
+
+    entity_ids = await _store_entities(list(raw_entities.values()), tenant_id=tenant_id)
+    rows: list[tuple[int, int, str, int | None, float]] = []
+    for fact_id, rel in relation_specs:
+        rows.extend(_relation_rows([rel], entity_ids, fact_id))
+    relations_stored = await add_relations_batch(rows, tenant_id=tenant_id) if rows else 0
+    return {"entities_stored": len(entity_ids), "relations_stored": relations_stored}
+
+
 async def extract_and_store_entities(
     content: str,
     fact_id: int | None = None,
@@ -719,7 +751,7 @@ async def infer_relations(
                 format=RELATION_INFERENCE_SCHEMA,
             )
 
-            parsed = json.loads(raw.strip())
+            parsed = parse_llm_json(raw, expect=dict)
             relations = parsed.get("relations", [])
             if not isinstance(relations, list):
                 continue

@@ -3,9 +3,11 @@
  * Server-side only — called from the welcome API route.
  */
 
+import { auth } from "@/lib/auth";
 import { bridgeAuthHeaders } from "@/lib/bridge-auth";
-import { getServiceUrl } from "@/lib/services/registry";
+import { getServiceUrl, rootTenant } from "@/lib/services/registry";
 import { OWNER_NAME } from "@/lib/config";
+import { greetingFor, localMoment, viewerFirstName } from "@/lib/dashboard/welcome-greeting";
 const BRIDGE_URL = getServiceUrl("bridge") || "http://localhost:9100";
 const ORCHESTRATOR_URL = getServiceUrl("orchestrator") || "http://localhost:9099";
 const VISION_URL = getServiceUrl("vision") || "http://localhost:8600";
@@ -21,6 +23,8 @@ interface WelcomeContext {
   timestamp: string;
   hour: number;
   dayOfWeek: string;
+  /** The viewer's local date, e.g. "November 6, 2026". */
+  date: string;
   greeting: string;
   health: {
     status: string;
@@ -41,16 +45,13 @@ interface WelcomeContext {
   } | null;
 }
 
-export async function fetchWelcomeContext(): Promise<WelcomeContext> {
+export async function fetchWelcomeContext(timeZone?: string | null): Promise<WelcomeContext> {
   const now = new Date();
-  const hour = now.getHours();
-  const dayOfWeek = now.toLocaleDateString("en-US", { weekday: "long" });
-
-  let greeting: string;
-  if (hour >= 6 && hour < 12) greeting = "Good morning";
-  else if (hour >= 12 && hour < 17) greeting = "Good afternoon";
-  else if (hour >= 17 && hour < 22) greeting = "Good evening";
-  else greeting = "Hey";
+  // The viewer's time of day and name, not the server's clock (UTC in a
+  // container) or a deployment-wide placeholder.
+  const { hour, dayOfWeek, date } = localMoment(now, timeZone);
+  const session = await auth().catch(() => null);
+  const greeting = greetingFor(hour, viewerFirstName(session?.user?.name, OWNER_NAME));
 
   // These run inside a route handler on behalf of the signed-in operator:
   // resolve that caller's bridge credential once and send it with every
@@ -70,7 +71,8 @@ export async function fetchWelcomeContext(): Promise<WelcomeContext> {
     timestamp: now.toISOString(),
     hour,
     dayOfWeek,
-    greeting: `${greeting}, ${OWNER_NAME}`,
+    date,
+    greeting,
     health,
     inbox,
     calendar,
@@ -164,6 +166,14 @@ const EVENT_BUS_TIMEOUT_MS = 2000;
 
 async function fetchEventBusStats() {
   try {
+    // The counts span every tenant's events on the shared streams: a root
+    // session at home sees them, anyone else skips the section — the same
+    // rule as /api/events/stats.
+    const session = await auth();
+    const root = rootTenant();
+    if (!session || session.tenantId !== root || session.homeTenantId !== root) {
+      return null;
+    }
     const { streamLengths } = await import("@/lib/event-bus/redis-client");
     const streams = await withTimeout(streamLengths(), EVENT_BUS_TIMEOUT_MS, "event bus");
     const total = Object.values(streams).reduce((sum, n) => sum + n, 0);

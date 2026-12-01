@@ -140,10 +140,20 @@ async def test_openai_non_reasoning_model_is_left_alone(captured):
     ("effort", "expected"),
     [("low", "low"), ("medium", "medium"), ("high", "high"), ("max", "high")],
 )
-async def test_agent_reasoning_effort_reaches_openai(captured, effort, expected):
-    """``max`` is ``high`` unless the catalog says the model offers ``xhigh``:
-    the bundled catalog the engine runs on does not know this model, and
-    litellm refuses ``xhigh`` for a model it cannot vouch for."""
+async def test_agent_reasoning_effort_reaches_openai(captured, monkeypatch, effort, expected):
+    """``max`` is ``high`` unless the catalog says the model offers ``xhigh``,
+    because litellm refuses ``xhigh`` for a model it cannot vouch for.
+
+    The catalog row is pinned here rather than read from the bundled one: the
+    bundled catalog changes with the litellm release (1.92.2 did not know
+    gpt-5.6-luna; 1.100.4 lists it with xhigh), and this test is about the
+    fallback, not about one release's catalog. The xhigh side is
+    ``test_max_asks_for_xhigh_where_the_catalog_offers_it``."""
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-5.6-luna",
+        {"litellm_provider": "openai", "supports_xhigh_reasoning_effort": False},
+    )
     set_reasoning_effort(effort)
     assert (await _sent(OPENAI_MODEL, captured))["reasoning_effort"] == expected
 
@@ -198,6 +208,8 @@ CATALOG = {
     "vertex_ai/gemini-3.8-flash": (1_048_576, 65_536, 7.5e-07, 3.75e-06, 7.5e-08),
     "openai/gpt-5.6-luna": (922_000, 128_000, 2e-07, 1.2e-06, 2e-08),
     "gpt-5.6-luna": (922_000, 128_000, 2e-07, 1.2e-06, 2e-08),
+    "openai/gpt-6-luna": (922_000, 128_000, 1e-07, 5e-07, 1e-08),
+    "gpt-6-luna": (922_000, 128_000, 1e-07, 5e-07, 1e-08),
 }
 
 
@@ -214,3 +226,26 @@ def test_fleet_models_have_curated_rows_priced_from_the_catalog(model):
         limits.cache_read_cost_per_token,
     ) == CATALOG[model]
     assert limits.accepts_images
+
+
+#: GPT-6.2 Sol, under the id a manifest names and the id the API reports back.
+SOL_IDS = ["openai/gpt-6.2-sol", "gpt-6.2-sol"]
+
+
+@pytest.mark.parametrize("model", SOL_IDS)
+async def test_gpt_6_2_sol_gets_reasoning_effort_and_no_temperature_or_thinking(captured, model):
+    """The same call shape as GPT-6 Luna, sized from its own row."""
+    assert await _sent(model, captured) == {
+        "model": model,
+        "max_tokens": 16_384,
+        "tools": TOOLS,
+        "tool_choice": "auto",
+        "reasoning_effort": "medium",
+    }
+
+
+@pytest.mark.parametrize("model", SOL_IDS)
+def test_gpt_6_2_sol_is_an_openai_reasoning_model_with_a_row(model):
+    assert is_openai_reasoning_model(model)
+    assert model in _MODEL_REGISTRY
+    assert get_model_limits(model).supports_thinking is True

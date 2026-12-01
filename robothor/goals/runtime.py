@@ -101,11 +101,9 @@ def admit_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> None:
     # Deferred invocation must obey the underlying tool's read/write contract.
     # The normal dispatcher still enforces its allow-list on the nested call.
     if name == "tool_call":
-        nested = args.get("name")
-        arguments = args.get("arguments", {})
-        if not isinstance(nested, str) or nested == "tool_call" or not isinstance(arguments, dict):
-            raise ValueError("invalid deferred goal tool invocation")
-        name, args = nested, arguments
+        from robothor.engine.wrapped_call import unwrap
+
+        name, args = unwrap(args)
     current = binding.get()
     if current is None:
         from robothor.engine.session_registry import lookup
@@ -139,7 +137,11 @@ def admit_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> None:
         raise ValueError("goal execution is no longer authorized")
     if row["status"] in {"paused", "canceled", "blocked"} or budget_hit():
         raise ValueError("goal execution has stopped")
-    if row["status"] in {"waiting", "complete", "review"} and name not in READONLY_TOOLS:
+    # wait_seconds is read-only (it changes nothing) but sleeping is not how a
+    # goal that has finished its work period ends the turn.
+    if row["status"] in {"waiting", "complete", "review"} and (
+        name not in READONLY_TOOLS or name == "wait_seconds"
+    ):
         raise ValueError("goal has finished this work period; end the turn")
     if (
         row["data"]["recovery_required"]

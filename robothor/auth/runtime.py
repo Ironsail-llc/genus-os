@@ -13,7 +13,10 @@ from silently reopening the legacy trusted-header path.
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _PRODUCTION_ENVIRONMENTS = frozenset({"prod", "production"})
@@ -90,6 +93,49 @@ def local_login_enabled() -> bool:
     from robothor.settings import get_settings
 
     return bool(get_settings().auth.local_login)
+
+
+#: The values ``GENUS_TENANT_SWITCH_MODE`` may take. Anything else reads as off.
+TENANT_SWITCH_MODES = frozenset({"off", "observe", "enforce"})
+
+
+def tenant_switch_mode() -> str:
+    """``off`` | ``observe`` | ``enforce``: whether acting tokens are issued AND honoured.
+
+    One answer for both halves: ``POST /api/auth/switch-tenant`` mints acting
+    tokens only under ``enforce``, and the bridge's ``AuthMiddleware`` refuses
+    an acting token under anything else — so turning the flag back off ends
+    every acting session at once instead of leaving them to expire.
+    """
+    from robothor.settings import get_settings
+
+    mode = str(get_settings().auth.tenant_switch_mode or "").strip().lower()
+    return mode if mode in TENANT_SWITCH_MODES else "off"
+
+
+def org_remote_attestations() -> frozenset[str]:
+    """The attestation tokens this deployment presents on remote calls.
+
+    ``GENUS_ORG_REMOTE_ATTESTATIONS`` as a comma list; blanks and duplicates
+    collapse, and a token that is not ``^[a-z][a-z0-9_]{0,31}$`` is dropped
+    and logged rather than presented.
+    """
+    from robothor.settings import get_settings
+    from robothor.tenancy.remote_contract import ATTESTATION_TOKEN_RE
+
+    tokens: set[str] = set()
+    for part in str(get_settings().auth.org_remote_attestations or "").split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if ATTESTATION_TOKEN_RE.fullmatch(token):
+            tokens.add(token)
+        else:
+            logger.warning(
+                "GENUS_ORG_REMOTE_ATTESTATIONS: dropping malformed token %r.",
+                token,
+            )
+    return frozenset(tokens)
 
 
 def legacy_headers_allowed(*, bind_host: str = "127.0.0.1") -> bool:

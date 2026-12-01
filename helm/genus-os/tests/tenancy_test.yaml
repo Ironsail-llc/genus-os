@@ -1,0 +1,249 @@
+suite: tenant switching settings
+release:
+  name: gos
+  namespace: genus
+# The bridge issues the acting token and every engine enforces it, so all of
+# them must read the same switch mode. One values key feeds them all.
+set:
+  vaultKey.enabled: true
+  vault.secrets.vault-key.path: genus-os/test/vault-key
+tests:
+  # ─── Unset: nothing new (the code's own default, `off`, applies) ───────────
+  - it: renders no switch mode on the root engine by default
+    template: engine/workload.yaml
+    documentIndex: 0
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_MODE}
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_ALLOW_INERT_RLS}
+          any: true
+
+  - it: renders no switch mode on the bridge by default
+    template: bridge/workload.yaml
+    documentIndex: 0
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_MODE}
+          any: true
+
+  # ─── Set: the same value everywhere it is read ─────────────────────────────
+  - it: the bridge reads tenancy.switchMode
+    template: bridge/workload.yaml
+    documentIndex: 0
+    set:
+      tenancy.switchMode: observe
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_MODE, value: observe}
+
+  - it: the root engine reads tenancy.switchMode
+    template: engine/workload.yaml
+    documentIndex: 0
+    set:
+      tenancy.switchMode: observe
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_MODE, value: observe}
+
+  - it: every tenant cell reads tenancy.switchMode
+    template: engine/tenants.yaml
+    set:
+      tenancy.switchMode: enforce
+      tenants:
+        - id: acme-child-a
+        - id: acme-child-b
+    documentSelector:
+      path: kind
+      value: Deployment
+      matchMany: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_MODE, value: enforce}
+
+  - it: the orchestrator and dashboard never get it
+    template: orchestrator/workload.yaml
+    documentIndex: 0
+    set:
+      tenancy.switchMode: enforce
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_MODE}
+          any: true
+
+  - it: a component's own env still wins
+    template: bridge/workload.yaml
+    documentIndex: 0
+    set:
+      tenancy.switchMode: enforce
+      bridge.env.GENUS_TENANT_SWITCH_MODE: observe
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_MODE, value: observe}
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_MODE, value: enforce}
+
+  - it: a tenant cell's own env still wins
+    template: engine/tenants.yaml
+    set:
+      tenancy.switchMode: enforce
+      tenants:
+        - id: acme-child-a
+          env:
+            GENUS_TENANT_SWITCH_MODE: "off"
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_MODE, value: "off"}
+
+  # The code reads any value it does not know as `off`; a typo would silently
+  # disable switching, so it fails here instead.
+  # Release-wide: helm-unittest reports the failure on the first template that
+  # renders it, which is the root engine.
+  - it: rejects an unknown switch mode
+    template: engine/workload.yaml
+    set:
+      tenancy.switchMode: enforcing
+    asserts:
+      - failedTemplate:
+          errorPattern: "tenancy.switchMode must be one of off, observe, enforce"
+
+  # ─── The inert-RLS escape hatch ────────────────────────────────────────────
+  - it: passes allowInertRls to the bridge and every engine when set
+    template: engine/tenants.yaml
+    set:
+      tenancy.allowInertRls: true
+      tenants:
+        - id: acme-child-a
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_ALLOW_INERT_RLS, value: "true"}
+
+  - it: passes allowInertRls to the bridge when set
+    template: bridge/workload.yaml
+    documentIndex: 0
+    set:
+      tenancy.allowInertRls: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_ALLOW_INERT_RLS, value: "true"}
+
+  - it: an explicit false is rendered, not dropped
+    template: engine/workload.yaml
+    documentIndex: 0
+    set:
+      tenancy.allowInertRls: false
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_TENANT_SWITCH_ALLOW_INERT_RLS, value: "false"}
+
+  # ─── Remote tools: a parent's agent calling a child company's tools ────────
+  # The bridge forwards each call and every engine admits it, so one
+  # attestation list reaches all of them, beside the switch mode.
+  - it: renders no attestations by default on the root engine
+    template: engine/workload.yaml
+    documentIndex: 0
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_ORG_REMOTE_ATTESTATIONS}
+          any: true
+
+  - it: renders no attestations by default on the bridge
+    template: bridge/workload.yaml
+    documentIndex: 0
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_ORG_REMOTE_ATTESTATIONS}
+          any: true
+
+  - it: every tenant cell reads the attestations
+    template: engine/tenants.yaml
+    set:
+      tenancy.remoteAttestations: [baa, soc2]
+      tenants:
+        - id: acme-child-a
+        - id: acme-child-b
+    documentSelector:
+      path: kind
+      value: Deployment
+      matchMany: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_ORG_REMOTE_ATTESTATIONS, value: "baa,soc2"}
+
+  - it: the bridge gets the attestations comma-joined
+    template: bridge/workload.yaml
+    documentIndex: 0
+    set:
+      tenancy.remoteAttestations: [baa, soc2]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_ORG_REMOTE_ATTESTATIONS, value: "baa,soc2"}
+
+  - it: the root engine gets the attestations comma-joined
+    template: engine/workload.yaml
+    documentIndex: 0
+    set:
+      tenancy.remoteAttestations: [baa]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_ORG_REMOTE_ATTESTATIONS, value: baa}
+
+  - it: the orchestrator never gets the attestations
+    template: orchestrator/workload.yaml
+    documentIndex: 0
+    set:
+      tenancy.remoteAttestations: [baa]
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_ORG_REMOTE_ATTESTATIONS}
+          any: true
+
+  - it: a cell's own env still wins over the attestations
+    template: engine/tenants.yaml
+    set:
+      tenancy.remoteAttestations: [baa]
+      tenants:
+        - id: acme-child-a
+          env:
+            GENUS_ORG_REMOTE_ATTESTATIONS: soc2
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GENUS_ORG_REMOTE_ATTESTATIONS, value: soc2}
+
+  - it: rejects an attestation that is not a lowercase token
+    template: engine/workload.yaml
+    set:
+      tenancy.remoteAttestations: [BAA]
+    asserts:
+      - failedTemplate:
+          errorPattern: "tenancy.remoteAttestations"

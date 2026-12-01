@@ -12,6 +12,7 @@ import hashlib
 import json
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
@@ -47,15 +48,110 @@ class EffectScope(Protocol):
     def principal_id(self) -> str: ...
 
 
+# Tools whose uncertain effects a host-owned verifier can read back and settle
+# (task_recovery, note_recovery). Defined here, not in effect_recovery, because
+# begin() needs it and effect_recovery imports this module.
+READBACK_TOOLS: frozenset[str] = frozenset({"create_task", "create_note"})
+
+# Tools the agent drives directly and whose result it can usually check itself:
+# list the directory, read the file back, look at the page again. They are NOT
+# confined to this host -- a shell command can run `curl -X POST` or `gh pr
+# create`, and the browser can submit a form -- so exempting them is a trade-off,
+# not a proof of safety: an uncertain call never fences a reworded call of the
+# tool in a later request (its own request and identical arguments stay
+# fenced), and a duplicate outside effect is accepted to keep the assistant's
+# basic tools usable. Fencing them for the full window wedged an operator's
+# shell for two weeks. Named here rather than taken from
+# benchmark_sandbox.EXTERNAL_SIDE_EFFECT_TOOLS: that set is the benchmark's
+# deny-list and deliberately includes exec and file writes.
+HOST_LOCAL_TOOLS: frozenset[str] = frozenset({"exec", "execute_code", "browser", "write_file"})
+
+# How long an uncertain effect from a tool with no verifier fences a reworded
+# call of the same tool, on the same target, in a later request. Every other tool (mail, calendar,
+# CRM writes, messages) cannot be read back, so a "send that again" after a
+# timed-out send waits this long for reconciliation instead of sending twice.
+# After it, effect_recovery.reconcile_unverifiable() releases the row as
+# expired. One value for both, so the fence and the sweep cannot disagree.
+UNCERTAIN_FENCE_WINDOW = "24 hours"
+
 active_effect: ContextVar[dict[str, Any] | None] = ContextVar("active_effect", default=None)
 
 
+#: The operator verb that records an unresolved effect's outcome.
+RESOLVE_COMMAND = "genus effects resolve"
+
+
 class EffectPendingError(ValueError):
-    def __init__(self, effect_id: Any) -> None:
+    """A write refused BEFORE dispatch because an earlier one is unresolved.
+
+    Nothing was sent. ``same_action`` says whether the refused call is the very
+    call whose outcome is unknown (so it may already have taken effect) or a
+    different call on the same target. The message names the earlier action and
+    how it is cleared, so neither the model nor a person reads the refusal as
+    "may have been delivered".
+    """
+
+    not_sent = True
+
+    def __init__(
+        self,
+        effect_id: Any,
+        *,
+        record: dict[str, Any] | None = None,
+        same_action: bool = False,
+        verifiable: bool = False,
+    ) -> None:
         self.effect_id = str(effect_id)
-        super().__init__(
-            "An earlier action is unresolved; audit/readback is required before another write"
+        self.record = dict(record or {})
+        self.same_action = same_action
+        self.tool = str(self.record.get("tool_name") or "")
+        self.target = dict(self.record.get("target") or {})
+        when = self.record.get("created_at")
+        self.at = (
+            when.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+            if isinstance(when, datetime)
+            else ""
         )
+        super().__init__(self._message(verifiable))
+
+    def _message(self, verifiable: bool) -> str:
+        tool = self.tool or "write"
+        from robothor.engine.runtime.effect_tools import short
+
+        on = ", ".join(f"{key}={short(value)}" for key, value in self.target.items())
+        earlier = f"the earlier {tool} call" + (f" to {on}" if on else "")
+        if self.at:
+            earlier += f" at {self.at}"
+        if self.same_action:
+            head = (
+                f"This call was NOT sent again: it repeats {earlier}, whose outcome is "
+                f"unknown (effect {self.effect_id}) and which may already have taken effect."
+            )
+        else:
+            head = (
+                f"This write was NOT sent: {earlier} has an unknown outcome "
+                f"(effect {self.effect_id}), and sending now could act on it twice."
+            )
+        resolve = (
+            f"an operator can record its outcome with `{RESOLVE_COMMAND} {self.effect_id} "
+            '--outcome applied|not-applied --reason "..."`'
+        )
+        if self.record.get("goal_id"):
+            clear = "Its goal's reconciliation settles it."
+        elif verifiable:
+            clear = f"A read-back of that call clears it when it can tell; {resolve}."
+        else:
+            clear = f"It is released 24 hours after that call, or {resolve}."
+        return f"{head} {clear}"
+
+    def blocked_by(self) -> dict[str, Any]:
+        """What the refusal names, for a tool result."""
+        return {
+            "effect_id": self.effect_id,
+            "tool": self.tool,
+            "target": self.target,
+            "at": self.at,
+        }
 
 
 @dataclass(frozen=True)
@@ -64,6 +160,13 @@ class Verification:
     settled: bool = False
     reference: str = ""
     result: dict[str, Any] | None = None
+
+
+def _stored(result: Any) -> Any:
+    """A provider's result as an effects row may keep it: redacted."""
+    from robothor.secrets.redaction import redact_tool_result
+
+    return redact_tool_result(result)
 
 
 def fingerprint(tool_name: str, arguments: Any) -> str:
@@ -93,7 +196,11 @@ def begin(
     arguments: Any,
 ) -> dict[str, Any]:
     """Reserve one dispatch or return an already reconciled result for this request."""
+    from robothor.engine.runtime import effect_tools
+
     digest = fingerprint(tool_name, arguments)
+    target = effect_tools.target_of(tool_name, arguments)
+    key = effect_tools.target_key(tool_name, target)
     with (
         tenant_scope(context.tenant_id),
         get_connection() as conn,
@@ -103,18 +210,37 @@ def begin(
         cur.execute(
             """SELECT * FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
                AND request_id=%s AND fingerprint=%s AND (state='confirmed'
-                 OR state='finished' AND resolution->>'source'='tool_response')
+                 OR state='finished' AND resolution->>'source' IN ('tool_response','operator'))
                ORDER BY created_at DESC LIMIT 1""",
             (context.tenant_id, context.principal_id, context.request_id, digest),
         )
         confirmed = cur.fetchone()
         if confirmed:
             return dict(confirmed)
+        # Three fences, each with its reason:
+        # 1. the identical call (same tool and arguments) while unresolved, in
+        #    any request, for as long as it is unresolved: never send twice;
+        # 2. any uncertain write in this request, goal or goal family: a goal's
+        #    family is reconciled by the goal machinery, and within one request
+        #    the agent must not route around an action it just lost track of;
+        # 3. across requests, the same tool on the same TARGET (what the write
+        #    acts on; effect_tools.target_of), however it is worded: a reworded
+        #    "send that again" must wait. Unbounded for tools a verifier settles,
+        #    never for host-local tools, else only while the uncertain row is
+        #    younger than UNCERTAIN_FENCE_WINDOW. Only a target its plugin
+        #    declares narrows this (effect_tools.fences_whole_tool): a target
+        #    guessed from the arguments could let a retry with one more optional
+        #    argument through. Every other tool, and any row with no target_key
+        #    (recorded before targets were, or for a tool with no declared
+        #    target), fences the whole tool, as all of them did before.
         cur.execute(
-            """SELECT id FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
+            """SELECT id,tool_name,target,fingerprint,goal_id,created_at
+               FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
                AND (state IN ('prepared','dispatching','uncertain') AND fingerprint=%s
                  OR state='uncertain' AND (request_id=%s OR goal_id=%s OR budget_id=%s
-                   OR (goal_id IS NULL AND budget_id IS NULL AND tool_name=%s)))
+                   OR (goal_id IS NULL AND budget_id IS NULL AND tool_name=%s AND NOT %s
+                       AND (%s OR target_key IS NULL OR target_key=%s)
+                       AND (%s OR updated_at > now() - %s::interval))))
                ORDER BY created_at LIMIT 1""",
             (
                 context.tenant_id,
@@ -124,16 +250,27 @@ def begin(
                 context.goal_id,
                 context.budget_id,
                 tool_name,
+                tool_name in HOST_LOCAL_TOOLS,
+                effect_tools.fences_whole_tool(tool_name),
+                key,
+                effect_tools.has_verifier(tool_name),
+                UNCERTAIN_FENCE_WINDOW,
             ),
         )
         pending = cur.fetchone()
         if pending:
-            raise EffectPendingError(pending["id"])
+            raise EffectPendingError(
+                pending["id"],
+                record=dict(pending),
+                same_action=pending["fingerprint"] == digest,
+                verifiable=effect_tools.has_verifier(pending["tool_name"]),
+            )
         identifier = str(uuid4())
         cur.execute(
             """INSERT INTO agent_runtime_effects
                (id,tenant_id,principal_id,request_id,run_id,agent_id,goal_id,budget_id,
-                tool_name,fingerprint,state) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'prepared')
+                tool_name,fingerprint,target,target_key,state)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'prepared')
                RETURNING *""",
             (
                 identifier,
@@ -146,6 +283,8 @@ def begin(
                 context.budget_id,
                 tool_name,
                 digest,
+                Json(effect_tools.stored(tool_name, target)),
+                key,
             ),
         )
         return dict(cur.fetchone())
@@ -241,7 +380,7 @@ def resolve(
                WHERE id=%s AND tenant_id=%s AND principal_id=%s AND version=%s AND state='uncertain'""",
             (
                 "confirmed" if verdict.outcome == "applied" else "not_applied",
-                Json({"reference": verdict.reference, "result": verdict.result}),
+                Json({"reference": verdict.reference, "result": _stored(verdict.result)}),
                 effect_id,
                 context.tenant_id,
                 context.principal_id,
@@ -257,6 +396,19 @@ def attest(context: EffectScope, effect_id: Any, *, actor: str, note: str) -> bo
     Callers must establish operator authority. Active dispatches cannot be
     attested: their workers must first stop and leave an uncertain receipt.
     """
+    return _release(context, effect_id, source="reconciled", actor=actor, note=note)
+
+
+def expire(context: EffectScope, effect_id: Any, *, actor: str, note: str) -> bool:
+    """Release a goal-less uncertain effect whose fence window lapsed unverified.
+
+    The system's housekeeping, not an operator decision: recorded with source
+    ``expired`` so no receipt can present it as a human reconciliation.
+    """
+    return _release(context, effect_id, source="expired", actor=actor, note=note)
+
+
+def _release(context: EffectScope, effect_id: Any, *, source: str, actor: str, note: str) -> bool:
     if not actor.strip() or not note.strip():
         raise ValueError("reconciliation requires an actor and an audit note")
     with tenant_scope(context.tenant_id), get_connection() as conn, conn.cursor() as cur:
@@ -265,10 +417,70 @@ def attest(context: EffectScope, effect_id: Any, *, actor: str, note: str) -> bo
                version=version+1,updated_at=now()
                WHERE id=%s AND tenant_id=%s AND principal_id=%s AND goal_id IS NULL AND state='uncertain'""",
             (
-                Json({"source": "reconciled", "verified": False, "actor": actor, "note": note}),
+                Json({"source": source, "verified": False, "actor": actor, "note": note}),
                 effect_id,
                 context.tenant_id,
                 context.principal_id,
+            ),
+        )
+        return bool(cur.rowcount == 1)
+
+
+def unresolved(tenant_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    """One tenant's unresolved effects, oldest first, for an operator. Reads only."""
+    with (
+        tenant_scope(tenant_id),
+        get_connection() as conn,
+        conn.cursor(cursor_factory=RealDictCursor) as cur,
+    ):
+        cur.execute(
+            """SELECT id,principal_id,request_id,goal_id,tool_name,target,state,
+                      created_at,updated_at
+               FROM agent_runtime_effects
+               WHERE tenant_id=%s AND state IN ('prepared','dispatching','uncertain')
+               ORDER BY created_at,id LIMIT %s""",
+            (tenant_id, max(1, min(int(limit), 1000))),
+        )
+        return [dict(row) for row in cur.fetchall()]
+
+
+OPERATOR_OUTCOMES = frozenset({"applied", "not_applied"})
+
+
+def operator_resolve(
+    tenant_id: str, effect_id: Any, *, outcome: str, actor: str, reason: str
+) -> bool:
+    """Record an operator's finding about an uncertain effect, with the reason.
+
+    ``applied``: the operator saw it take effect; the row is finished, and the
+    identical call in its own request is answered from it, never sent again.
+    ``not_applied``: the operator established it did not; a new attempt may go.
+    Neither is provider evidence (``verified`` stays false). Only an uncertain,
+    goal-less effect of this tenant can be resolved this way: an in-flight
+    dispatch must stop first, and a goal's family is the goal's to reconcile.
+    """
+    if outcome not in OPERATOR_OUTCOMES:
+        raise ValueError("outcome must be 'applied' or 'not_applied'")
+    if not str(actor).strip() or not str(reason).strip():
+        raise ValueError("an operator resolution requires an actor and a reason")
+    resolution = {
+        "source": "operator",
+        "outcome": outcome,
+        "verified": False,
+        "actor": actor,
+        "note": reason,
+        "result": {"outcome": outcome, "resolved_by": "operator", "note": reason},
+    }
+    with tenant_scope(tenant_id), get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """UPDATE agent_runtime_effects SET state=%s,resolution=%s,
+               version=version+1,updated_at=now()
+               WHERE id=%s AND tenant_id=%s AND goal_id IS NULL AND state='uncertain'""",
+            (
+                "finished" if outcome == "applied" else "not_applied",
+                Json(resolution),
+                str(effect_id),
+                tenant_id,
             ),
         )
         return bool(cur.rowcount == 1)

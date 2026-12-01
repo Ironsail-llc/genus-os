@@ -19,6 +19,11 @@ the audit log is read by auditors, exported to a SIEM
 this PR just stopped serving over HTTP.  ``audited`` takes ``**details``
 explicitly rather than a dict so that a caller has to *name* each field it
 records, which is what makes that convention reviewable in a diff.
+
+One deliberate exception: ``control.set`` (``routers/controls.py``) carries the
+operator's reason, capped at 500 chars. A guardrail change is only auditable
+with the sentence its operator typed, and the cap and the non-blank rule are
+enforced by the route before anything is written.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ def audited(
     *,
     action: str,
     status: str = "ok",
+    audit_tenant_id: str | None = None,
     **details: Any,
 ) -> None:
     """Write one audit event attributed to the request's verified caller.
@@ -48,6 +54,10 @@ def audited(
 
     Never raises: ``log_event`` swallows its own failures, and an audit write
     must not be the reason a route 500s.
+
+    ``audit_tenant_id`` files the row under a tenant other than the request's
+    scope — a tenant switch is filed under the tenant ENTERED, so that
+    tenant's admins can see who came in.
     """
     auth = getattr(request.state, "auth", None)
     actor = (
@@ -68,4 +78,5 @@ def audited(
         actor=str(actor),
         status=status,
         details=payload,
+        tenant_id=audit_tenant_id,
     )

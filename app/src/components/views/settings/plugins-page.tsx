@@ -1,15 +1,23 @@
 "use client";
 
-import { Fragment, useCallback, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { Loader2, Puzzle, RefreshCw } from "lucide-react";
+import { useSession } from "next-auth/react";
 
 import { PageHeader } from "@/components/business/page-header";
 import { EmptyState } from "@/components/business/empty-state";
 import { Button } from "@/components/ui/button";
+import { TrustBadge } from "@/components/plugins/trust-badge";
 import { PluginInstallCard } from "@/components/views/settings/plugins-install";
-import { readBridgeReply } from "@/lib/bridge/read-reply";
+import {
+  type ChildTenant,
+  PluginTenantGrant,
+} from "@/components/views/settings/plugins-tenant-grant";
+import { refusalSentence, unreachableSentence } from "@/lib/bridge/hop-sentence";
 import { useRowActions } from "@/lib/bridge/row-actions";
 import { BRIDGE_UNREACHABLE, useBridgePoll } from "@/lib/bridge/use-bridge-poll";
+import { pluginTrust, type Trust } from "@/lib/plugins/trust";
+import { isRootAtHome } from "@/lib/tenant-session";
 
 /**
  * Settings › Plugins — the third-party code this instance runs, and the acts an
@@ -23,11 +31,14 @@ import { BRIDGE_UNREACHABLE, useBridgePoll } from "@/lib/bridge/use-bridge-poll"
  *
  * Six rules, each of which the bridge's shape makes it easy to get wrong:
  *
- * **The listing's verdict is not rendered.** A row recorded by `sync` carries
- * `verdict: "unscanned"` — nothing looked at it. A pill reading "unscanned" on
- * the screen where third-party code is turned on invites the reading "scanned,
- * and fine" the moment the word changes, and a field that has never carried a
- * judgement is not a judgement. The INSTALL card is the opposite case and shows
+ * **The listing's verdict is not rendered as a word.** A row recorded by `sync`
+ * carries `verdict: "unscanned"` — nothing looked at it. A pill reading
+ * "unscanned" on the screen where third-party code is turned on invites the
+ * reading "scanned, and fine" the moment the word changes, and a field that has
+ * never carried a judgement is not a judgement. The TRUST badge is what the
+ * row shows instead (`lib/plugins/trust.ts`): such a row reads "Unsigned", and
+ * the scan's own words appear only in the drawer behind it, for a row the
+ * installer actually scanned. The INSTALL card is the opposite case and shows
  * its verdict in full: that one is a measurement of the exact bytes about to be
  * installed, taken before anything is.
  *
@@ -60,17 +71,29 @@ import { BRIDGE_UNREACHABLE, useBridgePoll } from "@/lib/bridge/use-bridge-poll"
  * `reloaded: false`; the running engine keeps serving the set it discovered at
  * boot. So the switch moves and the STATE pill does not, and a bar comes up
  * saying the change is recorded but not live. One reload after N toggles.
+ *
+ * **Every tenant has its own engine, and the root may decide for a child.**
+ * The listing is the ACTING tenant's (the bridge follows the token). A plugin
+ * the root tenant forced on or off carries `forced`, and its switch is locked
+ * at the forced position with "Set by the root tenant" — the engine answers a
+ * toggle on it with 409. The root operator at home (`isRootAtHome`) also gets a
+ * per-child control on every card; nobody else is offered it, because the
+ * grant route refuses everybody else.
  */
 
 const BRIDGE = "/api/bridge";
 const LISTING_URL = `${BRIDGE}/api/plugins`;
 
-/** The engine answered nothing at all. A bridge that cannot reach it says 502. */
-const ENGINE_UNREACHABLE =
-  "The engine is unreachable from the bridge, so the plugin set could not be read. Nothing has been changed.";
-
 /** The reason string the engine writes for a plugin its operator turned off. */
 const BY_OPERATOR = "disabled by operator";
+
+/** The reason the engine writes for a plugin the root tenant forced off. */
+const BY_ROOT = "disabled by the root tenant";
+
+/** A refusal that is somebody's decision rather than a fault. */
+function isDecision(reason: string | null): boolean {
+  return reason === BY_OPERATOR || reason === BY_ROOT;
+}
 
 export interface Lockfile {
   pathConfigured: boolean;
@@ -102,6 +125,34 @@ export interface PluginManifest {
   declared: Array<{ kind: string; names: string[] }>;
 }
 
+/** One agent a plugin rendered into the workspace. */
+export interface PluginAgent {
+  id: string;
+  name: string;
+  /** The manifest's cron, or null for an agent that only runs when asked. */
+  schedule: string | null;
+}
+
+/** One workflow a plugin copied into `docs/workflows/`. */
+export interface PluginWorkflow {
+  id: string;
+  name: string;
+  /** Short phrases, e.g. `cron 0 7 * * *`, `hook email:email.new`. */
+  triggers: string[];
+}
+
+/** What the plugin wrote into the workspace, from the engine's asset ledger. */
+export interface PluginAssets {
+  agents: PluginAgent[];
+  workflows: PluginWorkflow[];
+  patches: string[];
+  files: string[];
+  /** The engine's reason when it could not read what the plugin wrote. */
+  error?: string;
+  /** With `error`: the lists still hold what the readable records gave. */
+  partial?: boolean;
+}
+
 export interface Plugin {
   name: string;
   version: string;
@@ -115,6 +166,15 @@ export interface Plugin {
   manifest: PluginManifest | null;
   /** Null for anything this platform did not install. Gates Remove. */
   source: PluginSource | null;
+  /** Empty lists from an older engine that sends no `assets`. */
+  assets: PluginAssets;
+  /** Derived from the older fields when the engine sends no `trust`. */
+  trust: Trust;
+  /**
+   * What the root tenant forced for this tenant, or null when this tenant
+   * decides. An older engine sends nothing, which reads as null.
+   */
+  forced: "on" | "off" | null;
 }
 
 export interface Listing {
@@ -173,6 +233,37 @@ function normalizeManifest(value: unknown): PluginManifest | null {
   };
 }
 
+function records(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value)
+    ? value.filter((v): v is Record<string, unknown> => !!v && typeof v === "object")
+    : [];
+}
+
+function normalizeAssets(value: unknown): PluginAssets {
+  const row = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  return {
+    agents: records(row.agents)
+      .filter((a) => typeof a.id === "string" && a.id)
+      .map((a) => ({
+        id: a.id as string,
+        name: typeof a.name === "string" && a.name ? a.name : (a.id as string),
+        schedule: typeof a.schedule === "string" && a.schedule ? a.schedule : null,
+      })),
+    workflows: records(row.workflows)
+      .filter((w) => typeof w.id === "string" && w.id)
+      .map((w) => ({
+        id: w.id as string,
+        name: typeof w.name === "string" && w.name ? w.name : (w.id as string),
+        triggers: strings(w.triggers),
+      })),
+    patches: strings(row.patches),
+    files: strings(row.files),
+    ...(typeof row.error === "string" && row.error
+      ? { error: row.error, partial: row.partial === true }
+      : {}),
+  };
+}
+
 export function normalizePlugin(value: unknown): Plugin | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
@@ -198,6 +289,9 @@ export function normalizePlugin(value: unknown): Plugin | null {
     failureReason: typeof row.failure_reason === "string" ? row.failure_reason : null,
     manifest: normalizeManifest(row.manifest),
     source: normalizeSource(row.source),
+    assets: normalizeAssets(row.assets),
+    trust: pluginTrust(row),
+    forced: row.forced === "on" || row.forced === "off" ? row.forced : null,
   };
 }
 
@@ -307,6 +401,40 @@ export interface PluginsPageProps {
 
 export function PluginsPage({ visible = true }: PluginsPageProps) {
   const [listing, setListing] = useState<Listing | null>(null);
+  const { data: session } = useSession();
+  const rootAtHome = isRootAtHome(session);
+  /** The root's children, for the per-child grant control. Root at home only. */
+  const [childTenants, setChildTenants] = useState<ChildTenant[]>([]);
+
+  useEffect(() => {
+    if (!visible || !rootAtHome) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(`${BRIDGE}/api/tenants/accessible`);
+        if (!res.ok) return;
+        const rows: unknown = await res.json();
+        if (cancelled || !Array.isArray(rows)) return;
+        setChildTenants(
+          rows
+            .filter((r): r is Record<string, unknown> => !!r && typeof r === "object")
+            .filter((r) => typeof r.id === "string" && r.id && r.is_home !== true)
+            .map((r) => ({
+              id: r.id as string,
+              displayName:
+                typeof r.display_name === "string" && r.display_name
+                  ? r.display_name
+                  : (r.id as string),
+            })),
+        );
+      } catch {
+        // No picker is the honest answer when the tree cannot be read.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, rootAtHome]);
 
   const [syncing, setSyncing] = useState(false);
   const [syncReport, setSyncReport] = useState<SyncReport | null>(null);
@@ -373,8 +501,18 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
   const poll = useBridgePoll({ visible, url: LISTING_URL, onData, paused: true });
 
   const data = listing ?? EMPTY_LISTING;
-  const engineDown = poll.status === 502;
-  const listError = poll.forbidden ? null : engineDown ? ENGINE_UNREACHABLE : poll.error;
+  const listError = poll.forbidden
+    ? null
+    : poll.status === 502 && poll.error !== null
+      ? unreachableSentence(poll.error)
+      : poll.error;
+  /*
+    A refresh failed after a read that worked. The rows stay — the last answer
+    is more use than a blank page — but they are not the live state, so they
+    say so and the switches are locked: a toggle drawn from a stale row is a
+    write against a set nobody has confirmed.
+  */
+  const stale = listing !== null && listError !== null;
 
   /**
    * One act on screen at a time.
@@ -408,7 +546,7 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
         headers: { "Content-Type": "application/json" },
       });
       if (!res.ok) {
-        const message = res.status === 502 ? ENGINE_UNREACHABLE : await readBridgeReply(res);
+        const message = await refusalSentence(res);
         setSyncError(message);
         /*
           A 409 is not one refusal.
@@ -443,7 +581,7 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
         headers: { "Content-Type": "application/json" },
       });
       if (!res.ok) {
-        setReloadError(res.status === 502 ? ENGINE_UNREACHABLE : await readBridgeReply(res));
+        setReloadError(await refusalSentence(res));
         return;
       }
       setReloadReport(normalizeReload(await res.json()));
@@ -496,8 +634,8 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
           setPending(true);
           poll.reload();
         },
-        (res) => {
-          if (res.status === 502) setRowError(plugin.name, ENGINE_UNREACHABLE);
+        (res, message) => {
+          if (res.status === 502) setRowError(plugin.name, unreachableSentence(message));
         }
       );
     },
@@ -551,14 +689,14 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
           );
           setPending(true);
         },
-        (res) => {
+        (res, message) => {
           /*
             `row-actions` prints the bridge's own words, which for a 502 are the
             app proxy's "Bridge service unavailable" or a bare status line. The
-            page has one sentence for "the engine did not answer" and the row is
-            not the place to start using a second.
+            page names which hop failed, and the row says it the way the
+            listing does.
           */
-          if (res.status === 502) setRowError(plugin.name, ENGINE_UNREACHABLE);
+          if (res.status === 502) setRowError(plugin.name, unreachableSentence(message));
         }
       );
     },
@@ -625,7 +763,13 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
         discovered until it is reloaded.
       </p>
 
-      {listing !== null && !poll.forbidden ? (
+      {/*
+        Install, record and remove change what is on the box, and the bridge
+        keeps them root-only (`require_root_operator`). Anybody else gets the
+        acting tenant's own acts — toggle and reload — and nothing that could
+        only answer 403.
+      */}
+      {listing !== null && !poll.forbidden && rootAtHome ? (
         <PluginInstallCard
           indexes={data.indexes}
           onAct={retireReports}
@@ -640,9 +784,9 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
 
       {poll.forbidden ? (
         <p className="text-xs text-muted-foreground" data-testid="plugins-forbidden">
-          Plugins are operator-only on this appliance, so there is nothing to show here. A role that
-          looks like an operator in this browser can still be refused by the bridge — it also
-          requires the platform tenant and a human session. Ask an owner or admin on this instance.
+          Plugins are managed by an owner or admin of this tenant, so there is nothing to show
+          here. A role that looks like one in this browser can still be refused by the bridge — it
+          also requires a human session. Ask an owner or admin of this tenant.
         </p>
       ) : null}
 
@@ -652,6 +796,13 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
           className="max-w-3xl break-words rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive"
         >
           {listError}
+        </p>
+      ) : null}
+
+      {stale ? (
+        <p data-testid="plugins-stale" className="max-w-3xl text-xs text-muted-foreground">
+          This is the plugin set the bridge last answered with; the live state could not be
+          confirmed.
         </p>
       ) : null}
 
@@ -702,7 +853,7 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
             errand and becomes the thing the operator came to do.
           */}
           <div className="flex max-w-3xl flex-wrap items-center gap-2">
-            {data.lockfile.present || !data.lockfile.pathConfigured ? (
+            {rootAtHome && (data.lockfile.present || !data.lockfile.pathConfigured) ? (
               <Button
                 variant="outline"
                 size="sm"
@@ -803,7 +954,17 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
             </p>
           ) : null}
 
-          {!data.lockfile.present && data.lockfile.pathConfigured ? (
+          {!rootAtHome && !data.lockfile.present && data.lockfile.pathConfigured ? (
+            <p
+              data-testid="plugins-record-root-only"
+              className="max-w-3xl text-xs text-muted-foreground"
+            >
+              Nothing is recorded for this tenant yet, so its plugins cannot be turned off from
+              here. Recording installed plugins is done by a root administrator.
+            </p>
+          ) : null}
+
+          {rootAtHome && !data.lockfile.present && data.lockfile.pathConfigured ? (
             <div
               data-testid="plugins-record-empty"
               className="flex max-w-3xl flex-col gap-2 rounded-lg border border-primary/25 bg-primary/5 p-3"
@@ -881,6 +1042,9 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
           {data.plugins.map((plugin) => {
             const pill = statePill(plugin.state);
             const busy = busyRow === plugin.name;
+            // Where the switch sits: the root's grant when there is one, else
+            // what this tenant's own lock row says.
+            const on = plugin.forced !== null ? plugin.forced === "on" : plugin.enabled;
             return (
               <div
                 key={plugin.name}
@@ -901,6 +1065,11 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
                   >
                     {pill.label}
                   </span>
+                  <TrustBadge
+                    name={plugin.name}
+                    trust={plugin.trust}
+                    testId={`plugin-trust-${plugin.name}`}
+                  />
                   {plugin.drifted ? (
                     <span
                       data-testid={`plugin-drifted-${plugin.name}`}
@@ -972,7 +1141,7 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
                   <p
                     data-testid={`plugin-failure-${plugin.name}`}
                     className={`break-words text-[11px] ${
-                      plugin.failureReason === BY_OPERATOR
+                      isDecision(plugin.failureReason)
                         ? "text-muted-foreground"
                         : "text-destructive"
                     }`}
@@ -980,6 +1149,61 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
                     {plugin.failureReason}
                   </p>
                 ) : null}
+
+                {/*
+                  What the plugin wrote into the workspace. The tool count above
+                  says what it adds to the engine; this says which agents now
+                  run and which workflows can fire because it is installed.
+                */}
+                <div
+                  data-testid={`plugin-assets-${plugin.name}`}
+                  className="min-w-0 break-words text-[11px] text-muted-foreground"
+                >
+                  <p className="font-medium text-foreground">Agents and workflows</p>
+                  {plugin.assets.error ? (
+                    <p data-testid={`plugin-assets-error-${plugin.name}`}>
+                      unavailable: {plugin.assets.error}
+                    </p>
+                  ) : null}
+                  {plugin.assets.agents.length === 0 && plugin.assets.workflows.length === 0 ? (
+                    plugin.assets.error ? null : (
+                      <p>none</p>
+                    )
+                  ) : (
+                    <ul className="flex min-w-0 flex-col gap-0.5 pt-0.5">
+                      {plugin.assets.agents.map((agent) => (
+                        <li
+                          key={`agent-${agent.id}`}
+                          data-testid={`plugin-asset-agent-${agent.id}`}
+                          className="min-w-0 break-words"
+                        >
+                          agent <span className="break-all font-mono">{agent.id}</span>
+                          {" · "}
+                          {agent.schedule ? (
+                            <span className="font-mono">{agent.schedule}</span>
+                          ) : (
+                            "no schedule"
+                          )}
+                        </li>
+                      ))}
+                      {plugin.assets.workflows.map((workflow) => (
+                        <li
+                          key={`workflow-${workflow.id}`}
+                          data-testid={`plugin-asset-workflow-${workflow.id}`}
+                          className="min-w-0 break-words"
+                        >
+                          workflow <span className="break-all font-mono">{workflow.id}</span>
+                          {" · "}
+                          {workflow.triggers.length > 0 ? (
+                            <span className="font-mono">{workflow.triggers.join(", ")}</span>
+                          ) : (
+                            "no trigger"
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
 
                 <details
                   data-testid={`plugin-manifest-${plugin.name}`}
@@ -1017,27 +1241,37 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={plugin.enabled}
+                    aria-checked={on}
                     aria-label={`${plugin.name} enabled`}
                     data-testid={`plugin-switch-${plugin.name}`}
-                    disabled={!plugin.recorded || busy}
+                    // A forced plugin is the root tenant's decision: the engine
+                    // answers a toggle on it with 409, so it is locked here.
+                    disabled={plugin.forced !== null || !plugin.recorded || busy || stale}
                     onClick={() => toggle(plugin)}
                     className={`inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                      plugin.enabled ? "border-primary/40 bg-primary/70" : "border-border bg-muted"
+                      on ? "border-primary/40 bg-primary/70" : "border-border bg-muted"
                     }`}
                   >
                     <span
                       aria-hidden
                       className={`size-3.5 rounded-full bg-background transition-transform ${
-                        plugin.enabled ? "translate-x-[18px]" : "translate-x-[2px]"
+                        on ? "translate-x-[18px]" : "translate-x-[2px]"
                       }`}
                     />
                   </button>
                   <span className="text-[11px] text-muted-foreground">
-                    {plugin.enabled ? "Enabled" : "Disabled"}
+                    {plugin.forced !== null ? `Forced ${plugin.forced}` : on ? "Enabled" : "Disabled"}
                     {busy ? " · saving…" : ""}
                   </span>
-                  {!plugin.recorded ? (
+                  {plugin.forced !== null ? (
+                    <span
+                      data-testid={`plugin-forced-${plugin.name}`}
+                      className="break-words text-[11px] text-muted-foreground"
+                    >
+                      Set by the root tenant — only a root administrator can change it.
+                    </span>
+                  ) : null}
+                  {!plugin.recorded && plugin.forced === null ? (
                     <span
                       data-testid={`plugin-hint-${plugin.name}`}
                       className="break-words text-[11px] text-muted-foreground"
@@ -1054,7 +1288,7 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
                     somebody else put on the box is not a thing to do from a
                     browser by accident.
                   */}
-                  {plugin.source ? (
+                  {plugin.source && rootAtHome ? (
                     <Button
                       size="sm"
                       variant="outline"
@@ -1067,6 +1301,10 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
                     </Button>
                   ) : null}
                 </div>
+
+                {rootAtHome && childTenants.length > 0 ? (
+                  <PluginTenantGrant plugin={plugin.name} childTenants={childTenants} />
+                ) : null}
 
                 {confirmRemove === plugin.name ? (
                   <div
@@ -1185,8 +1423,9 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
                 line without it would read as the same refusal reported twice.
               */}
               {attributed.byPlugin.map(({ name, failures }) => {
-                const intended = failures.filter((f) => f.reason === BY_OPERATOR);
-                const faults = failures.filter((f) => f.reason !== BY_OPERATOR);
+                const intended = failures.filter((f) => isDecision(f.reason));
+                const faults = failures.filter((f) => !isDecision(f.reason));
+                const byRoot = intended.some((f) => f.reason === BY_ROOT);
                 return (
                   <Fragment key={name}>
                     {intended.length ? (
@@ -1194,9 +1433,10 @@ export function PluginsPage({ visible = true }: PluginsPageProps) {
                         data-testid={`plugins-reload-intended-${name}`}
                         className="break-words text-muted-foreground"
                       >
-                        <span className="font-medium">{name}</span> — not loaded, because you
-                        turned it off ({intended.map((f) => `${f.group}/${f.name}`).join(", ")}).
-                        That is the decision arriving back, not a fault.
+                        <span className="font-medium">{name}</span> — not loaded, because{" "}
+                        {byRoot ? "the root tenant turned it off" : "you turned it off"} (
+                        {intended.map((f) => `${f.group}/${f.name}`).join(", ")}). That is the
+                        decision arriving back, not a fault.
                       </p>
                     ) : null}
                     {faults.length ? (

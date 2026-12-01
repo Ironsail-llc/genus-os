@@ -323,8 +323,18 @@ def test_a_non_operator_cannot_list_users(request, client_name, store):
     assert client.get("/api/users").status_code == 403
 
 
-def test_another_tenants_operator_cannot_list_users(controls_client_as_other_tenant_owner, store):
-    assert controls_client_as_other_tenant_owner.get("/api/users").status_code == 403
+def test_another_tenants_operator_lists_only_its_own_users(
+    controls_client_as_other_tenant_owner, store, monkeypatch
+):
+    """Accounts are per tenant: another tenant's owner sees ITS accounts."""
+    from routers import users
+
+    asked: list[str] = []
+    monkeypatch.setattr(
+        users.accounts, "list_accounts", lambda tenant_id: asked.append(tenant_id) or []
+    )
+    assert controls_client_as_other_tenant_owner.get("/api/users").status_code == 200
+    assert asked == ["acme-corp"]
 
 
 # ── Invite ──────────────────────────────────────────────────────────────
@@ -392,6 +402,26 @@ def test_an_sso_invite_returns_no_grant_internals(operator, store):
     # public metadata, not a person's identifier. ``used_by_subject`` is the
     # person's, and is what must never appear.
     assert set(response.json()["grant"]) == {"id", "expires_at", "issuer"}
+
+
+def test_an_invite_grant_lasts_a_week_by_default(operator, store):
+    """An invite is handed over out of band, so the person signs in hours or days
+    later; a grant that dies in an hour sends every invitee to an operator."""
+    operator.post("/api/users", json={"email": "carol@example.com", "role": "member", "sso": True})
+
+    assert store.grants[0]["ttl_seconds"] == 7 * 24 * 3600
+
+
+def test_the_grant_lifetime_is_a_setting(operator, store, monkeypatch):
+    from robothor.settings import reset_settings
+
+    monkeypatch.setenv("GENUS_INVITE_GRANT_TTL_SECONDS", "86400")
+    reset_settings()
+
+    operator.post("/api/users", json={"email": "carol@example.com", "role": "member", "sso": True})
+    operator.post(f"/api/users/{MEMBER_ID}/binding-grant")
+
+    assert [g["ttl_seconds"] for g in store.grants] == [86400, 86400]
 
 
 def test_a_plain_invite_arms_no_grant(operator, store):
@@ -835,3 +865,13 @@ def test_a_non_operator_cannot_arm_a_grant(request, client_name, store):
 
     assert client.post(f"/api/users/{MEMBER_ID}/binding-grant").status_code == 403
     assert not store.grants
+
+
+# ── who armed a grant: only a root operator's may override SSO routing ──
+
+
+def test_a_root_operators_grant_is_recorded_as_root(operator, store):
+    """A grant armed by an operator whose home and acting tenant are both the
+    platform tenant is the root's, and sign-in may honour it off-route."""
+    assert operator.post(f"/api/users/{MEMBER_ID}/binding-grant").status_code == 201
+    assert store.grants[0]["created_by"].startswith("root:")

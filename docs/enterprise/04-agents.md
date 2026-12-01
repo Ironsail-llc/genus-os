@@ -22,6 +22,11 @@ reconcile in one operation. A write answers with a `reconcile` block;
 `applied: false` means the file is on disk and the engine has not picked it up
 yet — the watchdog will, within five minutes.
 
+All of this happens in the engine, the one component that mounts the
+workspace; the Helm's API forwards to it, so no other component needs the
+workspace volume. If the engine cannot be reached, the builder answers with an
+error naming that, not an empty fleet.
+
 **An edit is refused only for the errors it introduced.** Every edit is
 validated twice, as the document was and as the edit leaves it, and the
 difference decides the refusal. "A save must not break a manifest" and "a save
@@ -63,6 +68,23 @@ genus doctor --category manifests
 `scripts/` ships in the repository, not in the wheel — it is there for a
 checkout, not for the install this guide describes.)
 
+One agent can run differently per trigger. A `when:` clause names a trigger
+type and the manifest fragment a run of that type gets on top of everything
+else; any other run keeps the manifest and the fleet defaults as they are:
+
+```yaml
+when:
+  - trigger_type: webchat
+    overrides:
+      model:
+        primary: openai/gpt-6.2-sol
+        service_tier: priority
+```
+
+The trigger types are `cron` (scheduled, heartbeat, worker and ambient runs),
+`hook`, `event`, `manual`, `telegram`, `webchat`, `slack`, `workflow`,
+`sub_agent`, `federation`, `webhook`, `ide`, `channel_event` and `channel`.
+
 The manifest schema, the instruction-file contract, the model-tiering strategy
 and worked multi-agent examples are in `docs/AGENT_BUILDER.md` in the
 repository. It is not on this site yet: it still quotes one deployment's own
@@ -88,6 +110,18 @@ A run that errored still ran. A run that delivered still may have achieved
 nothing. [Observability](../OBSERVABILITY.md) has the full distinction and the
 Helm's Automations view, which shows one card per scheduled agent with its last
 result.
+
+## What an agent knows about where it is
+
+Every interactive turn, and every scheduled run that builds a preamble, carries
+an `--- ORGANISATION ---` block: this tenant's id and display name, its parent,
+each child tenant the conversation may reach, and one line on what it may do
+there. An owner or admin reaches the children; a member sees only their own
+tenant. The display name is the tenant's `displayName`, so give the tenant a
+real one (`genus doctor` warns under `identity.tenant_name` when it is still a
+placeholder). The operator-facing `main` agent also starts a conversation with a
+`--- FLEET ROSTER ---`: each agent with its schedule state (enabled, cron, last
+status).
 
 ## Skills
 

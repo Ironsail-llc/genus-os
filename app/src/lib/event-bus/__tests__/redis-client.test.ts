@@ -4,7 +4,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const mockXrevrange = vi.fn();
 const mockXread = vi.fn();
 const mockXlen = vi.fn();
+const mockXadd = vi.fn();
 const mockQuit = vi.fn();
+const mockConstructor = vi.fn();
 
 // Mock ioredis — use a real class so `new Redis()` works
 vi.mock("ioredis", () => {
@@ -12,7 +14,11 @@ vi.mock("ioredis", () => {
     xrevrange = mockXrevrange;
     xread = mockXread;
     xlen = mockXlen;
+    xadd = mockXadd;
     quit = mockQuit;
+    constructor(...args: unknown[]) {
+      mockConstructor(...args);
+    }
   }
   return { default: MockRedis };
 });
@@ -25,6 +31,9 @@ import {
   isValidStream,
   streamKey,
   closeRedis,
+  resolveRedisConnection,
+  writeVital,
+  openStreamReader,
 } from "../redis-client";
 
 beforeEach(async () => {
@@ -145,5 +154,164 @@ describe("streamLengths", () => {
     mockXlen.mockRejectedValue(new Error("fail"));
     const lengths = await streamLengths();
     expect(lengths.email).toBe(0);
+  });
+});
+
+describe("resolveRedisConnection", () => {
+  it("falls back to the localhost default when nothing is set", () => {
+    expect(resolveRedisConnection({})).toEqual({
+      url: "redis://localhost:6379/0",
+    });
+  });
+
+  it("builds host, port, password and DB 0 from ROBOTHOR_REDIS_*", () => {
+    expect(
+      resolveRedisConnection({
+        ROBOTHOR_REDIS_HOST: "cache.example.com",
+        ROBOTHOR_REDIS_PORT: "6380",
+        ROBOTHOR_REDIS_PASSWORD: "p@ss:w/rd",
+      })
+    ).toEqual({
+      host: "cache.example.com",
+      port: 6380,
+      password: "p@ss:w/rd",
+      db: 0,
+    });
+  });
+
+  it("defaults the port to 6379 and omits an empty password", () => {
+    expect(
+      resolveRedisConnection({
+        ROBOTHOR_REDIS_HOST: "cache.example.com",
+        ROBOTHOR_REDIS_PASSWORD: "",
+      })
+    ).toEqual({ host: "cache.example.com", port: 6379, db: 0 });
+  });
+
+  it("selects the DB from ROBOTHOR_REDIS_DB, as the Python services do", () => {
+    expect(
+      resolveRedisConnection({
+        ROBOTHOR_REDIS_HOST: "cache.example.com",
+        ROBOTHOR_REDIS_DB: "3",
+      })
+    ).toEqual({ host: "cache.example.com", port: 6379, db: 3 });
+  });
+
+  it("applies ROBOTHOR_REDIS_DB to the localhost default too", () => {
+    expect(resolveRedisConnection({ ROBOTHOR_REDIS_DB: "2" })).toEqual({
+      url: "redis://localhost:6379/2",
+    });
+  });
+
+  it("falls back to DB 0 when ROBOTHOR_REDIS_DB is not an integer", () => {
+    expect(
+      resolveRedisConnection({
+        ROBOTHOR_REDIS_HOST: "cache.example.com",
+        ROBOTHOR_REDIS_DB: "two",
+      })
+    ).toEqual({ host: "cache.example.com", port: 6379, db: 0 });
+  });
+
+  it("lets REDIS_URL win over ROBOTHOR_REDIS_*", () => {
+    expect(
+      resolveRedisConnection({
+        REDIS_URL: "redis://override.example.com:6390/2",
+        ROBOTHOR_REDIS_HOST: "cache.example.com",
+        ROBOTHOR_REDIS_PORT: "6380",
+        ROBOTHOR_REDIS_PASSWORD: "secret",
+      })
+    ).toEqual({ url: "redis://override.example.com:6390/2" });
+  });
+});
+
+describe("client construction", () => {
+  it("connects with the ROBOTHOR_REDIS_* settings when REDIS_URL is unset", async () => {
+    vi.stubEnv("REDIS_URL", "");
+    vi.stubEnv("ROBOTHOR_REDIS_HOST", "cache.example.com");
+    vi.stubEnv("ROBOTHOR_REDIS_PORT", "6380");
+    vi.stubEnv("ROBOTHOR_REDIS_PASSWORD", "secret");
+    try {
+      mockXrevrange.mockResolvedValue([]);
+      await readRecent("email");
+      expect(mockConstructor).toHaveBeenCalledTimes(1);
+      expect(mockConstructor).toHaveBeenCalledWith(
+        expect.objectContaining({
+          host: "cache.example.com",
+          port: 6380,
+          password: "secret",
+          db: 0,
+          lazyConnect: true,
+        })
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("writeVital", () => {
+  it("appends the metric to the vitals stream, capped, outside the event-bus streams", async () => {
+    mockXadd.mockResolvedValue("1-0");
+
+    await writeVital({ name: "LCP", value: 812.4, rating: "good", path: "/", view: "chat" });
+
+    expect(mockXadd).toHaveBeenCalledTimes(1);
+    const args = mockXadd.mock.calls[0];
+    expect(args.slice(0, 4)).toEqual(["robothor:events:vitals", "MAXLEN", "~", "10000"]);
+    expect(args[4]).toBe("*");
+    const fields: Record<string, string> = {};
+    for (let i = 5; i < args.length; i += 2) fields[args[i]] = args[i + 1];
+    expect(fields).toMatchObject({ name: "LCP", value: "812.4", rating: "good", path: "/", view: "chat" });
+    expect(fields.timestamp).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    // The live views never stream vitals: it is not one of the readable streams.
+    expect(isValidStream("vitals")).toBe(false);
+  });
+});
+
+describe("openStreamReader", () => {
+  it("gives every reader its own connection, so one blocking XREAD never queues behind another", async () => {
+    mockXread.mockResolvedValue(null);
+    const a = openStreamReader();
+    const b = openStreamReader();
+    await a.readSince({ agent: "1-0" }, 5000);
+    await b.readSince({ agent: "1-0" }, 5000);
+
+    expect(mockConstructor).toHaveBeenCalledTimes(2);
+    expect(mockXread).toHaveBeenCalledTimes(2);
+    const [ctxA, ctxB] = mockXread.mock.contexts;
+    expect(ctxA).toBeDefined();
+    expect(ctxA).not.toBe(ctxB);
+  });
+
+  it("does not issue blocking reads on the shared client", async () => {
+    mockXrevrange.mockResolvedValue([]);
+    mockXread.mockResolvedValue(null);
+    await readRecent("agent", 1); // creates the shared client
+    const shared = mockXrevrange.mock.contexts[0];
+    const reader = openStreamReader();
+    await reader.readSince({ agent: "1-0" }, 5000);
+    expect(mockXread.mock.contexts[0]).not.toBe(shared);
+  });
+
+  it("reads with the ids it is given and parses entries", async () => {
+    mockXread.mockResolvedValue([
+      ["robothor:events:agent", [["6-0", ["type", "task.created", "payload", "{}"]]]],
+    ]);
+    const reader = openStreamReader();
+    const out = await reader.readSince({ agent: "5-0" }, 5000);
+    expect(mockXread).toHaveBeenCalledWith(
+      "COUNT", 50, "BLOCK", 5000, "STREAMS", "robothor:events:agent", "5-0"
+    );
+    expect(out[0].stream).toBe("agent");
+    expect(out[0].events[0].id).toBe("6-0");
+  });
+
+  it("closes its own connection on close()", async () => {
+    mockXread.mockResolvedValue(null);
+    const reader = openStreamReader();
+    await reader.readSince({ agent: "1-0" }, 5000);
+    await reader.close();
+    expect(mockQuit).toHaveBeenCalledTimes(1);
+    expect(mockQuit.mock.contexts[0]).toBe(mockXread.mock.contexts[0]);
   });
 });

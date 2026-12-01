@@ -22,6 +22,7 @@ from robothor.engine.tools.constants import (
     CALENDAR_WRITE_TOOLS,
     CHAT_SEND_TOOLS,
     CHAT_TOOLS,
+    MAIL_ATTACHMENT_TOOL,
     MAIL_WRITE_TOOLS,
     MAX_TOOL_OUTPUT_CHARS,
     WORKSPACE_TOOLS,
@@ -149,8 +150,8 @@ def _resolve_robothor_email() -> str:
         cfg = load_owner_config()
         if cfg is not None and cfg.email:
             return cfg.email.lower().strip()
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - callers treat "" as unknown
+        logger.debug("Bot email not resolvable from owner config: %s", e)
     return ""
 
 
@@ -1065,6 +1066,32 @@ def gws_available() -> bool:
     return shutil.which("gws") is not None
 
 
+def gws_signed_in() -> bool:
+    """Whether the gws CLI has a credential to send with. Spawns nothing.
+
+    The sources the CLI reads, as :mod:`robothor.engine.calendar_transport`
+    reads them: an access token or a credentials file named in the
+    environment, or a stored credential in its config directory. Presence, not
+    validity -- a revoked credential is found only by sending -- but an
+    installed CLI with none of these fails every send with "No credentials",
+    and the stock image installs the CLI whether or not anyone signs it in.
+    """
+    from robothor.settings import get_settings
+
+    settings = get_settings().channels
+    if (settings.google_workspace_token or "").strip():
+        return True
+    named = (settings.google_workspace_credentials_file or "").strip()
+    if named and Path(named).expanduser().is_file():
+        return True
+    config_dir = (
+        Path(settings.google_workspace_config_dir).expanduser()
+        if settings.google_workspace_config_dir
+        else Path.home() / ".config" / "gws"
+    )
+    return any((config_dir / name).is_file() for name in ("credentials.enc", "credentials.json"))
+
+
 def run_gws(args: list[str], timeout: int = 30) -> dict[str, Any]:
     """Run one gws CLI command. The public name for :func:`_run_gws`.
 
@@ -1607,9 +1634,19 @@ _GWS_SILENT_HINT = (
 )
 
 
+#: gws tags some failures with their class (`error[auth]: ...`). The tag is the
+#: CLI's own verdict, so it wins over the words that follow it: a missing
+#: credentials FILE "does not exist", which the needles above read as a
+#: missing message id.
+_GWS_TAGGED_HINTS = {"error[auth]": "auth: gws is not signed in"}
+
+
 def _classify_gws_failure(returncode: int, stdout: str, stderr: str) -> str:
     """A reason for a failed gws call, from whatever text it produced."""
     haystack = f"{stderr}\n{stdout}".lower()
+    for tag, hint in _GWS_TAGGED_HINTS.items():
+        if tag in haystack:
+            return hint
     for needles, hint in _GWS_ERROR_HINTS:
         if any(needle in haystack for needle in needles):
             return hint
@@ -2752,6 +2789,17 @@ for _tool_name in sorted(WORKSPACE_TOOLS):
 
 async def _run_in_thread(tn: str, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Run one gws tool in a worker thread (the CLI is a subprocess)."""
+    if tn == MAIL_ATTACHMENT_TOOL:
+        # The one mail read that writes a local file: it needs the workspace
+        # the inbox hangs off, which only the context carries.
+        from robothor.engine.mail_attachments import fetch_attachment
+
+        def _fetch() -> dict[str, Any]:
+            return fetch_attachment(
+                _mail(), args, provider=_workspace_provider_name(), workspace=ctx.workspace
+            )
+
+        return await asyncio.to_thread(_fetch)
     if tn in _CALENDAR_EDITS:
         from robothor.engine.calendar_attendees import OperationCancellation
 
