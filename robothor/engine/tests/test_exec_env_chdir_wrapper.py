@@ -528,3 +528,31 @@ def test_a_tar_member_before_its_dash_c_is_resolved_where_it_is_read(
     (project / "sub" / "notes").symlink_to(target)
     (project / "notes").symlink_to(target)
     _refused_in(project, command)
+
+
+# ── round-trip cases: output files, repeated -C, `..` in a wrapper's path ──────
+
+
+def test_a_timing_output_is_checked_where_time_starts(home: Path, project: Path) -> None:
+    target = _write(home / ".aws" / "credentials")
+    (project / "sub").mkdir()
+    (project / "out").symlink_to(target)
+    _refused_in(project, "time -o out /usr/bin/env -C sub ls")
+
+
+def test_each_tar_dash_c_is_checked_in_order(home: Path, project: Path) -> None:
+    target = _write(home / ".aws" / "credentials")
+    (project / "sub").mkdir()
+    (project / "notes").symlink_to(target)
+    _refused_in(project, "/usr/bin/env -C sub tar -chf /dev/null -C .. notes -C sub other")
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["/usr/lib/../bin/env ls ~/.ssh/id_rsa", "/usr/bin/../bin/sudo stat ~/.ssh/id_rsa"],
+)
+def test_a_wrapper_path_with_dot_dot_gets_no_metadata_exemption(
+    home: Path, project: Path, command: str
+) -> None:
+    _write(home / ".ssh" / "id_rsa")
+    _refused_in(project, command)
