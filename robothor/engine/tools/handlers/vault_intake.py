@@ -107,9 +107,13 @@ def pasted_by_the_person(message: str, value: str) -> bool:
     What a refused or failed ``vault_set`` still registers for redaction: the
     person pasted it, so it must not stay in history. An invented value an
     injected call supplies is not in their message, and is not registered,
-    which keeps it from crowding real values out of the bounded registry.
+    which keeps it from crowding real values out of the bounded registry. A
+    URL, a path or an e-mail address is a place or a person, never a
+    credential, so a refused one is not registered either.
     """
     value = (value or "").strip()
+    if _LOCATION.search(value):
+        return False
     return _is_credential_sized(value) and _is_a_whole_token(message or "", value)
 
 
