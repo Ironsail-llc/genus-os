@@ -276,3 +276,43 @@ class TestCheckQueries:
         ):
             stuck = detectors.check_stuck_workflow_runs()
         assert [s["id"] for s in stuck] == ["r1"]
+
+    def test_check_stuck_workflow_runs_keeps_a_grace_floor_in_sql(self) -> None:
+        """Young healthy runs never fill the candidate window: SQL floors at the grace."""
+        executed: list[tuple[str, tuple | None]] = []
+
+        class _Cur:
+            def execute(self, sql, params=None):
+                executed.append((sql, params))
+
+            def fetchall(self):
+                return []
+
+        class _Conn:
+            def cursor(self, **kw):
+                return _Cur()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with patch("robothor.db.connection.get_connection", return_value=_Conn()):
+            detectors.check_stuck_workflow_runs(timeout_seconds=900, grace_seconds=600)
+        sql, params = executed[0]
+        assert "make_interval" in sql
+        assert params == (600,)
+
+    def test_workflow_timeout_lookup_failure_is_logged(self, caplog) -> None:
+        """A failing lookup still falls back to the default, and says so."""
+
+        def _boom() -> None:
+            raise RuntimeError("registry exploded")
+
+        with (
+            caplog.at_level("DEBUG", logger="robothor.engine.detectors"),
+            patch("robothor.engine.workflow_registry.get_workflow_engine", side_effect=_boom),
+        ):
+            assert detectors._workflow_timeout_seconds("some-wf", 900) == 900
+        assert any("some-wf" in r.getMessage() for r in caplog.records)
