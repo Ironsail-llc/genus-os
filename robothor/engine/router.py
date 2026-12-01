@@ -36,6 +36,7 @@ class RouteConfig:
     verification: bool | None = None
     checkpoint: bool | None = None
     scratchpad: bool | None = None
+    model_tier: str = ""  # Optional tier hint ("fast", "standard", "reasoning")
 
 
 # Presets per difficulty level
@@ -47,6 +48,7 @@ ROUTE_PRESETS: dict[str, RouteConfig] = {
         verification=False,
         checkpoint=False,
         scratchpad=False,
+        model_tier="fast",
     ),
     "moderate": RouteConfig(
         difficulty="moderate",
@@ -185,3 +187,18 @@ def route_for(
 
         logger.debug("Routing failed: %s", sanitize_log(e))
         return None
+
+
+def resolve_route_model(
+    route: RouteConfig | None,
+    default_models: list[str],
+    *,
+    manifest_dir: Any = None,
+) -> str:
+    """Resolve an optional tier-routed model for ``route``, else ``default_models[0]``."""
+    fallback = default_models[0] if default_models else ""
+    if route is None or not route.model_tier:
+        return fallback
+    from robothor.engine.model_tiers import resolve_tier_model
+
+    return resolve_tier_model(route.model_tier, manifest_dir=manifest_dir, fallback=fallback)

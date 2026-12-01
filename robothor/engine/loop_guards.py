@@ -27,10 +27,13 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine import budget_stops
+from robothor.engine.circuit_breakers import GuardState as GuardState
+from robothor.engine.circuit_breakers import check_circuit_breakers
+from robothor.engine.circuit_breakers import record_tool_outcome as record_tool_outcome
+from robothor.engine.circuit_breakers import tool_cost_delta as tool_cost_delta
 from robothor.engine.live_inbox import absorb_followups, absorb_operator_steer
 from robothor.goals.runtime import stop_pursuit
 
@@ -38,17 +41,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class GuardState:
-    """One-shot notices retained across iterations; checks continue after notice."""
-
-    runaway_alerted: bool = False
-    runaway_cap_observed: bool = False  # the hard cap records once
-    #: Whether the agent has already been told a credential was found. The
-    #: REDACTION that accompanies it is not latched — only the notice is.
-    secret_notified: bool = False
 
 
 def check_iteration_guards(
@@ -66,7 +58,11 @@ def check_iteration_guards(
     absorb_operator_steer(session)
     if _interrupted(session) or _watchdog_aborted(session, watchdog):
         return True
-    if stop_pursuit(session) or _runaway(session, agent_config, state):
+    if (
+        stop_pursuit(session)
+        or check_circuit_breakers(session, agent_config, state)
+        or _runaway(session, agent_config, state)
+    ):
         return True
     # Last: a chat follow-up is taken only by a run that goes on to answer it.
     # Taken and then stopped, it would be answered by nobody and never requeued.
@@ -130,7 +126,7 @@ def _watchdog_aborted(session: Any, watchdog: Any) -> bool:
 
 
 def _runaway(session: Any, agent_config: Any, state: GuardState) -> bool:
-    """Fleet-wide token guard: alert at 500K; 5M records and pages. Neither stops."""
+    """Token guard: alert at 500K; the 5M cap stops the run (budget_stops.stop_at_runaway_cap)."""
     from robothor.engine.runner import (
         RUNAWAY_TOKEN_ALERT,
         RUNAWAY_TOKEN_HARD_CAP,
@@ -138,19 +134,18 @@ def _runaway(session: Any, agent_config: Any, state: GuardState) -> bool:
     )
 
     used = (session.run.input_tokens or 0) + (session.run.output_tokens or 0)
-
     if used >= RUNAWAY_TOKEN_HARD_CAP and not state.runaway_cap_observed:
         reason = f"runaway_token_cap_hit ({used}/{RUNAWAY_TOKEN_HARD_CAP})"
         logger.error(
-            "Runaway-token hard cap hit: agent=%s run=%s tokens=%d",
+            "Runaway-token hard cap hit, run stopped: agent=%s run=%s tokens=%d",
             agent_config.id,
             session.run_id,
             used,
         )
         _spawn_hard_cap_alert(session, agent_config, used)
-        budget_stops.runaway_cap_hit(session, RUNAWAY_TOKEN_HARD_CAP, used, reason)
         state.runaway_cap_observed = True
-        return False
+        budget_stops.stop_at_runaway_cap(session, RUNAWAY_TOKEN_HARD_CAP, used, reason)
+        return True
 
     if not state.runaway_alerted and used >= RUNAWAY_TOKEN_ALERT:
         state.runaway_alerted = True
@@ -181,15 +176,16 @@ def _spawn_hard_cap_alert(session: Any, agent_config: Any, used: int) -> None:
     (audit 2026-05-29).
     """
     try:
-        from robothor.engine.alerts import alert as _alert
+        from robothor.engine import alerts
         from robothor.engine.task_registry import get_task_registry
 
         get_task_registry().spawn(
-            _alert(
+            alerts.alert(
                 "critical",
                 f"Runaway-token hard cap: {agent_config.id}",
                 f"run_id={session.run_id} tokens={used:,} model={session.run.model_used}. "
                 f"{budget_stops.runaway_cap_note()}.",
+                **alerts.run_scope(session),
             ),
             name=f"runaway-hardcap-alert:{agent_config.id}",
         )

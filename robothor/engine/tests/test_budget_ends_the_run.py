@@ -410,10 +410,15 @@ class TestTheBudgetEndsTheRun:
         """`off` must be the engine that shipped: the wallclock self-check ends
         the run, as a timeout, with no budget_exhausted flag from this path."""
         monkeypatch.setenv("ROBOTHOR_STEP_EFFICIENCY_MODE", "off")
+        step = 0
 
         async def endless(**_kw):
+            nonlocal step
+            step += 1
             await asyncio.sleep(0.05)
-            return _response(tool_calls=[_tool_call(1)])
+            call = _tool_call(step)
+            call.function.arguments = f'{{"step": {step}}}'
+            return _response(tool_calls=[call])
 
         runner.registry.execute = AsyncMock(return_value={"content": "ok"})
         with _every_other_layer_dead(endless):

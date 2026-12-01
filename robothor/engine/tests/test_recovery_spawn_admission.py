@@ -30,7 +30,7 @@ async def test_recovery_helper_respects_parent_admission(monkeypatch, fault):
     )
     parent = AgentConfig(id="parent", name="Parent", can_spawn_agents=True)
     child = AgentConfig(id="worker", name="Worker", tools_allowed=["web_fetch"])
-    monkeypatch.setattr("robothor.engine.config.load_agent_config", lambda *a: child)
+    monkeypatch.setattr("robothor.engine.config.load_agent_config", lambda *a, **k: child)
     monkeypatch.setattr(
         "robothor.engine.spawn_release.load_child_config", AsyncMock(return_value=(child, ""))
     )
@@ -95,7 +95,7 @@ async def test_recovery_uses_native_admission_with_the_actual_runner_and_identit
     )
     assert result == "diagnosis"
     (args,) = handler.await_args.args
-    assert args == {"agent_id": "worker", "message": "diagnose", "max_iterations": 5}
+    assert args == {"agent_id": "worker", "message": "diagnose", "max_iterations": 10}
     assert handler.await_args.kwargs["_runner"] is runner
     ctx = handler.await_args.kwargs["ctx"]
     assert ctx.tenant_id == "tenant-a" and ctx.user_role == "sales_research_agent"

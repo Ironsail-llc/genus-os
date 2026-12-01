@@ -28,6 +28,14 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture(autouse=True)
+def fresh_organisation_blocks() -> None:
+    """No rendered ORGANISATION block survives from one test into the next."""
+    from robothor.engine import org_context
+
+    org_context.clear_cache()
+
+
+@pytest.fixture(autouse=True)
 def isolated_published_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     """A fresh once-per-run telemetry guard per test, so fixed run ids don't leak."""
     from collections import OrderedDict
@@ -69,6 +77,16 @@ def isolated_model_breaker(monkeypatch: pytest.MonkeyPatch):
 
     fresh = model_breaker.ModelBreaker(on_open=None)
     monkeypatch.setattr(model_breaker, "_BREAKER", fresh)
+    yield fresh
+
+
+@pytest.fixture(autouse=True)
+def isolated_fleet_breakers(monkeypatch: pytest.MonkeyPatch):
+    """Give every engine test a clean fleet circuit-breaker registry."""
+    from robothor.engine import fleet_breakers
+
+    fresh = fleet_breakers.FleetBreakers()
+    monkeypatch.setattr(fleet_breakers, "_FLEET_BREAKERS", fresh)
     yield fresh
 
 
@@ -409,3 +427,13 @@ def isolated_plan_claims(monkeypatch):
     # PostgreSQL) get a successful fake write; tests that care about the
     # persisted payload or a failed write patch this name themselves.
     monkeypatch.setattr("robothor.engine.chat.save_plan_state_async", AsyncMock(return_value=None))
+
+
+@pytest.fixture(autouse=True)
+def _no_refused_calls_across_tests():
+    """Refused calls are remembered per run id, and tests reuse run ids."""
+    from robothor.engine import tool_call_log
+
+    tool_call_log._refused_calls.clear()
+    yield
+    tool_call_log._refused_calls.clear()

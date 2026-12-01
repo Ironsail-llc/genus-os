@@ -16,7 +16,6 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import os
@@ -30,6 +29,7 @@ from psycopg2.extras import RealDictCursor
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
+from robothor.engine.json_utils import parse_llm_json
 from robothor.llm import ollama as llm_client
 from robothor.memory import generation
 from robothor.memory.confirmed import NOT_OPERATOR_CONFIRMED_SQL
@@ -263,7 +263,7 @@ Fact: "{content}" """
             timeout=timeout_s,
         )
 
-        parsed = json.loads(raw.strip())
+        parsed = parse_llm_json(raw, expect=dict)
         score = float(parsed.get("score", 0.5))
         return max(floor, min(1.0, score))
 
@@ -685,7 +685,7 @@ Return up to 3 insights. Each insight must:
             think=False,
         )
 
-        parsed = json.loads(raw.strip())
+        parsed = parse_llm_json(raw, expect=dict)
         raw_insights = parsed.get("insights", [])
     except Exception as e:
         logger.warning("Insight discovery LLM call failed: %s", e)

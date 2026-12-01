@@ -24,6 +24,7 @@ from robothor.constants import DEFAULT_TENANT
 from robothor.engine.deliverable_contract import task_text_for_column
 from robothor.engine.models import AgentRun, RunStatus, RunStep, StepType, TriggerType
 from robothor.engine.reasoning_replay import PRODUCER_MODEL_KEY, REASONING_FIELDS
+from robothor.engine.untrusted import neutralise_boundary
 from robothor.engine.wrapped_call import explicit_arguments, inner_call
 
 if TYPE_CHECKING:
@@ -193,6 +194,23 @@ EXTERNAL_DATA_TOOLS: frozenset[str] = frozenset(
         # the operator's automations and whatever systems they call.
         "n8n_list_workflows",
         "n8n_recent_failures",
+        # Workspaces: messages, edition titles, summaries and suggestions were
+        # written by other people and by earlier agent runs.
+        "room_read",
+        "room_list",
+        # Datadog: log lines, attributes, span resources and monitor names
+        # carry what customers and staff typed.
+        "datadog_logs_search",
+        "datadog_logs_aggregate",
+        "datadog_spans_search",
+        "datadog_trace_get",
+        "datadog_monitors_list",
+        "datadog_metrics_query",
+        # A child company's own tools, through the bridge: their catalogue
+        # text and results come from that company's plugins and systems.
+        "org_tools",
+        "org_tool_read",
+        "org_tool_write",
     }
 )
 
@@ -225,6 +243,9 @@ class AgentSession:
     pending_goal_report: str | None = None
     pending_goal_report_tool: str = "report_pursuit_goal"
     goal_report_complete: bool = False
+    #: The run's trace id, set when its TraceContext is created; "" untraced.
+    #: Named on the run's ``event=`` log lines.
+    trace_id: str = ""
 
     def __init__(
         self,
@@ -452,6 +473,7 @@ class AgentSession:
 
         session_registry.announce(self)
         self.run.system_prompt_chars = len(system_prompt)
+        self._cached_system_prompt = system_prompt
         # Counts what the turn puts on the wire for the model, engine context
         # included — the same total the old prepend produced.
         self.run.user_prompt_chars = len(user_message) + len(engine_context or "")
@@ -778,7 +800,11 @@ class AgentSession:
 
         # Wrap untrusted external data with tags so the LLM sees a boundary
         if call_name in EXTERNAL_DATA_TOOLS:
-            content = f'<untrusted_content source="{call_name}">\n{content}\n</untrusted_content>'
+            # Neutralised for the closing tag, as hook output is.
+            content = (
+                f'<untrusted_content source="{call_name}">\n'
+                f"{neutralise_boundary(content)}\n</untrusted_content>"
+            )
 
         self.messages.append(
             {

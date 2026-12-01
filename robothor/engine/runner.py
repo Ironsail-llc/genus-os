@@ -82,10 +82,7 @@ from robothor.engine.models import (
 )
 from robothor.engine.output_validation import validated_completion
 from robothor.engine.plan_integrity import nudge_for_plan_research
-from robothor.engine.prompts import (
-    EXECUTION_MODE_PREAMBLE,
-    with_surface_note,
-)
+from robothor.engine.prompts import with_surface_note
 from robothor.engine.request_runtime import observe_request
 from robothor.engine.run_attribution import attribute_run
 from robothor.engine.run_budget import (  # noqa: E402
@@ -109,7 +106,11 @@ from robothor.engine.run_deadline import (
 )
 from robothor.engine.run_finalizer import RunFinalizationMixin
 from robothor.engine.run_identity import _is_service_caller as _is_service_caller
-from robothor.engine.run_identity import resolve_run_identity_off_loop, seat_session
+from robothor.engine.run_identity import (
+    follow_up_preamble,
+    resolve_run_identity_off_loop,
+    seat_session,
+)
 from robothor.engine.run_lifecycle import RunLifecycleMixin, spawn_post_stall_autodream
 from robothor.engine.run_llm_calls import LLMCallMixin  # noqa: E402
 from robothor.engine.run_pacing import DeadlinePacer, checkin_note, mode_for_run  # noqa: E402
@@ -145,6 +146,7 @@ from robothor.engine.tool_timeouts import (  # noqa: E402
 from robothor.engine.tool_turn import ToolTurnMixin, ToolTurnRequest  # noqa: E402
 from robothor.engine.tools import get_registry
 from robothor.engine.toolset_prep import (
+    combine_engine_context,
     planner_tool_names,
     prepare_toolset,
     promote_into,
@@ -154,9 +156,10 @@ from robothor.engine.toolset_prep import (
 )
 from robothor.engine.tracking import create_run
 from robothor.engine.tracking import update_run as update_run
-from robothor.engine.warmup_steps import record_warmup_steps
+from robothor.engine.warmup_steps import record_tools_built_step, record_warmup_steps
 from robothor.engine.workflow_budget import propagates_to_caller
 from robothor.engine.workflow_completion import finish_after_tools, host_rendered_output
+from robothor.operations.proposer import mark_proposer_run, reset_proposer
 
 # Per-tool wall-clock caps. The tables and the rule live in
 # robothor/engine/tool_timeouts.py; re-exported under their old private names
@@ -167,6 +170,10 @@ _HARNESS_BUDGETED_TOOLS = HARNESS_BUDGETED_TOOLS
 _LONG_RUNNING_TOOLS = LONG_RUNNING_TOOLS
 _resolve_tool_timeout = resolve_tool_timeout
 
+
+#: Plan-mode exploration ceiling (high enough for multi-file discovery without
+#: artificial premature clipping).
+PLAN_MODE_MAX_ITERATIONS = 25
 
 #: How stale an interactive preamble may be before the next turn re-warms.
 #: The old gate was "history is empty", which never fires on a persistent
@@ -527,7 +534,7 @@ class AgentRunner(
         # the manifest again here would undo the runtime's single-lookup work.
         # A manifest read (file I/O and YAML parsing): off the event loop.
         agent_config, loaded_reason = await asyncio.to_thread(
-            load_for_run, agent_id, self.config.manifest_dir
+            load_for_run, agent_id, self.config.manifest_dir, trigger_type
         )
         if agent_config is not None:
             return agent_config, None
@@ -566,12 +573,13 @@ class AgentRunner(
         user_images: list[dict[str, Any]] | None = None,
         on_complete: Callable[[AgentRun], Awaitable[None]] | None = None,
         typed_message: str | None = None,
+        system_prompt_override: str | None = None,
     ) -> AgentRun:
         """Execute an agent with the given message.
 
         Args:
-            execution_mode: When True, prepend EXECUTION_MODE_PREAMBLE to
-                system prompt to enforce plan execution (no re-planning).
+            execution_mode: When True, emit EXECUTION_MODE_PREAMBLE in the
+                ENGINE_CONTEXT_ROLE turn to enforce plan execution (no re-planning).
             identity: Unified identity context (``robothor.identity``) for the
                 human on the other end of an interactive run. Precedence when
                 unset: WEBCHAT triggers resolve it from ``user_id``/``tenant_id``
@@ -644,9 +652,10 @@ class AgentRunner(
             is_service_caller=_is_service_caller(effective_user_role, effective_user_id),
         )
 
-        from robothor.engine.model_registry import apply_run_model_settings
+        from robothor.engine.model_registry import apply_run_model_settings, set_prompt_cache_key
 
         apply_run_model_settings(agent_config)
+        set_prompt_cache_key(resolved_tenant, agent_id)
 
         session = AgentSession(
             agent_id=agent_id,
@@ -666,7 +675,6 @@ class AgentRunner(
         # wrapper at all). Belt to the L1 allow-list suspenders in
         # robothor/engine/tools/handlers/benchmark.py. See run_context.py.
         mark_benchmark_run(session, agent_config, agent_id)
-
         # Spawn inheritance, capability tier, Contact 360 linkage, session
         # identity and tenant access, in that order (run_attribution.py).
         effective_identity, _tier = await attribute_run(
@@ -745,18 +753,28 @@ class AgentRunner(
             warmup_kind = "interactive"
 
         # Launch system prompt build + warmup concurrently
-        sys_prompt_future = loop.run_in_executor(
-            None, build_system_prompt, agent_config, self.config.workspace
+        sys_prompt_future = (
+            None
+            if system_prompt_override is not None
+            else loop.run_in_executor(
+                None, build_system_prompt, agent_config, self.config.workspace
+            )
         )
 
         warmup_future: asyncio.Future[tuple[str, dict[str, float]] | None] | None = None
+        # Which tenants this run may reach (attribute_run set it above); the
+        # ORGANISATION section names only those children.
+        _accessible_tenants = tuple(session.run.accessible_tenant_ids or ())
         if warmup_kind == "cron":
             from robothor.engine.warmup import build_warmth_preamble, set_warmup_kind
 
             def _build_cron_warmup() -> tuple[str, dict[str, float]] | None:
                 with set_warmup_kind("cron"):
                     return build_warmth_preamble(
-                        agent_config, self.config.workspace, self.config.tenant_id
+                        agent_config,
+                        self.config.workspace,
+                        self.config.tenant_id,
+                        accessible_tenant_ids=_accessible_tenants,
                     )
 
             warmup_future = loop.run_in_executor(None, _build_cron_warmup)
@@ -792,19 +810,21 @@ class AgentRunner(
                         # Host state names the configured primary from this.
                         agent_config=agent_config,
                         section_timings=_timings,
+                        accessible_tenant_ids=_accessible_tenants,
                     )
                 return text, _timings
 
             warmup_future = loop.run_in_executor(None, _build_interactive_warmup)
 
         # Await both concurrently
-        import uuid as _uuid  # noqa: PLC0415
-
         t_sys_prompt_start = time.monotonic()
-        system_prompt_parts = await sys_prompt_future  # SystemPromptParts
+        system_prompt = (
+            system_prompt_override
+            if system_prompt_override is not None
+            else (await sys_prompt_future).full_text()  # type: ignore[misc]
+        )
         t_sys_prompt_ms = int((time.monotonic() - t_sys_prompt_start) * 1000)
         watchdog.touch("system_prompt_built")
-        system_prompt = system_prompt_parts.full_text()  # str for mode wrapping
         # Session-goal injection moved into the warmup pipeline (build_warmth_preamble
         # / build_interactive_preamble). Owner-only scoping is enforced there so
         # workers don't see other agents' goals, and the warmup_section:session_goal
@@ -828,38 +848,13 @@ class AgentRunner(
 
         engine_preamble = warmup_preamble or ""  # its own turn; see AgentSession.start
         if not engine_preamble and (
-            conversation_history
-            and effective_identity is not None
-            and trigger_type in (TriggerType.TELEGRAM, TriggerType.WEBCHAT)
+            conversation_history and trigger_type in (TriggerType.TELEGRAM, TriggerType.WEBCHAT)
         ):
-            # Follow-up turn (warmup skipped — see warmup_kind above): the
-            # first turn already got the CURRENT USER block via warmup, but
-            # every turn after that needs its own reminder of who's talking,
-            # since it's not re-sent as part of conversation_history. Identity
-            # only — no other warmup DB work (memory blocks, entity context,
-            # etc. are already in the transcript).
-            try:
-                from robothor.engine.warmup import enrichment_call_for_turn
-
-                # Enrichment does blocking DB work on a cache miss — offload to
-                # the executor so it never blocks the event loop, mirroring the
-                # first-turn warmup path just above. It is held for the chat
-                # session.
-                _enrich_fn, _enrich_args = enrichment_call_for_turn(agent_id, effective_identity)
-                _enriched = await loop.run_in_executor(None, _enrich_fn, *_enrich_args)
-            except Exception as e:
-                logger.debug(
-                    "Per-turn identity enrichment failed for %s: %s",
-                    _sanitize(agent_id),
-                    _sanitize(e),
-                )
-                _enriched = None
-            try:
-                engine_preamble = effective_identity.prompt_block(_enriched)
-            except Exception as e:
-                logger.debug(
-                    "Per-turn identity block failed for %s: %s", _sanitize(agent_id), _sanitize(e)
-                )
+            # Follow-up turn (warmup skipped): who is talking and which
+            # organisation this is, both off the loop (run_identity.py).
+            engine_preamble = await follow_up_preamble(
+                agent_id, effective_identity, resolved_tenant, _accessible_tenants
+            )
         watchdog.touch("warmup_complete")
 
         # ── [INJECTION] Scan the assembled system-run prompt ──
@@ -935,11 +930,11 @@ class AgentRunner(
             "hit" if _prompt_cache.get(agent_config.id) else "miss",
         )
 
-        # ── [TOOLSET] Adapters, then this run's tools and prompt wrapping ──
+        # ── [TOOLSET] Adapters, then this run's tools and mode context ──
         # robothor/engine/toolset_prep.py. Adapter loading is non-fatal there
-        # (a dead MCP server costs its own tools, not the run), and plan mode
-        # sandwiches the prompt — constraints BEFORE the identity, reminder
-        # AFTER — so plan rules are not buried mid-SOUL.md.
+        # (a dead MCP server costs its own tools, not the run), and plan/deep
+        # plan rules travel in mode_context (ENGINE_CONTEXT_ROLE) so the static
+        # system prompt stays byte-identical for prefix caching.
         _prepared = await prepare_toolset(
             self.registry,
             agent_config,
@@ -950,6 +945,7 @@ class AgentRunner(
             tenant_id=resolved_tenant,
             actor_id=effective_user_id,
             capability=_tier,
+            accessible_tenant_ids=_accessible_tenants,
         )
         tool_schemas = _prepared.tool_schemas
         tool_names = _prepared.tool_names
@@ -963,36 +959,26 @@ class AgentRunner(
         watchdog.touch("adapters_loaded")
 
         watchdog.touch("tools_built")
-        try:
-            _wp_step = RunStep(
-                id=str(_uuid.uuid4()),
-                run_id=session.run.id,
-                step_number=0,
-                step_type=StepType.WARMUP_PHASE,
-                tool_name="tools_built",
-                tool_input={},
-                tool_output={
-                    "total_setup_ms": int((time.monotonic() - t_setup_start) * 1000),
-                    "tool_count": len(tool_names) if tool_names else 0,
-                },
-                duration_ms=int((time.monotonic() - t_setup_start) * 1000),
-            )
-            session.run.steps.append(_wp_step)
-        except Exception as _wp_err:
-            logger.debug("warmup_phase step record failed (tools_built): %s", _wp_err)
+        record_tools_built_step(
+            session,
+            int((time.monotonic() - t_setup_start) * 1000),
+            len(tool_names) if tool_names else 0,
+        )
 
-        # Execution mode: prepend enforcement preamble (full tools already loaded above)
-        if execution_mode and not readonly_mode:
-            system_prompt = EXECUTION_MODE_PREAMBLE + system_prompt
-
-        # Start session
+        # Start session (mode preambles live in ENGINE_CONTEXT_ROLE to preserve prefix cache)
+        _eng_ctx = combine_engine_context(
+            engine_preamble,
+            _prepared.mode_context,
+            execution_mode=execution_mode,
+            readonly_mode=readonly_mode,
+        )
         session.start(
             system_prompt=system_prompt,
             user_message=message,
             tools_provided=tool_names,
             delivery_mode=agent_config.delivery_mode.value,
             conversation_history=conversation_history,
-            engine_context=engine_preamble or None,
+            engine_context=_eng_ctx,
             autonomy_active=_prepared.autonomy_active,
             user_images=user_images,
         )
@@ -1061,6 +1047,7 @@ class AgentRunner(
                                 "Deterministic schema rejection — this run tree is "
                                 "untracked and every run of this shape will be too "
                                 "until a constraint migration lands.",
+                                tenant_id=session.run.tenant_id,
                             ),
                             name=f"run-recording-alert:{agent_config.id}",
                         )
@@ -1184,7 +1171,7 @@ class AgentRunner(
                     max_iterations = min(max_iterations, route.max_iterations_override)
                 # Cap exploration cost in plan mode
                 if readonly_mode:
-                    max_iterations = min(max_iterations, 10)
+                    max_iterations = min(max_iterations, PLAN_MODE_MAX_ITERATIONS)
 
                 # ── [CHECKPOINT] Resume from checkpoint if requested ──
                 resumed_scratchpad = None
@@ -1307,6 +1294,11 @@ class AgentRunner(
                 )
 
                 verified, verified_output = False, None
+                # Who an action proposed in this run is for (operations/proposer.py):
+                # bound only while tools can run; the finally below restores it.
+                _proposer = mark_proposer_run(
+                    session.run_id, trigger_type, trigger_detail, effective_user_id
+                )
                 try:
                     async with observe_request(session, on_status) as report_status:
                         await self._run_loop(
@@ -1381,6 +1373,7 @@ class AgentRunner(
                     watchdog.stop()
                     with contextlib.suppress(Exception):
                         _active_watchdog_var.reset(_wd_token)
+                    reset_proposer(_proposer)
                     # Sandbox teardown, bounded: runs after watchdog.stop().
                     if sandbox:
                         await _fin.run(sandbox.stop(), "sandbox_stop")
