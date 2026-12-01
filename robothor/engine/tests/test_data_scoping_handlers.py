@@ -812,6 +812,33 @@ class TestSetAffiliationScoping:
         assert result["id"] == "a1"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "spelling",
+        ["{" + OWN_PERSON_ID + "}", OWN_PERSON_ID.replace("-", "")],
+    )
+    async def test_own_person_in_another_spelling_is_allowed_in_enforce(self, spelling):
+        with _mode_env("enforce"), patch("robothor.crm.dal.set_affiliation") as mock_set:
+            mock_set.return_value = {"id": "a1", "personId": OWN_PERSON_ID}
+            result = await _call(
+                "set_affiliation", self._args(spelling), identity=self.USER, user_role="user"
+            )
+        assert result["id"] == "a1"
+        assert mock_set.call_args.args[0] == OWN_PERSON_ID
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "spelling",
+        ["{" + OTHER_PERSON_ID + "}", OTHER_PERSON_ID.replace("-", "")],
+    )
+    async def test_someone_else_in_any_spelling_is_refused_in_enforce(self, spelling):
+        with _mode_env("enforce"), patch("robothor.crm.dal.set_affiliation") as mock_set:
+            result = await _call(
+                "set_affiliation", self._args(spelling), identity=self.USER, user_role="user"
+            )
+        assert "error" in result
+        mock_set.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_observe_logs_and_writes(self, caplog):
         import logging
 

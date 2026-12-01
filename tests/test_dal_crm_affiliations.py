@@ -1068,3 +1068,81 @@ class TestReviewFollowUps:
         upsert_person_by_identifier(SYSTEM, ext, first_name="Alice", email="alice@example.com")
         with pytest.raises(ValueError):
             upsert_person_by_identifier(SYSTEM, ext, first_name="Alice", email=bad)
+
+
+# ── a company merge against concurrent person and affiliation writes ─────────
+
+
+def test_a_merge_lets_a_person_move_to_the_keeper_meanwhile(committed_tenant, db_dsn):
+    """A person update that switches its primary company to the keeper needs a
+    key-share lock on the keeper for the foreign key. The merge must not hold a
+    lock that refuses it, or the two deadlock: the merge waits for the person,
+    the person update for the keeper."""
+    from robothor.crm.dal import get_person, merge_companies, upsert_person_by_identifier
+
+    tree = _tree(committed_tenant)
+    alice = upsert_person_by_identifier(
+        SYSTEM,
+        _ext("user"),
+        first_name="Alice",
+        fields={"company_id": tree["loser"]},
+        tenant_id=committed_tenant,
+    )["id"]
+
+    def hold(cur):  # a person update in progress
+        cur.execute("SELECT 1 FROM crm_people WHERE id = %s FOR UPDATE", (alice,))
+
+    def move_to_the_keeper(cur):
+        cur.execute(
+            "SET LOCAL lock_timeout = '3s'; UPDATE crm_people SET company_id = %s WHERE id = %s",
+            (tree["keeper"], alice),
+        )
+
+    result, error = _run_while_blocked(
+        db_dsn,
+        hold,
+        lambda: merge_companies(tree["keeper"], tree["loser"], tenant_id=committed_tenant),
+        move_to_the_keeper,
+    )
+    assert error is None and result is not None
+    assert get_person(alice, committed_tenant)["companyId"] == tree["keeper"]
+
+
+def test_a_merge_locks_the_children_before_it_moves_people(committed_tenant, db_dsn):
+    """An affiliation write locks its company, then its person. A company merge
+    re-parents the loser's children and moves the loser's people; it must lock
+    the children first, or it can hold a person the writer needs while waiting
+    for a child the writer holds."""
+    from robothor.crm.dal import get_company, merge_companies, upsert_person_by_identifier
+
+    tree = _tree(committed_tenant)
+    alice = upsert_person_by_identifier(
+        SYSTEM,
+        _ext("user"),
+        first_name="Alice",
+        fields={"company_id": tree["loser"]},
+        tenant_id=committed_tenant,
+    )["id"]
+
+    def hold(cur):  # set_affiliation in progress at a child: company first
+        cur.execute("SELECT 1 FROM crm_companies WHERE id = %s FOR SHARE", (tree["child_a"],))
+
+    def then_the_person(cur):
+        cur.execute(
+            "SET LOCAL lock_timeout = '3s'; SELECT 1 FROM crm_people WHERE id = %s FOR SHARE",
+            (alice,),
+        )
+        cur.execute(
+            "INSERT INTO crm_affiliations (tenant_id, person_id, company_id, role) "
+            "VALUES (%s, %s, %s, 'owner')",
+            (committed_tenant, alice, tree["child_a"]),
+        )
+
+    result, error = _run_while_blocked(
+        db_dsn,
+        hold,
+        lambda: merge_companies(tree["keeper"], tree["loser"], tenant_id=committed_tenant),
+        then_the_person,
+    )
+    assert error is None and result is not None
+    assert get_company(tree["child_a"], committed_tenant)["parentCompanyId"] == tree["keeper"]
