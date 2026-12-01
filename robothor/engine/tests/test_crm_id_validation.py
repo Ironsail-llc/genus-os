@@ -177,6 +177,94 @@ class TestABlankOptionalIdIsNotAnId:
         assert args["parentTaskId"] is None
 
 
+class TestBlankIdsAreNormalisedBeforeTheEffectIsFingerprinted:
+    """Through the real dispatcher, with an effect reserved for the write.
+
+    Effect admission fingerprints the arguments before the handler runs, and
+    `task_options()` / `note_options()` re-fingerprint them inside the handler
+    to prove the write is the one that was authorised. If the id guard changes
+    an argument between the two, the identity check raises, dispatch reports
+    the call as crashed, and the uncertain outcome fences later writes. So a
+    blank or padded id has to be normalised before the effect is reserved.
+    """
+
+    @pytest.fixture
+    def journal(self, monkeypatch):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from robothor.engine.runtime import ExecutionContext, effect_tools, effects
+        from robothor.engine.runtime.current import active_context
+
+        reserved: list[dict] = []
+
+        def begin(context, run_id, agent_id, tool_name, arguments):
+            record = {
+                "id": uuid.uuid4(),
+                "state": "prepared",
+                "tool_name": tool_name,
+                "tenant_id": context.tenant_id,
+                "run_id": run_id,
+                "fingerprint": effects.fingerprint(tool_name, arguments),
+            }
+            reserved.append(record)
+            return record
+
+        monkeypatch.setattr(effects, "begin", begin)
+        monkeypatch.setattr(effects, "mark_dispatched", lambda *a: True)
+        monkeypatch.setattr(effects, "finish", lambda *a, **k: True)
+        monkeypatch.setattr(effect_tools, "recover", lambda *a: None)
+        monkeypatch.setattr("robothor.audit.logger.log_event", lambda *a, **k: None)
+        monkeypatch.setattr(
+            "robothor.engine.tools.get_registry",
+            lambda: SimpleNamespace(get_adapter_route=lambda name: None),
+        )
+        scope = ExecutionContext("test-tenant", "operator", "request")
+
+        async def call(name, args):
+            token = active_context.set(replace(scope))
+            try:
+                return await _dispatch._execute_tool(
+                    name,
+                    args,
+                    agent_id="main",
+                    run_id="worker",
+                    tenant_id=scope.tenant_id,
+                    user_id=scope.principal_id,
+                    user_role="service",
+                )
+            finally:
+                active_context.reset(token)
+
+        return call, reserved
+
+    async def test_a_blank_parent_task_id_creates_the_task(self, journal):
+        call, reserved = journal
+        with patch("robothor.crm.dal.create_task", return_value="new-task") as dal_create:
+            result = await call("create_task", {"title": "Follow up", "parentTaskId": ""})
+        assert not result.get("tool_crashed"), result
+        assert len(reserved) == 1
+        dal_create.assert_called_once()
+        assert dal_create.call_args.kwargs["parent_task_id"] is None
+        assert dal_create.call_args.kwargs["task_id"] == str(reserved[0]["id"])
+
+    async def test_a_padded_parent_task_id_creates_the_task(self, journal):
+        call, _ = journal
+        parent = str(uuid.uuid4())
+        with patch("robothor.crm.dal.create_task", return_value="new-task") as dal_create:
+            result = await call("create_task", {"title": "T", "parentTaskId": f" {parent}\n"})
+        assert not result.get("tool_crashed"), result
+        assert dal_create.call_args.kwargs["parent_task_id"] == parent
+
+    async def test_a_blank_person_id_creates_the_note(self, journal):
+        call, _ = journal
+        with patch("robothor.crm.dal.create_note", return_value="new-note") as dal_create:
+            result = await call("create_note", {"title": "N", "body": "b", "personId": ""})
+        assert not result.get("tool_crashed"), result
+        dal_create.assert_called_once()
+        assert dal_create.call_args.kwargs["person_id"] is None
+
+
 # Every id-bearing argument in the module, with an id an LLM might invent.
 # A handler added later inherits the guard from the decorator; a handler
 # added later with a NEW id argument name has to be added here.
