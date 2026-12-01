@@ -41,6 +41,7 @@ from robothor.engine.coding.runner import (
     check_effort,
     check_mode,
 )
+from robothor.engine.coding.sandbox import collapse_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -170,12 +171,18 @@ def _build_filesystem_toml(inv: CodexInvocation) -> str:
         for raw in inv.writable_paths:
             path = str(raw).strip()
             if path.startswith("/"):
-                entries[path] = "write"
-    for raw in inv.denied_read_paths:
-        path = str(raw).strip()
-        if path.startswith("/"):
-            # Deny wins over any broader read/write rule.
-            entries[path] = "none"
+                entries[str(Path(path))] = "write"
+    kept_denied = [Path(p) for p in collapse_paths(inv.denied_read_paths)]
+    if kept_denied:
+        # Deny wins over any broader or nested read/write rule.
+        for existing in list(entries):
+            existing_path = Path(existing)
+            if any(
+                existing_path == parent or parent in existing_path.parents for parent in kept_denied
+            ):
+                entries.pop(existing, None)
+        for p in kept_denied:
+            entries[str(p)] = "none"
     parts = [f"{json.dumps(k)} = {json.dumps(v)}" for k, v in entries.items()]
     return "{ " + ", ".join(parts) + " }"
 

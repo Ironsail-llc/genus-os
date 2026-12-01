@@ -441,6 +441,7 @@ async def test_job_manager_routes_codex_review_job_and_fails_without_auth(
     assert inv.effort == "high"
     assert inv.mode == "review"
     assert "/etc/genus" in inv.denied_read_paths
+    assert "/etc/genus/gws" not in inv.denied_read_paths
     assert str(codex_home) in inv.denied_read_paths
     assert inv.writable_paths == ()
     assert passed_env["CODEX_HOME"] == str(codex_home)
@@ -520,6 +521,12 @@ def test_code_mode_filesystem_rules_and_argv(tmp_path):
     assert str(git_dir / "objects") in writable
     assert str(wt_admin) in writable
     assert "/etc/genus" in denied
+    # Descendants under an already-denied parent are collapsed so bwrap never
+    # attempts to mount inside an already-masked directory.
+    assert "/etc/genus/gws" not in denied
+    # Non-existent secret paths remain in the deny list (fail-closed).
+    assert str(tmp_path / "home" / ".aws") in denied
+    assert str(tmp_path / "workspace" / ".vault-key") in denied
 
     argv = build_codex_argv(
         CodexInvocation(
@@ -528,8 +535,10 @@ def test_code_mode_filesystem_rules_and_argv(tmp_path):
             binary="/opt/codex/bin/codex",
             model="gpt-6.2-astra",
             mode="code",
-            denied_read_paths=denied,
-            writable_paths=writable,
+            # Child path under an already-denied parent must be collapsed, and
+            # deny must still win over a writable path nested under a denied parent.
+            denied_read_paths=(*denied, "/etc/genus", "/etc/genus/gws"),
+            writable_paths=(*writable, "/etc/genus/gws"),
         ),
         schema_path=None,
         last_message_path=tmp_path / "last.json",
@@ -537,6 +546,7 @@ def test_code_mode_filesystem_rules_and_argv(tmp_path):
     fs_arg = next(a for a in argv if a.startswith("permissions.genus_job.filesystem="))
     assert f'"{worktree}" = "write"' in fs_arg
     assert '"/etc/genus" = "none"' in fs_arg
+    assert '"/etc/genus/gws"' not in fs_arg
     assert "permissions.genus_job.network.enabled=false" in argv
 
 
