@@ -1335,22 +1335,6 @@ def _edit(document: Any, section: dict[str, Any]) -> None:
         _delete(document, key)
     for key, items in (section.get("detach") or {}).items():
         _detach(document, key, items)
-    for key, items in (section.get("reorder") or {}).items():
-        _move_to_end(document, key, items)
-
-
-def _move_to_end(target: Any, dotted: str, items: list[Any]) -> None:
-    """Move the entries of the list at *dotted* that *items* name to its end,
-    in *items*' order. Internal to apply; never part of a declared patch."""
-    current = _list_at(target, dotted, create=False)
-    if not current:
-        return
-    for item in items:
-        identity = _identity(dotted, item)
-        for index, existing in enumerate(current):
-            if _identity(dotted, existing) == identity:
-                current.append(current.pop(index))
-                break
 
 
 def _after_edit(path: Path, section: dict[str, Any]) -> dict[str, Any] | None:
@@ -1605,10 +1589,8 @@ def _reapply_foreign(
                 continue
             if recorded.get("skipped"):
                 _backup_once(manifest, dist, root)
-            new = _added(_manifest_data(manifest) or {}, section)
             _patch_manifest(manifest, section)
             recorded.pop("skipped", None)
-            recorded["added"] = _merge_added(recorded, section, new)
             report.lines.append(f"patched  docs/agents/{agent_id}.yaml (kept {dist}'s patch)")
         except AssetError as exc:
             _refuse_foreign(report, dist, agent_id, str(exc))
@@ -1843,12 +1825,21 @@ def apply(
     workspace: Path | None = None,
     instance_dir: Path | None = None,
     eligible: set[str] | None = None,
+    installed: dict[str, Any] | None = None,
+    reconcile: bool = True,
 ) -> Report:
     """Write the declared workspace files. Idempotent; see the module docstring.
 
     *eligible* is the distributions whose patches may be written through this
     one (see :func:`_foreign_patches`); by default, every installed plugin the
-    operator has not disabled.
+    operator has not disabled. *installed* is the installed distributions by
+    name (discovered when omitted).
+
+    When this plugin's patch changes an agent another installed, enabled
+    plugin ships, that plugin re-renders the agent straight after
+    (:func:`_reconcile_owners`): its render plus every patch, in name order,
+    is the one order the agent settles on, whichever plugin was installed
+    last. *reconcile* False is that nested apply.
 
     All or nothing per plugin: on any failure every file this call touched is
     restored and the ledger is left as it was, then the :class:`AssetError`
@@ -1887,7 +1878,8 @@ def apply(
     }
     targets = {a.agent_id for a in assets.agents} | {p.agent for p in assets.patches}
     if eligible is None and any(_foreign_patches(ledger, a, dist) for a in targets):
-        eligible = _eligible_patchers()
+        eligible = _eligible_patchers(installed)
+    patched_agents: set[str] = set()
 
     journal: dict[Path, bytes | None] = {}
     token = _JOURNAL.set(journal)
@@ -1919,7 +1911,8 @@ def apply(
             recorded = _write_file(item, dist, root, before_files.get(item.dest), report)
             if recorded is not None:
                 entry["files"][item.dest] = recorded
-        for patch, previous_patch in _paired(assets.patches, before_patches):
+        paired = _paired(assets.patches, before_patches)
+        for patch, previous_patch in paired:
             target = workspace_path(
                 root,
                 f"docs/agents/{patch.agent}.yaml",
@@ -1927,7 +1920,6 @@ def apply(
                 label="patched manifest",
             )
             wrote = False
-            new: dict[str, list[Any]] = {}
             if not target.is_file():
                 # Recorded all the same: the plugin that ships the agent applies
                 # it the moment it renders the agent (see _foreign_patches).
@@ -1937,23 +1929,15 @@ def apply(
                 )
             else:
                 kept: list[str] = []
-                section = _in_name_order(
-                    _with_dropped(patch.install, previous_patch, target, kept),
-                    patch.install,
-                    [
-                        f
-                        for f in _foreign_patches(ledger, patch.agent, dist, eligible)
-                        if f[0] > dist
-                    ],
-                )
+                section = _with_dropped(patch.install, previous_patch, target, kept)
                 report.warnings.extend(f"patch for {patch.agent!r}: {w}" for w in kept)
                 if _patch_would_change(target, section):
                     if previous_patch is None or previous_patch.get("skipped"):
                         # First write to this agent (one it was waiting for counts).
                         _backup_once(target, dist, root)
-                    new = _added(_manifest_data(target) or {}, section)
                     _patch_manifest(target, section)
                     wrote = True
+                    patched_agents.add(patch.agent)
                     report.lines.append(f"patched  docs/agents/{patch.agent}.yaml")
             recorded = {
                 "agent": patch.agent,
@@ -1969,16 +1953,22 @@ def apply(
                 recorded["skipped"] = True
             if patch.install.get("append"):
                 recorded["appended"] = patch.install["append"]
-                recorded["added"] = _merge_added(previous_patch, patch.install, new)
             entry["patches"].append(recorded)
 
-        # What an upgrade stopped shipping is retired like a removal would.
-        patched = {x["agent"] for x in entry["patches"]}
+        # What an upgrade stopped shipping is retired like a removal would:
+        # every record no declared patch took over, less what the release
+        # still appends to that agent through another patch.
+        kept_records = {id(previous) for _, previous in paired if previous is not None}
         stale = {
             "agents": sorted(before_agents - set(entry["agents"])),
             "agent_files": before_agent_files,
             "files": {k: v for k, v in before_files.items() if k not in entry["files"]},
-            "patches": [p for a, ps in before_patches.items() if a not in patched for p in ps],
+            "patches": [
+                _without_claims(p, assets.patches)
+                for ps in before_patches.values()
+                for p in ps
+                if id(p) not in kept_records
+            ],
         }
         _undo(stale, dist, root, instance, report, retired)
 
@@ -1996,7 +1986,111 @@ def apply(
         raise AssetError(f"{type(exc).__name__}: {exc}") from exc
     finally:
         _JOURNAL.reset(token)
+    if reconcile and patched_agents:
+        _reconcile_owners(
+            patched_agents,
+            dist,
+            report,
+            eligible=eligible,
+            installed=installed,
+            workspace=workspace,
+            instance_dir=instance_dir,
+        )
     return report
+
+
+def _owner_of(instance: Path, agent_id: str) -> str | None:
+    """The plugin that ships *agent_id*, from ``.robothor/installed.yaml``."""
+    from robothor.templates.instance import InstanceConfig
+
+    try:
+        record = InstanceConfig.load(instance).installed_agents.get(agent_id)
+    except (ValueError, OSError, yaml.YAMLError):
+        return None
+    source = record.get("source") if isinstance(record, dict) else None
+    if isinstance(source, str) and source.startswith("plugin:"):
+        return canonical(source.split(":", 1)[1])
+    return None
+
+
+def _reconcile_owners(
+    agent_ids: set[str],
+    dist: str,
+    report: Report,
+    *,
+    eligible: set[str] | None,
+    installed: dict[str, Any] | None,
+    workspace: Path | None,
+    instance_dir: Path | None,
+) -> None:
+    """Re-apply each installed, enabled plugin that ships one of *agent_ids*,
+    so its re-render puts every patch on the agent in name order now rather
+    than at the next sync. Its outcome joins *report*; a failure is a
+    warning, since *dist*'s own files are already written."""
+    from robothor.plugins import lockfile
+
+    root = _workspace(workspace)
+    instance = _instance_dir(root, instance_dir)
+    owners = {o for a in agent_ids if (o := _owner_of(instance, a)) and o != dist}
+    if not owners:
+        return
+    found = lockfile.installed_distributions() if installed is None else installed
+    by_name = {canonical(name): d for name, d in found.items()}
+    allowed = eligible if eligible is not None else _eligible_patchers(found)
+    for owner in sorted(owners & allowed):
+        owner_dist = by_name.get(owner)
+        if owner_dist is None:
+            continue
+        try:
+            nested = apply(
+                declaration_from_distribution(owner_dist),
+                owner,
+                str(getattr(owner_dist, "version", "") or ""),
+                workspace=workspace,
+                instance_dir=instance_dir,
+                eligible=allowed,
+                installed=found,
+                reconcile=False,
+            )
+        except (AssetError, OSError) as exc:
+            report.warnings.append(
+                f"{owner} could not re-render its agent to put the patches in order: {exc}. "
+                "Run `genus plugin sync`."
+            )
+            continue
+        report.lines.extend(nested.lines)
+        report.warnings.extend(nested.warnings)
+        report.refused.extend(nested.refused)
+
+
+def _without_claims(recorded: dict[str, Any], patches: tuple[Any, ...]) -> dict[str, Any]:
+    """*recorded* (a patch an upgrade dropped) without the list items the new
+    release still appends to the same agent, so retiring it detaches only
+    what nothing in the release claims any more."""
+    claimed: dict[str, set[Any]] = {}
+    for patch in patches:
+        if patch.agent == recorded.get("agent"):
+            for key, items in (patch.install.get("append") or {}).items():
+                claimed.setdefault(key, set()).update(_identity(key, i) for i in items)
+    if not claimed:
+        return recorded
+
+    def unclaimed(section: Any) -> Any:
+        if not isinstance(section, dict):
+            return section
+        return {
+            key: [i for i in items if _identity(key, i) not in claimed.get(key, set())]
+            for key, items in section.items()
+            if isinstance(items, list)
+        }
+
+    trimmed = copy.deepcopy(recorded)
+    if isinstance(trimmed.get("appended"), dict):
+        trimmed["appended"] = unclaimed(trimmed["appended"])
+    remove = trimmed.get("remove")
+    if isinstance(remove, dict) and isinstance(remove.get("detach"), dict):
+        remove["detach"] = unclaimed(remove["detach"])
+    return trimmed
 
 
 def _with_dropped(
@@ -2072,65 +2166,6 @@ def _paired(
         mine = records.get(patch.agent) or []
         paired.append((patch, mine[index] if index < len(mine) else None))
     return paired
-
-
-def _added(document: dict[str, Any], section: dict[str, Any]) -> dict[str, list[Any]]:
-    """The items *section* appends that *document*'s lists do not have yet --
-    what it adds, as opposed to an item it updates where it already is."""
-    added: dict[str, list[Any]] = {}
-    for key, items in (section.get("append") or {}).items():
-        try:
-            current = _list_at(document, key, create=False) or []
-        except AssetError:
-            current = []
-        have = {_identity(key, item) for item in current}
-        new = [item for item in items if _identity(key, item) not in have]
-        if new:
-            added[key] = new
-    return added
-
-
-def _merge_added(
-    previous: Any, install: dict[str, Any], new: dict[str, list[Any]]
-) -> dict[str, list[Any]]:
-    """What a patch has added to its agent's lists: what it added before (that
-    it still appends) plus what it added now. A record from before this was
-    kept counts everything it appended as added."""
-    if isinstance(previous, dict) and isinstance(previous.get("added"), dict):
-        before = previous["added"]
-    elif isinstance(previous, dict) and isinstance(previous.get("appended"), dict):
-        before = previous["appended"]
-    else:
-        before = {}
-    merged: dict[str, list[Any]] = {}
-    for key, items in (install.get("append") or {}).items():
-        ids = {_identity(key, item) for item in [*(before.get(key) or []), *(new.get(key) or [])]}
-        kept = [item for item in items if _identity(key, item) in ids]
-        if kept:
-            merged[key] = kept
-    return merged
-
-
-def _in_name_order(
-    section: dict[str, Any], install: dict[str, Any], later: list[Foreign]
-) -> dict[str, Any]:
-    """*section*, then the items that plugins sorting after this one ADDED to
-    the same lists moved back to the end, in name order -- the order an
-    owner's re-render gives -- so installing a plugin last does not put its
-    items after theirs. An item a later plugin only updated in place (the
-    agent already had it) keeps its place, as it does in a re-render."""
-    order: dict[str, list[Any]] = {}
-    for key in install.get("append") or {}:
-        for _, raw, recorded in later:
-            source = recorded.get("added")
-            if not isinstance(source, dict):
-                source = raw.get("append") if isinstance(raw, dict) else None
-            items = (source or {}).get(key)
-            if isinstance(items, list):
-                order.setdefault(key, []).extend(items)
-    if not order:
-        return section
-    return {**section, "reorder": order}
 
 
 def _removal(recorded: dict[str, Any]) -> dict[str, Any]:
@@ -2369,13 +2404,16 @@ def _lists_manifest(dist: Any) -> bool:
 
 
 def _still_refused(root: Path, instance: Path, patcher: str, agent_id: str) -> bool:
-    """Whether *patcher*'s recorded patch onto *agent_id* is refused there now."""
+    """Whether *patcher*'s recorded patch onto *agent_id* is refused there now,
+    or is still not in effect."""
     target = root / "docs" / "agents" / f"{agent_id}.yaml"
     if not target.is_file():
         return False
     for recorded in _records_by_agent(read_ledger(instance).get(patcher)).get(agent_id, []):
         try:
-            _patch_would_change(target, _patch_section(recorded.get("install"), "recorded patch"))
+            section = _patch_section(recorded.get("install"), "recorded patch")
+            if _patch_would_change(target, section):
+                return True  # still not in effect: the refused write is outstanding
         except AssetError:
             return True
     return False
@@ -2436,20 +2474,62 @@ def missing_patches(
                 )
                 if not target.is_file():
                     continue
-                section = _in_name_order(
-                    _with_dropped(patch.install, previous, target),
-                    patch.install,
-                    [
-                        f
-                        for f in _foreign_patches(ledger, patch.agent, name, eligible)
-                        if f[0] > name
-                    ],
-                )
+                section = _with_dropped(patch.install, previous, target)
                 if _patch_would_change(target, section):
                     missing.append(MissingPatch(name, patch.agent))
             except (TemplateSecurityError, AssetError):
                 missing.append(MissingPatch(name, patch.agent))
+    for item in _out_of_order(root, instance, ledger, found, eligible):
+        if item not in missing:
+            missing.append(item)
     return missing
+
+
+def _out_of_order(
+    root: Path,
+    instance: Path,
+    ledger: dict[str, Any],
+    found: dict[str, Any],
+    eligible: set[str],
+) -> list[MissingPatch]:
+    """Patches whose lists on a plugin-shipped agent are not in the order
+    the owner's re-render gives (its render, then every patch in name
+    order) -- what a sync would rewrite. An agent the operator edited is
+    left out: sync keeps it as it is."""
+    by_name = {canonical(n): d for n, d in found.items()}
+    out: list[MissingPatch] = []
+    for owner, entry in sorted(ledger.items()):
+        if owner not in eligible or owner not in by_name or not isinstance(entry, dict):
+            continue
+        declared = declaration_from_distribution(by_name[owner])
+        for agent in declared.agents:
+            foreign = _foreign_patches(ledger, agent.agent_id, owner, eligible)
+            target = root / "docs" / "agents" / f"{agent.agent_id}.yaml"
+            current = _manifest_data(target) if target.is_file() else None
+            if not foreign or current is None:
+                continue
+            files = entry.get("agent_files")
+            written = files.get(agent.agent_id) if isinstance(files, dict) else None
+            patched = _patched_keys(ledger, agent.agent_id, declared.patches)
+            if isinstance(written, dict) and _manifest_edited(
+                target, written.get("manifest"), patched
+            ):
+                continue
+            version = str(getattr(by_name[owner], "version", "") or "")
+            expected = _with_foreign_patches(
+                _render(agent, owner, version, root, instance).manifest, foreign
+            )
+            for dist, raw, _ in foreign:
+                for key in (raw.get("append") if isinstance(raw, dict) else None) or {}:
+                    try:
+                        differs = _list_at(current, key, create=False) != _list_at(
+                            expected, key, create=False
+                        )
+                    except AssetError:
+                        differs = True
+                    if differs and MissingPatch(dist, agent.agent_id) not in out:
+                        out.append(MissingPatch(dist, agent.agent_id))
+    return out
 
 
 @dataclass
@@ -2528,6 +2608,7 @@ def sync_installed(
                 workspace=workspace,
                 instance_dir=instance_dir,
                 eligible=eligible,
+                installed=found,
             )
         except (AssetError, OSError) as exc:
             results.append(

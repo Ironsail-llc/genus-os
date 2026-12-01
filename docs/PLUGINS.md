@@ -908,10 +908,12 @@ remove:                 # optional: without a detach, remove takes back what ins
   are applied again, in distribution-name order. The agent on disk is always
   the owner's render plus those patches, whichever plugins a sync touched and
   in whatever order; an agent that already matches is not rewritten, and an
-  agent no other plugin patches is written exactly as rendered. Installing a
-  patching plugin later keeps the same order: items that plugins sorting after
-  it added stay after its own, and an item the agent already had keeps its place. Only plugins that are installed and not
-  disabled are applied this way; a disabled or removed plugin's patch is not
+  agent no other plugin patches is written exactly as rendered. When a
+  patching plugin writes to such an agent (installed later, or upgraded), the
+  plugin that ships the agent re-renders it straight after, so the agent
+  settles on that one order. On an agent no plugin ships, items are added at
+  the end in the order the plugins were installed. Only plugins that are
+  installed and not disabled are applied this way; a disabled or removed plugin's patch is not
   carried over a re-render, and `genus plugin enable` plus a sync puts it back.
 * **A waiting patch.** A patch whose agent is not installed yet is recorded and
   takes effect when the agent arrives, whichever plugin writes it first; the
@@ -922,7 +924,8 @@ remove:                 # optional: without a detach, remove takes back what ins
   have) fails `genus plugin sync --strict` whichever plugin a sync reaches first.
 * **Checking.** `genus plugin sync --check` writes nothing and exits `1`,
   naming the agent and the plugin, when an installed, enabled plugin's patch is
-  not in effect or its list items are out of name order — read from the
+  not in effect, or its list items on a plugin-shipped agent are not in the
+  order the re-render gives — read from the
   installed plugins, so one installed but not yet synced counts; `genus plugin
   sync` puts it back. It exits `2` when an installed plugin's manifest cannot be
   read.
