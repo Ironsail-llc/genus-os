@@ -166,6 +166,7 @@ class TestTheWholeQuestion:
 
     def test_an_ambiguous_actor_still_warns(self, monkeypatch, caplog):
         """More than one person is a real enrolment fault an operator must fix."""
+
         def ambiguous(*_args, **_kwargs):
             raise PermissionError("link_account_identity_before_enrollment")
 
