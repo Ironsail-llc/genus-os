@@ -1826,6 +1826,7 @@ def apply(
     instance_dir: Path | None = None,
     eligible: set[str] | None = None,
     installed: dict[str, Any] | None = None,
+    later: set[str] | None = None,
 ) -> Report:
     """Write the declared workspace files. Idempotent; see the module docstring.
 
@@ -1838,7 +1839,8 @@ def apply(
     plugin ships, that agent is re-rendered straight after
     (:func:`_reconcile_owners`): its render plus every patch, in name order,
     is the one order the agent settles on, whichever plugin was installed
-    last.
+    last. An owner in *later* is skipped: the caller (``sync``) applies it
+    after this plugin, and that re-renders the agent anyway.
 
     All or nothing per plugin: on any failure every file this call touched is
     restored and the ledger is left as it was, then the :class:`AssetError`
@@ -1987,6 +1989,7 @@ def apply(
             patched_agents,
             dist,
             report,
+            later=later or set(),
             eligible=eligible,
             installed=installed,
             workspace=workspace,
@@ -2028,6 +2031,7 @@ def _reconcile_owners(
     dist: str,
     report: Report,
     *,
+    later: set[str],
     eligible: set[str] | None,
     installed: dict[str, Any] | None,
     workspace: Path | None,
@@ -2045,7 +2049,7 @@ def _reconcile_owners(
     owned = {
         (owner, agent_id)
         for agent_id in agent_ids
-        if (owner := _owner_of(instance, agent_id)) and owner != dist
+        if (owner := _owner_of(instance, agent_id)) and owner != dist and owner not in later
     }
     if not owned:
         return
@@ -2120,49 +2124,131 @@ def _rerender_owned(
 
 
 def _without_claims(recorded: dict[str, Any], patches: tuple[Any, ...]) -> dict[str, Any]:
-    """*recorded* (a patch an upgrade dropped) without what the new release
-    still claims on the same agent -- the list items it appends, and the keys
-    its patches set or edit -- so retiring it takes back only what nothing in
-    the release claims any more."""
-    claimed: dict[str, set[Any]] = {}
-    managed: set[str] = set()
+    """*recorded* (a patch an upgrade dropped), its removal cut down so that
+    retiring it never takes, replaces or re-adds anything the new release
+    still claims on the same agent -- by the same overlap rule plan() uses
+    between plugins. Each part of the removal is checked against every
+    surviving claim (a ``set`` leaf, an appended or detached item, a deleted
+    key):
+
+    * a list item it detaches or appends, and a ``set`` leaf, go when they
+      overlap a claim; nested ``set`` mappings are filtered leaf by leaf;
+    * a whole-key ``delete`` that overlaps a claim is narrowed to this
+      patch's own ``set`` leaves under that key that nothing claims (a list
+      another patch appends to is never deleted);
+    * a ``set`` that would replace a claimed list becomes a detach of the
+      items this patch's own ``set`` added to it, less any that are claimed.
+
+    What cannot be undone without touching a claim is left in place: the
+    agent keeps a little of the retired patch rather than lose the
+    survivor's (or gain tools).
+    """
+    claims: set[str] = set()
     for patch in patches:
         if patch.agent == recorded.get("agent"):
-            managed |= {k for k in patch_keys(patch.install) if "[" not in k}
-            for key, items in (patch.install.get("append") or {}).items():
-                claimed.setdefault(key, set()).update(_identity(key, i) for i in items)
-    if not claimed and not managed:
+            claims |= patch_keys(patch.install)
+    if not claims:
         return recorded
 
-    def unclaimed(section: Any) -> Any:
+    def free(claim: str) -> bool:
+        return not any(_overlaps(claim, c) for c in claims)
+
+    def item_free(key: str, item: Any) -> bool:
+        return free(_claim(key, item) if _identity(key, item) is not None else key)
+
+    def items(section: Any) -> dict[str, list[Any]]:
         if not isinstance(section, dict):
-            return section
-        return {
-            key: [i for i in items if _identity(key, i) not in claimed.get(key, set())]
-            for key, items in section.items()
-            if isinstance(items, list)
-        }
+            return {}
+        out: dict[str, list[Any]] = {}
+        for key, listed in section.items():
+            kept = [i for i in listed if item_free(key, i)] if isinstance(listed, list) else []
+            if kept:
+                out[key] = kept
+        return out
+
+    raw_install = recorded.get("install")
+    install: dict[str, Any] = raw_install if isinstance(raw_install, dict) else {}
+    raw_set = install.get("set")
+    installed_set: dict[str, Any] = raw_set if isinstance(raw_set, dict) else {}
+    own_leaves = patch_keys({"set": installed_set})
+    extra_detach: dict[str, list[Any]] = {}
+
+    def leaves(mapping: dict[str, Any], prefix: str) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in mapping.items():
+            dotted = f"{prefix}{key}"
+            if isinstance(value, dict) and value:
+                sub = leaves(value, dotted + ".")
+                if sub:
+                    out[key] = sub
+            elif free(dotted):
+                out[key] = value
+            elif isinstance(value, list):
+                # Restoring a list another patch still edits: take out only
+                # what this patch's own `set` added to it.
+                ours = _at(installed_set, dotted)
+                if isinstance(ours, list):
+                    restored = {_identity(dotted, i) for i in value}
+                    added = [
+                        i
+                        for i in ours
+                        if _identity(dotted, i) is not None
+                        and _identity(dotted, i) not in restored
+                        and item_free(dotted, i)
+                    ]
+                    if added:
+                        extra_detach.setdefault(dotted, []).extend(added)
+        return out
+
+    def narrowed(keys: list[Any]) -> list[str]:
+        out: list[str] = []
+        for key in (str(k) for k in keys):
+            if free(key):
+                candidates = [key]
+            else:
+                candidates = sorted(
+                    leaf
+                    for leaf in own_leaves
+                    if (leaf == key or leaf.startswith(key + ".")) and free(leaf)
+                )
+            out.extend(c for c in candidates if c not in out)
+        return out
 
     trimmed = copy.deepcopy(recorded)
-    if isinstance(trimmed.get("appended"), dict):
-        trimmed["appended"] = unclaimed(trimmed["appended"])
-    remove = trimmed.get("remove")
-    if isinstance(remove, dict):
-        if isinstance(remove.get("detach"), dict):
-            remove["detach"] = unclaimed(remove["detach"])
-        # A key a surviving patch sets or edits is that patch's now: the
-        # retired one's `remove:` must not delete or overwrite it.
-        if isinstance(remove.get("delete"), list):
-            remove["delete"] = [
-                k for k in remove["delete"] if not any(_overlaps(k, m) for m in managed)
+    trimmed["appended"] = items(trimmed.get("appended"))
+    raw_remove = trimmed.get("remove")
+    remove: dict[str, Any] = raw_remove if isinstance(raw_remove, dict) else {}
+    trimmed["remove"] = remove
+    had_detach = bool(remove.get("detach"))
+    remove["detach"] = items(remove.get("detach"))
+    remove["append"] = items(remove.get("append"))
+    remove["delete"] = narrowed(remove.get("delete") or [])
+    remove["set"] = leaves(remove.get("set") or {}, "")
+    if extra_detach:
+        # An explicit detach replaces the one derived from `appended`, so
+        # carry that one over before adding to it.
+        merged = remove["detach"] if had_detach else dict(trimmed["appended"])
+        for key, listed in extra_detach.items():
+            ids = {_identity(key, i) for i in merged.get(key, [])}
+            merged[key] = [
+                *merged.get(key, []),
+                *(i for i in listed if _identity(key, i) not in ids),
             ]
-        if isinstance(remove.get("set"), dict):
-            remove["set"] = {
-                k: v
-                for k, v in remove["set"].items()
-                if not any(_overlaps(str(k), m) for m in managed)
-            }
+        remove["detach"] = merged
+    for part in ("detach", "append", "delete", "set"):
+        if not remove[part]:
+            del remove[part]
     return trimmed
+
+
+def _at(mapping: Any, dotted: str) -> Any:
+    """The value at *dotted* in nested *mapping*, or None."""
+    node = mapping
+    for part in dotted.split("."):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(part)
+    return node
 
 
 def _with_dropped(
@@ -2230,7 +2316,8 @@ def _paired(
     """Each declared patch with its own record from the last apply, so two
     patches on one agent never read each other's: the record for the same
     agent and patch file, or -- for a ledger written before the file was
-    recorded -- the next unclaimed such record, in declaration order. A
+    recorded -- the unclaimed such record whose recorded ``install`` is the
+    patch's, else the next one in declaration order. A
     record left unpaired belongs to a patch the release no longer ships."""
     used: set[int] = set()
     paired: list[tuple[Any, dict[str, Any] | None]] = []
@@ -2238,7 +2325,10 @@ def _paired(
         mine = [r for r in records.get(patch.agent) or [] if id(r) not in used]
         match = next((r for r in mine if r.get("file") == patch.src), None)
         if match is None:
-            match = next((r for r in mine if "file" not in r), None)
+            legacy = [r for r in mine if "file" not in r]
+            match = next((r for r in legacy if r.get("install") == patch.install), None)
+            if match is None:
+                match = next(iter(legacy), None)
         if match is not None:
             used.add(id(match))
         paired.append((patch, match))
@@ -2698,7 +2788,8 @@ def sync_installed(
         canonical(name) for name, dist in found.items() if lockfile.refusal_for(dist, lock) is None
     }
     refusals: list[tuple[str, str, str]] = []
-    for name, dist in sorted(found.items()):
+    order = [canonical(n) for n in sorted(found)]
+    for position, (name, dist) in enumerate(sorted(found.items())):
         try:
             declared = declaration_from_distribution(dist)
         except AssetError as exc:
@@ -2718,6 +2809,7 @@ def sync_installed(
                 instance_dir=instance_dir,
                 eligible=eligible,
                 installed=found,
+                later=set(order[position + 1 :]) & eligible,
             )
         except (AssetError, OSError) as exc:
             results.append(
