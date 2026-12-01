@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import subprocess
+import time
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine.tools.constants import PROTECTED_BRANCHES
@@ -192,32 +194,57 @@ def _git(cmd: list[str], timeout: float, cwd: str | None) -> subprocess.Complete
     return subprocess.run(["git", *cmd], capture_output=True, text=True, timeout=timeout, cwd=cwd)
 
 
-def _remote_heads(repo_path: str | None, branch: str) -> list[str] | Exception:
+#: A URL's userinfo (``user:password@`` or a bare ``token@``): a push URL can
+#: carry a credential, and git echoes URLs in its errors.
+_URL_USERINFO = re.compile(r"(?<=://)[^/@\s]+(?=@)")
+
+
+def _scrub(text: str) -> str:
+    """Git output fit for a tool error: URL credentials and secret shapes removed."""
+    from robothor.secrets.redaction import redact
+
+    return redact(_URL_USERINFO.sub("***", text))
+
+
+def _remote_heads(repo_path: str | None, branch: str) -> list[str] | str:
     """The head of ``branch`` at each of origin's push URLs ("" where it is absent).
 
     ``git push origin`` writes to origin's push URLs, which may differ from
-    its fetch URL (a fork), so each one is read. Any git failure is returned,
-    not raised: it leaves the push's outcome unknown.
+    its fetch URL (a fork), so each one is read, all within one
+    VERIFY_REMOTE_TIMEOUT_S budget. A failure is returned as a message with
+    no URL credentials in it: it leaves the push's outcome unknown.
     """
     try:
         urls_proc = _git(
             ["remote", "get-url", "--push", "--all", "origin"], GIT_STEP_TIMEOUT_S, repo_path
         )
-        if urls_proc.returncode != 0:
-            return RuntimeError(f"git remote get-url: {urls_proc.stderr.strip()}")
-        urls = [u for u in urls_proc.stdout.split() if u]
-        if not urls:
-            return RuntimeError("origin has no push URL")
-        per_url = max(GIT_STEP_TIMEOUT_S, VERIFY_REMOTE_TIMEOUT_S // len(urls))
-        heads: list[str] = []
-        for url in urls:
-            proc = _git(["ls-remote", url, f"refs/heads/{branch}"], per_url, repo_path)
-            if proc.returncode != 0:
-                return RuntimeError(f"git ls-remote: {proc.stderr.strip()}")
-            out = proc.stdout.strip()
-            heads.append(out.split()[0] if out else "")
+    except subprocess.TimeoutExpired:
+        return f"git remote get-url timed out after {GIT_STEP_TIMEOUT_S}s"
     except Exception as e:
-        return e
+        return _scrub(f"git remote get-url: {type(e).__name__}: {e}")
+    if urls_proc.returncode != 0:
+        return _scrub(f"git remote get-url: {urls_proc.stderr.strip()}")
+    # One URL per line: a local path may contain spaces.
+    urls = [u.strip() for u in urls_proc.stdout.splitlines() if u.strip()]
+    if not urls:
+        return "origin has no push URL"
+    budget_ends = time.monotonic() + VERIFY_REMOTE_TIMEOUT_S
+    heads: list[str] = []
+    for url in urls:
+        left = budget_ends - time.monotonic()
+        if left <= 0:
+            return f"reading the branch back took over {VERIFY_REMOTE_TIMEOUT_S}s"
+        try:
+            proc = _git(["ls-remote", url, f"refs/heads/{branch}"], left, repo_path)
+        except subprocess.TimeoutExpired:
+            # The exception's text holds the command, URL and all: never echo it.
+            return f"git ls-remote timed out after {left:.0f}s"
+        except Exception as e:
+            return _scrub(f"git ls-remote: {type(e).__name__}")
+        if proc.returncode != 0:
+            return _scrub(f"git ls-remote: {proc.stderr.strip()}")
+        out = proc.stdout.strip()
+        heads.append(out.split()[0] if out else "")
     return heads
 
 
@@ -242,39 +269,48 @@ async def _git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             }
 
     def _run() -> dict[str, Any]:
-        # Check current branch — reject push on protected branches
+        # The branch HEAD is on; a detached HEAD has none and is refused (an
+        # explicit refspec would otherwise create a remote branch named HEAD).
         try:
-            branch_proc = _git(["rev-parse", "--abbrev-ref", "HEAD"], GIT_STEP_TIMEOUT_S, repo_path)
-            current_branch = branch_proc.stdout.strip()
-            if current_branch in PROTECTED_BRANCHES:
-                return {"error": f"Cannot push to protected branch: {current_branch}"}
+            ref_proc = _git(["symbolic-ref", "-q", "HEAD"], GIT_STEP_TIMEOUT_S, repo_path)
         except Exception as e:
             return {"error": f"Failed to determine current branch: {e}"}
+        ref = ref_proc.stdout.strip()
+        if ref_proc.returncode != 0 or not ref.startswith("refs/heads/"):
+            return {"error": "Not pushed: HEAD is detached; check out a branch first"}
+        current_branch = ref.removeprefix("refs/heads/")
+        if current_branch in PROTECTED_BRANCHES:
+            return {"error": f"Cannot push to protected branch: {current_branch}"}
 
-        # Capture the commit before sending it and push that commit, so a commit
-        # made in this checkout meanwhile is neither sent nor checked by mistake.
+        # Resolve the commit from that exact ref, once, and push the commit: a
+        # commit or branch switch in this checkout meanwhile changes neither
+        # what is sent nor what is checked.
         try:
-            head_proc = _git(["rev-parse", "HEAD"], GIT_STEP_TIMEOUT_S, repo_path)
+            head_proc = _git(
+                ["rev-parse", "--verify", f"{ref}^{{commit}}"], GIT_STEP_TIMEOUT_S, repo_path
+            )
             sha = head_proc.stdout.strip()
             if head_proc.returncode != 0 or not sha:
-                return {"error": f"Not pushed: cannot read HEAD: {head_proc.stderr.strip()}"}
+                return {"error": f"Not pushed: cannot read {ref}: {head_proc.stderr.strip()}"}
         except Exception as e:
-            return {"error": f"Not pushed: cannot read HEAD: {e}"}
+            return {"error": f"Not pushed: cannot read {ref}: {e}"}
 
         try:
             proc = _git(
                 ["push", "origin", f"{sha}:refs/heads/{current_branch}"], push_timeout, repo_path
             )
             if proc.returncode != 0:
-                return {"error": f"git push failed: {proc.stderr.strip()}"}
+                return {"error": _scrub(f"git push failed: {proc.stderr.strip()}")}
+        except subprocess.TimeoutExpired:
+            return {"error": f"git push failed: timed out after {push_timeout:.0f}s"}
         except Exception as e:
-            return {"error": f"git push failed: {e}"}
+            return {"error": _scrub(f"git push failed: {e}")}
 
         # A zero exit code is not proof the push landed: read the branch back
         # from where it was pushed. (A replayed result never reaches this
         # handler; the effect layer never replays git_push, see effects.)
         heads = _remote_heads(repo_path, current_branch)
-        if isinstance(heads, Exception):
+        if isinstance(heads, str):
             return {
                 "pushed": False,
                 "verified": False,

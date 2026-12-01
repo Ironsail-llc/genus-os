@@ -556,7 +556,7 @@ class TestGitPushExecutor:
         assert "tool_timeout_seconds" in result["error"]
 
     def test_push_rejects_main(self):
-        branch_result = MagicMock(stdout="main\n", returncode=0)
+        branch_result = MagicMock(stdout="refs/heads/main\n", returncode=0)
 
         with patch("robothor.engine.tools.handlers.git.subprocess.run", return_value=branch_result):
             from robothor.engine.tools import _handle_sync_tool
@@ -566,7 +566,7 @@ class TestGitPushExecutor:
             assert "protected" in result["error"]
 
     def test_push_rejects_master(self):
-        branch_result = MagicMock(stdout="master\n", returncode=0)
+        branch_result = MagicMock(stdout="refs/heads/master\n", returncode=0)
 
         with patch("robothor.engine.tools.handlers.git.subprocess.run", return_value=branch_result):
             from robothor.engine.tools import _handle_sync_tool
