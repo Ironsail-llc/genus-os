@@ -691,6 +691,9 @@ tools_allowed:
 delivery:
   mode: none
   channel: main
+heartbeat:
+  heartbeat_tools_allowed:
+    - list_tasks
 """
 
 
@@ -874,6 +877,143 @@ install:
   delete: [delivery]
 """),
         lambda d: "delivery" not in d,
+    ),
+]
+
+
+_HB = "heartbeat_tools_allowed"
+_RETIREMENT_TABLE += [
+    (
+        "delete-child-vs-set-parent-scalar",
+        _y("""
+install:
+  set:
+    delivery: {channel: ops}
+remove:
+  delete: [delivery.channel]
+"""),
+        _y("""
+install:
+  set:
+    delivery: none
+"""),
+        lambda d: d.get("delivery") == "none",
+    ),
+    (
+        "delete-list-vs-set-whole-list",
+        _y("""
+install:
+  set:
+    tools_allowed: [list_tasks, create_note, log_contact]
+remove:
+  delete: [tools_allowed]
+"""),
+        _y("""
+install:
+  set:
+    tools_allowed: [list_tasks, card_lookup]
+"""),
+        lambda d: d.get("tools_allowed") == ["list_tasks", "card_lookup"],
+    ),
+    (
+        "explicit-detach-vs-append-same-item",
+        _y("""
+install:
+  append:
+    tools_allowed: [card_lookup]
+remove:
+  detach:
+    tools_allowed: [card_lookup]
+"""),
+        _y("""
+install:
+  append:
+    tools_allowed: [card_lookup]
+"""),
+        lambda d: "card_lookup" in d.get("tools_allowed"),
+    ),
+    (
+        "append-item-vs-set-whole-list",  # R's removal would widen S's list
+        _y("""
+install:
+  detach:
+    tools_allowed: [create_note]
+remove:
+  append:
+    tools_allowed: [create_note, log_contact]
+"""),
+        _y("""
+install:
+  set:
+    tools_allowed: [list_tasks]
+"""),
+        lambda d: d.get("tools_allowed") == ["list_tasks"],
+    ),
+    (
+        "set-scalar-over-mapping-vs-set-child",
+        _y("""
+install:
+  set:
+    delivery: {mode: announce}
+remove:
+  set:
+    delivery: none
+"""),
+        _y("""
+install:
+  set:
+    delivery: {mode: announce}
+"""),
+        lambda d: (d.get("delivery") or {}).get("mode") == "announce",
+    ),
+    (
+        "set-nested-list-vs-append-nested-item",
+        _y(f"""
+install:
+  set:
+    heartbeat: {{{_HB}: [list_tasks, log_contact]}}
+remove:
+  set:
+    heartbeat: {{{_HB}: [list_tasks]}}
+"""),
+        _y(f"""
+install:
+  append:
+    heartbeat.{_HB}: [card_lookup]
+"""),
+        lambda d: d["heartbeat"][_HB] == ["list_tasks", "card_lookup"],
+    ),
+    (
+        "delete-nested-list-vs-append-nested-item",
+        _y(f"""
+install:
+  append:
+    heartbeat.{_HB}: [log_contact]
+remove:
+  delete: [heartbeat.{_HB}]
+"""),
+        _y(f"""
+install:
+  append:
+    heartbeat.{_HB}: [card_lookup]
+"""),
+        lambda d: "card_lookup" in (d.get("heartbeat") or {}).get(_HB, []),
+    ),
+    (
+        "delete-parent-vs-append-nested-item",
+        _y("""
+install:
+  set:
+    heartbeat: {interval: 30}
+remove:
+  delete: [heartbeat]
+"""),
+        _y(f"""
+install:
+  append:
+    heartbeat.{_HB}: [card_lookup]
+"""),
+        lambda d: d["heartbeat"] == {_HB: ["list_tasks", "card_lookup"]},
     ),
 ]
 
