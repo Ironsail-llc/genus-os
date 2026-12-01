@@ -243,6 +243,9 @@ class ToolContext:
     # The run's trace id, "" outside a traced run. Carried so a call made on
     # the caller's behalf (``tool_call``) names the same trace on its log line.
     trace_id: str = ""
+    # The run's trigger type (e.g. "webchat", "telegram", "cron", "workflow"),
+    # "" outside a run. Used by handlers that enforce interactive-only policies.
+    trigger_type: str = ""
 
 
 def get_db() -> Any:
@@ -745,6 +748,7 @@ async def _execute_tool(
     identity: IdentityContext | None = None,
     capability_tier: str = "",
     trace_id: str = "",
+    trigger_type: str = "",
 ) -> dict[str, Any]:
     """Route tool call to the correct handler.
 
@@ -772,6 +776,7 @@ async def _execute_tool(
         # An explicit tier is a caller's (tool_call's call_kwargs); else the run's.
         capability_tier=capability_tier or current_run_tier(),
         trace_id=trace_id,
+        trigger_type=trigger_type,
     )
     # ── A `tenant` argument: may this call act in that tenant? ──
     # Decided against the run's OWN context, before anything is reserved or

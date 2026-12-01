@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 from datetime import UTC, datetime, timedelta
@@ -1400,4 +1401,507 @@ async def _github_resolve_threads(args: dict[str, Any], ctx: ToolContext) -> dic
         "thread_ids": to_resolve,
         "already_resolved": already,
         "review_ids": sorted(review_ids),
+    }
+
+
+# ── Code search and file read (read-only, safety-guarded) ─────────────
+
+_CODE_SEARCH_DEFAULT_PER_PAGE = 10
+_CODE_SEARCH_MAX_PER_PAGE = 20
+_CODE_SEARCH_MAX_SCOPED_REPOS = 10
+_CODE_SEARCH_MAX_FRAGMENTS_PER_ITEM = 3
+_CODE_SEARCH_MAX_FRAGMENT_CHARS = 500
+_CODE_SEARCH_OUTPUT_BUDGET_CHARS = 16_000
+
+_CODE_READ_MAX_FILE_BYTES = 512 * 1024
+_CODE_READ_MAX_LINES = 250
+_CODE_READ_MAX_OUTPUT_BYTES = 32 * 1024
+_CODE_READ_MAX_DIR_ENTRIES = 100
+
+#: Reject repo:/org:/user: qualifiers inside the search query when scoping is active.
+_SEARCH_SCOPE_QUALIFIER_RE = re.compile(r"(?:^|\s)-?(?:repo|org|user):", re.IGNORECASE)
+
+
+def _check_interactive_code_gate(tool_name: str, ctx: ToolContext) -> dict[str, Any] | None:
+    """Enforce ROBOTHOR_GITHUB_CODE_INTERACTIVE_ONLY before any GitHub API call."""
+    from robothor.settings import get_settings
+
+    if not get_settings().integrations.github_code_interactive_only:
+        return None
+
+    from robothor.engine.chat_backstop import HUMAN_AUTHORED_TRIGGERS
+    from robothor.engine.refusal import refusal
+
+    interactive = {t.value for t in HUMAN_AUTHORED_TRIGGERS}
+    trigger = str(getattr(ctx, "trigger_type", "") or "").strip().lower()
+    if trigger in interactive:
+        return None
+    return refusal(
+        f"{tool_name} requires an interactive trigger (got {trigger or 'unknown'})",
+        gate="policy",
+        name="github_code_interactive_only",
+        unlock=(
+            "Run from an interactive surface (webchat, telegram, slack, channel, ide, or manual) "
+            "or disable ROBOTHOR_GITHUB_CODE_INTERACTIVE_ONLY"
+        ),
+    )
+
+
+def _allowed_code_repos() -> tuple[list[str], frozenset[str]] | None:
+    """Parse ROBOTHOR_GITHUB_ALLOWED_REPOS.
+
+    Returns ``None`` when unset/blank (no allowlist restriction). When non-empty,
+    returns ``(ordered_repos, lowered_set)``; a malformed value with no valid
+    entries returns ``([], frozenset())`` so callers fail closed.
+    """
+    from robothor.settings import get_settings
+
+    raw = (get_settings().integrations.github_allowed_repos or "").strip()
+    if not raw:
+        return None
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        entry = part.strip()
+        if not entry or not _valid_repo(entry):
+            continue
+        low = entry.lower()
+        if low not in seen:
+            seen.add(low)
+            ordered.append(entry)
+    return ordered, frozenset(seen)
+
+
+def _check_allowed_repo(
+    repo: str, allowed: tuple[list[str], frozenset[str]] | None
+) -> dict[str, Any] | None:
+    """Return a structured refusal if ``repo`` is outside the active allowlist."""
+    if allowed is None:
+        return None
+    from robothor.engine.refusal import refusal
+
+    _, allowed_lower = allowed
+    if not allowed_lower:
+        return refusal(
+            "ROBOTHOR_GITHUB_ALLOWED_REPOS is set but contains no valid owner/repo entries",
+            gate="allowlist",
+            name="github_allowed_repos",
+            unlock="Configure ROBOTHOR_GITHUB_ALLOWED_REPOS with valid owner/repo entries",
+        )
+    if repo.lower() not in allowed_lower:
+        return refusal(
+            f"Repository {repo} is not in ROBOTHOR_GITHUB_ALLOWED_REPOS",
+            gate="allowlist",
+            name="github_allowed_repos",
+            unlock=f"Add {repo} to ROBOTHOR_GITHUB_ALLOWED_REPOS",
+        )
+    return None
+
+
+def _validate_repo_path(raw: Any) -> str | dict[str, Any]:
+    """Validate a repository-relative path before secret checks or API calls."""
+    if not isinstance(raw, str) or not raw.strip():
+        return {"error": "path is required and must be a non-empty repository-relative path"}
+    if "\x00" in raw or "\\" in raw:
+        return {"error": "path must not contain NUL bytes or backslashes"}
+    if raw.startswith("/"):
+        return {"error": "path must be repository-relative (no leading '/')"}
+    cleaned = raw.rstrip("/")
+    if not cleaned:
+        return {"error": "path is required and must be a non-empty repository-relative path"}
+    segments = cleaned.split("/")
+    if any(seg in ("..", "") for seg in segments):
+        return {"error": "path must not contain '..' or empty segments"}
+    return cleaned
+
+
+def _parse_int_arg(raw: Any, name: str, *, default: int, minimum: int = 1) -> int | dict[str, Any]:
+    """Parse an integer argument, rejecting booleans and values below ``minimum``."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return {"error": f"{name} must be an integer >= {minimum}"}
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return {"error": f"{name} must be an integer >= {minimum}"}
+    if val < minimum:
+        return {"error": f"{name} must be an integer >= {minimum}"}
+    return val
+
+
+def _format_qualifier(key: str, value: str) -> str | dict[str, Any]:
+    """Format a safe GitHub search qualifier value."""
+    if any(ch in value for ch in ("\x00", "\n", "\r", '"')):
+        return {"error": f"{key} filter contains invalid characters"}
+    if any(ch.isspace() for ch in value):
+        return f'{key}:"{value}"'
+    return f"{key}:{value}"
+
+
+def _extract_search_items(
+    raw_items: list[dict[str, Any]],
+    *,
+    requested_repo: str,
+    allowed_lower: frozenset[str] | None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Filter search items against allowlist and secret paths, bounding fragment size."""
+    from robothor.engine.secret_paths import is_secret_path
+
+    items: list[dict[str, Any]] = []
+    remaining_budget = _CODE_SEARCH_OUTPUT_BUDGET_CHARS
+    capped = False
+
+    for item in raw_items:
+        item_repo = str((item.get("repository") or {}).get("full_name") or "")
+        item_path = str(item.get("path") or "")
+        if allowed_lower is not None and item_repo.lower() not in allowed_lower:
+            continue
+        if requested_repo and item_repo and item_repo.lower() != requested_repo.lower():
+            continue
+        if not item_path or is_secret_path(item_path):
+            continue
+
+        fragments: list[str] = []
+        raw_matches = item.get("text_matches") or []
+        if len(raw_matches) > _CODE_SEARCH_MAX_FRAGMENTS_PER_ITEM:
+            capped = True
+        for match in raw_matches[:_CODE_SEARCH_MAX_FRAGMENTS_PER_ITEM]:
+            frag = str((match or {}).get("fragment") or "")
+            if not frag:
+                continue
+            if len(frag) > _CODE_SEARCH_MAX_FRAGMENT_CHARS:
+                frag = frag[:_CODE_SEARCH_MAX_FRAGMENT_CHARS]
+                capped = True
+            if remaining_budget <= 0:
+                capped = True
+                break
+            if len(frag) > remaining_budget:
+                frag = frag[:remaining_budget]
+                remaining_budget = 0
+                capped = True
+            else:
+                remaining_budget -= len(frag)
+            fragments.append(frag)
+
+        items.append(
+            {
+                "repo": item_repo,
+                "path": item_path,
+                "sha": str(item.get("sha") or ""),
+                "html_url": str(item.get("html_url") or ""),
+                "text_matches": fragments,
+            }
+        )
+
+    return items, capped
+
+
+@_handler("github_search_code")
+async def _github_search_code(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Search code across GitHub repositories via GET /search/code."""
+    gate = _check_interactive_code_gate("github_search_code", ctx)
+    if gate is not None:
+        return gate
+
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return {"error": "query is required"}
+
+    repo = str(args.get("repo") or "").strip()
+    if repo and not _valid_repo(repo):
+        return {"error": f"repo must be in owner/repo format, got {repo!r}"}
+
+    allowed = _allowed_code_repos()
+    if repo:
+        denied = _check_allowed_repo(repo, allowed)
+        if denied is not None:
+            return denied
+
+    if (repo or allowed is not None) and _SEARCH_SCOPE_QUALIFIER_RE.search(query):
+        return {
+            "error": (
+                "Do not include repo:/org:/user: qualifiers in query when repository "
+                "scoping is active; use the repo parameter instead"
+            )
+        }
+
+    scope_terms: list[str] = []
+    if repo:
+        scope_terms.append(f"repo:{repo}")
+    elif allowed is not None:
+        allowed_list, _ = allowed
+        if not allowed_list:
+            denied = _check_allowed_repo("", allowed)
+            assert denied is not None
+            return denied
+        if len(allowed_list) > _CODE_SEARCH_MAX_SCOPED_REPOS:
+            return {
+                "error": (
+                    f"ROBOTHOR_GITHUB_ALLOWED_REPOS has {len(allowed_list)} repositories "
+                    f"(max {_CODE_SEARCH_MAX_SCOPED_REPOS} for unscoped search); "
+                    "pass an explicit repo parameter"
+                )
+            }
+        scope_terms.extend(f"repo:{r}" for r in allowed_list)
+
+    path_filter = str(args.get("path") or "").strip()
+    if path_filter:
+        formatted = _format_qualifier("path", path_filter)
+        if isinstance(formatted, dict):
+            return formatted
+        scope_terms.append(formatted)
+
+    language = str(args.get("language") or "").strip()
+    if language:
+        formatted = _format_qualifier("language", language)
+        if isinstance(formatted, dict):
+            return formatted
+        scope_terms.append(formatted)
+
+    raw_per_page = args.get("per_page")
+    if raw_per_page is None:
+        per_page = _CODE_SEARCH_DEFAULT_PER_PAGE
+    elif isinstance(raw_per_page, bool):
+        return {"error": "per_page must be an integer"}
+    else:
+        try:
+            per_page = max(1, min(int(raw_per_page), _CODE_SEARCH_MAX_PER_PAGE))
+        except (TypeError, ValueError):
+            return {"error": "per_page must be an integer"}
+
+    token = _get_token(ctx.tenant_id)
+    if not token:
+        return await _no_token(ctx)
+
+    q = " ".join([query, *scope_terms])
+    headers = {**_headers(token), "Accept": "application/vnd.github.text-match+json"}
+    try:
+        async with _client(20.0) as client:
+            resp = await client.get(
+                f"{_GITHUB_API}/search/code",
+                headers=headers,
+                params={"q": q, "per_page": per_page},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 403 and (
+            e.response.headers.get("X-RateLimit-Remaining") == "0"
+            or "rate limit" in _error_detail(e.response).lower()
+        ):
+            return {"error": f"GitHub code search rate limit exceeded: {_error_detail(e.response)}"}
+        return _http_error(e, "GitHub code search")
+    except Exception as e:
+        return {"error": f"GitHub request failed: {e}"}
+
+    raw_items = data.get("items") or []
+    allowed_lower = allowed[1] if allowed is not None else None
+    items, output_capped = _extract_search_items(
+        raw_items, requested_repo=repo, allowed_lower=allowed_lower
+    )
+    total_count = int(data.get("total_count") or 0)
+    truncated = (
+        bool(data.get("incomplete_results")) or total_count > len(raw_items) or output_capped
+    )
+    return {
+        "total_count": total_count,
+        "returned": len(items),
+        "items": items,
+        "truncated": truncated,
+    }
+
+
+def _slice_file_content(text: str, start_line: int, end_line: int) -> tuple[str, int, int, bool]:
+    """Slice 1-based lines within max window and max byte output budget."""
+    lines = text.splitlines()
+    total_lines = len(lines)
+    if total_lines == 0:
+        return "", 0, 0, False
+    if start_line > total_lines:
+        return "", total_lines, start_line - 1, False
+
+    window_end = min(end_line, start_line + _CODE_READ_MAX_LINES - 1, total_lines)
+    selected = lines[start_line - 1 : window_end]
+
+    kept: list[str] = []
+    used_bytes = 0
+    byte_truncated = False
+    for line in selected:
+        sep_bytes = 1 if kept else 0
+        line_bytes = len(line.encode("utf-8"))
+        if used_bytes + sep_bytes + line_bytes > _CODE_READ_MAX_OUTPUT_BYTES:
+            if not kept:
+                # Single line exceeds the output budget: clip cleanly on a UTF-8 boundary.
+                clipped = line.encode("utf-8")[:_CODE_READ_MAX_OUTPUT_BYTES].decode(
+                    "utf-8", errors="ignore"
+                )
+                kept.append(clipped)
+            byte_truncated = True
+            break
+        kept.append(line)
+        used_bytes += sep_bytes + line_bytes
+
+    actual_end = start_line + len(kept) - 1 if kept else start_line - 1
+    truncated = byte_truncated or actual_end < total_lines
+    return "\n".join(kept), total_lines, actual_end, truncated
+
+
+def _format_dir_response(
+    repo: str, path: str, ref: str, entries_raw: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Format a GitHub directory listing, omitting secret-path entries."""
+    from robothor.engine.secret_paths import is_secret_path
+
+    filtered: list[dict[str, Any]] = []
+    for entry in entries_raw:
+        if not isinstance(entry, dict):
+            continue
+        entry_path = str(entry.get("path") or "")
+        entry_name = str(entry.get("name") or "")
+        if (entry_path and is_secret_path(entry_path)) or (
+            entry_name and is_secret_path(entry_name)
+        ):
+            continue
+        filtered.append(
+            {
+                "name": entry_name,
+                "path": entry_path,
+                "type": str(entry.get("type") or ""),
+                "size": int(entry.get("size") or 0),
+            }
+        )
+
+    truncated = len(filtered) > _CODE_READ_MAX_DIR_ENTRIES
+    return {
+        "repo": repo,
+        "path": path,
+        "ref": ref or None,
+        "type": "dir",
+        "entries": filtered[:_CODE_READ_MAX_DIR_ENTRIES],
+        "truncated": truncated,
+    }
+
+
+@_handler("github_read_file")
+async def _github_read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Read a text file or list a directory from a GitHub repository."""
+    from robothor.engine.refusal import refusal
+    from robothor.engine.secret_paths import is_secret_path, refusal_for
+
+    gate = _check_interactive_code_gate("github_read_file", ctx)
+    if gate is not None:
+        return gate
+
+    repo = str(args.get("repo") or "").strip()
+    if not repo:
+        return {"error": "repo is required (format: owner/repo)"}
+    if not _valid_repo(repo):
+        return {"error": f"repo must be in owner/repo format, got {repo!r}"}
+
+    denied = _check_allowed_repo(repo, _allowed_code_repos())
+    if denied is not None:
+        return denied
+
+    validated_path = _validate_repo_path(args.get("path"))
+    if isinstance(validated_path, dict):
+        return validated_path
+    path = validated_path
+
+    # Fail closed on credential/secret paths BEFORE making any GitHub request.
+    if is_secret_path(path):
+        return refusal(
+            refusal_for(path),
+            gate="policy",
+            name="secret_path",
+            unlock="Secret and credential files cannot be read through GitHub code tools",
+        )
+
+    ref = str(args.get("ref") or "").strip()
+    if any(ch in ref for ch in ("\x00", "\n", "\r")):
+        return {"error": "ref contains invalid control characters"}
+
+    start_parsed = _parse_int_arg(args.get("start_line"), "start_line", default=1, minimum=1)
+    if isinstance(start_parsed, dict):
+        return start_parsed
+    start_line = start_parsed
+
+    end_default = start_line + _CODE_READ_MAX_LINES - 1
+    end_parsed = _parse_int_arg(args.get("end_line"), "end_line", default=end_default, minimum=1)
+    if isinstance(end_parsed, dict):
+        return end_parsed
+    end_line = end_parsed
+    if end_line < start_line:
+        return {"error": "end_line must be >= start_line"}
+
+    token = _get_token(ctx.tenant_id)
+    if not token:
+        return await _no_token(ctx)
+
+    url = f"{_GITHUB_API}/repos/{repo}/contents/{quote(path, safe='/')}"
+    params = {"ref": ref} if ref else None
+    try:
+        async with _client(20.0) as client:
+            resp = await client.get(url, headers=_headers(token), params=params)
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPStatusError as e:
+        what = f"Path {path!r} in {repo}" + (f" at ref {ref!r}" if ref else "")
+        return _http_error(e, what)
+    except Exception as e:
+        return {"error": f"GitHub request failed: {e}"}
+
+    if isinstance(data, list):
+        return _format_dir_response(repo, path, ref, data)
+
+    if not isinstance(data, dict) or data.get("type") != "file":
+        ctype = data.get("type") if isinstance(data, dict) else type(data).__name__
+        return {"error": f"Unsupported GitHub content type: {ctype!r}"}
+
+    size = data.get("size")
+    if isinstance(size, int) and size > _CODE_READ_MAX_FILE_BYTES:
+        return {
+            "error": (
+                f"File {path} is too large ({size} bytes; max {_CODE_READ_MAX_FILE_BYTES} bytes)"
+            )
+        }
+
+    encoding = str(data.get("encoding") or "")
+    raw_content = data.get("content")
+    if encoding == "base64" and isinstance(raw_content, str):
+        try:
+            raw_bytes = base64.b64decode(raw_content, validate=False)
+        except Exception as e:
+            return {"error": f"Failed to decode file content for {path}: {e}"}
+    elif size == 0 and not raw_content:
+        raw_bytes = b""
+    else:
+        return {"error": f"Unsupported or missing file encoding {encoding!r} for {path}"}
+
+    if len(raw_bytes) > _CODE_READ_MAX_FILE_BYTES:
+        return {
+            "error": (
+                f"File {path} is too large ({len(raw_bytes)} bytes; "
+                f"max {_CODE_READ_MAX_FILE_BYTES} bytes)"
+            )
+        }
+    if b"\x00" in raw_bytes:
+        return {"error": f"File {path} appears to be binary and cannot be read as text"}
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"error": f"File {path} is not valid UTF-8 text (binary content rejected)"}
+
+    content, total_lines, actual_end, truncated = _slice_file_content(text, start_line, end_line)
+    return {
+        "repo": repo,
+        "path": path,
+        "ref": ref or None,
+        "sha": str(data.get("sha") or ""),
+        "type": "file",
+        "total_lines": total_lines,
+        "start_line": start_line,
+        "end_line": actual_end,
+        "truncated": truncated,
+        "content": content,
     }

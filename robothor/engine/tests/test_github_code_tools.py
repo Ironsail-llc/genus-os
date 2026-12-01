@@ -188,18 +188,20 @@ class TestTriggerTypeWiring:
 
     @pytest.mark.asyncio
     async def test_tool_turn_passes_run_trigger_type(self):
-        from robothor.engine.tool_turn import ToolTurnExecutor, ToolTurnRequest, _Call
+        from robothor.engine.tool_turn import ToolTurnMixin, ToolTurnRequest, _Call
 
-        registry = MagicMock()
-        registry.execute = AsyncMock(return_value={"ok": True})
-        config = MagicMock()
-        config.workspace = "/tmp/ws"
+        class _Harness(ToolTurnMixin):
+            def __init__(self) -> None:
+                self.registry = MagicMock()
+                self.registry.execute = AsyncMock(return_value={"ok": True})
+                self.config = MagicMock()
+                self.config.workspace = "/tmp/ws"
 
-        executor = ToolTurnExecutor(registry=registry, config=config)
+        executor = _Harness()
 
         tc = MagicMock()
         tc.id = "tc-1"
-        call = _Call(tc=tc, tool_name="github_search_code", tool_args={"query": "hello"})
+        call = _Call(index=0, tc=tc, tool_name="github_search_code", tool_args={"query": "hello"})
 
         run = MagicMock()
         run.id = "run-1"
@@ -221,8 +223,10 @@ class TestTriggerTypeWiring:
         agent_config.task_author_override = ""
 
         req = ToolTurnRequest(
+            assistant_msg=MagicMock(),
             session=session,
             agent_config=agent_config,
+            iteration=1,
             guardrail_engine=None,
             guard_state=MagicMock(),
             scratchpad=MagicMock(),
@@ -232,7 +236,7 @@ class TestTriggerTypeWiring:
         )
 
         await executor._execute_one(call, req)
-        assert registry.execute.await_args.kwargs["trigger_type"] == "slack"
+        assert executor.registry.execute.await_args.kwargs["trigger_type"] == "slack"
 
 
 # ─── github_search_code ───────────────────────────────────────────────

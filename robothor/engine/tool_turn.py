@@ -303,6 +303,8 @@ class ToolTurnMixin:
             getattr(req.agent_config, "tool_timeout_seconds", 120),
             call.tool_args,
         )
+        raw_trigger = getattr(req.session.run, "trigger_type", "")
+        trigger_type = str(getattr(raw_trigger, "value", raw_trigger) or "")
         kwargs = {
             "agent_id": req.agent_config.id,
             "run_id": req.session.run.id,
@@ -316,6 +318,7 @@ class ToolTurnMixin:
             "is_benchmark": req.session.run.is_benchmark,
             "identity": getattr(req.session, "identity", None),
             "trace_id": getattr(req.session, "trace_id", ""),
+            "trigger_type": trigger_type,
         }
         if req.trace:
             with req.trace.span("tool_call", tool=call.tool_name):

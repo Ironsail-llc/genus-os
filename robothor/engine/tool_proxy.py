@@ -263,6 +263,8 @@ class RunToolProxy:
         timeout = _resolve_tool_timeout(
             name, getattr(req.agent_config, "tool_timeout_seconds", 120), verdict.tool_args
         )
+        raw_trigger = getattr(session.run, "trigger_type", "")
+        trigger_type = str(getattr(raw_trigger, "value", raw_trigger) or "")
         started = asyncio.get_running_loop().time()
         result = await self._runner.registry.execute(
             name,
@@ -279,6 +281,7 @@ class RunToolProxy:
             is_benchmark=session.run.is_benchmark,
             identity=getattr(session, "identity", None),
             trace_id=getattr(session, "trace_id", ""),
+            trigger_type=trigger_type,
         )
         elapsed_ms = int((asyncio.get_running_loop().time() - started) * 1000)
 
