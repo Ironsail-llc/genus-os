@@ -822,6 +822,10 @@ async def test_a_refused_hand_over_still_redacts_what_the_person_pasted(intake, 
 WEBHOOK_URL = "https://hooks.example.com/services/T0000AAAA/B0000BBBB/q7Wm2Xc9Lp4Rt8Zk1Nv5Hd3J"
 #: A standard-base64 secret with no shape of its own can start with ``/``.
 SLASH_LED_SECRET = "/q7Wm2Xc9Lp4Rt8Zk1Nv5Hd3Jb6Fg0Ys+Ue"
+#: An address in the query string does not make the webhook URL an address.
+WEBHOOK_URL_WITH_ADDRESS = f"{WEBHOOK_URL}?to=ops@example.com"
+#: ``user:password@host`` with no scheme: a credential, not an address.
+SCHEMELESS_USERINFO = "admin:Q7wm2Xc9Lp4R@db.example.com"
 
 
 @pytest.mark.asyncio
@@ -830,8 +834,13 @@ SLASH_LED_SECRET = "/q7Wm2Xc9Lp4Rt8Zk1Nv5Hd3Jb6Fg0Ys+Ue"
     [
         (WEBHOOK_URL, f"the new alert webhook is {WEBHOOK_URL} please store it"),
         (SLASH_LED_SECRET, f"my aws secret key: {SLASH_LED_SECRET}"),
+        (
+            WEBHOOK_URL_WITH_ADDRESS,
+            f"the new alert webhook is {WEBHOOK_URL_WITH_ADDRESS} please store it",
+        ),
+        (SCHEMELESS_USERINFO, f"the database login is {SCHEMELESS_USERINFO}"),
     ],
-    ids=["webhook-url", "slash-led-secret"],
+    ids=["webhook-url", "slash-led-secret", "webhook-url-with-address", "schemeless-userinfo"],
 )
 async def test_a_refused_secret_shaped_like_a_place_is_still_redacted(intake, value, message):
     """Only an e-mail address is left out of the registry. A URL or a value
