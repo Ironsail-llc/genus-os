@@ -610,6 +610,25 @@ class ProviderSettings(SettingsGroup):
         "somewhere to land when the cloud providers are down. Manifest "
         "validation checks each chain ends here.",
     )
+    anthropic_cache_ttl: str = declare(
+        "",
+        "ROBOTHOR_ANTHROPIC_CACHE_TTL",
+        "Optional TTL for Anthropic prompt-cache breakpoints ('1h' for extended "
+        "1-hour ephemeral cache; leave empty for the default 5-minute TTL).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    runaway_cost_usd: float = declare(
+        25.0,
+        "ROBOTHOR_RUNAWAY_COST_USD",
+        "Emergency per-run USD spend circuit-breaker. Stops a single runaway "
+        "run cleanly with a critical alert once its cost reaches this ceiling "
+        "(0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
     hourly_cost_cap_usd: float = declare(
         5.0,
         "ROBOTHOR_HOURLY_COST_CAP_USD",
@@ -618,6 +637,24 @@ class ProviderSettings(SettingsGroup):
         "step (mode observe) and a warning alert is raised; the cap never defers "
         "or stops a run. 0 turns the report off.",
         restart_required=False,
+    )
+    daily_cost_cap_usd: float = declare(
+        0.0,
+        "ROBOTHOR_DAILY_COST_CAP_USD",
+        "Fleet-wide rolling 24-hour USD spend ceiling enforced by the spend "
+        "velocity circuit-breaker once configured (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_hourly_cost_cap_usd: float = declare(
+        0.0,
+        "ROBOTHOR_AGENT_HOURLY_COST_CAP_USD",
+        "Per-agent rolling 1-hour USD spend ceiling enforced by the spend "
+        "velocity circuit-breaker once configured (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
     )
     runaway_hard_cap_tokens: int = declare(
         5_000_000,
@@ -840,6 +877,68 @@ class EngineSettings(SettingsGroup):
         "auth guard refuses the insecure dev mode on any other address.",
     )
     port: int = declare(18800, "ROBOTHOR_ENGINE_PORT", "Engine HTTP port.")
+    stuck_loop_threshold: int = declare(
+        5,
+        "ROBOTHOR_STUCK_LOOP_THRESHOLD",
+        "Consecutive identical (tool, arguments, result) calls with zero state "
+        "progress before the stuck-loop circuit-breaker stops the run (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_consecutive_errors: int = declare(
+        5,
+        "ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS",
+        "Consecutive failed or timed-out runs for an agent or workflow scope "
+        "before the error circuit-breaker opens (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_identical_errors: int = declare(
+        3,
+        "ROBOTHOR_AGENT_BREAKER_IDENTICAL_ERRORS",
+        "Consecutive failures with the same normalized error signature for a "
+        "scope before the error circuit-breaker opens early (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_error_rate: float = declare(
+        0.60,
+        "ROBOTHOR_AGENT_BREAKER_ERROR_RATE",
+        "Rolling-window failure ratio (0.0 to 1.0) at which the agent error "
+        "circuit-breaker opens once minimum samples are reached (0.0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_min_samples: int = declare(
+        5,
+        "ROBOTHOR_AGENT_BREAKER_MIN_SAMPLES",
+        "Minimum runs inside the rolling window before the error-rate ratio can "
+        "trip the agent error circuit-breaker.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_window_seconds: int = declare(
+        3600,
+        "ROBOTHOR_AGENT_BREAKER_WINDOW_SECONDS",
+        "Rolling window length in seconds for agent error-rate circuit-breaker evaluation.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_cooldown_seconds: int = declare(
+        900,
+        "ROBOTHOR_AGENT_BREAKER_COOLDOWN_SECONDS",
+        "Seconds an automatically opened agent error circuit-breaker stays open "
+        "before transitioning to half-open for a single probe run.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
     event_consumer_group: str = declare(
         "engine",
         "GENUS_EVENT_CONSUMER_GROUP",
@@ -3408,10 +3507,19 @@ class AutonomySettings(SettingsGroup):
 
 
 class CodingSettings(SettingsGroup):
-    """The Claude Code driver: the claude_code_* tools (robothor/engine/coding/)."""
+    """The coding-job driver: Claude Code or Codex CLI (robothor/engine/coding/)."""
 
     restart_units: ClassVar[tuple[str, ...]] = ("robothor-engine",)
 
+    backend: str = declare(
+        "claude_code",
+        "ROBOTHOR_CODING_BACKEND",
+        "CLI backend for delegated coding and review jobs: `claude_code` (default) or "
+        "`codex` (the Codex CLI with ChatGPT subscription auth). A model prefixed with "
+        "`codex/` selects `codex` regardless of this setting.",
+        restart_required=False,
+        since="unreleased",
+    )
     claude_bin: str = declare(
         "",
         "ROBOTHOR_CLAUDE_BIN",
@@ -3795,10 +3903,10 @@ class PrReviewSettings(SettingsGroup):
     review_model: str = declare(
         "opus",
         "ROBOTHOR_PR_REVIEW_MODEL",
-        "Claude Code model alias for review jobs. The default `opus` is the CLI's alias, "
-        "which each Claude Code update points at the newest Opus; never pin a dated model "
-        "id here. Empty uses ROBOTHOR_CLAUDE_CODE_MODEL. The model actually used is named "
-        "in each review's footer.",
+        "Model for review jobs. Under the default `claude_code` backend this is a Claude "
+        "Code alias (default `opus`); under `ROBOTHOR_CODING_BACKEND=codex` (or with a "
+        "`codex/` prefix) it is a Codex CLI model id. Empty uses the backend's default. "
+        "The model actually used is named in each review's footer.",
         restart_required=False,
         since="unreleased",
     )

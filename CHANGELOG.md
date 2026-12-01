@@ -1,3 +1,37 @@
+## [1.145.0](https://github.com/Ironsail-llc/genus-os/compare/v1.144.1...v1.145.0) (2026-12-01)
+
+### Features
+
+* **engine:** add uniform fleet circuit breakers (GEN-1028) ([#962](https://github.com/Ironsail-llc/genus-os/issues/962)) ([d64fd4f](https://github.com/Ironsail-llc/genus-os/commit/d64fd4ff6b5aa3da35fc54a3e5209d43c5f395fb))
+
+### Performance Improvements
+
+* **engine:** freeze startup GC objects and reset bench warmup (GEN-1072) ([#967](https://github.com/Ironsail-llc/genus-os/issues/967)) ([6a37032](https://github.com/Ironsail-llc/genus-os/commit/6a3703290d594344c6fdb2e8770576b17ac44e06))
+
+## [1.144.1](https://github.com/Ironsail-llc/genus-os/compare/v1.144.0...v1.144.1) (2026-12-01)
+
+### Bug Fixes
+
+* **coding:** bundle codex-package and collapse bwrap paths (GEN-1063) ([#963](https://github.com/Ironsail-llc/genus-os/issues/963)) ([e7a826a](https://github.com/Ironsail-llc/genus-os/commit/e7a826ad8a0fab4bb7fcc4b069ce9116cf50a0d7))
+
+## [1.144.0](https://github.com/Ironsail-llc/genus-os/compare/v1.143.0...v1.144.0) (2026-12-01)
+
+### Features
+
+* **coding:** add Codex CLI backend for coding and review jobs (GEN-1063) ([#961](https://github.com/Ironsail-llc/genus-os/issues/961)) ([d64ef34](https://github.com/Ironsail-llc/genus-os/commit/d64ef348cd08e5bf865b8e846365b8e6c8adf256))
+
+## [1.143.0](https://github.com/Ironsail-llc/genus-os/compare/v1.142.0...v1.143.0) (2026-12-01)
+
+### Features
+
+* **engine:** add tiers, litellm memory, and llm steps (GEN-1027) ([#960](https://github.com/Ironsail-llc/genus-os/issues/960)) ([c67b32f](https://github.com/Ironsail-llc/genus-os/commit/c67b32ffc912d9096e26f2f06bd0b3b18f3960bb))
+
+## [1.142.0](https://github.com/Ironsail-llc/genus-os/compare/v1.141.0...v1.142.0) (2026-11-30)
+
+### Features
+
+* **engine:** optimize prompts, json parsing, guardrails, and breakers (GEN-1022) ([#957](https://github.com/Ironsail-llc/genus-os/issues/957)) ([ff46d16](https://github.com/Ironsail-llc/genus-os/commit/ff46d164bf1ea95ed0893080a76a8b818390cddf))
+
 ## [1.141.0](https://github.com/Ironsail-llc/genus-os/compare/v1.140.0...v1.141.0) (2026-11-28)
 
 ### Features

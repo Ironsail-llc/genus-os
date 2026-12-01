@@ -39,9 +39,8 @@ async def test_compaction_with_all_summarizers_broken_retains_task_and_steering(
     for i in range(45):
         session.messages.append({"role": "user", "content": f"historical noise {i} " * 1500})
     with (
-        patch("robothor.engine.compaction.extract_facts", AsyncMock(return_value=[])),
         patch(
-            "robothor.engine.compaction.update_summary",
+            "robothor.engine.compaction.summarize_and_extract",
             AsyncMock(side_effect=RuntimeError("every summariser is down")),
         ),
         patch("robothor.engine.config.fleet_model_chain", return_value=["openai/example-fleet"]),

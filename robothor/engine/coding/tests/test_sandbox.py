@@ -382,3 +382,48 @@ def test_a_credential_directory_holding_the_coding_workspace_is_not_denied_whole
 
     assert str(tmp_path / "srv" / "gws.json") in found
     assert str(tmp_path / "srv") not in found
+
+
+def test_collapse_paths_drops_descendants_and_duplicates_but_keeps_missing_paths():
+    from robothor.engine.coding.sandbox import collapse_paths
+
+    result = collapse_paths(
+        [
+            "/etc/genus/gws/credentials.json",
+            "/etc/genus",
+            "/etc/genus/",
+            "/etc/genus/gws",
+            "/srv/agent/.config/gws",
+            "/srv/agent/.config",
+            "/nonexistent/secret/.vault-key",
+            "relative/ignored",
+            "",
+        ]
+    )
+    assert result == (
+        "/etc/genus",
+        "/nonexistent/secret/.vault-key",
+        "/srv/agent/.config",
+    )
+
+
+def test_codex_filesystem_rules_collapses_nested_secret_paths_and_keeps_missing_ones(
+    tmp_path, configured
+):
+    from robothor.engine.coding.sandbox import codex_filesystem_rules
+
+    paths = _paths(tmp_path)
+    configured(
+        GOOGLE_WORKSPACE_CLI_CONFIG_DIR=str(paths.home / ".config" / "gws"),
+        GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE="/etc/genus/gws/credentials.json",
+    )
+    denied, writable = codex_filesystem_rules("review", paths)
+    assert writable == ()
+    assert "/etc/genus" in denied
+    assert "/etc/genus/gws" not in denied
+    assert "/etc/genus/gws/credentials.json" not in denied
+    assert str(paths.home / ".config") in denied
+    assert str(paths.home / ".config" / "gws") not in denied
+    # Missing secret paths remain denied so creation mid-job stays blocked.
+    assert str(paths.home / ".ssh") in denied
+    assert str(paths.workspace / ".vault-key") in denied

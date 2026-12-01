@@ -336,9 +336,19 @@ def render(capabilities: list[Capability], facts: Facts) -> str:
 
 
 def capability_block(config: AgentConfig) -> str:
-    """The block for ``config``'s system prompt."""
+    """The block for ``config``'s system prompt.
+
+    Suppressed (returns ``""``) for agents that opt into ``prompt_minimal`` or
+    have zero granted tools (e.g. ``tools_denied: ["*"]``).
+    """
+    if getattr(config, "prompt_minimal", False):
+        return ""
+
     from robothor.engine.tools.registry import get_registry
 
-    facts = facts_for(config)
     granted = get_registry().get_tool_names(config)
+    if not granted:
+        return ""
+
+    facts = facts_for(config)
     return render(assess(granted, facts), facts)
