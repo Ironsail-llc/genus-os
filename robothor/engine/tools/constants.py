@@ -263,6 +263,21 @@ N8N_TOOLS = frozenset(
     }
 )
 
+# Datadog tools (handlers/datadog_logs.py, handlers/datadog_more.py): a tenant
+# reads its own logs, spans, traces, monitors and metrics in a shared Datadog
+# account, each bounded by its part of the scope. Read-only, but log lines and
+# span resources carry what customers typed, so the family is OPT_IN_TOOLS.
+DATADOG_TOOLS = frozenset(
+    {
+        "datadog_logs_search",
+        "datadog_logs_aggregate",
+        "datadog_spans_search",
+        "datadog_trace_get",
+        "datadog_monitors_list",
+        "datadog_metrics_query",
+    }
+)
+
 # Identity mapping tools (CRM contact_identifiers)
 IDENTITY_TOOLS = frozenset(
     {
@@ -276,6 +291,30 @@ REPORT_TOOLS = frozenset(
     {
         "render_report",
         "render_devops_report",
+    }
+)
+
+# Workspace tools (robothor/engine/tools/handlers/rooms.py). Opt-in: listed in
+# OPT_IN_TOOLS, and always given to the main agent (registry._get_filtered_names).
+ROOM_TOOLS = frozenset(
+    {
+        "room_create",
+        "room_update",
+        "room_list",
+        "room_read",
+        "room_share",
+        "room_unshare",
+        "room_archive",
+        "room_duplicate",
+        "room_restore_revision",
+        "room_admin_reassign",
+        "room_run",
+        # Tasks in workspaces (handlers/room_tasks.py).
+        "room_task_accept",
+        "room_task_dismiss",
+        "room_open_task",
+        # Proposes an email for the person to approve; never sends.
+        "room_propose_email",
     }
 )
 
@@ -322,6 +361,80 @@ UNREGISTERED_DENY_GUARDS: frozenset[str] = frozenset(
         "update_schedule",
     }
 )
+
+# Tools a call may point at another tenant with a `tenant` argument
+# (robothor/engine/tools/cross_tenant.py). Dispatch strips the argument and runs
+# the handler inside `tenant_scope(target)` with `ctx.tenant_id` set to the
+# target, so a tool belongs here only when EVERYTHING its handler reads comes
+# from the database through `ctx.tenant_id` and a connection checked out during
+# the call. Each was read before it was added. Left out on purpose:
+#   classify_run_failure  compares the run with THIS engine's boot time; a
+#                         child's runs belong to another engine process.
+#   search_memory         appends installed memory providers' recall, which
+#                         is not tenant-scoped, and writes a fact-access row.
+#   list_my_tasks, get_inbox, list_agent_tasks
+#                         "this agent's own" queue; the agent's id means
+#                         nothing in another tenant. list_tasks covers it.
+#   get_metadata_objects, get_object_metadata
+#                         schema metadata, the same for every tenant.
+#   buddy_*, get_fleet_achievement_score, get_accretion_ledger
+#                         compute or write; not plain tenant reads.
+CROSS_TENANT_READS: frozenset[str] = frozenset(
+    {
+        # Observability (agent_runs, agent_schedules, agent_reviews, benchmark_results).
+        "list_agent_runs",
+        "get_agent_run",
+        "list_agent_schedules",
+        "get_agent_stats",
+        "list_agent_reviews",
+        "get_agent_review",
+        "get_agent_performance_summary",
+        # CRM, through the DAL with tenant_id=ctx.tenant_id.
+        "list_tasks",
+        "get_task",
+        "list_tasks_summary",
+        "list_notes",
+        "get_note",
+        "list_people",
+        "get_person",
+        "list_companies",
+        "get_company",
+        "list_conversations",
+        "get_conversation",
+        "list_messages",
+        "search_records",
+        "get_contact_360",
+        "list_contact_messages",
+        # devops_metrics_snapshots.
+        "devops_query_metrics",
+        # Datadog: the scope comes from scope_for(ctx.tenant_id) alone.
+        *DATADOG_TOOLS,
+    }
+)
+
+# Writes a call may point at another tenant with `tenant` (and describe with
+# `dry_run: true`). Each keeps its own approval tier and RBAC check: those key
+# on the tool name, which does not change. Every one is a CRM mutator, so its
+# handler also refuses a benchmark run (handlers/crm.py _CRM_MUTATING_TOOLS).
+# No agent tool enables or disables a schedule, so none is listed.
+CROSS_TENANT_WRITES: frozenset[str] = frozenset(
+    {
+        "create_task",
+        "update_task",
+        "create_note",
+        "update_note",
+        "send_notification",
+    }
+)
+
+# The only cross-tenant writes a run without the verified owner may make:
+# leaving work for a child's team, not changing what it already has.
+UNATTENDED_CROSS_TENANT_WRITES: frozenset[str] = frozenset({"create_task", "send_notification"})
+
+# A child company's OWN tools, run in its engine through the bridge
+# (handlers/org_remote.py). Not on the lists above: they take `tenant` in their
+# own schema, admit the call themselves, and never run under tenant_scope.
+ORG_REMOTE_TOOL_NAMES: frozenset[str] = frozenset({"org_tools", "org_tool_read", "org_tool_write"})
 
 # Read-only tools for plan mode — tools with no side effects.
 READONLY_TOOLS: frozenset[str] = frozenset(
@@ -421,6 +534,12 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         "config_get",
         # What each installed plugin contributes (tools, agents, workflows...).
         "plugins_overview",
+        # Every reachable tenant's health (handlers/org.py); SELECT-only.
+        "org_overview",
+        # A child company's tool catalogue, and one of its read tools, through
+        # the bridge (handlers/org_remote.py). `org_tool_write` is not here.
+        "org_tools",
+        "org_tool_read",
         # Vault read-only tools
         "vault_get",
         "vault_list",
@@ -478,6 +597,8 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         # n8n monitor: the poller's snapshot, read-only
         "n8n_list_workflows",
         "n8n_recent_failures",
+        # Datadog: logs, spans, traces, monitors, metrics; never a write anywhere
+        *DATADOG_TOOLS,
         # Identity read-only tools
         "resolve_identities",
         # Report rendering (pure output, no side effects)
@@ -493,6 +614,9 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         # `run_workflow` is deliberately NOT here — it starts a real run.
         "list_workflows",
         "workflow_runs",
+        # Workspaces: listing and reading one changes nothing.
+        "room_list",
+        "room_read",
     }
 )
 
@@ -537,9 +661,20 @@ WORKFLOW_WRITE_TOOLS: frozenset[str] = frozenset({"run_workflow"})
 # the instance's account; same rule. Migration 153 denies them to `user` and
 # `member`; `service` keeps them, so an unattended agent that names them works.
 #
+# The Datadog tools read the instance's shared Datadog account, bounded by
+# the tenant's scope. Log lines carry what customers and staff typed, so an
+# agent reads them only when its manifest says so (or an owner or admin is
+# driving the run). No RBAC half: they write nothing.
+#
 # `run_workflow` starts any declared workflow, which can do anything its steps
 # do; the HTTP route it mirrors needs `engine:control`. Same rule again:
 # migration 157 denies it to `user` and `member`. Its two reads stay default.
+#
+# The workspace tools (`room_*`) are the main agent's: it is given them whatever
+# its manifest says (registry._get_filtered_names), and another agent only by
+# naming them. Their RBAC half is the role seed of migration 169 (members and
+# users get `room_*` but not `room_admin_*`, viewers `room_list` and
+# `room_read`), and every handler re-checks the room's own access.
 #
 # Spelled out rather than imported from robothor.sales so this module stays
 # import-light; test_opt_in_tools_are_not_default pins the two together.
@@ -561,6 +696,8 @@ OPT_IN_TOOLS: frozenset[str] = frozenset(
         *CLAUDE_CODE_TOOLS,
         *PR_REVIEW_TOOLS,
         *WORKFLOW_WRITE_TOOLS,
+        *ROOM_TOOLS,
+        *DATADOG_TOOLS,
     }
 )
 
@@ -601,6 +738,9 @@ CORE_TOOLS: frozenset[str] = frozenset(
         "get_task",
         "create_task",
         "search_records",
+        # NOT org_tools / org_tool_read / org_tool_write: only a run that
+        # reaches another tenant is offered them up front (toolset_prep); any
+        # other run finds them through tool_search.
         # NOTE: no "message" here. It was listed for months and has never been
         # a registered schema, so under deferral the advertised set was one
         # shorter than it looked and an agent reading CORE_TOOLS in the source

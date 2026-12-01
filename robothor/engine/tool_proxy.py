@@ -44,6 +44,7 @@ from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING, Any, Protocol
 
 from robothor.engine.proxy_denylist import PROXY_DENIED_TOOLS
+from robothor.engine.tool_call_log import logs_guard_refusals
 from robothor.engine.wrapped_call import inner_call
 
 if TYPE_CHECKING:
@@ -182,6 +183,7 @@ class RunToolProxy:
         #: second copy of two hundred responses in RAM is not a diagnostic.
         self.responses: list[tuple[str, tuple[str, ...]]] = []
 
+    @logs_guard_refusals("execute_code_call_cap", "execute_code_approval_cap")
     async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """One proxied tool call, through every gate a turn's call passes."""
         async with self._lock:
@@ -228,8 +230,7 @@ class RunToolProxy:
         from robothor.engine.runner import _resolve_tool_timeout
         from robothor.engine.tool_outcome import error_text
 
-        req = self._req
-        session = req.session
+        req, session = self._req, self._req.session
         position = self.calls_made - 1
         tc = _SyntheticCall(f"code_{uuid.uuid4().hex[:16]}")
 
@@ -277,6 +278,7 @@ class RunToolProxy:
             task_author_override=req.agent_config.task_author_override,
             is_benchmark=session.run.is_benchmark,
             identity=getattr(session, "identity", None),
+            trace_id=getattr(session, "trace_id", ""),
         )
         elapsed_ms = int((asyncio.get_running_loop().time() - started) * 1000)
 

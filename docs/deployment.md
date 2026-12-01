@@ -898,6 +898,28 @@ real tenants, so it belongs in your deployment's values, not in the chart. See
 [Tenant cells](https://github.com/Ironsail-llc/genus-os/blob/main/helm/genus-os/README.md#tenant-cells) in the chart README for
 what an entry renders and how to seed its workspace.
 
+### Claude Code jobs (PR reviewer)
+
+The released `python` image carries a pinned Claude Code CLI and the
+`bubblewrap` and `socat` its Bash sandbox needs; the release workflow's
+top-level `env` holds the version and checksums. Turn the jobs on with
+`engine.coding.enabled`: the chart puts the coding workspace, the repo roots
+and the PR reviewer's clone root under the engine's workspace volume (keep it
+persistent) and selects token auth. Put `CLAUDE_CODE_OAUTH_TOKEN` and
+`GITHUB_TOKEN` in the `engine-providers` Secret, and allow the engine egress to
+the Git host and the model provider.
+
+Under the chart's default pod security the sandbox cannot start: the runtime's
+default seccomp profile refuses its user namespace and the masked `/proc`
+refuses its `/proc` mount, so every job fails at its first shell command.
+`engine.coding.sandbox.relaxPodSecurity: true` lifts exactly those two on the
+engine container (`procMount: Unmasked`, an `Unconfined` or `Localhost`
+seccomp profile) and sets `hostUsers: false` on the engine pod, which needs
+nodes that support user namespaces. Nothing else in the release changes. See
+[Claude Code jobs](https://github.com/Ironsail-llc/genus-os/blob/main/helm/genus-os/README.md#claude-code-jobs)
+in the chart README for every value, and [PR reviewer](PR_REVIEWER.md#on-a-hosted-deployment)
+for the reviewer's own settings.
+
 ### Webhook receiver (hooks)
 
 The engine runs as one `Recreate` replica, so webhook deliveries to
@@ -982,14 +1004,14 @@ genus doctor --fix --dry-run        # say what --fix would repair
 | `database` | PostgreSQL reachable; migrations applied and undrifted; the `service` RBAC role is seeded |
 | `redis` | Redis answers a PING |
 | `models` | a provider credential resolves; the fleet's default model answers a one-token completion; Ollama is reachable |
-| `channels` | Telegram is configured consistently (and `getMe` answers); a Slack bot token, if set, is shaped like one; `alerts.delivery`: at least one alert channel (Telegram, or an `ROBOTHOR_ALERT_FALLBACK_CHANNELS` entry) can deliver a page, see `docs/runbooks/PAGING.md`, "Fallback channels for a page" (repository only) |
+| `channels` | Telegram is configured consistently (and `getMe` answers); a Slack bot token, if set, is shaped like one; `alerts.delivery`: at least one alert channel (Telegram, an `ROBOTHOR_ALERT_FALLBACK_CHANNELS` entry, or `ROBOTHOR_ALERT_WEBHOOK_URL`) can deliver a page, see `docs/runbooks/PAGING.md`, "Fallback channels for a page" (repository only) |
 | `workspace` | Microsoft 365 only (skips on Google): the app credential works, the assistant's inbox and the owner's calendar are readable, a canary mailbox is **denied**, and the owner's mailbox timezone matches the instance. See [Microsoft 365](workspace/microsoft365.md#6-run-the-doctor) |
 | `services` | engine, bridge, orchestrator and vision answer a health endpoint |
-| `manifests` | every agent manifest satisfies the schema; none is present-but-unreadable |
-| `identity` | an operator is configured in `owner.yaml`; an owner account exists so somebody can sign in |
+| `manifests` | every agent manifest satisfies the schema; none is present-but-unreadable; `manifests.unrestricted_role` (recommended) lists every agent that declares no `role:` and so runs with the allow-all default service role; `manifests.prompt_files` (recommended) names every agent whose `instruction_file` or `bootstrap_files` entry does not exist in the workspace (the engine skips it and logs a warning once per agent and path) |
+| `identity` | an operator is configured in `owner.yaml`; an owner account exists so somebody can sign in; `identity.tenant_name` (recommended) warns when the engine's tenant has no display name of its own (empty, the seed's `Default Instance`, or its id), since agents name the organisation by it |
 | `secrets` | the secrets backend is usable; the JWT signing key resolves; the bridge SSO secret is set where auth is enforced |
 | `budget_stops` | `budget_stops.recent` (info): how many `budget_stop` steps the last 24 hours recorded, by stop and mode. See `docs/BUDGETS_AND_STOPS.md` (repository only) |
-| `deferred_runs` | `deferred_runs.recent` (recommended): how many hook workflow runs the tool-call rate limit deferred in the last hour, by workflow, for this doctor's own tenant (`ROBOTHOR_TENANT_ID`, else the default tenant): engines for several tenants can share one Redis, and each tenant's counts are kept apart. Warns past `ROBOTHOR_DEFERRED_RUNS_WARN_THRESHOLD` (default 100), naming the top five workflows, and alerts in two tiers: past the warn threshold a `warning` alert, which becomes a row in the alert digest and does not page; past `ROBOTHOR_DEFERRED_RUNS_PAGE_THRESHOLD` (default 500, never below the warn threshold) a `critical` alert. A critical alert pages through the sender the engine daemon registers, so from the doctor's own process it reaches a person only when an alert channel can deliver outside the engine daemon; otherwise it is recorded as an undelivered alert, an `alert_fallback` notification row that the operator agent's heartbeat and first interactive turn show under unread alerts, and the doctor's failing check is the signal. The check's detail says which: page sent, page already sent this hour, or page not delivered from this process. Each tier makes at most one attempt an hour per tenant, the hour counted from that tier's last attempt, and a warning already sent does not hold back the page. An attempt that was not delivered is tried again after ten minutes, not on every run, so a doctor run every minute writes at most one undelivered-alert row per ten minutes; `--dry-run` sends nothing. It only reads the counts, so a second run reports the same number. Skips when Redis is unreachable. See [Agent Builder](AGENT_BUILDER.md#tool-call-rate-limit) |
+| `deferred_runs` | `deferred_runs.recent` (recommended): how many hook workflow runs the tool-call rate limit deferred in the last hour, by workflow, for this doctor's own tenant (`ROBOTHOR_TENANT_ID`, else the default tenant): engines for several tenants can share one Redis, and each tenant's counts are kept apart. It also reports what waits in each hook workflow's backlog now (its depth and the age of its oldest event, deepest five first), and fails when any backlog's oldest event has waited more than an hour. Warns past `ROBOTHOR_DEFERRED_RUNS_WARN_THRESHOLD` (default 100), naming the top five workflows, and alerts in two tiers: past the warn threshold a `warning` alert, which becomes a row in the alert digest and does not page; past `ROBOTHOR_DEFERRED_RUNS_PAGE_THRESHOLD` (default 500, never below the warn threshold) a `critical` alert. A critical alert pages through the sender the engine daemon registers, so from the doctor's own process it reaches a person only when an alert channel can deliver outside the engine daemon; otherwise it is recorded as an undelivered alert, an `alert_fallback` notification row that the operator agent's heartbeat and first interactive turn show under unread alerts, and the doctor's failing check is the signal. The check's detail says which: page sent, page already sent this hour, or page not delivered from this process. Each tier makes at most one attempt an hour per tenant, the hour counted from that tier's last attempt, and a warning already sent does not hold back the page. An attempt that was not delivered is tried again after ten minutes, not on every run, so a doctor run every minute writes at most one undelivered-alert row per ten minutes; `--dry-run` sends nothing. It only reads the counts, so a second run reports the same number. Skips when Redis is unreachable. See [Agent Builder](AGENT_BUILDER.md#tool-call-rate-limit) |
 | `host` | the installed systemd units match the repo (wraps `scripts/instance_doctor.sh`) |
 
 Check ids are dotted `<area>.<name>`, for example `db.migrations` (category
@@ -1306,6 +1328,32 @@ the `GENUS_` name wins when both are set. The root tenant
 (`ROBOTHOR_DEFAULT_TENANT`, default `default`) always uses
 `ROBOTHOR_ENGINE_URL`, and a malformed override or template fails the request
 instead of falling back to the root engine.
+
+### The command centre
+
+An owner or admin of a tenant with child tenants, signed in to that tenant, gets
+**Command centre** at the top of the Workspace group (`?v=org`): one card per
+company with its status in words (OK, Needs attention, No activity, Could not
+read), runs and failures in 24 hours, the 7-day success rate, cost, failing
+agents with the classified reason, agents failing in a row, overdue schedules,
+open and overdue tasks with the oldest overdue ones and their age in days, and
+the last activity, all as of one time shown in the header. The page reads the
+figures when it is opened and when **Refresh** beside that time is clicked,
+never on its own, because each read leaves an audit row in every child.
+Companies needing attention come first. While acting in a child the entry is hidden and the page
+is refused; switch back first. Clicking a card switches into that company when
+`GENUS_TENANT_SWITCH_MODE=enforce`, and is not a link otherwise. Who sees what
+is in [Tenant hierarchy](runbooks/TENANT_HIERARCHY.md#the-command-centre); the
+route is in
+[configuration](configuration.md#the-command-centre-over-the-api).
+
+Each child company's card also carries a **Connected** block, read from
+`GET /api/org/connections` at the same moments as the figures: the company's
+plugins with their versions, their connection checks counted as ok, warn and
+fail with the failing ones named, and how many of its tools a parent's agent
+may use remotely, split into reads and writes. A company whose connections could not be read
+says so in one quiet line. Against a bridge without that route the cards read
+exactly as before, with no error.
 
 ## Health Endpoints
 

@@ -277,10 +277,34 @@ def _provider() -> str:
     return os.environ.get(PROVIDER_ENV, "ollama").strip().lower()
 
 
+def _raw_remote_model() -> str:
+    return os.environ.get(REMOTE_MODEL_ENV, "").strip()
+
+
 def _remote_model() -> str:
     """Remote model id for the raw OpenRouter API (litellm prefix stripped)."""
-    model = os.environ.get(REMOTE_MODEL_ENV, DEFAULT_REMOTE_MODEL).strip()
+    model = _raw_remote_model() or DEFAULT_REMOTE_MODEL
     return model.removeprefix("openrouter/")
+
+
+def _litellm_enabled() -> bool:
+    """True when LiteLLM pooled completion is selected as the memory provider."""
+    return _provider() == "litellm"
+
+
+def _litellm_model() -> str:
+    """Resolve LiteLLM model id: REMOTE_MODEL_ENV > fleet fast tier > default."""
+    explicit = _raw_remote_model()
+    if explicit:
+        return explicit
+    from robothor.engine.model_tiers import resolve_tier_model
+
+    return resolve_tier_model("fast", fallback=DEFAULT_REMOTE_MODEL)
+
+
+def _active_remote_model() -> str:
+    """Active remote model name for fallback warnings and alerts."""
+    return _litellm_model() if _litellm_enabled() else _remote_model()
 
 
 def _remote_enabled() -> bool:
@@ -385,7 +409,7 @@ def _record_fallback(error: Exception) -> None:
         "%s #%d: remote memory generation via %s failed (%s: %s) — falling back to local ollama",
         FALLBACK_MARKER,
         remote_fallback_count,
-        _remote_model(),
+        _active_remote_model(),
         type(error).__name__,
         error,
     )
@@ -463,7 +487,7 @@ async def _note_fallback(error: Exception) -> None:
     _record_fallback(error)
     if _consecutive_fallbacks < FALLBACK_STREAK_THRESHOLD:
         return
-    remote_model = _remote_model()
+    remote_model = _active_remote_model()
     await _fire_alert(
         FALLBACK_STREAK_ALERT_KEY,
         "warning",
@@ -496,8 +520,9 @@ async def _local_leg(call: Awaitable[str], remote_error: Exception | None) -> st
     try:
         result: str = await call
     except Exception as local_error:
+        active_remote = _active_remote_model()
         remote_line = (
-            f"remote: {_remote_model()} — {_describe(remote_error)}"
+            f"remote: {active_remote} — {_describe(remote_error)}"
             if remote_error is not None
             else f"remote: not attempted (provider={_provider()})"
         )
@@ -514,7 +539,7 @@ async def _local_leg(call: Awaitable[str], remote_error: Exception | None) -> st
                 "recovers nothing is being written to memory."
             ),
             {
-                "remote_model": _remote_model(),
+                "remote_model": active_remote,
                 "local_model": ollama.GENERATION_MODEL,
                 "remote_error_type": (
                     type(remote_error).__name__ if remote_error is not None else None
@@ -753,6 +778,145 @@ async def _openrouter_chat_with_retry(
         slept_total += wait
 
 
+async def _litellm_chat(
+    messages: list[dict[str, str]],
+    *,
+    temperature: float,
+    max_tokens: int,
+    format: Any | None,  # noqa: A002 — parity with ollama.chat
+    think: bool,
+) -> str:
+    """Call any LiteLLM-routed cloud model via ``pooled_acompletion``."""
+    await _pace_remote_call()
+    from robothor.engine.pooled_completion import acompletion as pooled_acompletion
+
+    model = _litellm_model()
+    wire_max_tokens = (
+        max_tokens + REMOTE_THINKING_OVERHEAD if think else max_tokens + REMOTE_NOTHINK_MARGIN
+    )
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": wire_max_tokens,
+        "timeout": REMOTE_TIMEOUT_S,
+    }
+    if not think and model.startswith("openrouter/"):
+        kwargs["extra_body"] = {"reasoning": {"enabled": False}}
+
+    wrapped_array = False
+    if isinstance(format, dict):
+        # OpenAI/Anthropic require an object root for json_schema and reject
+        # non-strict Ollama schemas when strict=True. Wrap non-object roots in
+        # an object envelope and unwrap `items` on return.
+        if format.get("type") != "object":
+            wire_schema: dict[str, Any] = {
+                "type": "object",
+                "properties": {"items": format},
+                "required": ["items"],
+            }
+            wrapped_array = True
+        else:
+            wire_schema = format
+        kwargs["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "memory_generation",
+                "strict": False,
+                "schema": wire_schema,
+            },
+        }
+    elif format == "json":
+        kwargs["response_format"] = {"type": "json_object"}
+
+    response = await asyncio.wait_for(pooled_acompletion(**kwargs), timeout=REMOTE_TIMEOUT_S)
+    choices = getattr(response, "choices", None) or []
+    first = choices[0] if choices else None
+    msg = getattr(first, "message", None) if first is not None else None
+    payload: dict[str, Any] = {
+        "choices": [
+            {
+                "message": {
+                    "content": getattr(msg, "content", None) if msg is not None else None,
+                    "reasoning": getattr(msg, "reasoning", None) if msg is not None else None,
+                },
+                "finish_reason": getattr(first, "finish_reason", None)
+                if first is not None
+                else None,
+            }
+        ]
+    }
+    text = content_from_response(payload, model=model, max_tokens=max_tokens)
+    if wrapped_array:
+        import json as _json
+
+        from robothor.engine.json_utils import parse_llm_json
+
+        try:
+            unwrapped = parse_llm_json(text, expect=dict)
+            if isinstance(unwrapped, dict) and "items" in unwrapped:
+                return _json.dumps(unwrapped["items"])
+        except Exception as exc:  # noqa: BLE001 — fall through with original content
+            logger.debug("litellm array envelope unwrap skipped: %s", exc)
+    return text
+
+
+async def _litellm_chat_with_retry(
+    messages: list[dict[str, str]],
+    *,
+    temperature: float,
+    max_tokens: int,
+    format: Any | None,  # noqa: A002 — parity with ollama.chat
+    think: bool,
+) -> str:
+    """Retry transient 429/503/transport/timeout errors before falling back to local Ollama."""
+    rate_limit_attempts = 0
+    transport_attempts = 0
+    slept_total = 0.0
+
+    while True:
+        try:
+            return await _litellm_chat(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                format=format,
+                think=think,
+            )
+        except Exception as e:
+            status_code = getattr(e, "status_code", None)
+            if status_code in _RETRYABLE_STATUS_CODES:
+                rate_limit_attempts += 1
+                if rate_limit_attempts >= REMOTE_RATE_LIMIT_MAX_ATTEMPTS:
+                    raise
+                wait = _remote_backoff_seconds(rate_limit_attempts, e)
+                if slept_total + wait > REMOTE_BACKOFF_BUDGET_SECONDS:
+                    raise
+                attempt, max_attempts = rate_limit_attempts, REMOTE_RATE_LIMIT_MAX_ATTEMPTS
+                label = f"HTTP {status_code}"
+            elif isinstance(e, (TimeoutError, *_RETRYABLE_TRANSPORT_ERRORS)):
+                transport_attempts += 1
+                if transport_attempts >= REMOTE_TRANSPORT_MAX_ATTEMPTS:
+                    raise
+                wait = _remote_backoff_seconds(transport_attempts, e)
+                if slept_total + wait > REMOTE_BACKOFF_BUDGET_SECONDS:
+                    raise
+                attempt, max_attempts = transport_attempts, REMOTE_TRANSPORT_MAX_ATTEMPTS
+                label = type(e).__name__
+            else:
+                raise
+
+        logger.warning(
+            "litellm memory generation attempt %d/%d failed (%s) — retrying in %.1fs",
+            attempt,
+            max_attempts,
+            label,
+            wait,
+        )
+        await asyncio.sleep(wait)
+        slept_total += wait
+
+
 async def chat(
     messages: list[dict[str, str]],
     temperature: float = 0.7,
@@ -765,10 +929,25 @@ async def chat(
 
     ``model`` overrides only apply to the local path (local model names are
     meaningless to the remote provider, whose model comes from
-    ``ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL``).
+    ``ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL`` or ``models.tiers.fast``).
     """
     remote_error: Exception | None = None
-    if _remote_enabled():
+    if _litellm_enabled():
+        try:
+            result = await _litellm_chat_with_retry(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                format=format,
+                think=think,
+            )
+        except Exception as e:
+            remote_error = e
+            await _note_fallback(e)
+        else:
+            _record_remote_success()
+            return result
+    elif _remote_enabled():
         try:
             result = await _openrouter_chat_with_retry(
                 messages,
@@ -807,19 +986,28 @@ async def generate(
 ) -> str:
     """Prompt-style generation for memory. Same contract as ollama.generate."""
     remote_error: Exception | None = None
-    if _remote_enabled():
+    if _litellm_enabled() or _remote_enabled():
         messages: list[dict[str, str]] = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
         try:
-            result = await _openrouter_chat_with_retry(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                format=format,
-                think=think,
-            )
+            if _litellm_enabled():
+                result = await _litellm_chat_with_retry(
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    format=format,
+                    think=think,
+                )
+            else:
+                result = await _openrouter_chat_with_retry(
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    format=format,
+                    think=think,
+                )
         except Exception as e:
             remote_error = e
             await _note_fallback(e)

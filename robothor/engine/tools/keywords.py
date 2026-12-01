@@ -113,6 +113,19 @@ _CODING: tuple[str, ...] = (
     "job",
 )
 _PR: tuple[str, ...] = ("github", "pr", "pull", "code")
+_DATADOG: tuple[str, ...] = (
+    "datadog",
+    "logs",
+    "log",
+    "errors",
+    "error",
+    "exceptions",
+    "observability",
+    "incident",
+    "outage",
+    "service",
+    "production",
+)
 
 TOOL_HINTS: dict[str, ToolHint] = {
     "exec": ToolHint(keywords=("run", "shell", "command", "terminal", "execute")),
@@ -186,6 +199,14 @@ TOOL_HINTS: dict[str, ToolHint] = {
     "gws_gmail_reply": ToolHint(
         keywords=(*_MAIL, "reply", "respond", "answer", "thread", "follow"),
         when_to_use="Use this instead of gws_gmail_send for every reply to an existing thread.",
+    ),
+    # A workspace member's email for approval. Named for "email", so without a
+    # counterweight it out-ranked the mail READ tools for "what did alice say
+    # in her email"; it is the right tool only in a task workspace, where the
+    # words below find it.
+    "room_propose_email": ToolHint(
+        keywords=("workspace", "task", "approve", "approval", "propose"),
+        rank_bias=-20.0,
     ),
     "gws_gmail_send": ToolHint(
         keywords=(
@@ -566,6 +587,60 @@ TOOL_HINTS: dict[str, ToolHint] = {
     ),
     "n8n_recent_failures": ToolHint(
         keywords=("n8n", "automation", "workflow", "failure", "failed", "error", "broken", "run")
+    ),
+    # ── Datadog (the organization's own, read-only) ───────────────────
+    "datadog_logs_search": ToolHint(
+        keywords=(*_DATADOG, "search", "read", "lines", "message", "find", "show")
+    ),
+    "datadog_logs_aggregate": ToolHint(
+        keywords=(*_DATADOG, "count", "how", "many", "group", "breakdown", "rate", "spike"),
+    ),
+    "datadog_spans_search": ToolHint(
+        keywords=(*_DATADOG, "apm", "spans", "span", "traces", "latency", "slow", "requests"),
+    ),
+    "datadog_trace_get": ToolHint(
+        keywords=(*_DATADOG, "apm", "trace", "traces", "spans", "request", "tree", "follow"),
+    ),
+    "datadog_monitors_list": ToolHint(
+        keywords=(*_DATADOG, "monitors", "monitor", "alerts", "alerting", "firing", "paging"),
+    ),
+    "datadog_metrics_query": ToolHint(
+        keywords=(*_DATADOG, "metrics", "metric", "timeseries", "graph", "cpu", "throughput"),
+    ),
+    # ── The tenant tree ───────────────────────────────────────────────
+    # An agent looking for this searches "tenant", "organization", "portfolio",
+    # "holdings", "cross-tenant", "rollup". "Company", "organisation" and
+    # "business" are deliberately absent: they are the CRM company family's
+    # words (see `get_company`), and claiming them here pushed that getter out
+    # of "look up a company by name". An agent with child tenants holds this
+    # tool directly and its context names it, so search needs only these.
+    "org_overview": ToolHint(
+        keywords=(
+            "tenant",
+            "portfolio",
+            "holding",
+            "subsidiary",
+            "child",
+            "parent",
+            "cross",
+            "org",
+            "fleet",
+            "overview",
+            "rollup",
+        ),
+        rank_bias=1.0,
+    ),
+    # A child company's OWN tools (its connectors), through the bridge. The
+    # words are the ones an agent uses when the parent lacks a connector the
+    # child has: "connector", "integration", "plugin", "remote".
+    "org_tools": ToolHint(
+        keywords=("tenant", "child", "connector", "integration", "plugin", "remote", "catalogue"),
+    ),
+    "org_tool_read": ToolHint(
+        keywords=("tenant", "child", "connector", "integration", "remote", "read"),
+    ),
+    "org_tool_write": ToolHint(
+        keywords=("tenant", "child", "connector", "integration", "remote", "write", "change"),
     ),
 }
 

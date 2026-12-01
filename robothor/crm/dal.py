@@ -2530,6 +2530,8 @@ def update_task(
             conn.commit()
             if ok_bool:
                 _safe_audit("update", "task", task_id, details={"fields": list(fields.keys())})
+                if new_status and current_status and current_status != new_status:
+                    _publish_room_task(tenant_id, task_id)
                 if subtask_warning:
                     return {"success": True, "warning": subtask_warning}
             return ok_bool
@@ -2537,6 +2539,16 @@ def update_task(
             conn.rollback()
             logger.error("Failed to update task %s: %s", sanitize_log(task_id), e)
             return False
+
+
+def _publish_room_task(tenant_id: str, task_id: str) -> None:
+    """Tell every workspace the task is linked to that it changed (ids only)."""
+    try:
+        from robothor.rooms.tasks import publish_task_changed
+
+        publish_task_changed(tenant_id, task_id)
+    except Exception:
+        logger.warning("Failed to publish room.task for %s", sanitize_log(task_id), exc_info=True)
 
 
 def set_next_action(
@@ -3271,6 +3283,7 @@ def delete_task(task_id: str, tenant_id: str = DEFAULT_TENANT) -> bool:
             conn.commit()
             if ok:
                 _safe_audit("delete", "task", task_id)
+                _publish_room_task(tenant_id, task_id)
             return ok
         except Exception as e:
             conn.rollback()
@@ -3439,6 +3452,7 @@ def resolve_task(
                     )
                 except Exception:
                     logger.warning("Failed to publish task.resolved event", exc_info=True)
+                _publish_room_task(tenant_id, task_id)
             return ok
         except Exception as e:
             conn.rollback()
@@ -3492,6 +3506,7 @@ def approve_task(
             )
             conn.commit()
             _safe_audit("approve", "task", task_id, details={"reviewer": reviewer})
+            _publish_room_task(tenant_id, task_id)
 
             # Send review_approved notification
             send_notification(
@@ -3575,6 +3590,7 @@ def reject_task(
 
             conn.commit()
             _safe_audit("reject", "task", task_id, details={"reviewer": reviewer, "reason": reason})
+            _publish_room_task(tenant_id, task_id)
 
             # Send review_rejected notification
             send_notification(
@@ -3649,8 +3665,8 @@ def answer_question(
                         "answer_question: invalid transition %s -> %s on %s (%s)",
                         current_status,
                         advance_to,
-                        task_id,
-                        reason,
+                        sanitize_log(task_id),
+                        sanitize_log(str(reason)),
                     )
                     # The task exists; the requested transition is invalid.
                     # Return an error dict (→ 422) rather than False (→ 404) so
@@ -3730,7 +3746,7 @@ def answer_question(
             return ok
         except Exception as e:
             conn.rollback()
-            logger.error("Failed to answer question on %s: %s", task_id, e)
+            logger.error("Failed to answer question on %s: %s", sanitize_log(task_id), e)
             return False
 
 
@@ -4466,6 +4482,19 @@ def get_tenant(tenant_id: str) -> dict[str, Any] | None:
         cur.execute("SELECT * FROM crm_tenants WHERE id = %s", (tenant_id,))
         row = cur.fetchone()
         return tenant_to_dict(row) if row else None
+
+
+def tenant_child_data_access(tenant_id: str) -> bool:
+    """Whether ``tenant_id`` lets its unattended agents into its children's data.
+
+    ``crm_tenants.child_data_access`` (migration 037). Half of the unattended
+    grant ``run_identity.attach_tenant_access`` checks; the agent's manifest
+    (``v2.child_tenant_access``) is the other half. A missing tenant is FALSE.
+    """
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT child_data_access FROM crm_tenants WHERE id = %s", (tenant_id,))
+        row = cur.fetchone()
+    return bool(row and row[0] is True)
 
 
 def list_tenants(parent_id: str | None = None, active_only: bool = True) -> list[dict[str, Any]]:

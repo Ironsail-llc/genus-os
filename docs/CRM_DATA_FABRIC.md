@@ -203,7 +203,7 @@ opt-out that reported success without taking is caught rather than believed.
 
 People and companies are not flat lists: a company can sit under a parent
 company, a company can carry its ids in outside systems, and a person can hold
-a role at a company (migration 169). A plugin that syncs an organization chart
+a role at a company (migration 196). A plugin that syncs an organization chart
 from another system writes through these, keyed by that system's ids.
 
 | Table / column | Purpose |
@@ -463,8 +463,8 @@ per-test rollback stays intact.
 | `crm/migrations/049_timeline_activity.sql` | timeline_activity + initial backfill |
 | `crm/migrations/113_add_do_not_contact.sql` | `crm_people.do_not_contact` + partial index on the opted-out rows |
 | `crm/migrations/148_calendar_event_provider_identity.sql` | `calendar_event.provider` + `external_event_id` (backfilled), unique on `(tenant, provider, external_event_id)` |
-| `crm/migrations/170_crm_find_tools_read_only.sql` | lets viewer and member roles use the two `find_*_by_identifier` reads |
-| `crm/migrations/169_crm_affiliations.sql` | `crm_companies.parent_company_id`, `crm_company_identifiers`, `crm_affiliations`, with the tenant and hierarchy guards |
+| `crm/migrations/197_crm_find_tools_read_only.sql` | lets viewer and member roles use the two `find_*_by_identifier` reads |
+| `crm/migrations/196_crm_affiliations.sql` | `crm_companies.parent_company_id`, `crm_company_identifiers`, `crm_affiliations`, with the tenant and hierarchy guards |
 
 ## Open work
 

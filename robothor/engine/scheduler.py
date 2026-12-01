@@ -29,6 +29,14 @@ from robothor.engine.config import (
 from robothor.engine.crontab import cron_trigger
 from robothor.engine.dedup import release, try_acquire
 from robothor.engine.delivery import _beat_incomplete, _looks_like_mid_thought, deliver
+from robothor.engine.fleet_breakers import (
+    check_scheduled_breaker,
+    check_workflow_breaker,
+    record_run_outcome,
+    record_scheduled_run,
+    record_workflow_outcome,
+    release_breaker_probe,
+)
 from robothor.engine.lanes import Lane, run_slot
 from robothor.engine.manifest_guard import alert_manifest_scan
 from robothor.engine.models import AgentConfig, AgentRun, RunStatus, TriggerType
@@ -611,6 +619,7 @@ class CronScheduler:
                 return
 
             if not admit(agent_id, agent_config, self.config):
+                release_breaker_probe(dedup_key, agent_id=agent_id)
                 return
             # No scheduler-level wall-clock cap. When the agent has an
             # explicit timeout_seconds > 0 the runner's asyncio.timeout
@@ -654,52 +663,13 @@ class CronScheduler:
             await release(dedup_key)
 
     def _circuit_breaker_tripped(self, dedup_key: str, agent_config: AgentConfig) -> bool:
-        """Check circuit breaker. Returns True if tripped (should skip)."""
-        try:
-            from robothor.engine.tracking import get_schedule
-
-            schedule = get_schedule(dedup_key, tenant_id=self.config.tenant_id)
-            if schedule:
-                errors = schedule.get("consecutive_errors", 0) or 0
-                if errors >= CIRCUIT_BREAKER_THRESHOLD:
-                    logger.warning(
-                        "Circuit breaker: %s has %d consecutive errors, skipping",
-                        dedup_key,
-                        errors,
-                    )
-                    # Create a CRM task so heartbeat surfaces it naturally
-                    try:
-                        from robothor.crm.dal import create_task as dal_create_task
-
-                        dal_create_task(
-                            title=f"{agent_config.name} paused — {errors} consecutive failures",
-                            body=(
-                                f"Agent has been automatically paused after {errors} "
-                                f"consecutive errors.\n"
-                                f"Check agent_runs for {agent_config.id}.\n"
-                                f"To resume: reset consecutive_errors in agent_schedules."
-                            ),
-                            status="TODO",
-                            assigned_to_agent="main",
-                            created_by_agent="engine",
-                            priority="high",
-                            tags=[agent_config.id, "paused", "needs-attention"],
-                            requires_human=True,
-                            tenant_id=self.config.tenant_id,
-                        )
-                    except Exception as e:  # noqa: BLE001 - the pause task is a courtesy; the breaker still trips
-                        logger.warning(
-                            "Circuit breaker: failed to create paused-agent task for %s: %s",
-                            dedup_key,
-                            e,
-                        )
-                    return True
-        except Exception as e:  # noqa: BLE001 - a breaker read failure lets the run go ahead
-            # A failed breaker read must be visible: otherwise a failing agent
-            # keeps firing every tick precisely when the DB is unhealthy
-            # (audit 2026-05-29).
-            logger.warning("Circuit breaker check failed for %s: %s", dedup_key, e)
-        return False
+        """Check DB and fleet circuit-breakers. Returns True if tripped (should skip)."""
+        return check_scheduled_breaker(
+            dedup_key,
+            agent_config,
+            tenant_id=self.config.tenant_id,
+            db_error_threshold=CIRCUIT_BREAKER_THRESHOLD,
+        )
 
     def _next_error_count(self, dedup_key: str) -> int:
         """This tenant's error count for a job after one more failure."""
@@ -724,6 +694,13 @@ class CronScheduler:
             # If timeout recording stops, consecutive-error tracking silently
             # stalls and the breaker never trips (audit 2026-05-29).
             logger.warning("Failed to record timeout for circuit breaker (%s): %s", dedup_key, e)
+        with contextlib.suppress(Exception):
+            record_run_outcome(
+                dedup_key,
+                agent_id=dedup_key.split(":", 1)[0],
+                ok=False,
+                error="scheduler_safety_timeout",
+            )
 
     async def _execute_and_deliver(
         self,
@@ -835,6 +812,7 @@ class CronScheduler:
             )
         except Exception as e:  # noqa: BLE001 - the run already happened; logged
             logger.warning("Failed to update schedule state for %s: %s", dedup_key, e)
+        record_scheduled_run(dedup_key, agent_id, run)
 
         logger.info(
             "Cron complete: %s status=%s duration=%dms tokens=%d/%d",
@@ -940,7 +918,10 @@ class CronScheduler:
             tripped = await asyncio.to_thread(
                 self._circuit_breaker_tripped, dedup_key, agent_config
             )
-            if tripped or not admit(agent_id, agent_config, self.config):
+            if tripped:
+                return
+            if not admit(agent_id, agent_config, self.config):
+                release_breaker_probe(dedup_key, agent_id=agent_id)
                 return
             register(dedup_key, agent_id)
             try:
@@ -974,6 +955,7 @@ class CronScheduler:
             )
         except Exception as e:
             logger.warning("Failed to update schedule state for %s: %s", dedup_key, e)
+        record_scheduled_run(dedup_key, dedup_key.split(":", 1)[0], result)
 
     async def _run_worker(self, agent_id: str) -> None:
         """Execute a drain/worker run for an agent.
@@ -1224,6 +1206,10 @@ class CronScheduler:
         """Execute a workflow as a scheduled cron job."""
         if not self.workflow_engine:
             return
+        scope = f"workflow:{workflow_id}"
+        if check_workflow_breaker(scope, tenant_id=self.config.tenant_id):
+            logger.warning("Workflow cron skipped: circuit breaker open for %s", scope)
+            return
         try:
             logger.info("Cron trigger: running workflow %s", workflow_id)
             run = await self.workflow_engine.execute(
@@ -1233,6 +1219,7 @@ class CronScheduler:
                 user_id=f"service:workflow:{workflow_id}",
                 user_role="service",
             )
+            record_workflow_outcome(scope, run=run)
             logger.info(
                 "Workflow cron complete: %s status=%s duration=%dms",
                 workflow_id,
@@ -1240,6 +1227,7 @@ class CronScheduler:
                 run.duration_ms,
             )
         except Exception as e:  # noqa: BLE001 - one workflow run must not stop the scheduler
+            record_workflow_outcome(scope, error=str(e))
             logger.error("Workflow cron failed for %s: %s", workflow_id, e)
 
     def _build_payload(self, config: AgentConfig) -> str:
@@ -1252,15 +1240,14 @@ class CronScheduler:
         )
 
     async def _tick_user_cronjobs(self) -> None:
-        """Fire any due user-authored cron jobs and advance their schedules.
+        """Fire due user-authored cron jobs and workspace schedules (``room_schedule``).
 
-        Poll-based (not APScheduler-registered) so registering a job never
-        churns the live job registry. Best-effort: a DB hiccup is logged, not
-        fatal to the scheduler loop.
-        """
+        Poll-based (not APScheduler-registered), so registering a job never churns
+        the live registry. Best-effort: a DB hiccup is logged, not fatal to the loop."""
         import json
 
         try:
+            from robothor.engine.room_schedule import tick_room_cronjobs
             from robothor.engine.user_cron import (
                 compute_next_run,
                 list_due_cronjobs,
@@ -1268,6 +1255,7 @@ class CronScheduler:
             )
 
             now = datetime.now(UTC)
+            await tick_room_cronjobs(self.config.tenant_id, getattr(self, "runner", None))
             due = await asyncio.to_thread(list_due_cronjobs, self.config.tenant_id, now)
             for job in due:
                 job_id = job["job_id"]

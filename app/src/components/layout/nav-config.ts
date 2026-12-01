@@ -2,6 +2,7 @@ import {
   Activity,
   Bot,
   Brain,
+  Building2,
   FileText,
   Flag,
   HeartPulse,
@@ -30,6 +31,7 @@ import {
 
 export type ViewId =
   | "chat"
+  | "org"
   | "inbox"
   | "tasks"
   | "sales"
@@ -70,15 +72,27 @@ export interface NavItem {
    * UX gate for ONE item, for the groups that are not gated wholesale.
    *
    * Observe is a mixed group: Runs, Fleet and Health are everybody's, Memory
-   * and Logs are the operator's, and Audit is the operator's plus the
-   * read-only `auditor`. Hiding the whole group to protect three of its items
+   * is the operator's, and Audit and Logs are the operator's plus the
+   * read-only `auditor` (Logs is the organization's Datadog search; its
+   * journald source is the root operator's, gated inside the view). Hiding
+   * the whole group to protect three of its items
    * would take the other three away from everyone, so the gate is per item.
    *
    * Like `NavGroup.requiresOperator`, this authorizes NOTHING — the bridge
    * checks the caller's role on every one of these routes, and a member who
    * types `?v=memory` gets a refusal from the server, not from this file.
    */
-  requires?: "operator" | "audit";
+  requires?: "operator" | "audit" | "parent";
+}
+
+/** What the nav knows about the account besides its role. UX only. */
+export interface NavContext {
+  /**
+   * An owner or admin, at home, whose tenant has child tenants: the command
+   * centre's audience (`useHasChildTenants`). The bridge refuses everyone else
+   * on `GET /api/org/overview` whatever this says.
+   */
+  hasChildTenants?: boolean;
 }
 
 export interface NavGroup {
@@ -106,9 +120,11 @@ export function isOperatorRole(role: string | null | undefined): boolean {
  *
  * `auditor` reads the record of what was done and who widened which guardrail
  * (`GET /api/audit/*`, `GET /api/controls/audit`) and nothing else. It is
- * deliberately NOT an operator: Memory and Logs stay shut to it, because the
- * journal carries every value every process printed — a far wider surface than
- * a record of decisions — and a memory forget is a write.
+ * deliberately NOT an operator: Memory and the journald source of Logs stay
+ * shut to it, because the journal carries every value every process printed —
+ * a far wider surface than a record of decisions — and a memory forget is a
+ * write. The organization's Datadog logs, scoped and masked by the bridge, are
+ * a read an auditor may make.
  */
 const AUDIT_ROLES = new Set([...OPERATOR_ROLES, "auditor"]);
 
@@ -117,7 +133,12 @@ export function isAuditReaderRole(role: string | null | undefined): boolean {
 }
 
 /** Whether `role` may see one nav item. UX only — see `NavItem.requires`. */
-export function isNavItemVisible(item: NavItem, role: string | null | undefined): boolean {
+export function isNavItemVisible(
+  item: NavItem,
+  role: string | null | undefined,
+  context: NavContext = {},
+): boolean {
+  if (item.requires === "parent") return isOperatorRole(role) && Boolean(context.hasChildTenants);
   if (item.requires === "operator") return isOperatorRole(role);
   if (item.requires === "audit") return isAuditReaderRole(role);
   return true;
@@ -209,6 +230,8 @@ export const navGroups: NavGroup[] = [
     id: "workspace",
     label: "Workspace",
     items: [
+      // Only for a parent tenant's owner or admin, at home: one card per company.
+      { id: "org", label: "Command centre", view: "org", icon: Building2, requires: "parent" },
       { id: "inbox", label: "Inbox", view: "inbox", icon: Inbox },
       // Tasks is not in the operator's Workspace list; it is here because the
       // existing tasks view must stay reachable. Inbox is its successor but
@@ -233,7 +256,7 @@ export const navGroups: NavGroup[] = [
       { id: "fleet", label: "Fleet", view: "fleet", icon: Users },
       { id: "memory", label: "Memory", view: "memory", icon: Brain, requires: "operator" },
       { id: "audit", label: "Audit", view: "audit", icon: ScrollText, requires: "audit" },
-      { id: "logs", label: "Logs", view: "logs", icon: FileText, requires: "operator" },
+      { id: "logs", label: "Logs", view: "logs", icon: FileText, requires: "audit" },
       { id: "health", label: "Health", view: "health", icon: HeartPulse },
     ],
   },
@@ -259,16 +282,23 @@ export const navGroups: NavGroup[] = [
  * nothing. The sidebar, the mobile More sheet and the ⌘K palette all read this
  * one function, so none of them can disagree about who sees what.
  */
-export function visibleNavGroups(role: string | null | undefined): NavGroup[] {
+export function visibleNavGroups(
+  role: string | null | undefined,
+  context: NavContext = {},
+): NavGroup[] {
   const operator = isOperatorRole(role);
   return navGroups
     .filter((group) => !group.requiresOperator || operator)
-    .map((group) => ({ ...group, items: group.items.filter((item) => isNavItemVisible(item, role)) }))
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((item) => isNavItemVisible(item, role, context)),
+    }))
     .filter((group) => group.items.length > 0);
 }
 
 export const viewTitles: Record<ViewId, string> = {
   chat: "Chat",
+  org: "Command centre",
   inbox: "Inbox",
   tasks: "Tasks",
   sales: "Sales",

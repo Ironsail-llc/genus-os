@@ -62,6 +62,16 @@ def record_warmup_steps(
         _append(session, name, duration_ms, meta)
 
 
+def record_tools_built_step(session: Any, elapsed_ms: int, tool_count: int) -> None:
+    """Append the `tools_built` warmup milestone step."""
+    _append(
+        session,
+        "tools_built",
+        elapsed_ms,
+        {"total_setup_ms": elapsed_ms, "tool_count": tool_count},
+    )
+
+
 def _append(session: Any, name: str, duration_ms: int, meta: dict[str, Any]) -> None:
     """One step, independently. A bad value must not cost the others."""
     try:
