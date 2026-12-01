@@ -28,9 +28,9 @@ class Binding:
     token_remaining: int | None = None
     run_id: str = ""
     yield_requested: bool = False
-    # Set when provider admission refused a request because the remaining
-    # ceiling could not cover even its input bound: nothing was spent, yet the
-    # run is stopped by the budget all the same.
+    # Set when the coordinator run itself ended because provider admission
+    # refused a request the remaining ceiling could not cover even the input
+    # bound of: nothing was spent, yet the run was stopped by the budget.
     admission_refused: bool = False
     runs: dict[str, AgentRun] = field(default_factory=dict)
     provider_budget: Any = field(default=None, init=False)

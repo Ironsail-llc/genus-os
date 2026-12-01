@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 
 import logging
 
-from robothor.engine.runtime.provider_budget import DurableStopError
+from robothor.engine.runtime.provider_budget import DurableStopError, GoalCeilingRefusalError
 from robothor.engine.sanitize import sanitize_log
 
 
@@ -27,6 +27,15 @@ def failed_or_stopped(
 
         budget_stops.record_durable_stop(session, str(error))
         return session.cancelled("Stopped as requested.")
+    if isinstance(error, GoalCeilingRefusalError):
+        # Only the refusal that ENDS the goal's own coordinator run stops the
+        # goal. A refused auxiliary call that was caught, or a spawned sibling
+        # refused while another settles, leaves the coordinator free to carry on.
+        from robothor.goals.runtime import binding
+
+        current = binding.get()
+        if current and current.run_id and current.run_id == session.run.id:
+            current.admission_refused = True
     logger.error(
         "Agent %s failed: %s",
         sanitize_log(session.run.agent_id),
