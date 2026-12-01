@@ -81,6 +81,7 @@ Renders:
 {{- $_ := set $serviceEnv "ROBOTHOR_CODING_REPO_ROOTS" $codingDir -}}
 {{- $_ := set $serviceEnv "ROBOTHOR_CODING_WORKSPACE" (printf "%s/repos" $codingDir) -}}
 {{- $_ := set $serviceEnv "ROBOTHOR_PR_REVIEW_CLONE_ROOT" (printf "%s/pr-review" $codingDir) -}}
+{{- $_ := set $serviceEnv "ROBOTHOR_CODEX_HOME" (printf "%s/.codex" $codingDir) -}}
 {{- $_ := set $serviceEnv "ROBOTHOR_CLAUDE_CODE_AUTH" "token" -}}
 {{- end -}}
 {{- /* Claude Code's Bash sandbox is bubblewrap: an unprivileged user

@@ -33,6 +33,9 @@ env:
   CLAUDE_CODE_VERSION: "2.1.311"
   CLAUDE_CODE_SHA256_AMD64: 86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada
   CLAUDE_CODE_SHA256_ARM64: 2e2496c9a8065df93acb0fca2d341f59a6b8777649b2e025ab8c9bcd5eef61f3
+  CODEX_CLI_VERSION: "0.172.0"
+  CODEX_CLI_SHA256_AMD64: a2342a8f7f68f088be30620ccfe9cb84162c93a6b56177855961cda3ed6be392
+  CODEX_CLI_SHA256_ARM64: 0b99526c185a4425fe96a2214fb7b6a6a7f7c1471883b7afbebe97e15e83e79e
 
 jobs:
   verify:
@@ -554,11 +557,14 @@ jobs:
           context: .
           file: ./${{ matrix.image.dockerfile }}
           target: production
-          # Only Dockerfile.python has a claude-cli stage.
+          # Only Dockerfile.python has claude-cli and codex-cli stages.
           build-args: |
             ${{ matrix.image.name == 'python' && format('CLAUDE_CODE_VERSION={0}', env.CLAUDE_CODE_VERSION) || '' }}
             ${{ matrix.image.name == 'python' && format('CLAUDE_CODE_SHA256_AMD64={0}', env.CLAUDE_CODE_SHA256_AMD64) || '' }}
             ${{ matrix.image.name == 'python' && format('CLAUDE_CODE_SHA256_ARM64={0}', env.CLAUDE_CODE_SHA256_ARM64) || '' }}
+            ${{ matrix.image.name == 'python' && format('CODEX_CLI_VERSION={0}', env.CODEX_CLI_VERSION) || '' }}
+            ${{ matrix.image.name == 'python' && format('CODEX_CLI_SHA256_AMD64={0}', env.CODEX_CLI_SHA256_AMD64) || '' }}
+            ${{ matrix.image.name == 'python' && format('CODEX_CLI_SHA256_ARM64={0}', env.CODEX_CLI_SHA256_ARM64) || '' }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
