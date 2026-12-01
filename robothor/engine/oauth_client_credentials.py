@@ -16,16 +16,15 @@ The cache follows the Microsoft source:
   stepped wall clock cannot keep a dead token alive;
 * one mint at a time under an :class:`asyncio.Lock`, re-checked inside the
   lock, so a burst of calls makes one token request;
-* errors carry the OAuth ``error`` code and the HTTP status and nothing else --
-  servers echo rejected credentials in ``error_description``, so it is never
-  carried. Neither the secret nor a token is ever logged.
+* errors carry a known OAuth ``error`` code and the HTTP status and nothing
+  else -- servers echo rejected credentials in ``error_description`` (and may in
+  ``error``), so neither is carried unless ``error`` is a code RFC 6749 defines. Neither the secret nor a token is ever logged.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -60,7 +59,21 @@ DEFAULT_LIFETIME_SECONDS = 300.0
 #: Every token request is bounded.
 TIMEOUT_SECONDS = 10.0
 
-_OAUTH_ERROR = re.compile(r"^[a-z_]{1,64}$")
+#: The token-endpoint error codes of RFC 6749 §5.2, plus the two §4.1.2.1 codes
+#: servers also send there. Only these are ever echoed: a server may put a
+#: rejected credential in ``error`` itself, and a credential can look like a code.
+_OAUTH_ERRORS = frozenset(
+    {
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+        "server_error",
+        "temporarily_unavailable",
+    }
+)
 
 
 class OAuthTokenError(RuntimeError):
@@ -94,8 +107,14 @@ class OAuthClientCredentialsTokenSource:
         self._expires_at = 0.0
         self._lock = asyncio.Lock()
 
-    def forget(self) -> None:
-        """Drop the cached token -- after a 401, a rotation, or in a test."""
+    def forget(self, token: str | None = None) -> None:
+        """Drop the cached token -- after a 401, a rotation, or in a test.
+
+        With *token*, only when it is still the cached one: a late 401 for a
+        token already replaced must not evict its replacement.
+        """
+        if token is not None and token != self._token:
+            return
         self._token = None
         self._expires_at = 0.0
 
@@ -167,10 +186,10 @@ def _cache_seconds(raw: Any) -> float:
 
 
 def _describe(payload: Any, status: int) -> str:
-    """The OAuth ``error`` code and the status; never ``error_description``."""
+    """A known OAuth ``error`` code and the status; never ``error_description``."""
     if isinstance(payload, dict):
         code = str(payload.get("error") or "")
-        if _OAUTH_ERROR.fullmatch(code):
+        if code in _OAUTH_ERRORS:
             return f"{code} (HTTP {status})"
     return f"HTTP {status}"
 

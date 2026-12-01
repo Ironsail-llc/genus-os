@@ -246,25 +246,41 @@ How it behaves:
   sends no `expires_in`); a burst of calls makes one token request. It replaces
   any static `Authorization` in `headers:`, whatever its case, and every other
   static header is still sent.
-- **A 401 from the MCP server** drops the cached token, mints a new one and
-  retries the request **once**. A second 401 is reported to the agent as an
-  error without the server's response body (a server may echo the token), as is a refusal from the token endpoint (only the OAuth `error` code
-  and the HTTP status are carried, never `error_description`, which some
-  servers use to echo the rejected credential).
+- **A 401 from the MCP server** drops the token that request carried (not one
+  another request has minted since), mints a new one and retries the request
+  **once**.
+- **Errors are reported by HTTP status only.** Any unsuccessful response from
+  the MCP server reaches the agent as `answered HTTP <status>`, never with the
+  server's body, which may echo the token. A refusal from the token endpoint
+  carries the HTTP status and the OAuth `error` code only when it is one RFC
+  6749 defines (`invalid_client`, `invalid_scope` and the like), never
+  `error_description`, since servers echo the rejected credential there.
+- **A token failure never hides the adapter's tools.** A failed mint, or a
+  401 or 403 that survives the retry, fails tool discovery instead of looking
+  like a server with no tools, so nothing is cached and the next run tries
+  again. A tool call gets the same failure as an error result.
 - **Neither the secret nor a token is ever logged.** The engine log names the
   adapter and the client id only.
+- **Exportable.** `genus agent export --include-adapters` keeps `type` and
+  `scope` and replaces `token_url`, `client_id` and `client_secret` with
+  `${NAME}` references listed in `requires.secrets`; the receiving instance
+  registers its own client.
 
 Refused at load, with the reason in the engine log (same as an unknown
 `transport:` — an auth block the engine cannot honour must not load as an
 unauthenticated adapter):
 
-- an `auth.type` other than `oauth_client_credentials`, or an `auth:` that is
-  not a mapping;
+- an `auth.type` other than `oauth_client_credentials`, an `auth:` that is
+  not a mapping, or an `auth:` key left empty;
 - `auth:` on a `stdio` adapter (it applies to `http` only; a stdio server takes
   its credentials through `env:`);
 - a missing `token_url`, `client_id` or `client_secret`, including one whose
   `${VAR}` is unset in the environment;
-- a `token_url` that is not an `http(s)://` URL.
+- a `token_url` or adapter `url` that is not `https://`. Plain `http://` is
+  allowed only to a loopback host (`localhost`, `127.0.0.0/8`, `::1`), for a
+  sidecar or a local development server: the secret rides the token request
+  and the token rides every MCP request, so neither may cross a network in
+  the clear.
 
 ## Verify
 

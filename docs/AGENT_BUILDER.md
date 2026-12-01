@@ -1113,8 +1113,10 @@ it reads as an issued identifier (long, unbroken, letters and digits). A plain
 URL with no userinfo is never treated as one — an endpoint is the thing an
 adapter must state in the clear, and versioned paths like `/v1/_mcp` would
 otherwise become a secret the receiver has to invent. Every name introduced this
-way is added to `requires.secrets`, so the far side supplies its own.
-`command:` is **never** rewritten — an argv element cannot be parameterised
+way is added to `requires.secrets`, so the far side supplies its own. An OAuth
+`auth:` block keeps its `type` and `scope`; its `token_url`, `client_id` and
+`client_secret` are always replaced, because the far side registers its own
+client. `command:` is **never** rewritten — an argv element cannot be parameterised
 without breaking the command — so a credential there refuses the export instead.
 
 **Reproducible.** The same agent exports to the same bytes: members are written

@@ -35,12 +35,14 @@ Adapter YAML format::
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from robothor.engine.oauth_client_credentials import AUTH_TYPE, OAuthClientCredentials
 
@@ -122,19 +124,50 @@ def _resolve_list(lst: list[str]) -> list[str]:
 _AUTH_REQUIRED = ("token_url", "client_id", "client_secret")
 
 
-def _parse_auth(name: str, transport: str, raw: Any) -> tuple[bool, OAuthClientCredentials | None]:
+#: Marks an ``auth`` key that is not in the YAML at all, as opposed to ``auth:``
+#: with no value (``None``), which is a declared block and is refused.
+_ABSENT: Any = object()
+
+
+def _is_safe_oauth_url(url: str) -> bool:
+    """``https://``, or ``http://`` to a loopback host only.
+
+    The client secret rides the token request's body and the minted bearer
+    every MCP request, so neither may cross a network in plaintext. Loopback
+    stays open for a sidecar or a local development server.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+    except ValueError:
+        return False
+    if parts.scheme == "https":
+        return bool(host)
+    if parts.scheme != "http":
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_auth(
+    name: str, transport: str, raw: Any, url: str = ""
+) -> tuple[bool, OAuthClientCredentials | None]:
     """Parse an adapter's ``auth`` block into ``(ok, credentials)``.
 
-    ``(True, None)`` when no block is declared, ``(True, creds)`` when it is
+    ``(True, None)`` when the ``auth`` key is absent (*raw* is :data:`_ABSENT`), ``(True, creds)`` when it is
     valid, ``(False, None)`` when the adapter must be refused (the reason is
     logged here, never with a credential value). Same fail-closed shape as
     an unknown transport: an auth block the engine cannot honour must not load
     as an unauthenticated adapter.
     """
-    if raw is None:
+    if raw is _ABSENT:
         return True, None
     if not isinstance(raw, dict):
-        logger.warning("Adapter '%s' has a non-mapping 'auth' block, skipping", name)
+        logger.warning("Adapter '%s' has an empty or non-mapping 'auth' block, skipping", name)
         return False, None
     auth_type = raw.get("type")
     if auth_type != AUTH_TYPE:
@@ -162,8 +195,17 @@ def _parse_auth(name: str, transport: str, raw: Any) -> tuple[bool, OAuthClientC
             ", ".join(missing),
         )
         return False, None
-    if not values["token_url"].startswith(("https://", "http://")):
-        logger.warning("Adapter '%s' auth token_url must be an http(s) URL, skipping", name)
+    if not _is_safe_oauth_url(values["token_url"]):
+        logger.warning(
+            "Adapter '%s' auth token_url must be an https URL (http only to loopback), skipping",
+            name,
+        )
+        return False, None
+    if not _is_safe_oauth_url(url):
+        logger.warning(
+            "Adapter '%s' with auth must use an https url (http only to loopback), skipping",
+            name,
+        )
         return False, None
     return True, OAuthClientCredentials(
         token_url=values["token_url"],
@@ -184,7 +226,9 @@ def _parse_adapter(data: dict[str, Any]) -> AdapterConfig | None:
         logger.warning("Adapter '%s' has unknown transport '%s', skipping", name, transport)
         return None
 
-    auth_ok, auth = _parse_auth(name, transport, data.get("auth"))
+    auth_ok, auth = _parse_auth(
+        name, transport, data.get("auth", _ABSENT), _resolve_env(data.get("url", ""))
+    )
     if not auth_ok:
         return None
 

@@ -271,6 +271,14 @@ class McpClientSession:
         return await self._send_request("resources/read", {"uri": uri})
 
 
+class McpAuthError(RuntimeError):
+    """An http MCP server's OAuth token could not be minted or was refused.
+
+    Raised rather than returned so discovery never caches it as "no tools".
+    The message never carries the client secret or a token.
+    """
+
+
 class McpHttpSession:
     """Manages a single HTTP-based MCP server connection.
 
@@ -320,25 +328,30 @@ class McpHttpSession:
             headers["Mcp-Session-Id"] = self._session_id
 
         try:
-            r = await self._post(headers, message)
+            r, token = await self._post(headers, message)
             if r.status_code == 401 and self._token_source is not None:
                 # One recovery: the server may have revoked or rotated the
                 # token before its expiry. A second 401 is a real refusal.
                 logger.info(
                     "MCP server '%s' answered 401; re-minting the token once", self.config.name
                 )
-                self._token_source.forget()
-                r = await self._post(headers, message)
+                self._token_source.forget(token)
+                r, token = await self._post(headers, message)
                 if r.status_code == 401:
-                    # The body is not passed on: a server may echo the bearer.
-                    self._token_source.forget()
-                    return {
-                        "error": f"MCP server '{self.config.name}' refused the minted "
-                        "token (HTTP 401)"
-                    }
+                    self._token_source.forget(token)
         except OAuthTokenError as exc:
             logger.warning("MCP server '%s': %s", self.config.name, exc)
-            return {"error": f"MCP server '{self.config.name}' authentication failed: {exc}"}
+            raise McpAuthError(
+                f"MCP server '{self.config.name}' authentication failed: {exc}"
+            ) from None
+
+        if self._token_source is not None and r.status_code >= 400:
+            # Status only: a server may echo the presented bearer in its body.
+            # A refusal raises, so discovery does not cache it as "no tools".
+            status_only = f"MCP server '{self.config.name}' answered HTTP {r.status_code}"
+            if r.status_code in (401, 403):
+                raise McpAuthError(status_only)
+            return {"error": status_only}
 
         if not self.config.stateless and (sid := r.headers.get("Mcp-Session-Id")):
             self._session_id = sid
@@ -352,14 +365,19 @@ class McpHttpSession:
         except (json.JSONDecodeError, ValueError):
             return {"error": f"Unexpected response ({r.status_code}): {text[:200]}"}
 
-    async def _post(self, headers: dict[str, str], message: dict[str, Any]) -> httpx.Response:
+    async def _post(
+        self, headers: dict[str, str], message: dict[str, Any]
+    ) -> tuple[httpx.Response, str | None]:
+        """POST *message*; the response and the minted token it carried, if any."""
         request_headers = dict(headers)
+        token: str | None = None
         if self._token_source is not None:
             # Drop a static Authorization of any case, so the minted bearer is
             # the only one sent.
             for key in [k for k in request_headers if k.lower() == "authorization"]:
                 del request_headers[key]
-            request_headers["Authorization"] = f"Bearer {await self._token_source.token()}"
+            token = await self._token_source.token()
+            request_headers["Authorization"] = f"Bearer {token}"
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
                 timeout=float(self.config.timeout_seconds), transport=self._transport
@@ -367,7 +385,7 @@ class McpHttpSession:
         response: httpx.Response = await self._client.post(
             self.config.url, headers=request_headers, json=message
         )
-        return response
+        return response, token
 
     async def start(self) -> None:
         """No-op for HTTP — connection is stateless per-request."""
@@ -415,7 +433,17 @@ class McpHttpSession:
         return tools or []
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        """Call a tool, with auto-recovery on session expiration."""
+        """Call a tool, with auto-recovery on session expiration.
+
+        An OAuth failure is an error result here, at the tool-call boundary;
+        discovery (``list_tools``) lets it raise so it is never cached.
+        """
+        try:
+            return await self._call_tool(name, arguments)
+        except McpAuthError as exc:
+            return {"error": str(exc)}
+
+    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         await self._ensure_initialized()
         result = await self._send(
             {
