@@ -193,7 +193,7 @@ class TestBlankIdsAreNormalisedBeforeTheEffectIsFingerprinted:
         from dataclasses import replace
         from types import SimpleNamespace
 
-        from robothor.engine.runtime import ExecutionContext, effect_tools, effects
+        from robothor.engine.runtime import ExecutionContext, effect_results, effect_tools, effects
         from robothor.engine.runtime.current import active_context
 
         reserved: list[dict] = []
@@ -214,6 +214,7 @@ class TestBlankIdsAreNormalisedBeforeTheEffectIsFingerprinted:
         monkeypatch.setattr(effects, "mark_dispatched", lambda *a: True)
         monkeypatch.setattr(effects, "finish", lambda *a, **k: True)
         monkeypatch.setattr(effect_tools, "recover", lambda *a: None)
+        monkeypatch.setattr(effect_results, "record", lambda *a: True)
         monkeypatch.setattr("robothor.audit.logger.log_event", lambda *a, **k: None)
         monkeypatch.setattr(
             "robothor.engine.tools.get_registry",
@@ -263,6 +264,41 @@ class TestBlankIdsAreNormalisedBeforeTheEffectIsFingerprinted:
         assert not result.get("tool_crashed"), result
         dal_create.assert_called_once()
         assert dal_create.call_args.kwargs["person_id"] is None
+
+    async def test_other_crm_writes_keep_the_callers_fingerprint(self, journal):
+        """Only the writes whose handler re-checks the admission fingerprint
+        are normalised first. Every other CRM write is fingerprinted as the
+        caller sent it, so a retry of an effect recorded before this change
+        still finds it and is not dispatched a second time."""
+        call, reserved = journal
+        args = {"id": f" {uuid.uuid4()}\n", "status": "DONE"}
+        sent = dict(args)
+        with patch("robothor.crm.dal.update_task", return_value=True):
+            await call("update_task", args)
+        from robothor.engine.runtime import effects
+
+        assert reserved[0]["fingerprint"] == effects.fingerprint("update_task", sent)
+
+    async def test_an_adapter_owned_tool_gets_the_callers_arguments(self, journal, monkeypatch):
+        """An MCP adapter may publish its own `create_note` and take
+        precedence over the native handler. Its schema is its own, so it
+        receives the arguments exactly as the caller sent them."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        call, _ = journal
+        remote = AsyncMock(return_value={"id": "remote-note"})
+        pool = SimpleNamespace(
+            get_session=AsyncMock(return_value=SimpleNamespace(call_tool=remote))
+        )
+        monkeypatch.setattr(
+            "robothor.engine.tools.get_registry",
+            lambda: SimpleNamespace(get_adapter_route=lambda name: "synthetic"),
+        )
+        monkeypatch.setattr("robothor.engine.mcp_client.get_mcp_client_pool", lambda: pool)
+        await call("create_note", {"title": "N", "body": "b", "personId": ""})
+        remote.assert_awaited_once()
+        assert remote.await_args.args[1]["personId"] == ""
 
 
 # Every id-bearing argument in the module, with an id an LLM might invent.
