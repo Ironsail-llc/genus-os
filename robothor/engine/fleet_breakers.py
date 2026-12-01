@@ -1004,6 +1004,14 @@ class SpendVelocityBreaker:
         not enforced here; it stays observe-only in ``pool.py`` / ``admission.py``.
         """
         _, daily_cap, agent_hourly_cap = self._config()
+        if daily_cap <= 0.0 and agent_hourly_cap <= 0.0 and not self._open_scopes:
+            return BreakerDecision(
+                allowed=True,
+                state="closed",
+                mode="enforce",
+                breaker=budget_stops.SPEND_VELOCITY_CAP,
+                scope=agent_id or "fleet",
+            )
         now_ts = self._now()
         with self._lock:
             _, fleet_24h, agent_1h = self._compute_windows(now_ts, agent_id)
