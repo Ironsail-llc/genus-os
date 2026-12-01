@@ -208,7 +208,7 @@ from another system writes through these, keyed by that system's ids.
 
 | Table / column | Purpose |
 |---|---|
-| `crm_companies.parent_company_id` | The company directly above. Same tenant only; a company can never be placed under itself or a descendant (a trigger refuses it, serialized per tenant so two concurrent re-parents cannot close a loop). Deleting the parent row clears it. |
+| `crm_companies.parent_company_id` | The company directly above. Same tenant only; a company can never be placed under itself or a descendant (a trigger refuses it, serialized per tenant so two concurrent re-parents cannot close a loop). Deleting the parent, hard or soft, clears it: the children move to the top level. Every DAL write that changes the hierarchy (re-parent, upsert with a parent, merge, delete) takes the tenant's hierarchy lock before it locks any company row, so they cannot deadlock against each other. |
 | `crm_company_identifiers` | `(tenant, system, identifier) → company`. A company may have several. |
 | `crm_affiliations` | `(tenant, person, company, role)`, unique, with `attributes` (JSON object), `is_active`, `since`, `until`. |
 | `contact_identifiers` | People's outside ids, as before: `channel` is the system name. |
@@ -232,7 +232,8 @@ close_affiliation(person_id, company_id, role)
 list_affiliations(*, person_id=None, company_id=None, role=None, active_only=True, limit=500, offset=0)
 list_affiliations_page(...)                 # same filters: {affiliations, total, offset, limit, hasMore}
 count_affiliations(...)                     # same filters: the total alone
-get_company_view(company_id)                # company, parent, chain, children, people by role, ids
+get_company_view(company_id, *, person_id=None)  # company, parent, chain, children, people by role, ids;
+                                            # person_id narrows the people and their total to one person
 ```
 
 How the upserts behave:
@@ -313,8 +314,10 @@ GET /api/companies/{id}/affiliations?role=&activeOnly=true&limit=100&offset=0
 GET /api/companies/{id}/structure           # parent, chain, children, people by role, ids
 ```
 
-The affiliation routes answer 400 with `{"error"}` when the DAL refuses the
-input (a person or company outside the tenant, a blank role), and every route
+The affiliation routes answer 400 with `{"error"}` for a person or company id
+that is not a UUID, and when the DAL refuses the input (a person or company
+outside the tenant, a blank role). A refusal's error text is fixed; the DAL's
+own message goes to the bridge log, never to the caller. Every route
 is pinned to the request's tenant like the rest of `/api/people` and
 `/api/companies`. The two affiliation lists answer one page,
 `{affiliations, total, offset, limit, hasMore}` (`limit` at most 500), so a
