@@ -267,6 +267,54 @@ def test_enforced_flags_are_pinned_in_the_versioned_dropin():
     assert not disagree, f"drop-in value != the manifest's enforce: {disagree}"
 
 
+def effective_mode_mismatches(
+    environment: dict[str, str], manifest_flags: list[dict]
+) -> dict[str, tuple[str, str]]:
+    """Manifest ``*_MODE`` entries the drop-in does not actually produce.
+
+    Compares what the engine COMPUTES from *environment* — the ``*_ENABLED``
+    gate, the code default and the clamp, via ``flag_audit.effective_value``,
+    the same logic the morning audit runs — against the manifest's recorded
+    mode. A literal comparison of the ``*_MODE=`` line is not enough: a
+    two-rung flag pinned ``MODE=off`` with ``ENABLED=1`` reads ``off`` in the
+    text and runs ``observe``.
+    """
+    gates = flag_audit.mode_gate_map()
+    mismatches: dict[str, tuple[str, str]] = {}
+    for entry in manifest_flags:
+        name = entry["name"]
+        if not name.endswith("_MODE"):
+            continue
+        expected = flag_audit.expected_from_manifest(name, entry["mode"])
+        actual = flag_audit.effective_value(name, environment, gates)
+        if actual != expected:
+            mismatches[name] = (actual, str(expected))
+    return mismatches
+
+
+def test_effective_mode_check_catches_a_clamped_off():
+    """``MODE=off`` on a two-rung flag with its gate on clamps to observe."""
+    manifest = [{"name": "ROBOTHOR_RIP_13_MODE", "mode": "off"}]
+    clamped = {"ROBOTHOR_RIP_13_ENABLED": "1", "ROBOTHOR_RIP_13_MODE": "off"}
+    assert effective_mode_mismatches(clamped, manifest) == {
+        "ROBOTHOR_RIP_13_MODE": ("observe", "off")
+    }
+    gated_off = {"ROBOTHOR_RIP_13_ENABLED": "0"}
+    assert effective_mode_mismatches(gated_off, manifest) == {}
+
+
+def test_dropin_produces_every_manifest_mode():
+    """The versioned drop-in must yield, as the engine computes it, the mode
+    the manifest records for every ``*_MODE`` flag — not just the ones with a
+    ``*_MODE=`` line, so a flag switched off through its gate is checked too."""
+    flags = yaml.safe_load(MANIFEST.read_text())["flags"]
+    mismatches = effective_mode_mismatches(dropin_environment(), flags)
+    assert not mismatches, (
+        "drop-in computes a different mode than infra/flags.yaml records "
+        f"(flag: (effective, manifest)): {mismatches}"
+    )
+
+
 def test_value_set_flags_declare_the_values_the_engine_accepts():
     """A flag whose values are a setting's options, not a rollout ladder,
     declares them with ``values:`` — and they must be exactly what
