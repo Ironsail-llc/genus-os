@@ -220,8 +220,8 @@ see it working. A setting named here is a tunable from [Tuning](#tuning).
   blocks, entity context, context hooks, host state, open tasks, fleet surfaces,
   agent goal) are built concurrently on a small bounded pool, once the agent's
   last in-place warmup had a section slower than 30 ms (until then they are built one
-  after another; a fanned-out agent builds in place every tenth warmup to measure
-  again, and stays there once its sections are fast), and joined in a fixed order, so the text is the same every time
+  after another; a fanned-out agent returns to in place after any fast warmup, and
+  builds in place every tenth warmup to measure again), and joined in a fixed order, so the text is the same every time
   and a turn waits for the slowest section instead of the sum. Memory blocks are read in one statement,
   entity candidates in one query, and identity enrichment is held per chat session
   for up to 15 minutes (a change of who the caller resolves to recomputes it; a

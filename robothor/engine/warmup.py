@@ -999,10 +999,11 @@ def _run_interactive_sections(
     measured the fanned-out preamble at roughly twice the in-place one), so a
     fast instance stays in place and keeps only the statement savings.
 
-    Only in-place timings are remembered: fanned out, a section's time includes
-    waiting on its siblings and would keep the agent fanned out for good. So a
-    fanned-out agent runs in place every ``FAN_OUT_RECHECK_EVERY``-th warmup to
-    measure again, and stays there once its sections are fast.
+    A slow fanned-out timing is not remembered: fanned out, a section's time
+    includes waiting on its siblings and would keep the agent fanned out for
+    good. A fast one is, since in place could only be faster. So a fanned-out
+    agent runs in place every ``FAN_OUT_RECHECK_EVERY``-th warmup to measure
+    again, and stays there once its sections are fast.
     """
     sections: list[str] = []
     timings: dict[str, float] = {}
@@ -1014,6 +1015,12 @@ def _run_interactive_sections(
             _fanned_out_runs_by_agent[fan_out_key] = runs if fan_out else 0
     if fan_out:
         sections = _fan_out(builders, timings)
+        # Fanned out a section can only be slower than in place, so a fast run
+        # here already shows in place is fast; a slow one shows nothing.
+        if timings and max(timings.values()) <= FAN_OUT_MIN_SECTION_SECONDS:
+            with _pool_lock:
+                _slowest_section_by_agent[fan_out_key] = max(timings.values())
+                _fanned_out_runs_by_agent[fan_out_key] = 0
     else:
         for name, fn in builders:
             parts, timings[name] = _timed(fn)
