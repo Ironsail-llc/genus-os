@@ -158,6 +158,160 @@ steps:
 Branches may be any step type except `condition`, `approval`, and nested
 `parallel` — flow control stays at the top level, enforced at load.
 
+#### Triggered by an event
+
+A `hook` trigger runs the workflow when a matching event lands on a stream,
+including one published by a [webhook](event-bus.md#webhook-ingress). The
+event is in the run's context as `event`: `event.type`, `event.stream`,
+`event.id` (set for webhook events only), `event.delivery_id` (empty when the
+sender gave none) and `event.payload`, parsed when it is JSON. Steps template
+it like any other context value; a field the event lacks, such as
+`{{ event.payload.data.message.id }}` when there is no `message`, renders
+empty. The event is stored with the run, as the rest of its context is, for as
+long as workflow runs are kept. Only one run of a workflow is in flight at a time (unless
+its trigger sets `concurrent`, below); by default an event that arrives while it is running is dropped. With `requeue_if_busy: true`
+it waits its turn instead: every event the workflow takes is written to the
+workflow's backlog in Redis before the engine acknowledges it, and the backlog
+runs them one at a time in arrival order, however long the workflow stays busy.
+Nothing is retried on a timer and nothing is dead-lettered for waiting. A
+backlog survives a restart: the next start carries on from the oldest event
+still in it. Only an event whose run never started runs then. A run is marked
+started the moment it begins its first step, and a run cut off after that, by a
+stop or a crash, may already have acted (sent a message), so it is never
+started again: its event is closed with a warning naming the workflow and the
+event id, and whatever steps it had not finished do not run. Under HA every
+replica writes the events it reads to the backlog and only the leader runs it;
+the started mark is a claim, so a new leader never starts a run another replica
+holds. The drop for a busy workflow without `requeue_if_busy` is decided by the
+replica that read the event, so under HA such an event read by another replica
+than the one running the workflow is kept rather than dropped. A backlog holds
+at most as many events as an event stream does (`EVENT_BUS_MAXLEN`, default
+10,000); past that, further events go to `<stream>:dlq`, with an error in the
+log.
+
+```yaml
+id: order-events
+triggers:
+  - type: hook
+    stream: platform
+    event_type: platform.order.created
+    requeue_if_busy: true
+
+steps:
+  - id: handle
+    type: tool
+    tool_name: order_handle
+    tool_args:
+      order_id: "{{ event.payload.data.order.id }}"
+      delivery_id: "{{ event.delivery_id }}"
+    retry_count: 1
+```
+
+A trigger may instead set `concurrent: true` (default `false`): runs of the
+workflow then overlap, up to 100 at once, started in arrival order from the
+same backlog, and no event is ever skipped as busy. Use it for a workflow that only
+hands each event on to something that serialises its own work, such as a
+channel pipeline with its own per-conversation lock; without it, an event that
+lands a moment after another waits for the run before it to finish. Every step must be safe
+to run twice at once, since two events can be in the same step together. A
+concurrent workflow has no `agent` steps, only tool steps and the steps that
+route between them (condition, transform, parallel): an agent step runs one at
+a time per agent and is skipped while that agent is busy, so an overlapping run
+would drop it and still be recorded as completed.
+The setting covers every run of the workflow, whichever trigger starts it, and
+the tool-call rate limit (below) still defers a run as usual. Its runs take a
+slot in the `hooks` execution lane, not the background lane, so a burst of
+events neither waits behind long background runs nor takes their slots:
+`ROBOTHOR_LANE_HOOKS_LIMIT` (default 8) caps how many run at once. A
+workflow without `concurrent` is background work and takes a background slot. A concurrent
+workflow with an `agent` step (at the top level or inside `parallel`), or with
+`requeue_if_busy` on any trigger, is an error: the workflow does not load.
+
+```yaml
+id: example-dispatch
+triggers:
+  - type: hook
+    stream: platform
+    event_type: platform.message.created
+    concurrent: true
+
+steps:
+  - id: dispatch
+    type: tool
+    tool_name: message_dispatch
+    tool_args:
+      message_id: "{{ event.payload.data.message.id }}"
+```
+
+An engine older than this setting ignores it and runs the workflow one run at
+a time, as before.
+
+The payload comes from outside: a tool that receives it validates what it
+is given.
+
+#### Tool-call rate limit
+
+A workflow's tool steps share one ceiling of tool calls a minute, counted
+for the whole workflow across all its runs. It is the fleet default (60)
+unless the workflow sets its own with a top-level `rate_limit_per_minute`
+(a positive integer). Raise it for a workflow that takes bursts, such as a
+hook workflow whose run makes several tool calls:
+
+```yaml
+id: order-events
+rate_limit_per_minute: 120
+```
+
+A call the limit blocks is only early, so the step waits in place: it asks
+the limiter again after 5 seconds, then 10, 20 and every 30, and runs once it
+is admitted. That is the case for a later step, and for any run a cron,
+manual or agent trigger starts. A run can therefore make more calls than its limit, spread over
+time, and no step ever runs twice. The wait counts against the workflow's
+`timeout_seconds`; a step still waiting at the deadline ends the run as
+`timeout`, naming that step. Branches of a `parallel` step wait the same way.
+While a run waits it holds the workflow, so an event that arrives meanwhile is
+handled as for any busy run (see `requeue_if_busy` above), whatever the
+limit's window holds.
+
+A hook-triggered run whose first step is a tool step starts only once the
+limit has room for that call: its event waits in the workflow's backlog
+(above), and the backlog starts the next run as soon as the limiter's window
+frees a slot, reserving that slot for the run's first call, so the call never
+waits in place and is counted once. No step, wait or `retry_count` retry
+happens before then, and the run leaves no `workflow_runs` row until it
+starts. That is the usual shape of a burst: N events drain in arrival order at
+the limit, one run row per event, the last starting about N ÷ limit minutes
+after the first. A burst of 3,000 events at the default 60 a minute takes
+about 50 minutes; at `rate_limit_per_minute: 300` about 10. Raise the limit
+for a workflow whose bursts must finish sooner, counting every tool call a run
+makes, not only the first.
+
+Deferrals are counted, not logged one by one. An event is a deferred run when
+it arrives while the limit's free slots are already spoken for by the events
+waiting ahead of it. The engine counts each one per workflow and per minute
+window (UTC) in Redis, under its own tenant, and when a window closes it logs
+one warning line per workflow that was deferred in it, with what is still
+waiting in that workflow's backlog:
+
+```text
+Workflow runs deferred by the tool-call rate limit: workflow=order-events deferred=15 window=2026-01-01T10:00:00Z backlog=15 oldest=41s
+```
+
+A window with no deferral logs nothing. Each deferred run counts once, however
+many windows it then waits through. `genus doctor --only deferred_runs.recent` sums the last
+hour and warns, naming the workflows that deferred most, once the total passes
+`ROBOTHOR_DEFERRED_RUNS_WARN_THRESHOLD` (default 100), or when a workflow's
+oldest waiting event is more than an hour old; its detail line always gives
+each backlog's depth and oldest age. Past that it sends a
+`warning` alert, a row in the alert digest that does not page; past
+`ROBOTHOR_DEFERRED_RUNS_PAGE_THRESHOLD` (default 500) it sends a `critical`
+alert. From the doctor's own process that reaches a person only when an alert
+channel can deliver outside the engine daemon; otherwise it is recorded as an
+undelivered alert (an `alert_fallback` notification row) and the failing check
+is the signal. Each at most once an hour, an undelivered page every ten
+minutes; see [Deployment](deployment.md#what-it-checks).
+A run resumed after an approval step always waits.
+
 #### Asking a human mid-workflow
 
 An `approval` step suspends the run until a person decides. The run stops
@@ -199,10 +353,42 @@ Or in chat: a delivery agent with the `list_pending_approvals` /
 `approve_workflow_step` / `reject_workflow_step` tools relays the operator's
 answer, and the engine picks it up on the next watchdog tick (≤1 min).
 
+#### Lightweight LLM and classification steps
+
+When a workflow step only needs a single completion, extraction, or classification —
+not a multi-turn tool loop — use `type: llm` or `type: classify`:
+
+```yaml
+  - id: triage
+    type: classify
+    model: fast
+    prompt: "Classify this message: {{ trigger.body }}"
+    categories: [billing, support, spam]
+
+  - id: summarize
+    type: llm
+    model: fast
+    prompt: "Summarize in one sentence: {{ trigger.body }}"
+    max_tokens: 128
+```
+
+- Both step types resolve `model` via `models.tiers` in `_defaults.yaml` (defaulting to the `fast` tier), call the pooled completion layer directly, and are safe inside `parallel` steps and `concurrent: true` workflows.
+- `classify` normalizes the chosen label into `steps.<id>.output_text` and writes `{category, confidence, reasoning}` to `steps.<id>.tool_output`.
+- `llm` writes the response to `steps.<id>.output_text` and, when `output_schema` is provided or a JSON object is returned, writes the parsed object to `steps.<id>.tool_output`.
+
 Or from the Helm: `GET /api/approvals` lists everything waiting on a person —
-workflow steps and `ask_user` questions in one list — and
-`POST /api/approvals/{kind}/{id}` answers one. Both are operator-scoped and
-audited.
+workflow steps, `ask_user` questions and proposed actions (`operation_actions`
+in review, `kind: "action"`) in one list — and
+`POST /api/approvals/{kind}/{id}` answers one. Both are scoped to the tenant
+the session acts in: an owner or admin of that tenant sees and decides only
+its rows, an id from another tenant is a 404, and viewers get a 403. Each
+decision records `operator:<user>` on the row and in the audit log with the
+tenant. The one exception is a member's own proposed action: a `member` or
+`user` gets `{count, pending, scope: "own"}` holding only the actions their
+own interactive turn proposed in a task workspace they can still post in,
+whose task is assigned to them, and may decide only those (recorded as
+`member:<user>`); everything else stays operator-only (see "Answering from
+the Helm" in [System architecture](SYSTEM_ARCHITECTURE.md)).
 
 A **tool-permission escalation** is the third kind and is deliberately not in
 that list: it lives in the engine's memory with a coroutine blocked on it, so a
@@ -554,22 +740,35 @@ required — it is just the impatient version of waiting.
 
 `/api/agent-manifests` is the same flow from the browser, with no ssh session
 and no restart. It renders the same templates, runs the same validation, writes
-the same two files, and calls the engine reconcile itself.
+the same two files, and reconciles the scheduler itself.
+
+The bridge serves these routes to the dashboard, but the work happens in the
+**engine**, the process that mounts the workspace: the bridge checks the
+operator's session, validates the agent id, records the audit event and
+forwards each call to the engine's `/api/admin/agent-manifests` routes
+(`robothor/engine/admin_manifests.py`, which require the `engine:control`
+scope). The bridge never reads or writes the instance's `docs/agents/` or `brain/`
+itself, so it needs no workspace volume, and a deployment that runs several bridge
+replicas against one engine sees one fleet. If the engine cannot be reached, or
+refuses the bridge's credential, every route answers `502` with a `detail`
+sentence; a refusal the engine decided (`404`, `409`, `422`) comes back
+unchanged, the validator's codes included.
 
 | Route | What it does |
 |-------|--------------|
 | `GET /api/agent-manifests` | The fleet, plus a `broken` list naming any manifest that will not load and its error type. One unreadable file lands in `broken`, never in a 500 — a fleet of twenty with one bad manifest lists nineteen |
 | `GET /api/agent-manifests/{id}` | The parsed document, its raw YAML, its instruction file, and its verdict. A broken manifest answers 200 with the verdict, not 404 — "absent" and "unreadable" have different fixes |
-| `POST /api/agent-manifests/validate` | Always 200; the verdict is the payload (`{ok, errors, warnings}`). Send `{manifest}` or `{yaml}` |
+| `POST /api/agent-manifests/validate` | Always 200 when the engine answers; the verdict is the payload (`{ok, errors, warnings}`). Send `{manifest}` or `{yaml}`. Tool names are checked against the engine's own registry; if the registry cannot be built, a `tools_unverified` warning replaces the check rather than blocking the save |
 | `POST /api/agent-manifests` | Scaffold + validate + write + reconcile. `409` on a colliding id, `422` carrying the validator's own codes on refusal |
 | `PATCH /api/agent-manifests/{id}` | Edits only the form-owned paths, bumps `version`, appends a changelog entry, snapshots the previous document, reconciles. Refused only on errors **this edit introduced** — see below |
 | `POST /api/agent-manifests/{id}/enable` \| `/disable` | Sets `schedule.enabled`. Disabling drops the cron, heartbeat and worker jobs on the next reconcile without retiring the agent |
 | `DELETE /api/agent-manifests/{id}` | Body `{"confirm": "<id>"}`. Moves the manifest to the instance's own `docs/agents/retired/` — nothing is unlinked, and the instruction file stays |
-| `POST /api/agent-manifests/{id}/run` | Fires one run now, via the engine's trigger route |
+| `POST /api/agent-manifests/{id}/run` | Fires one run now, through the same in-engine function as `POST /api/agents/{id}/trigger` (`robothor/engine/manual_trigger.py`) |
 
-Every write answers with a `reconcile` block. `applied: false` means the file is
-on disk and the engine has not picked it up yet — the watchdog will, within five
-minutes.
+Every write answers with a `reconcile` block, from a reconcile the engine runs
+in-process right after the write. `applied: false` (with an `error`, such as
+`scheduler not running`) means the file is on disk and the job set has not
+picked it up yet — the watchdog will, within five minutes.
 
 **What an edit is refused for.** Only the errors it INTRODUCED. Every edit is
 validated twice — the document as it was, and as the edit leaves it — and the
@@ -603,7 +802,7 @@ landed and the schedule is unchanged", not "the manifest is now clean". Read
 `pre_existing` before telling an operator their agent is fixed.
 
 **What a PATCH may change.** An edit sets only the paths the form owns
-(`routers/agent_manifests.FORM_OWNED_PATHS`: name, description, department,
+(`FORM_OWNED_PATHS` in `robothor/engine/manifest_store.py`: name, description, department,
 `model.primary`/`fallbacks`, the `schedule` and `delivery` blocks,
 `tools_allowed`/`tools_denied`, `instruction_file`, `version`, `changelog`).
 Everything else in the document survives untouched, including keys the platform
@@ -1122,6 +1321,19 @@ or guarantee a response within the agent deadline. They apply to the session's
 main streaming/non-streaming calls; independently invoked auxiliary model calls
 keep their own routing.
 
+Context compaction summarises with the agent's own chain. To have it try the chain's small/fast model first, name that
+member as `model.compaction`; a value that is not the primary or one of the
+fallbacks is ignored, so compaction never dials a model the chain does not
+already authorise.
+
+```yaml
+model:
+  primary: openrouter/example/large-model
+  fallbacks:
+    - openrouter/example/small-model
+  compaction: openrouter/example/small-model
+```
+
 A 3-unit pipeline: **classifier** → **analyst** → **responder**, connected via CRM tasks and event hooks.
 
 ### Unit 1: Email Classifier
@@ -1145,6 +1357,7 @@ model:
     - openrouter/minimax/minimax-m2.5
     - gemini/gemini-2.5-pro
   reasoning_effort: medium                      # low | medium | high — thinking budget
+  service_tier: default                         # default | priority — the provider's faster lane, where it sells one
 
 schedule:
   cron: "0 6-22/2 * * *"       # safety net every 2h

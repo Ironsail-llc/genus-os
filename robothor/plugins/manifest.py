@@ -29,6 +29,19 @@ logger = logging.getLogger(__name__)
 
 MANIFEST_NAME = "genus-plugin.yaml"
 
+#: Keys that declare WORKSPACE files the plugin ships (agents, workflows,
+#: manifest patches, other files), read by :mod:`robothor.plugins.assets`.
+#: They are lists, but they name no contribution, so they are kept out of
+#: ``declared`` -- the loader's enforce comparison must see exactly what it
+#: saw before these keys existed.
+ASSET_KEYS = ("agents", "workflows", "patches", "files")
+
+#: The optional mirror of a tool plugin's ``remote`` payload key: which of its
+#: tools a parent tenant's agent may run here, by access. A DICT, never a list,
+#: and never a contribution kind.
+REMOTE_TOOLS_KEY = "remote_tools"
+REMOTE_TOOLS_ACCESS = ("read", "write")
+
 
 @dataclass(frozen=True)
 class PluginManifest:
@@ -53,6 +66,12 @@ class PluginManifest:
     #: wheel at ``review`` rather than ``safe`` -- because "nobody declared the
     #: surface at this granularity" is not the same as "the surface matches".
     entry_points: dict[str, set[str]] = field(default_factory=dict)
+    #: OPTIONAL: ``remote_tools: {read: [...], write: [...]}``, the mirror of
+    #: the payload's ``remote`` key. None when the manifest does not use it, in
+    #: which case nothing constrains the payload's declaration. A value that is
+    #: not a dict parses as two EMPTY sets, so the loader refuses any payload
+    #: that offers a remote tool: a malformed promise must not read as none.
+    remote_tools: dict[str, set[str]] | None = None
 
     def declares(self, kind: str) -> set[str]:
         return set(self.declared.get(kind) or set())
@@ -102,7 +121,55 @@ def read_manifest_text(dist: Any) -> str | None:
                     break
         except Exception:  # noqa: BLE001
             raw = None
+    # 3. An EDITABLE install (local development only): its file list holds no
+    #    package files, so the manifest beside the package is found through the
+    #    package's import spec -- located, never imported.
+    if not raw:
+        located = editable_manifest_path(dist)
+        if located is not None:
+            try:
+                raw = located.read_text(encoding="utf-8")
+            except OSError:
+                raw = None
     return raw or None
+
+
+def editable_manifest_path(dist: Any) -> pathlib.Path | None:
+    """``genus-plugin.yaml`` beside an editable distribution's package, or None.
+
+    Only for a distribution whose ``direct_url.json`` says ``editable``; a
+    regular install is answered from its own metadata and file list alone.
+    ``importlib.util.find_spec`` on a top-level name resolves where the
+    package lives without executing it.
+    """
+    import importlib.util
+    import json
+
+    try:
+        info = json.loads(dist.read_text("direct_url.json") or "{}")
+    except Exception:  # noqa: BLE001 - no or unreadable direct_url.json: not editable
+        return None
+    if not (isinstance(info, dict) and (info.get("dir_info") or {}).get("editable")):
+        return None
+    try:
+        entry_points = list(dist.entry_points or ())
+    except Exception:  # noqa: BLE001
+        return None
+    for ep in entry_points:
+        if not str(getattr(ep, "group", "")).startswith("genus."):
+            continue
+        top = str(getattr(ep, "value", "")).split(":", 1)[0].split(".", 1)[0].strip()
+        if not top.isidentifier():
+            continue
+        try:
+            spec = importlib.util.find_spec(top)
+        except (ImportError, ValueError):
+            continue
+        for location in getattr(spec, "submodule_search_locations", None) or ():
+            candidate = pathlib.Path(location) / MANIFEST_NAME
+            if candidate.is_file() and not candidate.is_symlink():
+                return candidate
+    return None
 
 
 def read_manifest(dist: Any) -> PluginManifest | None:
@@ -131,7 +198,7 @@ def parse_manifest(raw: str | None) -> PluginManifest | None:
 
     declared: dict[str, set[str]] = {}
     for kind, value in data.items():
-        if kind in ("name", "contract_version", "entry_points"):
+        if kind in ("name", "contract_version", "entry_points", REMOTE_TOOLS_KEY, *ASSET_KEYS):
             continue
         if isinstance(value, list):
             declared[kind] = {str(v) for v in value if isinstance(v, str | int | float)}
@@ -150,12 +217,23 @@ def parse_manifest(raw: str | None) -> PluginManifest | None:
                     str(n) for n in names if isinstance(n, str | int | float)
                 }
 
+    remote_tools: dict[str, set[str]] | None = None
+    if REMOTE_TOOLS_KEY in data:
+        raw_remote = data.get(REMOTE_TOOLS_KEY)
+        remote_tools = {access: set() for access in REMOTE_TOOLS_ACCESS}
+        if isinstance(raw_remote, dict):
+            for access in REMOTE_TOOLS_ACCESS:
+                names = raw_remote.get(access)
+                if isinstance(names, list):
+                    remote_tools[access] = {str(n) for n in names if isinstance(n, str)}
+
     version = data.get("contract_version")
     return PluginManifest(
         name=str(data.get("name") or ""),
         contract_version=int(version) if isinstance(version, int) else None,
         declared=declared,
         entry_points=entry_points,
+        remote_tools=remote_tools,
     )
 
 

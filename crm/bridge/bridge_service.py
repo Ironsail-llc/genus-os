@@ -25,6 +25,7 @@ import logging
 import httpx
 from fastapi import Depends, FastAPI
 
+from robothor.logging_setup import ensure_logging_configured
 from robothor.sales.api import router as sales_router
 from robothor.sales.ingestion import router as sales_ingestion_router
 
@@ -38,8 +39,9 @@ def _default_tenant() -> str:
     return DEFAULT_TENANT
 
 
-from middleware import AuthMiddleware, CorrelationMiddleware, RBACMiddleware, TenantMiddleware
+from middleware import BridgeMiddleware
 from routers.agent_manifests import router as agent_manifests_router
+from routers.agent_tools import router as agent_tools_router
 from routers.agents import router as agents_router
 from routers.approvals import router as approvals_router
 from routers.audit import router as audit_router
@@ -57,17 +59,23 @@ from routers.integration import router as integration_router
 from routers.logs import router as logs_router
 from routers.memory import router as memory_router
 from routers.memory_facts import router as memory_facts_router
+from routers.n8n import router as n8n_router
 from routers.notes_tasks import router as notes_tasks_router
 from routers.notifications import router as notifications_router
+from routers.org import router as org_router
+from routers.org_remote import router as org_remote_router
 from routers.people import router as people_router
 from routers.plugins import router as plugins_router
 from routers.providers import router as providers_router
 from routers.pursuit_goals import router as pursuit_goals_router
+from routers.rooms import router as rooms_router
 from routers.routines import router as routines_router
 from routers.runs import router as runs_router
+from routers.secrets import router as secrets_router
 from routers.settings import router as settings_router
 from routers.setup import router as setup_router
 from routers.system_health import router as system_health_router
+from routers.telemetry import router as telemetry_router
 from routers.tenants import router as tenants_router
 from routers.users import router as users_router
 from routers.workflows import router as workflows_router
@@ -81,6 +89,9 @@ _bridge_config: dict = {
 }
 
 http_client: httpx.AsyncClient | None = None
+#: The event loop ``http_client`` was opened on. An httpx client belongs to
+#: one loop, so ``engine_request`` shares it only with callers on that loop.
+http_client_loop: asyncio.AbstractEventLoop | None = None
 
 
 async def _routine_trigger_loop():
@@ -93,6 +104,7 @@ async def _routine_trigger_loop():
             await asyncio.sleep(60)
             due = get_due_routines()
             for routine in due:
+                tenant_id = routine.get("tenantId", _default_tenant())
                 task_id = create_task(
                     title=routine["title"],
                     body=routine.get("body"),
@@ -102,7 +114,7 @@ async def _routine_trigger_loop():
                     person_id=routine.get("personId"),
                     company_id=routine.get("companyId"),
                     created_by_agent="routine-trigger",
-                    tenant_id=routine.get("tenantId", _default_tenant()),
+                    tenant_id=tenant_id,
                 )
                 if task_id:
                     advance_routine(routine["id"])
@@ -115,6 +127,7 @@ async def _routine_trigger_loop():
                             "title": routine["title"],
                         },
                         source="bridge",
+                        tenant_id=tenant_id,
                     )
                     logger.info("Routine '%s' triggered → task %s", routine["title"], task_id)
         except asyncio.CancelledError:
@@ -125,8 +138,14 @@ async def _routine_trigger_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global http_client
+    global http_client, http_client_loop
     from robothor.auth.runtime import validate_auth_configuration
+
+    # First, so everything below can be heard. The bridge never configured
+    # logging, and with no handler on the root logger the stdlib drops every
+    # INFO line — the observe rung of tenant switching included. Respects a
+    # handler something else already installed.
+    ensure_logging_configured()
 
     validate_auth_configuration(bind_host=os.environ.get("ROBOTHOR_BRIDGE_HOST", "127.0.0.1"))
     # Say at boot, once, whether this process can complete a sign-in at all.
@@ -134,6 +153,7 @@ async def lifespan(app: FastAPI):
     # not use the SSO exchange), so this is a loud log line rather than a raise.
     sso_secret_present()
     http_client = httpx.AsyncClient(timeout=30.0)
+    http_client_loop = asyncio.get_running_loop()
     from robothor.autonomy.handoff_worker import purge_expired_observations, recover_checks
 
     trigger_task = asyncio.create_task(_routine_trigger_loop())
@@ -152,6 +172,10 @@ async def lifespan(app: FastAPI):
             with suppress(asyncio.CancelledError):
                 await task
         await http_client.aclose()
+        # Forgotten, not just closed: a call after shutdown then takes the
+        # one-off client and reports a dead engine as a 502, not a 500.
+        http_client = None
+        http_client_loop = None
 
 
 # ─── App Assembly ────────────────────────────────────────────────────────
@@ -163,14 +187,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Middleware (applied in reverse order — correlation runs first, then auth,
-# then tenant, then RBAC). AuthMiddleware verifies a bridge-issued token and
-# sets request.state.auth. Authentication is fail-closed unless the bridge is
-# explicitly placed in loopback-only insecure development mode.
-app.add_middleware(RBACMiddleware)
-app.add_middleware(TenantMiddleware)
-app.add_middleware(AuthMiddleware)
-app.add_middleware(CorrelationMiddleware)
+# One pure-ASGI middleware, five steps in order: correlation id, then auth
+# (verifies a bridge-issued token into request.state.auth), then the tenant
+# scope (everything after authentication runs bound to the token's tenant for
+# RLS), then tenant, then RBAC. Authentication is fail-closed unless the bridge
+# is explicitly placed in loopback-only insecure development mode. See
+# BridgeMiddleware for what each step answers.
+app.add_middleware(BridgeMiddleware)
 
 # Routers
 app.include_router(health_router)
@@ -178,6 +201,7 @@ app.include_router(sales_router)
 app.include_router(sales_ingestion_router)
 app.include_router(auth_router)
 app.include_router(agents_router)
+app.include_router(agent_tools_router)
 app.include_router(people_router)
 app.include_router(providers_router)
 app.include_router(conversations_router)
@@ -192,6 +216,9 @@ app.include_router(memory_facts_router)
 app.include_router(routines_router)
 app.include_router(notifications_router)
 app.include_router(tenants_router)
+app.include_router(org_router)
+# Remote tools: a parent's agent using a descendant's connectors (routers/org_remote.py).
+app.include_router(org_remote_router)
 app.include_router(integration_router)
 app.include_router(installed_agents_router)
 # Agent manifests: the Helm's agent builder. Beside installed_agents because
@@ -209,6 +236,10 @@ app.include_router(flag_audit_router)
 # setting whose store happens to be a table -- PATCH /api/settings routes one
 # through the same robothor.flags.store call this router's PATCH makes.
 app.include_router(settings_router)
+# Secrets: names, sources, last change and readers -- never a value. Beside
+# Settings because the Config page shows a credential as a status and sends
+# the operator here, and both read the same settings declarations.
+app.include_router(secrets_router)
 app.include_router(fleet_router)
 app.include_router(runs_router)
 app.include_router(system_health_router)
@@ -216,7 +247,13 @@ app.include_router(system_health_router)
 # both answer "what is this appliance doing right now" — one as numbers, one as
 # the lines the processes actually printed.
 app.include_router(logs_router)
+# The organization's own lines in the shared Datadog account, bounded by the
+# acting tenant's scope. Beside journald: the same question for a tenant.
+app.include_router(telemetry_router)
 app.include_router(workflows_router)
+# External n8n: the operator's own automations outside the engine, as the
+# poller last saw them. Beside workflows for the same reason as automations.
+app.include_router(n8n_router)
 # Automations: the scheduled half of the fleet, joined to what its last run
 # actually did. Beside workflows because the Helm shows them on one screen --
 # a cron'd agent and a workflow are the same question to an operator.
@@ -262,6 +299,9 @@ app.include_router(users_router)
 # changes while the process runs and an import-time decision would keep the
 # wizard alive until the next restart.
 app.include_router(setup_router)
+# Workspaces ("rooms"): per-room access, decided in each handler by
+# robothor.rooms.access; the router answers its own refusals in one shape.
+app.include_router(rooms_router)
 
 # A 422 on the provider/vault routes must not reflect the request body:
 # on those routes the body is a credential.

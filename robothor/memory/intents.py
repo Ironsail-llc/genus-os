@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import logging
 import os
 from typing import Any
@@ -26,6 +25,7 @@ from psycopg2.extras import RealDictCursor
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
+from robothor.engine.json_utils import parse_llm_json
 from robothor.llm import ollama as llm_client
 from robothor.memory import generation
 from robothor.memory.vector_tuning import apply_hnsw_session
@@ -353,7 +353,7 @@ async def infer_intents_from_facts(*, tenant_id: str = "", fact_limit: int = 50)
             format=_INFER_SCHEMA,
             think=False,
         )
-        proposed = json.loads(raw) if isinstance(raw, str) else raw
+        proposed = parse_llm_json(raw, expect=list) if isinstance(raw, str) else raw
     except Exception as e:  # noqa: BLE001 — inference is best-effort
         logger.warning("infer_intents_from_facts failed: %s", e)
         return []

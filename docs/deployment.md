@@ -367,6 +367,27 @@ name, and the credential for each provider comes from the environment. Set one
 key per provider you use and name none you do not: a provider whose key is
 absent is simply never tried.
 
+The fleet default can also be changed from the dashboard's Providers page
+(**Save default**) or the setup wizard. The engine writes `_defaults.yaml` into
+its own manifest directory and reloads it before it answers, so the bridge
+needs no access to the workspace volume for this.
+
+The visual canvas (the dashboard's AI-generated view) has its own, optional
+model: **Canvas model** on the same page, saved by the same **Save default**
+as `model: canvas` in `_defaults.yaml`. A fast model is enough for it. The
+canvas tries, in order, the `DASHBOARD_MODEL` environment variable (an
+override, unset by default), the canvas model, the fleet's `primary`, and
+`ROBOTHOR_LAST_RESORT_MODEL`; the first that answers draws the page. The
+whole chain has one deadline, 15 seconds to decide whether the page needs
+updating and 120 seconds to draw it, shared equally among the models but
+never less than 5 and 30 seconds each, so on a long chain the last models
+may not get a turn: that is why a fast canvas model is worth setting. Leave the
+canvas model at "Same as the fleet default" and the canvas runs on whatever
+the fleet runs on. Every id is dialled exactly as written, with no provider
+prefix added, so the canvas works on any provider the instance has a key for.
+When none of these is set, the canvas falls back to
+`openrouter/google/gemini-2.5-flash-lite`, which needs an OpenRouter key.
+
 | Models | Environment |
 |---|---|
 | `openai/*` | `OPENAI_API_KEY`; `OPENAI_API_BASE` when the key belongs to a regional project (for example a US data-residency key, which `api.openai.com` rejects) |
@@ -374,6 +395,23 @@ absent is simply never tried.
 | `openrouter/*` | `OPENROUTER_API_KEY` |
 | `gemini/*` | `GEMINI_API_KEY` (the Gemini Developer API, not Vertex) |
 | `vertex_ai/*` | `VERTEXAI_CREDENTIALS` holding the service-account JSON itself (or a path to it), `VERTEXAI_PROJECT`, and `VERTEXAI_LOCATION`: a region such as `us-central1`, or the `us` / `eu` multi-region; `global` processes requests in any location, so a residency commitment usually rules it out |
+| `bedrock/*` | The standard AWS credential chain, with no key of its own: a role attached to the engine's service account or instance, or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, plus `AWS_REGION` (or `AWS_REGION_NAME`) naming the Region the request is sent from |
+
+Amazon Bedrock models are named by inference profile, for example
+`bedrock/us.amazon.nova-2-lite-v1:0`: the `us.` prefix keeps processing inside
+United States Regions, where `global.` may route anywhere. The identity needs
+`bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on the
+profile and on the model it routes to. Amazon's own models need nothing more;
+a third-party model on Bedrock is sold through AWS Marketplace, so the account
+also needs a payment method Marketplace accepts, or the first calls are refused
+with an access error that names the payment instrument rather than a
+permission.
+
+A provider that sells a faster lane per request can be asked for it:
+`service_tier: priority` beside `primary` in `_defaults.yaml`, or in one
+agent's `model:` block, puts every call that agent's runs make in the lane.
+It reaches the OpenAI API today, is billed at that provider's premium, and is
+sent to no other route, so a fallback on another provider is unaffected.
 
 Vertex AI is the Gemini surface covered by Google Cloud's enterprise terms; the
 service account needs the Vertex AI User role on the project. The engine-wide
@@ -403,6 +441,20 @@ sudo -u postgres psql -c "GRANT ALL ON DATABASE robothor_memory TO robothor"
 sudo -u postgres psql -d robothor_memory -c "GRANT ALL ON ALL TABLES IN SCHEMA public TO robothor"
 sudo -u postgres psql -d robothor_memory -c "GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO robothor"
 ```
+
+#### Connection poolers
+
+The engine and bridge keep their own connection pool and need a session that
+outlives a transaction: each pooled connection is bound to its tenant and given
+pgvector's scan mode once, and later transactions on it rely on both. Connect
+them to PostgreSQL directly, or through a pooler in **session** mode. A
+transaction-mode pooler (PgBouncer's `pool_mode = transaction`, for example)
+hands each transaction to whichever server connection is free, so the tenant
+binding can belong to another tenant and the scan mode can be missing.
+`genus doctor --only db.session_settings` sets a throwaway session setting and
+reads it back across several transactions; it fails, and `genus doctor` exits
+non-zero, when they do not agree, because a tenant binding that may belong to
+another tenant is a broken data boundary.
 
 **Never hand a SQL file to `psql` to create the schema.** The only thing that
 creates tables is the migrator — `genus init` runs it, the compose stack runs it
@@ -466,6 +518,50 @@ drift — it becomes a permanent, silent gap in the schema. Err early: name the
 last id you are *certain* of and let the remaining migrations apply, since
 re-applying a migration whose objects already exist is the case those files are
 written to tolerate.
+
+#### Rolling back to an older release
+
+Migrations only move forward; rolling back a release does not undo the schema.
+The older release's migrator finds ledger rows its manifest does not list, and
+it decides what they are by number:
+
+| What the older release finds | Verdict | Effect |
+|---|---|---|
+| Every migration it ships, applied and undrifted, plus rows numbered **strictly above** its highest migration | `AHEAD` | Starts. A warning names the newer migrations; `genus doctor` reports `db.migrations` as failing (not fixable) until you roll forward. |
+| An unknown row numbered at or below its highest migration | `MISSING` | Refuses. Usually the newer release's own migration, numbered at or below the older release's highest; sometimes a renamed file or another chain's migration. |
+| A newer row while one of its own migrations is still pending | refused | Refuses. Applying an old migration over a schema a newer one has already changed is not a rollback. |
+| Drift in any migration it ships | `DRIFT` | Refuses, as always. |
+
+**Most rollbacks across a parallel-branch merge are refused.** Nothing makes
+a later release number its migrations above an earlier one's: branches that
+merge in a different order routinely land the same or a lower number (the
+manifest has several migrations sharing one number). If any migration the
+newer release added is numbered at or below the older release's highest, the
+older release reports it as `MISSING` and its migration Job fails. Before you
+roll back, compare the numbers: `genus migrate --status` on the newer release
+lists what it applied, and the older release's `robothor/migrations/manifest.txt`
+shows its highest. When the check fails, restore instead of rolling back.
+
+Code written before a migration is expected to run beside it, because
+migrations here are additive. If the release you are rolling forward from
+shipped a migration that is not (one that drops or renames something the older
+code reads), restore the database from before it instead (see
+[PITR](runbooks/PITR.md)).
+
+One migration is a deliberate exception that does not need a restore:
+`167_agent_schedules_tenant_key` changes the `agent_schedules` primary key from
+`agent_id` to `(tenant_id, agent_id)`. An older release beside it starts as
+usual, and no ledger row needs deleting, but its `ON CONFLICT (agent_id)` upsert
+no longer finds a matching key. Each write logs `Failed to upsert schedule for
+<agent>`, the jobs stay in memory and keep firing, and rows already written stay
+readable; only new and changed schedules stop reaching the table until you roll
+forward. There is no reverse migration, because restoring the old key would
+mean choosing which tenant's row survives.
+
+The rule lives in the release you roll back **to**. Rolling back to a release
+older than it still refuses a newer ledger, and the migration Job fails; roll
+forward again, or restore the database to a point before the newer release
+migrated it.
 
 ### Redis
 
@@ -793,6 +889,66 @@ claim. The engine runs one replica with the `Recreate` strategy, so a
 replicas with rolling updates, so give them a `ReadWriteMany` claim or a
 per-pod volume such as `emptyDir`.
 
+### Running child tenants in one release
+
+Each entry in the chart's `tenants:` list runs one more engine, its own
+workspace and its own tenant identity, beside the root engine, in the same
+release. An empty list (the default) renders nothing extra. The list names
+real tenants, so it belongs in your deployment's values, not in the chart. See
+[Tenant cells](https://github.com/Ironsail-llc/genus-os/blob/main/helm/genus-os/README.md#tenant-cells) in the chart README for
+what an entry renders and how to seed its workspace.
+
+### Claude Code jobs (PR reviewer)
+
+The released `python` image carries a pinned Claude Code CLI and the
+`bubblewrap` and `socat` its Bash sandbox needs; the release workflow's
+top-level `env` holds the version and checksums. Turn the jobs on with
+`engine.coding.enabled`: the chart puts the coding workspace, the repo roots
+and the PR reviewer's clone root under the engine's workspace volume (keep it
+persistent) and selects token auth. Put `CLAUDE_CODE_OAUTH_TOKEN` and
+`GITHUB_TOKEN` in the `engine-providers` Secret, and allow the engine egress to
+the Git host and the model provider.
+
+Under the chart's default pod security the sandbox cannot start: the runtime's
+default seccomp profile refuses its user namespace and the masked `/proc`
+refuses its `/proc` mount, so every job fails at its first shell command.
+`engine.coding.sandbox.relaxPodSecurity: true` lifts exactly those two on the
+engine container (`procMount: Unmasked`, an `Unconfined` or `Localhost`
+seccomp profile) and sets `hostUsers: false` on the engine pod, which needs
+nodes that support user namespaces. Nothing else in the release changes. See
+[Claude Code jobs](https://github.com/Ironsail-llc/genus-os/blob/main/helm/genus-os/README.md#claude-code-jobs)
+in the chart README for every value, and [PR reviewer](PR_REVIEWER.md#on-a-hosted-deployment)
+for the reviewer's own settings.
+
+### Webhook receiver (hooks)
+
+The engine runs as one `Recreate` replica, so webhook deliveries to
+`POST /api/webhooks/{channel}` fail while it restarts. The chart's optional
+`hooks` component serves that path from its own pods (two replicas, a
+surge-only rolling update, a disruption budget): each delivery is verified and
+published to the event stream, and the engine consumes it from there.
+
+```yaml
+hooks:
+  enabled: true
+  channels:
+    example:
+      stream: example
+      secret_env: EXAMPLE_WEBHOOK_SECRET
+      signature_scheme: hmac_hex
+```
+
+`hooks.channels` takes the same keys as `docs/webhooks.yaml` (see
+[Webhook ingress](event-bus.md#webhook-ingress)) and is mounted into the pods
+as their `webhooks.yaml`. Each `secret_env` is read from the `engine-providers`
+Secret. Route the public webhook path to the `<release>-hooks` Service once its
+pods are ready; the engine keeps serving the same path until then. With egress
+policies on, the hooks pods are in the default `redis` and `https` destination
+classes: a `google_oidc` channel fetches Google's signing certificates over
+HTTPS on every push, so an environment layer that overrides those lists must
+keep `hooks` in them. The chart's README ("Hooks") lists every value and the
+network-policy wiring.
+
 ## Production Checklist
 
 - [ ] Set a strong `ROBOTHOR_DB_PASSWORD`
@@ -814,6 +970,11 @@ per-pod volume such as `emptyDir`.
 - [ ] Set `ROBOTHOR_CAPABILITIES_MANIFEST` if the deployment keeps its
       `agent_capabilities.json` outside the workspace
 - [ ] Set up monitoring (health endpoints return JSON)
+- [ ] If a reverse proxy, ingress or tunnel sits in front of the dashboard, let it
+      admit request bodies of about 22 MB on `POST /api/chat/send`: a chat message
+      can carry three 5 MB files, base64-encoded (see
+      [Attaching files](channels/webchat.md#attaching-files)). A smaller limit
+      refuses those messages before they reach the dashboard
 - [ ] Back up PostgreSQL daily (`pg_dump robothor_memory`)
 
 ## Diagnostics (`genus doctor`)
@@ -843,13 +1004,19 @@ genus doctor --fix --dry-run        # say what --fix would repair
 | `database` | PostgreSQL reachable; migrations applied and undrifted; the `service` RBAC role is seeded |
 | `redis` | Redis answers a PING |
 | `models` | a provider credential resolves; the fleet's default model answers a one-token completion; Ollama is reachable |
-| `channels` | Telegram is configured consistently (and `getMe` answers); a Slack bot token, if set, is shaped like one |
+| `channels` | Telegram is configured consistently (and `getMe` answers); a Slack bot token, if set, is shaped like one; `alerts.delivery`: at least one alert channel (Telegram, an `ROBOTHOR_ALERT_FALLBACK_CHANNELS` entry, or `ROBOTHOR_ALERT_WEBHOOK_URL`) can deliver a page, see `docs/runbooks/PAGING.md`, "Fallback channels for a page" (repository only) |
 | `workspace` | Microsoft 365 only (skips on Google): the app credential works, the assistant's inbox and the owner's calendar are readable, a canary mailbox is **denied**, and the owner's mailbox timezone matches the instance. See [Microsoft 365](workspace/microsoft365.md#6-run-the-doctor) |
 | `services` | engine, bridge, orchestrator and vision answer a health endpoint |
-| `manifests` | every agent manifest satisfies the schema; none is present-but-unreadable |
-| `identity` | an operator is configured in `owner.yaml`; an owner account exists so somebody can sign in |
+| `manifests` | every agent manifest satisfies the schema; none is present-but-unreadable; `manifests.unrestricted_role` (recommended) lists every agent that declares no `role:` and so runs with the allow-all default service role; `manifests.prompt_files` (recommended) names every agent whose `instruction_file` or `bootstrap_files` entry does not exist in the workspace (the engine skips it and logs a warning once per agent and path) |
+| `identity` | an operator is configured in `owner.yaml`; an owner account exists so somebody can sign in; `identity.tenant_name` (recommended) warns when the engine's tenant has no display name of its own (empty, the seed's `Default Instance`, or its id), since agents name the organisation by it |
 | `secrets` | the secrets backend is usable; the JWT signing key resolves; the bridge SSO secret is set where auth is enforced |
+| `budget_stops` | `budget_stops.recent` (info): how many `budget_stop` steps the last 24 hours recorded, by stop and mode. See `docs/BUDGETS_AND_STOPS.md` (repository only) |
+| `deferred_runs` | `deferred_runs.recent` (recommended): how many hook workflow runs the tool-call rate limit deferred in the last hour, by workflow, for this doctor's own tenant (`ROBOTHOR_TENANT_ID`, else the default tenant): engines for several tenants can share one Redis, and each tenant's counts are kept apart. It also reports what waits in each hook workflow's backlog now (its depth and the age of its oldest event, deepest five first), and fails when any backlog's oldest event has waited more than an hour. Warns past `ROBOTHOR_DEFERRED_RUNS_WARN_THRESHOLD` (default 100), naming the top five workflows, and alerts in two tiers: past the warn threshold a `warning` alert, which becomes a row in the alert digest and does not page; past `ROBOTHOR_DEFERRED_RUNS_PAGE_THRESHOLD` (default 500, never below the warn threshold) a `critical` alert. A critical alert pages through the sender the engine daemon registers, so from the doctor's own process it reaches a person only when an alert channel can deliver outside the engine daemon; otherwise it is recorded as an undelivered alert, an `alert_fallback` notification row that the operator agent's heartbeat and first interactive turn show under unread alerts, and the doctor's failing check is the signal. The check's detail says which: page sent, page already sent this hour, or page not delivered from this process. Each tier makes at most one attempt an hour per tenant, the hour counted from that tier's last attempt, and a warning already sent does not hold back the page. An attempt that was not delivered is tried again after ten minutes, not on every run, so a doctor run every minute writes at most one undelivered-alert row per ten minutes; `--dry-run` sends nothing. It only reads the counts, so a second run reports the same number. Skips when Redis is unreachable. See [Agent Builder](AGENT_BUILDER.md#tool-call-rate-limit) |
 | `host` | the installed systemd units match the repo (wraps `scripts/instance_doctor.sh`) |
+
+Check ids are dotted `<area>.<name>`, for example `db.migrations` (category
+`database`) or `budget_stops.recent` (category `budget_stops`). `--only` takes
+the full id; `--category` takes the category from the table above.
 
 Installed plugins may add their own checks through the `genus.doctor`
 entry-point group. A plugin's check ids must be prefixed with its distribution
@@ -861,7 +1028,7 @@ its checks skipped and the refusal logged.
 | Severity | Meaning |
 |----------|---------|
 | `required` | the instance does not work. Exit code 1 |
-| `recommended` | it works, but something an operator would want is missing or drifting. Reported, never fatal |
+| `recommended` | it works, but something an operator would want is missing or drifting. Reported; fatal only when `--only` names the check |
 | `info` | recorded for the record; not a verdict |
 
 A check that could not run — no credential, no systemd, Ollama not configured —
@@ -872,7 +1039,7 @@ is reported as `skip` with the reason. A skip is never a pass.
 | Code | Meaning |
 |------|---------|
 | 0 | no required check failed |
-| 1 | a required check failed |
+| 1 | a required check failed, or the one check `--only` named failed, whatever its severity |
 | 2 | the doctor itself could not run (an unknown `--only` id, a registry that would not import) |
 
 2 is deliberately separate from 1: "nothing is wrong" and "nothing was checked"
@@ -886,7 +1053,10 @@ what the re-run found rather than what the repair claimed:
 
 - `db.migrations` — applies pending migrations (the same work as
   `genus migrate`). Drift and a ledger row this checkout does not ship are
-  **not** repairable; they need a human.
+  **not** repairable; they need a human. A row newer than everything this
+  release ships is what rolling back a release leaves behind: it is reported,
+  the release runs, and rolling forward clears it (see
+  [Rolling back to an older release](#rolling-back-to-an-older-release)).
 - `db.rbac_service_role` — executes migration `107_seed_service_role.sql`.
 - `db.rls_coverage` — executes migration `120_tenant_rls_cover_new_tables.sql`, which
   policies every `tenant_id` table that has no `tenant_isolation` policy yet.
@@ -903,6 +1073,26 @@ reported as a failure and the run continues.
 `GET /api/doctor` on the bridge serves the same report as `--json --offline`,
 gated on the operator role. Its `status` and `checks` keys mirror the readiness
 contract so the Helm's Health view renders either payload.
+
+The bridge adds one row of its own, `bridge.engine` (severity `recommended`):
+whether it reaches the engine's `GET /live`. Its `detail` names the address it
+tried as `scheme://host:port/live` — never credentials, a path or a query from
+`ROBOTHOR_ENGINE_URL` — and, on failure, the failure class (`ConnectError`,
+`HTTP 403`, `timeout`). The probe has a two-second budget and runs on every
+request, outside the memo.
+
+The bridge's `/ready` probes the same address but does **not** gate on it: an
+unreachable engine breaks every Helm call the bridge proxies, but not sign-in,
+the CRM or this report, and pulling the bridge out of its Service would take
+those down too. So `/ready` still answers by its own checks and adds two keys:
+
+| Key | Value |
+|-----|-------|
+| `engine` | `"ok"`, or `"unreachable:<class>"` (`unreachable:ConnectError`, `unreachable:HTTP 503`) |
+| `degraded` | `true` when the engine is unreachable; absent otherwise |
+
+Alert on `degraded`, not on the status code. Each failed probe also logs
+`Readiness check engine failed: <class>` at warning level.
 
 It runs **offline**, under a 30-second budget for the whole run on top of the
 per-check five seconds, and its report is **memoised for 30 seconds behind a
@@ -939,8 +1129,48 @@ and only the named row changes — supersession chains are not followed. A secon
 forget is a `409`; a fact in another tenant is a `404`. The audit row carries
 the fact id and the reason, never the text.
 
+`PATCH /api/memory/facts/{id}` corrects one **active** fact: a body of
+`fact_text`, `entities` (a list of names) or both, and a `reason` under the
+same 3–500 rule. Before the row changes, its original text, entities and the
+editing operator are written to `memory_facts_audit` with
+`reason = 'operator_edit'`. The row then carries
+`metadata.operator_confirmed = {at, by}`, which `GET /api/memory/facts` returns
+as `operator_confirmed`, and a recomputed `content_hash`. An edit whose text
+matches another active fact is a `409` ("an active fact with this text already
+exists"); an inactive fact is a `409`, as for forget; another tenant's fact
+is a `404`. A text under 15 characters is a `422` unless the fact's category is
+`decision`, `preference` or `resolution`, because the nightly quality prune
+retires shorter facts in every other category. The
+`memory.edit` audit event carries the fact id and the reason, never the old or
+the new text. **A text edit refreshes the fact's vector when the bridge can
+reach the embedding provider**, in the same request; an entities-only edit, or
+one that saves the same words, leaves the vector alone. When the provider is
+not reachable from the bridge the edit still saves, keeps the old vector and
+sets `metadata.embedding_stale = true`, which the fact payload returns as
+`embedding_stale`: vector search ranks the fact by its old wording until it is
+re-indexed (by a later text edit; there is no background re-index yet). The
+vector is never cleared, because nothing backfills a missing one. The
+embedding gets one attempt within 8 seconds, so an unreachable provider costs
+the save at most that long rather than outlasting the dashboard's 30-second
+request timeout.
+
+**An operator-confirmed fact is the operator's word, and no automatic path
+retires it.** When a later extraction contradicts or updates it, the new
+extraction is stored already superseded by the confirmed fact, so the
+pipeline's reading stays on record while the operator's stays active; the
+nightly quality prune, consolidation, dechurn and resolution capture all skip
+it. Only an operator's forget (or another edit) changes it.
+
+The bridge needs `ROBOTHOR_OLLAMA_URL` and `ROBOTHOR_EMBEDDING_MODEL` to reach
+the embedding provider; without them it tries `127.0.0.1:11434`. On the Helm
+chart the `ollama` egress class admits the bridge, but the chart sets neither
+variable: the deployment supplies them in the bridge's environment.
+
 **Audit.** `GET /api/controls/audit` reads the guardrail change log
 (`feature_flag_audit`, written on every `PATCH /api/controls`), newest first.
+Each change is also a `control.set` event in the audit log (flag, value,
+reason, actor), and a change whose reason is blank or longer than 500
+characters is refused with a 422.
 `GET /api/audit/events.csv` exports the audit log itself — same filters as
 `/api/audit/events`, up to 5,000 rows, as a `text/csv` attachment. Both admit
 the `auditor` role as well as an operator; nothing else on `/api/controls`
@@ -949,9 +1179,23 @@ anything a spreadsheet would evaluate is prefixed with an apostrophe, so an
 audit detail cannot become a formula or carry a credential off the box. A
 failed export is a real `500` rather than an empty file.
 
-`audit_log` has no tenant column, so **the export is appliance-wide**, not
-caller-tenant-wide — the same rows `GET /api/audit/events` has always returned.
-The `<tenant>` in the filename names who exported it, not what is inside.
+An agent's tool calls are recorded with the agent's id as `actor`, so
+`?actor=<agent id>` is the filter by agent identity; the Helm's Audit page
+offers the fleet's ids in an Agent picker for an operator (the fleet listing is
+operator-only, so an auditor types the id into Actor instead), and the export
+carries the same filter.
+
+**Who sees which rows.** Since migration 163 every `audit_log` row records the
+tenant it happened in — a bridge request's *acting* tenant, else the writing
+process's own. The platform tenant's operator or auditor, **at home**, still
+reads the appliance-wide trail: every tenant, independent root tenants such as
+the benchmark sandbox, and the rows written before the migration (which carry
+no tenant). Everyone else — a child tenant's admin, and a root admin acting in
+a child — reads `/api/audit/events`, its CSV and `/api/audit/stats` for the
+acting tenant and, for an owner or admin, its descendants, and never the
+untenanted rows. The `<tenant>` in the filename is the acting tenant. The
+guardrail change log and `/api/audit/guardrails` have no tenant at all and
+stay with the platform's operator or auditor at home.
 
 **Logs.** `GET /api/logs/units` lists the units that may be followed — derived
 from the unit files `scripts/install-units.sh` installs, so a unit added to
@@ -969,6 +1213,23 @@ rather than an error. On a systemd install the bridge runs as
 for: membership of `systemd-journal` is enough for the system journal, and the
 route reports `available: false` rather than empty output if it is missing. In
 Kubernetes and Docker Compose, use the container runtime's own log stream.
+
+**Where a container's logs are.** Pods and containers write their logs to
+standard output, and the cluster's log tool (`kubectl logs`, `docker compose
+logs`, or the log service the cluster ships to) is where they are read. When
+there is no `journalctl` at all, the unavailable answer of `GET /api/logs/units`
+says so in a `hint`; a `journalctl` that is installed but fails gets no hint,
+because that is a systemd host. Every unavailable answer carries `logs_url`:
+the value of `GENUS_LOGS_URL`, or `null` when it is unset. Set it to
+the page where this deployment's logs are viewed and the Logs page links to it.
+With the Helm chart, set `logs.url`; the chart renders `GENUS_LOGS_URL` on the
+bridge only when the value is non-empty. The URL is shown to every operator, so
+it must be **credential-free**: never a link that carries a token.
+
+```yaml
+logs:
+  url: https://logs.example.com/search?service=genus-os
+```
 
 ### Using the Observe pages
 
@@ -995,18 +1256,34 @@ quotes it** — an agent carrying that block keeps repeating the fact until the
 block is rewritten. For a fact under twelve characters the page says the text
 is too short to check against the blocks rather than claiming there are none.
 
+**Edit** corrects a fact that the pipeline got wrong. It opens an editor under
+the fact with its text, its entities as a comma-separated list (shown back as
+chips), and a reason of 3–500 characters for the audit record. Saving keeps the
+original text in the fact's history first, then shows the row as the bridge
+stored it, with an **Operator-confirmed** badge. If another active fact already
+says the same thing, the save is refused with that message and the editor stays
+open. Inactive facts cannot be edited, and a text under 15 characters is
+refused for most facts, because the nightly quality prune would retire it.
+Changing the text refreshes the fact's search vector when the bridge can reach
+the embedding provider. When it cannot, the card says **search index pending**:
+search ranks the fact by its previous wording until it is re-indexed.
+
 **Observe › Audit** has two tabs: the audit log itself, and the guardrail
 change log (every `PATCH /api/controls`, with the reason its operator typed).
 **Export CSV** is a plain download link carrying the same filters the table is
-showing, up to 5,000 rows. It is **appliance-wide** — `audit_log` has no tenant
-column, so it holds every tenant's rows, and the tenant in the filename names
-who exported it, not what is inside. The events tab has no cursor: "Load more"
+showing, up to 5,000 rows. For the platform's operator or auditor at home it is
+the whole appliance; for anyone else it is the acting tenant and, for an owner
+or admin, its descendants. The events tab has no cursor: "Load more"
 re-reads a larger window up to the route's 500-row ceiling, and anything bigger
 is an export.
 
 **Observe › Logs needs journald.** In a container there is none, and the page
-says so in the bridge's own words rather than showing an error — nothing is
-broken. Where journald is present, pick a unit from the derived allowlist,
+says so calmly rather than showing an error — nothing is broken. It says the
+deployment writes its logs to standard output and that they are read with the
+cluster's log tool, shows the bridge's reason underneath, and offers **Open
+logs** (a new tab) when `GENUS_LOGS_URL` is configured. Auto-refresh is hidden
+in that state, because there is nothing to beat, and **Refresh** asks the bridge
+again whether journald is available. Where journald is present, pick a unit from the derived allowlist,
 choose 50/200/1000 lines and a time window, and filter. Auto-refresh is off by
 default and beats every ten seconds when switched on: each read is one
 `journalctl` process on the box. The "window full" notice means the line limit
@@ -1025,15 +1302,80 @@ is reported as what it is: the engine ignores such a file entirely, so every
 plugin that was turned off is loading again. See
 [Disabling and the lockfile](PLUGINS.md#disabling-and-the-lockfile).
 
+### Acting in another tenant from the Helm
+
+A root-tenant owner or admin whose `GET /api/tenants/accessible` lists more
+than one tenant gets a **tenant picker** in the Helm's top bar; anyone with a
+single tenant never sees it. Picking a tenant calls the dashboard's
+`POST /api/session/switch-tenant`, which asks the bridge to switch and keeps
+the acting token inside the existing session cookie (the browser never holds
+it), then reloads the page; an **"Acting as … — Switch back"** banner stays
+under the header until you return home. The bridge refuses unless
+`GENUS_TENANT_SWITCH_MODE=enforce` (see
+[Tenant switching over the API](configuration.md#tenant-switching-over-the-api)),
+and the picker shows that refusal rather than switching. Because a refresh
+always hands back a home token, the dashboard re-enters the acting tenant after
+each refresh and, if that is refused, drops to home and says so.
+
+Every engine call the dashboard makes goes to the engine of the tenant in the
+session's token — a root admin acting in a child tenant, and equally a user
+whose home is a child tenant, on every request. The URL is chosen in three
+steps: `GENUS_TENANT_ENGINE_URLS` (a JSON object `{"<tenant>": "<url>"}`), then
+`GENUS_TENANT_ENGINE_URL_TEMPLATE` (a URL containing the literal `{tenant}`),
+then `ROBOTHOR_ENGINE_URL`. Each of the first two also answers to its older
+alias, `ROBOTHOR_TENANT_ENGINE_URLS` and `ROBOTHOR_TENANT_ENGINE_URL_TEMPLATE`;
+the `GENUS_` name wins when both are set. The root tenant
+(`ROBOTHOR_DEFAULT_TENANT`, default `default`) always uses
+`ROBOTHOR_ENGINE_URL`, and a malformed override or template fails the request
+instead of falling back to the root engine.
+
+### The command centre
+
+An owner or admin of a tenant with child tenants, signed in to that tenant, gets
+**Command centre** at the top of the Workspace group (`?v=org`): one card per
+company with its status in words (OK, Needs attention, No activity, Could not
+read), runs and failures in 24 hours, the 7-day success rate, cost, failing
+agents with the classified reason, agents failing in a row, overdue schedules,
+open and overdue tasks with the oldest overdue ones and their age in days, and
+the last activity, all as of one time shown in the header. The page reads the
+figures when it is opened and when **Refresh** beside that time is clicked,
+never on its own, because each read leaves an audit row in every child.
+Companies needing attention come first. While acting in a child the entry is hidden and the page
+is refused; switch back first. Clicking a card switches into that company when
+`GENUS_TENANT_SWITCH_MODE=enforce`, and is not a link otherwise. Who sees what
+is in [Tenant hierarchy](runbooks/TENANT_HIERARCHY.md#the-command-centre); the
+route is in
+[configuration](configuration.md#the-command-centre-over-the-api).
+
+Each child company's card also carries a **Connected** block, read from
+`GET /api/org/connections` at the same moments as the figures: the company's
+plugins with their versions, their connection checks counted as ok, warn and
+fail with the failing ones named, and how many of its tools a parent's agent
+may use remotely, split into reads and writes. A company whose connections could not be read
+says so in one quiet line. Against a bridge without that route the cards read
+exactly as before, with no error.
+
 ## Health Endpoints
 
 | Service | Endpoint | Expected |
 |---------|----------|----------|
 | Engine | `GET /health` on :18800 | `{"status": "ok"}`; `/ready` is the one an orchestrator gates on, and it carries the fleet check |
-| Orchestrator (RAG API) | `GET /health` on :9099 | `{"status": "ok"}` |
-| Bridge | `GET /health` on :9100 | `{"status": "ok"}`; its `/ready` also checks the orchestrator and the SSO secret |
+| Orchestrator (RAG API) | `GET /health` on :9099 | `{"status": "ok"}`; `optional.vision` (beside `components`, so it never degrades the dashboard's view) reports whether the last proxied vision call reached the vision service (`available`, `last_error`), without affecting `status` |
+| Bridge | `GET /health` on :9100 | `{"status": "ok"}`; its `/ready` also checks the orchestrator and the SSO secret, and reports the engine without gating on it (see below) |
 | Dashboard | `GET /api/health` on :3004 | 200; `/api/ready` is what the compose healthcheck polls |
 | Vision | `GET /health` on :8600 | `{"status": "ok", "mode": "..."}` |
+
+The engine's `/health` also carries `startup_ms`: how long this process took
+from start to READY=1, or `null` while it is still starting. The same number
+is logged once at startup as `STARTUP <total>ms <step>=<ms> ...`, one entry
+per startup step, so a slow restart names the step that cost it. Steps that do
+not depend on one another (resuming interrupted runs, coding jobs, the manifest
+scan and system-prompt warm-up) run concurrently; the order the rest keep is
+written out at the top of `daemon.main`. The manifest directory is read once
+per startup and shared, the database pool and every installed agent's system
+prompt are warm before READY=1, and webchat sessions are read off the event
+loop and applied before any channel (web, Telegram, Slack, inbound) starts, so
+the first message after a restart sees its history.
 
 ## Verified fleet artifacts
 

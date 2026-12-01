@@ -7,6 +7,7 @@ and last run per agent.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import logging
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from robothor import __version__
 from robothor.engine.models import TriggerType
 from robothor.engine.sanitize import sanitize_log
+from robothor.engine.startup import startup_ms
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -53,6 +55,67 @@ except ImportError:  # pragma: no cover - only without the `api` extra
 
 logger = logging.getLogger(__name__)
 
+#: Step columns that are JSONB and go out as JSON, not as their ``str()``.
+_STEP_JSON_COLUMNS = frozenset({"tool_input", "tool_output"})
+
+
+def _workflow_run_detail(run_id: str, tenant_id: str) -> tuple[int, dict[str, Any]]:
+    """``(status, body)`` for ``GET /api/workflows/runs/{run_id}``.
+
+    The step payloads carry whatever the tools saw, so the route needs the
+    control capability (``robothor.engine.auth``), reads only this engine's
+    tenant, and is sent ``no-store``.
+    """
+    import uuid
+
+    try:
+        uuid.UUID(run_id)
+    except ValueError:
+        return 404, {"error": "Run not found"}
+    try:
+        from robothor.db.connection import get_connection
+
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """SELECT id, workflow_id, status, trigger_type, trigger_detail,
+                          steps_total, steps_completed, steps_failed, steps_skipped,
+                          duration_ms, error_message, context,
+                          started_at, completed_at
+                   FROM workflow_runs WHERE id = %s AND tenant_id = %s""",
+                (run_id, tenant_id),
+            )
+            run_row = cur.fetchone()
+            if not run_row:
+                return 404, {"error": "Run not found"}
+            cols = [d[0] for d in cur.description]
+            run_data: dict[str, Any] = {
+                c: str(v) if v is not None else None for c, v in zip(cols, run_row, strict=False)
+            }
+
+            cur.execute(
+                """SELECT step_id, step_type, status, agent_id, agent_run_id,
+                          tool_name, tool_input, tool_output,
+                          condition_branch, output_text,
+                          error_message, duration_ms, started_at, completed_at
+                   FROM workflow_run_steps WHERE run_id = %s
+                   ORDER BY created_at""",
+                (run_id,),
+            )
+            step_rows = cur.fetchall()
+            step_cols = [d[0] for d in cur.description]
+            run_data["steps"] = [
+                {
+                    c: v if c in _STEP_JSON_COLUMNS or v is None else str(v)
+                    for c, v in zip(step_cols, row, strict=False)
+                }
+                for row in step_rows
+            ]
+            return 200, run_data
+    except Exception:
+        logger.exception("Failed to get workflow run")
+        return 500, {"error": "Internal server error"}
+
 
 def validate_engine_auth_configuration() -> None:
     """Fail closed unless the Engine's token-verification mode is safe."""
@@ -62,6 +125,17 @@ def validate_engine_auth_configuration() -> None:
         bind_host=os.environ.get("ROBOTHOR_ENGINE_HOST", "127.0.0.1"),
         require_sso_configuration=False,
     )
+
+
+def _execution_lanes_block() -> dict[str, Any]:
+    """Lane occupancy for /health. Never raises."""
+    try:
+        from robothor.engine.lanes import get_lanes
+
+        return get_lanes().snapshot()
+    except Exception:
+        logger.warning("Execution lanes snapshot failed", exc_info=True)
+        return {"available": False}
 
 
 def _execution_mode_block() -> dict[str, Any]:
@@ -108,7 +182,11 @@ def _install_engine_auth(app: FastAPI, config: EngineConfig) -> None:
 
     @app.middleware("http")
     async def _authenticate_engine_request(request: Request, call_next: Any) -> Any:
-        from robothor.engine.auth import authenticate_http_request
+        from robothor.engine.auth import (
+            SESSION_NO_LONGER_VALID,
+            authenticate_http_request,
+            session_stands,
+        )
 
         try:
             context = authenticate_http_request(request, tenant_id=config.tenant_id)
@@ -118,6 +196,9 @@ def _install_engine_auth(app: FastAPI, config: EngineConfig) -> None:
                 status_code=error.status_code,
             )
         if context is not None:
+            # Off the loop: a cache miss is a SELECT.
+            if not await asyncio.to_thread(session_stands, context):
+                return JSONResponse({"error": SESSION_NO_LONGER_VALID}, status_code=401)
             request.state.auth = context
         return await call_next(request)
 
@@ -127,6 +208,7 @@ def _mount_subsystem_routers(
     config: EngineConfig,
     runner: AgentRunner | None,
     scheduler: Any = None,
+    restore_sessions: bool = True,
 ) -> None:
     """Attach every subsystem that owns its own router.
 
@@ -155,8 +237,11 @@ def _mount_subsystem_routers(
         from robothor.engine.ide import init_ide
         from robothor.engine.ide import router as ide_router
 
-        init_chat(runner, config)
+        init_chat(runner, config, restore=restore_sessions)
         app.include_router(chat_router)
+        from robothor.engine.chat_steer import router as chat_steer_router
+
+        app.include_router(chat_steer_router)  # /chat/steer, /chat/interrupt
         init_ide(runner, config)
         app.include_router(ide_router)
 
@@ -196,6 +281,15 @@ def _mount_subsystem_routers(
 
     register_admin_scheduler(app, scheduler)
 
+    # The agent fleet's files. The workspace is mounted on THIS process, so the
+    # Helm's agent builder reads, writes, validates and runs through here; a
+    # bridge with no workspace volume would otherwise see an empty fleet. One
+    # engine per tenant cell: a child tenant's builder calls reach its own
+    # cell's engine, and ``engine/auth.py`` refuses another tenant's token.
+    from robothor.engine.admin_manifests import register as register_admin_manifests
+
+    register_admin_manifests(app, scheduler, runner)
+
     # Dropping the identity caches. The binding is a row anyone can write; the
     # belief about who a sender IS lives in THIS process for up to 300s, so a
     # revoke from the Helm has to reach here to take effect promptly.
@@ -209,6 +303,26 @@ def _mount_subsystem_routers(
 
     register_admin_approvals(app)
 
+    # What an agent can reach: its tools by source and the MCP servers. The
+    # registry and the pool are objects in THIS process, so the chat's Tools
+    # dialog has to ask here.
+    from robothor.engine.admin_tools import register as register_admin_tools
+
+    register_admin_tools(app)
+
+    # Remote tools: a parent tenant's agent running a tool a plugin here
+    # declared remote. The plugins, the registry and the dispatch live in THIS
+    # process, so the bridge forwards the parent's call here.
+    from robothor.engine.admin_remote_tools import register as register_admin_remote_tools
+
+    register_admin_remote_tools(app)
+
+    # Workspace routes that start runs (a period's edition). The run lives in
+    # THIS process; the bridge serves the rest of /api/rooms.
+    from robothor.engine.rooms_api import register as register_rooms_api
+
+    register_rooms_api(app)
+
     # The receiving half of an armed plugin channel. `Channel.inbound_router`
     # has been a declared-and-empty slot since the channel protocol landed, and
     # a channel that receives over HTTP cannot mount itself. Only channels the
@@ -218,6 +332,11 @@ def _mount_subsystem_routers(
     from robothor.engine.channels.routers import mount_plugin_channel_routers
 
     mount_plugin_channel_routers(app, runner=runner, tenant_id=config.tenant_id)
+
+    # Uniform fleet circuit-breaker inspection and operator kill-switch API.
+    from robothor.engine.routers.breakers import register as register_breakers
+
+    register_breakers(app)
 
 
 async def _sales_runtime_readiness(scheduler: Any) -> str:
@@ -338,14 +457,19 @@ def create_health_app(
     runner: AgentRunner | None = None,
     workflow_engine: Any = None,
     scheduler: Any = None,
+    restore_sessions: bool = True,
 ) -> Any:
-    """Create a lightweight FastAPI health app."""
+    """Create a lightweight FastAPI health app.
+
+    ``restore_sessions=False`` skips the synchronous webchat session restore;
+    :func:`serve_health` then restores them in a thread before it serves.
+    """
     from fastapi import FastAPI
 
     app = FastAPI(title="Genus OS Agent Engine", docs_url=None, redoc_url=None)
 
     _install_engine_auth(app, config)
-    _mount_subsystem_routers(app, config, runner, scheduler)
+    _mount_subsystem_routers(app, config, runner, scheduler, restore_sessions)
 
     # ── Buddy / KAIROS / Extensions API routes ───────────────────────────
 
@@ -982,6 +1106,9 @@ def create_health_app(
                 "bot_configured": bool(config.bot_token),
                 "agents": agents,
                 "execution_mode": _execution_mode_block(),
+                # Milliseconds this process took to reach READY=1; null before.
+                "startup_ms": startup_ms(),
+                "execution_lanes": _execution_lanes_block(),
             }
         except Exception:
             logger.exception("Health check failed")
@@ -1406,54 +1533,12 @@ def create_health_app(
             return {"error": "Internal server error"}
 
     @app.get("/api/workflows/runs/{run_id}")
-    async def get_workflow_run(run_id: str) -> dict[str, Any]:
-        """Get workflow run detail with step results."""
-        try:
-            from robothor.db.connection import get_connection
+    async def get_workflow_run(run_id: str) -> Any:
+        """Workflow run detail with each step's tool name, input, output and error."""
+        from fastapi.responses import JSONResponse
 
-            with get_connection() as conn:
-                cur = conn.cursor()
-                # Get run
-                cur.execute(
-                    """SELECT id, workflow_id, status, trigger_type, trigger_detail,
-                              steps_total, steps_completed, steps_failed, steps_skipped,
-                              duration_ms, error_message, context,
-                              started_at, completed_at
-                       FROM workflow_runs WHERE id = %s""",
-                    (run_id,),
-                )
-                run_row = cur.fetchone()
-                if not run_row:
-                    return {"error": "Run not found"}
-                cols = [d[0] for d in cur.description]
-                run_data: dict[str, Any] = {
-                    c: str(v) if v is not None else None
-                    for c, v in zip(cols, run_row, strict=False)
-                }
-
-                # Get steps
-                cur.execute(
-                    """SELECT step_id, step_type, status, agent_id, agent_run_id,
-                              tool_name, condition_branch, output_text,
-                              error_message, duration_ms, started_at, completed_at
-                       FROM workflow_run_steps WHERE run_id = %s
-                       ORDER BY created_at""",
-                    (run_id,),
-                )
-                step_rows = cur.fetchall()
-                step_cols = [d[0] for d in cur.description]
-                run_data["steps"] = [
-                    {
-                        c: str(v) if v is not None else None
-                        for c, v in zip(step_cols, row, strict=False)
-                    }
-                    for row in step_rows
-                ]
-
-                return run_data
-        except Exception:
-            logger.exception("Failed to get workflow run")
-            return {"error": "Internal server error"}
+        status, body = _workflow_run_detail(run_id, config.tenant_id)
+        return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
 
     # ── v2 Enhancement endpoints ─────────────────────────────────────
 
@@ -1604,50 +1689,16 @@ def create_health_app(
 
         Added 2026-05-06 for the benchmark-runner verification flow — there
         was no in-engine "fire now" mechanism for agents (only for workflows).
-        Reuses the daemon's runner so sub-agent spawning works.
+        Reuses the daemon's runner so sub-agent spawning works. The body is
+        ``manual_trigger.trigger_agent``, shared with the agent builder's
+        ``run`` route.
         """
-        if not runner:
-            return {"error": "Runner not available"}
-        from robothor.engine.config import load_agent_config
-        from robothor.engine.manifest_schema import ManifestSchemaError
-        from robothor.engine.models import TriggerType
-
-        try:
-            agent_config = load_agent_config(agent_id, config.manifest_dir)
-        except ManifestSchemaError as e:
-            # Broken, not absent, and the caller must be able to tell: the fix
-            # for one is editing a manifest, for the other creating an agent.
-            # An unguarded raise here was a 500 with a traceback.
-            logger.error(
-                "Trigger refused: %s manifest failed the schema: %s", agent_id, e.summary()
-            )
-            return {"error": f"Agent manifest refused by the schema (SchemaError): {agent_id}"}
-        if not agent_config:
-            return {"error": f"Agent not found: {agent_id}"}
-
-        import asyncio
-
+        from robothor.engine import manual_trigger
         from robothor.engine.auth import request_context
 
-        auth = request_context(request)
-
-        async def _go() -> None:
-            try:
-                await runner.execute(
-                    agent_id=agent_id,
-                    message=f"Manual trigger via /api/agents/{agent_id}/trigger at {datetime.now(UTC).isoformat()}",
-                    trigger_type=TriggerType.MANUAL,
-                    trigger_detail="api-manual-trigger",
-                    agent_config=agent_config,
-                    tenant_id=auth.tenant_id,
-                    user_id=auth.user_id,
-                    user_role=auth.role,
-                )
-            except Exception:
-                logger.exception("Manual trigger of %s failed", sanitize_log(agent_id))
-
-        asyncio.create_task(_go())
-        return {"status": "started", "agent_id": agent_id}
+        return await manual_trigger.trigger_agent(
+            runner, config.manifest_dir, agent_id, lambda: request_context(request)
+        )
 
     @app.post("/api/workflows/{workflow_id}/execute")
     async def execute_workflow(workflow_id: str, request: Request) -> dict[str, Any]:
@@ -1761,8 +1812,12 @@ async def serve_health(
     runner: AgentRunner | None = None,
     workflow_engine: Any = None,
     scheduler: Any = None,
+    restore_sessions: bool = True,
 ) -> None:
     """Start the health endpoint server.
+
+    ``restore_sessions=False`` when the caller has already restored the
+    webchat sessions (the daemon does, off the loop, before any channel).
 
     ``scheduler`` is the live :class:`CronScheduler` — threaded through so
     ``POST /api/admin/scheduler/reconcile`` acts on THIS process's job registry
@@ -1773,7 +1828,11 @@ async def serve_health(
     import uvicorn
 
     app = create_health_app(
-        config, runner=runner, workflow_engine=workflow_engine, scheduler=scheduler
+        config,
+        runner=runner,
+        workflow_engine=workflow_engine,
+        scheduler=scheduler,
+        restore_sessions=restore_sessions,
     )
     uvi_config = uvicorn.Config(
         app,

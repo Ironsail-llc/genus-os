@@ -30,9 +30,12 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from robothor.engine.sanitize import sanitize_log as _sanitize
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -50,15 +53,64 @@ class ScreenVerdict:
     finding: str = ""
 
 
+_SECTION_SEP = "\n\n---\n\n"
+
+
+def _strip_trusted_platform_prefix(system_prompt: str) -> str:
+    """Strip ONLY the leading platform-owned SECURITY_PREAMBLE and Behavioral Rules.
+
+    Agent-writable sections folded into ``system_prompt`` (instruction files,
+    workspace bootstrap files, and skill catalog descriptions written via
+    ``create_skill``) are preserved so ``screen_cron_prompt`` continues to
+    inspect them for prompt injection.
+
+    Every non-empty line in a leading ``## Behavioral Rules`` section must match
+    ``PLATFORM_RULE_LINES`` verbatim before it is stripped, so an attacker
+    cannot hide injected text behind a spoofed heading.
+    """
+    if not system_prompt:
+        return ""
+    from robothor.engine.config import SECURITY_PREAMBLE
+    from robothor.engine.prompts import PLATFORM_RULE_LINES
+
+    rest = system_prompt
+    if rest.startswith(SECURITY_PREAMBLE):
+        rest = rest[len(SECURITY_PREAMBLE) :]
+        if rest.startswith(_SECTION_SEP):
+            rest = rest[len(_SECTION_SEP) :]
+        else:
+            rest = rest.lstrip("\n")
+
+    if rest.startswith("## Behavioral Rules"):
+        if _SECTION_SEP in rest:
+            head, tail = rest.split(_SECTION_SEP, 1)
+        else:
+            head, tail = rest, ""
+        head_lines = [ln for ln in head.splitlines() if ln.strip()]
+        if head_lines and all(ln in PLATFORM_RULE_LINES for ln in head_lines):
+            rest = tail
+
+    return rest
+
+
 async def screen_run_prompt(
     session: Any,
     *,
     agent_id: str,
     trigger_type: Any,
-    system_prompt: str,
+    system_prompt: str = "",
     message: str,
+    recalled_memory: str = "",
+    external_payloads: Sequence[str] = (),
 ) -> ScreenVerdict:
-    """Screen an unattended run's prompt. Never raises."""
+    """Screen untrusted/agent-writable inputs of an unattended run. Never raises.
+
+    Scans agent-writable portions of ``system_prompt`` (instruction files,
+    bootstrap files, skill catalog) after stripping only the verified leading
+    platform ``SECURITY_PREAMBLE`` and ``## Behavioral Rules`` sections, along
+    with ``message`` (warmup/recalled preamble + trigger payload) and any
+    optional ``recalled_memory`` / ``external_payloads``.
+    """
     from robothor.engine.models import TriggerType
 
     unattended = (TriggerType.CRON, TriggerType.HOOK, TriggerType.WORKFLOW)
@@ -70,10 +122,14 @@ async def screen_run_prompt(
         screen_cron_prompt,
     )
 
+    untrusted_system = _strip_trusted_platform_prefix(system_prompt)
+    untrusted_parts = [
+        p for p in (untrusted_system, recalled_memory, message, *external_payloads) if p
+    ]
+    payload = "\n".join(untrusted_parts)
+
     try:
-        finding = screen_cron_prompt(
-            f"{system_prompt}\n{message}", context=f"{trigger_type.value}:{agent_id}"
-        )
+        finding = screen_cron_prompt(payload, context=f"{trigger_type.value}:{agent_id}")
     except CronPromptInjectionBlockedError as exc:
         return await _block(session, exc)
 

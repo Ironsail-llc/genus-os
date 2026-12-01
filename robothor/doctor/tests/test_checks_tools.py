@@ -256,8 +256,6 @@ class TestTheMetaToolsAreGrantedByDeferral:
 
     @staticmethod
     def _deferral_on(monkeypatch, threshold: int = 2) -> None:
-        monkeypatch.setenv("ROBOTHOR_RIP_16_ENABLED", "1")
-        monkeypatch.delenv("ROBOTHOR_DISABLE_ALL_RIPS", raising=False)
         monkeypatch.setenv("ROBOTHOR_DEFERRED_TOOLS_THRESHOLD", str(threshold))
 
     @pytest.mark.asyncio
@@ -295,10 +293,14 @@ class TestTheMetaToolsAreGrantedByDeferral:
         assert "tool_search" in result.detail
 
     @pytest.mark.asyncio
-    async def test_with_deferral_off_nobody_gets_them(
+    async def test_no_environment_variable_takes_them_away(
         self, instance: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.delenv("ROBOTHOR_RIP_16_ENABLED", raising=False)
+        """Deferral has no switch, so the check grants the meta-tools whatever
+        the environment says."""
+        self._deferral_on(monkeypatch)
+        monkeypatch.setenv("ROBOTHOR_RIP_16_ENABLED", "0")
+        monkeypatch.setenv("ROBOTHOR_DISABLE_ALL_RIPS", "1")
         _write_agent(
             instance,
             "broad",
@@ -306,14 +308,12 @@ class TestTheMetaToolsAreGrantedByDeferral:
             instructions="Use `tool_search` to find a tool.",
         )
         result = await _run("agents.tools_named_but_not_granted")
-        assert result.status == "fail"
-        assert "tool_search" in result.detail
+        assert result.status == "pass", result.detail
 
     @pytest.mark.asyncio
     async def test_a_prohibition_is_never_a_mismatch_either_way(
         self, instance: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.delenv("ROBOTHOR_RIP_16_ENABLED", raising=False)
         _write_agent(
             instance,
             "narrow",
@@ -375,6 +375,88 @@ class TestAdapterToolsResolve:
         result = await _run("agents.tools_named_but_not_granted")
         assert result.status == "fail"
         assert "acme_search" in result.detail
+
+
+class TestPluginToolsResolve:
+    """A loaded plugin's tools are registered tools: the engine serves them."""
+
+    @staticmethod
+    def _plugins(monkeypatch: pytest.MonkeyPatch, state: str = "loaded") -> None:
+        from robothor.plugins.inventory import PluginStatus
+
+        rows = (
+            PluginStatus(
+                name="acme-desk",
+                version="1.0.0",
+                groups=("genus.tools",),
+                state=state,
+                manifest={"contract_version": 1, "declared": {"handlers": ["acme_probe"]}},
+            ),
+        )
+        monkeypatch.setattr("robothor.plugins.inventory.inventory", lambda: rows)
+
+    @pytest.mark.asyncio
+    async def test_a_loaded_plugins_tool_resolves(
+        self, instance: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._plugins(monkeypatch)
+        _write_agent(
+            instance,
+            "desk",
+            {"tools_allowed": ["read_file", "acme_probe"]},
+            instructions="Use `acme_probe` to check the desk.",
+        )
+        result = await _run("agents.tools_named_but_not_granted")
+        assert result.status == "pass", result.detail
+
+    @pytest.mark.asyncio
+    async def test_a_disabled_plugins_tool_still_resolves_to_nothing(
+        self, instance: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._plugins(monkeypatch, state="disabled")
+        _write_agent(instance, "desk", {"tools_allowed": ["read_file", "acme_probe"]})
+        result = await _run("agents.tools_named_but_not_granted")
+        assert result.status == "fail"
+        assert "acme_probe" in result.detail
+
+    @pytest.mark.asyncio
+    async def test_one_doctor_run_measures_the_plugin_inventory_once(
+        self, instance: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every check that judges tool names, and plugins.load, share one
+        measurement: discovery imports every plugin."""
+        from robothor.doctor.checks import plugins as plugin_checks
+        from robothor.plugins.inventory import PluginStatus
+
+        calls: list[int] = []
+        rows = (
+            PluginStatus(
+                name="acme-desk",
+                version="1.0.0",
+                groups=("genus.tools",),
+                manifest={"contract_version": 1, "declared": {"handlers": ["acme_probe"]}},
+            ),
+        )
+
+        def counted() -> tuple[PluginStatus, ...]:
+            calls.append(1)
+            return rows
+
+        monkeypatch.setattr("robothor.plugins.inventory.inventory", counted)
+        _write_agent(instance, "desk", {"tools_allowed": ["read_file", "acme_probe"]})
+        ctx = DoctorContext()
+        for check_id in (
+            "agents.tools_named_but_not_granted",
+            "agents.approval_gate_available",
+            "agents.approval_gate_not_armed",
+            "tools.exec_allowlist_bypasses_denied_tool",
+            "calendar.operator_calendar_writable",
+        ):
+            await _BY_ID[check_id].run(ctx)
+        named = await _BY_ID["agents.tools_named_but_not_granted"].run(ctx)
+        assert named.status == "pass", named.detail
+        await plugin_checks._inventory(ctx)  # plugins.load reads the same cache
+        assert len(calls) == 1
 
 
 # ── agents.tools_named_but_not_granted ────────────────────────────────
@@ -1592,3 +1674,120 @@ class TestTheGateIsOfferedNeverRecommended:
         assert result.status == "pass", result.detail
         assert "not a gap" in result.detail, result.detail
         assert "opt-in" in result.detail, result.detail
+
+
+# ── tools.deferred_tools_reachable ────────────────────────────────────
+
+
+class TestDeferredToolsReachable:
+    """Under deferred loading, a granted tool the model cannot see has to
+    be findable through ``tool_search``, or it is not granted in any sense
+    that matters to the agent."""
+
+    @pytest.fixture(autouse=True)
+    def _defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("ROBOTHOR_DEFERRED_TOOLS_THRESHOLD", raising=False)
+
+    @pytest.mark.asyncio
+    async def test_real_tools_are_reachable(self, instance: Path) -> None:
+        _write_agent(
+            instance,
+            "broad",
+            {"tools_allowed": ["read_file", "gws_gmail_search", "create_person"]},
+        )
+        result = await _run("tools.deferred_tools_reachable")
+        assert result.status == "pass", result.detail
+
+    @pytest.mark.asyncio
+    async def test_a_named_tool_that_is_neither_loaded_nor_searchable_fails(
+        self, instance: Path
+    ) -> None:
+        _write_agent(instance, "broad", {"tools_allowed": ["read_file", "no_such_tool_xyz"]})
+        result = await _run("tools.deferred_tools_reachable")
+        assert result.status == "fail"
+        assert "broad" in result.detail
+        assert "no_such_tool_xyz" in result.detail
+
+    @pytest.mark.asyncio
+    async def test_a_registered_schema_with_no_searchable_words_fails(
+        self, instance: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from robothor.engine.tools import registry as registry_module
+
+        real = registry_module.builtin_schemas
+
+        def with_a_blank_one() -> dict:
+            schemas = real()
+            schemas["is_it"] = {
+                "type": "function",
+                "function": {"name": "is_it", "description": "", "parameters": {}},
+            }
+            return schemas
+
+        monkeypatch.setattr(registry_module, "builtin_schemas", with_a_blank_one)
+        _write_agent(instance, "broad", {"tools_allowed": ["read_file"]})
+        result = await _run("tools.deferred_tools_reachable")
+        assert result.status == "fail"
+        assert "is_it" in result.detail
+
+    @pytest.mark.asyncio
+    async def test_the_shipped_templates_pass(self, stock_instance: Path) -> None:
+        result = await _run("tools.deferred_tools_reachable")
+        assert result.status == "pass", result.detail
+
+
+# ── tools.inability_copy ──────────────────────────────────────────────
+
+
+class TestInabilityCopy:
+    """Instruction text that tells the agent it cannot do something is how an
+    agent with the tool learns to refuse. A reason belongs there instead."""
+
+    @pytest.mark.asyncio
+    async def test_a_bare_inability_outside_a_fence_is_reported(self, instance: Path) -> None:
+        _write_agent(
+            instance,
+            "example-agent",
+            {},
+            instructions="Be helpful.\nI cannot send email.\nYou can't edit code here.\n",
+        )
+        result = await _run("tools.inability_copy")
+        assert result.status == "fail"
+        assert "example-agent" in result.detail
+        assert "I cannot send email." in result.detail
+
+    @pytest.mark.asyncio
+    async def test_a_fenced_example_is_not_reported(self, instance: Path) -> None:
+        _write_agent(
+            instance,
+            "example-agent",
+            {},
+            instructions="Quote it like this:\n```\nI cannot help with that.\n```\n",
+        )
+        result = await _run("tools.inability_copy")
+        assert result.status == "pass"
+
+    @pytest.mark.asyncio
+    async def test_the_shipped_templates_pass(self, stock_instance: Path) -> None:
+        result = await _run("tools.inability_copy")
+        assert result.status == "pass", result.detail
+
+    def test_no_shipped_instruction_template_claims_an_inability(self) -> None:
+        """The stock instance copies manifests only, so read the shipped
+        instruction text directly."""
+        from pathlib import Path as _Path
+
+        from robothor.doctor.checks.tools import inability_claims
+
+        repo = _Path(__file__).resolve().parents[3]
+        found = {
+            str(path.relative_to(repo)): inability_claims(path.read_text())
+            for path in sorted(repo.glob("templates/**/*.md"))
+        }
+        assert {k: v for k, v in found.items() if v} == {}
+
+    def test_conditions_are_not_claims(self) -> None:
+        from robothor.doctor.checks.tools import inability_claims
+
+        assert inability_claims("If you cannot find it, ask.") == []
+        assert inability_claims("- You can't rerun a workflow.") == ["You can't rerun a workflow."]

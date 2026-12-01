@@ -7,13 +7,13 @@ for the Helm UI's marketplace panel.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import tempfile
 from pathlib import Path
 
-from deps import get_tenant_id
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from robothor.engine.sanitize import sanitize_log
@@ -24,28 +24,17 @@ from robothor.templates.safety import (
     validate_identifier,
 )
 from routers._audit import audited
-from routers._operator import require_operator
+from routers._operator import require_root_operator
 from routers.agent_manifests import reconcile_engine_schedules
 
 logger = logging.getLogger(__name__)
 
 
-def _require_primary_tenant(tenant_id: str = Depends(get_tenant_id)) -> None:
-    """Installed-agent state is appliance-global, so deny secondary tenants."""
-    from robothor.constants import DEFAULT_TENANT
-
-    if tenant_id != DEFAULT_TENANT:
-        raise HTTPException(
-            status_code=403,
-            detail="appliance administration not authorized for tenant",
-        )
-
-
-router = APIRouter(
-    prefix="/api/installed-agents",
-    tags=["installed-agents"],
-    dependencies=[Depends(_require_primary_tenant)],
-)
+#: Root-only, every route: installs write the bridge host's OWN workspace — the
+#: platform tenant's fleet. A child tenant's workspace is its engine's volume,
+#: which nothing here can reach, so a child admin (or a root admin acting in a
+#: child) installing here would be writing an agent into somebody else's fleet.
+router = APIRouter(prefix="/api/installed-agents", tags=["installed-agents"])
 
 _WORKSPACE = os.environ.get("ROBOTHOR_WORKSPACE", str(Path("~/robothor").expanduser()))
 MANIFEST_DIR = Path(
@@ -98,6 +87,33 @@ def _has_agent_manifest(agent_id: str) -> bool:
     return manifest.is_file()
 
 
+def _trust_fields(meta: dict[str, object]) -> dict[str, str]:
+    """What the install recorded that the Marketplace view's trust badge reads.
+
+    ``source_sha256``: the digest the bundle was pinned to. ``plugin``: the
+    distribution a ``plugin:<dist>`` agent came in, so the view can show that
+    plugin's signature, scan and drift instead of inventing one for the agent.
+
+    Each key is present only when its value passes the same validator the
+    install wrote it through. ``installed.yaml`` is mutable instance data; a
+    value that is not a digest is not a pin, and the badge must not draw it as
+    one. Absent, the row keeps exactly the shape it had before.
+    """
+    from robothor.templates.instance import validate_plugin_source
+    from robothor.templates.safety import validate_sha256
+
+    fields: dict[str, str] = {}
+    # Suppressed, not logged: an absent value is the common case (a local agent),
+    # and an invalid one costs one field on one row, never the listing.
+    with contextlib.suppress(TemplateSecurityError):
+        fields["source_sha256"] = validate_sha256(meta.get("source_sha256"))
+    source = meta.get("source")
+    if isinstance(source, str) and source.startswith("plugin:"):
+        with contextlib.suppress(TemplateSecurityError):
+            fields["plugin"] = validate_plugin_source(source.partition(":")[2])
+    return fields
+
+
 class InstallRequest(BaseModel):
     slug: str
     variables: dict[str, str] = {}
@@ -111,8 +127,9 @@ class UpdateRequest(BaseModel):
 
 
 @router.get("")
-def list_installed_agents() -> dict[str, object]:
+def list_installed_agents(request: Request) -> dict[str, object]:
     """List all installed agents with version and status info."""
+    require_root_operator(request)
     try:
         from robothor.templates.instance import InstanceConfig
 
@@ -141,9 +158,23 @@ def list_installed_agents() -> dict[str, object]:
             "department": meta.get("department", ""),
         }
         agent_info["has_manifest"] = has_manifest
+        agent_info.update(_trust_fields(meta))
         agents.append(agent_info)
 
     return {"agents": agents, "count": len(agents)}
+
+
+def _invalidate_agent_caches() -> None:
+    """Forget the bridge's cached known-agent set after an install, update or
+    remove, so RBAC checks see the fleet as it now is.
+
+    Called whether or not the act succeeded -- a half-finished install can
+    still have written a manifest. The fleet LISTING is the engine's, and its
+    cache is dropped by the reconcile this is followed by.
+    """
+    import middleware
+
+    middleware.invalidate_known_agents()
 
 
 @router.post("/install")
@@ -160,8 +191,11 @@ async def install_agent(req: InstallRequest, request: Request) -> dict[str, obje
     sits inert until somebody restarts the engine, which is the whole reason the
     marketplace "installed" an agent that never ran.
     """
-    require_operator(request)
-    result = await asyncio.to_thread(_install_from_hub, req, request)
+    require_root_operator(request)
+    try:
+        result = await asyncio.to_thread(_install_from_hub, req, request)
+    finally:
+        _invalidate_agent_caches()
     result["reconcile"] = await reconcile_engine_schedules()
     return result
 
@@ -209,8 +243,11 @@ async def update_agent(agent_id: str, request: Request) -> dict[str, object]:
     Reconciles afterwards: an update can change the agent's cron, and the
     engine is holding the trigger it parsed at boot until it is told otherwise.
     """
-    require_operator(request)
-    result = await asyncio.to_thread(_update_from_hub, agent_id, request)
+    require_root_operator(request)
+    try:
+        result = await asyncio.to_thread(_update_from_hub, agent_id, request)
+    finally:
+        _invalidate_agent_caches()
     result["reconcile"] = await reconcile_engine_schedules()
     return result
 
@@ -259,8 +296,11 @@ async def remove_agent(agent_id: str, request: Request) -> dict[str, object]:
     Reconciles afterwards so the schedule goes with the manifest, instead of the
     engine firing a job for an agent whose config no longer exists.
     """
-    require_operator(request)
-    result = await asyncio.to_thread(_remove_installed, agent_id, request)
+    require_root_operator(request)
+    try:
+        result = await asyncio.to_thread(_remove_installed, agent_id, request)
+    finally:
+        _invalidate_agent_caches()
     result["reconcile"] = await reconcile_engine_schedules()
     return result
 
@@ -316,7 +356,7 @@ async def export_installed_agent(agent_id: str, request: Request) -> Response:
     export is the agent's instructions, and an audit store read by auditors and
     shipped to a SIEM is the last place any of it should appear.
     """
-    require_operator(request)
+    require_root_operator(request)
     return await asyncio.to_thread(_export_archive, agent_id, request)
 
 
@@ -358,7 +398,7 @@ async def export_installed_agent_plan(agent_id: str, request: Request) -> dict[s
     cheaper code path is a plan that can disagree with the thing it describes —
     and the one field that must never disagree is the secret gate's verdict.
     """
-    require_operator(request)
+    require_root_operator(request)
     return await asyncio.to_thread(_export_plan, agent_id, request)
 
 
@@ -410,8 +450,9 @@ def _export_plan(agent_id: str, request: Request) -> dict[str, object]:
 
 
 @router.get("/{agent_id}/readiness")
-def check_readiness(agent_id: str) -> dict[str, object]:
+def check_readiness(agent_id: str, request: Request) -> dict[str, object]:
     """Check hub readiness score for an agent."""
+    require_root_operator(request)
     try:
         from dataclasses import asdict
 

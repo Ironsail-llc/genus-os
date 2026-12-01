@@ -42,6 +42,46 @@ def _bypass(name: str, args: dict[str, Any], ctx: ToolContext) -> bool:
     )
 
 
+def _refused(exc: effects.EffectPendingError) -> dict[str, Any]:
+    """A write the fence refused before dispatch. Nothing was sent.
+
+    Only a repeat of the very call whose outcome is unknown carries that
+    unknown outcome (it may already have happened). Any other refused write has
+    a known outcome: it did not go out, and the result says so.
+    """
+    refusal = {
+        "error": str(exc),
+        "not_sent": True,
+        "retryable": False,
+        "blocked_by": exc.blocked_by(),
+    }
+    if exc.same_action:
+        refusal.update(outcome_unknown=True, effect_id=exc.effect_id)
+    return refusal
+
+
+def _audit_held(
+    name: str, args: dict[str, Any], ctx: ToolContext, exc: effects.EffectPendingError
+) -> None:
+    """A crossing the fence held never reaches its handler, where crossings are
+    audited: write its one row here. The uncertain call is named by its effect
+    id and a digest (the remote tool's argument digest, else the effect's
+    fingerprint), never by its arguments. Nothing for a call that crosses
+    nothing (``audit_answered`` decides)."""
+    from robothor.engine.tools.cross_tenant import audit_answered
+    from robothor.tenancy.remote_contract import OUTCOME_HELD_UNCERTAIN
+
+    digest = exc.target.get("args_digest") or exc.record.get("fingerprint") or ""
+    audit_answered(
+        name,
+        args,
+        ctx,
+        "denied",
+        code=OUTCOME_HELD_UNCERTAIN,
+        held={"effect_id": exc.effect_id, "digest": digest},
+    )
+
+
 def _unknown(identifier: Any, message: str) -> dict[str, Any]:
     return {
         "error": message,
@@ -78,13 +118,18 @@ async def invoke(
     try:
         record = await _reserve(context, name, args, ctx)
     except effects.EffectPendingError as exc:
-        return _unknown(exc.effect_id, str(exc))
+        _audit_held(name, args, ctx, exc)
+        return _refused(exc)
     except Exception:
         logger.warning("Effect admission unavailable; dispatch refused", exc_info=True)
         return {
             "error": "Could not record action admission; no action was dispatched",
             "retryable": False,
         }
+    if record["state"] in ("confirmed", "finished"):
+        from robothor.engine.tools.cross_tenant import audit_answered
+
+        audit_answered(name, args, ctx, "replay")
     if record["state"] == "confirmed":
         if name == "create_task":
             from robothor.engine.runtime.task_report import publish
@@ -161,8 +206,8 @@ async def _dispatch_reserved(
 
     started = False
     try:
-        # Reservation may wait. Recheck stop, lease and deadline before dispatch.
-        denial = await _runtime_denial(name, args, ctx)
+        # Reservation may wait. Recheck stop (afresh), lease and deadline before dispatch.
+        denial = await _runtime_denial(name, args, ctx, fresh_stop=True)
         if denial:
             await asyncio.to_thread(
                 effects.finish, context, record["id"], ctx.run_id, uncertain=False
@@ -225,11 +270,13 @@ async def _dispatch_reserved(
             record["id"], "The action was dispatched, but its outcome could not be recorded"
         )
     if uncertain or verify_success:
-        from robothor.engine.runtime import note_recovery, task_recovery
+        from robothor.engine.runtime import effect_tools
 
-        verifiers = {"create_task": task_recovery.recover, "create_note": note_recovery.recover}
-        verifier = verifiers.get(name)
-        recovered = await asyncio.to_thread(verifier, context, record["id"]) if verifier else None
+        recovered = (
+            await asyncio.to_thread(effect_tools.recover, context, record["id"])
+            if effect_tools.has_verifier(name)
+            else None
+        )
         if recovered is not None:
             if verify_success and not uncertain:
                 # First-call acknowledgement plus host readback is verification,

@@ -18,6 +18,7 @@ import logging
 import os
 import sys
 import threading
+import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
@@ -34,9 +35,6 @@ logger = logging.getLogger(__name__)
 
 _pool: psycopg2.pool.ThreadedConnectionPool | None = None
 _pool_lock = threading.Lock()
-
-
-_POOL_GETCONN_TIMEOUT = 10  # seconds to wait for a connection before raising
 
 
 class DatabaseGuardError(RuntimeError):
@@ -187,18 +185,17 @@ def get_pool(minconn: int = 2, maxconn: int = 30) -> psycopg2.pool.ThreadedConne
         return _pool
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _rls_enabled() -> bool:
     """Whether connections should scope themselves to a tenant via RLS.
 
     Off by default: migration 081 leaves the policy permissive when
     ``app.tenant_id`` is unset, so nothing changes until this is turned on.
     """
-    return os.environ.get("ROBOTHOR_RLS_ENABLED", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    return _env_flag("ROBOTHOR_RLS_ENABLED")
 
 
 # One-shot latch: warn once per process, not on every pooled connection.
@@ -214,12 +211,28 @@ _warned_superuser = False
 # concurrent production run.
 _tenant_override: ContextVar[str | None] = ContextVar("db_tenant_override", default=None)
 
+#: The override value :func:`unbound_scope` sets. Not a tenant id: a NUL byte
+#: cannot appear in a Postgres text value, so no real tenant can collide with it.
+_UNBOUND = "\x00unbound"
+
 
 def effective_tenant() -> str:
-    """The tenant this context's connections bind to. Override, then env."""
+    """The tenant this context's connections bind to. Override, then env.
+
+    Inside :func:`unbound_scope` this is ``""`` — the permissive branch of the
+    migration-081 policy.
+    """
     override = _tenant_override.get()
+    if override == _UNBOUND:
+        return ""
     if override:
         return override
+    return process_tenant()
+
+
+def process_tenant() -> str:
+    """The tenant this process runs as, from its environment: ``ROBOTHOR_TENANT_ID``,
+    else ``ROBOTHOR_DEFAULT_TENANT``, else ``""``. No context override applies."""
     return os.environ.get("ROBOTHOR_TENANT_ID", "") or os.environ.get("ROBOTHOR_DEFAULT_TENANT", "")
 
 
@@ -245,8 +258,15 @@ def current_tenant_scope() -> str | None:
     different tenant than the connection is bound to is refused by the RLS
     ``WITH CHECK``, and the refusal surfaces as an opaque InsufficientPrivilege
     at INSERT time rather than at the point the wrong tenant was chosen.
+
+    ``None`` inside :func:`unbound_scope` too: it binds no tenant, so a caller
+    that defaults a tenant from the scope falls back to its own default rather
+    than writing under a sentinel.
     """
-    return _tenant_override.get()
+    override = _tenant_override.get()
+    if override == _UNBOUND:
+        return None
+    return override
 
 
 #: pgvector walks the hnsw graph BEFORE applying WHERE predicates, so a
@@ -328,12 +348,13 @@ def _apply_tenant_scope(conn: psycopg2.extensions.connection) -> None:
     DAL that forgets its WHERE clause — the bridge's crm_dal.py has zero tenant
     predicates — cannot leak across tenants.
 
-    The scope is applied on EVERY checkout, including when there is no tenant to
-    bind: ``set_config`` is session-level, so a pooled connection that was last
-    used inside a ``tenant_scope`` block would otherwise carry that binding into
-    the next borrower and silently empty its result set. Writing an empty string
+    The scope is applied whenever a checkout's tenant differs from the one the
+    connection's session carries, including when there is no tenant to bind:
+    ``set_config`` is session-level, so a pooled connection that was last used
+    inside a ``tenant_scope`` block would otherwise carry that binding into the
+    next borrower and silently empty its result set. Writing an empty string
     restores the policy's permissive branch, which is exactly the pre-scope
-    behaviour.
+    behaviour. :func:`_apply_session_settings` decides when.
 
     Inert while the app connects as a SUPERUSER: superusers bypass RLS
     unconditionally. Migration 082 creates the non-superuser ``robothor_app``
@@ -357,41 +378,73 @@ def _apply_tenant_scope(conn: psycopg2.extensions.connection) -> None:
         raise
 
 
+_RLS_WIDENING_DOC = """The platform's two deliberate RLS widenings, documented once.
+
+Both take the permissive branch of the migration-081 policy (an empty
+``app.tenant_id``), so a query inside either can read every tenant's rows.
+Neither is a convenience; each is pinned to its callers by a grep test, and
+a new caller reds that test on purpose.
+
+``read_every_tenant_in_transaction(conn)`` — THIS TRANSACTION, on a
+connection already checked out.
+    ``set_config(..., is_local => true)``, so the relaxation reverts on
+    commit or rollback and a pooled connection cannot carry it to the next
+    borrower. Refuses an autocommit connection, where it would revert before
+    the next statement. Pinned to its callers by
+    ``test_benchmark_decontamination.py::
+    TestTheRlsWideningCallersArePinned``. Three are the benchmark **audit and
+    spend** queries ``analytics._benchmark_spend``,
+    ``analytics.get_fleet_health`` and ``tracking.get_agent_stats``. Two are
+    the operator-only account move, ``accounts.move_account`` and its lookup
+    ``accounts.accounts_for_email`` (``genus tenant move-account``), which by
+    definition reads one tenant and writes another. One is the operator-only
+    workload move, ``tenancy.move_workload.move_workload`` (``genus tenant
+    move-workload``), for the same reason. From
+    2026-09-13 every graded task run executes as the ``benchmark-sandbox``
+    tenant, so a query bound to the owning tenant cannot see the fleet's own
+    benchmark traffic at all — ``/costs`` reported ``benchmark_cost_usd =
+    0.0`` and the decontamination rollout's observe rung went silent.
+    Widening the WHERE clause alone does not fix that: RLS filters the rows
+    before the predicate is reached. Use it only for a query already
+    restricted to rows no tenant owns in the ordinary sense, or for an
+    operator action that must span tenants by definition. Deliberately not
+    suppressed on error: a query that believes it can see every tenant and
+    cannot returns a wrong number silently.
+
+``with unbound_scope():`` — every connection CHECKED OUT inside the block.
+    Sets this context's tenant override to an "unbound" sentinel, so
+    ``_apply_tenant_scope`` binds ``app.tenant_id = ''`` at checkout (a
+    session-level setting, re-applied by the next checkout, so the pool is
+    safe for the same reason it is after any ``tenant_scope``). It overrides
+    an enclosing ``tenant_scope`` — which is the point: the bridge binds every
+    authenticated request to its token's tenant, and a sign-in has to find an
+    account before anyone knows which tenant it is in. ``(idp_issuer,
+    idp_subject)`` is unique platform-wide, so a lookup bound to the default
+    tenant misses a child tenant's account, ``jit_provision`` then INSERTs a
+    duplicate, and sign-in 500s on a UniqueViolation. Pinned by
+    ``tests/test_unbound_scope_callers.py`` to the sign-in paths only: the
+    bridge's ``/api/auth`` sso, login, refresh, logout and switch-tenant
+    routes, and ``accounts.get_account_by_idp``, ``jit_provision``,
+    ``rotate_session`` and ``login_account_for_email`` (password
+    sign-in for an account in any tenant). ``current_tenant_scope()`` reports ``None``
+    inside it, so nothing that defaults a tenant from the scope writes under
+    the sentinel.
+
+Both are no-ops while ``ROBOTHOR_RLS_ENABLED`` is unset, and both are inert
+for a SUPERUSER connection, which bypasses RLS anyway.
+"""
+
+
+@contextmanager
+def unbound_scope() -> Generator[None, None, None]:
+    token = _tenant_override.set(_UNBOUND)
+    try:
+        yield
+    finally:
+        _tenant_override.reset(token)
+
+
 def read_every_tenant_in_transaction(conn: psycopg2.extensions.connection) -> None:
-    """A deliberate RLS widening: let THIS TRANSACTION read every tenant's rows.
-
-    Not a convenience and not a bug fix — a widening of row-level security,
-    scoped as narrowly as the mechanism allows, and pinned to its three call
-    sites by ``test_benchmark_decontamination.py::
-    TestTheRlsWideningHasExactlyThreeCallers``. Those three are the benchmark
-    **audit and spend** queries: ``analytics._benchmark_spend``,
-    ``analytics.get_fleet_health`` and ``tracking.get_agent_stats``. A fourth
-    caller reds that test on purpose, because every call site added here is
-    another query that can read across tenants.
-
-    The RLS policy (migration 081) has a permissive branch for an empty
-    ``app.tenant_id``; this takes it, with ``set_config(..., is_local => true)``
-    so the relaxation is scoped to the current transaction and reverts on
-    commit or rollback. A pooled connection therefore cannot carry it to the
-    next borrower — the failure mode ``_apply_tenant_scope`` exists to prevent.
-
-    **Use this only for a query that is already restricted to rows no tenant
-    owns in the ordinary sense.** The one caller class today is the benchmark
-    spend break-out: from 2026-09-13 every graded task run executes as the
-    ``benchmark-sandbox`` tenant, so a query bound to the owning tenant cannot
-    see the fleet's own benchmark traffic at all — ``/costs`` reported
-    ``benchmark_cost_usd = 0.0`` and the decontamination rollout's observe rung
-    went silent. Widening the WHERE clause alone does not fix that: RLS filters
-    the rows before the predicate is reached, so without this the fix is inert
-    on exactly the instances that turned isolation on.
-
-    A no-op when RLS is disabled, and deliberately not suppressed on error: a
-    query that believes it can see every tenant and cannot returns a wrong
-    number silently.
-
-    Args:
-        conn: the connection whose current transaction is relaxed.
-    """
     if not _rls_enabled():
         return
     if getattr(conn, "autocommit", False):
@@ -405,9 +458,61 @@ def read_every_tenant_in_transaction(conn: psycopg2.extensions.connection) -> No
         cur.execute("SELECT set_config('app.tenant_id', '', true)")
 
 
+#: What each pooled connection's SESSION currently carries, as applied by
+#: :func:`_apply_session_settings`: ``{"ann": mode, "tenant": tenant}``. Keyed
+#: weakly by the connection object, so a connection the pool closes and drops
+#: takes its entry with it and a new connection always starts unknown.
+#:
+#: This assumes the session outlives a transaction: the platform must talk to
+#: PostgreSQL directly or through a session-mode pooler, never a
+#: transaction-mode one (``genus doctor``'s ``db.session_settings`` checks it).
+_session_memo: weakref.WeakKeyDictionary[Any, dict[str, str]] = weakref.WeakKeyDictionary()
+_session_memo_lock = threading.Lock()
+
+
+def _forget_session(conn: object) -> None:
+    with _session_memo_lock:
+        _session_memo.pop(conn, None)
+
+
+def _apply_session_settings(conn: psycopg2.extensions.connection) -> None:
+    """Bring this connection's session to the current tenant and scan mode.
+
+    Runs with the connection in autocommit, so the settings are committed on
+    their own and a rollback of the caller's transaction cannot silently undo
+    them behind the memo. Each setting is sent only when the memo says the
+    session carries something else -- in particular a connection last used
+    by a different tenant ALWAYS re-runs ``set_config``.
+    """
+    with _session_memo_lock:
+        known = dict(_session_memo.get(conn, {}))
+
+    _warn_once_about_a_superuser_connection(conn)
+    if _rls_enabled():
+        tenant = effective_tenant()
+        if known.get("tenant") != tenant:
+            # Forget first: if the bind fails the connection's state is unknown.
+            _forget_session(conn)
+            _apply_tenant_scope(conn)
+            known["tenant"] = tenant
+    if known.get("ann") != ANN_ITERATIVE_SCAN_MODE:
+        # Best-effort; remembered either way so an older pgvector does not
+        # pay a failing statement on every checkout.
+        _apply_ann_scan_mode(conn)
+        known["ann"] = ANN_ITERATIVE_SCAN_MODE
+
+    with _session_memo_lock:
+        _session_memo[conn] = known
+
+
+unbound_scope.__doc__ = _RLS_WIDENING_DOC
+read_every_tenant_in_transaction.__doc__ = _RLS_WIDENING_DOC
+
+
 @contextmanager
 def get_connection(
     autocommit: bool = False,
+    read_only: bool = False,
 ) -> Generator[psycopg2.extensions.connection, None, None]:
     """Get a connection from the pool.
 
@@ -417,76 +522,47 @@ def get_connection(
                 cur.execute("SELECT 1")
         # Connection is returned to pool automatically.
         # On exception, transaction is rolled back.
+
+    ``read_only=True`` declares that the block only reads. It then runs
+    without a transaction (no BEGIN, no COMMIT), so each statement sees its
+    own snapshot and any write it did make would commit at once.
+
+    ``pool.getconn()`` runs in the caller's thread. It never waits for a
+    connection to come free -- psycopg2 raises ``PoolError`` at once when the
+    pool is exhausted. Opening a NEW connection holds the pool lock and is
+    bounded by libpq's ``connect_timeout`` (``ROBOTHOR_DB_CONNECT_TIMEOUT``;
+    0 means wait forever), so against a database that silently drops packets
+    checkouts that must open a connection queue behind each other, the k-th
+    waiting up to about k times ``connect_timeout``. Checkouts served from
+    idle pooled connections are unaffected once the lock is free.
     """
     pool = get_pool()
-    # Use a threading timeout to avoid blocking indefinitely when pool is exhausted
-    conn = None
-    acquisition_error: Exception | None = None
-    acquired = threading.Event()
-    state_lock = threading.Lock()
-    cancelled = False
-
-    def _get() -> None:
-        nonlocal conn, acquisition_error
-        try:
-            candidate = pool.getconn()
-        except Exception as exc:
-            with state_lock:
-                acquisition_error = exc
-            acquired.set()
-            return
-
-        # A timed-out caller cannot consume the eventual result. Coordinate
-        # cancellation under a lock so a connection obtained at the timeout
-        # boundary is always returned to the pool instead of being orphaned.
-        return_late_connection = False
-        with state_lock:
-            if cancelled:
-                return_late_connection = True
-            else:
-                conn = candidate
-            acquired.set()
-        if return_late_connection:
-            pool.putconn(candidate)
-
-    t = threading.Thread(target=_get, daemon=True)
-    t.start()
-    if not acquired.wait(timeout=_POOL_GETCONN_TIMEOUT):
-        late_connection = None
-        with state_lock:
-            cancelled = True
-            # Cover the boundary race where the worker published a connection
-            # immediately after Event.wait returned false.
-            if conn is not None:
-                late_connection = conn
-                conn = None
-        if late_connection is not None:
-            pool.putconn(late_connection)
-        raise ConnectionError(
-            f"Could not acquire DB connection within {_POOL_GETCONN_TIMEOUT}s — pool exhausted"
-        )
-    if conn is None:
-        if acquisition_error is not None:
-            raise ConnectionError(
-                "Failed to acquire DB connection from pool"
-            ) from acquisition_error
-        raise ConnectionError("Failed to acquire DB connection from pool")
     try:
-        if autocommit:
-            conn.autocommit = True
-        _apply_tenant_scope(conn)
-        _apply_ann_scan_mode(conn)
+        conn = pool.getconn()
+    except Exception as exc:
+        raise ConnectionError("Failed to acquire DB connection from pool") from exc
+
+    transactional = not (autocommit or read_only)
+    try:
+        conn.autocommit = True
+        _apply_session_settings(conn)
+        if transactional:
+            conn.autocommit = False
         yield conn
-        if not autocommit:
+        if transactional:
             conn.commit()
-    except Exception:
-        if not autocommit:
+    except BaseException:
+        if transactional and not conn.closed:
             conn.rollback()
         raise
     finally:
-        if autocommit:
-            conn.autocommit = False
-        pool.putconn(conn)
+        try:
+            if conn.closed:
+                _forget_session(conn)
+            elif conn.autocommit:
+                conn.autocommit = False
+        finally:
+            pool.putconn(conn)
 
 
 def release_connection(conn: psycopg2.extensions.connection) -> None:
@@ -501,3 +577,5 @@ def close_pool() -> None:
     if _pool is not None:
         _pool.closeall()
         _pool = None
+    with _session_memo_lock:
+        _session_memo.clear()

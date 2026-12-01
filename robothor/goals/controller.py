@@ -149,7 +149,9 @@ class GoalController:
         from robothor.engine.runtime import ExecutionContext, RunRequest
 
         tenant = self.config.tenant_id
-        config = load_agent_config_or_broken("main", self.config.manifest_dir, "goal pursuit")
+        config = load_agent_config_or_broken(
+            "main", self.config.manifest_dir, "goal pursuit", trigger_type=TriggerType.CRON
+        )
         remaining = self.run_budget(goal, config)
         # Name the goal whose ceiling actually bound this run. A child with its
         # own generous ceiling can still be stopped by a nearly-spent parent,

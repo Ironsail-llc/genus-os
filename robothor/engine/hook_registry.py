@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from robothor.engine.json_utils import strip_llm_wrappers
 from robothor.engine.task_registry import get_task_registry
 
 if TYPE_CHECKING:
@@ -435,8 +436,13 @@ class HookRegistry:
 
     async def _run_command(self, hook: LifecycleHook, context: HookContext) -> HookResult:
         """Run shell command. Exit 0 = allow, 1 = block."""
+        from robothor.engine.exec_env import without_platform_credentials
+
+        # Operator-written, not model-composed, so the exec ladder is not its
+        # policy: it keeps the rest of the environment, and loses only what
+        # opens the platform itself.
         env = {
-            **os.environ,
+            **without_platform_credentials(os.environ),
             "HOOK_EVENT": context.event.value,
             "HOOK_AGENT_ID": context.agent_id,
             "HOOK_RUN_ID": context.run_id,
@@ -552,7 +558,11 @@ class HookRegistry:
 
             if run.output_text:
                 try:
-                    data = json.loads(run.output_text)
+                    # Security decision: accept only whole-response or fenced JSON
+                    # (never extract embedded spans from surrounding prose).
+                    data = json.loads(strip_llm_wrappers(run.output_text))
+                    if not isinstance(data, dict):
+                        raise ValueError("Agent hook output must be a JSON object")
                     action = HookAction(data.get("action", "allow"))
                     return HookResult(
                         action=action,

@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 
 import litellm
 
+from robothor.engine.channel_streaming import in_channel_stream_scope
 from robothor.engine.codex_provider import CodexProviderError, is_codex_model
 from robothor.engine.codex_provider import acompletion as codex_acompletion
 from robothor.engine.context import estimate_tokens
@@ -55,7 +56,10 @@ from robothor.engine.last_resort import last_resort_attempt
 from robothor.engine.llm_attempts import (
     REASONING_ONLY_NUDGE,
     CompletionShape,
+    begin_call_log,
     describe_completion,
+    end_call_log,
+    estimate_missing_usage,
     note_outcome,
 )
 
@@ -113,6 +117,7 @@ from robothor.engine.workflow_budget import bound_call_timeout
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from pathlib import Path
 
     from robothor.engine.session import AgentSession
     from robothor.engine.stall_watchdog import _StallWatchdog
@@ -747,6 +752,69 @@ def drop_unsupported_sampling(model: str, kwargs: dict[str, Any]) -> dict[str, A
     return kwargs
 
 
+#: What a provider calls its priority lane on a response. OpenAI renamed it.
+_PRIORITY_TIERS = frozenset({"priority", "fast"})
+
+
+def note_requested_tier(response: Any, kwargs: dict[str, Any]) -> Any:
+    """Record the lane a call asked for on a response that does not name one.
+
+    Called where the call is dispatched, because only that code knows whether
+    this request was sent the tier: the id a response carries does not say
+    which route it came by. Measured against the provider (2026-11): a call
+    with tools and a reasoning effort, which is every agent turn, comes back
+    through litellm with no tier although the raw response names one. Such a
+    response is taken to have been served on the lane it asked for — the
+    provider can serve a priority request on the standard lane, so this can
+    overstate a call's cost, never understate it. A response that does say is
+    believed.
+    """
+    asked = kwargs.get("service_tier") == "priority"
+    if response is not None and asked and not getattr(response, "service_tier", None):
+        setattr(response, "service_tier", "priority")  # noqa: B010 - not on litellm's type
+    return response
+
+
+def rebuild_streamed_response(chunks: list[Any], kwargs: dict[str, Any] | None = None) -> Any:
+    """``litellm.stream_chunk_builder``, keeping the service tier the call was served on.
+
+    The builder drops ``service_tier``, and a call is priced by the lane it
+    was served on: a stream on the priority lane was recorded at the standard
+    rate, half of what it is billed. The tier a chunk reported wins; failing
+    that, the one the request asked for (:func:`note_requested_tier`).
+    """
+    rebuilt = litellm.stream_chunk_builder(chunks)
+    # With no usage on any chunk, input is the engine's estimate, marked so.
+    tiers = (getattr(chunk, "service_tier", None) for chunk in reversed(chunks))
+    tier = next((tier for tier in tiers if tier), None)
+    if rebuilt is not None and tier and not getattr(rebuilt, "service_tier", None):
+        # One name for the priority lane, whatever the provider calls it today.
+        lane = "priority" if tier in _PRIORITY_TIERS else tier
+        setattr(rebuilt, "service_tier", lane)  # noqa: B010 - not on litellm's type
+    rebuilt = estimate_missing_usage(rebuilt, chunks, (kwargs or {}).get("messages") or [])
+    return note_requested_tier(rebuilt, kwargs or {})
+
+
+def apply_service_tier(model: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Ask for the provider's priority lane when the running agent wants it, in place.
+
+    The tier is the run's own (``model.service_tier``, published by the runner).
+    Only the OpenAI API is sent anything: it is the one route here that sells a
+    per-request lane under a parameter the engine has measured. Every other
+    route, and every run on the default tier, is left exactly as it was — and a
+    tier the previous model in a chain was sent is removed, so a fallback never
+    inherits a parameter that was not meant for it.
+    """
+    from robothor.engine.model_registry import current_service_tier
+
+    tier = current_service_tier()
+    if tier in ("priority", "flex") and _is_openai_direct(model):
+        kwargs["service_tier"] = tier
+    else:
+        kwargs.pop("service_tier", None)
+    return kwargs
+
+
 #: Shortest attempt worth dialling. A model whose shared allowance has less
 #: than this left advances the chain instead: the call would be cancelled
 #: mid-generation and the wall clock spent for certain. Always read through
@@ -1123,6 +1191,55 @@ def _is_transient_model_error(e: BaseException) -> bool:
     return getattr(e, "status_code", None) in _TRANSIENT_RETRY_STATUSES
 
 
+#: Statuses a channel stream retries in place: the 5xx set plus 529, the
+#: "overloaded" answer one provider family gives under load.
+_TRANSIENT_STREAM_STATUSES = _TRANSIENT_RETRY_STATUSES | {529}
+
+#: Pause before a channel stream's in-place retry. Short: someone is watching.
+STREAM_RETRY_DELAY_SECONDS = 1.0
+
+
+def _is_transient_stream_error(e: BaseException) -> bool:
+    """True for a stream failure worth one more try on the same model.
+
+    A dropped or reset connection, a 5xx, a 529. Not a timeout: a stalled
+    stream has already cost the chunk timeout, and a second stall would double
+    it — those still fall back, as before.
+    """
+    if isinstance(e, TimeoutError):
+        return False
+    if isinstance(e, ConnectionError):
+        return True
+    try:
+        import httpx
+
+        if isinstance(e, httpx.TransportError) and not isinstance(e, httpx.TimeoutException):
+            return True
+    except ImportError:  # pragma: no cover - httpx ships with litellm
+        pass
+    return getattr(e, "status_code", None) in _TRANSIENT_STREAM_STATUSES
+
+
+async def _before_stream_retry(model: str, e: BaseException, watchdog: Any) -> None:
+    """Tell the run's client its partial text is discarded, then pause briefly."""
+    from robothor.engine.run_status import emit_status
+
+    logger.warning(
+        "Model %s stream failed (%s) — retrying once on the same model",
+        _sanitize(model),
+        _sanitize(e),
+    )
+    run_id = _current_run_id_var.get()
+    if run_id:
+        await emit_status(
+            run_id, {"event": "stream_retry", "model": model, "reason": type(e).__name__}
+        )
+    if watchdog:
+        watchdog.touch(f"stream_retry:{model}")
+    if STREAM_RETRY_DELAY_SECONDS > 0:
+        await asyncio.sleep(STREAM_RETRY_DELAY_SECONDS)
+
+
 #: Retries for a model that emitted tool-call JSON nobody can parse. ONE: a
 #: truncated generation is worth re-rolling once, but the failure is usually
 #: deterministic — the unparseable arguments are already in the request being
@@ -1319,6 +1436,26 @@ def _log_reasoning_replay_rejection(
         logger.warning("reasoning-replay history digest failed: %s", _sanitize(digest_error))
 
 
+def fleet_model_chain(manifest_dir: Path | str | None = None) -> list[str]:
+    """The fleet's model chain, primary first: what a plugin should dial.
+
+    A plugin tool must never pin a model name -- the operator chooses the
+    fleet's models in ``_defaults.yaml`` and a pinned name goes stale the day
+    they change it. This is ``[primary, *fallbacks]`` from that file (the
+    engine's manifest directory unless ``manifest_dir`` is given), ending in
+    the instance's model of last resort when one is set. With no defaults file
+    the chain is that last-resort model alone, the one model the engine dials
+    regardless of manifests; it is empty only when neither exists.
+
+    One reader with the engine's readiness check
+    (:func:`robothor.engine.config.fleet_model_chain`), so the chain a plugin
+    walks is the chain the engine itself would.
+    """
+    from robothor.engine.config import fleet_model_chain as _chain
+
+    return _chain(manifest_dir)
+
+
 async def llm_call(
     messages: list[dict[str, Any]],
     *,
@@ -1377,7 +1514,7 @@ async def llm_call(
         model = kwargs["model"]
         # A copy: the chain walk reuses ``kwargs`` for the next model, which
         # may well want the temperature this one cannot take.
-        call_kwargs = drop_unsupported_sampling(model, dict(kwargs))
+        call_kwargs = apply_service_tier(model, drop_unsupported_sampling(model, dict(kwargs)))
         t0 = _time.monotonic()
         try:
             call = codex_acompletion if is_codex_model(model) else litellm.acompletion
@@ -1662,13 +1799,29 @@ class LLMClient:
                 cache_creation_tokens,
                 cache_read_tokens,
             )
+        # The lane the call was served on (see note_requested_tier). A curated
+        # row carries its own priority multiplier, applied here to a standard
+        # price whichever way that price is found: litellm prices such a row
+        # at the standard rate when it knows it and not at all when it does
+        # not, and neither is the lane. A model with no row is left to
+        # litellm's own priority rates, under the one name it knows them by.
+        from robothor.engine.model_registry import _declared_limits
+
+        priority = getattr(response, "service_tier", None) in _PRIORITY_TIERS
+        declared = _declared_limits(model_used) if priority else None
+        lane = declared.priority_cost_multiplier if declared else 1.0
+        if priority:
+            setattr(response, "service_tier", "default" if lane != 1.0 else "priority")  # noqa: B010
         try:
             cost = litellm.completion_cost(completion_response=response, model=model_used)
             if cost and cost > 0:
-                return cost
+                return float(lane * cost)
         except Exception as e:
             logger.warning("litellm cost calculation failed, using fallback: %s", e)
-        return self._calculate_cost(
+        finally:
+            if priority:
+                setattr(response, "service_tier", "priority")  # noqa: B010
+        return lane * self._calculate_cost(
             model_used,
             input_tokens,
             output_tokens,
@@ -1685,13 +1838,19 @@ class LLMClient:
         cache_read_tokens: int = 0,
     ) -> float:
         """Calculate cost from litellm model registry, with cache-aware pricing."""
+        from robothor.engine.model_registry import _declared_limits, get_model_limits
+
+        # A curated row prices a model litellm's bundled list has not heard of
+        # yet; without it every call such a model made was recorded as free. A
+        # model with neither is still free: a guessed price is not a price.
         info = litellm.model_cost.get(model, {})
-        input_rate: float = info.get("input_cost_per_token", 0.0)
-        output_rate: float = info.get("output_cost_per_token", 0.0)
-
-        # Use our registry for cache pricing (litellm doesn't expose these yet)
-        from robothor.engine.model_registry import get_model_limits
-
+        declared = _declared_limits(model)
+        input_rate: float = info.get("input_cost_per_token") or (
+            declared.input_cost_per_token if declared else 0.0
+        )
+        output_rate: float = info.get("output_cost_per_token") or (
+            declared.output_cost_per_token if declared else 0.0
+        )
         limits = get_model_limits(model)
         cache_write_rate = limits.cache_write_cost_per_token or input_rate
         cache_read_rate = limits.cache_read_cost_per_token or (input_rate * 0.1)
@@ -1734,6 +1893,13 @@ class LLMClient:
         # Expose the run id to the model breaker so a trip during this call
         # can be recorded as a guardrail event against the run.
         run_token = _current_run_id_var.set(getattr(session.run, "id", None))
+        call_log_token = begin_call_log(
+            agent_id=str(getattr(session.run, "agent_id", "") or ""),
+            run_id=str(getattr(session.run, "id", "") or ""),
+            streamed=bool(on_content or on_stream_event),
+            tenant_id=str(getattr(session.run, "tenant_id", "") or ""),
+            trace_id=str(getattr(session, "trace_id", "") or ""),
+        )
         format_token = _response_format_var.set(
             "json_object"
             if getattr(session, "response_format", "text") == "json_object"
@@ -1778,6 +1944,7 @@ class LLMClient:
                 # steps of the run that ended "All models failed to respond".)
                 return await last_resort_attempt(self, session, models)
         finally:
+            end_call_log(call_log_token)
             _current_run_id_var.reset(run_token)
             _response_format_var.reset(format_token)
 
@@ -1862,9 +2029,8 @@ class LLMClient:
                     if tc_id:
                         valid_ids.add(tc_id)
 
-        if not valid_ids:
-            return messages  # no tool calls at all — nothing to validate
-
+        # No early return when no call is left: that is exactly when every
+        # remaining result is an orphan, and a provider rejects the request.
         cleaned: list[dict[str, Any]] = []
         dropped = 0
         for msg in messages:
@@ -1874,6 +2040,7 @@ class LLMClient:
             cleaned.append(msg)
 
         if dropped:
+            # Always an upstream bug: something split a call from its results.
             logger.warning(
                 "Dropped %d orphaned tool_result message(s) — "
                 "no matching tool_use in assistant messages",
@@ -2073,11 +2240,7 @@ class LLMClient:
         user turn asking for the answer, because an identical re-roll truncates
         identically.
         """
-        from robothor.engine.model_registry import (
-            get_model_limits,
-            get_output_tokens,
-            supports_cache_control,
-        )
+        from robothor.engine.model_registry import get_model_limits, get_output_tokens
 
         limits = get_model_limits(model)
         actual_model = model
@@ -2096,47 +2259,27 @@ class LLMClient:
 
         messages = strip_engine_keys(messages)
 
-        # For models that support Anthropic-style prompt caching, enable it on
-        # the system message by converting it to content-block format with
-        # cache_control. This is now a catalog-driven capability lookup (see
-        # model_registry's supports_cache_control helper) instead of a bare
-        # provider-prefix string check, so it follows fleet model changes
-        # automatically. See that helper's docstring for why OpenRouter
-        # models (including "openrouter/anthropic/...") are excluded —
-        # litellm sends them via the OpenAI-compatible path and the mixed
-        # content-block format causes tool_use/tool_result pairing failures.
-        if supports_cache_control(model) and messages and messages[0].get("role") == "system":
+        # Which routes get a system-prompt cache_control breakpoint is the
+        # catalog-driven model_registry.supports_cache_control (its docstring
+        # says why OpenRouter and Gemini get none); cache_layout keeps the
+        # system prompt a byte-stable prefix and drops OpenAI-family markers.
+        from robothor.engine import cache_layout
+
+        messages, cache_system = cache_layout.prepare(model, messages)
+        if cache_system and messages and messages[0].get("role") == "system":
             messages = list(messages)  # shallow copy to avoid mutating original
             sys_content = messages[0].get("content")
             if isinstance(sys_content, str):
                 sys_msg = dict(messages[0])
-                # Split into static (cacheable) + dynamic (time context) blocks.
-                # The dynamic tail starts at the last "---" separator before "Current time:".
-                split_marker = "\n\n---\n\nCurrent time:"
-                split_idx = sys_content.rfind(split_marker)
-                if split_idx > 0:
-                    static_part = sys_content[:split_idx]
-                    dynamic_part = sys_content[split_idx + len("\n\n---\n\n") :]
-                    sys_msg["content"] = [
-                        {
-                            "type": "text",
-                            "text": static_part,
-                            "cache_control": {"type": "ephemeral"},
-                        },
-                        {
-                            "type": "text",
-                            "text": dynamic_part,
-                        },
-                    ]
-                else:
-                    # Fallback: cache the whole thing (no time context found)
-                    sys_msg["content"] = [
-                        {
-                            "type": "text",
-                            "text": sys_content,
-                            "cache_control": {"type": "ephemeral"},
-                        }
-                    ]
+                # cache_layout already moved the per-run time line out, so the
+                # whole system prompt is the stable, cacheable prefix.
+                sys_msg["content"] = [
+                    {
+                        "type": "text",
+                        "text": sys_content,
+                        "cache_control": cache_layout.anthropic_cache_control(),
+                    }
+                ]
                 messages[0] = sys_msg
 
         # Defense in depth: drop orphaned tool_result messages that would
@@ -2157,6 +2300,9 @@ class LLMClient:
             # Appended after every hygiene pass so it cannot be hoisted out of
             # the list or stripped as engine context.
             messages = [*messages, {"role": "user", "content": nudge}]
+
+        if cache_system and cache_layout.has_explicit_breakpoints(model):
+            messages, tools = cache_layout.add_anthropic_breakpoints(messages, tools)
 
         kwargs: dict[str, Any] = {
             "model": actual_model,
@@ -2210,6 +2356,8 @@ class LLMClient:
             }
         if stream:
             kwargs["stream"] = True
+            if not is_codex_model(model):  # litellm withholds usage from a stream otherwise
+                kwargs["stream_options"] = {"include_usage": True}
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice(tools)
@@ -2217,6 +2365,13 @@ class LLMClient:
             thinking_kwargs_for_call(model, kwargs["max_tokens"], reduced=thinking_reduced)
         )
         drop_unsupported_sampling(model, kwargs)
+        apply_service_tier(model, kwargs)
+        if _is_openai_direct(model):
+            from robothor.engine.model_registry import current_prompt_cache_key
+
+            cache_key = current_prompt_cache_key()
+            if cache_key:
+                kwargs["prompt_cache_key"] = cache_key
         from robothor.engine.provider_routing import apply_provider_order
 
         apply_provider_order(model, kwargs)
@@ -2306,7 +2461,11 @@ class LLMClient:
             elif is_provider_down:
                 reason = f"provider unavailable: {e}"
             else:
-                reason = str(status)
+                # The provider's own words: "failed (403)" alone hid a pairing
+                # rejection for two weeks. Redacted, then cut short.
+                from robothor.secrets.redaction import redact
+
+                reason = f"{status}: {redact(str(e))[:300]}"
             if is_primary:
                 logger.error(
                     "PRIMARY model %s failed (%s), falling back — primary_model_fallback=True",
@@ -2411,7 +2570,9 @@ class LLMClient:
         model_registry.note_active_model(model)
         async with _local_slot(model):
             try:
-                return await bounded_completion(litellm.acompletion, **kwargs)
+                return note_requested_tier(
+                    await bounded_completion(litellm.acompletion, **kwargs), kwargs
+                )
             except Exception as e:
                 if not is_image_unsupported_error(e):
                     raise
@@ -2424,8 +2585,11 @@ class LLMClient:
                     "the agent is told to inspect the file programmatically",
                     _sanitize(model),
                 )
-                return await bounded_completion(
-                    litellm.acompletion, **{**kwargs, "messages": stripped}
+                return note_requested_tier(
+                    await bounded_completion(
+                        litellm.acompletion, **{**kwargs, "messages": stripped}
+                    ),
+                    kwargs,
                 )
 
     # ─── Non-streaming call ──────────────────────────────────────────
@@ -2707,10 +2871,15 @@ class LLMClient:
     ) -> Any:
         """Call LLM with streaming. Returns reconstructed ModelResponse.
 
-        No in-place transient retry here (unlike ``_call_llm``): a retry after
-        partial content has already been emitted to ``on_content`` would show
-        the user duplicated text; stalled streams already fall back via the
-        per-chunk timeout.
+        No in-place transient retry by default (unlike ``_call_llm``): a retry
+        after partial content has already been emitted to ``on_content`` would
+        show an appending client (the dashboard chat) duplicated text. Inside a
+        channel-streaming scope (``robothor.engine.channel_streaming``), whose
+        consumers replace rather than append, a transient failure gets ONE
+        same-model retry: the partial text is discarded, a ``stream_retry``
+        status event goes to the run's status sink, and tool-turn text keeps
+        reaching ``on_content``. Stalled streams fall back via the per-chunk
+        timeout either way.
 
         Emits structured events to ``on_stream_event`` if provided:
         - ``{"type": "text_delta", "delta": "...", "accumulated": "..."}``
@@ -2727,9 +2896,12 @@ class LLMClient:
                 with contextlib.suppress(Exception):
                     await on_stream_event(event)
 
+        channel_stream = in_channel_stream_scope()
+
         for model in models:
             if broken_models and model in broken_models:
                 continue
+            stream_retries_left = 1 if channel_stream else 0
             # Bounds the initial stream-creation await; subsequent chunk reads
             # are guarded by STREAM_CHUNK_TIMEOUT in the consumption loop below.
             per_call_timeout = _per_call_timeout(model, timeout_override)
@@ -2834,7 +3006,9 @@ class LLMClient:
                                     "accumulated": accumulated_content,
                                 }
                             )
-                            if not has_tool_calls and on_content:
+                            # A streaming channel shows tool-turn text as
+                            # interim progress; anyone else stops at the call.
+                            if on_content and (channel_stream or not has_tool_calls):
                                 with contextlib.suppress(Exception):
                                     await on_content(accumulated_content)
                         if getattr(delta, "tool_calls", None):
@@ -2847,7 +3021,7 @@ class LLMClient:
                     # Final progress tick — we have a complete response to return.
                     if self._active_watchdog:
                         self._active_watchdog.touch(f"stream_complete:{model}")
-                    rebuilt = litellm.stream_chunk_builder(chunks)
+                    rebuilt = rebuild_streamed_response(chunks, kwargs)
                     merge_streamed_reasoning_details(rebuilt, streamed_reasoning_details)
                     # One meaning for `duration_ms` on both paths: the provider
                     # attempt, never the token-counting prep before it.
@@ -2894,6 +3068,10 @@ class LLMClient:
                             continue
                         last_error = e
                         break
+                    if stream_retries_left > 0 and _is_transient_stream_error(e):
+                        stream_retries_left -= 1
+                        await _before_stream_retry(model, e, self._active_watchdog)
+                        continue
                     if _advance_without_blaming_the_model(e, model):
                         last_error = e
                         break

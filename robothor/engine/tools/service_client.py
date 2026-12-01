@@ -13,6 +13,9 @@ LLM-actionable errors instead of raw exception text:
   dead service: after ``BREAKER_THRESHOLD`` consecutive connect failures the
   cached offline error is returned without dialing for
   ``BREAKER_COOLDOWN_SECONDS``, then one probe is allowed (half-open).
+- every call goes through one pooled client per event loop
+  (``robothor/http_clients.py``), so repeat calls reuse a kept-alive
+  connection; the caller's ``timeout`` travels with each request.
 
 ``bridge_headers`` mints (and caches) the short-lived service token the
 bridge's fail-closed auth middleware requires — see crm/bridge/middleware.py:
@@ -30,6 +33,7 @@ from typing import Any
 import httpx
 
 from robothor.engine.tools.response_failure import response_failure
+from robothor.http_clients import shared_async_client
 
 logger = logging.getLogger(__name__)
 
@@ -52,9 +56,9 @@ class _BreakerState:
 
 _breakers: dict[str, _BreakerState] = {}
 
-# (service_id, tenant_id, scopes) -> (token, expires_at). Keyed by service_id
-# too so one agent's cached identity is never reused for another agent.
-_bridge_token_cache: dict[tuple[str, str, tuple[str, ...]], tuple[str, float]] = {}
+# (service_id, tenant_id, scopes, agent_id) -> (token, expires_at). Keyed by
+# service_id too so one agent's cached identity is never reused for another agent.
+_bridge_token_cache: dict[tuple[str, str, tuple[str, ...], str | None], tuple[str, float]] = {}
 
 
 def reset_circuit_breakers() -> None:
@@ -80,6 +84,21 @@ def _record_connect_failure(state: _BreakerState) -> None:
 def _reset_breaker(state: _BreakerState) -> None:
     state.consecutive_failures = 0
     state.opened_at = None
+
+
+def _refusal_reason(resp: httpx.Response) -> str:
+    """The service's own short reason for refusing, or "" when it gave none."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    for key in ("error", "detail"):
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:200]
+    return ""
 
 
 async def call_service(
@@ -109,8 +128,8 @@ async def call_service(
         return {**_offline_error(service), "circuit_open": True}
 
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.request(method, url, json=json, headers=headers)
+        client = shared_async_client("service_client")
+        resp = await client.request(method, url, json=json, headers=headers, timeout=timeout)
     except (httpx.ConnectError, httpx.ConnectTimeout) as e:
         _record_connect_failure(state)
         logger.warning("%s service offline (%s)", service, type(e).__name__)
@@ -139,9 +158,13 @@ async def call_service(
 
     code = resp.status_code
     if code in (401, 403):
-        logger.warning("%s rejected engine credentials (HTTP %d)", service, code)
+        reason = _refusal_reason(resp)
+        message = f"{service} rejected engine credentials — check service auth config"
+        if reason:
+            message += f" (HTTP {code}: {reason})"
+        logger.warning("%s rejected engine credentials (HTTP %d: %s)", service, code, reason or "-")
         return {
-            "error": f"{service} rejected engine credentials — check service auth config",
+            "error": message,
             "service": service,
             "retryable": False,
         }
@@ -185,13 +208,16 @@ def bridge_headers(
     tenant_id: str,
     *,
     scopes: tuple[str, ...] = BRIDGE_SCOPES,
+    agent_id: str | None = None,
 ) -> dict[str, str]:
     """Authorization header for engine→bridge calls, with token caching.
 
     Mints via ``issue_service_token`` (shared HS256 key — env or DB vault) and
-    caches per (service_id, tenant, scopes) until ~60s before expiry.
+    caches per (service_id, tenant, scopes, agent) until ~60s before expiry.
+    ``agent_id`` names the agent the bridge's capability check sees; unset, it
+    is ``service_id``, as it always was.
     """
-    key = (service_id, tenant_id, scopes)
+    key = (service_id, tenant_id, scopes, agent_id)
     now = time.time()
     cached = _bridge_token_cache.get(key)
     if cached is not None and now < cached[1]:
@@ -204,6 +230,7 @@ def bridge_headers(
         tenant_id,
         audience=BRIDGE_AUDIENCE,
         scopes=scopes,
+        agent_id=agent_id,
     )
     _bridge_token_cache[key] = (token, now + SERVICE_TTL_SECONDS - _TOKEN_EXPIRY_MARGIN_SECONDS)
     return {"Authorization": f"Bearer {token}"}
