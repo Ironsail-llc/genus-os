@@ -13,6 +13,14 @@ robothor codex login
 robothor codex doctor
 ```
 
+On headless servers and Kubernetes pods with no browser, pass `--device-auth`
+so Codex prints a one-time ChatGPT sign-in code and writes `auth.json` under
+`ROBOTHOR_CODEX_HOME`:
+
+```bash
+robothor codex login --device-auth
+```
+
 Use the ChatGPT browser sign-in flow. Do not use an OpenAI API key for this
 provider path; API keys are usage-billed by OpenAI Platform. Genus strips
 `OPENAI_API_KEY` and related OpenAI API environment variables from `codex/*`

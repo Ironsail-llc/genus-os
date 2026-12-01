@@ -11,11 +11,13 @@ import logging
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import TYPE_CHECKING, Any
+from functools import lru_cache, wraps
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
+
+    from robothor.engine.models import AgentConfig
 
 from robothor.engine.sanitize import sanitize_log
 
@@ -79,6 +81,12 @@ class ModelLimits:
     # says "deprecated" leaves the operator with nowhere to go.
     status: str = "current"
     replaced_by: str = ""
+    # What the provider's priority lane costs, as a multiple of the prices
+    # above. A row that sets it prices its own lane: a call served on the
+    # priority lane is priced at the standard rate (litellm is handed the
+    # response as standard-lane, the fallback reads the row) and multiplied by
+    # this. A row that leaves it at 1.0 leaves the lane to litellm's own rates.
+    priority_cost_multiplier: float = 1.0
 
 
 # ─── Registry ────────────────────────────────────────────────────────
@@ -212,7 +220,12 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
     ),
     # GLM-5 via OpenRouter
     "openrouter/z-ai/glm-5": ModelLimits(
-        max_input_tokens=204_800,
+        # 202,752 (198 x 1024) is what litellm's shipped catalog reports.
+        # CORRECTED 2026-10-22 from 204,800, which carried no source comment —
+        # unlike glm-5.2 below, which cites the OpenRouter endpoint it came
+        # from. With nothing backing the larger figure, the catalog wins, and
+        # the smaller window is the conservative direction for a limit anyway.
+        max_input_tokens=202_752,
         max_output_tokens=65_536,
         default_output_tokens=8_192,
         input_cost_per_token=0.000_000_8,  # $0.80/M
@@ -452,7 +465,108 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
         status="deprecated",
         replaced_by="openrouter/google/gemini-3.1-pro-preview",
     ),
+    # Gemini 3.8 Flash on Vertex AI. Figures from litellm's catalog
+    # (2026-10). supports_thinking stays False although the catalog says it
+    # reasons: the engine has always sent this route no thinking block and it
+    # answers that way; switching on Anthropic-style `thinking` for Vertex is a
+    # separate, measured change.
+    "vertex_ai/gemini-3.8-flash": ModelLimits(
+        max_input_tokens=1_048_576,
+        max_output_tokens=65_536,
+        default_output_tokens=16_384,
+        input_cost_per_token=0.000_000_75,  # $0.75/M
+        output_cost_per_token=0.000_003_75,  # $3.75/M
+        cache_read_cost_per_token=0.000_000_075,  # $0.075/M
+        ttft_hint_ms=1000,
+        accepts_images=True,
+        # The catalog says it caches prompts, but a marker here becomes Gemini
+        # explicit caching, which Vertex refuses on every agent call.
+        supports_cache_control=False,
+    ),
+    # GPT-5.6 Luna on the OpenAI API. Figures from litellm's catalog (2026-10).
+    # A reasoning model: llm_client sends it `reasoning_effort`, never the
+    # Anthropic `thinking` block, and no `temperature`.
+    "openai/gpt-5.6-luna": ModelLimits(
+        max_input_tokens=922_000,
+        max_output_tokens=128_000,
+        default_output_tokens=16_384,
+        input_cost_per_token=0.000_000_2,  # $0.20/M
+        output_cost_per_token=0.000_001_2,  # $1.20/M
+        cache_write_cost_per_token=0.000_000_25,  # $0.25/M
+        cache_read_cost_per_token=0.000_000_02,  # $0.02/M
+        supports_thinking=True,
+        ttft_hint_ms=2000,
+        accepts_images=True,
+        priority_cost_multiplier=2.0,
+    ),
+    # GPT-6 Luna on the OpenAI API. Figures from litellm's catalog (2026-10).
+    # The same call shape as GPT-5.6 Luna: `reasoning_effort`, no `thinking`
+    # block, no `temperature`. Prices are the standard tier's; a run on the
+    # priority tier (`model.service_tier`) is billed at twice these.
+    "openai/gpt-6-luna": ModelLimits(
+        max_input_tokens=922_000,
+        max_output_tokens=128_000,
+        default_output_tokens=16_384,
+        input_cost_per_token=0.000_000_1,  # $0.10/M
+        output_cost_per_token=0.000_000_5,  # $0.50/M
+        cache_write_cost_per_token=0.000_000_125,  # $0.125/M
+        cache_read_cost_per_token=0.000_000_01,  # $0.01/M
+        supports_thinking=True,
+        ttft_hint_ms=2000,
+        accepts_images=True,
+        priority_cost_multiplier=2.0,
+    ),
+    # GPT-6.2 Sol on the OpenAI API. Figures from litellm's catalog (2026-11).
+    # The same call shape as GPT-6 Luna. Prices are the standard tier's; the
+    # priority tier is billed at twice these.
+    #
+    # max_input_tokens is 272,000, not the catalog's 922,000: above 272,000
+    # input tokens the whole request is billed at 2x input and 1.5x output, and
+    # this row has no tiered-price field. Compaction fires well before the
+    # window and the ceiling enforced after it sits below it, so a request
+    # stays on the price stated here.
+    "openai/gpt-6.2-sol": ModelLimits(
+        max_input_tokens=272_000,
+        max_output_tokens=128_000,
+        default_output_tokens=16_384,
+        input_cost_per_token=0.000_002,  # $2.00/M
+        output_cost_per_token=0.000_01,  # $10.00/M
+        cache_write_cost_per_token=0.000_002_5,  # $2.50/M
+        cache_read_cost_per_token=0.000_000_1,  # $0.10/M
+        supports_thinking=True,
+        ttft_hint_ms=2000,
+        accepts_images=True,
+        priority_cost_multiplier=2.0,
+    ),
+    # Amazon Nova 2 Lite on Bedrock, US cross-Region profile. Figures from
+    # litellm's catalog (2026-10). Here for the dashboard canvas: the fastest
+    # full render measured (2026-11). It reasons only when asked to, and the
+    # engine does not ask, so supports_thinking stays False.
+    "bedrock/us.amazon.nova-2-lite-v1:0": ModelLimits(
+        max_input_tokens=1_000_000,
+        max_output_tokens=64_000,
+        default_output_tokens=8_192,
+        input_cost_per_token=0.000_000_33,  # $0.33/M
+        output_cost_per_token=0.000_002_75,  # $2.75/M
+        cache_read_cost_per_token=0.000_000_082_5,  # $0.0825/M
+        ttft_hint_ms=800,
+        # The catalog says it caches prompts and sees images. Neither has been
+        # exercised on this route, and the canvas call needs neither.
+        supports_cache_control=False,
+    ),
 }
+
+# OpenAI reports the bare id back on a response, and cost accounting looks the
+# response id up; _registry_candidates does not strip the `openai/` prefix.
+_MODEL_REGISTRY["gpt-5.6-luna"] = _MODEL_REGISTRY["openai/gpt-5.6-luna"]
+_MODEL_REGISTRY["gpt-6-luna"] = _MODEL_REGISTRY["openai/gpt-6-luna"]
+_MODEL_REGISTRY["gpt-6.2-sol"] = _MODEL_REGISTRY["openai/gpt-6.2-sol"]
+# Vertex reports a Gemini response under the bare id, for the same reason.
+_MODEL_REGISTRY["gemini-3.8-flash"] = _MODEL_REGISTRY["vertex_ai/gemini-3.8-flash"]
+# Bedrock reports the inference profile id, without the `bedrock/` prefix.
+_MODEL_REGISTRY["us.amazon.nova-2-lite-v1:0"] = _MODEL_REGISTRY[
+    "bedrock/us.amazon.nova-2-lite-v1:0"
+]
 
 # Conservative fallback for unknown models
 _FALLBACK = ModelLimits(
@@ -859,10 +973,15 @@ def supports_cache_control(model_id: str) -> bool:
        caching, but OpenRouter's transport doesn't accept our content-block
        format for it. (Historically documented at the old gate's call site in
        ``llm_client.py``; this is now the single source of truth.)
-    3. litellm's bundled ``supports_prompt_caching`` — safe against unmapped
+    3. Gemini on Google's own routes (``gemini/``, ``vertex_ai/gemini…``)
+       defaults to False. litellm turns a ``cache_control`` marker there into
+       Gemini *explicit* context caching, which the API refuses below 4,096
+       tokens and always alongside tools or a system instruction — every
+       agent call. Gemini caches implicitly; it needs no marker.
+    4. litellm's bundled ``supports_prompt_caching`` — safe against unmapped
        custom providers (e.g. ``codex/*``, a subscription provider litellm
        doesn't catalog; it reports False rather than raising).
-    4. Default False.
+    5. Default False.
 
     Deliberately NO ``anthropic/``-prefix fallback: litellm returns False
     both for models explicitly marked unsupported and for ids it simply
@@ -880,7 +999,19 @@ def supports_cache_control(model_id: str) -> bool:
     if model_id.startswith("openrouter/"):
         return False
 
+    if is_gemini_route(model_id):
+        return False
+
     return _cache_control_from_litellm(model_id)
+
+
+def is_gemini_route(model_id: str) -> bool:
+    """A Gemini model on Google's own routes (``gemini/…``, ``vertex_ai/gemini…``).
+
+    Not ``openrouter/google/…``, which speaks OpenRouter's dialect, and not
+    Anthropic models served through ``vertex_ai/``.
+    """
+    return model_id.startswith("gemini/") or model_id.startswith("vertex_ai/gemini")
 
 
 @lru_cache(maxsize=256)
@@ -1047,6 +1178,76 @@ def current_reasoning_effort() -> str:
     the kwargs builder, not here. See ``llm_client._thinking_budget``.
     """
     return _reasoning_effort_ctx.get()
+
+
+# Per-run service tier, carried the same way as the reasoning effort: set by
+# the runner at run start, read wherever a call's kwargs are finished.
+_service_tier_ctx: ContextVar[str] = ContextVar("service_tier", default="default")
+_prompt_cache_key_ctx: ContextVar[str] = ContextVar("prompt_cache_key", default="")
+
+
+def set_service_tier(tier: str) -> None:
+    """Set the service tier for the current run's task context."""
+    _service_tier_ctx.set((tier or "default").strip().lower())
+
+
+def current_service_tier() -> str:
+    """The service tier of the current run: ``default``, ``priority``, or ``flex``."""
+    return _service_tier_ctx.get()
+
+
+def set_prompt_cache_key(tenant_id: str, agent_id: str) -> None:
+    """Set the OpenAI prompt-cache routing key (``tenant_id:agent_id``) for this run."""
+    t = (tenant_id or "").strip()
+    a = (agent_id or "").strip()
+    _prompt_cache_key_ctx.set(f"{t}:{a}" if t and a else "")
+
+
+def current_prompt_cache_key() -> str:
+    """The OpenAI prompt-cache key for the current run, or ``""`` when unset."""
+    return _prompt_cache_key_ctx.get()
+
+
+def apply_run_model_settings(agent_config: AgentConfig) -> None:
+    """Publish an agent's per-run model settings for every call its run makes.
+
+    Task-local, so concurrent runs do not race: the reasoning effort sizes the
+    thinking budget, and the service tier picks the provider's lane. A run
+    inside a run shares its parent's task; :func:`run_scoped` is what hands the
+    parent its own settings back.
+    """
+    set_reasoning_effort(agent_config.reasoning_effort)
+    set_service_tier(agent_config.service_tier)
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def run_scoped(run: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    """Give the caller back its own run settings when ``run`` ends.
+
+    A single spawned sub-agent, and a benchmark run, are awaited inline in the
+    parent's task rather than in one of their own, so the child's
+    :func:`apply_run_model_settings` wrote over the parent's values and nothing
+    put them back: for the rest of its run the parent reasoned at the child's
+    effort and was billed for, or dropped out of, the child's service tier.
+    """
+
+    @wraps(run)
+    async def scoped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        effort = _reasoning_effort_ctx.get()
+        tier = _service_tier_ctx.get()
+        cache_key = _prompt_cache_key_ctx.get()
+        try:
+            return await run(*args, **kwargs)
+        finally:
+            _reasoning_effort_ctx.set(effort)
+            _service_tier_ctx.set(tier)
+            _prompt_cache_key_ctx.set(cache_key)
+
+    scoped.__run_scoped__ = True  # type: ignore[attr-defined]
+    return scoped
 
 
 def current_thinking_budget() -> int:

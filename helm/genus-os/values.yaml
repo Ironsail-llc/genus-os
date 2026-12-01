@@ -69,8 +69,13 @@ global:
   # `ghcr-secret` VaultStaticSecret (argocd/ironsail-<env>/manifests/).
   # Reference it so the engine/bridge/orchestrator/dashboard/migration pods
   # can pull from ghcr.io/ironsail-llc/genus-os/*.
+  # A list of secret NAMES, not {name: ...} maps. Subcharts (valkey) read
+  # global.imagePullSecrets and render `- name: {{ . }}` per entry, so maps
+  # would render as `name: map[name:ghcr-credentials]` — an invalid secret name
+  # the API server rejects. The chart's own templates render the `- name:`
+  # wrapper themselves.
   imagePullSecrets:
-    - name: ghcr-credentials
+    - ghcr-credentials
 
   # Pod-level metadata applied to every workload.
   podAnnotations: {}
@@ -110,6 +115,14 @@ global:
   deployedFromPR: ""
   deployedAt: ""
 
+  # The tenant the root engine (`engine:`) operates as: the chart sets both
+  # ROBOTHOR_TENANT_ID and ROBOTHOR_DEFAULT_TENANT on it to this value, which
+  # must equal a crm_tenants id. `default` is what the code assumes when
+  # neither is set, so the default changes nothing. Set this, not engine.env,
+  # to change it: engine.env naming either variable with another value fails
+  # at template time.
+  rootTenant: default
+
 # ─── Database connection (used by every Python service) ─────────────────────
 # The Python services read host/port/name/user from here; password comes
 # from the VSO-materialized `{fullname}-database` Secret as
@@ -125,6 +138,23 @@ database:
   name: robothor_memory
   user: robothor
   sslMode: prefer
+  tls:
+    # Name of a ConfigMap in the release namespace holding the CA bundle
+    # (PEM) that signs the database server's certificate. Empty: no bundle
+    # is mounted and libpq's default root.crt lookup applies.
+    #
+    # When set, engine, bridge, orchestrator and the migrations Job mount
+    # the key read-only at /etc/genus/db-ca/<caKey> and export
+    # PGSSLROOTCERT pointing at it. Required in EVERY environment whenever
+    # sslMode is verify-ca or verify-full: a managed Postgres presents a
+    # private CA that no default trust store holds, and the chart refuses to
+    # render a configuration that could never connect.
+    caConfigMap: ""
+    caKey: ca.pem
+    # Explicit opt-out of the check above, for an environment whose image or
+    # home directory really provides libpq's default ~/.postgresql/root.crt.
+    # Leave false unless you have verified that file exists in the pods.
+    allowDefaultTrustStore: false
 
 # ─── Instance workspace ──────────────────────────────────────────────────────
 # The workspace contains the entity's manifests, instructions, memory, and
@@ -150,35 +180,107 @@ workspace:
     # path: docs/agents/main.yaml}.
     items: []
 
-# Same shape for Redis — `redis.enabled` flips both the subchart deployment
-# (via Chart.yaml dependencies.condition) and the python services' use of
-# in-cluster Redis. Set `redis.enabled: false` + `redis.host: <elasticache>`
-# for cloud envs.
+# Cache / event-bus endpoint the Python services connect to.
 #
-# Subchart docs: https://github.com/groundhog2k/helm-charts/tree/master/charts/redis
-# Anything under `redis.*` that isn't `enabled`/`host`/`port` is passed
-# through to the subchart. Our parent templates ignore subchart-only keys
-# (image, storage) and the subchart ignores our connection-config keys.
+# This block stays named `redis` and the env vars stay ROBOTHOR_REDIS_*: the
+# server is Valkey, which is RESP wire-compatible, so renaming would be an
+# app-code change for no behavioural gain. The *server* is configured under
+# `valkey:` below.
+#
+# `host: ""` means "derive from the in-chart valkey subchart" — see the
+# genus-os.redisHost helper. Set it to a hostname only to point at a cache this
+# chart does not deploy.
 redis:
+  # The cache toggle. Named `redis` for continuity: values files written against
+  # the old Redis subchart keep working unchanged, and the env vars the app reads
+  # are ROBOTHOR_REDIS_* either way because Valkey speaks RESP. `valkey.enabled`
+  # is the canonical name and overrides this when set — see Chart.yaml.
   enabled: true
   host: ""
   port: 6379
-  # ↓ subchart overrides ↓
-  image:
-    registry: docker.io
-    repository: redis
-    tag: "7-alpine"
-    pullPolicy: IfNotPresent
-  storage:
-    requestedSize: 5Gi
+
+# ─── Valkey (cache + event bus) ─────────────────────────────────────────────
+# Valkey, never Redis, and never Bitnami — org policy. Subchart values are
+# passed straight through to the official valkey-io chart pinned in Chart.yaml.
+#
+# ONE VALKEY PER DEPLOYMENT. This instance belongs to this release; any other
+# application sharing the namespace should run its own rather than point at
+# this one. Sharing would mean sharing the ACL `default` user's `~* &* +@all`
+# grant over the whole keyspace, and a neighbour filling memory under
+# `noeviction` would start refusing this instance's writes.
+#
+# With the standard releaseName `genus-os`, the subchart's Service is
+# `genus-os-valkey` — which is what genus-os.redisHost derives.
+valkey:
+
+  # ACL auth. The password is NOT a second copy: `usersExistingSecret` points
+  # at the chart's own `cache` Secret, so the server and the Python clients read
+  # the identical ROBOTHOR_REDIS_PASSWORD and cannot drift on rotation.
+  #
+  # The subchart runs `tpl` over this field, so it is DERIVED rather than
+  # written out: the expression below reproduces genus-os.fullname using
+  # .Release.Name, which the subchart shares with the parent. A literal would
+  # only be correct for one release name — under any other the chart creates
+  # `{fullname}-cache` while the pod mounts the literal, and the pod sits in
+  # CreateContainerConfigError with nothing failing in lint or unittest.
+  #
+  # templates/validate.yaml fails the render if this ever stops matching the
+  # parent's fullname (setting nameOverride or fullnameOverride breaks it).
+  auth:
+    # On by default. NOTE the failure mode if you supply the Secret yourself:
+    # the subchart hashes whatever it reads, so ROBOTHOR_REDIS_PASSWORD="" is
+    # written as `user default on #<sha256 of "">` while clients with an empty
+    # password send no AUTH — every connection fails NOAUTH and nothing fails
+    # at install. Supply a real password, or set `enabled: false` (what
+    # values-local.yaml does) if you want an unauthenticated local cache.
+    enabled: true
+    usersExistingSecret: >-
+      {{ if contains "genus-os" .Release.Name }}{{ .Release.Name }}{{ else
+      }}{{ .Release.Name }}-genus-os{{ end }}-cache
+    aclUsers:
+      default:
+        permissions: "~* &* +@all"
+        passwordKey: ROBOTHOR_REDIS_PASSWORD
+
+  # Not a disposable cache, so it gets a volume: robothor/events/bus.py
+  # (xadd/xgroup_create/xreadgroup/xack) and robothor/engine/hooks.py (retry
+  # stream + dead-letter queue) keep stream state with consumer-group offsets,
+  # which Postgres cannot reconstruct.
+  dataStorage:
+    enabled: true
+    requestedSize: 8Gi
     accessModes: [ReadWriteOnce]
+    # Streams are not reconstructible — keep the claim if the release goes away.
+    keepPvc: true
+
+  # A ReadWriteOnce volume plus RollingUpdate would try to attach one PVC to two
+  # pods and deadlock. Upstream makes Recreate the default in 1.0 for exactly
+  # this reason; 0.12.0 still defaults to RollingUpdate, so set it explicitly.
+  deploymentStrategy: Recreate
+
+  # maxmemory-policy MUST stay noeviction: under any allkeys-* policy the server
+  # would evict stream entries to reclaim memory, silently dropping events. The
+  # app already bounds its own streams (MAXLEN on the bus, maxlen 1000 on the
+  # DLQ), so bounded growth is handled above the server.
+  # appendonly gives crash-consistency across pod restarts now there is a PVC.
+  valkeyConfig: |
+    maxmemory 1gb
+    maxmemory-policy noeviction
+    appendonly yes
+
   resources:
     requests:
       cpu: 100m
-      memory: 128Mi
+      memory: 1280Mi
     limits:
-      cpu: 500m
-      memory: 512Mi
+      # Above maxmemory, to leave headroom for AOF buffers, client output
+      # buffers and copy-on-write during rewrite. A limit at exactly maxmemory
+      # turns write-refusal into an OOMKill.
+      memory: 1536Mi
+
+  # The subchart's init container renders the config and the ACL file. Left
+  # unset it has no CPU request and no memory limit, which kube-linter rejects
+  # (unset-cpu-requirements / unset-memory-requirements).
   initResources:
     requests:
       cpu: 10m
@@ -186,12 +288,54 @@ redis:
     limits:
       cpu: 100m
       memory: 128Mi
-  # Tag subchart pods with our part-of label so the NetworkPolicy's
-  # default-deny + intra-chart allow cover them. podLabels lands on the
-  # pod template (what NetworkPolicy.spec.podSelector matches);
-  # customLabels lands on the StatefulSet itself for audit clarity.
-  customLabels:
-    app.kubernetes.io/part-of: genus-os
+
+  # OFF by default, deliberately. The exporter sidecar listens on 9121, but
+  # `networkPolicy.enabled: true` renders default-deny ingress and the only rule
+  # for these pods admits the cache port from the Python services and the
+  # dashboard — nothing
+  # admits 9121. Enabled without a matching rule it costs a container and
+  # delivers no metrics.
+  #
+  # To turn it on: add an ingress rule admitting 9121 from whatever scrapes this
+  # deployment (its namespace and pod labels are deployment-specific, so they do
+  # not belong in this chart), then set metrics.enabled here. Worth doing —
+  # `used_memory / maxmemory` is the signal that matters, because `noeviction`
+  # means a full cache refuses event-bus writes rather than evicting.
+  #
+  # Resources and securityContext below are kept ready for that.
+  metrics:
+    enabled: false
+    exporter:
+      # Unset, the sidecar has no CPU request and no memory limit, which
+      # kube-linter rejects (unset-cpu-requirements/unset-memory-requirements).
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 100m
+          memory: 64Mi
+      # The chart hardens its own Valkey containers but leaves the exporter's
+      # securityContext empty in this version (upstream hardens it by default
+      # only in the unreleased 1.0). Mirror the chart's `securityContext` so the
+      # sidecar is not the weak spot in an otherwise restricted pod, and so
+      # kube-linter's no-read-only-root-fs check passes. The exporter only
+      # scrapes over the network and writes nothing to disk.
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        runAsUser: 1000
+
+  # Tag subchart PODS with our part-of label so the NetworkPolicy's default-deny
+  # + intra-chart allow cover them. NetworkPolicy.spec.podSelector matches pod
+  # labels, so `podLabels` is both sufficient and the only safe choice:
+  # `commonLabels` would also land on the chart's metrics Service, which already
+  # hardcodes `app.kubernetes.io/part-of: valkey` — two different values for one
+  # key in one labels block, and the manifest fails to parse.
   podLabels:
     app.kubernetes.io/part-of: genus-os
 
@@ -296,6 +440,55 @@ engine:
   env:
     ROBOTHOR_APPROVAL_FAILCLOSED_ENABLED: "1"
     ROBOTHOR_APPROVAL_MODE: observe
+  # Additional volumes for this component's pod, as lists of raw Kubernetes
+  # objects rendered verbatim with toYaml: `extraVolumes` entries go into
+  # spec.volumes (e.g. a persistentVolumeClaim for a plugin's state directory)
+  # and `extraVolumeMounts` entries into the container's volumeMounts. Each
+  # mount's `name` must match a volume; names must not collide with the
+  # chart's own (workspace, tmp, runtime-cache, db-ca, migration-api-token,
+  # google-workspace).
+  extraVolumes: []
+  extraVolumeMounts: []
+  # Google Workspace credentials for the gws_* tools (mail, calendar, chat).
+  # When enabled, the `engine-google` Secret's `credentials.json` key (an
+  # authorized-user OAuth file) is mounted read-only at /etc/genus/gws and
+  # GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE points at it. Declare
+  # vault.secrets.engine-google in the environment layer. The class is a file
+  # mount only: engine.secretRefs refuses it, so the refresh token never
+  # becomes an environment variable. See the chart README.
+  googleWorkspace:
+    enabled: false
+  # Claude Code jobs: the claude_code_* tools and the PR reviewer. OFF by
+  # default. When enabled the chart points the coding workspace, the repo
+  # roots and the PR reviewer's clone root at `<workspace.mountPath>/<dir>`
+  # (repos/, pr-review/, and each job's private home under repos/.home) and sets
+  # ROBOTHOR_CLAUDE_CODE_AUTH=token, so jobs authenticate with
+  # CLAUDE_CODE_OAUTH_TOKEN (and push with GITHUB_TOKEN) from the
+  # engine-providers class. Needs a writable workspace; use a PVC so clones
+  # survive a restart. engine.env overrides any path. Tenant cells never
+  # inherit it; a cell that should run these jobs declares its own
+  # tenants[].coding. See "Claude Code jobs" in the chart README.
+  coding:
+    enabled: false
+    # Relative to workspace.mountPath.
+    dir: coding
+    sandbox:
+      # Every job's Bash runs in Claude Code's sandbox (bubblewrap), which
+      # needs an unprivileged user namespace and a fresh /proc. The runtime's
+      # default seccomp profile refuses the first and its masked /proc the
+      # second, so under the default security context every job fails at its
+      # first shell command. true, on the engine container only: procMount
+      # Unmasked, the seccompProfile below, and hostUsers: false on the pod
+      # (which Unmasked requires; the nodes must support user namespaces).
+      # Everything else (non-root, read-only root, no privilege escalation, no
+      # capabilities) stays. No other workload or init container is touched,
+      # and a tenant cell only when its own coding block asks for it.
+      relaxPodSecurity: false
+      # The engine container's profile while relaxPodSecurity is on. A
+      # Localhost profile that allows unshare/clone of user namespaces is
+      # narrower than Unconfined where the nodes can carry one.
+      seccompProfile:
+        type: Unconfined
   resources:
     requests:
       cpu: 500m
@@ -327,6 +520,81 @@ engine:
   tolerations: []
   affinity: {}
 
+# ─── Shared vault key ────────────────────────────────────────────────────────
+# The vault master key and fingerprint salt every vault reader shares: the
+# bridge, the root engine and every tenant cell. Without it each process looks
+# for `<workspace>/.vault-key`, and the bridge has no workspace at all, so a
+# credential the bridge stores for a child tenant could not be decrypted by
+# that child's engine. Required whenever `tenants` is non-empty.
+#
+# When enabled, the `vault-key` Secret class (declare
+# vault.secrets.vault-key.path in the environment layer) holds two fields,
+# each 32 random bytes stored base64-encoded (`openssl rand -base64 32`):
+# `key` and `fingerprint-salt`. VSO decodes them into raw files mounted
+# read-only as /etc/genus/vault/.vault-key and .fingerprint-salt (basenames the
+# agent secret-file denylist guards), and GENUS_VAULT_KEY_FILE /
+# GENUS_FINGERPRINT_SALT_FILE point at them. See the chart README.
+vaultKey:
+  enabled: false
+
+# ─── Tenant switching ────────────────────────────────────────────────────────
+# Whether a root-tenant owner or admin may act in a descendant tenant. The
+# bridge issues the acting token and every engine enforces it, so these reach
+# the bridge, the root engine and every tenant cell alike (a component's own
+# `env` still wins). Unset renders nothing, and the code's default applies.
+tenancy:
+  # GENUS_TENANT_SWITCH_MODE: off | observe | enforce. Empty: not set (off).
+  switchMode: ""
+  # GENUS_TENANT_SWITCH_ALLOW_INERT_RLS: let switching issue tokens while
+  # row-level security is inert. Unset: not set (false). A deliberate escape
+  # hatch; see the setting's description before turning it on.
+  # allowInertRls: false
+  # GENUS_ORG_REMOTE_ATTESTATIONS: what this deployment attests for the parent
+  # side (lowercase tokens, rendered comma-joined), presented by the bridge to
+  # a child company whose tool requires one. Empty: not set (none).
+  remoteAttestations: []
+
+# ─── Tenant engine cells ─────────────────────────────────────────────────────
+# Additional engines, one per child tenant, in this release. The root engine
+# (`engine:`) is unchanged. Each entry renders <fullname>-engine-<id> (a
+# Deployment and a Service) and, unless it mounts a ConfigMap or an existing
+# claim, a workspace PVC <fullname>-workspace-<id>. Every key but `id` is
+# optional; see "Tenant cells" in the chart README.
+#
+# The list itself is deployment data: keep it in the environment layer, never
+# in this chart.
+tenants: []
+#  - id: child-a                 # a crm_tenants id: lowercase DNS label
+#    replicaCount: 1             # default engine.replicaCount
+#    env: {}                     # merged over engine.env. A persistent, writable
+#                                # workspace also gets ROBOTHOR_PLUGIN_DIR and
+#                                # PYTHONPATH=<workspace.mountPath>/.plugins;
+#                                # set either here to override it
+#    resources: {}               # default engine.resources (replaced, not merged)
+#    secretRefs: []              # default engine.secretRefs; same allow-list, plus
+#                                # this cell's own engine-providers-<id> (which
+#                                # must also be in vault.secrets)
+#    podLabels: {}               # also podAnnotations, nodeSelector, tolerations, affinity
+#    workspace:                  # unset keys come from the top-level workspace:
+#      allowEmptyFleet: true
+#      minAgentCount: 1
+#      requiredAgentIds: []
+#      persistence:              # merged over workspace.persistence, minus existingClaim
+#        enabled: true
+#        existingClaim: ""
+#        size: 20Gi
+#      configMap:                # never inherited from workspace.configMap
+#        name: ""
+#        items: []
+#    extraVolumes: []            # never inherited from engine.extraVolumes;
+#                                # plugin data volumes go here
+#    extraVolumeMounts: []       # never inherited from engine.extraVolumeMounts
+#    googleWorkspace:            # never inherited from engine.googleWorkspace
+#      enabled: false
+#      secretName: ""            # default <fullname>-engine-<id>-google
+#    coding:                     # never inherited from engine.coding; same keys.
+#      enabled: false            # Paths land on this cell's own workspace volume
+
 # ─── Bridge (CRM API + webhooks + multi-tenancy) ─────────────────────────────
 bridge:
   enabled: true
@@ -347,6 +615,9 @@ bridge:
     tls: []
     annotations: {}
   env: {}
+  # Additional volumes and mounts; see engine.extraVolumes.
+  extraVolumes: []
+  extraVolumeMounts: []
   resources:
     requests:
       cpu: 250m
@@ -373,6 +644,91 @@ bridge:
     enabled: true
     minAvailable: 1
 
+# ─── Hooks (standalone webhook receiver) ─────────────────────────────────────
+# Opt-in. Serves POST /api/webhooks/{channel} from its own pods, so webhook
+# ingress keeps answering while the engine restarts (the engine is a single
+# Recreate replica). It verifies each delivery and publishes it to the event
+# stream; the engine consumes it from there. No workspace volume and no
+# migrations wait: it touches neither.
+hooks:
+  enabled: false
+  replicaCount: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  image:
+    repository: python
+  command: ["python", "-m", "robothor.engine.hooks_server"]
+  # The port the server listens on and the `<release>-hooks` Service exposes.
+  port: 18801
+  # cache for the event stream; engine-providers for the channels' signing
+  # secrets (each channel's secret_env). engine-providers is broader than this
+  # component needs; a webhook-only secret class is a planned follow-up.
+  secretRefs: [cache, engine-providers]
+  # Channel definitions, rendered verbatim as `channels:` in webhooks.yaml in
+  # the `<release>-hooks-webhooks` ConfigMap, mounted at
+  # /etc/robothor/webhooks and named by ROBOTHOR_WEBHOOKS_CONFIG. The keys are
+  # the router's ("Webhook ingress" in docs/event-bus.md). Name each signing
+  # secret by `secret_env`; never inline it. Example:
+  #   channels:
+  #     example:
+  #       stream: example
+  #       secret_env: EXAMPLE_WEBHOOK_SECRET
+  #       signature_scheme: hmac_hex
+  channels: {}
+  ingress:
+    enabled: false
+    className: traefik-private
+    host: ""
+    tls: []
+    annotations: {}
+  env: {}
+  # Additional volumes and mounts; see engine.extraVolumes. `webhooks` is
+  # taken by the channels ConfigMap.
+  extraVolumes: []
+  extraVolumeMounts: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  probes:
+    liveness:
+      enabled: true
+      path: /live
+      initialDelaySeconds: 15
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 3
+    readiness:
+      enabled: true
+      path: /ready
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# ─── Logs ────────────────────────────────────────────────────────────────────
+# Pods write their logs to standard output; there is no journald in a
+# container, so the dashboard's Logs page cannot read them. Set url to where
+# this deployment's logs are viewed (your cluster's log tool) and the page
+# links to it. Rendered into the bridge as GENUS_LOGS_URL only when set.
+# Credential-free: every operator sees this link, so never put a token in it.
+logs:
+  url: ""
+
 # ─── Orchestrator (RAG/semantic-search HTTP API) ─────────────────────────────
 orchestrator:
   enabled: true
@@ -391,6 +747,9 @@ orchestrator:
     tls: []
     annotations: {}
   env: {}
+  # Additional volumes and mounts; see engine.extraVolumes.
+  extraVolumes: []
+  extraVolumeMounts: []
   resources:
     requests:
       cpu: 250m
@@ -418,7 +777,10 @@ dashboard:
   image:
     repository: app
   # The dashboard/BFF receives only Auth.js/OIDC and the Bridge exchange
-  # secret. Provider, payment, JWT-signing, DB, and cache paths are forbidden.
+  # secret. Provider, payment, JWT-signing, and DB paths are forbidden, and so
+  # is the cache class as a whole: the dashboard reads the cache password key
+  # only, for the event-bus stream reads, as one secretKeyRef the chart wires
+  # itself (genus-os.dashboardCacheEnv), never through secretRefs.
   secretRefs: [dashboard-auth, bridge-sso]
   service:
     port: 3000
@@ -436,6 +798,9 @@ dashboard:
   env:
     NEXT_PUBLIC_OWNER_NAME: "there"
     NEXT_PUBLIC_AI_NAME: "Robothor"
+    # Marketplace host behind the Browse and per-agent links. Matches the
+    # CLI's PROGRAMMATIC_RESOURCES_URL default; a trailing slash is dropped.
+    NEXT_PUBLIC_PROGRAMMATIC_RESOURCES_URL: "https://programmaticresources.io"
     # AUTH_URL is the dashboard's PUBLIC origin and its source is
     # dashboard.ingress.host above — set it to "https://<that host>". It is
     # left unset here because the host is layer 3's to provide.
@@ -458,10 +823,17 @@ dashboard:
       enabled: true
       path: /api/live
       initialDelaySeconds: 20
+      # /api/live is process-only; 3 s absorbs a GC pause or a busy event
+      # loop without masking a hung process for long.
+      timeoutSeconds: 3
     readiness:
       enabled: true
       path: /api/ready
       initialDelaySeconds: 5
+      # /api/ready checks each backend and can wait ~5 s on one that is
+      # unreachable; a shorter timeout fails the probe before the check
+      # can report.
+      timeoutSeconds: 6
   podDisruptionBudget:
     enabled: true
     minAvailable: 1
@@ -651,12 +1023,18 @@ networkPolicy:
         components: [engine, bridge, orchestrator, migrations]
         cidrs: []
         ports: [{protocol: TCP, port: 5432}]
+      # Hooks publishes every accepted delivery to the event stream, so an
+      # external cache must admit it too (the in-chart cache already does).
       redis:
-        components: [engine, bridge, orchestrator]
+        components: [engine, bridge, orchestrator, hooks]
         cidrs: []
         ports: [{protocol: TCP, port: 6379}]
+      # The bridge embeds a memory fact an operator edits. The chart only
+      # permits the traffic; the deployment gives the bridge
+      # ROBOTHOR_OLLAMA_URL and ROBOTHOR_EMBEDDING_MODEL (without them it
+      # falls back to 127.0.0.1:11434 and flags edited facts embedding_stale).
       ollama:
-        components: [engine, orchestrator]
+        components: [engine, bridge, orchestrator]
         cidrs: []
         ports: [{protocol: TCP, port: 11434}]
       # Hosted client-tokenization/provider APIs (Bridge) and organization
@@ -676,7 +1054,11 @@ networkPolicy:
       # configure HTTP(S)_PROXY in only the backend component env blocks that
       # need it. Direct API CIDRs may also be listed, but unrestricted ranges
       # are rejected.
+      # Hooks is listed because a google_oidc channel verifies each push by
+      # fetching Google's signing certificates over HTTPS; without this route
+      # every such delivery is refused with 401. A proxy set in engine.env must
+      # be repeated in hooks.env.
       https:
-        components: [engine, bridge, orchestrator]
+        components: [engine, bridge, orchestrator, hooks]
         cidrs: []
         ports: [{protocol: TCP, port: 443}]

@@ -2,8 +2,13 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { bridgeAuthHeaders } from "@/lib/bridge-auth";
 import { isDeniedBridgePath } from "@/lib/bridge-proxy-policy";
+import { forgetChatAgentListings } from "@/lib/chat/agent-guard";
 import { getServiceUrl } from "@/lib/services/registry";
 const BRIDGE_URL = getServiceUrl("bridge") || "http://localhost:9100";
+
+function changesChatAgents(pathname: string): boolean {
+  return /\/api\/(agent-manifests|agents)(\/|$)/.test(pathname);
+}
 
 async function proxy(
   req: NextRequest,
@@ -31,21 +36,50 @@ async function proxy(
       "Content-Type": req.headers.get("content-type") || "application/json",
       ...(await bridgeAuthHeaders()),
     };
+    // A conditional read is the browser's to make: the bridge tags a reply that
+    // only changes on restart (the settings schema) and answers a matching tag
+    // with a bodiless 304, which only saves anything if the tag gets there.
+    const ifNoneMatch = req.headers.get("if-none-match");
+    if (ifNoneMatch) headers["If-None-Match"] = ifNoneMatch;
+
+    // Every method but GET and HEAD may carry a body, and DELETE does: retiring
+    // an agent sends its confirmation there. An empty one is sent as none.
+    const body =
+      req.method === "GET" || req.method === "HEAD" ? undefined : (await req.text()) || undefined;
 
     const res = await fetch(target.toString(), {
       method: req.method,
       headers,
-      body: ["POST", "PUT", "PATCH"].includes(req.method)
-        ? await req.text()
-        : undefined,
+      body,
       signal: AbortSignal.timeout(30000),
     });
+
+    // The chat's agent guard caches who may address which agent; a change to
+    // a manifest or an agent made here must not wait out that cache.
+    if (req.method !== "GET" && changesChatAgents(target.pathname)) forgetChatAgentListings();
+
+    // The two headers that make a revalidation work, carried back as the
+    // bridge sent them; anything untagged stays `no-store`.
+    const caching = (): Record<string, string> => {
+      const out: Record<string, string> = {
+        "Cache-Control": res.headers.get("cache-control") || "no-store",
+      };
+      const etag = res.headers.get("etag");
+      if (etag) out.ETag = etag;
+      return out;
+    };
+
+    // A 304 has no body by definition. Rebuilding it as JSON (or as text with
+    // an empty body) throws, and the browser would be told the bridge is down.
+    if (res.status === 304) {
+      return new NextResponse(null, { status: 304, headers: caching() });
+    }
 
     const contentType = res.headers.get("content-type") || "";
     if (contentType.includes("json")) {
       return NextResponse.json(await res.json(), {
         status: res.status,
-        headers: { "Cache-Control": res.headers.get("cache-control") || "no-store" },
+        headers: caching(),
       });
     }
 

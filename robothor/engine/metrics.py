@@ -127,6 +127,34 @@ TOOL_CALL_DURATION = Histogram(
     buckets=[0.1, 0.5, 1, 2, 5, 10, 30, 60],
 )
 
+# ── Execution lanes ────────────────────────────────────────────────────
+
+LANE_ACTIVE = Gauge(
+    "robothor_lane_active",
+    "Runs holding a slot in each execution lane",
+    ["lane"],
+)
+
+LANE_WAITING = Gauge(
+    "robothor_lane_waiting",
+    "Runs waiting for a slot in each execution lane",
+    ["lane"],
+)
+
+for _lane in ("interactive", "background"):
+    LANE_ACTIVE.labels(lane=_lane).set(0)
+    LANE_WAITING.labels(lane=_lane).set(0)
+
+
+def set_lane_occupancy(lane: str, active: int, waiting: int) -> None:
+    """Record one lane's occupancy. Never raises."""
+    try:
+        LANE_ACTIVE.labels(lane=lane).set(active)
+        LANE_WAITING.labels(lane=lane).set(waiting)
+    except Exception:  # pragma: no cover - metrics are never load-bearing
+        logger.debug("Could not record lane occupancy", exc_info=True)
+
+
 # ── Database Pool ───────────────────────────────────────────────────────
 
 DB_POOL_CONNECTIONS = Gauge(
@@ -163,3 +191,76 @@ PLANNER_RUN_DURATION = Histogram(
     ["tenant"],
     buckets=[0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 30],
 )
+
+# ── Circuit Breakers & Spend ────────────────────────────────────────────
+
+CIRCUIT_BREAKER_TRIPS_TOTAL = Counter(
+    "robothor_circuit_breaker_trips_total",
+    "Total circuit-breaker trips by breaker, scope, and mode",
+    ["breaker", "scope", "mode"],
+)
+
+CIRCUIT_BREAKER_STATE = Gauge(
+    "robothor_circuit_breaker_state",
+    "Current circuit-breaker state (0=closed, 1=open, 2=half_open)",
+    ["breaker", "scope"],
+)
+
+BUDGET_STOPS_TOTAL = Counter(
+    "robothor_budget_stops_total",
+    "Total structured budget and circuit-breaker stops recorded",
+    ["stop", "mode"],
+)
+
+SPEND_USD_TOTAL = Counter(
+    "robothor_spend_usd_total",
+    "Cumulative USD spend recorded per agent",
+    ["agent_id"],
+)
+
+_BREAKER_STATE_CODES = {"closed": 0, "open": 1, "half_open": 2}
+
+
+def record_circuit_breaker_trip(breaker: str, scope: str, mode: str) -> None:
+    """Increment the circuit-breaker trip counter. Never raises."""
+    try:
+        CIRCUIT_BREAKER_TRIPS_TOTAL.labels(
+            breaker=str(breaker or "unknown"),
+            scope=str(scope or "unknown"),
+            mode=str(mode or "unknown"),
+        ).inc()
+    except Exception:  # pragma: no cover - metrics are never load-bearing
+        logger.debug("Could not record circuit-breaker trip", exc_info=True)
+
+
+def set_circuit_breaker_state(breaker: str, scope: str, state: str | int) -> None:
+    """Record a circuit-breaker's current state gauge. Never raises."""
+    try:
+        code = _BREAKER_STATE_CODES.get(state, 0) if isinstance(state, str) else int(state)
+        CIRCUIT_BREAKER_STATE.labels(
+            breaker=str(breaker or "unknown"),
+            scope=str(scope or "unknown"),
+        ).set(code)
+    except Exception:  # pragma: no cover - metrics are never load-bearing
+        logger.debug("Could not set circuit-breaker state gauge", exc_info=True)
+
+
+def record_budget_stop(stop: str, mode: str) -> None:
+    """Increment the structured budget-stop counter. Never raises."""
+    try:
+        BUDGET_STOPS_TOTAL.labels(
+            stop=str(stop or "unknown"),
+            mode=str(mode or "unknown"),
+        ).inc()
+    except Exception:  # pragma: no cover - metrics are never load-bearing
+        logger.debug("Could not record budget_stop metric", exc_info=True)
+
+
+def record_spend_usd(agent_id: str, cost_usd: float) -> None:
+    """Add positive incremental USD spend for an agent. Never raises."""
+    if cost_usd <= 0:
+        return
+    try:
+        SPEND_USD_TOTAL.labels(agent_id=str(agent_id or "unknown")).inc(float(cost_usd))
+    except Exception:  # pragma: no cover - metrics are never load-bearing
+        logger.debug("Could not record spend metric", exc_info=True)

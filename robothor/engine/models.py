@@ -98,6 +98,11 @@ class StepType(StrEnum):
     DEEP_REASON = "deep_reason"
     COMPACTION = "compaction"
     WARMUP_PHASE = "warmup_phase"
+    #: A budget, cap or stop refused, ended or degraded the run -- or, in
+    #: observe mode, would have. Detail in tool_input; see budget_stops.py.
+    BUDGET_STOP = "budget_stop"
+    #: An operator steer the run took mid-flight; ``tool_input`` holds its text.
+    STEER = "steer"
 
 
 class DeliveryMode(StrEnum):
@@ -113,6 +118,10 @@ class AgentHook:
     stream: str  # Redis Stream name (e.g., "email", "calendar")
     event_type: str  # Event type filter (e.g., "email.new")
     message: str = ""  # Initial prompt sent to agent when triggered
+    # Append the event type, delivery id and JSON payload to the message
+    include_payload: bool = False
+    # When the agent is already running, retry the event instead of dropping it
+    requeue_if_busy: bool = False
 
 
 @dataclass
@@ -274,6 +283,23 @@ class ChannelBusConfig:
 
 
 @dataclass
+class AmbientConfig:
+    """The manifest's ``ambient:`` block — ambient follow-ups, opt-in per agent.
+
+    Parsed by :func:`robothor.engine.ambient.parse_ambient`; ``None`` on the
+    agent means not opted in. ``tiers`` maps each action kind
+    (``nudge_thread``, ``send_digest``, ``reply_on_behalf``) to ``auto``,
+    ``approve`` or ``never``. See ``docs/AMBIENT.md``.
+    """
+
+    watch: list[str] = field(default_factory=list)
+    stalled_after: str = ""
+    stalled_after_seconds: int = 0
+    digest_at: str = ""
+    tiers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class AgentConfig:
     """Configuration for a single agent, loaded from YAML manifest."""
 
@@ -284,6 +310,10 @@ class AgentConfig:
     # Models
     model_primary: str = ""
     model_fallbacks: list[str] = field(default_factory=list)
+    # The chain member compaction should summarise with first (manifest
+    # ``model.compaction``), typically its small/fast model. Honoured only when it
+    # names a member of the chain.
+    model_compaction: str = ""
     response_format: str = "text"  # text | json_object; final content, not tool arguments
     provider_order: dict[str, list[str]] = field(default_factory=dict)
 
@@ -322,6 +352,9 @@ class AgentConfig:
     # meaningful when tools_allowed is empty; an explicit tools_allowed names
     # its opt-in tools directly.
     tools_opt_in: list[str] = field(default_factory=list)
+    # Always in a deferred run's advertised core, recent history or not. Cut to
+    # what the agent may use, like the rest of the core.
+    tools_eager: list[str] = field(default_factory=list)
 
     # Credential tier (manifest key `v2.credentials`). "operator" lets this
     # agent use the vault tools; empty refuses them. Deliberately NOT the
@@ -421,6 +454,9 @@ class AgentConfig:
     # Channel bus — wake-on-surface (main only)
     channel_bus: ChannelBusConfig | None = None
 
+    # Ambient follow-ups — stalled threads and digests (opt-in per manifest)
+    ambient: AmbientConfig | None = None
+
     # ── v2 enhancements (all default off for backward compat) ──
     # Sub-agent spawning
     can_spawn_agents: bool = False
@@ -430,6 +466,9 @@ class AgentConfig:
     #: Off by default — an operator's workspace listing is neither small
     #: nor useful, so this is opted into per agent.
     workspace_inventory: bool = False
+    #: Suppress the platform capability block for lean/single-shot agents
+    #: (e.g. zero-tool classifiers or minimal workers).
+    prompt_minimal: bool = False
     max_nesting_depth: int = 2  # absolute cap: 3
     sub_agent_max_iterations: int = 10
     # Wall-clock cap for spawned child agents — 0 means no cap, child
@@ -453,6 +492,10 @@ class AgentConfig:
     # A tool-heavy agent (batch file reads, many greps) can legitimately
     # burst well past the fleet norm; a narrow one can be held tighter.
     rate_limit_per_minute: int = 0
+    # v2.child_tenant_access: this agent's UNATTENDED runs (cron, hook, event)
+    # may reach its tenant's child tenants -- only when the tenant's own
+    # crm_tenants.child_data_access is TRUE as well (run_identity.py).
+    child_tenant_access: bool = False
     guardrails_opt_out: bool = False  # Skip default guardrails for this agent
     # RBAC service role for system/cron/heartbeat runs (which have no interactive
     # user). Resolves against the role_permissions table. Default "service" maps
@@ -463,6 +506,9 @@ class AgentConfig:
     # via model_registry.reasoning_budget_tokens. Default medium = the prior
     # global THINKING_BUDGET_TOKENS, so omitting it changes nothing.
     reasoning_effort: str = "medium"
+    # Service tier (default/priority) for providers that sell a faster lane per
+    # request. Sent only to routes that have one; see llm_client.apply_service_tier.
+    service_tier: str = "default"
     exec_allowlist: list[str] = field(
         default_factory=list
     )  # regex patterns for allowed exec commands
@@ -472,6 +518,7 @@ class AgentConfig:
     checkpoint_enabled: bool = False
     verification_enabled: bool = False
     verification_prompt: str = ""
+    verification_model: str = ""
     difficulty_class: str = ""  # simple, moderate, complex, or empty (auto)
     lifecycle_hooks: list[dict[str, Any]] = field(default_factory=list)
     sandbox: str = "local"  # "local" (policy default) | "docker" (force) | "host" (opt out)
@@ -517,6 +564,12 @@ class AgentConfig:
     # armed, so it is the one per-agent bypass of the whole mechanism.
     # `genus doctor --category agents` reports it.
     human_approval_fail_open: bool = False
+    # Opt-in floor on what this agent may park on a person. When non-empty,
+    # the engine's create_task/update_task tools refuse `requiresHuman: true`
+    # on a task whose tags include none of these (lower-cased; match is
+    # case-insensitive). Empty — the default — leaves the flag unrestricted.
+    # See robothor/engine/tools/handlers/crm.py::requires_human_denial.
+    requires_human_tags: list[str] = field(default_factory=list)
 
     # ── Config validation ──
     validation_warnings: list[str] = field(default_factory=list)
@@ -576,6 +629,10 @@ class AgentRun:
     tenant_id: str = field(default_factory=lambda: DEFAULT_TENANT)
     user_id: str = ""
     user_role: str = ""
+    # The capability tier user_role maps to (robothor/engine/capability_tier.py)
+    # and why; stamped by the runner once the run's identity is resolved.
+    capability_tier: str = ""
+    capability_tier_reason: str = ""
     agent_id: str = ""
 
     trigger_type: TriggerType = TriggerType.MANUAL
@@ -803,6 +860,12 @@ class DeepRunState:
     trajectory_file: str = ""
     error: str = ""
 
+    def to_dict(self) -> dict[str, Any]:
+        """For JSON responses: every field, as stored."""
+        from dataclasses import asdict
+
+        return asdict(self)
+
 
 # ─── Workflow Engine Models ────────────────────────────────────────────
 
@@ -815,6 +878,8 @@ class WorkflowStepType(StrEnum):
     NOOP = "noop"
     PARALLEL = "parallel"
     APPROVAL = "approval"
+    LLM = "llm"
+    CLASSIFY = "classify"
 
 
 class WorkflowStepStatus(StrEnum):
@@ -874,8 +939,14 @@ class WorkflowStepDef:
     parallel_steps: list[WorkflowStepDef] = field(default_factory=list)
     max_concurrent: int = 0  # 0 = unbounded
 
-    # Approval step — suspends the run until a human decides.
-    prompt: str = ""  # The question, rendered from run context at ask time
+    # Approval / LLM / Classify step
+    prompt: str = ""  # Rendered from run context at run time
+    system_prompt: str = ""  # Optional system prompt for llm / classify steps
+    model: str = ""  # Explicit model ID or tier name (fast/standard/reasoning)
+    categories: list[str] = field(default_factory=list)  # Allowed labels for classify step
+    output_schema: dict[str, Any] | None = None  # Optional JSON schema for llm step
+    temperature: float = 0.0
+    max_tokens: int = 512
     approval_timeout_hours: int = 24
     # What to do when nobody answers by the deadline. "abort" is the default
     # because an unanswered "should I send this?" is not a yes; auto-approve
@@ -904,6 +975,8 @@ class WorkflowTriggerDef:
     event_type: str = ""
     cron: str = ""
     timezone: str = "America/New_York"
+    requeue_if_busy: bool = False  # hook only: re-add an event that found the workflow running
+    concurrent: bool = False  # runs of the workflow take no run lock and never skip as busy
 
 
 @dataclass
@@ -917,9 +990,16 @@ class WorkflowDef:
     triggers: list[WorkflowTriggerDef] = field(default_factory=list)
     steps: list[WorkflowStepDef] = field(default_factory=list)
     timeout_seconds: int = 900
+    #: Tool calls a minute across this workflow's steps; 0 is the fleet default.
+    rate_limit_per_minute: int = 0
     delivery_mode: str = "none"
     delivery_channel: str = ""
     delivery_to: str = ""
+
+    @property
+    def concurrent(self) -> bool:
+        """Whether runs of this workflow may overlap: any trigger sets ``concurrent``."""
+        return any(t.concurrent for t in self.triggers)
 
 
 @dataclass
@@ -931,6 +1011,8 @@ class WorkflowStepResult:
     status: WorkflowStepStatus = WorkflowStepStatus.PENDING
     output_text: str | None = None
     agent_run_id: str | None = None
+    tool_name: str | None = None
+    tool_input: dict[str, Any] | None = None
     tool_output: dict[str, Any] | None = None
     condition_branch: str | None = None
     error_message: str | None = None
@@ -958,3 +1040,6 @@ class WorkflowRun:
     duration_ms: int = 0
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    #: Deferred before it was recorded: the tool-call rate limit would have
+    #: blocked its first step. Never persisted.
+    rate_limited: bool = False

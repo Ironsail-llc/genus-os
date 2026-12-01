@@ -4,6 +4,51 @@ Genus discovers extensions through Python entry points. There is no registry
 to publish to and no package format to learn: if `pip` can install it, Genus
 can load it.
 
+## Starting a plugin
+
+```bash
+genus plugin new example-agent            # writes ./example-agent
+genus plugin new example-agent --dir ~/src/example-agent
+```
+
+`genus plugin new <name>` writes a plugin repository that builds a correct
+wheel as-is: a `pyproject.toml` publishing `genus.tools` and `genus.schemas`
+entry points with `genus-plugin.yaml`, `agents/` and `workflows/` as package
+data; `src/<package>/genus-plugin.yaml` declaring the example tool by name and
+by entry point, plus the agent; one example tool handler and its schema; an
+agent template bundle under `src/<package>/agents/<name>/`; contract tests; a
+GitHub Actions workflow that runs them, builds the wheel and prints its
+sha256; and a `CLAUDE.md` describing the layout. `<name>` is also the agent id,
+so it follows the agent id rule (lowercase letters, digits, hyphens). It never
+writes into a directory that is not empty.
+
+It also starts the plugin's knowledge. Rules (decisions, routing, guards, which
+writes exist) are code, changed by pull request with a failing test first;
+knowledge (procedures in prose, wording, facts) lives in
+`src/<package>/knowledge/` as owned, dated records the plugin's owner edits.
+Every record carries `id`, `name`, `owner`, `source`, `reviewed_on` and
+`last_verified`, as front matter in a markdown file or as fields in a JSON list.
+A record whose `reviewed_on` is null is advisory: it never drives an action. The
+scaffold writes `knowledge/README.md` explaining this, a sample
+`knowledge/facts.json` with one advisory record, `knowledge.py` to read the
+records, and a `<name>.knowledge` doctor check (declared under `checks:` and the
+`genus.doctor` entry point) that warns when a record's `reviewed_on` is null or
+its `last_verified` is more than 30 days old, when it finds no records, or when
+a file sits where it does not look (only top-level `.md` and `.json` files in
+`knowledge/` are records and package data; `index.json`, a load manifest, is
+not a record). The sample record makes it warn until someone reviews or
+replaces it.
+
+It also writes two release files. `programmatic.json` is the listing a plugin
+index reads: the plugin's display name, its `id` (the plugin name), the same
+`version` as `pyproject.toml`, `format: genus-plugin/v1`, a description and
+tags. `.github/workflows/release.yml` runs on a `vX.Y.Z` tag: it checks that the
+tag, `pyproject.toml` and `programmatic.json` name the same version and that no
+release exists for the tag yet, runs the tests, builds the wheel with fixed
+timestamps (`SOURCE_DATE_EPOCH`), checks it carries `genus-plugin.yaml`, and
+publishes the wheel with its `SHA256SUMS` as a GitHub release. A released
+version is never rebuilt; bump the version and tag again.
+
 ## A tool plugin
 
 ```toml
@@ -51,12 +96,30 @@ available to any agent whose manifest lists it in `tools_allowed`.
 A tool normally ships in two groups: the handler and its schema. The engine
 keeps those in separate registries and so does the loader.
 
+A broad agent is shown only its core tools and finds the rest with
+`tool_search` (see [deferred loading](TOOLS.md#deferred-loading)), so a plugin
+tool is usually reached by search. Search ranks the tool's name words and
+description; a schema may also carry `"keywords": ["invoice", "receipt"]`
+inside its `function` block — the words an operator would use for it. They
+are read by search and stripped before the schema is sent to a model.
+`genus doctor` (`tools.deferred_tools_reachable`) fails on a schema with no
+searchable word at all.
+
 ## The rules, and why
 
-**The contract version is checked and mismatches are refused.** `1.0` today.
-A plugin built against a different contract is not loaded — an agent
-platform running third-party code that expects a different tool-calling
-contract is a security problem, not a compatibility inconvenience.
+**The contract version is checked and mismatches are refused.** This engine
+speaks `1.0` and `2.0`. A plugin built against a different contract is not
+loaded — an agent platform running third-party code that expects a different
+tool-calling contract is a security problem, not a compatibility inconvenience.
+
+`2.0` is `1.0` plus [composable patches](#composable-patches-append-and-detach)
+(`append:`/`detach:`), `docs/webhooks.d/` drop-ins (instance files) and
+`brain/agents/<agent>.d/` instruction fragments. Declare `contract_version: 2`
+in `genus-plugin.yaml` and `genus_contract_version: "2.0"` in the payload when
+your plugin uses any of them; engines before this release refuse it with the
+contract-mismatch message instead of installing it without its hooks. A plugin
+that uses none of them stays on `1.0` and still loads on older engines.
+`genus plugin new` scaffolds `1.0`.
 
 **A plugin cannot shadow a built-in.** Claiming `exec` or `write_file` is
 refused and logged. That is a takeover, not an extension.
@@ -69,12 +132,69 @@ loads none of them: half-loading leaves it in a state its author never
 tested. And a plugin that fails to import is recorded and skipped — one
 broken package must never stop the engine booting.
 
+## State and shared primitives
+
+A plugin's runtime dependencies are stdlib-only, and that rule is about
+*third-party* packages. Importing `robothor.*` at runtime is fine: the plugin
+runs inside the engine, and the primitives below exist so that it does not
+reinvent them.
+
+**`PluginState` — your plugin's tables.** A wheel cannot ship a database
+migration, so every table a plugin needs is a *kind* of row in one core table,
+`plugin_state`, keyed by tenant, plugin name, kind and key, holding a JSON
+object:
+
+```python
+from robothor.plugins.state import PluginState
+
+state = PluginState("acme")             # tenant defaults to the instance's
+state.put("contact", "alice", {"stage": "lead"})
+state.put("seen", message_id, {}, ttl_seconds=86_400)
+state.get("contact", "alice")                     # {"stage": "lead"}, or None
+state.exists("seen", message_id)
+state.list("contact", prefix="a", limit=50)
+# -> [{key, value, updated_at, expires_at}]
+state.delete("contact", "alice")
+```
+
+Two plugins, or two tenants, using the same kind and key never see each
+other's rows. A row written with `ttl_seconds` disappears from `get`, `exists`
+and `list` the moment it expires. The engine deletes expired rows hourly for
+the instance's tenant; rows for other tenants need
+`PluginState.purge_expired()`. `list` returns rows in key order; its
+prefix is literal text, not a pattern. The calls are synchronous database
+queries: from an async handler, run them with `asyncio.to_thread`.
+
+**`fleet_model_chain()` — never pin a model.** A plugin tool that calls a
+model must not name one. The operator chooses the fleet's models, and a
+pinned name goes stale the day they change them.
+`robothor.engine.llm_client.fleet_model_chain()` returns the fleet's chain,
+primary first, then the fallbacks, ending in the instance's model of last
+resort when one is set. With no fleet defaults file it is that last-resort
+model alone, and empty only when neither exists, so check for an empty list.
+
+**`do_not_contact_phones()` — honour the opt-out.** Anything that texts or
+calls a person must check the same opt-out the email tools do.
+`robothor.crm.dal.do_not_contact_phones(phones, tenant_id)` returns the
+numbers, exactly as you passed them, that belong to a person marked do not
+contact. It compares the last ten digits, so a number written with a `+1`
+country code, brackets, spaces or dots matches the same ten digits written
+plainly; a number with fewer than ten digits matches nothing. The match
+assumes NANP (US/Canada) numbers; an international deployment must normalise
+both sides to E.164 before calling (nine-digit national numbers never match).
+It checks the person's primary number, their additional numbers and their
+SMS and voice identifiers. Drop every returned number before sending, and
+treat an exception as a refusal: a lookup that failed is not a clean list.
+
+The knowledge-base tools (`kb_*`) are engine tools, not imports: an agent
+that runs your plugin's workflow lists them in `tools_allowed`.
+
 ## Checking what loaded
 
 Plugin failures are logged at WARNING with the plugin name and the reason:
 
 ```
-Plugin 'acme' declares contract '0.9', this engine speaks '1.0' — refused
+Plugin 'acme' declares contract '0.9', this engine speaks '1.0' or '2.0' — refused
 Plugin 'acme' tried to shadow built-in(s) ['exec']
 ```
 
@@ -133,6 +253,269 @@ for at most five minutes per engine lifetime before anyone noticed.
 
 An entry needs a five-field cron expression and a callable. Anything
 malformed is skipped with a warning rather than raised.
+
+Every execution is recorded as a run, the way a workflow's is: a
+`workflow_runs` row whose `workflow_id` is the job id (`plugin:<name>`) and
+whose `trigger_type` is `plugin_job`. The row is `running` while the job
+runs, then `completed` with its duration and the value the callable returned
+(stored under `result` in the run's `context`, cut at 16,000 characters with
+`result_truncated: true`), or `failed` with the exception's type and message
+(`cancelled` when an engine shutdown interrupts a coroutine job). The
+exception still reaches the scheduler, and the row belongs to the engine's
+own tenant. So a job appears in the
+dashboard's workflow list and under `GET /api/workflows/plugin:<name>/runs`
+on the bridge, and the stale-run reaper and the workflow failure detectors
+watch it too. Return a small dict that says what the run did: opening the
+run in the dashboard shows it. Recording is
+best effort: if the database is unreachable the job still runs.
+
+Those watchers were sized for workflows, so they apply to a job's run as
+they stand: a run still `running` after 25 minutes raises the stuck-workflow
+alert, and one still `running` after two hours is marked `timeout` by the
+reaper. A job that finishes after that still writes its final status, but
+the alert has already gone out. Keep a job well inside that, splitting long work across runs.
+
+## Proposing an external effect
+
+A tool or job that sends something into the world — an email, a payment, a
+write to someone else's system — should not send it directly. It proposes the
+exact payload to the operations ledger, and sends only what was approved:
+
+```python
+# acme_tools/__init__.py
+from robothor.operations.store import Operations
+
+PLUGIN_NAME = "acme-plugin"
+POLICY = "policy:acme-plugin:2026-10-29"   # bump the version when the rule changes
+
+
+async def acme_propose_note(args, ctx=None):
+    ops = Operations(ctx.tenant_id)          # always the caller's tenant
+    action = ops.propose(
+        "acme-plugin.note", args["key"], {"body": args["body"]}, proposed_by=PLUGIN_NAME
+    )
+    if args.get("rule_says_safe"):           # an enforce-mode rule, no human needed
+        ops.decide(action, True, POLICY)
+    return {"action_id": action}
+
+
+async def acme_execute_action(args, ctx=None):
+    ops = Operations(ctx.tenant_id)
+    row = ops.get_action(args["action_id"])               # from the approval event
+    if row is None or row["kind"] != "acme-plugin.note":
+        return {"skipped": "not ours"}                    # never claim another plugin's
+    claimed = ops.claim_action_by_id(args["action_id"])
+    if claimed is None:
+        return {"skipped": "nothing approved"}
+    receipt = {"id": "..."}                  # the provider's acknowledgement
+    ops.finish_action(str(claimed["id"]), claimed["lease_token"], "completed", receipt)
+    return {"executed": str(claimed["id"])}
+```
+
+- **Tenant.** Build `Operations` from `ctx.tenant_id` in a tool. A job has no
+  tool context; it takes its tenant from configuration, never from input.
+- **Kind.** Prefix it with the plugin name (`acme-plugin.note`), and claim by
+  that kind, so one plugin never claims another's actions.
+- **Proposer.** `proposed_by=PLUGIN_NAME` is what lets the plugin's own policy
+  decide the draft. Without it, only an operator can. A plugin's kind is never
+  member-decidable: the member path decides only the platform's own
+  `room.email` (`MEMBER_DECIDABLE_KINDS`), whatever `proposed_by` says.
+- **Policy actor.** `policy:<plugin>:<version>` is accepted only for drafts the
+  same plugin proposed; the audit trail records the version.
+- **The Inbox card.** A tenant admin decides your draft from the card, which
+  names `sender`, `recipient`, `purpose`, `subject`, `claim_ids` and
+  `evidence_ids` above the `body` and prints every other payload key after it
+  (the whole payload when there is no body). Approve authorizes the exact
+  payload, so put whoever it goes to in the payload, not in the kind.
+- **Executing.** An approval publishes `operation_action.approved` on the
+  `operations` stream, so a workflow your plugin ships can run the execute tool
+  as soon as a draft is approved, by an operator or by your policy.
+  Ship a scheduled sweep calling `claim_action(kind=...)` as well: the event
+  is best effort and reaches one engine.
+
+Everything a plugin needs is a method on `Operations`, so it never writes SQL
+against `operation_actions` or `operation_audit` itself:
+
+| Method | Does |
+|---|---|
+| `propose(kind, key, payload, proposed_by=...)` | Creates an immutable draft, idempotent on `kind` + `key` |
+| `decide(action_id, approved, actor)` | Approves or rejects; `policy:<plugin>:<version>` for your own drafts |
+| `get_action(action_id)` | One row, or `None` |
+| `list_actions(kinds=None, status=None, proposed_by=None, limit=100)` | Rows, newest first; `limit` is 1–1000 |
+| `claim_action(kind=...)` | Leases the oldest approved action of a kind |
+| `claim_action_by_id(action_id)` | Leases that approved action, or `None` |
+| `finish_action(action_id, lease_token, status, receipt)` | Records the outcome of a claim |
+| `cancel_action(action_id, reason, proposed_by=...)` | Withdraws your draft or unclaimed approval (superseded, or refused by your rule). Only the proposer can; an action with no proposer needs `actor="operator:<id>"` |
+
+Every method is scoped to the tenant `Operations` was built with, and every
+transition writes `operation_audit`.
+
+[Operations ledger](OPERATIONS.md) has the statuses, the event's payload and a
+complete workflow.
+
+## A write tool's target and read-back
+
+When one of your write tools returns an unknown outcome (`outcome_unknown:
+True`: the request reached the other system, the answer did not come back),
+the engine refuses a later write that could repeat it until it is settled
+([Tools](TOOLS.md#writes-whose-outcome-is-unknown)). Two declarations in your
+`genus.tools` payload make that precise and let it clear on its own:
+
+```python
+# acme_tools/__init__.py
+from robothor.engine.runtime import effects
+
+
+async def acme_post_message(args, ctx=None):
+    record = effects.active_effect.get()       # this write's effect, while it is sent
+    client_id = str(record["id"]) if record else None
+    # Hand the effect id to the provider as the idempotency / client message key,
+    # so the read-back below can find exactly this message.
+    return await post(args["thread_id"], args["text"], client_message_id=client_id)
+
+
+def verify_acme_post_message(record):
+    """Called with the effect record: its ``id`` and its recorded ``target``."""
+    thread = record["target"]["thread_id"]
+    try:
+        found = find_by_client_id(thread, str(record["id"]))
+    except ProviderUnavailable:
+        return effects.Verification("unknown")         # cannot tell: stays fenced
+    if found:
+        return effects.Verification(
+            "applied", True, f"acme:message:{found['id']}", {"id": found["id"]}
+        )
+    if thread_history_is_complete(thread):              # absence that is definitive
+        return effects.Verification("not_applied", True, f"acme:thread:{thread}")
+    return effects.Verification("unknown")
+
+
+PLUGIN = {
+    "genus_contract_version": "1.0",
+    "handlers": {"acme_post_message": acme_post_message},
+    "effects": {
+        "acme_post_message": {
+            "target": ["thread_id"],               # what the write acts on
+            "verify": verify_acme_post_message,    # optional read-back
+        },
+    },
+}
+```
+
+- **`target`**: the argument names that say what the write acts on. A lost
+  message to `thread-1` then holds back another message to `thread-1`, however
+  it is worded and whatever else changes, and nothing else. Without it every
+  later call of the tool waits until the lost one is settled. The values are
+  kept exactly as sent (credential-shaped values are redacted), so your
+  verifier can look them up; still key the read-back on `record["id"]` where
+  the provider lets you.
+- **`fence`**: `"target"` (the default), or `"tool"` to keep every later call
+  waiting even though you declared a target (for the verifier's sake).
+- A plugin cannot declare any of this for a built-in tool; such an entry is
+  ignored.
+- **`verify`**: a synchronous function, run off the event loop, returning an
+  `effects.Verification`. `applied` and `not_applied` must be *settled*
+  (`True`) and carry a provider reference; `applied` also carries the result
+  the tool would have returned. Answer `unknown` whenever you cannot be sure:
+  an absence that may still change (an eventually consistent search, a request
+  still in flight) is not `not_applied`. The engine calls it right after an
+  uncertain call and on its periodic sweep; a verifier that raises leaves the
+  write uncertain. A tool with a verifier is never released by time alone,
+  but `genus effects resolve` still works.
+
+As with `read_only`, a plugin declares this only for tools it provides; a
+declaration naming another tool, or a malformed one, refuses the plugin.
+
+## A tool a parent tenant may run here
+
+In a tenant hierarchy, a parent tenant's agent can run some of a child
+tenant's plugin tools in that child (a remote tool). Nothing is remote unless
+the plugin that provides the tool says so, in its `genus.tools` payload beside
+`read_only` and `effects`:
+
+```python
+# acme_tools/__init__.py
+PLUGIN = {
+    "genus_contract_version": "1.0",
+    "handlers": {"acme_lookup": acme_lookup, "acme_update": acme_update},
+    "read_only": ["acme_lookup"],
+    "remote": {
+        "acme_lookup": {
+            "access": "read",
+            "notes": "Find one record by its reference; use it before acme_update.",
+        },
+        "acme_update": {"access": "write", "attestations": ["baa"]},
+    },
+}
+```
+
+- **`access`** (required): `read` or `write`. A `read` must be a tool this
+  plugin also lists in `read_only`.
+- **`attestations`** (optional, default none): tokens matching
+  `^[a-z][a-z0-9_]{0,31}$`. The parent's deployment must attest every one
+  (`GENUS_ORG_REMOTE_ATTESTATIONS` on the bridge) before the call runs; the
+  refusal names the first missing token.
+- **`notes`** (optional, at most 600 characters): when to use the tool. The
+  parent's agent reads it with the tool's schema.
+
+The rules are `read_only`'s: a plugin offers only tools it provides. A
+foreign tool, an unknown key, a bad `access`, a `read` outside `read_only`, a
+malformed token, notes over the limit, or any value of the wrong type refuse
+the whole plugin (never the other plugins), and the reason names the tool.
+
+The manifest must mirror the declaration (a dict, never a list), because the
+pre-install scan reads only the manifest:
+
+```yaml
+# acme_tools/genus-plugin.yaml
+handlers: [acme_lookup, acme_update]
+remote_tools:
+  read: [acme_lookup]
+  write: [acme_update]
+```
+
+The loader refuses a payload that declares `remote` without this mirror, and a
+payload whose read and write sets differ from it. The scan reports it
+(`remote_tools` in the scan result) and blocks a malformed one: a key other
+than `read` and `write`, a tool named for both, or a tool the manifest does not
+declare as its own.
+
+What the child tenant's engine checks before the tool runs, in order: that
+the tool is declared and for that access, who is asking (an owner or admin of the parent, and an owner
+for a write; or, with no person, the parent's child-data grant and the
+`parent_agent` role, reads only), the attestations, and the arguments against
+the tool's own schema. A write needs a request id and runs at most once for
+it; a second call with that id but another tool or other arguments is
+refused. A write whose result is over 256 kB is still reported as done, with
+the result withheld, so keep a write's result small.
+
+How a write tool reports a failure decides what the parent is told:
+
+- **It may have acted** (the request was sent and the answer lost, a timeout
+  after sending): return the error with `"outcome_unknown": true`. The parent
+  is told the system may or may not have changed, the request id is never run
+  again, and the parent's identical call is fenced until reconciled. The engine
+  sets this itself when the tool raises (`tool_crashed`), when an `httpx`
+  transport error escapes a write tool, and when the call runs out of time.
+- **It did not act** because a control stopped it (your kill switch, a
+  precondition): return `robothor.engine.refusal.refusal(...)` (`refused:
+  true`). The request id is released, so a retry runs once the control clears.
+- **It completed and the system said no** (`{"error": "slot already taken"}`):
+  return a plain error. That is a finished call: stored, replayed for the same
+  request id, never fenced.
+
+A declared name that an external MCP adapter in the child also provides is
+not offered remotely (unknown to the parent), since dispatch would route it to
+the adapter. The call then goes through the normal dispatch in the child tenant, so
+the role's permission rows, kill switches and your own audit apply as they do
+for any call. `parent_agent` is denied everything until the child grants it a
+tool ([Service roles](runbooks/SERVICE_ROLES.md#roles-available)). Your tool
+receives a `ctx` whose `tenant_id` is the child, whose `user_id` is the person
+(empty for `parent_agent`), and whose `agent_id` is `remote:<parent>:<agent>`.
+
+The engine routes are in [System architecture](SYSTEM_ARCHITECTURE.md); each
+call is audited in the child as `agent.remote_tool_call`, with a digest of the
+arguments and never the arguments or the result.
 
 ## An operator command
 
@@ -280,6 +663,35 @@ than `safe`, which is the correct verdict for a channel: it reaches off the box
 and it runs without a tool call, and an operator should see both before
 accepting it.
 
+**A receiving channel authenticates every request itself.** The engine skips
+its own bearer for a `POST` to `/api/channels/<name>` or any path below it, and
+only while that channel's router is mounted, because the senders such a route
+exists for (a storefront, an SMS provider's webhook, a support form, Microsoft's
+Bot Framework) never hold an engine token. Every other method on the channel's
+path, and any name that is not mounted, still needs the engine bearer. So a
+channel's `POST` handler must check its own credential (an HMAC over the raw
+body, a shared token, a signed JWT) before it reads anything else, and refuse
+with its own `401` or `403`. There is no flag that asks the engine to keep the
+bearer in front of a channel: a `POST` route that cannot authenticate its
+sender should not be in the router.
+
+**Let the pipeline own ordering and memory.** `channels.inbound.handle_message`
+serialises messages that share a `session_key`, runs different keys
+concurrently up to `ROBOTHOR_CHANNEL_MAX_CONCURRENT_RUNS`, and records each
+successful exchange in the session's history and the chat store, so it is
+remembered across restarts. Ordering and the cap are per engine process. So pick a `session_key` per
+conversation (per visitor, for a public chat) and call it from as many
+concurrent handlers as you like. Pass `record_turn=False` for a message that
+should not be remembered, and `history_limit=N` to hand the run only the last
+N turns — a cheap bound on prompt size for a chat that can run long.
+
+**Stream if your surface can show it.** Pass `stream=<async callable>` and it
+is called with the run's cumulative text as the model writes it, including
+interim text from a tool turn. The text can restart shorter (a new model call, or a stream retried once on the same
+model after a transient failure), so render it by replacing what you showed,
+never by appending. The returned `reply` is still the complete answer. With
+no callback, the run does not stream.
+
 **Declare your chunk size if you split.** `register_platform_sender(...,
 chunk_size=N)` is how the platform tells a truncated send from a complete one.
 Without it, two answers are recorded `failed:<name>_unproven`, because neither
@@ -380,12 +792,422 @@ installer could not have been installed at all without a manifest the index had
 pinned; letting it through `observe` would mean nothing compared declared names
 to actual surface at any stage.
 
-> **Editable installs (`pip install -e .`) cannot ship a manifest.** They expose
-> only a `.pth` shim to the packaging layer, so the file is invisible to it and
-> `enforce` will refuse the plugin. This is a real limitation of development
-> mode, not something to work around by importing the package to find its own
-> manifest — that would defeat the entire point. Use a normal install to test
-> under `enforce`.
+> **Editable installs (`pip install -e .`).** Their file list carries no
+> package files, only a path shim, so the manifest beside the package is not in
+> it. For a distribution whose `direct_url.json` says `editable`, and only for
+> one, Genus locates the package through its import spec
+> (`importlib.util.find_spec` on the entry point's top-level package, which
+> finds the directory without executing anything) and reads the manifest from
+> there. This is a development convenience; test under `enforce` with a real
+> wheel before you publish.
+
+## Shipping agents, workflows and workspace files
+
+A plugin can carry agents, workflows, edits to an existing agent, and a few
+other workspace files. They are declared in the same `genus-plugin.yaml` — so
+`manifest_sha256` covers them, and a registry reads them without importing
+anything — as paths **relative to the directory that holds
+`genus-plugin.yaml`**, shipped as package data:
+
+```yaml
+# example_agent/genus-plugin.yaml
+name: example-agent
+contract_version: 1
+handlers:
+  - example_probe
+entry_points:
+  genus.tools:
+    - example
+agents:            # agent template bundles
+  - agents/desk-monitor
+workflows:         # copied to <workspace>/docs/workflows/<basename>
+  - workflows/example-pass.yaml
+patches:           # edit an EXISTING agent the plugin does not own
+  - agent: main
+    file: patches/main.patch.yaml
+files:             # other workspace files, inside an allowlist
+  - src: extra/webhooks.yaml
+    dest: docs/webhooks.yaml
+    mode: overwrite          # or if_missing
+```
+
+```toml
+[tool.setuptools.package-data]
+example_agent = ["genus-plugin.yaml", "agents/**/*", "workflows/*", "patches/*", "extra/*"]
+```
+
+| key | what it is | what happens to it |
+|---|---|---|
+| `agents` | a directory laid out like `templates/agents/core/main`: `manifest.template.yaml`, `instructions.template.md`, optional `setup.yaml` and `SKILL.md` | rendered by the agent-template installer — the same code as `genus agent install` — into `docs/agents/<id>.yaml` and the instruction file under the instance's `brain/`, and recorded in `.robothor/installed.yaml` with `source: plugin:<distribution>`. With no `setup.yaml`, the agent id is the directory name and the version is the plugin's. `.robothor/overrides/<id>.yaml` applies exactly as it does to any template |
+| `workflows` | a file | copied to `docs/workflows/<basename>` |
+| `patches` | `agent:` an agent id the plugin does **not** ship, `file:` a YAML file with top-level `install:` and `remove:` sections | each section has `set:` — a deep merge for mappings; any other value, lists included, replaces — `delete:`, a list of keys, dotted for nested ones, and `append:` / `detach:`, which add or take out single list items (see [Composable patches](#composable-patches-append-and-detach)). The order is `set`, `append`, `delete`, `detach`. A patch may not touch `id`. A patch whose target agent does not exist is skipped with a warning. **A list replaces**: `set: {tools_allowed: [x]}` on an agent with no `tools_allowed` (which means every non-opt-in tool) narrows it to `x`. `append:` does not help there either: it refuses to create or fill an absent or empty `tools_allowed` (or `heartbeat_tools_allowed` / `worker_tools_allowed`), and only adds `x` to an allowlist the agent already has. To give an unrestricted agent a plugin tool that is opt-in, append it to `tools_opt_in` |
+| `files` | `src`, `dest`, `mode` (`overwrite`, the default, or `if_missing`) | `dest` must be under `brain/`, `docs/workflows/` or `docs/hooks/`, be exactly `docs/webhooks.yaml`, or be one `<name>.yaml` directly in `docs/webhooks.d/`. `if_missing` never replaces a file that exists. `brain/` has ownership rules, below (all of these are instance paths) |
+
+### Composable patches: `append` and `detach`
+
+`set:` owns a key wholesale, so only one plugin can `set: hooks` on an agent.
+To let several plugins extend one agent — each giving `main` its own event
+hook, instruction fragment or webhook channel — a patch names list **items**
+instead:
+
+```yaml
+# example_agent/patches/main.patch.yaml
+install:
+  append:
+    hooks:
+      - stream: email
+        event_type: email.new
+        message: "A new email arrived; triage it."
+    bootstrap_files: [brain/agents/main.d/example-agent.md]
+    warmup.memory_blocks: [example_notes]
+remove:                 # optional: without a detach, remove takes back what install appended
+  detach:
+    hooks:
+      - {stream: email, event_type: email.new}
+```
+
+* **`append: {key: [items]}`** upserts each item into the list at `key` (dotted
+  for nested), creating the list — and any missing mapping above it — when it
+  is absent. A key that holds something other than a list is refused, and the
+  patch is not applied.
+* **Tool allowlists are never created.** An absent or empty `tools_allowed`
+  (and `heartbeat.heartbeat_tools_allowed`, `worker.worker_tools_allowed`)
+  means every non-opt-in tool, so appending to one would strip every other
+  tool. `append:` refuses that, naming the key, and adds to an allowlist only
+  where the agent already has a non-empty one. The same rule holds the other
+  way: a `detach:` (or a removal) that would leave an allowlist empty is
+  refused and the list is left as it is, so removing a plugin never widens an
+  agent to every tool; the removal reports it, naming the key. Every one of
+  these refusals is taken at plan time, before pip runs.
+* **Identity.** A `hooks` item is identified by its `(stream, event_type)` and
+  must have both (a `stream` may not contain `:`); an item of any other list (`bootstrap_files`,
+  `warmup.memory_blocks`, `tools_allowed`, `tools_opt_in`, …) must be a scalar
+  and is identified by its value. An item already present with the same
+  identity is replaced in place, never duplicated, so a re-apply changes
+  nothing.
+* **`detach: {key: [items]}`** removes the entries whose identity matches and
+  leaves the rest; an identity that is not there is a no-op. A `hooks` item in
+  `detach` needs only `stream` and `event_type`.
+* **Remove.** `genus plugin remove` applies the `remove:` section; when it has
+  no `detach:`, the items the plugin last appended (recorded in the ledger) are
+  detached for it. An upgrade that stops appending an item detaches it too,
+  unless that would leave a tool allowlist empty: then the item is kept, the
+  upgrade goes ahead with a warning naming the key, and the item is the
+  operator's from then on (a later removal does not take it back).
+  Detach removes every identity the plugin declared — including one that was
+  already in the list before the plugin was installed (the original manifest is
+  kept once as `.pre-<distribution>`).
+* **Claims.** The ledger records each appended item as `hooks[<stream>:<event_type>]`
+  or `<key>[<value>]`. Two plugins appending different items to the same list
+  coexist; two appending the same identity are refused, as is one plugin
+  appending to a list another `set`s or `delete`s (and the reverse).
+
+A patch that uses `append:` or `detach:` belongs to a plugin that declares
+contract `2.0` (see [The rules, and why](#the-rules-and-why)).
+
+#### Keeping a plugin's everyday tools loaded
+
+An agent allowed more than `ROBOTHOR_DEFERRED_TOOLS_THRESHOLD` tools (40) — any
+agent with no `tools_allowed` — is shown only its core schemas plus
+`tool_search`, `tool_describe` and `tool_call`
+([Tools](TOOLS.md)). Every other tool, a plugin's included, stays
+reachable but costs a search round-trip the first time a run uses it. To keep a
+few general-purpose tools loaded for an agent you patch, append them to its
+`tools_eager` list:
+
+```yaml
+# example_agent/patches/main.patch.yaml
+install:
+  append:
+    tools_eager: [example_catalog_search, example_order_lookup]
+```
+
+`tools_eager` is not an allowlist: `append:` creates it when it is absent, the
+agent keeps every tool it had, and removing the plugin detaches the items again.
+It never widens reach: a name the agent may not use (denied, opt-in and not
+opted in) is ignored. Keep the list short; each pinned schema is sent on every
+call.
+
+Two drop-in locations make the rest composable without a shared file:
+
+* **Instruction fragments:** ship `brain/agents/<agent>/…` or
+  `brain/agents/<agent>.d/<distribution>.md` as a `files:` entry (allowed for an
+  agent the plugin patches) and `append` it to the agent's `bootstrap_files`;
+  bootstrap files are read on every run.
+* **Webhook channels:** ship `docs/webhooks.d/<distribution>.yaml` (same shape
+  as `docs/webhooks.yaml`, a `channels:` mapping). The engine merges every
+  `*.yaml` there, in name order, after `docs/webhooks.yaml`. Install refuses a
+  drop-in that does not parse, has a `rate_limit_per_min` or
+  `timestamp_tolerance_seconds` that is not a whole number, or declares a
+  channel the base file or another drop-in already has. If a bad drop-in still
+  turns up (an operator edit), the engine logs an error naming the file, skips
+  it, and keeps serving the rest. `docs/webhooks.yaml` itself stays strict: a
+  broken base file stops the engine from starting, as it always has.
+
+### Ownership
+
+A plugin only ever writes what is its own, or what its manifest says, in
+reviewable form, it means to change — the rule the template installer's
+instruction-file check already applies to agents.
+
+* **Reserved ids.** No plugin may ship an agent called `main`, or any agent
+  in the template catalog's `core` department (today `main` and `concierge`) —
+  not even an exact copy of one. Change those through `patches:`, which the
+  scan grades `review` and which is conflict-tracked between plugins.
+* **Agents.** An agent id whose `docs/agents/<id>.yaml` already exists is
+  refused unless `.robothor/installed.yaml` records it as this plugin's — with
+  one exception. An **unrecorded** manifest whose parsed data equals what the
+  plugin's bundle renders on this instance (comments, quoting and key order may
+  differ), and whose instruction file has the same bytes, is a hand copy of
+  exactly this agent: it is *adopted* — recorded as `source: plugin:<dist>` with
+  `adopted: true`, and left byte-for-byte as it is. The next release that
+  renders something different writes the plugin's version and keeps the copy
+  once as `.pre-<distribution>`; `remove` retires it like any plugin agent.
+  Recorded elsewhere, or different in any way (`main`, an operator-edited
+  copy), it is somebody else's: never overwritten, never retired.
+* **A plugin agent's instruction file** must be its own:
+  `brain/agents/<id>.md`, or a file under `brain/agents/<id>/`. Any other
+  `instruction_file` (the instance's `brain/TOOLS.md`, another agent's file) is
+  refused before pip runs, even when the bytes there are identical.
+* **`brain/agents/<id>.md` and `brain/agents/<id>/…`** belong to agent `<id>`.
+  A `files:` entry may write there only when `<id>` is one of the plugin's own
+  `agents`, or an agent it declares a `patch` for. That is how a plugin turns
+  `main` into its persona: a patch for `main` plus
+  `{src: files/main.md, dest: brain/agents/main.md}`; the original is kept as
+  `main.md.pre-<distribution>`.
+* **`docs/hooks/`** is executed by the engine (a `command` hook runs shell), and
+  `docs/hooks/global.yaml` carries the platform's own hooks. An existing file
+  there that the plugin did not write is refused in `overwrite` mode, with no
+  exception; `if_missing` may seed one, and identical bytes are adopted (and
+  stay protected). `docs/webhooks.yaml` stays overwritable — with a backup —
+  and the plan marks it `[engine-loaded config]`.
+* **Any other existing `brain/` file** on the instance the plugin did not write is refused in
+  `overwrite` mode — the instance's `brain/TOOLS.md` and `brain/AGENTS.md` cannot be replaced —
+  unless an agent the plugin ships or patches claims it as `instruction_file`.
+  `if_missing` may seed one where it is absent.
+* **Adopted files.** A destination that already holds the plugin's exact bytes
+  — an installer copied it first — is *adopted*: recorded with
+  `adopted: true`, not written, and not the plugin's. A later release with
+  different bytes is judged as replacing someone else's file (refused for a
+  shared instance `brain/` file; written with a `.pre-<distribution>` backup where the
+  rules allow it), and `remove` leaves an adopted file, and any backup beside
+  it, in place.
+* **Files** another plugin wrote are refused.
+* **Patch keys.** Each patched key (agent plus dotted key, prefix-aware) is
+  recorded per plugin; a second plugin that sets or deletes a key another
+  plugin already patches is refused, naming both. Appended list items are
+  claimed one by one, by identity (see
+  [Composable patches](#composable-patches-append-and-detach)).
+* **Operator edits.** A file the plugin wrote and the operator has since edited
+  is left alone by sync (with a warning) and by remove. That covers a plugin
+  agent's manifest and instruction file as well as `files:` and `workflows:`:
+  the ledger records what the plugin last wrote, so an edited one is kept while
+  an unedited one still takes a new release. A manifest key some plugin's
+  patch manages is not an operator edit. A kept edit is a warning, so
+  `sync --strict` does not fail on it. To take the plugin's version, delete the
+  file and sync again.
+
+### Refusals
+
+Taken before anything is written — for `genus plugin install`, before pip runs:
+an absolute path or one with `..`; a source outside the plugin's package; a
+destination outside the allowlist, or reached through a symlink anywhere on its
+way; a `manifest.template.yaml` whose `id` is not the bundle's agent id; any
+breach of the ownership rules above; a malformed patch. `--dry-run` lists every
+patch with its keys and marks each file that would replace an existing one.
+
+A rendered agent the engine itself would refuse at load — its manifest schema
+under `ROBOTHOR_MANIFEST_SCHEMA_MODE=enforce` — is refused too. The template
+installer's checks A–R are **reported, not enforced**, as they are for `genus
+agent install`: they cannot see plugin tools, which are not in the static
+registry.
+
+Everything one plugin writes in one run is applied **all or nothing**. A
+failure part-way restores every file that run touched and leaves the record of
+the previous run in place.
+
+### Install, sync and remove
+
+**`genus plugin install`** writes them from the reviewed wheel, after pip and
+after the lockfile row. `--dry-run` lists them under `workspace`.
+
+**`genus plugin sync`** writes them for **every installed distribution that
+declares them**, from the installed copy. This is the whole install path for a
+plugin put on the import path by hand, which is how a container image without
+pip gets its plugins:
+
+```bash
+uv pip install --no-deps --target "$ROBOTHOR_PLUGIN_DIR" ./example_agent-1.0.0-py3-none-any.whl
+genus plugin sync
+```
+
+**The plugin directory is read-only to the engine.** Everything in
+`ROBOTHOR_PLUGIN_DIR` is on the engine's import path, so a file written there
+runs inside the engine with its database and signing credentials. The Helm
+chart mounts the directory read-only into every engine whose plugin directory
+(or any `PYTHONPATH` entry) is on its writable workspace, and installs run in
+an install Job that mounts the workspace volume itself. The engine's own
+install and remove routes answer **409** *the plugin directory is read-only in
+this engine; install with the install Job* there (only on a read-only mount: a
+plugin directory that does not exist yet is created by the install as before).
+The chart README's *Installing plugins with the install Job* has the Job.
+
+The mount is the control. As a second, weaker wall, an agent's `write_file`
+and `exec` refuse to write the plugin directory, the lockfile, or the files
+beside it (`plugins.lock.grants.json`, `plugins.lock.tenant`), and `exec`
+refuses `genus plugin install|remove|sync|enable|disable` outright. A check on
+shell text can be talked around, so a deployment without the read-only mount
+should not rely on it. Enable, disable and sync write only the lockfile, which
+stays writable.
+
+Sync applies the loader's own gate and nothing stricter: a plugin the loader
+would refuse to import gets nothing written. `genus plugin sync` re-records the
+lockfile rows first, so at that point a row's manifest digest always matches
+and the filter that applies is **disabled**: `genus plugin disable <name>`
+stops its files being written. In every manifest mode, `enforce`
+included, a plugin the loader would load gets its declared files: its Python
+already runs inside the engine, so letting it write declared, allowlisted
+workspace files adds no privilege, and nothing undeclared is ever written.
+
+One plugin failing does not stop the others. It is reported, its previous
+files stay as they were, and sync exits `0`: the lockfile part, which every
+other plugin depends on, did succeed.
+
+A deploy job that needs to know uses **`genus plugin sync --strict`**: it does
+exactly the same work, and exits `3` when any plugin's workspace files were
+refused or failed (an unreadable `.robothor/plugin-assets.yaml` included),
+naming them on stderr. A disabled plugin and one that has disappeared are not
+failures. `2` still means the sync itself could not run.
+
+```bash
+genus plugin sync --strict || { rc=$?; [ "$rc" -eq 3 ] && echo "a plugin's files were refused"; exit "$rc"; }
+```
+
+Sync is idempotent, and safe to run after another tool has already copied the
+same files or applied the same patch: identical content is adopted rather than
+rewritten or backed up, a patch whose values are already present changes
+nothing, and an existing backup is never overwritten.
+
+A hand-copied agent manifest is adopted when its data matches (see
+Ownership). One that differs is refused, and the whole plugin is skipped until
+it is resolved: move the copied manifest **and** its instruction file
+(`brain/agents/<id>.md`) aside, then sync — the refusal names both. An agent
+the plugin already wrote is not re-rendered onto disk when nothing changed, so
+a second sync touches no file.
+
+**`genus plugin remove`** retires what the plugin wrote, from the record in
+`.robothor/plugin-assets.yaml` (the wheel's patch files are gone by then):
+
+* each agent's manifest moves to `docs/agents/retired/<id>.yaml` — the same
+  retire the Helm does; nothing is unlinked, the instruction file stays — and
+  its `installed.yaml` record goes. The ledger remembers the instruction file
+  it left behind, so installing the same plugin again (or a release that ships
+  the agent again) takes it back: an unedited file gets the plugin's version,
+  and one the operator edited is kept, with a warning. An instruction file no
+  record ties to this plugin, with bytes other than the plugin renders, is
+  refused before pip runs;
+* each workflow and file it wrote is deleted, unless it has been edited since,
+  in which case it is left and named in the output;
+* a file it overwrote is put back from its backup;
+* a file it adopted is left where it is, with any backup beside it;
+* each patch's `remove:` section is applied to its agent.
+
+A distribution in `ROBOTHOR_PLUGIN_DIR` is removed **without `--force`**, even
+one only `sync` recorded: that directory belongs to the platform. Its files are
+deleted from that directory using its own `RECORD` (pip is not involved — it
+cannot see a `--target` install, and the engine image does not ship it), so the
+next `sync` does not find it again.
+
+Everything that can refuse — an unreadable `.robothor/plugin-assets.yaml`, for
+one — is checked before anything is deleted, so a refused remove leaves the
+plugin, its lockfile row and its files as they were. A remove that stopped
+after deleting the package is finished by running it again: no pip, no
+`--force`.
+
+**A plugin that disappeared** — no longer on the import path at the next
+`sync` — is **reported, not retired**. Discovery reads the interpreter's path,
+and a sync run from a shell missing the plugin directory would otherwise retire
+every plugin's agents at once. Retire one on purpose with:
+
+```bash
+genus plugin remove --force example-agent
+```
+
+which, for a distribution that is no longer installed, skips pip and retires
+its workspace files.
+
+### Upgrades and backups
+
+Upgrading re-renders the agents from the new templates with the operator's
+`.robothor/overrides/<id>.yaml` applied, so a new release updates the agent and
+keeps the operator's settings. Anything the new release no longer declares is
+retired as a removal would. A patch is re-applied from the new `install:`
+section; a key an older release set and the new one does not mention stays
+until the plugin is removed.
+
+The first time a plugin overwrites a file it did not create — a `files:`
+destination, an agent it patches — the original is kept beside it as `<file>.pre-<distribution>`. Only
+once, only when the content actually changes, and an existing backup is never
+replaced.
+
+Patches go through the same comment-preserving round trip `genus agent` uses,
+which keeps comments only when `ruamel.yaml` is installed (the platform does
+not depend on it). Without it the patched manifest is rewritten by PyYAML and
+its comments are lost; the `.pre-<distribution>` backup is the original.
+
+### Seeing what a plugin shipped
+
+Three surfaces read the asset ledger and `.robothor/installed.yaml` (every agent
+recorded with `source: plugin:<dist>`), so nobody has to open them by hand:
+
+- the **`plugins_overview`** tool lists each installed plugin with its tools,
+  doctor checks, agents (id, name, schedule), workflows (id, name, triggers),
+  patched agents and other files — see [Tools](TOOLS.md#what-plugins-contribute-plugins_overview);
+- each row of `GET /api/admin/plugins` carries **`assets`**:
+  `{agents, workflows, patches, files}` in the same shapes, drawn on the Helm's
+  Plugins page as **Agents and workflows**. If the asset ledger or
+  `installed.yaml` cannot be read, the listing still answers: `assets.error`
+  says which record (by exception class, never its text) and `assets.partial`
+  is `true`, because the lists still hold what the other record gave. The
+  Plugins page shows "unavailable" with that reason above whatever lists it
+  could read (and no "none"). If the asset read fails outright, the lists are
+  empty and `partial` is `false`;
+- `GET /api/workflows` on the bridge lists every workflow defined in
+  `docs/workflows/`, including one that has never run (`runs: 0`), with
+  `source: "plugin:<dist>"` when the ledger records that a plugin wrote it and
+  `"workspace"` otherwise (`null`, and a logged warning, when the ledger cannot
+  be read).
+
+Only `docs/workflows/*.yaml` is loaded by the engine, so a plugin file ending in
+`.yml` there is listed under `files`, never as a workflow with triggers.
+
+A plugin that ships only workspace files has no entry point, so the loader never
+sees it; `plugins_overview` still lists it from the ledger, with state
+`assets only`. All three are read-only and never create `.robothor/`.
+
+### Scan verdict
+
+A wheel whose manifest declares **any** workspace asset is graded `review`,
+never `safe`, with one reason per kind, read from the declaration normalised
+the way the installer reads it (`./brain/x` is `brain/x`, an instance path):
+
+| declared | why it is `review` |
+|---|---|
+| `agents` | a rendered manifest can declare lifecycle hooks, including `command` hooks the engine runs as shell |
+| `workflows`, `files` → `docs/workflows/` | the engine runs them |
+| `files` → `docs/hooks/` | the engine executes them |
+| `files` → `docs/webhooks.yaml`, `docs/webhooks.d/` (instance drop-ins) | configuration the engine loads |
+| `files` → `brain/` (instance) | text a model reads |
+| `patches` | they change an agent the plugin does not own |
+
+A packaged `.yaml` is otherwise inert data to the scan, which is why the
+declaration, not the member list, is what it reads here. `genus plugin install`
+needs `--accept-review` for any of these. `genus plugin sync` runs no scan; the
+ownership rules above are what bound it.
+
+Adopting a hand-copied agent does not raise the verdict further: whether a copy
+exists is a fact about the workspace, not the wheel, every wheel that ships an
+agent is already `review`, and the agents that matter most are reserved.
 
 ## Disabling and the lockfile
 
@@ -414,6 +1236,7 @@ install, what gets recorded, and what `enable`/`disable` act on:
       "recorded_at": "2026-09-15T00:00:00+00:00",
       "dist_sha256": "…",
       "members_accounted": 14,
+      "scan_reasons": ["acme_tools/__init__.py:1: imports httpx"],
       "source": {
         "origin": "registry",
         "index_url": "https://ironsail-llc.github.io/genus-plugins/index.json",
@@ -431,13 +1254,21 @@ a field reading `safe` because no scanner ran would be worse than no field at
 all. A plugin that arrived through `genus plugin install` carries the verdict
 its wheel actually got.
 
-`dist_sha256`, `members_accounted` and `source` appear only for plugins this
-platform installed. Their **absence** is information: a row without a `source`
+`dist_sha256`, `members_accounted`, `scan_reasons` and `source` appear only for
+plugins this platform installed (`scan_reasons` only when the scan gave some). Their **absence** is information: a row without a `source`
 is one an operator pip-installed by hand, and `genus plugin remove` refuses
 those without `--force`; `members_accounted` is how many wheel members the scan
 classified when the row was written, which is what makes the `verdict` beside it
-a measurement rather than a claim. All three are additive — a lockfile written
-before they existed parses unchanged.
+a measurement rather than a claim; `scan_reasons` is what the scan said, so the
+findings an operator accepted with `--accept-review` stay on record after the
+install has answered. These facts describe the bytes that were installed, so a
+`genus plugin sync` over a distribution whose version or manifest has since
+changed (a hand `pip install -U`, an edited package) drops them: `verdict`
+returns to `unscanned`, `dist_sha256`, `members_accounted`, `scan_reasons` and
+the source's `publisher_key_id` are cleared, and only `enabled` and the
+source's origin are kept, so the row reads Unsigned rather than Verified and
+`remove` still knows the platform installed it. All four are additive — a lockfile written before they
+existed parses unchanged.
 
 ### The verbs
 
@@ -509,26 +1340,61 @@ an I/O error — exit 2 on the CLI, **503** over HTTP — rather than offering
 | `plugins.load` | required | every installed plugin loaded, or is disabled on purpose |
 | `plugins.drift` | required | no recorded manifest differs from what is on disk |
 
-`plugins.load` accepts exactly one refusal — `disabled by operator`, which is
-the operator's own decision arriving back at them. `plugins.drift` overlaps it
+`plugins.load` accepts two refusals — `disabled by operator`, which is the
+operator's own decision arriving back at them, and `disabled by the root
+tenant` (see [Per tenant](#per-tenant)), which is the root's. `plugins.drift` overlaps it
 deliberately: both go red for a drifted plugin, and this is the one that names
 `genus plugin sync`.
 
 ### Over HTTP
 
-The engine owns all four answers, because a plugin is an object in *that*
-process; the bridge proxies them behind `require_operator` and audits the three
-acts with identifiers only.
+The engine owns every answer, because a plugin is an object in *that*
+process; the bridge proxies them and audits the acts with identifiers only.
+Every tenant runs its own engine, so the bridge sends each call to **one
+tenant's engine**, and the gate depends on whose decision the act is:
 
-| route (bridge) | engine | what it does |
-|---|---|---|
-| `GET /api/plugins` | `GET /api/admin/plugins` | generation, lockfile state, one row per distribution |
-| `POST /api/plugins/sync` | `POST /api/admin/plugins/sync` | record what is installed; **409** when the existing file's contents cannot be read (`--force` is CLI-only), **503** when the path itself cannot be written |
-| `POST /api/plugins/{name}/enable` | `POST /api/admin/plugins/{name}/enable` | flip the row; 404 if unrecorded; does **not** reload |
-| `POST /api/plugins/{name}/disable` | `POST /api/admin/plugins/{name}/disable` | as above |
-| `POST /api/plugins/reload` | `POST /api/admin/plugins/reload` | runs the SIGHUP body; returns `{generation, loaded, failures}` |
-| `POST /api/plugins/install` | `POST /api/admin/plugins/install` | `{name, version?, index?, accept_review?, dry_run?}` → the install plan and its verdict; **422** for a blocked or unreviewed wheel, an unverifiable index, or a `name` that is not a distribution name |
-| `POST /api/plugins/{name}/remove` | `POST /api/admin/plugins/{name}/remove` | `{force?}` → `{name, removed, row_dropped, reload_hint, note}` |
+* **The acting tenant's own plugins** — the listing, enable, disable and
+  reload — take `require_tenant_admin` and go to the acting tenant's engine.
+  A child's admin, or a root admin who switched into the child, reaches the
+  child's engine and no other.
+* **What is installed** — install, remove, sync — stays root-only
+  (`require_root_operator`: a root owner or admin, at home). The body may name
+  a `tenant_id` in the root's tree to act on that tenant's engine; without one
+  it is the root's. A tenant outside the tree is a 404.
+* **The root's per-child grant** is root-only too; see [Per tenant](#per-tenant).
+
+| route (bridge) | engine | gate | what it does |
+|---|---|---|---|
+| `GET /api/plugins` | `GET /api/admin/plugins` | tenant admin | generation, lockfile state, one row per distribution, each with the `assets` it wrote into the workspace, its `forced` state and its `trust` (below) |
+| `POST /api/plugins/sync` | `POST /api/admin/plugins/sync` | root | `{tenant_id?}`; record what is installed; **409** when the existing file's contents cannot be read (`--force` is CLI-only), **503** when the path itself cannot be written |
+| `POST /api/plugins/{name}/enable` | `POST /api/admin/plugins/{name}/enable` | tenant admin | flip the row; 404 if unrecorded; **409** if the root tenant forced it; does **not** reload |
+| `POST /api/plugins/{name}/disable` | `POST /api/admin/plugins/{name}/disable` | tenant admin | as above |
+| `POST /api/plugins/reload` | `POST /api/admin/plugins/reload` | tenant admin | runs the SIGHUP body; returns `{generation, loaded, failures}` |
+| `POST /api/plugins/install` | `POST /api/admin/plugins/install` | root | `{name, version?, index?, accept_review?, dry_run?, tenant_id?}` → the install plan and its verdict; **422** for a blocked or unreviewed wheel, an unverifiable index, or a `name` that is not a distribution name; **409** when the engine cannot write `ROBOTHOR_PLUGIN_DIR` (a dry run still plans) |
+| `POST /api/plugins/{name}/remove` | `POST /api/admin/plugins/{name}/remove` | root | `{force?, tenant_id?}` → `{name, removed, row_dropped, reload_hint, note}`; **409** when the engine cannot write `ROBOTHOR_PLUGIN_DIR` |
+| `PUT /api/plugins/{name}/tenants/{tenant_id}` | `POST /api/admin/plugins/reload` on that tenant | root | `{state: "on" \| "off" \| null}` → write or clear the grant, then reload that tenant's engine; see [Per tenant](#per-tenant) |
+
+`tenant_id` is the bridge's routing field and is never forwarded to the engine.
+
+Each row's **`trust`** is the lock row read back, never re-derived: nothing in a
+listing fetches, hashes or verifies anything.
+
+| field | meaning |
+|---|---|
+| `signature` | `{verified, key_id, index_url}`. `verified` only for a `registry` install with a publisher key id, which is recorded only after the index signature checked out against a pinned key. A wheel installed from disk is not signed |
+| `wheel` | `{sha256, pinned}`: the wheel hash recorded at install, which matched the index's pin (or `--sha256`) before pip ran |
+| `manifest` | `{sha256, matches}`: the recorded manifest digest and whether the installed manifest still hashes to it; `matches` is `null` with no row |
+| `scan` | `{verdict, reasons, members_accounted}` from the install scan; `unscanned` for a row `sync` recorded |
+| `lockfile` | `{recorded, drifted}` |
+| `contract_version` | what the plugin's manifest declares |
+
+The Helm's Plugins page shows one badge per row from these, worst first —
+Blocked, Drifted, Review, Unsigned, Not scanned, Verified — with the facts in a
+drawer behind it. The Marketplace view shows the same badge on each installed
+agent: a plugin-shipped agent takes its plugin's, and any other agent is
+Unsigned with the bundle sha256 it was pinned to (`source_sha256` and `plugin`
+on `GET /api/installed-agents`). An older engine that sends no `trust` still
+gets a badge, derived from `verdict`, `drifted` and `source`.
 
 The listing also answers **`indexes`** — the index URLs this instance reads, in
 order, **exactly as configured**, including one the install route would refuse.
@@ -564,6 +1430,79 @@ counts only the readable ones, and every other field looks healthy.
 Each plugin row carries **`source`** — the lock row's origin block, or `null`
 for anything this platform did not install, which is the only thing that
 distinguishes a plugin `remove` will act on from one it refuses.
+
+### Per tenant
+
+Each tenant's engine reads **its own** lockfile, so a child decides for itself
+which installed plugins load. That holds only while every engine has its own
+workspace (the chart gives each cell one; on a single host, set
+`ROBOTHOR_WORKSPACE` per engine, see
+[TENANT_HIERARCHY.md](runbooks/TENANT_HIERARCHY.md#add-the-childs-engine)).
+To catch a shared one, each engine claims its lockfile for its tenant at boot
+in a `plugins.lock.tenant` marker beside it, and the first write claims an
+unclaimed file. A root tenant's engine (its tenant row has no parent) takes a
+claim back from a child, so on a shared workspace the child is the one
+refused, whichever engine booted first; it never takes another root's claim. An engine whose lockfile another tenant claimed logs an error
+and answers enable, disable and sync with **409** naming the fix. The root tenant can override that for one child:
+a **grant** forces one plugin `on` or `off` for one child tenant.
+
+```bash
+# As a root owner or admin, at home (not switched into the child):
+curl -X PUT "$BRIDGE/api/plugins/acme-tools/tenants/acme-child-a" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"state": "off"}'          # "on", "off", or null to clear
+```
+
+| grant | what the child's engine does |
+|---|---|
+| none | the child's lockfile decides, exactly as before |
+| `off` | refused **before import**, with the reason `disabled by the root tenant` — whatever the child's lockfile says, a missing row included |
+| `on` | loads even though the child's lockfile row says disabled. It never excuses a manifest that **drifted**: a grant overrides a decision, not the record of what was reviewed |
+
+The child's admin sees a forced plugin with its switch locked and "Set by the
+root tenant"; its engine answers enable or disable on one with **409**. Only a
+root operator clearing the grant (`{"state": null}`) gives the decision back.
+
+How it works:
+
+* **Where it lives.** `tenant_plugin_grants` (migration 164,
+  `robothor/plugins/grants.py`), one row per `(tenant_id, plugin)` with who set
+  it and when. Not in `crm_tenants.settings`: a child admin may PATCH its own
+  tenant's settings, and a save replaces the whole object.
+* **When it applies.** The engine reads its own tenant's grants **once per
+  plugin generation**, not per load. The bridge reloads the child's engine
+  right after writing the grant and says in the answer whether that worked
+  (`reloaded`, `reload_status`, `reload`). A reload that failed leaves the
+  grant saved; it applies on that engine's next reload or restart.
+* **Fail closed.** If the grant read errors, every plugin that was forced off
+  at the last successful read stays refused, a forced `on` falls back to the
+  child's lockfile, and the error is logged. The last successful read is also
+  persisted in the engine's own workspace beside the lockfile
+  (`plugins.lock.grants.json`, mode 0600, written atomically when it changes),
+  so it holds across a restart with the database down. With nothing to fall
+  back on at all (a brand-new engine whose first read fails), what the root
+  forced off cannot be known: the engine logs an **error**, forces nothing, and
+  asks again on the next load; the first read that then succeeds with anything
+  forced off reloads the plugin registries.
+* **Only the root writes a grant.** Row-level security on
+  `tenant_plugin_grants` lets a connection scoped to the child read its own
+  rows but not insert, change or delete them; only a connection scoped to the
+  row's root tenant (or an unbound one, such as the migration runner) can. The
+  bridge writes as the root.
+* **The CLI does not read them from the database.** Every `genus` command
+  registers plugin verbs at start-up, and that load applies only the persisted
+  forced-off set, with no database read and no warning. The engine, and
+  `genus plugin list`, read the grants.
+* **The audit trail.** Every grant writes a `plugin.grant` event filed under
+  the CHILD tenant, so the child's admins can see who decided; `state` is
+  `on`, `off` or `cleared`.
+* **What the root can name.** The child tenant must be a descendant of the
+  root (404 otherwise); the root itself is a 422, because it decides for itself
+  with enable and disable. A grant names a distribution, stored and matched in
+  its PEP 503 canonical form (`Acme_Tools` is `acme-tools`); the child's engine
+  needs that distribution installed for `on` to load anything.
+* **Who sees what on the page.** Install, record and remove appear only for
+  the root operator at home, since the bridge refuses them to anybody else.
 
 #### Three namespaces, and the field that keeps them apart
 
@@ -637,7 +1576,19 @@ What happens, in order, each step a refusal:
 7. **Install** with pip — and pip is allowed to do nothing at all:
    `--no-deps --no-index --find-links <the temp directory>`. It resolves
    nothing, reaches nowhere, and installs exactly the one file that survived
-   the steps above. It never sees a URL, an `--index-url` or `--pre`.
+   the steps above. It never sees a URL, an `--index-url` or `--pre`. The
+   engine's interpreter runs it as `python -m pip` when it has pip; a venv
+   built by uv (the container image's) has none, so the installer runs
+   `uv pip install --python <that interpreter>` with the same flags instead.
+   With neither pip nor `uv` on PATH, the install is refused with a sentence
+   naming both. Either way it reinstalls without a cache (`--force-reinstall
+   --no-cache-dir` for pip, `--reinstall --no-cache` for uv), so installing a
+   rebuilt wheel of a version already installed replaces its files, and what
+   lands on disk is the file whose hash was checked, never a cached copy of
+   the same name and version. `genus plugin remove` uninstalls through the same choice
+   (`uv pip uninstall --python <that interpreter>` without pip). With neither,
+   it refuses; `--force` then retires the plugin's workspace files and drops
+   its lockfile row without uninstalling the package.
 8. **Record** the row: verdict, wheel hash, and where it came from.
 
 Nothing signals the engine. The running daemon keeps serving the plugin set it

@@ -29,13 +29,21 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from robothor.pr_review.checkout import ensure_checkout, merge_conflicts, read_at
+from robothor.pr_review.checkout import (
+    CheckoutError,
+    clone_lock,
+    ensure_checkout,
+    merge_conflicts,
+    read_at,
+)
 from robothor.pr_review.context import checks as check_list
 from robothor.pr_review.context import discussion as discussion_items
 from robothor.pr_review.context import linked_issues, pr_description, thread_replies
 from robothor.pr_review.intake import (
+    CHECKOUT_FAILED,
     MAX_ATTEMPTS,
     POST_RETRY_COOLDOWN,
+    START_FAILED,
     post_only,
     replies_pending,
 )
@@ -221,7 +229,7 @@ async def _pr_extras(
     comments = await _optional(github, "list_review_comments", repo, number)
     issue_comments = await _optional(github, "list_issue_comments", repo, number)
     raw_checks = await _optional(github, "list_checks", repo, head)
-    exclude = (cfg.bot_login,) if cfg.bot_login else ()
+    exclude = (*((cfg.bot_login,) if cfg.bot_login else ()), *cfg.peer_logins)
     return {
         "review_comments": comments or [],
         "discussion": discussion_items(
@@ -326,6 +334,51 @@ async def prepare(
     tenant_id: str,
     repo: str,
     number: int,
+    **kw: Any,
+) -> dict[str, Any]:
+    """Start the review job for a queued pull request (see :func:`_prepare`).
+
+    A prepare that fails before a job is bound — a fetch that could not lock a
+    ref, GitHub erroring, the job refusing to start — fails the row like any
+    review (``attempts + 1``, ``failed_at``), so the intake's retry picks it
+    up. Left ``queued`` with its task resolved, it sat until the stale expiry
+    and a request for it was refused as "already queued" (2026-10-13). A row
+    another prepare or finalize holds is never touched.
+    """
+    try:
+        result = await _prepare(cfg, store, tenant_id, repo, number, **kw)
+    except CheckoutError as exc:
+        result = {"error": f"{CHECKOUT_FAILED} {exc}"}
+    except Exception as exc:  # noqa: BLE001 - recorded on the row, retried by the intake
+        logger.warning("pr_review prepare %s#%s raised: %s", repo, number, exc)
+        result = {"error": f"prepare failed: {type(exc).__name__}: {exc}"}
+    if result.get("error"):
+        await fail_unbound(store, tenant_id, repo, number, str(result["error"]))
+    return result
+
+
+async def fail_unbound(
+    store: PrReviewStore, tenant_id: str, repo: str, number: int, reason: str
+) -> None:
+    from datetime import UTC, datetime
+
+    failed = await store.transition(
+        tenant_id, repo, number, from_statuses=("queued",), to_status="failed"
+    )
+    if failed is None:
+        return
+    failed.error = _redact(reason)[:_ERROR_MAX]
+    failed.attempts += 1
+    failed.failed_at = datetime.now(UTC)
+    await store.save(failed)
+
+
+async def _prepare(
+    cfg: ReviewerConfig,
+    store: PrReviewStore,
+    tenant_id: str,
+    repo: str,
+    number: int,
     *,
     github: GitHubPort,
     skill_text: str,
@@ -365,7 +418,9 @@ async def prepare(
     if kind == "rereview" and row.last_reviewed_sha != head:
         compare_status = await github.compare_status(row.repo, row.last_reviewed_sha, head)
     answered = (
-        kind == "rereview" and row.last_reviewed_sha == head and await replies_pending(github, row)
+        kind == "rereview"
+        and row.last_reviewed_sha == head
+        and await replies_pending(github, row, peer_logins=cfg.peer_logins)
     )
     decision = decide_review(
         kind=kind,
@@ -414,7 +469,7 @@ async def prepare(
     conflicted = await (conflicts or merge_conflicts)(path, f"origin/{base_ref}", head)
     changed = int(pr.get("additions") or 0) + int(pr.get("deletions") or 0)
     deep = (row.depth or "full") != "light" and changed >= cfg.deep_lines
-    on_thread = thread_replies(extras.get("review_comments") or [])
+    on_thread = thread_replies(extras.get("review_comments") or [], exclude_logins=cfg.peer_logins)
     previous = [
         {
             **{k: i.get(k) for k in ("comment_id", "path", "line", "severity", "title", "body")},
@@ -491,7 +546,20 @@ async def prepare(
         if current and current.status == "reviewing" and current.job_id:
             return _bound(current, current.queued_sha or head)
         return {"error": "another prepare holds this pull request; try again shortly"}
-    started = await start_job(start_args)
+    try:
+        # git worktree add writes into the shared clone: one writer at a time.
+        async with clone_lock(path):
+            started = await start_job(start_args)
+    except Exception:
+        await store.transition(
+            tenant_id,
+            row.repo,
+            number,
+            from_statuses=("reviewing",),
+            to_status=previous_status,
+            job_id="",
+        )
+        raise
     job_id = str(started.get("job_id") or "")
     if started.get("error") or not job_id:
         await store.transition(
@@ -502,7 +570,7 @@ async def prepare(
             to_status=previous_status,
             job_id="",
         )
-        return {"error": f"claude_code_start failed: {started.get('error') or 'no job id'}"}
+        return {"error": f"{START_FAILED} {started.get('error') or 'no job id'}"}
     claimed.job_id = job_id
     claimed.head_sha = head
     claimed.queued_sha = head
@@ -903,7 +971,7 @@ async def _post(
         prior_issues=output.get("prior_issues") or [],
         prior_severities=prior_severities,
         blocking_event=cfg.blocking_event,
-        require_ticket=cfg.require_ticket,
+        require_ticket=cfg.requires_ticket(row.repo),
         ticket_key=context.get("ticket"),
     )
     # Only blocker and major findings are posted, whatever the model wrote:

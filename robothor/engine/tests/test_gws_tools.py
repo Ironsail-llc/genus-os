@@ -96,7 +96,7 @@ class TestGwsToolSchemas:
     def test_gws_tools_in_set(self):
         from robothor.engine.tools import GWS_TOOLS
 
-        assert len(GWS_TOOLS) == 14
+        assert len(GWS_TOOLS) == 15
         assert "gws_calendar_add_attendees" in GWS_TOOLS
         assert "gws_calendar_update" in GWS_TOOLS
         assert "gws_calendar_respond" in GWS_TOOLS
@@ -445,13 +445,14 @@ class TestGwsCalendarCreate:
             json_idx = cmd.index("--json")
             body = json.loads(cmd[json_idx + 1])
             assert body["summary"] == "Lunch"
-            # The operator is NOT auto-added here: with no `calendar` argument
-            # the event goes to their own calendar, where they are the
-            # organiser. Adding them made Google ask them to RSVP to their own
-            # itinerary and mail them once per event. See
-            # test_gws_calendar_identity.py for both halves of this rule.
-            assert body["attendees"] == [{"email": "alice@example.com"}]
-            assert json.loads(cmd[cmd.index("--params") + 1])["calendarId"] == ("owner@example.com")
+            # A meeting with a guest and no `calendar` argument is organized by
+            # the assistant on its own calendar, and the operator is invited.
+            # See test_gws_calendar_assistant_organizes.py.
+            assert body["attendees"] == [
+                {"email": "alice@example.com"},
+                {"email": "owner@example.com"},
+            ]
+            assert json.loads(cmd[cmd.index("--params") + 1])["calendarId"] == "primary"
 
     def test_create_includes_meet_by_default(self):
         mock_result = MagicMock(returncode=0, stdout='{"id":"e2","summary":"Sync"}')

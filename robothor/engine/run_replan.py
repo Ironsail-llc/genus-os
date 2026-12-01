@@ -61,7 +61,8 @@ async def maybe_replan(
     ):
         return unchanged
 
-    from robothor.engine.planner import should_replan
+    from robothor.engine.model_tiers import resolve_planning_model
+    from robothor.engine.planner import format_plan_context, replan, should_replan
 
     budget_pct = 0.0
     if session.run.token_budget > 0:
@@ -70,13 +71,11 @@ async def maybe_replan(
     if not should_replan(scratchpad, plan_result, escalation, replan_count, budget_pct):
         return unchanged
 
-    from robothor.engine.planner import format_plan_context, replan
-
     new_plan = await replan(
         plan_result,
         scratchpad,
-        models[0],
-        fallback_models=models[1:],  # [1:2] missed the offline tier
+        resolve_planning_model(agent_config, models),
+        fallback_models=models[1:],
     )
     if not (new_plan.success and new_plan.plan):
         return unchanged

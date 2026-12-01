@@ -17,7 +17,7 @@ from typing import Any
 from robothor.db.connection import get_connection
 from robothor.engine.sanitize import sanitize_log
 from robothor.memory.conflicts import resolve_and_store
-from robothor.memory.entities import extract_entities_batch
+from robothor.memory.entities import extract_entities_batch, store_joint_entities_and_relations
 from robothor.memory.facts import extract_facts, store_fact
 
 logger = logging.getLogger(__name__)
@@ -75,8 +75,10 @@ async def ingest_content(
     facts = await extract_facts(content)
     logger.info("Extracted %d facts", len(facts))
 
-    stored_ids = []
+    stored_ids: list[int] = []
+    stored_fact_pairs: list[tuple[int, dict[str, Any]]] = []
     skipped = 0
+    kept_confirmed = 0
 
     for fact in facts:
         try:
@@ -86,8 +88,17 @@ async def ingest_content(
                 source_type=content_type,
                 tenant_id=tenant_id,
             )
-            if result.get("new_id"):
+            if result.get("action") == "kept_confirmed":
+                # Overruled by an operator-confirmed fact: stored inactive for
+                # the record, but its entities are the relations the operator
+                # corrected, so it is not a processed fact.
+                kept_confirmed += 1
+                if result.get("new_id"):
+                    _set_source_channel(result["new_id"], source_channel, metadata)
+                logger.info("Kept operator-confirmed fact %s", result.get("existing_id"))
+            elif result.get("new_id"):
                 stored_ids.append(result["new_id"])
+                stored_fact_pairs.append((result["new_id"], fact))
                 _set_source_channel(result["new_id"], source_channel, metadata)
                 logger.info("Stored fact %d: %s", result["new_id"], fact["fact_text"][:80])
             else:
@@ -97,17 +108,44 @@ async def ingest_content(
             logger.warning("Conflict resolution failed (%s), storing directly", e)
             fact_id = await store_fact(fact, content, content_type, metadata, tenant_id=tenant_id)
             stored_ids.append(fact_id)
+            stored_fact_pairs.append((fact_id, fact))
             _set_source_channel(fact_id, source_channel, metadata)
 
-    # Run batch entity extraction on all stored facts
+    # Persist joint entities/relations directly for facts that emitted them, and
+    # run batch entity extraction only for stored facts that did not.
     entity_results: dict[str, Any] = {"entities_stored": 0, "relations_stored": 0}
     if stored_ids:
+        with_joint = [
+            (fid, f)
+            for fid, f in stored_fact_pairs
+            if f.get("entity_details") or f.get("relations")
+        ]
+        without_joint_ids = [
+            fid
+            for fid, f in stored_fact_pairs
+            if not (f.get("entity_details") or f.get("relations"))
+        ]
         try:
-            entity_results = await extract_entities_batch(stored_ids, tenant_id=tenant_id)
+            entities_stored = 0
+            relations_stored = 0
+            if with_joint:
+                joint_res = await store_joint_entities_and_relations(
+                    with_joint, tenant_id=tenant_id
+                )
+                entities_stored += joint_res.get("entities_stored", 0)
+                relations_stored += joint_res.get("relations_stored", 0)
+            if without_joint_ids:
+                batch_res = await extract_entities_batch(without_joint_ids, tenant_id=tenant_id)
+                entities_stored += batch_res.get("entities_stored", 0)
+                relations_stored += batch_res.get("relations_stored", 0)
+            entity_results = {
+                "entities_stored": entities_stored,
+                "relations_stored": relations_stored,
+            }
             logger.info(
                 "Entity extraction: %d entities, %d relations",
-                entity_results.get("entities_stored", 0),
-                entity_results.get("relations_stored", 0),
+                entities_stored,
+                relations_stored,
             )
         except Exception as e:
             logger.warning("Entity extraction failed: %s", e)
@@ -132,6 +170,7 @@ async def ingest_content(
         "content_type": content_type,
         "facts_processed": len(stored_ids),
         "facts_skipped": skipped,
+        "facts_kept_confirmed": kept_confirmed,
         "fact_ids": stored_ids,
         "entities_stored": entity_results.get("entities_stored", 0),
         "relations_stored": entity_results.get("relations_stored", 0),

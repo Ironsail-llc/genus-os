@@ -86,13 +86,18 @@ exclude_docs: |
   !/features/goal-pursuit.md
   !/features/runtime-recovery.md
   !/TOOLS.md
+  !/WORKSPACES.md
   !/PR_REVIEWER.md
+  !/DEVOPS_REPORT.md
   !/AUTONOMOUS_EXECUTION.md
+  !/AMBIENT.md
   !/SALES_INTELLIGENCE.md
   !/PLUGINS.md
+  !/OPERATIONS.md
   !/channels/telegram.md
   !/CONNECTORS.md
   !/OBSERVABILITY.md
+  !/PERFORMANCE.md
   !/runbooks/SNAPSHOT_RESTORE.md
   !/compliance/SECURITY_CONTROLS.md
   !/compliance/SOC2_MAPPING.md
@@ -105,11 +110,13 @@ exclude_docs: |
   !/channels/access.md
   !/channels/webchat.md
   !/workspace/microsoft365.md
+  !/integrations/n8n.md
   !/runbooks/BENCHMARK_SANDBOX.md
   !/runbooks/LOCAL_FALLBACK.md
   !/runbooks/INTERACTIVE_REQUEST_PERFORMANCE.md
   !/architecture.md
   !/memory-system.md
+  !/knowledge-base.md
   !/event-bus.md
   !/PLATFORM_INSTANCE.md
   !/READING_GUIDE.md
@@ -145,10 +152,14 @@ nav:
       - Goals: features/goal-pursuit.md
       - Engine recovery: features/runtime-recovery.md
       - Tools: TOOLS.md
+      - Workspaces: WORKSPACES.md
       - PR reviewer: PR_REVIEWER.md
+      - Dev team report: DEVOPS_REPORT.md
       - Personal autonomy: AUTONOMOUS_EXECUTION.md
+      - Ambient follow-ups: AMBIENT.md
       - Sales intelligence: SALES_INTELLIGENCE.md
       - Plugins: PLUGINS.md
+      - Operations ledger: OPERATIONS.md
       - Telegram channel: channels/telegram.md
       - Connectors: CONNECTORS.md
       - Slack channel: channels/slack.md
@@ -157,7 +168,9 @@ nav:
       - Channel access: channels/access.md
       - Web chat channel: channels/webchat.md
       - Microsoft 365 workspace: workspace/microsoft365.md
+      - n8n monitoring: integrations/n8n.md
       - Observability: OBSERVABILITY.md
+      - Performance: PERFORMANCE.md
       - Snapshot and restore: runbooks/SNAPSHOT_RESTORE.md
       - Benchmark sandbox: runbooks/BENCHMARK_SANDBOX.md
       - Local fallback: runbooks/LOCAL_FALLBACK.md
@@ -169,6 +182,7 @@ nav:
   - Architecture:
       - Overview: architecture.md
       - Memory System: memory-system.md
+      - Knowledge Base: knowledge-base.md
       - Event Bus: event-bus.md
       - Platform vs Instance: PLATFORM_INSTANCE.md
   - Releases:

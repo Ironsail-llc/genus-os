@@ -8,7 +8,6 @@ the agent gets one retry with feedback injected.
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -21,6 +20,8 @@ if TYPE_CHECKING:
 # resolve the provider key from the environment, which on 2026-08-27 meant
 # this path kept hammering a credential the pool had already retired and
 # could not rotate to a spare. No-op for unpooled providers.
+from robothor.engine.json_utils import parse_llm_json
+from robothor.engine.llm_client import short_answer_kwargs
 from robothor.engine.pooled_completion import acompletion as pooled_acompletion
 from robothor.engine.sanitize import sanitize_log
 
@@ -94,14 +95,14 @@ async def verify_output(
                 model=m,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.1,
-                max_tokens=300,
+                **short_answer_kwargs(m, 300),
                 response_format={"type": "json_object"},
             )
             content = response.choices[0].message.content
             if not content:
                 continue
 
-            data = json.loads(content)
+            data = parse_llm_json(content, expect=dict)
             return VerificationResult(
                 passed=bool(data.get("passed", True)),
                 confidence=float(data.get("confidence", 0.5)),
@@ -145,9 +146,13 @@ def should_verify(
 ) -> bool:
     """Determine if verification step should run."""
     from robothor.engine.models import TriggerType
+    from robothor.engine.output_validation import has_active_output_validation
     from robothor.goals.runtime import pursuit_yielded
 
     if session and pursuit_yielded(session.run):
+        return False
+    # Deterministic workflow output validation supersedes LLM verification.
+    if has_active_output_validation():
         return False
     if agent_config.verification_enabled:
         return True
@@ -159,6 +164,9 @@ def should_verify(
         in (
             TriggerType.TELEGRAM,
             TriggerType.WEBCHAT,
+            TriggerType.CHANNEL,
+            TriggerType.SLACK,
+            TriggerType.IDE,
         )
     ):
         return False

@@ -12,6 +12,7 @@ Streams:
   robothor:events:health    — health check results
   robothor:events:agent     — agent actions (hook pipeline, triage, etc.)
   robothor:events:system    — system lifecycle (boot, shutdown, errors)
+  robothor:events:operations — operation_action.approved (robothor.operations.store)
 
 Envelope format:
   {
@@ -63,7 +64,20 @@ EVENT_BUS_ENABLED = os.environ.get("EVENT_BUS_ENABLED", "true").lower() in (
 STREAM_PREFIX = "robothor:events:"
 
 # Base stream names (always valid)
-_BASE_STREAMS = {"email", "calendar", "crm", "vision", "health", "agent", "system", "channel"}
+_BASE_STREAMS = {
+    "email",
+    "calendar",
+    "crm",
+    "vision",
+    "health",
+    "agent",
+    "system",
+    "channel",
+    "operations",
+    # Run metrics and budget stops for the dashboards (engine/telemetry.py,
+    # engine/budget_stops.py); docs/OBSERVABILITY.md names the stream.
+    "telemetry",
+}
 
 # Dynamic: extend with ROBOTHOR_EXTRA_STREAMS env var (comma-separated)
 _extra = os.environ.get("ROBOTHOR_EXTRA_STREAMS", "")
@@ -74,9 +88,6 @@ MAXLEN = int(os.environ.get("EVENT_BUS_MAXLEN", "10000"))
 
 # Redis connection singleton
 _redis_client = None
-
-# The destination when nothing is configured — production.
-DEFAULT_REDIS_URL = "redis://localhost:6379/0"
 
 # The one namespace tests may publish onto. Same default as the ``redis_url``
 # fixture in tests/conftest_integration.py, so integration tests that take a
@@ -165,6 +176,25 @@ def _namespace_from_url(url: str) -> str:
     return _namespace(parsed.hostname, port, (parsed.path or "").lstrip("/") or "0")
 
 
+def resolve_redis_url() -> str:
+    """The Redis URL the bus connects to.
+
+    ``REDIS_URL``, when set, is an explicit override. Otherwise the URL is the
+    one :class:`robothor.config.RedisConfig` composes from the declared
+    ``ROBOTHOR_REDIS_HOST`` / ``_PORT`` / ``_DB`` / ``_PASSWORD`` settings —
+    the same settings every other Redis client in the engine (event hooks,
+    leases, webhooks, the readiness check) is built from. Reading only
+    ``REDIS_URL`` left the bus on ``localhost:6379`` wherever the cache is
+    configured through those settings, while everything else connected.
+    """
+    explicit = os.environ.get("REDIS_URL")
+    if explicit:
+        return explicit
+    from robothor.config import get_config
+
+    return get_config().redis.url
+
+
 def event_bus_namespace(client: Any = None) -> str:
     """The Redis destination that would actually receive a write.
 
@@ -176,7 +206,8 @@ def event_bus_namespace(client: Any = None) -> str:
     connection instead of trusting the resolved config.
 
     Test doubles have no real connection pool and write nowhere, so they fall
-    back to ``REDIS_URL``, which is then the only real destination in play.
+    back to :func:`resolve_redis_url`, which is then the only real destination
+    in play.
     """
     pool = getattr(client, "connection_pool", None)
     kwargs = getattr(pool, "connection_kwargs", None)
@@ -185,7 +216,7 @@ def event_bus_namespace(client: Any = None) -> str:
         if path:
             return f"unix:{path}/{kwargs.get('db', 0)}"
         return _namespace(kwargs.get("host"), kwargs.get("port"), kwargs.get("db", 0))
-    return _namespace_from_url(os.environ.get("REDIS_URL", DEFAULT_REDIS_URL))
+    return _namespace_from_url(resolve_redis_url())
 
 
 def _allowed_namespaces() -> set[str]:
@@ -237,7 +268,8 @@ def _get_redis() -> Any:
     """Get or create Redis connection. Returns None on failure.
 
     Raises:
-        EventBusGuardError: under pytest, when ``REDIS_URL`` names a namespace
+        EventBusGuardError: under pytest, when the resolved URL (see
+            :func:`resolve_redis_url`) names a namespace
             that is not on the test allowlist. The check sits deliberately
             *outside* the ``try`` below, so that no Redis client is ever built
             for an off-allowlist destination — the handler below exists to
@@ -255,7 +287,7 @@ def _get_redis() -> Any:
         except Exception:
             _redis_client = None
 
-    redis_url = os.environ.get("REDIS_URL", DEFAULT_REDIS_URL)
+    redis_url = resolve_redis_url()
     assert_test_event_bus(_namespace_from_url(redis_url))
 
     try:
@@ -285,6 +317,27 @@ def reset_client() -> None:
 def _stream_key(stream: str) -> str:
     """Get full Redis stream key."""
     return f"{STREAM_PREFIX}{stream}"
+
+
+def publishing_tenant() -> str:
+    """The tenant an event published from here belongs to, or ``""``.
+
+    The enclosing ``tenant_scope`` if there is one, else the tenant this
+    process operates as -- ``ROBOTHOR_TENANT_ID``, then
+    ``ROBOTHOR_DEFAULT_TENANT``, read now. That is the order an engine
+    identifies itself by (``EngineConfig.tenant_id``) and the one its RLS
+    connections bind with, so an engine's own unscoped events (its webhooks)
+    carry its own tenant even when the two variables disagree.
+
+    A process with no tenant configured publishes untagged rather than
+    stamping the literal fallback ``default``: untagged events belong to the
+    root, which is where such a process's events have always gone.
+    """
+    try:
+        from robothor.db.connection import effective_tenant
+    except ImportError:  # psycopg2 absent: no scope can be open either
+        return ""
+    return effective_tenant()
 
 
 def _make_envelope(
@@ -329,7 +382,9 @@ def publish(
         actor: Agent or system identity
         correlation_id: Optional trace ID for correlation
         agent_id: Agent identity for RBAC check (None = no check, backward compat)
-        tenant_id: Tenant identifier for multi-tenant filtering
+        tenant_id: The tenant the event belongs to. Defaults to
+            :func:`publishing_tenant`; engines ignore other tenants' events
+            and treat an untagged one as the root tenant's.
 
     Returns:
         Stream message ID on success, None on failure.
@@ -370,7 +425,7 @@ def publish(
             return None
 
         # The emit boundary, and the check that matters. _get_redis() vetted
-        # REDIS_URL, but set_redis_client() is public: a test can inject a
+        # the resolved URL, but set_redis_client() is public: a test can inject a
         # client built from any DSN and never touch the env var. Vet the
         # destination that would actually receive the XADD. Every producer in
         # the codebase reaches Redis through this function, so covering it
@@ -384,7 +439,7 @@ def publish(
             source=source,
             actor=actor,
             correlation_id=correlation_id,
-            tenant_id=tenant_id,
+            tenant_id=tenant_id or publishing_tenant(),
         )
         key = _stream_key(stream)
         msg_id: str | None = r.xadd(key, envelope, maxlen=MAXLEN, approximate=True)

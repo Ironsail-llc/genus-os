@@ -28,7 +28,7 @@ def make_pr(
         "user": {"login": author},
         "labels": [{"name": label} for label in labels],
         "head": {"sha": head, "ref": "feature"},
-        "base": {"sha": "0" * 40, "ref": "main"},
+        "base": {"sha": "0" * 40, "ref": "main", "repo": {"full_name": repo}},
         "html_url": f"https://github.com/{repo}/pull/{number}",
     }
 
@@ -42,6 +42,7 @@ class FakeGitHub:
         self.compare: dict[tuple[str, str], str] = {}
         self.fail_list: set[str] = set()
         self.thread_comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.reviews: dict[tuple[str, int], list[dict[str, Any]]] = {}
 
     def add(self, pr: dict[str, Any], repo: str = REPO, files: list | None = None) -> None:
         self.prs[(repo, pr["number"])] = pr
@@ -58,7 +59,11 @@ class FakeGitHub:
         return list(self.requested)
 
     async def get_pr(self, repo: str, number: int) -> dict[str, Any] | None:
-        return self.prs.get((repo, number))
+        # GitHub resolves owner/repo case-insensitively.
+        for (r, n), pr in self.prs.items():
+            if n == number and r.lower() == repo.lower():
+                return pr
+        return None
 
     async def list_files(self, repo: str, number: int) -> list[dict[str, Any]]:
         return self.files.get((repo, number), [])
@@ -71,6 +76,9 @@ class FakeGitHub:
 
     async def list_review_comments(self, repo: str, number: int) -> list[dict[str, Any]]:
         return self.thread_comments.get((repo, number), [])
+
+    async def list_reviews(self, repo: str, number: int) -> list[dict[str, Any]]:
+        return self.reviews.get((repo, number), [])
 
 
 class FakeChat:
@@ -150,3 +158,35 @@ class FakeTasks:
             {"id": task_id, "title": spec.title, "body": task_body(spec), "spec": spec}
         )
         return task_id
+
+
+def review_task(
+    task_id: str, number: int, repo: str = REPO, status: str = "TODO"
+) -> dict[str, Any]:
+    """A CRM review task as the DAL returns it (only the fields the worker reads)."""
+    return {
+        "id": task_id,
+        "status": status,
+        "body": f"Review pull request {repo}#{number}.\n\nrepo: {repo}\nnumber: {number}\n",
+    }
+
+
+class FakeQueue:
+    """The open pr-review tasks, oldest first, and what the worker did to them."""
+
+    def __init__(self, tasks: list[dict[str, Any]] | None = None) -> None:
+        self.tasks: list[dict[str, Any]] = list(tasks or [])
+        self.started: list[str] = []
+        self.resolved: dict[str, str] = {}
+
+    async def list_open(self) -> list[dict[str, Any]]:
+        return [t for t in self.tasks if t["id"] not in self.resolved]
+
+    async def start(self, task_id: str) -> None:
+        self.started.append(task_id)
+        for t in self.tasks:
+            if t["id"] == task_id:
+                t["status"] = "IN_PROGRESS"
+
+    async def resolve(self, task_id: str, resolution: str) -> None:
+        self.resolved[task_id] = resolution

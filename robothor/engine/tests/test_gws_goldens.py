@@ -547,7 +547,7 @@ def harness(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Harness:
 
     monkeypatch.setattr(gws_handlers, "_record_sent_email", _sent)
     monkeypatch.setattr(gws_handlers, "_record_calendar_event", _cal)
-    monkeypatch.setattr("robothor.db.connection.get_connection", lambda: _FakeConnection(h))
+    monkeypatch.setattr("robothor.db.connection.get_connection", lambda **_kw: _FakeConnection(h))
     monkeypatch.setattr(gws_handlers, "_resolve_person_by_email", KNOWN_PEOPLE.get)
     monkeypatch.setattr("robothor.constants.DEFAULT_TENANT", DEFAULT_TENANT_PLACEHOLDER)
 
@@ -754,6 +754,13 @@ GMAIL_SCENARIOS = [
         {"gmail users threads get": THREAD_FROM_BOB},
     ),
     Scenario("gmail_get_no_id", "gws_gmail_get", {}),
+    Scenario("gmail_get_attachment_no_id", "gws_gmail_get_attachment", {"message_id": "m"}),
+    Scenario(
+        "gmail_get_attachment_unknown_id",
+        "gws_gmail_get_attachment",
+        {"message_id": "msg-multi", "attachment_id": "nope"},
+        {"gmail users messages get": MULTIPART_WITH_ATTACHMENT},
+    ),
     Scenario("gmail_get_bad_format", "gws_gmail_get", {"message_id": "m", "format": "raw"}),
     Scenario(
         "gmail_get_cli_error",
@@ -901,7 +908,53 @@ CALENDAR_SCENARIOS = [
         {"time_min": "2026-10-08T00:00:00Z", "calendar": "primary"},
     ),
     Scenario("calendar_list_missing_time_min", "gws_calendar_list", {}),
-    Scenario("calendar_create_operator", "gws_calendar_create", CREATE_ARGS, CREATE_ROUTER),
+    Scenario(
+        "calendar_create_operator",
+        "gws_calendar_create",
+        {**CREATE_ARGS, "calendar": "operator"},
+        CREATE_ROUTER,
+    ),
+    # No calendar argument and a guest: the assistant organizes, operator invited.
+    Scenario(
+        "calendar_create_meeting_defaults_to_own",
+        "gws_calendar_create",
+        CREATE_ARGS,
+        CREATE_ROUTER,
+    ),
+    # A real Meet link on the assistant's calendar: transcription + smart notes on.
+    Scenario(
+        "calendar_create_own_turns_on_transcription",
+        "gws_calendar_create",
+        CREATE_ARGS,
+        {
+            **CREATE_ROUTER,
+            "calendar events insert": lambda params, body: {
+                **_insert_echo(params, body),
+                "hangoutLink": "https://meet.google.com/abc-defg-hij",
+                "conferenceData": {"conferenceId": "abc-defg-hij"},
+            },
+            "meet spaces get": {"name": "spaces/space-1", "meetingCode": "abc-defg-hij"},
+            "meet spaces patch": {"name": "spaces/space-1"},
+        },
+    ),
+    # The credential lacks meetings.space.settings: the booking stands, with a note.
+    Scenario(
+        "calendar_create_transcription_scope_missing",
+        "gws_calendar_create",
+        CREATE_ARGS,
+        {
+            **CREATE_ROUTER,
+            "calendar events insert": lambda params, body: {
+                **_insert_echo(params, body),
+                "hangoutLink": "https://meet.google.com/abc-defg-hij",
+                "conferenceData": {"conferenceId": "abc-defg-hij"},
+            },
+            "meet spaces get": {
+                "error": "Request had insufficient authentication scopes.",
+                "hint": "permission",
+            },
+        },
+    ),
     Scenario(
         "calendar_create_own_adds_operator",
         "gws_calendar_create",
@@ -1255,6 +1308,7 @@ BENCHMARK_SCENARIOS = [
     for tool in (
         "gws_gmail_search",
         "gws_gmail_get",
+        "gws_gmail_get_attachment",
         "gws_gmail_reply",
         "gws_gmail_send",
         "gws_gmail_modify",

@@ -419,16 +419,26 @@ async def spawn_background_review(
 
     provenance_token = set_current_write_origin(BACKGROUND_REVIEW)
     try:
+        spawn_payload: dict[str, object] = {
+            "agent_id": reviewer_agent_id,
+            "message": message,
+            "mode": "background_review",
+            # Cap iterations conservatively — review is a single
+            # focused pass, not a wide search.
+            "max_iterations": 16,
+        }
+        # Only reuse the parent's cached system prompt when the reviewer runs as
+        # the same agent (matching model + tool schemas for prefix caching and
+        # preventing one agent's instructions from running on a different agent).
+        cached_prompt = (
+            getattr(session, "_cached_system_prompt", None)
+            if reviewer_agent_id == session.run.agent_id
+            else None
+        )
         result = await _handle_spawn_agent(
-            {
-                "agent_id": reviewer_agent_id,
-                "message": message,
-                "mode": "background_review",
-                # Cap iterations conservatively — review is a single
-                # focused pass, not a wide search.
-                "max_iterations": 16,
-            },
+            spawn_payload,
             agent_id=session.run.agent_id,
+            _system_prompt_override=cached_prompt,
         )
     except Exception as exc:  # noqa: BLE001 — background, never propagate
         logger.warning(
@@ -463,4 +473,9 @@ def fire_and_forget(session: AgentSession, **kwargs: object) -> asyncio.Task[obj
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return None
-    return loop.create_task(spawn_background_review(session, **kwargs))  # type: ignore[arg-type]
+    # Detached: the fork outlives the turn, so it runs in the background lane
+    # and takes its own slot rather than riding on the turn's (execution lanes).
+    from robothor.engine.lanes import detached
+
+    with detached():
+        return loop.create_task(spawn_background_review(session, **kwargs))  # type: ignore[arg-type]

@@ -96,8 +96,19 @@ class TestPublish:
         assert msg_id is None
 
     def test_valid_streams(self):
-        """All 8 expected streams exist."""
-        expected = {"email", "calendar", "crm", "vision", "health", "agent", "system", "channel"}
+        """All 10 expected streams exist."""
+        expected = {
+            "email",
+            "calendar",
+            "crm",
+            "vision",
+            "health",
+            "agent",
+            "system",
+            "channel",
+            "operations",
+            "telemetry",
+        }
         assert expected == VALID_STREAMS
 
     def test_publish_all_streams(self):
@@ -109,6 +120,82 @@ class TestPublish:
         for stream in VALID_STREAMS:
             msg_id = publish(stream, f"{stream}.test", {"key": "value"}, source="test")
             assert msg_id == "1-0"
+
+
+class TestPublishStampsTenant:
+    """Every event names the tenant it belongs to.
+
+    One engine runs per tenant and every engine reads every stream, so an
+    event without a tenant cannot be routed: a child engine would react to the
+    root's ``task.created`` and vice versa.
+    """
+
+    @staticmethod
+    def _published_envelope(mock_redis: MagicMock) -> dict:
+        mock_redis.xadd.assert_called_once()
+        return mock_redis.xadd.call_args.args[1]
+
+    def test_untagged_publish_is_stamped_with_the_default_tenant(self, monkeypatch):
+        monkeypatch.delenv("ROBOTHOR_TENANT_ID", raising=False)
+        monkeypatch.setenv("ROBOTHOR_DEFAULT_TENANT", "acme-parent")
+        mock_redis = MagicMock()
+        set_redis_client(mock_redis)
+
+        publish("crm", "task.created", {"task_id": "t1"}, source="test")
+
+        assert self._published_envelope(mock_redis)["tenant_id"] == "acme-parent"
+
+    def test_the_stamp_is_the_tenant_the_process_operates_as(self, monkeypatch):
+        """Engines filter on ``ROBOTHOR_TENANT_ID``; the stamp must agree with it.
+
+        When the two tenant variables disagree (the case
+        ``constants.tenant_env_conflict`` exists for), stamping the write
+        default would tag an engine's own unscoped events -- its webhooks --
+        with another tenant, and every engine would drop or misroute them.
+        """
+        monkeypatch.setenv("ROBOTHOR_TENANT_ID", "acme-child-a")
+        monkeypatch.setenv("ROBOTHOR_DEFAULT_TENANT", "acme-parent")
+        mock_redis = MagicMock()
+        set_redis_client(mock_redis)
+
+        publish("crm", "task.created", {"task_id": "t1"}, source="test")
+
+        assert self._published_envelope(mock_redis)["tenant_id"] == "acme-child-a"
+
+    def test_a_process_with_no_tenant_configured_publishes_untagged(self, monkeypatch):
+        """Untagged means "the root's": a sync script started with no tenant
+        variables must keep reaching the root engine, whatever its tenant is
+        called, rather than being tagged with the literal fallback ``default``."""
+        monkeypatch.delenv("ROBOTHOR_TENANT_ID", raising=False)
+        monkeypatch.delenv("ROBOTHOR_DEFAULT_TENANT", raising=False)
+        mock_redis = MagicMock()
+        set_redis_client(mock_redis)
+
+        publish("crm", "task.created", {"task_id": "t1"}, source="test")
+
+        assert self._published_envelope(mock_redis)["tenant_id"] == ""
+
+    def test_publish_inside_a_tenant_scope_is_stamped_with_that_tenant(self):
+        from robothor.db.connection import tenant_scope
+
+        mock_redis = MagicMock()
+        set_redis_client(mock_redis)
+
+        with tenant_scope("acme-child-a"):
+            publish("crm", "task.created", {"task_id": "t1"}, source="test")
+
+        assert self._published_envelope(mock_redis)["tenant_id"] == "acme-child-a"
+
+    def test_an_explicit_tenant_wins_over_the_scope(self):
+        from robothor.db.connection import tenant_scope
+
+        mock_redis = MagicMock()
+        set_redis_client(mock_redis)
+
+        with tenant_scope("acme-child-a"):
+            publish("crm", "task.created", {}, source="test", tenant_id="acme-parent")
+
+        assert self._published_envelope(mock_redis)["tenant_id"] == "acme-parent"
 
 
 # Namespaces used by the guard tests. ``.invalid`` is reserved by RFC 2606 and
@@ -299,3 +386,75 @@ class TestEventBusGuard:
         """
         namespace = _namespace_from_url(os.environ["REDIS_URL"])
         assert namespace in _allowed_namespaces()
+
+
+class TestRedisUrlResolution:
+    """Without ``REDIS_URL`` the bus must follow the declared ``ROBOTHOR_REDIS_*``.
+
+    Every other Redis client in the engine (hooks, leases, teams, webhooks,
+    the readiness check) is built from those settings. A bus that read only
+    ``REDIS_URL`` fell back to ``localhost:6379`` on any substrate that
+    configures the cache through the settings, so hooks connected while the
+    bus retried a refused connection forever.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _fresh_config(self, monkeypatch):
+        from robothor.config import reset_config
+
+        monkeypatch.delenv("REDIS_URL", raising=False)
+        monkeypatch.delenv("ROBOTHOR_REDIS_DB", raising=False)
+        monkeypatch.setenv("ROBOTHOR_REDIS_HOST", "cache.example")
+        monkeypatch.setenv("ROBOTHOR_REDIS_PORT", "6379")
+        monkeypatch.setenv("ROBOTHOR_REDIS_PASSWORD", "pw")
+        reset_config()
+        yield
+        reset_config()
+
+    def test_unset_redis_url_follows_redis_settings(self):
+        assert bus.resolve_redis_url() == "redis://:pw@cache.example:6379/0"
+
+    def test_settings_db_is_honoured(self, monkeypatch):
+        from robothor.config import reset_config
+
+        monkeypatch.setenv("ROBOTHOR_REDIS_DB", "4")
+        reset_config()
+        assert bus.resolve_redis_url() == "redis://:pw@cache.example:6379/4"
+
+    def test_password_is_url_encoded(self, monkeypatch):
+        import redis
+
+        from robothor.config import reset_config
+
+        monkeypatch.setenv("ROBOTHOR_REDIS_PASSWORD", "p@ss:w/rd#1")
+        reset_config()
+        url = bus.resolve_redis_url()
+        assert url == "redis://:p%40ss%3Aw%2Frd%231@cache.example:6379/0"
+        kwargs = redis.connection.parse_url(url)
+        assert kwargs["password"] == "p@ss:w/rd#1"
+        assert kwargs["host"] == "cache.example"
+
+    def test_explicit_redis_url_wins(self, monkeypatch):
+        monkeypatch.setenv("REDIS_URL", TEST_URL)
+        assert bus.resolve_redis_url() == TEST_URL
+
+    def test_get_redis_connects_to_resolved_settings_url(self, monkeypatch):
+        """The connection, not just the helper, follows the settings."""
+        monkeypatch.setenv("ROBOTHOR_EVENT_BUS_ALLOW", "cache.example:6379/0")
+        reset_client()
+        with patch("redis.Redis.from_url") as from_url:
+            from_url.return_value = MagicMock()
+            _get_redis()
+        from_url.assert_called_once_with("redis://:pw@cache.example:6379/0", decode_responses=True)
+
+    def test_guard_refuses_settings_resolved_live_namespace(self):
+        """Under pytest the settings-derived destination is vetted like REDIS_URL."""
+        reset_client()
+        with patch("redis.Redis.from_url") as from_url:
+            with pytest.raises(EventBusGuardError) as exc:
+                _get_redis()
+        from_url.assert_not_called()
+        assert "cache.example:6379/0" in str(exc.value)
+
+    def test_test_double_namespace_falls_back_to_resolved_url(self):
+        assert bus.event_bus_namespace(object()) == "cache.example:6379/0"

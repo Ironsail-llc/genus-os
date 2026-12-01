@@ -180,6 +180,61 @@ def test_the_read_only_path_detects_a_row_this_checkout_does_not_ship(monkeypatc
     assert result.fixable is False
 
 
+def test_a_schema_ahead_of_this_release_is_named_as_a_rollback_not_a_mystery(monkeypatch) -> None:
+    """After a rollback the ledger holds a later release's migrations. The
+    release runs (the migrator lets it), but the doctor still says so: the code
+    is older than the schema until the release is rolled forward."""
+    _status_rows(
+        monkeypatch,
+        [
+            {"migration_id": "001", "status": "applied"},
+            {"migration_id": "999_newer_feature", "status": "AHEAD"},
+        ],
+    )
+    result = _run("db.migrations", make_ctx())
+    assert result.status == "fail"
+    assert result.fixable is False
+    assert "999_newer_feature" in result.detail
+    assert "newer" in result.detail and "roll" in result.detail
+
+
+def test_a_newer_row_beside_a_pending_one_is_reported_as_the_refusal_it_is(monkeypatch) -> None:
+    """The migrator refuses this ledger (a known migration pending next to a
+    newer one), so the doctor must not say the release runs, and must not hide
+    the pending migration or offer a fix the migrator would refuse."""
+    _status_rows(
+        monkeypatch,
+        [
+            {"migration_id": "001", "status": "applied"},
+            {"migration_id": "002_known", "status": "pending"},
+            {"migration_id": "999_newer_feature", "status": "AHEAD"},
+        ],
+    )
+    result = _run("db.migrations", make_ctx())
+    assert result.status == "fail"
+    assert result.fixable is False
+    assert "002_known" in result.detail and "999_newer_feature" in result.detail
+    assert "refuse" in result.detail
+    assert "release runs" not in result.detail
+
+
+def test_the_read_only_path_reports_a_newer_row_as_ahead(monkeypatch) -> None:
+    _deny_status(monkeypatch)
+    _discovered(monkeypatch, _Migration("114", version="114"))
+    ctx = make_ctx(
+        db_factory=_ledger(
+            [
+                ("114", "114", "114.sql", "crm", "c" * 64, None),
+                ("115_newer", "115", "115_newer.sql", "crm", "e" * 64, None),
+            ]
+        )
+    )
+
+    rows = db_checks._readonly_rows(ctx)
+
+    assert {"migration_id": "115_newer", "status": "AHEAD"} in rows
+
+
 def test_an_uninitialised_ledger_is_a_required_failure_never_a_skip(monkeypatch) -> None:
     """No ledger table means no migration has ever been recorded, which on a
     database that holds data is the most serious version of this finding. It
@@ -380,3 +435,62 @@ def test_the_rls_fix_executes_migration_120s_own_sql(monkeypatch) -> None:
 def test_the_backstop_migration_ships_with_this_install() -> None:
     sql = db_checks._migration_sql(db_checks.RLS_BACKSTOP_MIGRATION)
     assert "tenant_isolation" in sql
+
+
+# ── db.session_settings ──────────────────────────────────────────────────────
+#
+# The connection factory sets the tenant binding and the vector-scan mode once
+# per pooled connection and trusts the session to keep them. A transaction-mode
+# pooler hands each transaction to whichever server connection is free, so
+# that trust is misplaced there; this check is how an operator finds out.
+
+
+def _session_ctx(monkeypatch, rows):
+    monkeypatch.setattr(db_checks, "_session_probe_token", lambda: "probe-token")
+    factory = fake_db(rows)
+    return make_ctx(db_factory=factory), factory
+
+
+def test_session_settings_pass_when_they_survive_every_transaction(monkeypatch) -> None:
+    rows = [(41, "probe-token")] + [(41, "probe-token")] * db_checks.SESSION_PROBE_ROUNDS
+    ctx, factory = _session_ctx(monkeypatch, rows)
+    result = _run("db.session_settings", ctx)
+    assert result.status == "pass", result.detail
+    # Each read must sit in its own transaction, or the probe proves nothing.
+    assert factory.connection.commits >= db_checks.SESSION_PROBE_ROUNDS
+
+
+def test_a_setting_lost_between_transactions_fails_and_names_the_pooler(monkeypatch) -> None:
+    rows = [(41, "probe-token"), (41, "probe-token"), (41, "")] + [
+        (41, "probe-token")
+    ] * db_checks.SESSION_PROBE_ROUNDS
+    ctx, _ = _session_ctx(monkeypatch, rows)
+    result = _run("db.session_settings", ctx)
+    assert result.status == "fail"
+    assert "transaction-mode pooler" in result.detail
+    assert "docs/deployment.md" in result.detail
+
+
+def test_a_different_server_process_fails_even_when_the_value_matches(monkeypatch) -> None:
+    rows = [(41, "probe-token"), (42, "probe-token")] + [
+        (41, "probe-token")
+    ] * db_checks.SESSION_PROBE_ROUNDS
+    ctx, _ = _session_ctx(monkeypatch, rows)
+    result = _run("db.session_settings", ctx)
+    assert result.status == "fail"
+    assert "transaction-mode pooler" in result.detail
+
+
+def test_session_settings_skip_when_the_database_is_unreachable(monkeypatch) -> None:
+    monkeypatch.setattr(db_checks, "_session_probe_token", lambda: "probe-token")
+    ctx = make_ctx(db_factory=fake_db(error=RuntimeError("password=hunter2")))
+    result = _run("db.session_settings", ctx)
+    assert result.status == "skip"
+    assert "hunter2" not in result.detail
+
+
+def test_session_settings_is_a_required_database_check() -> None:
+    """A tenant binding that can belong to another tenant is a data boundary."""
+    check = _check("db.session_settings")
+    assert check.category == "database"
+    assert check.severity == "required"

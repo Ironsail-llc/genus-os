@@ -29,17 +29,58 @@ def _handler(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     return decorator
 
 
-def _get_token() -> str:
-    """The GitHub credential, vault first.
+def _get_token(tenant_id: str) -> str:
+    """The GitHub credential of the tenant making the call, vault first.
 
     Through the accessor rather than the process environment, because the
     environment is a snapshot of a root-owned file taken at boot: an expired
     token in it used to shadow the replacement the assistant had just written
     into the vault, and no amount of rotating fixed that without a restart.
+
+    ``tenant_id`` has no default on purpose. The vault binds every read to the
+    tenant it names, and one that named none read the root's row, so a token
+    the operator stored for the root served every tenant's GitHub calls.
     """
     from robothor.secrets import get_secret
 
-    return get_secret("GITHUB_TOKEN") or ""
+    return get_secret("GITHUB_TOKEN", tenant_id=tenant_id) or ""
+
+
+async def _no_token(ctx: ToolContext) -> dict[str, Any]:
+    """The refusal every GitHub tool returns when no token resolves.
+
+    The unlock names vault_set only where vault_set would be admitted for this
+    caller; elsewhere it would send the agent into a second refusal.
+    """
+    from robothor.engine.capabilities import github_token_unlock
+    from robothor.engine.refusal import refusal
+
+    return refusal(
+        "GITHUB_TOKEN not configured",
+        gate="runtime",
+        name="GITHUB_TOKEN",
+        unlock=github_token_unlock(await _vault_set_admitted(ctx)),
+    )
+
+
+async def _vault_set_admitted(ctx: ToolContext) -> bool:
+    """Whether this caller's vault_set would pass the credential gate. Fails closed."""
+    import asyncio as _asyncio
+
+    from robothor.engine.capabilities import credential_intake
+    from robothor.engine.tools.handlers import vault
+    from robothor.settings import get_settings
+
+    agent_id = str(getattr(ctx, "agent_id", "") or "")
+    role = str(getattr(ctx, "user_role", "") or "").lower()
+    chat_agent = get_settings().engine.default_chat_agent or "main"
+    if credential_intake() and agent_id == chat_agent and role in ("owner", "admin"):
+        return True
+    try:
+        # The tier is read from the manifest file: off the event loop.
+        return await _asyncio.to_thread(vault.credential_tier, agent_id) == "operator"
+    except Exception:  # noqa: BLE001 - an unreadable manifest is not a grant
+        return False
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -106,9 +147,9 @@ async def _paginate(
 @_handler("github_list_prs")
 async def _github_list_prs(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """List pull requests for a repository."""
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     repo = args.get("repo", "")
     if not repo:
@@ -147,9 +188,9 @@ async def _github_list_prs(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
 @_handler("github_get_pr")
 async def _github_get_pr(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Get a single PR with review timeline and details."""
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     repo = args.get("repo", "")
     pr_number = args.get("pr_number")
@@ -296,9 +337,9 @@ async def _github_pr_stats(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
     then fans out per-PR detail fetches for cycle time / size / merged_by.
     Server-side date filtering means high-churn repos no longer undercount.
     """
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     repo = args.get("repo", "")
     if not repo:
@@ -329,6 +370,7 @@ async def _github_pr_stats(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
                     "message": "No merged PRs in this period",
                 }
             sem = asyncio.Semaphore(8)
+            failed: list[int] = []
 
             async def _fetch_detail(num: int) -> dict[str, Any] | None:
                 async with sem:
@@ -340,6 +382,9 @@ async def _github_pr_stats(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
                         data: dict[str, Any] = resp.json()
                         return data
                     except Exception:
+                        # Never dropped silently: a PR the search said was
+                        # merged but whose detail failed is reported below.
+                        failed.append(num)
                         return None
 
             details = await asyncio.gather(*[_fetch_detail(n) for n in numbers])
@@ -387,6 +432,9 @@ async def _github_pr_stats(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
     return {
         "repo": repo,
         "period": period,
+        "merged_total": len(numbers),
+        "detail_fetch_failures": sorted(failed),
+        "incomplete": bool(failed),
         "merged_count": len(human_prs),
         "bot_merged_count": sum(bot_authors.values()),
         "bot_authors": bot_authors,
@@ -405,9 +453,9 @@ async def _github_pr_stats(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
 @_handler("github_commit_activity")
 async def _github_commit_activity(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Get commit frequency by contributor."""
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     repo = args.get("repo", "")
     if not repo:
@@ -474,9 +522,9 @@ async def _github_commit_activity(args: dict[str, Any], ctx: ToolContext) -> dic
 @_handler("github_review_stats")
 async def _github_review_stats(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Get code review participation stats."""
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     repo = args.get("repo", "")
     if not repo:
@@ -488,40 +536,43 @@ async def _github_review_stats(args: dict[str, Any], ctx: ToolContext) -> dict[s
 
     try:
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            # Get recent closed PRs
+            # Every PR (open or closed) updated since the window start: a review
+            # submission bumps updated_at, so this is the full candidate set.
             prs = await _paginate(
                 client,
                 f"{_GITHUB_API}/repos/{repo}/pulls",
                 _headers(token),
-                {"state": "closed", "sort": "updated", "direction": "desc", "per_page": 50},
-                max_pages=3,
+                {"state": "all", "sort": "updated", "direction": "desc", "per_page": 100},
+                max_pages=5,
             )
 
-            # Filter to date range
-            recent_prs = []
-            for pr in prs:
-                updated = datetime.fromisoformat(pr["updated_at"])
-                if updated >= since.replace(tzinfo=UTC):
-                    recent_prs.append(pr)
+            recent_prs = [pr for pr in prs if datetime.fromisoformat(pr["updated_at"]) >= since]
 
-            # Gather reviews for each PR
             reviewer_stats: dict[str, dict[str, Any]] = {}
+            fetch_failures: list[dict[str, Any]] = []
 
-            for pr in recent_prs[:50]:  # Cap to avoid rate limits
+            for pr in recent_prs:
                 resp = await client.get(
                     f"{_GITHUB_API}/repos/{repo}/pulls/{pr['number']}/reviews",
                     headers=_headers(token),
                 )
                 if resp.status_code != 200:
+                    fetch_failures.append({"pr": pr["number"], "status": resp.status_code})
                     continue
                 reviews = resp.json()
 
                 pr_created = datetime.fromisoformat(pr["created_at"])
+                pr_author = (pr.get("user") or {}).get("login", "")
 
                 for review in reviews:
                     reviewer = (review.get("user") or {}).get("login", "unknown")
                     submitted = review.get("submitted_at", "")
                     state = review.get("state", "")
+                    if not submitted or state == "PENDING" or reviewer == pr_author:
+                        continue
+                    reviewed_at = datetime.fromisoformat(submitted)
+                    if reviewed_at < since:
+                        continue
 
                     if reviewer not in reviewer_stats:
                         reviewer_stats[reviewer] = {
@@ -541,11 +592,9 @@ async def _github_review_stats(args: dict[str, Any], ctx: ToolContext) -> dict[s
                     elif state == "COMMENTED":
                         stats["comments"] += 1
 
-                    if submitted:
-                        reviewed_at = datetime.fromisoformat(submitted)
-                        turnaround = (reviewed_at - pr_created).total_seconds() / 3600
-                        if turnaround > 0:
-                            stats["turnaround_hours"].append(turnaround)
+                    turnaround = (reviewed_at - pr_created).total_seconds() / 3600
+                    if turnaround > 0:
+                        stats["turnaround_hours"].append(turnaround)
     except httpx.HTTPStatusError as e:
         return {"error": f"GitHub API error: {e.response.status_code}"}
     except Exception as e:
@@ -573,6 +622,8 @@ async def _github_review_stats(args: dict[str, Any], ctx: ToolContext) -> dict[s
         "days": days,
         "prs_analyzed": len(recent_prs),
         "reviewers": reviewers,
+        "review_fetch_failures": fetch_failures,
+        "incomplete": bool(fetch_failures),
     }
 
 
@@ -731,9 +782,9 @@ async def _github_pr_diff(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
     if isinstance(parsed, dict):
         return parsed
     repo, number = parsed
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     headers = {**_headers(token), "Accept": "application/vnd.github.diff"}
     try:
@@ -767,9 +818,9 @@ async def _github_pr_files(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
     if isinstance(parsed, dict):
         return parsed
     repo, number = parsed
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     try:
         async with _client() as client:
@@ -802,9 +853,9 @@ async def _github_compare(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         return {"error": "repo, base and head are required"}
     if not _valid_repo(repo):
         return {"error": f"repo must be in owner/repo format, got {repo!r}"}
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     url = f"{_GITHUB_API}/repos/{repo}/compare/{quote(base, safe='')}...{quote(head, safe='')}"
     try:
@@ -1023,9 +1074,9 @@ async def _github_create_review(args: dict[str, Any], ctx: ToolContext) -> dict[
     commit_id = str(args.get("commit_id") or "")
     if not commit_id:
         return {"error": "commit_id is required (the head SHA the review was written against)"}
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     headers = _headers(token)
     pr_url = f"{_GITHUB_API}/repos/{repo}/pulls/{number}"
@@ -1201,9 +1252,9 @@ async def _github_reply_review_comment(args: dict[str, Any], ctx: ToolContext) -
         comment_id = int(args.get("comment_id"))  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return {"error": "comment_id must be an integer"}
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     try:
         async with _client() as client:
@@ -1297,9 +1348,9 @@ async def _github_resolve_threads(args: dict[str, Any], ctx: ToolContext) -> dic
         return {"error": "review_ids must be a list of integer review ids"}
     if not review_ids:
         return {"error": "review_ids is required — only threads from these reviews are resolved"}
-    token = _get_token()
+    token = _get_token(ctx.tenant_id)
     if not token:
-        return {"error": "GITHUB_TOKEN not configured"}
+        return await _no_token(ctx)
 
     owner, name = repo.split("/", 1)
     headers = _headers(token)

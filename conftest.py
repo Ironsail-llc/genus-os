@@ -11,10 +11,11 @@ can request them by name without per-suite duplication.
 
 from __future__ import annotations
 
+import os as _os
+
 # Pin DEFAULT_TENANT before any robothor import — the value is captured by
 # function-default kwargs at dal.py import time.
 import pytest
-import os as _os
 
 _os.environ["ROBOTHOR_DEFAULT_TENANT"] = "default"
 
@@ -38,8 +39,6 @@ _os.environ.setdefault("ROBOTHOR_DB_NAME", "robothor_test")
 
 import contextlib  # noqa: E402
 import uuid  # noqa: E402
-
-import pytest  # noqa: E402
 
 # Bridge tests are run from crm/bridge/ as their own rootdir; the tests
 # package isn't on their sys.path. Integration fixtures are optional there,
@@ -125,15 +124,40 @@ def _fresh_settings():
     The alias warnings are reset with it, for the same reason: they are
     once-per-process by design, so a test asserting that a deprecated name
     warns must not depend on whether an earlier test used it first.
+
+    ``robothor.config.get_config()`` is the same kind of cache and is dropped
+    too. Several suites strip every ``ROBOTHOR_`` variable for a test; a config
+    built in that window holds the default (production) database name, and a
+    later test's pool then refuses to open under the database guard.
     """
+    from robothor.config import reset_config
     from robothor.settings import reset_settings
     from robothor.settings.aliases import reset_alias_warnings
 
     reset_settings()
+    reset_config()
     reset_alias_warnings()
     yield
     reset_settings()
+    reset_config()
     reset_alias_warnings()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_identity_enrichment():
+    """Drop the identity-enrichment caches around every test.
+
+    The interactive warmup holds a caller's enrichment for the whole chat
+    session (``enrichment.enrich_identity_for_session``). That is right for
+    a session and wrong across tests: a later test that patches
+    ``enrich_identity`` for the same caller is served the earlier test's
+    held result and never reaches its patch.
+    """
+    from robothor.identity import enrichment
+
+    enrichment.clear_cache()
+    yield
+    enrichment.clear_cache()
 
 
 #: The two variables that turn any Python sender reading ``os.environ`` into a
@@ -185,6 +209,24 @@ def _isolate_shared_key_pools():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_known_values():
+    """Never let one test's stored credential be redacted in the next.
+
+    ``vault_set`` registers what it stores with the process-wide redactor
+    (``robothor.secrets.redaction``), which is right in a daemon and leaks in a
+    suite: a test that stores a sample key and does not forget it leaves that
+    key redacted for every later test in the process, and a test asserting the
+    key is NOT registered then fails in whatever order puts it second. Reset on
+    both sides of every test.
+    """
+    from robothor.secrets.redaction import forget_known_values
+
+    forget_known_values()
+    yield
+    forget_known_values()
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_owner_config(monkeypatch, tmp_path):
     """Never let this machine's real operator identity reach a platform test.
 
@@ -232,6 +274,24 @@ def plugin_lockfile(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _no_plugin_grants(monkeypatch):
+    """Never let ``load_plugins()`` reach a database for the root's plugin grants.
+
+    The loader asks ``robothor.plugins.grants.forced_states()`` on every load,
+    which reads ``tenant_plugin_grants`` once per plugin generation. Left alone,
+    every plugin test would open a connection to whatever database this box
+    points at, and a grant on it would change what the suite measures. A test
+    that wants grants replaces ``grants._read`` itself.
+    """
+    from robothor.plugins import grants
+
+    monkeypatch.setattr(grants, "_read", lambda tenant_id: {})
+    grants.reset_forced_cache()
+    yield
+    grants.reset_forced_cache()
+
+
+@pytest.fixture(autouse=True)
 def _reset_validation_warning_log():
     """Never let one test's config warnings suppress the next test's.
 
@@ -250,3 +310,22 @@ def _reset_validation_warning_log():
     reset_validation_warning_log()
     yield
     reset_validation_warning_log()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_permission_and_stop_caches():
+    """Never let one test's permission rules or stop verdict answer the next.
+
+    ``check_tool_permission`` reuses rule rows for a few seconds and a tool call
+    reuses its iteration's durable-stop verdict -- right in a daemon, where the
+    rows and the stop are facts about the database, and wrong in a suite, where
+    every test fakes a different database under the same tenant and run ids.
+    """
+    from robothor.engine import permissions
+    from robothor.engine.runtime import controls
+
+    permissions.invalidate_permission_cache()
+    controls.invalidate_stop_cache()
+    yield
+    permissions.invalidate_permission_cache()
+    controls.invalidate_stop_cache()

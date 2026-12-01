@@ -44,6 +44,11 @@ from robothor.crm.models import (
     task_to_dict,
     tenant_to_dict,
 )
+from robothor.crm.tenant_domains import (
+    SsoDomainConflictError,
+    normalize_sso_domains,
+    sso_domains_of,
+)
 from robothor.crm.validation import (
     COMPANY_BLOCKLIST,
     normalize_email,
@@ -645,6 +650,99 @@ def do_not_contact_emails(
             (tenant_id, wanted, tenant_id, wanted, tenant_id, tenant_id, wanted),
         )
         return {row["addr"] for row in cur.fetchall() if row["addr"]}
+
+
+#: How many trailing digits identify a phone number for the opt-out check:
+#: a ten-digit national number, whatever country code or punctuation was
+#: written around it.
+_PHONE_MATCH_DIGITS = 10
+
+
+def _phone_match_key(phone: str | None) -> str | None:
+    """The last ten digits of ``phone``, or ``None`` when it has fewer."""
+    if not phone:
+        return None
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if len(digits) < _PHONE_MATCH_DIGITS:
+        return None
+    return digits[-_PHONE_MATCH_DIGITS:]
+
+
+def do_not_contact_phones(
+    phones: Iterable[str | None],
+    tenant_id: str = DEFAULT_TENANT,
+) -> set[str]:
+    """Return the subset of ``phones`` that belongs to an opted-out person.
+
+    The phone half of :func:`do_not_contact_emails`: an SMS or voice sender
+    calls this with every number it is about to contact and refuses the send
+    if the result is non-empty.
+
+    Numbers are written every way a person writes them -- ``+1 (555) 123-4567``,
+    dotted, dashed or bare digits -- so both sides are compared on
+    their last ten digits, digits only. A number with fewer than ten digits
+    matches nothing. The match assumes NANP (US/Canada) numbers; an
+    international deployment must normalise both sides to E.164 before
+    calling (nine-digit national numbers never match). The returned strings
+    are the caller's own, exactly as passed, so it can drop them from its
+    recipient list without normalising.
+
+    A number reaches a person three ways, and all three are checked, for the
+    reason :func:`do_not_contact_emails` gives: ``crm_people.phone``,
+    the ``crm_people.additional_phones`` JSONB list, and ``contact_identifiers``
+    rows on the ``sms`` and ``voice`` channels. Soft-deleted people are
+    ignored.
+
+    Raises whatever the database raises: a failed lookup is a refusal, not a
+    clean bill.
+    """
+    by_key: dict[str, set[str]] = {}
+    for phone in phones:
+        key = _phone_match_key(phone.strip() if phone else None)
+        if key is not None and phone is not None:
+            by_key.setdefault(key, set()).add(phone)
+    if not by_key:
+        return set()
+    wanted = sorted(by_key)
+
+    # Stored numbers are normalised in SQL the same way: strip non-digits,
+    # keep the last ten, and ignore anything shorter.
+    def matches(col: str) -> str:
+        digits = f"regexp_replace({col}, '[^0-9]', '', 'g')"
+        return f"length({digits}) >= 10 AND RIGHT({digits}, 10) = ANY(%s)"
+
+    def key_of(col: str) -> str:
+        return f"RIGHT(regexp_replace({col}, '[^0-9]', '', 'g'), 10)"
+
+    extra = "(ap.value #>> '{}')"
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            f"""
+            SELECT {key_of("p.phone")} AS digits
+              FROM crm_people p
+             WHERE p.tenant_id = %s AND p.deleted_at IS NULL AND p.do_not_contact
+               AND {matches("p.phone")}
+            UNION
+            SELECT {key_of(extra)} AS digits
+              FROM crm_people p
+              CROSS JOIN LATERAL jsonb_array_elements(
+                  CASE WHEN jsonb_typeof(p.additional_phones) = 'array'
+                       THEN p.additional_phones ELSE '[]'::jsonb END) AS ap(value)
+             WHERE p.tenant_id = %s AND p.deleted_at IS NULL AND p.do_not_contact
+               AND {matches(extra)}
+            UNION
+            SELECT {key_of("ci.identifier")} AS digits
+              FROM contact_identifiers ci
+              JOIN crm_people p ON p.id = ci.person_id
+             WHERE ci.tenant_id = %s AND ci.channel IN ('sms', 'voice')
+               AND p.tenant_id = %s AND p.deleted_at IS NULL AND p.do_not_contact
+               AND {matches("ci.identifier")}
+            """,
+            (tenant_id, wanted, tenant_id, wanted, tenant_id, tenant_id, wanted),
+        )
+        blocked = {row["digits"] for row in cur.fetchall() if row["digits"]}
+    return {phone for key in blocked for phone in by_key.get(key, ())}
 
 
 # ─── Companies ───────────────────────────────────────────────────────────
@@ -1368,8 +1466,17 @@ def list_tasks(
     tenant_id: str = DEFAULT_TENANT,
     *,
     scope: DataScope | None = None,
+    overdue: bool = False,
+    unowned: bool = False,
 ) -> list[dict[str, Any]]:
     """List tasks with optional filters.
+
+    The case filters (``docs/CRM_DATA_FABRIC.md``, "Cases"): ``overdue`` keeps
+    tasks whose ``due_at`` has passed; ``unowned`` keeps tasks no agent owns or
+    that wait on a person (``requires_human``). Either one excludes resolved
+    tasks whatever ``exclude_resolved`` or ``status`` say, with the predicate
+    the ``crm.cases_overdue`` doctor check uses (``IS DISTINCT FROM``, so a
+    task with no status is kept). ``overdue`` lists the oldest due first.
 
     By default, tasks with a future ``follow_up_at`` are hidden (they're
     "snoozing" until the resurface job clears the field). Pass
@@ -1404,11 +1511,17 @@ def list_tasks(
         if parent_task_id:
             conditions.append("parent_task_id = %s")
             params.append(parent_task_id)
-        if exclude_resolved and not status:
+        if overdue or unowned:
+            conditions.append("status IS DISTINCT FROM 'DONE'")
+        elif exclude_resolved and not status:
             conditions.append("status != 'DONE'")
         if requires_human is not None:
             conditions.append("requires_human = %s")
             params.append(requires_human)
+        if overdue:
+            conditions.append("due_at < NOW()")
+        if unowned:
+            conditions.append("(assigned_to_agent IS NULL OR requires_human IS TRUE)")
         # Filter out tasks that are snoozing (follow_up_at in the future).
         # The resurface job clears follow_up_at when it's due; this filter is
         # the user-visible side of the snooze semantic.
@@ -1418,9 +1531,9 @@ def list_tasks(
             conditions.append("(person_id = %s OR person_id IS NULL)")
             params.append(scope.person_id)
         params.append(limit)
+        order = "due_at ASC" if overdue else "created_at DESC"
         cur.execute(
-            f"SELECT * FROM crm_tasks WHERE {' AND '.join(conditions)} "
-            f"ORDER BY created_at DESC LIMIT %s",
+            f"SELECT * FROM crm_tasks WHERE {' AND '.join(conditions)} ORDER BY {order} LIMIT %s",
             params,
         )
         return [task_to_dict(r) for r in cur.fetchall()]
@@ -1537,6 +1650,8 @@ def update_task(
             conn.commit()
             if ok_bool:
                 _safe_audit("update", "task", task_id, details={"fields": list(fields.keys())})
+                if new_status and current_status and current_status != new_status:
+                    _publish_room_task(tenant_id, task_id)
                 if subtask_warning:
                     return {"success": True, "warning": subtask_warning}
             return ok_bool
@@ -1544,6 +1659,16 @@ def update_task(
             conn.rollback()
             logger.error("Failed to update task %s: %s", sanitize_log(task_id), e)
             return False
+
+
+def _publish_room_task(tenant_id: str, task_id: str) -> None:
+    """Tell every workspace the task is linked to that it changed (ids only)."""
+    try:
+        from robothor.rooms.tasks import publish_task_changed
+
+        publish_task_changed(tenant_id, task_id)
+    except Exception:
+        logger.warning("Failed to publish room.task for %s", sanitize_log(task_id), exc_info=True)
 
 
 def set_next_action(
@@ -2278,6 +2403,7 @@ def delete_task(task_id: str, tenant_id: str = DEFAULT_TENANT) -> bool:
             conn.commit()
             if ok:
                 _safe_audit("delete", "task", task_id)
+                _publish_room_task(tenant_id, task_id)
             return ok
         except Exception as e:
             conn.rollback()
@@ -2446,6 +2572,7 @@ def resolve_task(
                     )
                 except Exception:
                     logger.warning("Failed to publish task.resolved event", exc_info=True)
+                _publish_room_task(tenant_id, task_id)
             return ok
         except Exception as e:
             conn.rollback()
@@ -2499,6 +2626,7 @@ def approve_task(
             )
             conn.commit()
             _safe_audit("approve", "task", task_id, details={"reviewer": reviewer})
+            _publish_room_task(tenant_id, task_id)
 
             # Send review_approved notification
             send_notification(
@@ -2582,6 +2710,7 @@ def reject_task(
 
             conn.commit()
             _safe_audit("reject", "task", task_id, details={"reviewer": reviewer, "reason": reason})
+            _publish_room_task(tenant_id, task_id)
 
             # Send review_rejected notification
             send_notification(
@@ -2656,8 +2785,8 @@ def answer_question(
                         "answer_question: invalid transition %s -> %s on %s (%s)",
                         current_status,
                         advance_to,
-                        task_id,
-                        reason,
+                        sanitize_log(task_id),
+                        sanitize_log(str(reason)),
                     )
                     # The task exists; the requested transition is invalid.
                     # Return an error dict (→ 422) rather than False (→ 404) so
@@ -2737,7 +2866,7 @@ def answer_question(
             return ok
         except Exception as e:
             conn.rollback()
-            logger.error("Failed to answer question on %s: %s", task_id, e)
+            logger.error("Failed to answer question on %s: %s", sanitize_log(task_id), e)
             return False
 
 
@@ -3389,9 +3518,17 @@ def create_tenant(
     parent_tenant_id: str | None = None,
     settings: dict[str, Any] | None = None,
 ) -> str | None:
-    """Create a tenant. Returns tenant ID."""
+    """Create a tenant. Returns tenant ID.
+
+    Raises ``InvalidSsoDomainError`` / ``SsoDomainConflictError`` when
+    ``settings.sso_domains`` is malformed or names a domain another tenant
+    already claims (see :mod:`robothor.crm.tenant_domains`).
+    """
+    settings = _validated_sso_settings(settings)
     with get_connection() as conn:
         cur = conn.cursor()
+        if settings is not None and "sso_domains" in settings:
+            _assert_sso_domains_unclaimed(cur, tenant_id, settings["sso_domains"])
         try:
             cur.execute(
                 """INSERT INTO crm_tenants (id, display_name, parent_tenant_id, settings)
@@ -3417,8 +3554,14 @@ def create_tenant_with_user(
     """Create a tenant and its first user in a single transaction.
 
     Returns tenant ID on success, None on failure.
+
+    Bound to the NEW tenant: the caller is usually a root shell, and with RLS
+    enforcing the ``tenant_users`` row is refused under any other binding.
+    (``crm_tenants`` has no RLS, so the tenant row itself is unaffected.)
     """
-    with get_connection() as conn:
+    from robothor.db.connection import tenant_scope
+
+    with tenant_scope(tenant_id), get_connection() as conn:
         cur = conn.cursor()
         try:
             cur.execute(
@@ -3461,6 +3604,19 @@ def get_tenant(tenant_id: str) -> dict[str, Any] | None:
         return tenant_to_dict(row) if row else None
 
 
+def tenant_child_data_access(tenant_id: str) -> bool:
+    """Whether ``tenant_id`` lets its unattended agents into its children's data.
+
+    ``crm_tenants.child_data_access`` (migration 037). Half of the unattended
+    grant ``run_identity.attach_tenant_access`` checks; the agent's manifest
+    (``v2.child_tenant_access``) is the other half. A missing tenant is FALSE.
+    """
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT child_data_access FROM crm_tenants WHERE id = %s", (tenant_id,))
+        row = cur.fetchone()
+    return bool(row and row[0] is True)
+
+
 def list_tenants(parent_id: str | None = None, active_only: bool = True) -> list[dict[str, Any]]:
     """List tenants, optionally filtered by parent."""
     with get_connection() as conn:
@@ -3480,8 +3636,94 @@ def list_tenants(parent_id: str | None = None, active_only: bool = True) -> list
         return [tenant_to_dict(r) for r in cur.fetchall()]
 
 
+#: How deep the tenant hierarchy may go below a root. ``resolve_accessible_
+#: tenants`` walks descendants to this depth, so a tenant hung deeper would be
+#: unreachable by the root operator who is supposed to administer it.
+MAX_TENANT_DEPTH = 3
+
+
+def tenant_parent_problem(tenant_id: str, parent_id: str) -> str | None:
+    """Why ``parent_id`` may not become ``tenant_id``'s parent, or None.
+
+    Refuses a missing parent, a tenant parented to itself or to one of its own
+    descendants (a cycle), and a move that would put any tenant in the moved
+    subtree deeper than :data:`MAX_TENANT_DEPTH`. ``tenant_id`` need not exist
+    yet (a create), in which case its subtree is just itself.
+    """
+    if parent_id == tenant_id:
+        return "a tenant cannot be its own parent"
+    parent = get_tenant(parent_id)
+    if not parent:
+        return "parent tenant not found"
+
+    # Depth of the new parent, and the cycle check, by walking its ancestors.
+    depth = 0
+    seen = {parent_id}
+    current = parent.get("parentTenantId")
+    while current:
+        if current == tenant_id:
+            return "that parent would create a cycle"
+        if current in seen:
+            return "the existing hierarchy already contains a cycle"
+        seen.add(current)
+        depth += 1
+        if depth > MAX_TENANT_DEPTH:
+            break
+        row = get_tenant(current)
+        current = row.get("parentTenantId") if row else None
+
+    # Height of the subtree being moved (0 for a leaf or a new tenant).
+    height = 0
+    level = [tenant_id]
+    while level and height <= MAX_TENANT_DEPTH:
+        children = [c["id"] for t in level for c in list_tenants(parent_id=t, active_only=False)]
+        if not children:
+            break
+        height += 1
+        level = children
+
+    if depth + 1 + height > MAX_TENANT_DEPTH:
+        return f"the hierarchy may be at most {MAX_TENANT_DEPTH} levels below a root"
+    return None
+
+
+def _validated_sso_settings(settings: dict[str, Any] | None) -> dict[str, Any] | None:
+    """``settings`` with its ``sso_domains`` normalized, or raise if malformed."""
+    if settings is None or "sso_domains" not in settings:
+        return settings
+    return {**settings, "sso_domains": normalize_sso_domains(settings["sso_domains"])}
+
+
+def _assert_sso_domains_unclaimed(cur: Any, tenant_id: str, domains: list[str]) -> None:
+    """Raise ``SsoDomainConflictError`` if another tenant claims any of ``domains``.
+
+    Takes a table lock first, in the caller's transaction, so two concurrent
+    saves cannot both pass the check and leave one domain claimed twice. The
+    lock is ``SHARE ROW EXCLUSIVE``: it conflicts with itself and with writes,
+    never with reads, and is held only until this save commits.
+    """
+    if not domains:
+        return
+    cur.execute("LOCK TABLE crm_tenants IN SHARE ROW EXCLUSIVE MODE")
+    cur.execute("SELECT id, settings FROM crm_tenants WHERE id <> %s", (tenant_id,))
+    for other_id, other_settings in cur.fetchall():
+        if isinstance(other_settings, str):
+            other_settings = json.loads(other_settings)
+        claimed = set(sso_domains_of({"settings": other_settings}))
+        for domain in domains:
+            if domain in claimed:
+                raise SsoDomainConflictError(domain, other_id)
+
+
 def update_tenant(tenant_id: str, **fields: Any) -> bool:
-    """Update a tenant's fields."""
+    """Update a tenant's fields.
+
+    Raises ``InvalidSsoDomainError`` / ``SsoDomainConflictError`` when
+    ``settings.sso_domains`` is malformed or names a domain another tenant
+    already claims; every other failure is logged and returns ``False``.
+    """
+    if fields.get("settings") is not None:
+        fields["settings"] = _validated_sso_settings(fields["settings"])
     col_map = {
         "display_name": "display_name",
         "parent_tenant_id": "parent_tenant_id",
@@ -3503,6 +3745,9 @@ def update_tenant(tenant_id: str, **fields: Any) -> bool:
     with get_connection() as conn:
         cur = conn.cursor()
         try:
+            settings = fields.get("settings")
+            if settings is not None and "sso_domains" in settings:
+                _assert_sso_domains_unclaimed(cur, tenant_id, settings["sso_domains"])
             cur.execute(
                 f"UPDATE crm_tenants SET {', '.join(sets)} WHERE id = %s",
                 vals,
@@ -3510,6 +3755,9 @@ def update_tenant(tenant_id: str, **fields: Any) -> bool:
             ok: bool = cur.rowcount > 0
             conn.commit()
             return ok
+        except SsoDomainConflictError:
+            conn.rollback()
+            raise
         except Exception as e:
             conn.rollback()
             logger.error("Failed to update tenant %s: %s", sanitize_log(tenant_id), e)

@@ -35,6 +35,12 @@ from pathlib import Path
 
 import pytest
 
+from tests.platform_capabilities import needs_gnu_coreutils
+
+# A subprocess here may take up to 120 s by its own bound; pytest.ini's 30 s
+# would stop the test first whenever the machine is busy (tests/test_suite_hygiene.py).
+pytestmark = pytest.mark.timeout(180)
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEND = REPO_ROOT / "scripts" / "send_failure_alert.sh"
 WRAPPER = REPO_ROOT / "scripts" / "cron-wrapper.sh"
@@ -359,6 +365,7 @@ class TestCronDedupSurvivesAnUnwritableStateDir:
         env["ROBOTHOR_ALERT_FALLBACK_STATE_DIR"] = str(tmp_path / "fallback-state")
         return env
 
+    @needs_gnu_coreutils
     def test_a_repeated_cron_failure_pages_once(self, tmp_path: Path):
         log = install_fake_curl(tmp_path)
         env = self.unwritable_state(tmp_path)
@@ -676,6 +683,13 @@ class TestShutdownAndBootPathTemplates:
         # SIGKILL after the 90s stop timeout on every shutdown.
         assert "KillMode=mixed" in unit_text("robothor-orchestrator.service")
 
+    def test_engine_stop_leaves_claude_code_jobs_for_the_daemon_to_park(self):
+        # Under control-group a stop SIGTERMed every `claude -p` child with the
+        # engine: the round ended "no result, exit 143" before the daemon could
+        # cancel it for resume, so the job was charged its whole remaining
+        # budget and failed "budget exhausted" on every restart.
+        assert "KillMode=mixed" in unit_text("robothor-engine.service")
+
     def test_xvfb_orders_after_the_gpu_driver(self):
         # Xvfb segfaulted on the first start of 3-of-3 recent boots (racing
         # NVIDIA driver init); the second start 5s later always succeeded.
@@ -925,6 +939,7 @@ class TestSpoolDrain:
         assert "robothor-spooled.service" in log.read_text()
         assert spooled(tmp_path) == [], "a delivered spool file must be deleted"
 
+    @needs_gnu_coreutils
     def test_the_drained_page_says_it_is_delayed_and_when_it_was_queued(self, tmp_path: Path):
         log = install_fake_curl(tmp_path)
         epoch = SPOOLED_EPOCH_OLDER
@@ -1510,6 +1525,7 @@ class TestEveryNormalSendDrainsFirst:
         assert args.index("PAGE-SPOOLED") < args.index("robothor-sample.service FAILED")
         assert spooled(tmp_path) == []
 
+    @needs_gnu_coreutils
     def test_a_cooldown_suppressed_send_still_drains(self, tmp_path: Path):
         """The drain must sit ABOVE the cooldown check: a flapping unit inside
         its 1h cooldown is exactly when the spool would otherwise sit."""
@@ -1655,6 +1671,7 @@ class TestAStuckSpoolMarksItself:
             "DNS blip is one the operator learns to ignore"
         )
 
+    @needs_gnu_coreutils
     def test_half_the_attempt_budget_marks_the_spool_stuck(self, tmp_path: Path):
         """Two 401s against a 4-attempt budget: the token is wrong, and no
         amount of retrying will fix it."""

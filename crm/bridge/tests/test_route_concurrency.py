@@ -72,6 +72,12 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         # blocking parts they still own (the psycopg2 vault write, the
         # _defaults.yaml read-modify-write) go through asyncio.to_thread
         # inside the handler rather than making the route synchronous.
+        # Remote tools await other tenants' engines over HTTP, concurrently on
+        # the connections page; their blocking reads (hierarchy, acting role,
+        # child data access, tenant names) go through asyncio.to_thread.
+        ("GET", "/api/org/connections"),
+        ("GET", "/api/org/remote/catalogue"),
+        ("POST", "/api/org/remote/call"),
         ("GET", "/api/providers"),
         ("GET", "/api/models"),
         ("PUT", "/api/providers/{provider_id}/keys/{position}"),
@@ -114,6 +120,10 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         # asyncio.to_thread and a 60s cap; this side is one HTTP call.
         ("POST", "/api/plugins/install"),
         ("POST", "/api/plugins/{name}/remove"),
+        # The root's per-child grant: the grant write and the tenant-tree read
+        # go through asyncio.to_thread, then the child's engine is reloaded
+        # over HTTP.
+        ("PUT", "/api/plugins/{name}/tenants/{tenant_id}"),
         # The doctor route awaits asyncio.to_thread and nothing else. Every
         # check underneath it is synchronous -- psycopg2, urllib, a subprocess
         # -- and run_sync opens its own event loop, which it cannot do on the
@@ -169,6 +179,11 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         # remains is the right shape. Written `def` they would occupy a worker
         # thread for the whole export instead of releasing it.
         ("POST", "/api/installed-agents/{agent_id}/export"),
+        # The two engine-backed workspace routes await the engine (run now,
+        # another period). The access check and the audit write go through
+        # asyncio.to_thread; every other rooms route is `def`.
+        ("POST", "/api/rooms/{room_id}/run"),
+        ("POST", "/api/rooms/{room_id}/periods"),
         ("GET", "/api/installed-agents/{agent_id}/export/plan"),
         # Answering a waiting question. One of its three kinds — a permission
         # escalation — is an asyncio.Event inside the ENGINE process, so the
@@ -191,6 +206,12 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         ("POST", "/api/sales/prospects/{prospect_id}/pipedrive/adopt"),
         ("POST", "/api/sales/actions/{action_id}/gmail/inspect"),
         ("POST", "/api/sales/actions/{action_id}/gmail/reconcile"),
+        # The chat's Tools dialog reads. Each is one engine call and nothing
+        # else, and awaiting it on the server loop is what lets it share the
+        # lifespan's pooled client; a `def` route would have to start a second
+        # loop in its worker thread to drive the call at all.
+        ("GET", "/api/agents/{agent_id}/tools"),
+        ("GET", "/api/mcp/servers"),
         # The Instantly webhook streams an untrusted request body under
         # `asyncio.timeout`, which a `def` handler cannot do at all: the body
         # is read incrementally so an oversized one is refused before it is

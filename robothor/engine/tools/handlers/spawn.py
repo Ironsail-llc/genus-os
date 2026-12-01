@@ -222,6 +222,7 @@ async def _handle_spawn_agent(
     *,
     agent_id: str = "",
     _runner: AgentRunner | None = None,
+    _system_prompt_override: str | None = None,
 ) -> dict[str, Any]:
     """Spawn a single child agent and wait for its result.
 
@@ -354,6 +355,8 @@ async def _handle_spawn_agent(
         sem = _get_spawn_semaphore()
         async with sem:
             with watch:
+                # Only trusted internal callers may pass _system_prompt_override
+                # (never read from model-facing tool args).
                 run = await runner.execute(
                     agent_id=child_agent_id,
                     message=message,
@@ -365,6 +368,7 @@ async def _handle_spawn_agent(
                     user_id=ctx.user_id if ctx else "",
                     user_role=ctx.user_role if ctx else "",
                     tenant_id=ctx.tenant_id if ctx else "",
+                    system_prompt_override=_system_prompt_override,
                 )
     except (asyncio.CancelledError, TimeoutError):
         # Synchronous on purpose: no suspension point means nothing can
