@@ -829,13 +829,15 @@ _SYSTEM_BIN_DIRS = frozenset(
 
 def _is_system_spelling(tok: str) -> bool:
     """True for a wrapper word that runs the system's wrapper: a bare name (found
-    on ``PATH``) or an absolute path in a system directory. ``./env`` or
-    ``bin/sudo`` is whatever program sits there."""
+    on ``PATH``) or an absolute path in a system directory, with no ``..`` in
+    it. ``./env`` or ``bin/sudo`` is whatever program sits there."""
     import posixpath
 
     word = tok.replace("\\", "")
     if "/" not in word:
         return True
+    if ".." in word.split("/"):
+        return False  # the kernel follows a symlink before `..`; the spelling may lie
     return posixpath.isabs(word) and posixpath.dirname(posixpath.normpath(word)) in _SYSTEM_BIN_DIRS
 
 
@@ -971,9 +973,12 @@ def _dir_target(target: str, base: str | None) -> str | None:
     return posixpath.normpath(spelled)
 
 
-def _option_dir(args: list[str], base: str | None) -> tuple[bool, str | None]:
-    """``(found, directory)`` for a ``-C dir`` / ``--directory=dir`` / ``--cwd dir``."""
-    found, here = False, base
+def _option_dirs(args: list[str], base: str | None) -> list[str | None]:
+    """Each directory a ``-C dir`` / ``--directory=dir`` / ``--cwd dir`` moves to,
+    in order: a relative one resolves from the one before (``git -C a -C b`` is
+    ``a/b``)."""
+    out: list[str | None] = []
+    here = base
     for i, arg in enumerate(args):
         value: str | None = None
         if arg in ("-C", "--directory", "--cwd"):
@@ -983,8 +988,16 @@ def _option_dir(args: list[str], base: str | None) -> tuple[bool, str | None]:
         elif arg.startswith("-C") and len(arg) > 2:
             value = arg[2:]
         if value is not None:
-            found, here = True, _dir_target(value, base)
-    return found, here
+            here = _dir_target(value, here)
+            out.append(here)
+    return out
+
+
+def _option_dir(args: list[str], base: str | None) -> tuple[bool, str | None]:
+    """``(found, directory)`` for a ``-C dir`` / ``--directory=dir`` / ``--cwd dir``:
+    the last of :func:`_option_dirs`."""
+    dirs = _option_dirs(args, base)
+    return bool(dirs), (dirs[-1] if dirs else base)
 
 
 #: Words that change the shell's directory wherever they sit in a segment.
@@ -1070,7 +1083,8 @@ def _segment_dir_sets(
     ``popd`` anywhere else in a segment (``xargs cd``), an ``eval``, and
     ``env --chdir``/``env -C``. ``-C dir`` on git, make or tar moves only its
     own segment; tar applies its ``-C`` only to the members after it, so a tar
-    segment that moves also reads from where it started. Under ``CDPATH``
+    segment is also read from every directory it passes through, and a segment
+    a wrapper moves is also read from where it starts. Under ``CDPATH``
     (named anywhere in the command, or set in the
     environment) a relative ``cd`` target may land in any of its directories,
     so it leaves the rest unknown too.
@@ -1093,12 +1107,18 @@ def _segment_dir_sets(
         # program's own -C inside it.
         env_found, env_dir = _env_chdir_dir(tokens, cur)
         here = env_dir if env_found else cur
-        before = here
+        # Also checked: where the segment starts, when a wrapper moves it (a
+        # wrapper's own operands, such as `time -o FILE`, are opened there), and
+        # every directory tar passes through (its -C applies only to the
+        # members after it).
+        also: list[str | None] = [cur] if env_found else []
         if word in _DIR_OPTION_VERBS:
-            found, moved = _option_dir(args, here)
-            if found:
-                here = moved
-        out.append((here, before) if word == "tar" and before != here else (here,))
+            moves = _option_dirs(args, here)
+            if word == "tar":
+                also += [here, *moves[:-1]]
+            if moves:
+                here = moves[-1]
+        out.append(tuple(dict.fromkeys([here, *also])))
         if word in _CD_VERBS:
             operands = [a for a in args if a == "-" or not a.startswith("-")]
             if not operands:
