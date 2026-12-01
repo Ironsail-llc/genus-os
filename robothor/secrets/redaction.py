@@ -334,36 +334,83 @@ _SHAPES = (
 _CREDENTIAL_SHAPED = re.compile("|".join(_SHAPES), re.IGNORECASE)
 
 #: A JSON member whose KEY names a credential (``"api_key"``, ``"access_token"``,
-#: ``"password"``, an OAuth file's ``"client_secret"`` and ``"refresh_token"``)
-#: and whose value is a non-empty string. Such a value often has no shape of its
-#: own (an older client secret is a bare opaque run), so the key is all there is.
-#: The names are the ``NAME=value`` classes, matched as the WHOLE key, so
-#: ``"max_tokens"``, ``"token_type"`` and ``"token_budget"`` keep their values.
-#: The quote may be escaped (``\"``): a file printed into a string of a larger
-#: JSON document. The value is replaced inside its quotes, so the document
-#: still parses.
+#: ``"password"``, ``"apiKey"``, an OAuth file's ``"client_secret"`` and
+#: ``"refresh_token"``) and whose value is a non-empty string. Such a value often
+#: has no shape of its own (an older client secret is a bare opaque run), so the
+#: key is all there is. The names are the ``NAME=value`` classes plus camelCase
+#: ``…Token`` / ``…Key``, matched as the WHOLE key, so ``"max_tokens"``,
+#: ``"token_type"`` and ``"sortKey"`` keep their values.
+#:
+#: Two encoding depths: the file as printed, and the same file inside a string
+#: of a larger JSON document (``\"api_key\": \"…\"``), such as a serialized tool
+#: result. At each depth the value is read token by token, escapes included
+#: (``\"``, ``\\``, ``é``, ``\/``), up to its own closing quote, so a
+#: password with a quote or a backslash in it goes whole. The value is replaced
+#: inside its quotes, so the document still parses. A third depth is not read.
+_JSON_DEPTH_1 = r'[^"\\\n]|\\[^\n]'
+_JSON_DEPTH_2 = r'[^"\\\n]|\\\\(?:\\["\\]|[^"\\\n])|\\[^"\\\n]'
+_CAMEL_CREDENTIAL_NAME = (
+    rf"(?-i:(?!(?i:{_KEY_IS_A_NOUN})Key\b)[a-z][a-zA-Z0-9]{{0,40}}(?:Token|Key))"
+)
+#: Names that end like a credential but say where one lives or how much of it
+#: is left: a URL, an ARN, a version, a budget, a page of results.
+_JSON_NAME_IS_ABOUT = "".join(
+    rf"(?<!{word})"
+    for word in (
+        "[-_]budget",
+        "[-_]uri",
+        "[-_]url",
+        "[-_]endpoint",
+        "[-_]arn",
+        "[-_]version",
+        "pagetoken",
+        "page[-_]token",
+        "synctoken",
+        "sync[-_]token",
+    )
+)
 _JSON_CREDENTIAL = re.compile(
-    rf"(?P<head>(?P<q>\\?\")"
+    r'(?P<head>(?P<esc>\\)?"'
     # Cheap rejection first: most keys name no credential at all.
     r"(?=[\w-]{0,400}?(?:TOKEN|KEY|SECRET|PASS|CREDENTIAL))"
-    rf"(?P<name>(?:{_KEY_NAME}|{_TOKEN_NAME}|{_UNAMBIGUOUS_NAME}){_ROTATION_SUFFIX})"
-    # ``"token_budget"`` is a number of tokens; the rotation suffix would take it.
-    r"(?<![-_]budget)"
-    r"(?P=q)\s*:\s*(?P=q))(?P<value>[^\"\\\n]{1,4096})(?=(?P=q))",
+    rf"(?P<name>(?:{_KEY_NAME}|{_TOKEN_NAME}|{_UNAMBIGUOUS_NAME}|{_CAMEL_CREDENTIAL_NAME})"
+    rf"{_ROTATION_SUFFIX})"
+    rf"{_JSON_NAME_IS_ABOUT}"
+    r'(?(esc)\\)"\s*:\s*(?(esc)\\)")'
+    rf"(?P<value>(?:(?(esc)(?:{_JSON_DEPTH_2})|(?:{_JSON_DEPTH_1}))){{1,4096}})"
+    r'(?=(?(esc)\\)")',
     re.IGNORECASE,
 )
 
 #: The OAuth credentials-file fields: always a credential, whatever the value.
 _OAUTH_FILE_FIELDS = frozenset({"refresh_token", "client_secret"})
 
+#: A JSON value that is a reference as a WHOLE: ``${API_KEY}``, ``$API_KEY``,
+#: ``$(gh auth token)``, ``%API_KEY%``, or a path with at least two segments
+#: (``~/.ssh/id_ed25519``). Stricter than :data:`_VALUE_IS_A_REFERENCE`, which
+#: looks only at the first character: a generated password may start with
+#: ``.``, ``~`` or ``/``.
+_JSON_REFERENCE = re.compile(
+    r"""^(?:
+        \$\{[A-Za-z_][A-Za-z0-9_]*(?::?[-=?+][^}]*)?\}
+        | \$[A-Za-z_][A-Za-z0-9_]*
+        | \$\([^()]*\)
+        | %[A-Za-z_][A-Za-z0-9_]*%
+        | (?:~|\.{1,2})?/[\w.@+-]+(?:/[\w.@+-]*)+
+    )$""",
+    re.VERBOSE,
+)
+
 
 def _redact_json_member(match: re.Match[str], *, result: bool) -> str:
     value = match.group("value")
     if match.group("name").lower() not in _OAUTH_FILE_FIELDS:
-        if _VALUE_IS_A_REFERENCE.match(value):
+        if _JSON_REFERENCE.match(value):
             # ``"ssh_key": "~/.ssh/id_ed25519"`` points at the credential.
             return match.group(0)
-        if result and not _value_looks_like_a_credential(value, quoted=True):
+        if result and not _value_looks_like_a_credential(
+            value, quoted=True, reference=_JSON_REFERENCE
+        ):
             # A tool result is data the agent may write back: the same rule
             # as the ``NAME=value`` pass over results.
             return match.group(0)
@@ -632,9 +679,12 @@ def redact_message(message: Any) -> Any:
     if not isinstance(message, dict):
         return message
     cleaned = redact_assistant_turn(message)
+    # A tool turn is a tool result: the rule the live turn used, so a resumed
+    # agent reads the same file it read before.
+    scrub = redact_result_text if cleaned.get("role") == "tool" else redact
     content = cleaned.get("content")
     if isinstance(content, str) and content:
-        scrubbed = redact(content)
+        scrubbed = scrub(content)
         if scrubbed != content:
             cleaned = {**cleaned, "content": scrubbed}
     elif isinstance(content, list):
@@ -644,7 +694,7 @@ def redact_message(message: Any) -> Any:
         # and `session.py` already builds this shape for the current turn and
         # the attachments work will put it in a history.
         parts = [
-            {**part, "text": redact(part["text"])}
+            {**part, "text": scrub(part["text"])}
             if isinstance(part, dict) and isinstance(part.get("text"), str)
             else part
             for part in content
@@ -803,14 +853,16 @@ def _is_code(body: str) -> bool:
     return bool(_VALUE_IS_CODE.match(body))
 
 
-def _value_looks_like_a_credential(body: str, *, quoted: bool) -> bool:
+def _value_looks_like_a_credential(
+    body: str, *, quoted: bool, reference: re.Pattern[str] = _VALUE_IS_A_REFERENCE
+) -> bool:
     """Whether an assignment's value is itself credential-like.
 
     At least 16 characters, not a reference, not code (unquoted only), and
     mixing at least two of lower case, upper case and digits. A placeholder
     like ``change-me-in-production`` is one class plus hyphens, and stays.
     """
-    if len(body) < 16 or _VALUE_IS_A_REFERENCE.match(body):
+    if len(body) < 16 or reference.match(body):
         return False
     if not quoted and _is_code(body):
         return False
