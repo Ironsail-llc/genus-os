@@ -362,8 +362,13 @@ _CREDENTIAL_SHAPED = re.compile("|".join(_SHAPES), re.IGNORECASE)
 _JSON_DEPTH_1 = r'[^"\\\n]|\\[^\n]'
 _JSON_DEPTH_2 = r'[^"\\\n]|\\\\(?:\\["\\]|[^"\\\n])|\\[^"\\\n]'
 #: The noun check sits right before ``Key``, as the snake form's does before
-#: ``_KEY``: ``sshPublicKey`` is a public key whatever qualifies it.
-_CAMEL_KEY_IS_NOT_A_NOUN = "".join(rf"(?<!(?i:{noun}))" for noun in _KEY_NOUNS)
+#: ``_KEY``: ``sshPublicKey`` is a public key whatever qualifies it. The noun
+#: must be a whole camelCase word, either capitalized (``userRowKey``) or the
+#: first word of the key (``rowKey``, after its opening quote), so
+#: ``escrowKey`` is not a ``rowKey``.
+_CAMEL_KEY_IS_NOT_A_NOUN = "".join(
+    rf'(?<!"{noun.lower()})(?<!{noun.capitalize()})' for noun in _KEY_NOUNS
+)
 _CAMEL_CREDENTIAL_NAME = rf"(?-i:[a-z][a-zA-Z0-9]{{0,40}}(?:Token|{_CAMEL_KEY_IS_NOT_A_NOUN}Key))"
 #: Names that end like a credential but say where one lives or how much of it
 #: is left: a URL, an ARN, a version, a budget, a cursor through results.
