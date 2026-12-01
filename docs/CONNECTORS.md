@@ -253,16 +253,19 @@ How it behaves:
   server outside 2xx (a redirect included; redirects are never followed)
   reaches the agent as `answered HTTP <status>`, never with the server's body,
   which may echo the token. A 404 to a request that carried an
-  `Mcp-Session-Id` still counts as an expired session: the engine opens a new
-  one and retries the call once. No other status is retried. A refusal from the token endpoint
+  `Mcp-Session-Id` the engine was granted still counts as an expired session:
+  the engine opens a new one and retries the call once (a handshake that fails
+  drops the session id it was given). No other status is retried, and a
+  stateless adapter never retries. A refusal from the token endpoint
   carries the HTTP status and the OAuth `error` code only when it is one RFC
   6749 defines (`invalid_client`, `invalid_scope` and the like), never
   `error_description`, since servers echo the rejected credential there.
 - **A failure never hides the adapter's tools.** A failed mint, or any
   response outside 2xx (after the 401 retry), fails tool discovery instead of
   looking like a server with no tools, so nothing is cached and the next run
-  tries again. A tool call or resource read gets the same failure as an error
-  result.
+  tries again. A tool call gets the same failure as an error result, and
+  `mcp_read_resource` reports it as a failed read (a top-level `error`), so a
+  workflow step that depends on it does not run.
 - **Neither the secret nor a token is ever logged.** The engine log names the
   adapter and the client id only.
 - **Exportable.** `genus agent export --include-adapters` keeps `type` and
