@@ -869,7 +869,7 @@ async def _litellm_chat_with_retry(
     format: Any | None,  # noqa: A002 — parity with ollama.chat
     think: bool,
 ) -> str:
-    """Retry transient 429/503/transport/timeout errors before falling back to local Ollama."""
+    """Retry transient 429/5xx/transport/timeout errors before falling back to local Ollama."""
     rate_limit_attempts = 0
     transport_attempts = 0
     slept_total = 0.0
