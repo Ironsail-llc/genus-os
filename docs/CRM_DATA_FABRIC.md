@@ -210,7 +210,7 @@ from another system writes through these, keyed by that system's ids.
 |---|---|
 | `crm_companies.parent_company_id` | The company directly above. Same tenant only; a company can never be placed under itself or a descendant (a trigger refuses it, serialized per tenant so two concurrent re-parents cannot close a loop). Deleting the parent, hard or soft, clears it: the children move to the top level. Every DAL write that changes the hierarchy (re-parent, upsert with a parent, merge, delete) takes the tenant's hierarchy lock before it locks any company row, so they cannot deadlock against each other. |
 | `crm_company_identifiers` | `(tenant, system, identifier) → company`. A company may have several. |
-| `crm_affiliations` | `(tenant, person, company, role)`, unique, with `attributes` (JSON object), `is_active`, `since`, `until`. |
+| `crm_affiliations` | `(tenant, person, company, role)`, unique, with `attributes` (JSON object), `is_active`, `since`, `until`. A foreign key on `(tenant, person)` keeps the person in the affiliation's tenant: moving a person with affiliations to another tenant is refused. |
 | `contact_identifiers` | People's outside ids, as before: `channel` is the system name. |
 
 All three are tenant-scoped and carry the forced `tenant_isolation` policy; an
@@ -268,7 +268,17 @@ the keeper and folds a duplicate (same company and role) into the keeper's row
 keeper's keys winning). `merge_companies` moves the loser's identifiers and
 affiliations the same way and re-parents its children onto the keeper; a
 keeper that sat under the loser first takes the loser's place, and a keeper
-with no parent takes the loser's unless that would make a loop.
+with no parent takes the loser's unless that would make a loop. A merge of a
+record into itself is refused before anything is written.
+
+Merges and the sync writes take their locks in one order, so neither loses
+the other's work. A merge row-locks its keeper and loser before moving
+anything; `set_affiliation` share-locks the company, then the person, before
+it writes. An affiliation written while its company is being merged away
+either lands before the merge moves the links, or is refused once the company
+is gone. An upsert by outside id reads the mapping again after it locks the
+row and follows the id to the merge's keeper. Every sync write is audited
+under the tenant it changed.
 
 ## Read path — DAL
 
@@ -310,12 +320,13 @@ POST /api/people/{id}/affiliations/close    {companyId, role}
 GET /api/people/by-identifier?system=&identifier=
 GET /api/companies/by-identifier?system=&identifier=
 GET /api/companies/{id}/children
-GET /api/companies/{id}/affiliations?role=&activeOnly=true&limit=100&offset=0
+GET /api/companies/{id}/affiliations?role=&activeOnly=true&limit=100&offset=0   # a blank role lists every role
 GET /api/companies/{id}/structure           # parent, chain, children, people by role, ids
 ```
 
 The affiliation routes answer 400 with `{"error"}` for a person or company id
-that is not a UUID, and when the DAL refuses the input (a person or company
+that is not a UUID (any spelling Python reads as one is passed on in canonical
+form), and when the DAL refuses the input (a person or company
 outside the tenant, a blank role). A refusal's error text is fixed; the DAL's
 own message goes to the bridge log, never to the caller. Every route
 is pinned to the request's tenant like the rest of `/api/people` and
