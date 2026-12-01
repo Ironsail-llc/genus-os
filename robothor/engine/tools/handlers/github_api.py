@@ -1434,15 +1434,17 @@ def _check_interactive_code_gate(tool_name: str, ctx: ToolContext) -> dict[str, 
 
     interactive = {t.value for t in HUMAN_AUTHORED_TRIGGERS}
     trigger = str(getattr(ctx, "trigger_type", "") or "").strip().lower()
-    if trigger in interactive:
+    person_driven = bool(getattr(ctx, "person_driven", False))
+    if trigger in interactive and person_driven:
         return None
     return refusal(
-        f"{tool_name} requires an interactive trigger (got {trigger or 'unknown'})",
+        f"{tool_name} requires a person-driven interactive trigger "
+        f"(got trigger={trigger or 'unknown'}, person_driven={person_driven})",
         gate="policy",
         name="github_code_interactive_only",
         unlock=(
-            "Run from an interactive surface (webchat, telegram, slack, channel, ide, or manual) "
-            "or disable ROBOTHOR_GITHUB_CODE_INTERACTIVE_ONLY"
+            "Run from a person-driven interactive surface (webchat, telegram, slack, "
+            "channel, ide, or manual) or disable ROBOTHOR_GITHUB_CODE_INTERACTIVE_ONLY"
         ),
     )
 
@@ -1539,17 +1541,38 @@ def _format_qualifier(key: str, value: str) -> str | dict[str, Any]:
     return f"{key}:{value}"
 
 
+def _json_byte_len(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+
+def _fit_fragment(frag: str, budget: int) -> str:
+    """Return the longest prefix of ``frag`` whose JSON encoding fits ``budget`` bytes."""
+    if budget <= 2:
+        return ""
+    if _json_byte_len(frag) <= budget:
+        return frag
+    lo, hi = 0, len(frag)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _json_byte_len(frag[:mid]) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return frag[:lo]
+
+
 def _extract_search_items(
     raw_items: list[dict[str, Any]],
     *,
     requested_repo: str,
     allowed_lower: frozenset[str] | None,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Filter search items against allowlist and secret paths, bounding fragment size."""
+    """Filter search items against allowlist and secret paths, bounding serialized size."""
     from robothor.engine.secret_paths import is_secret_path
 
     items: list[dict[str, Any]] = []
-    remaining_budget = _CODE_SEARCH_OUTPUT_BUDGET_CHARS
+    # Reserve 2 bytes for outer JSON list brackets `[]`.
+    remaining_budget = _CODE_SEARCH_OUTPUT_BUDGET_CHARS - 2
     capped = False
 
     for item in raw_items:
@@ -1562,6 +1585,20 @@ def _extract_search_items(
         if not item_path or is_secret_path(item_path):
             continue
 
+        entry: dict[str, Any] = {
+            "repo": item_repo,
+            "path": item_path,
+            "sha": str(item.get("sha") or ""),
+            "html_url": str(item.get("html_url") or ""),
+            "text_matches": [],
+        }
+        sep_cost = 2 if items else 0
+        base_cost = sep_cost + _json_byte_len(entry)
+        if base_cost > remaining_budget:
+            capped = True
+            break
+        remaining_budget -= base_cost
+
         fragments: list[str] = []
         raw_matches = item.get("text_matches") or []
         if len(raw_matches) > _CODE_SEARCH_MAX_FRAGMENTS_PER_ITEM:
@@ -1573,26 +1610,22 @@ def _extract_search_items(
             if len(frag) > _CODE_SEARCH_MAX_FRAGMENT_CHARS:
                 frag = frag[:_CODE_SEARCH_MAX_FRAGMENT_CHARS]
                 capped = True
-            if remaining_budget <= 0:
+            frag_sep = 2 if fragments else 0
+            avail = remaining_budget - frag_sep
+            if avail <= 2:
                 capped = True
                 break
-            if len(frag) > remaining_budget:
-                frag = frag[:remaining_budget]
-                remaining_budget = 0
+            fitted = _fit_fragment(frag, avail)
+            if not fitted:
                 capped = True
-            else:
-                remaining_budget -= len(frag)
-            fragments.append(frag)
+                break
+            if len(fitted) < len(frag):
+                capped = True
+            remaining_budget -= frag_sep + _json_byte_len(fitted)
+            fragments.append(fitted)
 
-        items.append(
-            {
-                "repo": item_repo,
-                "path": item_path,
-                "sha": str(item.get("sha") or ""),
-                "html_url": str(item.get("html_url") or ""),
-                "text_matches": fragments,
-            }
-        )
+        entry["text_matches"] = fragments
+        items.append(entry)
 
     return items, capped
 
@@ -1600,6 +1633,9 @@ def _extract_search_items(
 @_handler("github_search_code")
 async def _github_search_code(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Search code across GitHub repositories via GET /search/code."""
+    if ctx.is_benchmark:
+        return {"error": "github_search_code is refused on a benchmark run"}
+
     gate = _check_interactive_code_gate("github_search_code", ctx)
     if gate is not None:
         return gate
@@ -1670,7 +1706,7 @@ async def _github_search_code(args: dict[str, Any], ctx: ToolContext) -> dict[st
         except (TypeError, ValueError):
             return {"error": "per_page must be an integer"}
 
-    token = _get_token(ctx.tenant_id)
+    token = await asyncio.to_thread(_get_token, ctx.tenant_id)
     if not token:
         return await _no_token(ctx)
 
@@ -1697,15 +1733,15 @@ async def _github_search_code(args: dict[str, Any], ctx: ToolContext) -> dict[st
 
     raw_items = data.get("items") or []
     allowed_lower = allowed[1] if allowed is not None else None
-    items, output_capped = _extract_search_items(
-        raw_items, requested_repo=repo, allowed_lower=allowed_lower
+    items, output_capped = await asyncio.to_thread(
+        _extract_search_items,
+        raw_items,
+        requested_repo=repo,
+        allowed_lower=allowed_lower,
     )
-    total_count = int(data.get("total_count") or 0)
-    truncated = (
-        bool(data.get("incomplete_results")) or total_count > len(raw_items) or output_capped
-    )
+    more_pages = len(raw_items) >= per_page and int(data.get("total_count") or 0) > len(raw_items)
+    truncated = bool(data.get("incomplete_results")) or more_pages or output_capped
     return {
-        "total_count": total_count,
         "returned": len(items),
         "items": items,
         "truncated": truncated,
@@ -1757,6 +1793,16 @@ def _slice_file_content(text: str, start_line: int, end_line: int) -> tuple[str,
     return "\n".join(kept), total_lines, actual_end, truncated
 
 
+def _secret_offender(*candidates: str) -> str:
+    """Return the first non-empty candidate that fails ``is_secret_path``, else ''."""
+    from robothor.engine.secret_paths import is_secret_path
+
+    for cand in candidates:
+        if cand and is_secret_path(cand):
+            return cand
+    return ""
+
+
 def _format_dir_response(
     repo: str, path: str, ref: str, entries_raw: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -1764,6 +1810,7 @@ def _format_dir_response(
     from robothor.engine.secret_paths import is_secret_path
 
     filtered: list[dict[str, Any]] = []
+    truncated = False
     for entry in entries_raw:
         if not isinstance(entry, dict):
             continue
@@ -1773,6 +1820,9 @@ def _format_dir_response(
             entry_name and is_secret_path(entry_name)
         ):
             continue
+        if len(filtered) >= _CODE_READ_MAX_DIR_ENTRIES:
+            truncated = True
+            break
         filtered.append(
             {
                 "name": entry_name,
@@ -1782,13 +1832,12 @@ def _format_dir_response(
             }
         )
 
-    truncated = len(filtered) > _CODE_READ_MAX_DIR_ENTRIES
     return {
         "repo": repo,
         "path": path,
         "ref": ref or None,
         "type": "dir",
-        "entries": filtered[:_CODE_READ_MAX_DIR_ENTRIES],
+        "entries": filtered,
         "truncated": truncated,
     }
 
@@ -1798,6 +1847,9 @@ async def _github_read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str,
     """Read a text file or list a directory from a GitHub repository."""
     from robothor.engine.refusal import refusal
     from robothor.engine.secret_paths import is_secret_path, refusal_for
+
+    if ctx.is_benchmark:
+        return {"error": "github_read_file is refused on a benchmark run"}
 
     gate = _check_interactive_code_gate("github_read_file", ctx)
     if gate is not None:
@@ -1819,7 +1871,7 @@ async def _github_read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str,
     path = validated_path
 
     # Fail closed on credential/secret paths BEFORE making any GitHub request.
-    if is_secret_path(path):
+    if await asyncio.to_thread(is_secret_path, path):
         return refusal(
             refusal_for(path),
             gate="policy",
@@ -1844,7 +1896,7 @@ async def _github_read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str,
     if end_line < start_line:
         return {"error": "end_line must be >= start_line"}
 
-    token = _get_token(ctx.tenant_id)
+    token = await asyncio.to_thread(_get_token, ctx.tenant_id)
     if not token:
         return await _no_token(ctx)
 
@@ -1852,7 +1904,20 @@ async def _github_read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str,
     params = {"ref": ref} if ref else None
     try:
         async with _client(20.0) as client:
-            resp = await client.get(url, headers=_headers(token), params=params)
+            resp = await client.get(
+                url, headers=_headers(token), params=params, follow_redirects=False
+            )
+            if 300 <= resp.status_code < 400:
+                return refusal(
+                    f"Refused redirect ({resp.status_code}) while reading {path!r} in {repo}; "
+                    "repository redirects are not followed automatically",
+                    gate="allowlist",
+                    name="github_redirect_blocked",
+                    unlock=(
+                        "Retry with the canonical owner/repo name and ensure it is allowed by "
+                        "ROBOTHOR_GITHUB_ALLOWED_REPOS"
+                    ),
+                )
             resp.raise_for_status()
             data = resp.json()
     except httpx.HTTPStatusError as e:
@@ -1862,11 +1927,11 @@ async def _github_read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str,
         return {"error": f"GitHub request failed: {e}"}
 
     if isinstance(data, list):
-        return _format_dir_response(repo, path, ref, data)
+        return await asyncio.to_thread(_format_dir_response, repo, path, ref, data)
 
     if isinstance(data, dict) and data.get("type") == "symlink":
         target = str(data.get("target") or "")
-        if target and is_secret_path(target):
+        if target and bool(await asyncio.to_thread(is_secret_path, target)):
             return refusal(
                 refusal_for(target),
                 gate="policy",
@@ -1883,12 +1948,8 @@ async def _github_read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str,
     # if the resolved response path or filename matches a secret/credential path.
     resolved_path = str(data.get("path") or "")
     resolved_name = str(data.get("name") or "")
-    if (resolved_path and is_secret_path(resolved_path)) or (
-        resolved_name and is_secret_path(resolved_name)
-    ):
-        offending = (
-            resolved_path if (resolved_path and is_secret_path(resolved_path)) else resolved_name
-        )
+    offending = await asyncio.to_thread(_secret_offender, resolved_path, resolved_name)
+    if offending:
         return refusal(
             refusal_for(offending),
             gate="policy",
