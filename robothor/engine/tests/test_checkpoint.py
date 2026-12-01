@@ -94,3 +94,25 @@ class TestCheckpointImages:
     def test_text_only_messages_are_stored_as_they_are(self):
         msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
         assert self._saved_messages(msgs) == msgs
+
+
+def test_a_tool_turn_survives_a_checkpoint_round_trip_unchanged():
+    """A file the agent read keeps its ordinary values across save and resume,
+    and a credential in it is still taken out."""
+    import json
+
+    from robothor.engine.checkpoint import _at_rest, _redacted
+
+    file_text = '{"password": "test", "user": "alice"}'
+    tool_turn = {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": json.dumps({"content": file_text, "path": "app.json"}),
+    }
+    saved = _at_rest([tool_turn])
+    assert saved == [tool_turn]
+    assert _redacted(saved) == [tool_turn]
+
+    secret = "Fake" + "Value0123456789abcdXYZ"
+    leaked = {**tool_turn, "content": json.dumps({"content": json.dumps({"password": secret})})}
+    assert secret not in json.dumps(_at_rest([leaked]))

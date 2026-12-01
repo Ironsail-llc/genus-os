@@ -701,3 +701,138 @@ class TestSecretNamedJsonMembers:
         cleaned = redact(text)
         assert "change-me-in-production" not in cleaned
         assert '"api_key": "test"' not in cleaned
+
+
+class TestSecretNamedJsonMemberEdges:
+    """Review round on the JSON-member rule: escapes, references, camelCase,
+    and keys that only describe where a credential lives."""
+
+    VALUE = "Fake" + "Value0123456789abcdXYZ"
+
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    @pytest.mark.parametrize(
+        "secret",
+        [
+            "Fake" + 'Pass"word,0123456789',  # a quote and a comma
+            "Fake" + "Pass\\word0123456789",  # a backslash
+            "Fake" + "Pässword0123456789",  # non-ASCII, escaped by ensure_ascii
+            "Fake" + "Base64/0123456789ab==",  # what PHP and Gson escape
+        ],
+        ids=["quote", "backslash", "non-ascii", "base64"],
+    )
+    def test_a_value_with_a_json_escape_goes_whole_at_both_depths(self, redactor, secret):
+        import json
+
+        from robothor.secrets import redaction
+
+        fn = getattr(redaction, redactor)
+        plain = json.dumps({"password": secret, "api_key": secret})
+        gson = plain.replace("=", "\\u003d").replace("/", "\\/")
+        for text in (plain, gson):
+            parsed = json.loads(fn(text))
+            assert parsed == {"password": PLACEHOLDER, "api_key": PLACEHOLDER}, text
+
+            nested = json.dumps({"stdout": text, "exit_code": 0})
+            inner = json.loads(json.loads(fn(nested))["stdout"])
+            assert inner == {"password": PLACEHOLDER, "api_key": PLACEHOLDER}, nested
+
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    @pytest.mark.parametrize("lead", [".", "~", "/", "$9", "%"])
+    def test_a_password_that_starts_like_a_reference_still_goes(self, redactor, lead):
+        import json
+
+        from robothor.secrets import redaction
+
+        secret = lead + "Xk9mQ7vLp04aBcDeF"
+        cleaned = getattr(redaction, redactor)(json.dumps({"password": secret}))
+
+        assert json.loads(cleaned) == {"password": PLACEHOLDER}
+
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    @pytest.mark.parametrize(
+        "reference",
+        ["${API_KEY}", "$API_KEY", "$(gh auth token)", "%API_KEY%", "~/.ssh/id_ed25519"],
+    )
+    def test_a_whole_reference_keeps_its_value(self, redactor, reference):
+        import json
+
+        from robothor.secrets import redaction
+
+        text = json.dumps({"api_key": reference})
+        assert getattr(redaction, redactor)(text) == text
+
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    @pytest.mark.parametrize(
+        "name", ["accessToken", "refreshToken", "idToken", "authToken", "apiKey", "accessKey"]
+    )
+    def test_a_camel_case_credential_key_loses_its_value(self, redactor, name):
+        import json
+
+        from robothor.secrets import redaction
+
+        cleaned = getattr(redaction, redactor)(json.dumps({name: self.VALUE}))
+        assert json.loads(cleaned) == {name: PLACEHOLDER}
+
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "sortKey",
+            "primaryKey",
+            "publicKey",
+            "monkey",
+            "maxTokens",
+            "nextPageToken",
+            "pageToken",
+            "syncToken",
+            "next_page_token",
+            "page_token",
+            "sync_token",
+        ],
+    )
+    def test_a_key_that_is_not_a_credential_keeps_its_value(self, redactor, name):
+        import json
+
+        from robothor.secrets import redaction
+
+        text = json.dumps({name: self.VALUE})
+        assert getattr(redaction, redactor)(text) == text
+
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    @pytest.mark.parametrize(
+        "member",
+        [
+            ("token_uri", "https://oauth2.example.com/token"),
+            ("token_endpoint", "https://id.example.com/oauth2/v1/token"),
+            ("secret_arn", "arn:aws:secretsmanager:us-east-1:123456789012:secret:app-Ab12"),
+            ("secret_version", "Version20260101abc"),
+            ("api_key_url", "https://console.example.com/keys/0123456789"),
+        ],
+    )
+    def test_a_key_that_says_where_a_credential_lives_keeps_its_value(self, redactor, member):
+        import json
+
+        from robothor.secrets import redaction
+
+        text = json.dumps(dict([member]))
+        assert getattr(redaction, redactor)(text) == text
+
+    def test_a_tool_message_keeps_an_ordinary_value_through_history_redaction(self):
+        """Checkpoint save and resume, chat history and trajectory export redact a
+        tool turn with the tool-result rule the live turn used, so a resumed agent
+        reads the file it read before."""
+        import json
+
+        from robothor.secrets.redaction import redact_message
+
+        file_text = '{"password": "test", "api_key": "change-me-in-production"}'
+        for content in (file_text, json.dumps({"content": file_text, "path": "app.json"})):
+            message = {"role": "tool", "tool_call_id": "call_1", "content": content}
+            assert redact_message(message) == message
+
+        leaked = {
+            "role": "tool",
+            "tool_call_id": "call_2",
+            "content": json.dumps({"password": self.VALUE}),
+        }
+        assert self.VALUE not in redact_message(leaked)["content"]
