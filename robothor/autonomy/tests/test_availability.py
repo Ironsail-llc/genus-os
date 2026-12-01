@@ -154,10 +154,10 @@ class TestTheWholeQuestion:
     def test_an_unlinked_actor_is_a_quiet_no(self, monkeypatch, caplog):
         """A service account with no person is "no owner", not a broken
         enrolment - it must not warn on every run (the 135x/24h bug)."""
-        from robothor.autonomy.identity import UnlinkedActor
+        from robothor.autonomy.identity import UnlinkedActorError
 
         def unlinked(*_args, **_kwargs):
-            raise UnlinkedActor("account_not_linked_to_person")
+            raise UnlinkedActorError("account_not_linked_to_person")
 
         monkeypatch.setattr("robothor.autonomy.identity.scope_for_actor", unlinked)
         with caplog.at_level(logging.WARNING, logger="robothor.autonomy.availability"):

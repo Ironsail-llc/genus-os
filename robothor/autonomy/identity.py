@@ -4,7 +4,7 @@ from robothor.autonomy.models import Scope
 from robothor.autonomy.store import AutonomyStore
 
 
-class UnlinkedActor(PermissionError):
+class UnlinkedActorError(PermissionError):
     """The actor resolves to no person at all - an unlinked service account.
 
     Distinct from the ambiguity case below. An account with no ``person_id``
@@ -34,5 +34,5 @@ def scope_for_actor(tenant_id: str, actor_id: str) -> Scope:
         # operator can decide which owner this is.
         raise PermissionError("link_account_identity_before_enrollment")
     if not people:
-        raise UnlinkedActor("account_not_linked_to_person")
+        raise UnlinkedActorError("account_not_linked_to_person")
     return Scope(tenant_id=tenant_id, owner_id="person:" + people.pop())
