@@ -1,3 +1,13 @@
+## [1.145.0](https://github.com/Ironsail-llc/genus-os/compare/v1.144.1...v1.145.0) (2026-12-01)
+
+### Features
+
+* **engine:** add uniform fleet circuit breakers (GEN-1028) ([#962](https://github.com/Ironsail-llc/genus-os/issues/962)) ([d64fd4f](https://github.com/Ironsail-llc/genus-os/commit/d64fd4ff6b5aa3da35fc54a3e5209d43c5f395fb))
+
+### Performance Improvements
+
+* **engine:** freeze startup GC objects and reset bench warmup (GEN-1072) ([#967](https://github.com/Ironsail-llc/genus-os/issues/967)) ([6a37032](https://github.com/Ironsail-llc/genus-os/commit/6a3703290d594344c6fdb2e8770576b17ac44e06))
+
 ## [1.144.1](https://github.com/Ironsail-llc/genus-os/compare/v1.144.0...v1.144.1) (2026-12-01)
 
 ### Bug Fixes
