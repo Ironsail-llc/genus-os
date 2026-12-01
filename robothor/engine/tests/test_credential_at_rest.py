@@ -325,6 +325,21 @@ class TestWhatThePersonReferredToSurvives:
         leaked = value in self._user(f"here you go {value}")
         assert not leaked
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "here's the diff. webhook secret: {value}",
+            "here's the diff. secret: {value}",
+            "see the commit!\nkey {value}",
+        ],
+        ids=["three-words-on", "two-words-on", "next-line"],
+    )
+    def test_a_label_in_the_previous_sentence_does_not_keep_a_run(self, text):
+        """A commit verb that ends a sentence does not label the run in the
+        next one: an unlabelled 40-hex value there is a secret, and goes."""
+        leaked = self.SHA1 in self._user(text.format(value=self.SHA1))
+        assert not leaked
+
     def test_a_bare_32_hex_key_is_still_replaced(self):
         key = "9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a"
         leaked = key in self._user(f"my weather key {key}")

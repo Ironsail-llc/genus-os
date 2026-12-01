@@ -511,13 +511,19 @@ async def test_a_removal_with_a_store_word_goes_through(intake, message, key):
 
 @pytest.mark.asyncio
 async def test_an_email_address_is_not_a_hand_over(intake):
+    from robothor.secrets import redaction
+
     email = "alice@example.com"
+    before = redaction.known_value_count()
     session = intake["live"](task_text=f"ask {email} for the github token")
     result = await HANDLERS["vault_set"](
         {"key": "providers/github/api_key", "value": email}, _ctx(session)
     )
     assert result.get("gate") == "not_handed_over", result
     assert intake["writes"] == []
+    # A place or a person is not a secret: refusing it must not register it
+    # for redaction, or it is masked everywhere until the process restarts.
+    assert redaction.known_value_count() == before
 
 
 @pytest.mark.asyncio
