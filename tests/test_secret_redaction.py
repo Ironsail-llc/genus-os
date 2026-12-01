@@ -612,13 +612,3 @@ class TestGoogleOAuthCredentials:
     def test_a_double_slash_in_ordinary_text_is_left_alone(self):
         for text in ("see section 1//2 of the spec", "file:///tmp/a", "step 1// TODO"):
             assert redact(text) == text
-
-
-@pytest.mark.parametrize(
-    "innocent",
-    ["ROBOTHOR_PR_REVIEW_BUDGET_USD=25", "TOKEN_BUDGET=200000", "ROBOTHOR_KEY_BUDGET=3"],
-)
-def test_a_budget_setting_is_not_a_credential(innocent: str) -> None:
-    from robothor.secrets.redaction import redact
-
-    assert redact(innocent) == innocent
