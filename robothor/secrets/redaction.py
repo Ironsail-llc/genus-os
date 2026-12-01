@@ -333,18 +333,46 @@ _SHAPES = (
 
 _CREDENTIAL_SHAPED = re.compile("|".join(_SHAPES), re.IGNORECASE)
 
-#: The JSON members of an OAuth credentials file whose value is a credential
-#: with no shape of its own (an older client secret is a bare opaque run).
-#: The value is replaced inside its quotes, so the document still parses.
+#: A JSON member whose KEY names a credential (``"api_key"``, ``"access_token"``,
+#: ``"password"``, an OAuth file's ``"client_secret"`` and ``"refresh_token"``)
+#: and whose value is a non-empty string. Such a value often has no shape of its
+#: own (an older client secret is a bare opaque run), so the key is all there is.
+#: The names are the ``NAME=value`` classes, matched as the WHOLE key, so
+#: ``"max_tokens"``, ``"token_type"`` and ``"token_budget"`` keep their values.
+#: The quote may be escaped (``\"``): a file printed into a string of a larger
+#: JSON document. The value is replaced inside its quotes, so the document
+#: still parses.
 _JSON_CREDENTIAL = re.compile(
-    r'(?P<head>"(?:refresh_token|client_secret)"\s*:\s*")[^"\\\n]{1,4096}(?=")',
+    rf"(?P<head>(?P<q>\\?\")"
+    # Cheap rejection first: most keys name no credential at all.
+    r"(?=[\w-]{0,400}?(?:TOKEN|KEY|SECRET|PASS|CREDENTIAL))"
+    rf"(?P<name>(?:{_KEY_NAME}|{_TOKEN_NAME}|{_UNAMBIGUOUS_NAME}){_ROTATION_SUFFIX})"
+    # ``"token_budget"`` is a number of tokens; the rotation suffix would take it.
+    r"(?<![-_]budget)"
+    r"(?P=q)\s*:\s*(?P=q))(?P<value>[^\"\\\n]{1,4096})(?=(?P=q))",
     re.IGNORECASE,
 )
 
+#: The OAuth credentials-file fields: always a credential, whatever the value.
+_OAUTH_FILE_FIELDS = frozenset({"refresh_token", "client_secret"})
 
-def _redact_shapes(text: str) -> str:
+
+def _redact_json_member(match: re.Match[str], *, result: bool) -> str:
+    value = match.group("value")
+    if match.group("name").lower() not in _OAUTH_FILE_FIELDS:
+        if _VALUE_IS_A_REFERENCE.match(value):
+            # ``"ssh_key": "~/.ssh/id_ed25519"`` points at the credential.
+            return match.group(0)
+        if result and not _value_looks_like_a_credential(value, quoted=True):
+            # A tool result is data the agent may write back: the same rule
+            # as the ``NAME=value`` pass over results.
+            return match.group(0)
+    return match.group("head") + PLACEHOLDER
+
+
+def _redact_shapes(text: str, *, result: bool = False) -> str:
     """The JSON-member pass, then every credential shape."""
-    members = _JSON_CREDENTIAL.sub(lambda m: m.group("head") + PLACEHOLDER, text)
+    members = _JSON_CREDENTIAL.sub(lambda m: _redact_json_member(m, result=result), text)
     return _CREDENTIAL_SHAPED.sub(PLACEHOLDER, members)
 
 
@@ -812,7 +840,7 @@ def redact_result_text(text: str) -> str:
     try:
         known = _redact_known(text) if _known_snapshot else text
         named = _ASSIGNMENT.sub(_redact_result_assignment, cut_private_input(known))
-        return _redact_shapes(named)
+        return _redact_shapes(named, result=True)
     except Exception:  # noqa: BLE001 - pragma: no cover - a regex that cannot fail
         return PLACEHOLDER
 
