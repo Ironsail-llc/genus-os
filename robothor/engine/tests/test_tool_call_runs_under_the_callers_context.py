@@ -54,6 +54,8 @@ RUN_CONTEXT: dict[str, Any] = {
     # In the fold, the role capability tier is a ToolContext field too.
     "capability_tier": "unrestricted",
     "trace_id": "0af7651916cd43dd8448eb211c80319c",
+    "trigger_type": "webchat",
+    "person_driven": True,
 }
 
 

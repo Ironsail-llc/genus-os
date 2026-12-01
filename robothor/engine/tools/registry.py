@@ -1267,6 +1267,8 @@ class ToolRegistry:
         identity: IdentityContext | None = None,
         capability_tier: str = "",
         trace_id: str = "",
+        trigger_type: str = "",
+        person_driven: bool = False,
     ) -> dict[str, Any]:
         """Execute a tool and return the result dict.
 
@@ -1328,6 +1330,8 @@ class ToolRegistry:
                             identity=identity,
                             capability_tier=capability_tier,
                             trace_id=trace_id,
+                            trigger_type=trigger_type,
+                            person_driven=person_driven,
                         )
             else:
                 return await _execute_tool(
@@ -1345,6 +1349,8 @@ class ToolRegistry:
                     identity=identity,
                     capability_tier=capability_tier,
                     trace_id=trace_id,
+                    trigger_type=trigger_type,
+                    person_driven=person_driven,
                 )
         except (WorkflowDeadlineError, RuntimeDeadlineError):
             # NOT this tool's timeout. `spawn_agent` runs a child
