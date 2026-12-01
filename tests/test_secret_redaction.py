@@ -612,3 +612,92 @@ class TestGoogleOAuthCredentials:
     def test_a_double_slash_in_ordinary_text_is_left_alone(self):
         for text in ("see section 1//2 of the spec", "file:///tmp/a", "step 1// TODO"):
             assert redact(text) == text
+
+
+class TestSecretNamedJsonMembers:
+    """A JSON member whose KEY names a credential, beyond the two OAuth fields.
+
+    ``"api_key"``, ``"access_token"``, ``"password"`` and their kin hold values
+    with no vendor shape of their own, so only the key says what they are. The
+    same member printed inside a string of a larger JSON document arrives with
+    escaped quotes (``\\"api_key\\": \\"…\\"``) and must go too. Values are
+    replaced inside their quotes, so the document still parses.
+    """
+
+    #: Mixed case and digits, 16+ characters, no vendor prefix: a credential
+    #: only the key can identify.
+    VALUE = "Fake" + "Value0123456789abcdXYZ"
+    NAMES = ("api_key", "access_token", "password", "db_password", "github_token_2", "PGPASSWORD")
+
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    def test_every_secret_named_member_loses_its_value_and_the_json_still_parses(self, redactor):
+        import json
+
+        from robothor.secrets import redaction
+
+        fn = getattr(redaction, redactor)
+        doc = {name: self.VALUE for name in self.NAMES} | {"model": "gpt-test", "user": "alice"}
+        for text in (json.dumps(doc), json.dumps(doc, indent=2)):
+            cleaned = fn(text)
+
+            assert self.VALUE not in cleaned, cleaned
+            parsed = json.loads(cleaned)
+            for name in self.NAMES:
+                assert parsed[name] == PLACEHOLDER, name
+            assert parsed["model"] == "gpt-test"
+            assert parsed["user"] == "alice"
+
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    def test_a_member_with_escaped_quotes_inside_a_string_loses_its_value(self, redactor):
+        """A credentials file printed into a tool result, then serialized again."""
+        import json
+
+        from robothor.secrets import redaction
+
+        fn = getattr(redaction, redactor)
+        inner = json.dumps({"client_secret": self.VALUE, "api_key": self.VALUE, "type": "x"})
+        outer = json.dumps({"stdout": inner, "exit_code": 0})
+
+        cleaned = fn(outer)
+
+        assert self.VALUE not in cleaned, cleaned
+        parsed = json.loads(json.loads(cleaned)["stdout"])
+        assert parsed["client_secret"] == PLACEHOLDER
+        assert parsed["api_key"] == PLACEHOLDER
+        assert parsed["type"] == "x"
+
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    @pytest.mark.parametrize(
+        "innocent",
+        [
+            '{"token_budget": "FakeValue0123456789abcdXYZ"}',
+            '{"cost_budget": "1250", "password_budget": "3"}',
+            '{"token_count": "FakeValue0123456789abcdXYZ"}',
+            '{"max_tokens": "4096", "input_tokens": "12"}',
+            '{"token_type": "Bearer", "key": "FakeValue0123456789abcdXYZ"}',
+            '{"password_hint_shown": true}',
+            '{"api_key": null, "password": 1234, "access_token": false}',
+            '{"api_key": "", "password": ""}',
+            '{"api_key": "${API_KEY}", "ssh_key": "~/.ssh/id_ed25519"}',
+            '{\\"api_key\\": \\"\\", \\"max_tokens\\": \\"4096\\"}',
+        ],
+    )
+    def test_a_member_about_a_credential_or_without_a_string_value_survives(
+        self, redactor, innocent
+    ):
+        from robothor.secrets import redaction
+
+        assert getattr(redaction, redactor)(innocent) == innocent
+
+    def test_a_tool_result_keeps_a_value_that_does_not_look_like_a_credential(self):
+        """A fixture or config file the agent reads and writes back stays byte for byte,
+        the same rule the ``NAME=value`` pass applies to tool results. A log line
+        through ``redact`` still loses it."""
+        from robothor.secrets.redaction import redact_result_text
+
+        text = '{"password": "change-me-in-production", "api_key": "test"}'
+
+        assert redact_result_text(text) == text
+        cleaned = redact(text)
+        assert "change-me-in-production" not in cleaned
+        assert '"api_key": "test"' not in cleaned
