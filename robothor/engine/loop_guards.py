@@ -27,10 +27,13 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine import budget_stops
+from robothor.engine.circuit_breakers import GuardState as GuardState
+from robothor.engine.circuit_breakers import check_circuit_breakers
+from robothor.engine.circuit_breakers import record_tool_outcome as record_tool_outcome
+from robothor.engine.circuit_breakers import tool_cost_delta as tool_cost_delta
 from robothor.engine.live_inbox import absorb_followups, absorb_operator_steer
 from robothor.goals.runtime import stop_pursuit
 
@@ -38,17 +41,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class GuardState:
-    """One-shot notices retained across iterations; checks continue after notice."""
-
-    runaway_alerted: bool = False
-    runaway_cap_observed: bool = False  # the hard cap records once
-    #: Whether the agent has already been told a credential was found. The
-    #: REDACTION that accompanies it is not latched — only the notice is.
-    secret_notified: bool = False
 
 
 def check_iteration_guards(
@@ -66,7 +58,11 @@ def check_iteration_guards(
     absorb_operator_steer(session)
     if _interrupted(session) or _watchdog_aborted(session, watchdog):
         return True
-    if stop_pursuit(session) or _runaway(session, agent_config, state):
+    if (
+        stop_pursuit(session)
+        or check_circuit_breakers(session, agent_config, state)
+        or _runaway(session, agent_config, state)
+    ):
         return True
     # Last: a chat follow-up is taken only by a run that goes on to answer it.
     # Taken and then stopped, it would be answered by nobody and never requeued.

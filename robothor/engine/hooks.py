@@ -1050,6 +1050,17 @@ class EventHooks:
 
             try:
                 from robothor.engine.config import load_agent_config
+                from robothor.engine.fleet_breakers import check_hook_breaker, record_run_outcome
+
+                if check_hook_breaker(agent_id, tenant_id=self.config.tenant_id):
+                    logger.warning(
+                        "Hook requeued: circuit breaker open for %s (%s:%s)",
+                        agent_id,
+                        bare_stream,
+                        event_type,
+                    )
+                    busy_agents.append(agent_id)
+                    return
 
                 agent_config = load_agent_config(
                     agent_id, self.config.manifest_dir, trigger_type=TriggerType.HOOK
@@ -1071,7 +1082,17 @@ class EventHooks:
                 if agent_config:
                     await deliver(agent_config, run)
 
-                if run.status.value in ("failed", "timeout"):
+                failed_flag = run.status.value in ("failed", "timeout")
+                record_run_outcome(
+                    agent_id,
+                    agent_id=agent_id,
+                    ok=not failed_flag,
+                    error=getattr(run, "error_message", None) if failed_flag else None,
+                    run_id=getattr(run, "id", None),
+                    cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
+                )
+
+                if failed_flag:
                     failed_agents.append(agent_id)
                 elif (
                     run.status.value == "completed"
@@ -1099,6 +1120,12 @@ class EventHooks:
             except Exception as e:
                 logger.error("Hook execution failed for %s: %s", agent_id, e)
                 failed_agents.append(agent_id)
+                try:
+                    from robothor.engine.fleet_breakers import record_run_outcome
+
+                    record_run_outcome(agent_id, agent_id=agent_id, ok=False, error=str(e))
+                except Exception:  # noqa: BLE001 - best-effort breaker tracking
+                    logger.debug("Hook breaker failure recording failed", exc_info=True)
             finally:
                 await release(agent_id)
 
@@ -1144,11 +1171,21 @@ class EventHooks:
 
         try:
             from robothor.engine.config import load_agent_config
+            from robothor.engine.fleet_breakers import (
+                check_hook_breaker,
+                record_run_outcome,
+                release_breaker_probe,
+            )
+
+            if check_hook_breaker(agent_id, tenant_id=self.config.tenant_id):
+                logger.warning("Downstream hook skipped: circuit breaker open for %s", agent_id)
+                return
 
             agent_config = load_agent_config(
                 agent_id, self.config.manifest_dir, trigger_type=TriggerType.HOOK
             )
             if not agent_config:
+                release_breaker_probe(agent_id)
                 logger.warning("Downstream agent config not found: %s", agent_id)
                 return
 
@@ -1168,6 +1205,16 @@ class EventHooks:
 
             await deliver(agent_config, run)
 
+            failed_flag = run.status.value in ("failed", "timeout")
+            record_run_outcome(
+                agent_id,
+                agent_id=agent_id,
+                ok=not failed_flag,
+                error=getattr(run, "error_message", None) if failed_flag else None,
+                run_id=getattr(run, "id", None),
+                cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
+            )
+
             logger.info(
                 "Downstream complete: %s status=%s",
                 agent_id,
@@ -1175,6 +1222,12 @@ class EventHooks:
             )
         except Exception as e:
             logger.error("Downstream execution failed for %s: %s", agent_id, e)
+            try:
+                from robothor.engine.fleet_breakers import record_run_outcome
+
+                record_run_outcome(agent_id, agent_id=agent_id, ok=False, error=str(e))
+            except Exception:  # noqa: BLE001 - best-effort breaker tracking
+                logger.debug("Downstream breaker failure recording failed", exc_info=True)
         finally:
             await release(agent_id)
 
@@ -1197,6 +1250,22 @@ class EventHooks:
         workflow is busy or the tool-call rate limit is full.
         """
         workflow_id = wf.id
+        from robothor.engine.fleet_breakers import is_workflow_breaker_blocked
+
+        if is_workflow_breaker_blocked(f"workflow:{workflow_id}"):
+            logger.warning(
+                "Hook workflow skipped: circuit breaker open for workflow:%s (%s:%s)",
+                workflow_id,
+                stream,
+                event_type,
+            )
+            await self._dead_letter(
+                redis_client,
+                self._source_key.get(prefixed_stream, prefixed_stream),
+                {**envelope, RETRY_WORKFLOWS_FIELD: workflow_id},
+                event_type,
+            )
+            return
         if (
             not wf.concurrent
             and not _requeues_when_busy(wf, stream, event_type)

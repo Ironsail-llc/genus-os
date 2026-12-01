@@ -21,6 +21,7 @@ from psycopg2.extras import RealDictCursor
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
+from robothor.engine.json_utils import parse_llm_json
 from robothor.llm import ollama as llm_client
 from robothor.memory import generation
 from robothor.memory.bitemporal import (
@@ -71,6 +72,21 @@ def numbers_differ(a: str, b: str) -> bool:
         return sorted(out)
 
     return _nums(a) != _nums(b)
+
+
+_NEGATION_RE = re.compile(
+    r"\b(?:not|no|never|none|neither|nor|without|cannot|can't|won't|don't|doesn't|didn't|"
+    r"isn't|aren't|wasn't|weren't|hasn't|haven't|hadn't|cancelled|canceled|stopped|"
+    r"revoked|declined|denied|rejected|disabled|removed)\b",
+    re.IGNORECASE,
+)
+
+
+def _negation_differs(a: str, b: str) -> bool:
+    """True when two texts disagree on negation/polarity tokens."""
+    return sorted(m.lower() for m in _NEGATION_RE.findall(a or "")) != sorted(
+        m.lower() for m in _NEGATION_RE.findall(b or "")
+    )
 
 
 # JSON schema for conflict classification structured output.
@@ -178,7 +194,7 @@ async def classify_relationship(new_fact: str, existing_fact: str) -> dict[str, 
             format=CLASSIFICATION_SCHEMA,
         )
 
-        parsed = json.loads(raw.strip())
+        parsed = parse_llm_json(raw, expect=dict)
         classification = parsed.get("classification", "new").lower().strip()
         if classification not in ("new", "duplicate", "update", "contradiction"):
             classification = "new"
@@ -301,21 +317,18 @@ async def resolve_and_store(
         return {"action": "stored", "new_id": fact_id}
 
     best_match = similar[0]
+    best_similarity = float(best_match.get("similarity") or 0)
+    best_text = best_match.get("fact_text") or ""
+    same_numbers = not numbers_differ(fact["fact_text"], best_text)
 
     # WS-3 reinforce-not-fork: a near-identical, same-category match is the same
     # event re-reported, not a new one. Reinforce it and skip the LLM classify
     # (which is biased to "new") so re-ingested briefings stop minting copies.
     if (
         _write_dedup_enabled()
-        and float(best_match.get("similarity") or 0) >= _REINFORCE_THRESHOLD
+        and best_similarity >= _REINFORCE_THRESHOLD
         and (best_match.get("category") or "") == (fact.get("category") or "")
-        # A number change is not a re-report, it IS the update. "$100 -> $150"
-        # scores 0.9882 cosine, sails over the threshold, and reverses the
-        # fact's meaning. Without this guard the update was discarded and the
-        # STALE value had its importance bumped, so the wrong number surfaced
-        # more often over time. Falls through to the LLM classifier, which
-        # correctly returns "update" and supersedes.
-        and not numbers_differ(fact["fact_text"], best_match.get("fact_text") or "")
+        and same_numbers
     ):
         _reinforce_fact(best_match["id"], tenant_id=tenant_id)
         # Recorded too: an error rate needs the cases where nothing was
@@ -327,14 +340,46 @@ async def resolve_and_store(
             new_fact_id=None,
             existing_fact_id=best_match["id"],
             reasoning="similarity >= reinforce threshold, same category",
-            similarity=float(best_match.get("similarity") or 0),
+            similarity=best_similarity,
             new_fact_text=fact["fact_text"],
-            existing_fact_text=best_match["fact_text"],
+            existing_fact_text=best_text,
         )
         return {
             "action": "reinforced",
             "existing_id": best_match["id"],
-            "similarity": round(float(best_match.get("similarity") or 0), 4),
+            "similarity": round(best_similarity, 4),
+        }
+
+    # Short-circuit obvious duplicates (exact normalized text, or cosine >= 0.95
+    # with matching numbers and negation polarity) without paying an LLM call.
+    norm_new = " ".join(fact["fact_text"].strip().lower().split())
+    norm_existing = " ".join(best_text.strip().lower().split())
+    exact_match = norm_new == norm_existing
+    high_sim_match = (
+        best_similarity >= 0.95 and same_numbers and not _negation_differs(norm_new, norm_existing)
+    )
+    if exact_match or high_sim_match:
+        reason = (
+            "exact normalized text match"
+            if exact_match
+            else "similarity >= 0.95 with matching numbers and polarity"
+        )
+        record_conflict_decision(
+            tenant_id=tenant_id or DEFAULT_TENANT,
+            classification="duplicate",
+            action="skipped",
+            new_fact_id=None,
+            existing_fact_id=best_match["id"],
+            reasoning=reason,
+            similarity=best_similarity or None,
+            new_fact_text=fact["fact_text"],
+            existing_fact_text=best_text,
+        )
+        return {
+            "action": "skipped",
+            "existing_id": best_match["id"],
+            "classification": "duplicate",
+            "reasoning": reason,
         }
 
     # The same extraction, already overruled by this confirmed fact on an

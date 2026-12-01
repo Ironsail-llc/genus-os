@@ -67,7 +67,10 @@ class FakeCompletion:
             raise RuntimeError(f"{model} is unreachable")
         if kwargs.get("response_format"):
             content = json.dumps(
-                {"facts": [{"category": "decision", "text": "kept", "priority": 4}]}
+                {
+                    "summary": self.summary,
+                    "facts": [{"category": "decision", "text": "kept", "priority": 4}],
+                }
             )
         else:
             content = self.summary
@@ -78,7 +81,12 @@ class FakeCompletion:
 
     @property
     def summary_calls(self) -> list[dict]:
-        return [c for c in self.calls if not c.get("response_format")]
+        return [
+            c
+            for c in self.calls
+            if not c.get("response_format")
+            or any("Previous summary:" in str(m.get("content", "")) for m in c.get("messages", []))
+        ]
 
 
 def _head() -> list[dict]:
@@ -392,7 +400,9 @@ async def test_a_slice_over_the_cap_is_summarised_in_full():
 
     class Chained(FakeCompletion):
         async def __call__(self, model, **kwargs):
-            if not kwargs.get("response_format"):
+            if any(
+                "Previous summary:" in str(m.get("content", "")) for m in kwargs.get("messages", [])
+            ):
                 # Long enough to be a real summary (a few characters for
                 # thousands is treated as a failed one).
                 self.summary = f"SUMMARY-ROUND-{len(outputs)}. " + " ".join(

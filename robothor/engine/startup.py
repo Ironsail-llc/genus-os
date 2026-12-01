@@ -13,6 +13,7 @@ still running beside it are cancelled, so READY=1 is never sent.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -108,3 +109,22 @@ def warm_system_prompts(agent_ids: Iterable[str], manifest_dir: Path, workspace:
         except Exception as e:  # noqa: BLE001 - the first run owns the error
             logger.debug("System prompt not pre-warmed for %s: %s", agent_id, type(e).__name__)
     return warmed
+
+
+def freeze_startup_gc() -> int:
+    """Collect startup garbage and freeze permanent objects out of Gen-2 GC.
+
+    Runs once at the end of daemon startup (after modules, settings, tool
+    schemas, and system prompts are loaded, before request/cron tasks start) so
+    later Generation-2 GC passes do not repeatedly traverse hundreds of
+    thousands of permanent startup objects. Never raises.
+    """
+    try:
+        gc.collect()
+        gc.freeze()
+        frozen = gc.get_freeze_count()
+        logger.info("Startup: froze %d permanent GC objects", frozen)
+        return frozen
+    except Exception as e:  # noqa: BLE001 - GC tuning must never prevent startup
+        logger.debug("Startup GC freeze skipped: %s", type(e).__name__)
+        return 0

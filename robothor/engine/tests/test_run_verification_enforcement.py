@@ -380,10 +380,11 @@ class TestPromptRule:
             assert "abstention" in behavioral_rules().lower()
 
     def test_config_uses_the_gated_accessor(self):
-        """config.py must call behavioral_rules(), not the raw constant."""
+        """config.py must call behavioral_rules(...), not import the raw constant."""
         from pathlib import Path
 
         from robothor.engine import config as config_mod
 
         src = Path(config_mod.__file__).read_text()
-        assert "behavioral_rules()" in src
+        assert "behavioral_rules(" in src
+        assert "import BEHAVIORAL_RULES" not in src

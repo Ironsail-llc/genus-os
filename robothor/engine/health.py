@@ -333,6 +333,11 @@ def _mount_subsystem_routers(
 
     mount_plugin_channel_routers(app, runner=runner, tenant_id=config.tenant_id)
 
+    # Uniform fleet circuit-breaker inspection and operator kill-switch API.
+    from robothor.engine.routers.breakers import register as register_breakers
+
+    register_breakers(app)
+
 
 async def _sales_runtime_readiness(scheduler: Any) -> str:
     runtime = getattr(scheduler, "sales_runtime", None)
