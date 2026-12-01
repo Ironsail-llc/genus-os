@@ -76,5 +76,11 @@
     "package": "picomatch",
     "reason": "ReDoS through single-branch repeated extglobs; the advisory range is <=4.0.7 and 4.0.7 is the newest published release, so no patched version exists to move to and an override has nothing to point at. Reached only through release tooling (micromatch under @semantic-release/commit-analyzer; tinyglobby under @semantic-release/github and the npm CLI bundle), which matches globs from this repo's own release config, never untrusted input, and is not product runtime — remove when a patched picomatch is published and the lock can take it",
     "added": "2026-11-17"
+  },
+  {
+    "id": "GHSA-25mm-r35j-6hgm",
+    "package": "tar",
+    "reason": "bundled inside the npm CLI package (node_modules/npm/node_modules/tar, dep of @semantic-release/npm — release tooling, not product runtime, unused by our release config); the lockfile cannot change a bundled copy, pinned npm 11.21.0 ships tar 7.5.22 (advisory range >=7.5.22 <8.0.0), and npm audit's only offered fix is a semver-major downgrade of semantic-release to 21.1.2 — remove when a published npm ships a patched tar bundle",
+    "added": "2026-12-01"
   }
 ]
