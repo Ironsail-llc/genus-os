@@ -925,22 +925,10 @@ remove:                 # optional: without a detach, remove takes back what ins
   its plugin leaves an agent the operator made in the meantime untouched. A
   waiting patch the agent refuses (an `append:` to an allowlist it does not
   have) fails `genus plugin sync --strict` whichever plugin a sync reaches first.
-* **An upgrade that drops a patch file** retires that file's patch, matched by
-  agent and file name (a ledger from before file names were recorded matches
-  by the recorded patch, then by order). The retirement never takes,
-  replaces or re-adds anything the release still claims on that agent
-  through another patch — a key or nested field it sets, a list item it
-  appends or detaches, a key it deletes. A removal that would delete a whole
-  key the release still uses is narrowed to the retired patch's own fields
-  under it, and one that would replace a list the release still appends to
-  detaches only the items the retired patch added. What cannot be undone
-  without touching a claim stays in place, so the agent never loses an
-  allowlist or gains a tool.
 * **Checking.** `genus plugin sync --check` writes nothing and exits `1`,
   naming the agent and the plugin, when an installed, enabled plugin's patch is
   not in effect, or its list items on a plugin-shipped agent are not in the
-  order the re-render gives, or a patch the installed release dropped is still
-  on its agent — read from the
+  order the re-render gives — read from the
   installed plugins, so one installed but not yet synced counts; `genus plugin
   sync` puts it back. It exits `2` when an installed plugin's manifest cannot be
   read.

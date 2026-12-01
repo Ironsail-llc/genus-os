@@ -1908,8 +1908,7 @@ def apply(
             recorded = _write_file(item, dist, root, before_files.get(item.dest), report)
             if recorded is not None:
                 entry["files"][item.dest] = recorded
-        paired = _paired(assets.patches, before_patches)
-        for patch, previous_patch in paired:
+        for patch, previous_patch in _previous_records(assets.patches, before_patches):
             target = workspace_path(
                 root,
                 f"docs/agents/{patch.agent}.yaml",
@@ -1926,7 +1925,13 @@ def apply(
                 )
             else:
                 kept: list[str] = []
-                section = _with_dropped(patch.install, previous_patch, target, kept)
+                section = _with_dropped(
+                    patch.install,
+                    previous_patch,
+                    target,
+                    kept,
+                    still=_still_appended(assets.patches, patch.agent),
+                )
                 report.warnings.extend(f"patch for {patch.agent!r}: {w}" for w in kept)
                 if _patch_would_change(target, section):
                     if previous_patch is None or previous_patch.get("skipped"):
@@ -1938,7 +1943,6 @@ def apply(
                     report.lines.append(f"patched  docs/agents/{patch.agent}.yaml")
             recorded = {
                 "agent": patch.agent,
-                "file": patch.src,
                 "keys": sorted(patch_keys(patch.install) | patch_keys(patch.remove)),
                 "install": patch.install,
                 "remove": patch.remove,
@@ -1953,20 +1957,13 @@ def apply(
                 recorded["appended"] = patch.install["append"]
             entry["patches"].append(recorded)
 
-        # What an upgrade stopped shipping is retired like a removal would:
-        # every record no declared patch took over, less what the release
-        # still appends to that agent through another patch.
-        kept_records = {id(previous) for _, previous in paired if previous is not None}
+        # What an upgrade stopped shipping is retired like a removal would.
+        patched = {x["agent"] for x in entry["patches"]}
         stale = {
             "agents": sorted(before_agents - set(entry["agents"])),
             "agent_files": before_agent_files,
             "files": {k: v for k, v in before_files.items() if k not in entry["files"]},
-            "patches": [
-                _without_claims(p, assets.patches)
-                for ps in before_patches.values()
-                for p in ps
-                if id(p) not in kept_records
-            ],
+            "patches": [p for a, ps in before_patches.items() if a not in patched for p in ps],
         }
         _undo(stale, dist, root, instance, report, retired)
 
@@ -2123,142 +2120,17 @@ def _rerender_owned(
         _JOURNAL.reset(token)
 
 
-def _without_claims(recorded: dict[str, Any], patches: tuple[Any, ...]) -> dict[str, Any]:
-    """*recorded* (a patch an upgrade dropped), its removal cut down so that
-    retiring it never takes, replaces or re-adds anything the new release
-    still claims on the same agent -- by the same overlap rule plan() uses
-    between plugins. Each part of the removal is checked against every
-    surviving claim (a ``set`` leaf, an appended or detached item, a deleted
-    key):
-
-    * a list item it detaches or appends, and a ``set`` leaf, go when they
-      overlap a claim; nested ``set`` mappings are filtered leaf by leaf;
-    * a whole-key ``delete`` that overlaps a claim is narrowed to this
-      patch's own ``set`` leaves under that key that nothing claims (a list
-      another patch appends to is never deleted);
-    * a ``set`` that would replace a claimed list becomes a detach of the
-      items this patch's own ``set`` added to it, less any that are claimed.
-
-    What cannot be undone without touching a claim is left in place: the
-    agent keeps a little of the retired patch rather than lose the
-    survivor's (or gain tools).
-    """
-    claims: set[str] = set()
-    for patch in patches:
-        if patch.agent == recorded.get("agent"):
-            claims |= patch_keys(patch.install)
-    if not claims:
-        return recorded
-
-    def free(claim: str) -> bool:
-        return not any(_overlaps(claim, c) for c in claims)
-
-    def item_free(key: str, item: Any) -> bool:
-        return free(_claim(key, item) if _identity(key, item) is not None else key)
-
-    def items(section: Any) -> dict[str, list[Any]]:
-        if not isinstance(section, dict):
-            return {}
-        out: dict[str, list[Any]] = {}
-        for key, listed in section.items():
-            kept = [i for i in listed if item_free(key, i)] if isinstance(listed, list) else []
-            if kept:
-                out[key] = kept
-        return out
-
-    raw_install = recorded.get("install")
-    install: dict[str, Any] = raw_install if isinstance(raw_install, dict) else {}
-    raw_set = install.get("set")
-    installed_set: dict[str, Any] = raw_set if isinstance(raw_set, dict) else {}
-    own_leaves = patch_keys({"set": installed_set})
-    extra_detach: dict[str, list[Any]] = {}
-
-    def leaves(mapping: dict[str, Any], prefix: str) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for key, value in mapping.items():
-            dotted = f"{prefix}{key}"
-            if isinstance(value, dict) and value:
-                sub = leaves(value, dotted + ".")
-                if sub:
-                    out[key] = sub
-            elif free(dotted):
-                out[key] = value
-            elif isinstance(value, list):
-                # Restoring a list another patch still edits: take out only
-                # what this patch's own `set` added to it.
-                ours = _at(installed_set, dotted)
-                if isinstance(ours, list):
-                    restored = {_identity(dotted, i) for i in value}
-                    added = [
-                        i
-                        for i in ours
-                        if _identity(dotted, i) is not None
-                        and _identity(dotted, i) not in restored
-                        and item_free(dotted, i)
-                    ]
-                    if added:
-                        extra_detach.setdefault(dotted, []).extend(added)
-        return out
-
-    def narrowed(keys: list[Any]) -> list[str]:
-        out: list[str] = []
-        for key in (str(k) for k in keys):
-            if free(key):
-                candidates = [key]
-            else:
-                candidates = sorted(
-                    leaf
-                    for leaf in own_leaves
-                    if (leaf == key or leaf.startswith(key + ".")) and free(leaf)
-                )
-            out.extend(c for c in candidates if c not in out)
-        return out
-
-    trimmed = copy.deepcopy(recorded)
-    trimmed["appended"] = items(trimmed.get("appended"))
-    raw_remove = trimmed.get("remove")
-    remove: dict[str, Any] = raw_remove if isinstance(raw_remove, dict) else {}
-    trimmed["remove"] = remove
-    had_detach = bool(remove.get("detach"))
-    remove["detach"] = items(remove.get("detach"))
-    remove["append"] = items(remove.get("append"))
-    remove["delete"] = narrowed(remove.get("delete") or [])
-    remove["set"] = leaves(remove.get("set") or {}, "")
-    if extra_detach:
-        # An explicit detach replaces the one derived from `appended`, so
-        # carry that one over before adding to it.
-        merged = remove["detach"] if had_detach else dict(trimmed["appended"])
-        for key, listed in extra_detach.items():
-            ids = {_identity(key, i) for i in merged.get(key, [])}
-            merged[key] = [
-                *merged.get(key, []),
-                *(i for i in listed if _identity(key, i) not in ids),
-            ]
-        remove["detach"] = merged
-    for part in ("detach", "append", "delete", "set"):
-        if not remove[part]:
-            del remove[part]
-    return trimmed
-
-
-def _at(mapping: Any, dotted: str) -> Any:
-    """The value at *dotted* in nested *mapping*, or None."""
-    node = mapping
-    for part in dotted.split("."):
-        if not isinstance(node, dict):
-            return None
-        node = node.get(part)
-    return node
-
-
 def _with_dropped(
     install: dict[str, Any],
     previous: Any,
     target: Path | None = None,
     warnings: list[str] | None = None,
+    still: dict[str, list[Any]] | None = None,
 ) -> dict[str, Any]:
     """*install*, plus a ``detach`` of every item the plugin's last release
     appended (the ledger's ``appended``) that this release no longer does.
+    *still* is what the release appends to the same agent through any of its
+    patches: an item one of them adds is not dropped by another.
 
     A dropped allowlist item whose detach would leave the allowlist at
     *target* empty -- which allows every tool -- is kept instead (fail
@@ -2272,7 +2144,10 @@ def _with_dropped(
     for key, items in appended.items():
         if not isinstance(items, list):
             continue
-        kept = {_identity(key, item) for item in now.get(key) or []} | {None}
+        kept = {
+            _identity(key, item) for item in [*(now.get(key) or []), *(still or {}).get(key, [])]
+        }
+        kept.add(None)
         gone = [item for item in items if _identity(key, item) not in kept]
         if gone:
             dropped[key] = gone
@@ -2310,29 +2185,25 @@ def _records_by_agent(entry: Any) -> dict[str, list[dict[str, Any]]]:
     return grouped
 
 
-def _paired(
+def _previous_records(
     patches: tuple[Any, ...] | list[Any], records: dict[str, list[dict[str, Any]]]
 ) -> list[tuple[Any, dict[str, Any] | None]]:
-    """Each declared patch with its own record from the last apply, so two
-    patches on one agent never read each other's: the record for the same
-    agent and patch file, or -- for a ledger written before the file was
-    recorded -- the unclaimed such record whose recorded ``install`` is the
-    patch's, else the next one in declaration order. A
-    record left unpaired belongs to a patch the release no longer ships."""
-    used: set[int] = set()
+    """Each declared patch with the plugin's last record for its agent."""
     paired: list[tuple[Any, dict[str, Any] | None]] = []
     for patch in patches:
-        mine = [r for r in records.get(patch.agent) or [] if id(r) not in used]
-        match = next((r for r in mine if r.get("file") == patch.src), None)
-        if match is None:
-            legacy = [r for r in mine if "file" not in r]
-            match = next((r for r in legacy if r.get("install") == patch.install), None)
-            if match is None:
-                match = next(iter(legacy), None)
-        if match is not None:
-            used.add(id(match))
-        paired.append((patch, match))
+        mine = records.get(patch.agent)
+        paired.append((patch, mine[-1] if mine else None))
     return paired
+
+
+def _still_appended(patches: tuple[Any, ...] | list[Any], agent_id: str) -> dict[str, list[Any]]:
+    """Every item the release's patches on *agent_id* append, by list key."""
+    out: dict[str, list[Any]] = {}
+    for patch in patches:
+        if patch.agent == agent_id:
+            for key, items in (patch.install.get("append") or {}).items():
+                out.setdefault(key, []).extend(items)
+    return out
 
 
 def _removal(recorded: dict[str, Any]) -> dict[str, Any]:
@@ -2631,9 +2502,7 @@ def missing_patches(
             raise AssetError(f"{name}: its {MANIFEST_NAME} is installed but could not be read.")
         declared = declaration_from_distribution(dist)
         before = _records_by_agent(ledger.get(name))
-        paired = _paired(declared.patches, before)
-        missing.extend(_pending_retirements(root, name, declared.patches, before, paired))
-        for patch, previous in paired:
+        for patch, previous in _previous_records(declared.patches, before):
             try:
                 target = workspace_path(
                     root,
@@ -2643,45 +2512,18 @@ def missing_patches(
                 )
                 if not target.is_file():
                     continue
-                section = _with_dropped(patch.install, previous, target)
+                section = _with_dropped(
+                    patch.install,
+                    previous,
+                    target,
+                    still=_still_appended(declared.patches, patch.agent),
+                )
                 if _patch_would_change(target, section):
                     missing.append(MissingPatch(name, patch.agent))
             except (TemplateSecurityError, AssetError):
                 missing.append(MissingPatch(name, patch.agent))
     missing.extend(_out_of_order(root, instance, ledger, found, eligible))
     return list(dict.fromkeys(missing))
-
-
-def _pending_retirements(
-    root: Path,
-    name: str,
-    patches: tuple[Any, ...],
-    records: dict[str, list[dict[str, Any]]],
-    paired: list[tuple[Any, dict[str, Any] | None]],
-) -> list[MissingPatch]:
-    """Recorded patches the installed release no longer ships whose removal
-    would still change their agent: a sync would retire them."""
-    kept = {id(r) for _, r in paired if r is not None}
-    out: list[MissingPatch] = []
-    for agent_id, recorded_list in records.items():
-        for recorded in recorded_list:
-            if id(recorded) in kept or recorded.get("skipped"):
-                continue
-            try:
-                target = workspace_path(
-                    root,
-                    f"docs/agents/{validate_identifier(agent_id)}.yaml",
-                    allowed_prefix="docs/agents",
-                    label="patched manifest",
-                )
-                if not target.is_file():
-                    continue
-                changes = _patch_would_change(target, _removal(_without_claims(recorded, patches)))
-            except (TemplateSecurityError, AssetError, ValueError):
-                changes = True
-            if changes and MissingPatch(name, agent_id) not in out:
-                out.append(MissingPatch(name, agent_id))
-    return out
 
 
 def _out_of_order(
