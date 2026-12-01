@@ -162,9 +162,21 @@ _UNAMBIGUOUS_WORD = r"(?:SECRET|SECRETS|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CR
 #: is the one that mattered most: a public key is not a secret, and a rule that
 #: ate only its first token left half of it visible — redaction that neither
 #: protects nor informs.
-_KEY_IS_A_NOUN = (
-    r"(?:SORT|PRIMARY|FOREIGN|PARTITION|SHARD|ROW|GROUP|CACHE|IDEMPOTENCY|PUBLIC|COMPOSITE|NATURAL)"
+_KEY_NOUNS = (
+    "SORT",
+    "PRIMARY",
+    "FOREIGN",
+    "PARTITION",
+    "SHARD",
+    "ROW",
+    "GROUP",
+    "CACHE",
+    "IDEMPOTENCY",
+    "PUBLIC",
+    "COMPOSITE",
+    "NATURAL",
 )
+_KEY_IS_A_NOUN = "(?:" + "|".join(_KEY_NOUNS) + ")"
 
 #: Trailing words that turn a credential name into a name ABOUT credentials.
 #: ``ROBOTHOR_KEY_POOL_SIZE`` is a count, not a key; ``*_TOKEN_PATH`` is a
@@ -349,11 +361,12 @@ _CREDENTIAL_SHAPED = re.compile("|".join(_SHAPES), re.IGNORECASE)
 #: inside its quotes, so the document still parses. A third depth is not read.
 _JSON_DEPTH_1 = r'[^"\\\n]|\\[^\n]'
 _JSON_DEPTH_2 = r'[^"\\\n]|\\\\(?:\\["\\]|[^"\\\n])|\\[^"\\\n]'
-_CAMEL_CREDENTIAL_NAME = (
-    rf"(?-i:(?!(?i:{_KEY_IS_A_NOUN})Key\b)[a-z][a-zA-Z0-9]{{0,40}}(?:Token|Key))"
-)
+#: The noun check sits right before ``Key``, as the snake form's does before
+#: ``_KEY``: ``sshPublicKey`` is a public key whatever qualifies it.
+_CAMEL_KEY_IS_NOT_A_NOUN = "".join(rf"(?<!(?i:{noun}))" for noun in _KEY_NOUNS)
+_CAMEL_CREDENTIAL_NAME = rf"(?-i:[a-z][a-zA-Z0-9]{{0,40}}(?:Token|{_CAMEL_KEY_IS_NOT_A_NOUN}Key))"
 #: Names that end like a credential but say where one lives or how much of it
-#: is left: a URL, an ARN, a version, a budget, a page of results.
+#: is left: a URL, an ARN, a version, a budget, a cursor through results.
 _JSON_NAME_IS_ABOUT = "".join(
     rf"(?<!{word})"
     for word in (
@@ -367,6 +380,10 @@ _JSON_NAME_IS_ABOUT = "".join(
         "page[-_]token",
         "synctoken",
         "sync[-_]token",
+        "nexttoken",
+        "next[-_]token",
+        "continuationtoken",
+        "continuation[-_]token",
     )
 )
 _JSON_CREDENTIAL = re.compile(
@@ -402,24 +419,45 @@ _JSON_REFERENCE = re.compile(
 )
 
 
+def _decoded_json_value(value: str, *, depth: int) -> str:
+    """A member's value as the file meant it: ``d\\u00e9mo`` is ``démo``.
+
+    The checks below count characters and character classes, and an escape
+    adds digits and length that the value does not have. Undecodable text is
+    judged as it stands.
+    """
+    try:
+        for _ in range(depth):
+            value = json.loads(f'"{value}"')
+    except ValueError:
+        return value
+    return value
+
+
+def _redact_json_members(text: str, *, result: bool) -> str:
+    return _JSON_CREDENTIAL.sub(lambda m: _redact_json_member(m, result=result), text)
+
+
 def _redact_json_member(match: re.Match[str], *, result: bool) -> str:
     value = match.group("value")
     if match.group("name").lower() not in _OAUTH_FILE_FIELDS:
-        if _JSON_REFERENCE.match(value):
-            # ``"ssh_key": "~/.ssh/id_ed25519"`` points at the credential.
-            return match.group(0)
-        if result and not _value_looks_like_a_credential(
-            value, quoted=True, reference=_JSON_REFERENCE
+        decoded = _decoded_json_value(value, depth=2 if match.group("esc") else 1)
+        # ``"ssh_key": "~/.ssh/id_ed25519"`` points at the credential, and a
+        # tool result is data the agent may write back: the same rule as the
+        # ``NAME=value`` pass over results.
+        if _JSON_REFERENCE.match(decoded) or (
+            result
+            and not _value_looks_like_a_credential(decoded, quoted=True, reference=_JSON_REFERENCE)
         ):
-            # A tool result is data the agent may write back: the same rule
-            # as the ``NAME=value`` pass over results.
-            return match.group(0)
+            # Kept, but the value may itself hold a serialized document whose
+            # members the outer match swallowed: ``"credentials": "{\\"client_secret\\"…"``.
+            return match.group("head") + _redact_json_members(value, result=result)
     return match.group("head") + PLACEHOLDER
 
 
 def _redact_shapes(text: str, *, result: bool = False) -> str:
     """The JSON-member pass, then every credential shape."""
-    members = _JSON_CREDENTIAL.sub(lambda m: _redact_json_member(m, result=result), text)
+    members = _redact_json_members(text, result=result)
     return _CREDENTIAL_SHAPED.sub(PLACEHOLDER, members)
 
 
