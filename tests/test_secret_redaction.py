@@ -836,3 +836,61 @@ class TestSecretNamedJsonMemberEdges:
             "content": json.dumps({"password": self.VALUE}),
         }
         assert self.VALUE not in redact_message(leaked)["content"]
+
+
+class TestSecretNamedJsonMemberRoundThree:
+    """Second review round: qualified nouns before ``Key``, cursor tokens, the
+    decoded value, and an OAuth member nested in a string another key holds."""
+
+    VALUE = "Fake" + "Value0123456789abcdXYZ"
+
+    @pytest.mark.parametrize("redactor", ["redact", "redact_result_text"])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "sshPublicKey",
+            "rsaPublicKey",
+            "tableSortKey",
+            "gsiPartitionKey",
+            "nextToken",
+            "next_token",
+            "continuationToken",
+            "continuation_token",
+        ],
+    )
+    def test_a_qualified_noun_key_or_a_cursor_keeps_its_value(self, redactor, name):
+        import json
+
+        from robothor.secrets import redaction
+
+        text = json.dumps({name: self.VALUE})
+        assert getattr(redaction, redactor)(text) == text
+
+    def test_a_tool_result_judges_the_decoded_value_not_its_escapes(self):
+        """``démonstration`` is one class of letters; ``d\\u00e9monstration`` has digits."""
+        import json
+
+        from robothor.secrets.redaction import redact_message, redact_result_text
+
+        file_text = json.dumps({"password": "démonstration"})
+        assert "\\u00e9" in file_text
+        assert redact_result_text(file_text) == file_text
+
+        nested = json.dumps({"content": file_text, "path": "app.json"})
+        assert redact_result_text(nested) == nested
+        turn = {"role": "tool", "tool_call_id": "call_1", "content": nested}
+        assert redact_message(turn) == turn
+
+    def test_an_oauth_member_inside_a_kept_string_still_goes(self):
+        import json
+
+        from robothor.secrets.redaction import redact_result_text
+
+        secret = "fake" + "lowercaseclientsecretvalue"
+        text = json.dumps({"credentials": json.dumps({"client_secret": secret})})
+
+        cleaned = redact_result_text(text)
+
+        assert secret not in cleaned
+        inner = json.loads(json.loads(cleaned)["credentials"])
+        assert inner == {"client_secret": PLACEHOLDER}
