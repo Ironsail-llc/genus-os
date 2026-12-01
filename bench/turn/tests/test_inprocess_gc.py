@@ -47,6 +47,9 @@ def events(monkeypatch) -> list[str]:
     monkeypatch.setattr(half._LlmCalls, "install", lambda self: None)
     monkeypatch.setattr(half._LlmCalls, "uninstall", lambda self: None)
     monkeypatch.setattr("gc.collect", lambda: seen.append("collect") or 0)
+    # The run freezes the heap after its warm-up turn; a real freeze would
+    # outlive this test and change collection for the rest of the session.
+    monkeypatch.setattr("gc.freeze", lambda: None)
     return seen
 
 
