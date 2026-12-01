@@ -23,6 +23,7 @@ from robothor.engine.mcp_client import (
     McpAuthError,
     McpClientPool,
     McpHttpSession,
+    McpHttpStatusError,
     McpServerConfig,
     register_adapter,
 )
@@ -766,14 +767,137 @@ class TestServerJsonCannotTriggerReplay:
         assert len(calls) == 1
 
 
-class TestReadResourceStatusOnly:
-    async def test_error_carries_no_internal_fields_or_credentials(self, caplog):
+class TestReadResourceFailuresStayVisible:
+    """A failed resource read reaches the agent and workflows as a top-level
+    error, never as a completed step, and carries no credential."""
+
+    @staticmethod
+    def _pool_with(handler: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        import robothor.engine.mcp_client as mcp_client_mod
+
+        config = McpServerConfig(
+            name="platform",
+            url=MCP_URL,
+            protocol="2026-07-28",
+            auth=OAuthClientCredentials(
+                token_url=TOKEN_URL, client_id="client-123", client_secret="the-client-secret"
+            ),
+        )
+        pool = McpClientPool()
+        pool.register(config)
+        pool._sessions["platform"] = McpHttpSession(config, transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(mcp_client_mod, "_pool", pool)
+
+    async def _read(self) -> dict[str, Any]:
+        from robothor.engine.tools.dispatch import ToolContext
+        from robothor.engine.tools.handlers.mcp_client import _mcp_read_resource
+
+        ctx = ToolContext(agent_id="assistant", run_id="run-1", tenant_id="test-tenant")
+        return await _mcp_read_resource({"server_name": "platform", "uri": "res://x"}, ctx)
+
+    @pytest.mark.parametrize("status", [403, 500])
+    async def test_status_failure_is_a_top_level_error(self, status, monkeypatch, caplog):
         def handler(request: httpx.Request) -> httpx.Response:
             if str(request.url) == TOKEN_URL:
                 return httpx.Response(
                     200, json={"access_token": "minted-bearer-value", "expires_in": 3600}
                 )
-            return httpx.Response(500, json={"error": request.headers["Authorization"]})
+            return httpx.Response(status, json={"error": request.headers["Authorization"]})
+
+        self._pool_with(handler, monkeypatch)
+        with caplog.at_level(logging.DEBUG):
+            out = await self._read()
+
+        assert "result" not in out
+        assert f"answered HTTP {status}" in out["error"]
+        for text in (json.dumps(out), caplog.text):
+            assert "minted-bearer-value" not in text
+            assert "the-client-secret" not in text
+
+    async def test_token_failure_is_a_top_level_error(self, monkeypatch, caplog):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(
+                    401, json={"error": "invalid_client", "error_description": "the-client-secret"}
+                )
+            raise AssertionError("MCP endpoint must not be called without a token")
+
+        self._pool_with(handler, monkeypatch)
+        with caplog.at_level(logging.DEBUG):
+            out = await self._read()
+
+        assert "result" not in out
+        assert "invalid_client" in out["error"]
+        assert "the-client-secret" not in json.dumps(out)
+        assert "the-client-secret" not in caplog.text
+
+
+class TestHandshakeAndStatelessEdges:
+    async def test_failed_handshake_drops_the_rejected_session_id(self):
+        # The server grants s1, then restarts before notifications/initialized.
+        inits: list[str | None] = []
+        restarted = False
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal restarted
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+            method = json.loads(request.content).get("method")
+            sid = request.headers.get("Mcp-Session-Id")
+            if method == "initialize":
+                inits.append(sid)
+                if sid is not None:
+                    return httpx.Response(404, json={"error": "Session not found"})
+                return _ok(request, {}, **{"Mcp-Session-Id": f"s{len(inits)}"})
+            if method == "notifications/initialized":
+                if not restarted:
+                    restarted = True
+                    return httpx.Response(404, json={"error": "Session not found"})
+                return httpx.Response(202)
+            return _ok(request, {"content": [{"type": "text", "text": json.dumps({"ok": 1})}]})
+
+        session = _legacy_oauth_session(handler)
+        first = await session.call_tool("a", {})
+        assert "answered HTTP 404" in first["error"]
+
+        assert await session.call_tool("a", {}) == {"ok": 1}
+        assert inits == [None, None]
+
+    async def test_stateless_404_with_a_static_session_header_is_an_error(self):
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+            calls += 1
+            return httpx.Response(404, json={"error": "gone"})
+
+        config = McpServerConfig(
+            name="platform",
+            url=MCP_URL,
+            headers={"Mcp-Session-Id": "static"},
+            protocol="2026-07-28",
+            auth=OAuthClientCredentials(
+                token_url=TOKEN_URL, client_id="client-123", client_secret="the-secret"
+            ),
+        )
+        session = McpHttpSession(config, transport=httpx.MockTransport(handler))
+
+        assert await session.call_tool("a", {}) == {
+            "error": "MCP server 'platform' answered HTTP 404"
+        }
+        assert calls == 1
+
+    async def test_server_error_during_discovery_is_not_cached(self):
+        failing = True
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+            if failing:
+                return httpx.Response(500, json={"error": "boom"})
+            return _ok(request, {"tools": [{"name": "search_actions"}]})
 
         config = McpServerConfig(
             name="platform",
@@ -783,11 +907,16 @@ class TestReadResourceStatusOnly:
                 token_url=TOKEN_URL, client_id="client-123", client_secret="the-secret"
             ),
         )
-        session = McpHttpSession(config, transport=httpx.MockTransport(handler))
-        with caplog.at_level(logging.DEBUG):
-            result = await session.read_resource("res://x")
-        assert result == {"error": "MCP server 'platform' answered HTTP 500"}
-        assert "minted-bearer-value" not in caplog.text
+        pool = McpClientPool()
+        pool.register(config)
+        pool._sessions["platform"] = McpHttpSession(config, transport=httpx.MockTransport(handler))
+
+        with pytest.raises(McpHttpStatusError):
+            await pool.list_tools_cached("platform")
+
+        failing = False
+        tools = await pool.list_tools_cached("platform")
+        assert [t["name"] for t in tools] == ["search_actions"]
 
 
 class TestRedirectsAreStatusOnly:
