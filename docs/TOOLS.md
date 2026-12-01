@@ -1397,8 +1397,13 @@ workspace, or where an earlier `cd`/`pushd` (or `-C` on `git`, `make` or `tar`)
 to a literal path moves it, behind a group, keyword or wrapper too
 (`{ cd ~; …; }`, `if cd ~; then`, `builtin cd ~`); a relative glob or brace
 word expands there too. An unquoted `cd`, `pushd` or `popd` anywhere else in a
-command (`xargs cd`), an `eval`, or `env --chdir`/`env -C` makes the directory
-unknown for the rest of the command.
+command (`xargs cd`) or an `eval` makes the directory unknown for the rest of
+the command. `env --chdir`/`env -C` moves only the command it wraps, and only
+when that `env` is the wrapper ahead of the command word, with its options
+read the way `env` reads them (a value-taking option consumes its value, the
+last `-C` wins, nested `env`s resolve in turn); an `env` that is just an
+argument of another command moves nothing, and an option `env` does not have
+leaves that command's directory unknown.
 After a `cd` to a directory the text does not spell, a printing command's
 relative glob that could match a secret's name (`*.key`, `id_*`, `*`) is
 refused; one that could not (`*.txt`) runs. The printing gate lets a bare `*.key`-shaped word

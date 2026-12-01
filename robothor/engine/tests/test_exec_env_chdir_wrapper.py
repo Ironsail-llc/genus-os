@@ -131,9 +131,7 @@ def test_a_wrapping_env_moves_the_lookup_to_its_directory(home: Path, command: s
         "cat notes.txt env -C {elsewhere}",
     ],
 )
-def test_a_key_word_absent_where_env_runs_the_command_is_allowed(
-    home: Path, command: str
-) -> None:
+def test_a_key_word_absent_where_env_runs_the_command_is_allowed(home: Path, command: str) -> None:
     _write(home / "ws" / "notes.txt", "plain notes")
     _allowed(home, command.format(elsewhere=home.parent / "elsewhere"))
 

@@ -615,9 +615,79 @@ _SHELL_KEYWORDS = frozenset(
 )
 
 
-def _command_word(tokens: list[str]) -> tuple[str | None, list[str]]:
-    """The verb of a segment and its arguments, skipping shell keywords,
-    wrappers and VAR=val."""
+#: ``env``'s short options: those that take a value (``-u NAME``, ``-C DIR``,
+#: ``-a ARG``, ``-S STRING``, attached or as the next word) and those that do not.
+_ENV_SHORT_WITH_VALUE = frozenset("aCSu")
+_ENV_SHORT_FLAGS = frozenset("iv0")
+#: ``env``'s long options and whether each takes a value. getopt also accepts any
+#: unambiguous prefix: ``--ch`` is ``--chdir``, ``--un`` is ``--unset``.
+_ENV_LONG_OPTIONS: dict[str, bool] = {
+    "argv0": True,
+    "chdir": True,
+    "split-string": True,
+    "unset": True,
+    "ignore-environment": False,
+    "null": False,
+    "debug": False,
+    "block-signal": False,
+    "default-signal": False,
+    "ignore-signal": False,
+    "list-signal-handling": False,
+    "help": False,
+    "version": False,
+}
+
+
+def _env_options(tokens: list[str], i: int) -> tuple[int, str | None, bool]:
+    """Read the options of an ``env`` whose first option is ``tokens[i]``.
+
+    Returns ``(index after the options, the -C/--chdir value, understood)``.
+    Values are consumed the way ``env`` consumes them, so ``-u -C`` unsets a
+    variable named ``-C`` and a later ``-C`` replaces an earlier one.
+    *understood* is False when an option is not one ``env`` has.
+    """
+    chdir: str | None = None
+    understood = True
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-", "--") or ("=" in tok and not tok.startswith("-")):
+            i += 1  # `-` is -i; VAR=val
+            continue
+        if not tok.startswith("-"):
+            break
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+        if tok.startswith("--"):
+            name, eq, value = tok[2:].partition("=")
+            matches = [name] if name in _ENV_LONG_OPTIONS else []
+            matches = matches or [o for o in _ENV_LONG_OPTIONS if o.startswith(name)]
+            if len(matches) != 1:
+                understood = False
+            elif _ENV_LONG_OPTIONS[matches[0]]:
+                if not eq:
+                    value, i = nxt, i + 1
+                if matches[0] == "chdir":
+                    chdir = value
+            i += 1
+            continue
+        for j, ch in enumerate(tok[1:], start=1):
+            if ch in _ENV_SHORT_WITH_VALUE:
+                value = tok[j + 1 :]
+                if not value:
+                    value, i = nxt, i + 1
+                if ch == "C":
+                    chdir = value
+                break
+            if ch not in _ENV_SHORT_FLAGS:
+                understood = False
+        i += 1
+    return i, chdir, understood
+
+
+def _command_prefix(tokens: list[str]) -> tuple[int, list[tuple[str | None, bool]]]:
+    """Where a segment's command word sits, past shell keywords, wrappers and
+    VAR=val, and each ``env`` wrapper walked through on the way: its
+    ``(-C/--chdir value, understood)`` from :func:`_env_options`."""
+    envs: list[tuple[str | None, bool]] = []
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -634,15 +704,21 @@ def _command_word(tokens: list[str]) -> tuple[str | None, list[str]]:
             continue
         if tok == "env":
             # `env FOO=1 cmd` and `env -u X cmd` wrap a command; bare `env` prints.
-            i += 1
-            while i < len(tokens) and (tokens[i].startswith("-") or "=" in tokens[i]):
-                if tokens[i] in ("-u", "--unset", "-C", "--chdir") and i + 1 < len(tokens):
-                    i += 1  # the option's own value is not the command word
-                i += 1
-            if i >= len(tokens):
-                return "env", []
+            i, chdir, understood = _env_options(tokens, i + 1)
+            envs.append((chdir, understood))
             continue
-        return tok.rsplit("/", 1)[-1], tokens[i + 1 :]
+        break
+    return i, envs
+
+
+def _command_word(tokens: list[str]) -> tuple[str | None, list[str]]:
+    """The verb of a segment and its arguments, skipping shell keywords,
+    wrappers and VAR=val."""
+    i, envs = _command_prefix(tokens)
+    if i < len(tokens):
+        return tokens[i].rsplit("/", 1)[-1], tokens[i + 1 :]
+    if envs:
+        return "env", []
     return None, []
 
 
@@ -762,26 +838,19 @@ def _unquoted_words(command: str) -> set[str]:
 
 
 def _env_chdir_dir(tokens: list[str], base: str | None) -> tuple[bool, str | None]:
-    """``(found, directory)`` for an ``env -C dir`` / ``env --chdir dir`` (the
-    space-separated and ``=`` forms both), resolved against *base*. ``env``
-    wraps one command, so this moves only its own segment."""
-    for i, tok in enumerate(tokens):
-        if tok != "env":
-            continue
-        opts = tokens[i + 1 :]
-        for j, opt in enumerate(opts):
-            if not (opt.startswith("-") or "=" in opt):
-                break
-            value: str | None = None
-            if opt in ("-C", "--chdir"):
-                value = opts[j + 1] if j + 1 < len(opts) else ""
-            elif opt.startswith("--chdir="):
-                value = opt.split("=", 1)[1]
-            elif opt.startswith("-C") and len(opt) > 2:
-                value = opt[2:]
-            if value is not None:
-                return True, _dir_target(value, base)
-    return False, None
+    """``(found, directory)`` for an ``env -C dir`` / ``env --chdir dir`` (every
+    spelling ``env`` accepts), resolved against *base*. Only an ``env`` that
+    wraps the segment's command counts -- one that is an argument of the
+    command moves nothing. Nested wrappers resolve in turn; an option ``env``
+    does not have leaves the directory unknown. ``env`` wraps one command, so
+    this moves only its own segment."""
+    found, here = False, base
+    for chdir, understood in _command_prefix(tokens)[1]:
+        if not understood:
+            return True, None
+        if chdir is not None:
+            found, here = True, _dir_target(chdir, here)
+    return found, here
 
 
 def _cdpath_applies(target: str) -> bool:
