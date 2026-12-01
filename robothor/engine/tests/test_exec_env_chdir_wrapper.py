@@ -252,6 +252,9 @@ def test_a_path_spelled_printer_is_still_refused(project: Path) -> None:
         "env -iS 'echo hi'",
         "/usr/bin/env -S 'cat server.key'",
         "sudo env -S 'cat server.key'",
+        "env -S cat secrets.json",
+        "env -Scat secrets.json",
+        "env --split-string=cat secrets.json",
     ],
 )
 def test_env_split_string_is_refused_because_its_command_is_not_read(
@@ -261,3 +264,114 @@ def test_env_split_string_is_refused_because_its_command_is_not_read(
     reason = exec_reads_secret(command, cwd=str(project))
     assert reason is not None, command
     assert "env -S" in reason, reason
+
+
+# ── an outer wrapper's own options are read too ───────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "nice -n 5 cat server.key",
+        "/usr/bin/nice -n 5 cat server.key",
+        "nice --adjustment=5 cat server.key",
+        "sudo -u root cat server.key",
+        "sudo -u root -g wheel cat server.key",
+        "timeout -s KILL 5 cat server.key",
+        "timeout --signal=KILL 5 cat server.key",
+        "timeout --sig KILL -k 1 5 cat server.key",
+        "time -p cat server.key",
+        "time -o out.txt cat server.key",
+        "exec -a name cat server.key",
+        "command -p cat server.key",
+    ],
+)
+def test_an_option_bearing_wrapper_still_checks_the_command(project: Path, command: str) -> None:
+    _write(project / "server.key")
+    _refused_in(project, command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "nice -n 5 env -C sub cat server.key",
+        "sudo -u root env --chdir=sub cat server.key",
+        "sudo -D sub cat server.key",
+        "sudo --chdir=sub cat server.key",
+    ],
+)
+def test_a_directory_change_behind_an_option_bearing_wrapper_is_followed(
+    project: Path, command: str
+) -> None:
+    _write(project / "sub" / "server.key")
+    _refused_in(project, command)
+
+
+def test_a_wrapped_symlink_behind_an_option_bearing_wrapper_is_resolved(
+    home: Path, project: Path
+) -> None:
+    target = _write(home / ".aws" / "credentials")
+    (project / "sub").mkdir()
+    (project / "sub" / "notes").symlink_to(target)
+    _refused_in(project, "nice -n 5 env -C sub cat notes")
+
+
+# ── env stops reading options at `--` and at its first assignment ─────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -- --ch=build cat server.key",
+        "env -- --chdir=build cat server.key",
+        "env FOO=1 --chdir=build cat server.key",
+        "env -i FOO=1 --ch=build cat server.key",
+    ],
+)
+def test_an_option_shaped_assignment_does_not_move_the_command(project: Path, command: str) -> None:
+    _write(project / "server.key")
+    (project / "build").mkdir()
+    _refused_in(project, command)
+
+
+# ── a program's own -C applies inside the env directory ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -iC. tar -C sub -cf /dev/null notes",
+        "env -C . git -C sub show notes",
+        "env -C sub tar -C inner -cf /dev/null notes",
+    ],
+)
+def test_a_wrapped_programs_directory_option_is_applied_after_env(
+    home: Path, project: Path, command: str
+) -> None:
+    target = _write(home / ".aws" / "credentials")
+    for directory in (project / "sub", project / "sub" / "inner"):
+        directory.mkdir(parents=True, exist_ok=True)
+    (project / "sub" / "notes").symlink_to(target)
+    (project / "sub" / "inner" / "notes").symlink_to(target)
+    _refused_in(project, command)
+
+
+# ── env -C changes directory physically: `..` after a symlink ───────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -C lnk/.. cat server.key",
+        "env -C {elsewhere} env -C {project}/lnk/.. cat server.key",
+    ],
+)
+def test_a_dot_dot_after_a_symlink_is_resolved_the_way_chdir_does(
+    home: Path, project: Path, command: str
+) -> None:
+    other = home.parent / "other"
+    (other / "inner").mkdir(parents=True)
+    _write(other / "server.key")
+    (project / "lnk").symlink_to(other / "inner")
+    elsewhere = home.parent / "elsewhere"
+    _refused_in(project, command.format(elsewhere=elsewhere, project=project))
