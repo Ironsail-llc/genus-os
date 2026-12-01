@@ -1429,8 +1429,16 @@ async def _get_contact_360(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
     if not person_id and company_id:
         # A company's view: parent, chain, children, people by role, outside ids.
         from robothor.crm.dal import get_company_view
+        from robothor.engine.feature_flags import data_scoping_mode
+        from robothor.identity.scope import scope_for_query
 
-        view = await asyncio.to_thread(get_company_view, company_id, tenant_id=ctx.tenant_id)
+        scope = scope_for_query(data_scoping_mode(), ctx.identity)
+        # A restricted caller's own rows are asked for directly: at a company
+        # with more people than one page holds, they could sort past it.
+        narrow = {"person_id": scope.person_id} if scope is not None else {}
+        view = await asyncio.to_thread(
+            get_company_view, company_id, tenant_id=ctx.tenant_id, **narrow
+        )
         if view is None:
             return {"error": f"company not found: {company_id}"}
         # The company is unscoped; the people attached to it are not.
@@ -1438,10 +1446,7 @@ async def _get_contact_360(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
         view["affiliations"] = _scope_people_rows(
             rows, ctx, tool_name="get_contact_360", id_key="personId"
         )
-        from robothor.engine.feature_flags import data_scoping_mode
-        from robothor.identity.scope import scope_for_query
-
-        if scope_for_query(data_scoping_mode(), ctx.identity) is not None:
+        if scope is not None:
             # Scoped: the total counts only the rows this caller may see.
             view["affiliationsTotal"] = len(view["affiliations"])
         return view

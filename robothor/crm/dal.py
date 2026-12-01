@@ -482,6 +482,7 @@ def merge_companies(
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
+            _lock_hierarchy(cur, tenant_id)
             cur.execute(
                 "SELECT * FROM crm_companies WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
                 (keeper_id, tenant_id),
@@ -917,16 +918,27 @@ def update_company(company_id: str, tenant_id: str = DEFAULT_TENANT, **fields: A
 
 
 def delete_company(company_id: str, tenant_id: str = DEFAULT_TENANT) -> bool:
-    """Soft-delete a company."""
+    """Soft-delete a company.
+
+    Its children move to the top level, as a hard delete does (``ON DELETE SET
+    NULL``), so no live company points at a deleted parent.
+    """
     with get_connection() as conn:
         cur = conn.cursor()
         try:
+            _lock_hierarchy(cur, tenant_id)
             cur.execute(
                 "UPDATE crm_companies SET deleted_at = NOW(), updated_at = NOW() "
                 "WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
                 (company_id, tenant_id),
             )
             ok: bool = cur.rowcount > 0
+            if ok:
+                cur.execute(
+                    "UPDATE crm_companies SET parent_company_id = NULL, updated_at = NOW() "
+                    "WHERE parent_company_id = %s AND tenant_id = %s",
+                    (company_id, tenant_id),
+                )
             conn.commit()
             if ok:
                 _safe_audit("delete", "company", company_id)
@@ -1057,6 +1069,20 @@ def _as_value_error(exc: Exception) -> ValueError:
     return ValueError(message)
 
 
+def _lock_hierarchy(cur: Any, tenant_id: str) -> None:
+    """Take the tenant's company-hierarchy lock for this transaction.
+
+    The parent guard trigger takes the same lock, but only once its UPDATE
+    has locked the row. Every write that changes the hierarchy calls this
+    first, before locking any company row, so all of them take the two locks
+    in one order and cannot deadlock against each other.
+    """
+    cur.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        (f"crm_company_hierarchy:{tenant_id or ''}",),
+    )
+
+
 def _ancestor_ids(cur: Any, company_id: str) -> list[str]:
     """Ids above ``company_id``, nearest first (deleted ones included)."""
     cur.execute(
@@ -1101,6 +1127,7 @@ def upsert_company_by_identifier(
         # Checks first, outside the write: a refusal leaves nothing to roll back.
         if parent_company_id is not None:
             _require_row(cur, "crm_companies", parent_company_id, tenant_id, "parent company")
+            _lock_hierarchy(cur, tenant_id)
         try:
             company_id: str | None = None
             for _attempt in range(3):
@@ -1405,6 +1432,7 @@ def set_company_parent(
     """
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
+        _lock_hierarchy(cur, tenant_id)
         if parent_company_id is not None:
             _require_row(cur, "crm_companies", parent_company_id, tenant_id, "parent company")
             if str(parent_company_id) == str(company_id) or str(company_id) in _ancestor_ids(
@@ -1454,7 +1482,8 @@ def list_company_children(
 def get_company_parent_chain(
     company_id: str, *, tenant_id: str = DEFAULT_TENANT
 ) -> list[dict[str, Any]]:
-    """The live companies above ``company_id``, nearest first."""
+    """The live companies above ``company_id``, nearest first. The chain stops at
+    a deleted company rather than skipping it, so it never misses a level."""
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
@@ -1465,10 +1494,10 @@ def get_company_parent_chain(
                 UNION ALL
                 SELECT c.id, c.parent_company_id, up.depth + 1
                 FROM crm_companies c JOIN up ON c.id = up.parent
-                WHERE c.tenant_id = %s AND up.depth < %s
+                WHERE c.tenant_id = %s AND c.deleted_at IS NULL AND up.depth < %s
             )
             SELECT c.* FROM up JOIN crm_companies c ON c.id = up.id
-            WHERE up.depth > 0 AND c.deleted_at IS NULL
+            WHERE up.depth > 0
             ORDER BY up.depth
             """,
             (company_id, tenant_id, tenant_id, _MAX_HIERARCHY_DEPTH),
@@ -1739,9 +1768,12 @@ def list_affiliations_page(
     }
 
 
-def get_company_view(company_id: str, *, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any] | None:
+def get_company_view(
+    company_id: str, *, tenant_id: str = DEFAULT_TENANT, person_id: str | None = None
+) -> dict[str, Any] | None:
     """A company with its parent, parent chain, children, people by role (first 500,
-    with ``affiliationsTotal``) and outside ids."""
+    with ``affiliationsTotal``) and outside ids. ``person_id`` narrows the people
+    and their total to that one person's rows."""
     company = get_company(company_id, tenant_id)
     if company is None:
         return None
@@ -1751,9 +1783,13 @@ def get_company_view(company_id: str, *, tenant_id: str = DEFAULT_TENANT) -> dic
         "parent": chain[0] if chain else None,
         "parentChain": chain,
         "children": list_company_children(company_id, tenant_id=tenant_id),
-        "affiliations": list_affiliations(company_id=company_id, tenant_id=tenant_id),
+        "affiliations": list_affiliations(
+            company_id=company_id, person_id=person_id, tenant_id=tenant_id
+        ),
         # The list above stops at 500; the total says whether it was cut.
-        "affiliationsTotal": count_affiliations(company_id=company_id, tenant_id=tenant_id),
+        "affiliationsTotal": count_affiliations(
+            company_id=company_id, person_id=person_id, tenant_id=tenant_id
+        ),
         "identifiers": list_company_identifiers(company_id, tenant_id=tenant_id),
     }
 
