@@ -131,7 +131,9 @@ _STORE_WORD = re.compile(
 
 #: An e-mail address is a person to ask, never their credential.
 _EMAIL_SHAPE = r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$"
-_EMAIL = re.compile(_EMAIL_SHAPE)
+#: A plain address and nothing else: no ``:``, ``/`` or ``?`` that would make
+#: it a ``user:password@host`` login or a URL with an address in its query.
+_EMAIL = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$")
 
 #: A URL, a host path, a filesystem path or an e-mail address: never stored
 #: from a chat hand-over.
