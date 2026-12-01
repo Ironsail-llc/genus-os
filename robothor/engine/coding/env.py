@@ -56,15 +56,19 @@ from robothor.secrets import resolve_secret
 
 __all__ = [
     "AUTH_MODE_ENV",
+    "CODEX_HOME_ENV",
     "host_login_present",
+    "codex_login_present",
     "uses_host_login",
     "TOKEN_ENV",
     "auth_mode",
     "build_claude_env",
+    "build_codex_env",
     "build_git_env",
     "build_verify_env",
     "job_config_dir",
     "job_homes_root",
+    "resolve_codex_home",
     "resolve_oauth_token",
 ]
 
@@ -73,6 +77,9 @@ TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 
 #: ``auto`` (default), ``token`` or ``host``. See the module docstring.
 AUTH_MODE_ENV = "ROBOTHOR_CLAUDE_CODE_AUTH"
+
+#: Directory holding Codex CLI subscription auth (``auth.json``).
+CODEX_HOME_ENV = "ROBOTHOR_CODEX_HOME"
 
 #: Names a child needs to be a working process. Values still go through the
 #: credential-value gate.
@@ -161,6 +168,32 @@ def host_login_present(source: dict[str, str] | None = None) -> bool:
     return (Path(config) / ".credentials.json").is_file()
 
 
+def resolve_codex_home(source: dict[str, str] | None = None) -> Path:
+    """Directory holding Codex CLI subscription auth (``auth.json``).
+
+    Precedence: ``ROBOTHOR_CODEX_HOME`` (setting/env), ``CODEX_HOME`` in
+    ``source``, then ``<HOME>/.codex``.
+    """
+    src = dict(os.environ) if source is None else source
+    configured = (src.get(CODEX_HOME_ENV) or "").strip()
+    if not configured and source is None:
+        from robothor.settings import get_settings
+
+        configured = str(get_settings().paths.codex_home or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    env_home = (src.get("CODEX_HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    home = (src.get("HOME") or "").strip() or str(Path.home())
+    return Path(home).expanduser() / ".codex"
+
+
+def codex_login_present(source: dict[str, str] | None = None) -> bool:
+    """Whether a ChatGPT/Codex subscription login file (``auth.json``) exists."""
+    return (resolve_codex_home(source) / "auth.json").is_file()
+
+
 def _essentials(source: dict[str, str]) -> dict[str, str]:
     kept: dict[str, str] = {}
     for name, value in source.items():
@@ -224,6 +257,40 @@ def build_claude_env(
     env = _base_env(job_id, source, git_identity, host_login)
     if not host_login and oauth_token:
         env[TOKEN_ENV] = oauth_token
+    if github_token:
+        env["GH_TOKEN"] = github_token
+    return env
+
+
+def build_codex_env(
+    *,
+    job_id: str,
+    base: dict[str, str] | None = None,
+    github_token: str | None = None,
+    git_identity: tuple[str, str] | None = None,
+) -> dict[str, str]:
+    """The complete environment for one job's ``codex exec`` subprocess.
+
+    Built from the same minimal allowlist as :func:`build_claude_env`: no
+    ``OPENAI_API_KEY`` or other provider/platform secrets ever reach the child,
+    so Codex stays strictly on ChatGPT subscription auth in ``CODEX_HOME``.
+    """
+    source = dict(os.environ) if base is None else dict(base)
+    env = _essentials(source)
+    home = _private_home(job_id, source)
+    env["HOME"] = str(home)
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    # Resolve CODEX_HOME against the real environment (ROBOTHOR_CODEX_HOME >
+    # CODEX_HOME > ~/.codex) so auth.json persists on the cell/host directory
+    # while HOME stays per-job.
+    codex_home = resolve_codex_home(None if base is None else {**os.environ, **source})
+    env["CODEX_HOME"] = str(codex_home)
+    name, email = git_identity or (_GENERIC_GIT_NAME, _GENERIC_GIT_EMAIL)
+    env["GIT_AUTHOR_NAME"] = env["GIT_COMMITTER_NAME"] = name
+    env["GIT_AUTHOR_EMAIL"] = env["GIT_COMMITTER_EMAIL"] = email
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_EDITOR"] = "true"
+    env["GIT_PAGER"] = "cat"
     if github_token:
         env["GH_TOKEN"] = github_token
     return env

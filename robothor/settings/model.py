@@ -3507,10 +3507,19 @@ class AutonomySettings(SettingsGroup):
 
 
 class CodingSettings(SettingsGroup):
-    """The Claude Code driver: the claude_code_* tools (robothor/engine/coding/)."""
+    """The coding-job driver: Claude Code or Codex CLI (robothor/engine/coding/)."""
 
     restart_units: ClassVar[tuple[str, ...]] = ("robothor-engine",)
 
+    backend: str = declare(
+        "claude_code",
+        "ROBOTHOR_CODING_BACKEND",
+        "CLI backend for delegated coding and review jobs: `claude_code` (default) or "
+        "`codex` (the Codex CLI with ChatGPT subscription auth). A model prefixed with "
+        "`codex/` selects `codex` regardless of this setting.",
+        restart_required=False,
+        since="unreleased",
+    )
     claude_bin: str = declare(
         "",
         "ROBOTHOR_CLAUDE_BIN",
@@ -3874,10 +3883,10 @@ class PrReviewSettings(SettingsGroup):
     review_model: str = declare(
         "opus",
         "ROBOTHOR_PR_REVIEW_MODEL",
-        "Claude Code model alias for review jobs. The default `opus` is the CLI's alias, "
-        "which each Claude Code update points at the newest Opus; never pin a dated model "
-        "id here. Empty uses ROBOTHOR_CLAUDE_CODE_MODEL. The model actually used is named "
-        "in each review's footer.",
+        "Model for review jobs. Under the default `claude_code` backend this is a Claude "
+        "Code alias (default `opus`); under `ROBOTHOR_CODING_BACKEND=codex` (or with a "
+        "`codex/` prefix) it is a Codex CLI model id. Empty uses the backend's default. "
+        "The model actually used is named in each review's footer.",
         restart_required=False,
         since="unreleased",
     )

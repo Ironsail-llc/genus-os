@@ -78,6 +78,7 @@ _HOME_SECRETS: tuple[str, ...] = (
     ".config",
     ".claude",
     ".claude.json",
+    ".codex",
     ".robothor",
     ".local/share/keyrings",
 )
@@ -108,10 +109,11 @@ _CREDENTIAL_FILE_SETTINGS: tuple[tuple[str, str], ...] = (
     ("ops", "instance_env"),
 )
 
-#: Settings naming a credential DIRECTORY (the Workspace CLI's token cache).
-#: The Workspace credential file's own directory is denied with it.
+#: Settings naming a credential DIRECTORY (the Workspace CLI's token cache and
+#: Codex CLI subscription auth home).
 _CREDENTIAL_DIR_SETTINGS: tuple[tuple[str, str], ...] = (
     ("channels", "google_workspace_config_dir"),
+    ("paths", "codex_home"),
 )
 
 #: Read-only git commands, in Claude Code's permission-rule syntax. No
@@ -270,6 +272,24 @@ def _git_write_paths(paths: JobPaths) -> tuple[list[str], list[str]]:
         allow.append(str(paths.git_admin_dir))
     deny = [str(common / "hooks"), str(common / "config")]
     return allow, deny
+
+
+def codex_filesystem_rules(mode: str, paths: JobPaths) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """``(denied_read_paths, writable_paths)`` for Codex's ``permissions`` profile.
+
+    Reuses the exact same secret-path deny list and git-commit write allowlist
+    as :func:`build_sandbox_settings` so Codex jobs carry the same OS-level
+    filesystem boundary as Claude Code jobs.
+    """
+    if mode not in MODES:
+        raise ValueError(f"unknown mode {mode!r}")
+    deny_read = tuple(_job_secret_paths(paths))
+    if mode == "code":
+        git_allow, _ = _git_write_paths(paths)
+        writable = tuple(dict.fromkeys([str(paths.worktree), *git_allow]))
+    else:
+        writable = ()
+    return deny_read, writable
 
 
 def build_sandbox_settings(
@@ -464,5 +484,17 @@ def unwritable_login_paths(home: Path | None = None) -> list[str]:
     return [
         str(path)
         for path in (base / ".claude", base / ".claude.json")
+        if path.exists() and not os.access(path, os.W_OK)
+    ]
+
+
+def unwritable_codex_home_paths(codex_home: Path | None = None) -> list[str]:
+    """Codex auth paths this process cannot write (Codex refreshes ``auth.json``)."""
+    from robothor.engine.coding.env import resolve_codex_home
+
+    base = codex_home if codex_home is not None else resolve_codex_home()
+    return [
+        str(path)
+        for path in (base, base / "auth.json")
         if path.exists() and not os.access(path, os.W_OK)
     ]
