@@ -94,10 +94,12 @@ async def _run(
     db_url: str,
     settle_ms: int,
     log: Callable[[str], None],
+    warmup: int = 1,
 ) -> dict[str, Any]:
     from robothor.engine.config import EngineConfig
     from robothor.engine.models import TriggerType
     from robothor.engine.runner import AgentRunner
+    from robothor.engine.startup import freeze_startup_gc
     from robothor.engine.task_registry import get_task_registry
     from robothor.engine.tools import set_runner
     from robothor.flags.store import invalidate as invalidate_flags
@@ -190,6 +192,11 @@ async def _run(
                 f"inprocess turn {i + 1}/{runs}: done {turn['done_ms']:.0f} ms, "
                 f"setup {turn['setup_ms']} ms, status {status}"
             )
+            if warmup > 0 and i == warmup - 1:
+                # Match the daemon's post-startup GC posture (collect + freeze)
+                # after warmup so measured turns run against the same GC setup
+                # as production without leftover Turn-1 import counters.
+                freeze_startup_gc()
     finally:
         llm.uninstall()
         runner_logger.removeHandler(setup)
@@ -206,6 +213,7 @@ def run_inprocess(
     db_url: str,
     settle_ms: int,
     log: Callable[[str], None] = print,
+    warmup: int = 1,
 ) -> dict[str, Any]:
     return asyncio.run(
         _run(
@@ -216,5 +224,6 @@ def run_inprocess(
             db_url=db_url,
             settle_ms=settle_ms,
             log=log,
+            warmup=warmup,
         )
     )
