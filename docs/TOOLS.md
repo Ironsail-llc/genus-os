@@ -335,6 +335,13 @@ reads the branch back from every push URL of `origin` (`git remote get-url
 | The branch is at another commit | `pushed: false, verified: false`, with `local_head` and `remote_head`: the push did not land, or the branch moved since |
 | A readback fails or times out | `pushed: false, verified: false, outcome_unknown: true`: the write is held uncertain, like any write whose outcome is unknown |
 
+A detached `HEAD` is refused before anything is sent. The readbacks share one
+20s budget, and their errors never carry a URL's credentials. An uncertain
+`git_push` is held like any other: until an operator resolves it (or 24 hours
+pass), later `git_push` calls from the same principal and other writes in the
+same request are refused, so settle it with `genus effects resolve` once you
+have checked the remote.
+
 A `git_push` result is never replayed: every call in a request pushes and
 checks again, because each one pushes whatever `HEAD` is at that moment. The
 push gets what the tool's deadline leaves after its other steps (at most 70s;
