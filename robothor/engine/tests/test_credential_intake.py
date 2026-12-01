@@ -825,7 +825,7 @@ SLASH_LED_SECRET = "/q7Wm2Xc9Lp4Rt8Zk1Nv5Hd3Jb6Fg0Ys+Ue"
 #: An address in the query string does not make the webhook URL an address.
 WEBHOOK_URL_WITH_ADDRESS = f"{WEBHOOK_URL}?to=ops@example.com"
 #: ``user:password@host`` with no scheme: a credential, not an address.
-SCHEMELESS_USERINFO = "admin:Q7wm2Xc9Lp4R@db.example.com"
+SCHEMELESS_USERINFO = "admin:Q7wm2Xc9Lp4R@example.com"
 
 
 @pytest.mark.asyncio
