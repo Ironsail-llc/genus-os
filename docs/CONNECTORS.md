@@ -255,8 +255,9 @@ How it behaves:
   which may echo the token. A 404 to a request that carried an
   `Mcp-Session-Id` the engine was granted still counts as an expired session:
   the engine opens a new one and retries the call once (a handshake that fails
-  drops the session id it was given). No other status is retried, and a
-  stateless adapter never retries. A refusal from the token endpoint
+  drops the session id it was given; handshakes run one at a time, and a call
+  whose session another call already renewed retries on the renewal). No
+  other status is retried, and a stateless adapter never retries. A refusal from the token endpoint
   carries the HTTP status and the OAuth `error` code only when it is one RFC
   6749 defines (`invalid_client`, `invalid_scope` and the like), never
   `error_description`, since servers echo the rejected credential there.

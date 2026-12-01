@@ -288,9 +288,13 @@ class McpHttpStatusError(RuntimeError):
     said, so no response body can make a tool call run again.
     """
 
-    def __init__(self, message: str, *, session_expired: bool = False) -> None:
+    def __init__(
+        self, message: str, *, session_expired: bool = False, session_id: str | None = None
+    ) -> None:
         super().__init__(message)
         self.session_expired = session_expired
+        #: The engine-granted session id the failed request carried, if any.
+        self.session_id = session_id
 
 
 class McpHttpSession:
@@ -320,6 +324,7 @@ class McpHttpSession:
             else None
         )
         self._epoch = 0
+        self._handshake_lock = asyncio.Lock()
         # One client per endpoint, so requests
         # share its connection pool instead of paying a TCP and TLS handshake
         # each. Closed by stop().
@@ -338,8 +343,11 @@ class McpHttpSession:
             # RC pattern: the version rides a header on every request instead
             # of a negotiated (and now-eliminated) initialize handshake.
             headers["MCP-Protocol-Version"] = PROTOCOL_STATELESS
-        elif self._session_id:
-            headers["Mcp-Session-Id"] = self._session_id
+        # The engine-granted session id this request carries, captured now: by
+        # the time the response arrives another caller may have renewed it.
+        granted = None if self.config.stateless else self._session_id
+        if granted:
+            headers["Mcp-Session-Id"] = granted
 
         try:
             r, token = await self._post(headers, message)
@@ -369,14 +377,12 @@ class McpHttpSession:
             # exception, so neither a body nor the adapter's name decides it.
             # A 404 to a request that carried a session id means that session
             # is gone (MCP streamable HTTP).
-            # Only a session this client holds can expire: never a stateless
-            # adapter, nor a session header configured in `headers:`.
+            # Only a session this client was granted can expire: never a
+            # stateless adapter, nor a session header configured in `headers:`.
             raise McpHttpStatusError(
                 status_only,
-                session_expired=r.status_code == 404
-                and not self.config.stateless
-                and self._session_id is not None
-                and headers.get("Mcp-Session-Id") == self._session_id,
+                session_expired=r.status_code == 404 and granted is not None,
+                session_id=granted,
             )
 
         if not self.config.stateless and (sid := r.headers.get("Mcp-Session-Id")):
@@ -462,8 +468,13 @@ class McpHttpSession:
         # handshake at all — never gate on it.
         if self.config.stateless:
             return
-        if not self._initialized:
-            await self.initialize()
+        if self._initialized:
+            return
+        # One handshake at a time on a pooled session, re-checked under the
+        # lock, so one caller's failure cannot undo another's session.
+        async with self._handshake_lock:
+            if not self._initialized:
+                await self.initialize()
 
     async def list_tools(self) -> list[dict[str, Any]]:
         """List tools available on this MCP server."""
@@ -485,7 +496,7 @@ class McpHttpSession:
 
     async def _call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         await self._ensure_initialized()
-        expired = False
+        expired = renewed = False
         try:
             result = await self._send(
                 {
@@ -499,12 +510,16 @@ class McpHttpSession:
             if not exc.session_expired or self.config.stateless:
                 raise
             expired, result = True, {}
+            # Another caller may already have renewed the session this request
+            # carried; then retry on the renewal instead of discarding it.
+            renewed = self._session_id != exc.session_id
         # Auto-recover from expired MCP sessions — stateless servers have no
         # session to expire, so any error there is just a plain error.
         if not self.config.stateless and (expired or self._is_session_error(result)):
-            self._session_id = None
-            self._initialized = False
-            self._epoch += 1
+            if not (expired and renewed):
+                self._session_id = None
+                self._initialized = False
+                self._epoch += 1
             await self._ensure_initialized()
             result = await self._send(
                 {
