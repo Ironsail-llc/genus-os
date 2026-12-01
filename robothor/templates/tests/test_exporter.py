@@ -341,6 +341,41 @@ class TestAdapters:
         assert copied["auth"]["client_id"] == "${BILLING_CLIENT_ID}"
         assert "BILLING_CLIENT_SECRET" in result.manifest.requires.secrets
 
+    def test_include_adapters_collapses_an_unquoted_numeric_oauth_client_id(
+        self, tmp_repo, tmp_path
+    ):
+        adapters = _adapter_dir(
+            tmp_path,
+            "billing",
+            {
+                "name": "billing",
+                "transport": "http",
+                "url": "https://example.com/_mcp",
+                "auth": {
+                    "type": "oauth_client_credentials",
+                    "token_url": "https://example.com/oauth/token",
+                    "client_id": 1234567890,
+                    "client_secret": "${BILLING_CLIENT_SECRET}",
+                },
+                "agents": ["test-agent"],
+            },
+        )
+        _install_agent(tmp_repo)
+        out = tmp_path / "out"
+
+        result = export_agent(
+            "test-agent",
+            out=out,
+            repo_root=tmp_repo,
+            adapter_dir=adapters,
+            include_adapters=True,
+        )
+
+        text = (out / "adapters" / "billing.yaml").read_text()
+        assert "1234567890" not in text
+        assert yaml.safe_load(text)["auth"]["client_id"] == "${BILLING_CLIENT_ID}"
+        assert "BILLING_CLIENT_ID" in result.manifest.requires.secrets
+
     def test_every_header_value_is_collapsed_and_declared(self, tmp_repo, tmp_path):
         """The review's probe7: three credentials shipped, ``requires.secrets`` empty.
 

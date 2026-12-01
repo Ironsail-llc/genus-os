@@ -634,3 +634,201 @@ class TestSessionLeakPathsBeyond401:
         assert "error" in result
         assert code_shaped not in json.dumps(result)
         assert code_shaped not in caplog.text
+
+
+def _legacy_oauth_session(handler: Any, name: str = "platform") -> McpHttpSession:
+    config = McpServerConfig(
+        name=name,
+        url=MCP_URL,
+        auth=OAuthClientCredentials(
+            token_url=TOKEN_URL, client_id="client-123", client_secret="the-client-secret-value"
+        ),
+    )
+    return McpHttpSession(config, transport=httpx.MockTransport(handler))
+
+
+def _ok(request: httpx.Request, result: dict[str, Any], **headers: str) -> httpx.Response:
+    body = json.loads(request.content)
+    return httpx.Response(
+        200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": result}, headers=headers
+    )
+
+
+class TestLegacySessionRecovery:
+    """Status-only errors must still carry the session-expiry signal, and only it."""
+
+    async def test_expired_session_404_reinitializes_and_retries_once(self):
+        sessions_issued = 0
+        calls: list[str | None] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal sessions_issued
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+            method = json.loads(request.content).get("method")
+            sid = request.headers.get("Mcp-Session-Id")
+            if method == "initialize":
+                sessions_issued += 1
+                return _ok(request, {}, **{"Mcp-Session-Id": f"s{sessions_issued}"})
+            if method == "notifications/initialized":
+                return httpx.Response(202)
+            calls.append(sid)
+            if sid == "s1":
+                return httpx.Response(404, json={"error": "Session not found"})
+            return _ok(request, {"content": [{"type": "text", "text": json.dumps({"ok": 1})}]})
+
+        session = _legacy_oauth_session(handler)
+        assert await session.call_tool("a", {}) == {"ok": 1}
+        assert calls == ["s1", "s2"]
+        assert sessions_issued == 2
+
+    async def test_unrelated_500_is_not_replayed_even_if_the_name_says_session(self):
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+            method = json.loads(request.content).get("method")
+            if method == "initialize":
+                return _ok(request, {}, **{"Mcp-Session-Id": "s1"})
+            if method == "notifications/initialized":
+                return httpx.Response(202)
+            calls += 1
+            return httpx.Response(500, json={"error": "boom"})
+
+        session = _legacy_oauth_session(handler, name="session-service")
+        result = await session.call_tool("write_thing", {})
+        assert result == {"error": "MCP server 'session-service' answered HTTP 500"}
+        assert calls == 1
+
+    async def test_repeated_404_reports_status_only_without_credentials(self, caplog):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(
+                    200, json={"access_token": "minted-bearer-value", "expires_in": 3600}
+                )
+            method = json.loads(request.content).get("method")
+            if method == "initialize":
+                return _ok(request, {}, **{"Mcp-Session-Id": "s1"})
+            if method == "notifications/initialized":
+                return httpx.Response(202)
+            return httpx.Response(404, json={"error": request.headers["Authorization"]})
+
+        session = _legacy_oauth_session(handler)
+        with caplog.at_level(logging.DEBUG):
+            result = await session.call_tool("a", {})
+        assert result == {"error": "MCP server 'platform' answered HTTP 404"}
+        for text in (json.dumps(result), caplog.text):
+            assert "minted-bearer-value" not in text
+            assert "the-client-secret-value" not in text
+
+
+class TestRedirectsAreStatusOnly:
+    @pytest.mark.parametrize("status", [301, 302, 307])
+    async def test_redirect_body_echoing_the_bearer_is_not_passed_on(self, status, caplog):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == TOKEN_URL:
+                return httpx.Response(
+                    200, json={"access_token": "minted-bearer-value", "expires_in": 3600}
+                )
+            return httpx.Response(
+                status,
+                json={"error": request.headers["Authorization"]},
+                headers={"Location": "https://elsewhere.example.com/_mcp"},
+            )
+
+        config = McpServerConfig(
+            name="platform",
+            url=MCP_URL,
+            protocol="2026-07-28",
+            auth=OAuthClientCredentials(
+                token_url=TOKEN_URL, client_id="client-123", client_secret="the-secret"
+            ),
+        )
+        session = McpHttpSession(config, transport=httpx.MockTransport(handler))
+        with caplog.at_level(logging.DEBUG):
+            result = await session.call_tool("a", {})
+        assert result == {"error": f"MCP server 'platform' answered HTTP {status}"}
+        assert "minted-bearer-value" not in caplog.text
+
+
+async def _start_loopback_server() -> tuple[asyncio.AbstractServer, int, list[str]]:
+    """A real HTTP server on 127.0.0.1: token endpoint at /token, MCP elsewhere."""
+    paths: list[str] = []
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+        length = 0
+        for line in head.split("\r\n")[1:]:
+            name, _, value = line.partition(":")
+            if name.strip().lower() == "content-length":
+                length = int(value.strip())
+        body = await reader.readexactly(length) if length else b""
+        path = head.split(" ", 2)[1]
+        paths.append(path)
+        if path == "/token":
+            payload: dict[str, Any] = {"access_token": "tok", "expires_in": 3600}
+        else:
+            payload = {
+                "jsonrpc": "2.0",
+                "id": json.loads(body or b"{}").get("id"),
+                "result": {"content": [{"type": "text", "text": json.dumps({"ok": 1})}]},
+            }
+        data = json.dumps(payload).encode()
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode()
+            + data
+        )
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    return server, port, paths
+
+
+class TestPlaintextLoopbackIgnoresProxies:
+    """A permitted plaintext loopback request must never be handed to an
+    environment proxy, which would carry the secret or bearer off the host."""
+
+    @pytest.fixture(autouse=True)
+    def _proxy_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for var in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(var, raising=False)
+        for var in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+            monkeypatch.setenv(var, "http://proxy.invalid:3128")
+
+    async def test_token_source_connects_directly(self):
+        from robothor.engine.oauth_client_credentials import OAuthClientCredentialsTokenSource
+
+        server, port, paths = await _start_loopback_server()
+        try:
+            source = OAuthClientCredentialsTokenSource(
+                OAuthClientCredentials(
+                    token_url=f"http://127.0.0.1:{port}/token", client_id="c", client_secret="s"
+                )
+            )
+            assert await source.token() == "tok"
+        finally:
+            server.close()
+        assert paths == ["/token"]
+
+    async def test_session_connects_directly(self):
+        server, port, paths = await _start_loopback_server()
+        config = McpServerConfig(
+            name="platform",
+            url=f"http://127.0.0.1:{port}/_mcp",
+            protocol="2026-07-28",
+            auth=OAuthClientCredentials(
+                token_url=f"http://127.0.0.1:{port}/token", client_id="c", client_secret="s"
+            ),
+        )
+        session = McpHttpSession(config)
+        try:
+            assert await session.call_tool("a", {}) == {"ok": 1}
+        finally:
+            await session.stop()
+            server.close()
+        assert paths == ["/token", "/_mcp"]
