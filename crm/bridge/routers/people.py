@@ -59,17 +59,19 @@ router = APIRouter(prefix="/api", tags=["people", "companies"])
 logger = logging.getLogger(__name__)
 
 
-def _invalid_id(*ids: tuple[str, str]) -> JSONResponse | None:
-    """A 400 for the first ``(value, what)`` that is not a UUID, else ``None``.
+def _canonical_ids(*ids: tuple[str, str]) -> list[str] | JSONResponse:
+    """The ids in canonical form, or a 400 for the first that is not a UUID.
 
     Checked here so a malformed id never reaches the database, where it would
-    fail as a server error."""
+    fail as a server error. Python accepts spellings PostgreSQL does not
+    (``urn:uuid:``, braces), so the parsed form is what is passed on."""
+    out: list[str] = []
     for value, what in ids:
         try:
-            uuid.UUID(str(value))
+            out.append(str(uuid.UUID(str(value))))
         except ValueError:
             return JSONResponse({"error": f"{what} id is not a valid id"}, status_code=400)
-    return None
+    return out
 
 
 def _refused(action: str, exc: ValueError) -> JSONResponse:
@@ -283,8 +285,10 @@ def api_person_affiliations(
     tenant_id: str = Depends(get_tenant_id),
 ):
     """One page of the person's affiliations, with ``total`` and ``hasMore``."""
-    if bad := _invalid_id((person_id, "person")):
-        return bad
+    ids = _canonical_ids((person_id, "person"))
+    if isinstance(ids, JSONResponse):
+        return ids
+    (person_id,) = ids
     return list_affiliations_page(
         person_id=person_id,
         active_only=activeOnly,
@@ -301,12 +305,14 @@ def api_set_affiliation(
     tenant_id: str = Depends(get_tenant_id),
 ):
     """Create or update one (person, company, role). Idempotent."""
-    if bad := _invalid_id((person_id, "person"), (body.companyId, "company")):
-        return bad
+    ids = _canonical_ids((person_id, "person"), (body.companyId, "company"))
+    if isinstance(ids, JSONResponse):
+        return ids
+    person_id, company_id = ids
     try:
         return set_affiliation(
             person_id,
-            body.companyId,
+            company_id,
             body.role,
             attributes=body.attributes,
             is_active=body.isActive,
@@ -323,10 +329,12 @@ def api_close_affiliation(
     tenant_id: str = Depends(get_tenant_id),
 ):
     """Close an affiliation (inactive, ``until`` set). Nothing is deleted."""
-    if bad := _invalid_id((person_id, "person"), (body.companyId, "company")):
-        return bad
+    ids = _canonical_ids((person_id, "person"), (body.companyId, "company"))
+    if isinstance(ids, JSONResponse):
+        return ids
+    person_id, company_id = ids
     try:
-        result = close_affiliation(person_id, body.companyId, body.role, tenant_id=tenant_id)
+        result = close_affiliation(person_id, company_id, body.role, tenant_id=tenant_id)
     except ValueError as exc:
         return _refused("closed", exc)
     if result is None:
@@ -401,9 +409,10 @@ def api_company_children(
     company_id: str,
     tenant_id: str = Depends(get_tenant_id),
 ):
-    if bad := _invalid_id((company_id, "company")):
-        return bad
-    return {"children": list_company_children(company_id, tenant_id=tenant_id)}
+    ids = _canonical_ids((company_id, "company"))
+    if isinstance(ids, JSONResponse):
+        return ids
+    return {"children": list_company_children(ids[0], tenant_id=tenant_id)}
 
 
 @router.get("/companies/{company_id}/affiliations")
@@ -415,12 +424,14 @@ def api_company_affiliations(
     offset: int = Query(0, ge=0),
     tenant_id: str = Depends(get_tenant_id),
 ):
-    """One page of the company's people by role, with ``total`` and ``hasMore``."""
-    if bad := _invalid_id((company_id, "company")):
-        return bad
+    """One page of the company's people by role, with ``total`` and ``hasMore``.
+    A blank ``role`` lists every role."""
+    ids = _canonical_ids((company_id, "company"))
+    if isinstance(ids, JSONResponse):
+        return ids
     return list_affiliations_page(
-        company_id=company_id,
-        role=role,
+        company_id=ids[0],
+        role=(role or "").strip() or None,
         active_only=activeOnly,
         limit=limit,
         offset=offset,
@@ -434,9 +445,10 @@ def api_company_structure(
     tenant_id: str = Depends(get_tenant_id),
 ):
     """Parent, parent chain, children, people by role and outside ids."""
-    if bad := _invalid_id((company_id, "company")):
-        return bad
-    result = get_company_view(company_id, tenant_id=tenant_id)
+    ids = _canonical_ids((company_id, "company"))
+    if isinstance(ids, JSONResponse):
+        return ids
+    result = get_company_view(ids[0], tenant_id=tenant_id)
     if result is None:
         return JSONResponse({"error": "company not found"}, status_code=404)
     return result
