@@ -2132,7 +2132,16 @@ stream or a checkpoint: every value the vault has been handed, every credential
 shape the redactor knows, and a `NAME=value` assignment only when the value
 itself looks like a credential (16 characters or more, mixing at least two of
 lower case, upper case and digits, and not a reference such as `$TOKEN` or
-`${API_KEY}`). An unquoted identifier, dotted name, call or number is code and
+`${API_KEY}`). A JSON member whose key names a credential (`"api_key"`,
+`"access_token"`, `"password"` and the like, with the same names as
+`NAME=value`) follows the same rule, including with escaped quotes inside a
+string (`\"api_key\": \"…\"`); its value is replaced inside the quotes, so the
+document still parses. The `"client_secret"` and `"refresh_token"` of an OAuth
+credentials file go whatever their value. A key about a credential
+(`"max_tokens"`, `"token_type"`, `"token_count"`, `"token_budget"`), an empty
+string and a non-string value are kept. Logs and error text, which go through
+the same redactor, lose every non-empty value under such a key. An unquoted
+identifier, dotted name, call or number is code and
 is left alone, so `api_key = settings.api_key` reaches the agent as written and
 a file it reads and writes back comes back byte for byte. A call through
 `tool_call` is treated as the tool it reaches. The only exception is a tool on
