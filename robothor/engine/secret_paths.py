@@ -615,82 +615,172 @@ _SHELL_KEYWORDS = frozenset(
 )
 
 
-#: ``env``'s short options: those that take a value (``-u NAME``, ``-C DIR``,
-#: ``-a ARG``, ``-S STRING``, attached or as the next word) and those that do not.
-_ENV_SHORT_WITH_VALUE = frozenset("aCSu")
-_ENV_SHORT_FLAGS = frozenset("iv0")
-#: ``env``'s long options and whether each takes a value. getopt also accepts any
-#: unambiguous prefix: ``--ch`` is ``--chdir``, ``--un`` is ``--unset``.
-_ENV_LONG_OPTIONS: dict[str, bool] = {
-    "argv0": True,
-    "chdir": True,
-    "split-string": True,
-    "unset": True,
-    "ignore-environment": False,
-    "null": False,
-    "debug": False,
-    "block-signal": False,
-    "default-signal": False,
-    "ignore-signal": False,
-    "list-signal-handling": False,
-    "help": False,
-    "version": False,
+class _Options(NamedTuple):
+    """How one wrapper reads its own options, the way getopt does: a short option
+    in *values* takes a value (attached or the next word), a long option takes
+    one when *long* says so, and any unambiguous prefix of a long option names it
+    (``--ch`` is ``--chdir``)."""
+
+    values: frozenset[str]
+    long: dict[str, bool]
+    chdir: frozenset[str] = frozenset()  # its value is the directory the command runs in
+    unknown_dir: frozenset[str] = frozenset()  # the command's directory cannot be known
+    split: frozenset[str] = frozenset()  # the command is spelled inside the value
+    flags: frozenset[str] | None = None  # when set, any other letter is not understood
+    strict: bool = False  # an option not listed is not understood
+
+
+#: The options of every wrapper the walk passes through (GNU coreutils and sudo).
+_WRAPPER_OPTIONS: dict[str, _Options] = {
+    "env": _Options(
+        frozenset("aCSu"),
+        {
+            "argv0": True,
+            "chdir": True,
+            "split-string": True,
+            "unset": True,
+            "ignore-environment": False,
+            "null": False,
+            "debug": False,
+            "block-signal": False,
+            "default-signal": False,
+            "ignore-signal": False,
+            "list-signal-handling": False,
+            "help": False,
+            "version": False,
+        },
+        chdir=frozenset({"C", "chdir"}),
+        split=frozenset({"S", "split-string"}),
+        flags=frozenset("iv0"),
+        strict=True,
+    ),
+    "sudo": _Options(
+        frozenset("CDgpRrtTUu"),
+        {
+            "close-from": True,
+            "chdir": True,
+            "group": True,
+            "host": True,
+            "prompt": True,
+            "chroot": True,
+            "role": True,
+            "type": True,
+            "command-timeout": True,
+            "other-user": True,
+            "user": True,
+            "askpass": False,
+            "background": False,
+            "bell": False,
+            "edit": False,
+            "help": False,
+            "login": False,
+            "list": False,
+            "non-interactive": False,
+            "preserve-env": False,
+            "preserve-groups": False,
+            "remove-timestamp": False,
+            "reset-timestamp": False,
+            "shell": False,
+            "stdin": False,
+            "validate": False,
+            "version": False,
+        },
+        chdir=frozenset({"D", "chdir"}),
+        unknown_dir=frozenset({"R", "chroot"}),
+    ),
+    "nice": _Options(frozenset("n"), {"adjustment": True, "help": False, "version": False}),
+    "timeout": _Options(
+        frozenset("ks"),
+        {
+            "kill-after": True,
+            "signal": True,
+            "foreground": False,
+            "preserve-status": False,
+            "verbose": False,
+            "help": False,
+            "version": False,
+        },
+    ),
+    "time": _Options(
+        frozenset("fo"),
+        {
+            "format": True,
+            "output": True,
+            "append": False,
+            "portability": False,
+            "quiet": False,
+            "verbose": False,
+            "help": False,
+            "version": False,
+        },
+    ),
+    "exec": _Options(frozenset("a"), {}),
 }
+_NO_OPTIONS = _Options(frozenset(), {})
 
 
-class _EnvWrapper(NamedTuple):
-    """One ``env`` the command word is reached through."""
+class _Wrapped(NamedTuple):
+    """What one wrapper the command word is reached through says about it."""
 
-    chdir: str | None  # its last -C/--chdir value
-    understood: bool  # False when an option is not one ``env`` has
-    split: bool  # -S/--split-string: the command is spelled inside one string
+    name: str  # the wrapper's name: ``env``, ``sudo`` ...
+    chdir: str | None  # its last directory option's value
+    understood: bool  # False when the command's directory cannot be known
+    split: bool  # env -S: the command is spelled inside one string
 
 
-def _env_options(tokens: list[str], i: int) -> tuple[int, _EnvWrapper]:
-    """Read the options of an ``env`` whose first option is ``tokens[i]``.
+def _wrapper_options(tokens: list[str], i: int, name: str) -> tuple[int, _Wrapped]:
+    """Read the options of a wrapper whose first option is ``tokens[i]``.
 
     Returns the index after the options and what they say. Values are consumed
-    the way ``env`` consumes them, so ``-u -C`` unsets a variable named ``-C``
-    and a later ``-C`` replaces an earlier one.
+    the way getopt consumes them, so ``env -u -C`` unsets a variable named
+    ``-C``, a later ``-C`` replaces an earlier one, and ``--`` ends the options.
     """
+    spec = _WRAPPER_OPTIONS.get(name, _NO_OPTIONS)
     chdir: str | None = None
     understood = True
     split = False
+
+    def take(option: str, value: str) -> None:
+        nonlocal chdir, understood, split
+        if option in spec.chdir:
+            chdir = value
+        understood = understood and option not in spec.unknown_dir
+        split = split or option in spec.split
+
     while i < len(tokens):
         tok = tokens[i]
-        if tok in ("-", "--") or ("=" in tok and not tok.startswith("-")):
-            i += 1  # `-` is -i; VAR=val
+        if tok == "--":
+            i += 1
+            break
+        if tok == "-" and spec.flags is not None:
+            i += 1  # env's `-` is -i
             continue
-        if not tok.startswith("-"):
+        if not tok.startswith("-") or tok == "-":
             break
         nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
         if tok.startswith("--"):
-            name, eq, value = tok[2:].partition("=")
-            matches = [name] if name in _ENV_LONG_OPTIONS else []
-            matches = matches or [o for o in _ENV_LONG_OPTIONS if o.startswith(name)]
+            option, eq, value = tok[2:].partition("=")
+            matches = [option] if option in spec.long else []
+            matches = matches or [o for o in spec.long if o.startswith(option)]
             if len(matches) != 1:
-                understood = False
-            elif _ENV_LONG_OPTIONS[matches[0]]:
-                if not eq:
+                understood = understood and not spec.strict
+            else:
+                if spec.long[matches[0]] and not eq:
                     value, i = nxt, i + 1
-                if matches[0] == "chdir":
-                    chdir = value
-                split = split or matches[0] == "split-string"
+                take(matches[0], value)
             i += 1
             continue
         for j, ch in enumerate(tok[1:], start=1):
-            if ch in _ENV_SHORT_WITH_VALUE:
+            if ch in spec.values:
                 value = tok[j + 1 :]
                 if not value:
                     value, i = nxt, i + 1
-                if ch == "C":
-                    chdir = value
-                split = split or ch == "S"
+                take(ch, value)
                 break
-            if ch not in _ENV_SHORT_FLAGS:
+            if spec.flags is not None and ch not in spec.flags:
                 understood = False
         i += 1
-    return i, _EnvWrapper(chdir, understood, split)
+    return i, _Wrapped(name, chdir, understood, split)
 
 
 def _wrapper_name(tok: str) -> str:
@@ -700,11 +790,12 @@ def _wrapper_name(tok: str) -> str:
     return tok.rsplit("/", 1)[-1].replace("\\", "")
 
 
-def _command_prefix(tokens: list[str]) -> tuple[int, list[_EnvWrapper]]:
-    """Where a segment's command word sits, past shell keywords, wrappers and
-    VAR=val, and each ``env`` wrapper walked through on the way. A wrapper is
-    known by :func:`_wrapper_name`, so a path spelling of one is walked too."""
-    envs: list[_EnvWrapper] = []
+def _command_prefix(tokens: list[str]) -> tuple[int, list[_Wrapped]]:
+    """Where a segment's command word sits, past shell keywords, wrappers (and
+    their own options) and VAR=val, and what each wrapper walked through says.
+    A wrapper is known by :func:`_wrapper_name`, so a path spelling of one is
+    walked too."""
+    wrapped: list[_Wrapped] = []
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -715,27 +806,26 @@ def _command_prefix(tokens: list[str]) -> tuple[int, list[_EnvWrapper]]:
             i += 1  # FOO=bar prefix
             continue
         name = _wrapper_name(tok)
-        if name in _WRAPPERS:
-            i += 1
-            if name == "timeout" and i < len(tokens):
-                i += 1  # its duration
-            continue
+        if name not in _WRAPPERS and name != "env":
+            break
+        i, seen = _wrapper_options(tokens, i + 1, name)
+        wrapped.append(seen)
+        if name == "timeout" and i < len(tokens):
+            i += 1  # its duration
         if name == "env":
-            # `env FOO=1 cmd` and `env -u X cmd` wrap a command; bare `env` prints.
-            i, env = _env_options(tokens, i + 1)
-            envs.append(env)
-            continue
-        break
-    return i, envs
+            # Every NAME=VALUE operand is an assignment, option-shaped or not.
+            while i < len(tokens) and "=" in tokens[i]:
+                i += 1
+    return i, wrapped
 
 
 def _command_word(tokens: list[str]) -> tuple[str | None, list[str]]:
     """The verb of a segment and its arguments, skipping shell keywords,
     wrappers and VAR=val."""
-    i, envs = _command_prefix(tokens)
+    i, wrapped = _command_prefix(tokens)
     if i < len(tokens):
         return tokens[i].rsplit("/", 1)[-1], tokens[i + 1 :]
-    if envs:
+    if wrapped and wrapped[-1].name == "env":
         return "env", []
     return None, []
 
@@ -855,19 +945,39 @@ def _unquoted_words(command: str) -> set[str]:
     return out
 
 
+def _chdir_target(value: str, base: str | None) -> str | None:
+    """The directory a wrapper's ``chdir()`` to *value* lands in. Unlike a shell
+    ``cd``, ``chdir()`` is physical: a ``..`` after a symlink leaves the symlink's
+    target, not the directory the spelling names, so a path with ``..`` in it is
+    resolved through the filesystem."""
+    import os as _os
+    import posixpath
+
+    target = _dir_target(value, base)
+    word = value.strip("'\"")
+    if target is None or ".." not in word.split("/"):
+        return target
+    spelled = _home_spelled(word)
+    if not posixpath.isabs(spelled) and base is not None:
+        spelled = posixpath.join(base, spelled)
+    return _os.path.realpath(spelled)
+
+
 def _env_chdir_dir(tokens: list[str], base: str | None) -> tuple[bool, str | None]:
-    """``(found, directory)`` for an ``env -C dir`` / ``env --chdir dir`` (every
-    spelling ``env`` accepts), resolved against *base*. Only an ``env`` that
-    wraps the segment's command counts -- one that is an argument of the
-    command moves nothing. Nested wrappers resolve in turn; an option ``env``
-    does not have leaves the directory unknown. ``env`` wraps one command, so
-    this moves only its own segment."""
+    """``(found, directory)`` for a wrapper's directory option (``env -C dir``,
+    ``env --chdir dir``, ``sudo -D dir``, in every spelling they accept),
+    resolved against *base*. Only a wrapper the segment's command is reached
+    through counts -- an ``env`` that is an argument of the command moves
+    nothing. Nested wrappers resolve in turn; an option that makes the directory
+    unknowable (an ``env`` option ``env`` does not have, ``sudo --chroot``)
+    leaves it unknown. A wrapper runs one command, so this moves only its own
+    segment."""
     found, here = False, base
-    for chdir, understood, _split in _command_prefix(tokens)[1]:
-        if not understood:
+    for wrapper in _command_prefix(tokens)[1]:
+        if not wrapper.understood:
             return True, None
-        if chdir is not None:
-            found, here = True, _dir_target(chdir, here)
+        if wrapper.chdir is not None:
+            found, here = True, _chdir_target(wrapper.chdir, here)
     return found, here
 
 
@@ -908,14 +1018,14 @@ def _segment_dirs(
         )
         if unknown:
             cur = None
-        here = cur
+        # A wrapper's directory first (its own segment only), then the wrapped
+        # program's own -C inside it.
+        env_found, env_dir = _env_chdir_dir(tokens, cur)
+        here = env_dir if env_found else cur
         if word in _DIR_OPTION_VERBS:
-            found, moved = _option_dir(args, cur)
+            found, moved = _option_dir(args, here)
             if found:
                 here = moved
-        env_found, env_dir = _env_chdir_dir(tokens, cur)
-        if env_found:
-            here = env_dir  # env wraps one command: its own segment only
         out.append(here)
         if word in _CD_VERBS:
             operands = [a for a in args if a == "-" or not a.startswith("-")]
@@ -1694,7 +1804,7 @@ def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
     expandable = _expandable_words(command)
     dirs = _segment_dirs(segments, cwd or str(Path.cwd()), command)
     for tokens, here in zip(segments, dirs, strict=True):
-        if any(env.split for env in _command_prefix(tokens)[1]):
+        if any(wrapper.split for wrapper in _command_prefix(tokens)[1]):
             return (
                 "refused: `env -S` runs a command spelled inside one string, which this "
                 "guard does not read. Run the command directly instead."
