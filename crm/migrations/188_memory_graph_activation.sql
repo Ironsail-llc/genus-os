@@ -1,4 +1,4 @@
--- Migration 187: associative recall by bounded activation over the memory graph.
+-- Migration 188: associative recall by bounded activation over the memory graph.
 --
 -- WHAT
 --   memory_activate() spreads activation from a few seed entities across the
@@ -13,7 +13,7 @@
 --       by edge weight over ALL its visible, eligible edges — a node with many
 --       edges passes little to each;
 --     * at most p_max_hops hops (hard cap 3); each hop is one set-based query
---       over the active-edge partial indexes of migration 185; the frontier
+--       over the active-edge partial indexes of migration 186; the frontier
 --       keeps its strongest FRONTIER_CAP nodes above EPSILON mass;
 --     * edges are followed in both directions;
 --     * an entity in p_exclude (the caller passes the operator's own node) is
@@ -41,7 +41,7 @@
 --   An edge is eligible only when a visible supporting fact has origin
 --   operator_confirmed, user_stated or crm, and the edge's own origin is not
 --   inferred or external. Returned facts must themselves be of those origins.
---   NULL origin (every row written before migration 185) is agent-generated,
+--   NULL origin (every row written before migration 186) is agent-generated,
 --   not trusted: over legacy data this mode returns nothing, by design.
 --   With p_trusted_only false (a deliberate search) every origin is walked
 --   and each fact comes back with its origin, so the caller can label it.

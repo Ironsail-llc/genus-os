@@ -1,6 +1,6 @@
--- Migration 190: warm-up's entity recall reads shared facts only.
+-- Migration 191: warm-up's entity recall reads shared facts only.
 --
--- Migration 185 gave memory_facts an owner (scope_kind / scope_id) and the
+-- Migration 186 gave memory_facts an owner (scope_kind / scope_id) and the
 -- write path can store a fact private to one person, member or agent
 -- (robothor/memory/visibility.py has the read-side rule). Warm-up's
 -- name-matched entity context runs through entity_facts_for_candidates
@@ -10,7 +10,7 @@
 -- The function is replaced with the same signature and the same body plus
 -- `m.scope_kind = 'shared'`, so a release that calls it keeps working and can
 -- never see a private fact. Shared rows are unchanged: every row before
--- migration 185 is shared, and nothing writes private facts by default.
+-- migration 186 is shared, and nothing writes private facts by default.
 --
 -- Idempotent: CREATE OR REPLACE of one function, grants re-applied.
 

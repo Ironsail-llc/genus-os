@@ -3,7 +3,7 @@
 The fact store keeps what an LLM chose to extract from a conversation, and
 extraction loses detail. This module keeps the conversation itself as a recall
 unit: each chat session is split into contiguous, topically coherent
-*segments* (``memory_segments``, migration 186), each embedded and keyword
+*segments* (``memory_segments``, migration 187), each embedded and keyword
 indexed, so a detail nobody extracted is still found.
 
 Three parts:

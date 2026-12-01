@@ -1,6 +1,6 @@
--- Migration 193: memory_segment_windows -- conversation recalled by exchange.
+-- Migration 194: memory_segment_windows -- conversation recalled by exchange.
 --
--- A segment (migration 186) embeds up to ~4,000 characters of conversation as
+-- A segment (migration 187) embeds up to ~4,000 characters of conversation as
 -- one vector, so a detail deep in a long answer is diluted in it. A window is
 -- one exchange (a user turn and the assistant's reply), and a long exchange
 -- is split into small overlapping windows (robothor/memory/turn_windows.py).

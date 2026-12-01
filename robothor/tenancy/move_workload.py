@@ -217,7 +217,7 @@ UNTOUCHED_TABLES: dict[str, str] = {
     "memory_facts_audit": _MEMORY,
     "memory_insights": _MEMORY,
     "memory_intents": _MEMORY,
-    # The graph's joins (migration 185) stay with the facts, entities and
+    # The graph's joins (migration 186) stay with the facts, entities and
     # edges they join, which stay with the tenant.
     "memory_mentions": _MEMORY,
     "memory_procedures": _MEMORY,

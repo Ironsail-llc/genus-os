@@ -1,8 +1,8 @@
--- Migration 192: the graph walk's facts, ranked by what the question means.
+-- Migration 193: the graph walk's facts, ranked by what the question means.
 --
 -- WHAT
 --   memory_activate_for_question() runs the same bounded walk as
---   memory_activate (migration 187), then chooses each activated entity's
+--   memory_activate (migration 188), then chooses each activated entity's
 --   facts by how close they are in meaning to the question instead of by
 --   importance:
 --
