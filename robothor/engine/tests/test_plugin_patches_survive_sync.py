@@ -599,3 +599,71 @@ def test_a_ledger_from_an_earlier_release_keeps_owner_items_in_place(fleet, caps
     fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
     fleet.sync_one("alpha-patcher")
     assert fleet.tools() == ["list_tasks", "create_note", "card_lookup", "ledger_read"]
+
+
+# --- patch files matched by name, a narrow owner reconcile, pending removals -
+
+
+def _file_patcher(version: str, files: dict[str, str]) -> dict:
+    """alpha-patcher with one patch file per entry, each a raw patch body."""
+    spec = _patcher("alpha-patcher", [], version=version)
+    spec["manifest"] = spec["manifest"].split("patches:")[0] + "patches:\n"
+    spec["files"] = {}
+    for name, body in files.items():
+        spec["manifest"] += f"  - agent: {AGENT}\n    file: patches/{name}\n"
+        spec["files"][f"alpha_patcher/patches/{name}"] = body
+    return spec
+
+
+_OPT_IN = "install:\n  append:\n    tools_opt_in:\n      - card_lookup\n"
+_ESCALATION = (
+    "install:\n  set:\n    escalation:\n      channel: ops\nremove:\n  delete:\n    - escalation\n"
+)
+
+
+def _operator_agent(fleet) -> None:
+    (fleet.ws / AGENT_YAML).write_text(
+        _AGENT_MANIFEST.format(version="1.0.0", description="Hand made")
+    )
+
+
+def test_dropping_the_first_of_two_patch_files_keeps_the_second_in_effect(fleet) -> None:
+    _operator_agent(fleet)
+    fleet.put(_file_patcher("1.0.0", {"a.yaml": _OPT_IN, "b.yaml": _ESCALATION}))
+    fleet.sync_one("alpha-patcher")
+    fleet.put(_file_patcher("2.0.0", {"b.yaml": _ESCALATION}))
+    fleet.sync_one("alpha-patcher")
+    data = yaml.safe_load((fleet.ws / AGENT_YAML).read_text())
+    assert data.get("escalation") == {"channel": "ops"}
+    assert "card_lookup" not in (data.get("tools_opt_in") or [])
+
+
+def test_installing_a_patcher_never_retires_an_owner_whose_manifest_is_unreadable(
+    fleet, capsys
+) -> None:
+    fleet.put(_owner("omega-owner"))
+    assert fleet.sync_all() == 0, capsys.readouterr().err
+    (fleet.root / "omega-owner-1.0.0" / "omega_owner" / "genus-plugin.yaml").unlink()
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
+    report = fleet.sync_one("alpha-patcher")
+    assert (fleet.ws / AGENT_YAML).is_file()
+    assert not (fleet.ws / "docs" / "agents" / "retired" / f"{AGENT}.yaml").exists()
+    assert fleet.tools() == [*BASE, "card_lookup"]
+    assert any("omega-owner" in w for w in report.warnings)
+
+
+def test_sync_check_reports_a_patch_an_upgrade_will_retire(fleet, capsys) -> None:
+    _operator_agent(fleet)
+    v1 = {
+        "a.yaml": "install:\n  append:\n    tools_allowed:\n      - card_lookup\n",
+        "b.yaml": "install:\n  append:\n    tools_allowed:\n      - log_contact\n",
+    }
+    fleet.put(_file_patcher("1.0.0", v1))
+    fleet.sync_one("alpha-patcher")
+    fleet.put(_file_patcher("2.0.0", {"a.yaml": v1["a.yaml"]}))
+    capsys.readouterr()
+    assert fleet.check() == 1
+    assert "alpha-patcher" in capsys.readouterr().out
+    fleet.sync_one("alpha-patcher")
+    assert fleet.tools() == [*BASE, "card_lookup"]
+    assert fleet.check() == 0
