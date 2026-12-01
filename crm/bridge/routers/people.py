@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import uuid
+
 from deps import get_tenant_id
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
@@ -49,8 +52,34 @@ from robothor.crm.dal import (
     update_company,
     update_person,
 )
+from robothor.sanitize import sanitize_log
 
 router = APIRouter(prefix="/api", tags=["people", "companies"])
+
+logger = logging.getLogger(__name__)
+
+
+def _invalid_id(*ids: tuple[str, str]) -> JSONResponse | None:
+    """A 400 for the first ``(value, what)`` that is not a UUID, else ``None``.
+
+    Checked here so a malformed id never reaches the database, where it would
+    fail as a server error."""
+    for value, what in ids:
+        try:
+            uuid.UUID(str(value))
+        except ValueError:
+            return JSONResponse({"error": f"{what} id is not a valid id"}, status_code=400)
+    return None
+
+
+def _refused(action: str, exc: ValueError) -> JSONResponse:
+    """A 400 for a refusal from the data layer. Its text can carry a database
+    message, so it goes to the log and the caller gets a fixed one."""
+    logger.info("affiliation %s refused: %s", action, sanitize_log(str(exc)))
+    return JSONResponse(
+        {"error": f"the affiliation could not be {action}: check the person, company and role"},
+        status_code=400,
+    )
 
 
 # ─── People ──────────────────────────────────────────────────────────────
@@ -254,6 +283,8 @@ def api_person_affiliations(
     tenant_id: str = Depends(get_tenant_id),
 ):
     """One page of the person's affiliations, with ``total`` and ``hasMore``."""
+    if bad := _invalid_id((person_id, "person")):
+        return bad
     return list_affiliations_page(
         person_id=person_id,
         active_only=activeOnly,
@@ -270,6 +301,8 @@ def api_set_affiliation(
     tenant_id: str = Depends(get_tenant_id),
 ):
     """Create or update one (person, company, role). Idempotent."""
+    if bad := _invalid_id((person_id, "person"), (body.companyId, "company")):
+        return bad
     try:
         return set_affiliation(
             person_id,
@@ -280,7 +313,7 @@ def api_set_affiliation(
             tenant_id=tenant_id,
         )
     except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
+        return _refused("set", exc)
 
 
 @router.post("/people/{person_id}/affiliations/close")
@@ -290,10 +323,12 @@ def api_close_affiliation(
     tenant_id: str = Depends(get_tenant_id),
 ):
     """Close an affiliation (inactive, ``until`` set). Nothing is deleted."""
+    if bad := _invalid_id((person_id, "person"), (body.companyId, "company")):
+        return bad
     try:
         result = close_affiliation(person_id, body.companyId, body.role, tenant_id=tenant_id)
     except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
+        return _refused("closed", exc)
     if result is None:
         return JSONResponse({"error": "affiliation not found"}, status_code=404)
     return result
@@ -366,6 +401,8 @@ def api_company_children(
     company_id: str,
     tenant_id: str = Depends(get_tenant_id),
 ):
+    if bad := _invalid_id((company_id, "company")):
+        return bad
     return {"children": list_company_children(company_id, tenant_id=tenant_id)}
 
 
@@ -379,6 +416,8 @@ def api_company_affiliations(
     tenant_id: str = Depends(get_tenant_id),
 ):
     """One page of the company's people by role, with ``total`` and ``hasMore``."""
+    if bad := _invalid_id((company_id, "company")):
+        return bad
     return list_affiliations_page(
         company_id=company_id,
         role=role,
@@ -395,6 +434,8 @@ def api_company_structure(
     tenant_id: str = Depends(get_tenant_id),
 ):
     """Parent, parent chain, children, people by role and outside ids."""
+    if bad := _invalid_id((company_id, "company")):
+        return bad
     result = get_company_view(company_id, tenant_id=tenant_id)
     if result is None:
         return JSONResponse({"error": "company not found"}, status_code=404)
