@@ -43,6 +43,8 @@ HOURLY_COST_CAP = "hourly_cost_cap"
 RUNAWAY_TOKEN_CAP = "runaway_token_cap"
 RUNAWAY_COST_CAP = "runaway_cost_cap"
 STUCK_LOOP = "stuck_loop"
+AGENT_ERROR_BREAKER = "agent_error_breaker"
+SPEND_VELOCITY_CAP = "spend_velocity_cap"
 
 #: Stops noted before their run exists (admission happens before the run row
 #: is created). Held in the task's context, so they reach exactly the run the
@@ -167,6 +169,12 @@ def record(
         sanitize_log(session.run_id),
         sanitize_log(reason),
     )
+    try:
+        from robothor.engine.metrics import record_budget_stop
+
+        record_budget_stop(stop, mode)
+    except Exception:  # noqa: BLE001 - metrics are never load-bearing
+        logger.debug("budget_stop metric increment failed", exc_info=True)
     publish(session.run_id, session.run.agent_id, session.run.tenant_id or "", detail)
     return step
 
@@ -254,6 +262,11 @@ STUCK_LOOP_ANSWER = (
 RUNAWAY_COST_ANSWER = (
     "I had to stop: this run reached the emergency spend circuit-breaker. "
     "Please review the run trace or break the request into smaller parts."
+)
+
+SPEND_VELOCITY_ANSWER = (
+    "I had to stop: the fleet or agent spend velocity circuit-breaker tripped. "
+    "Please review recent spend or retry once the rolling window cools down."
 )
 
 

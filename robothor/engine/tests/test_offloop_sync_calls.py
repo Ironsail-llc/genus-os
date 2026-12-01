@@ -401,3 +401,37 @@ async def test_a_room_delivery_reads_its_room_off_the_loop(monkeypatch):
     assert receipt.status == "failed:room_unknown_target"
     await probe.settle()
     probe.assert_loop_free()
+
+
+# ── routers/breakers.py: schedule state reset DB write ────────────────────
+
+
+async def test_breaker_reset_updates_schedule_state_off_the_loop(monkeypatch):
+    from robothor.auth.deps import AuthContext
+    from robothor.engine.routers.breakers import get_breakers_router
+
+    probe = SlowProbe(asyncio.get_running_loop(), result=True)
+    monkeypatch.setattr("robothor.engine.tracking.update_schedule_state", probe)
+    auth = AuthContext(
+        user_id="alice",
+        tenant_id="test-tenant",
+        role="admin",
+        typ="user",
+        scopes=frozenset({"engine:control"}),
+    )
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def authenticate(request, call_next):
+        request.state.auth = auth
+        return await call_next(request)
+
+    app.include_router(get_breakers_router())
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/api/breakers/example-agent/reset")
+
+    assert response.status_code == 200
+    await probe.settle()
+    probe.assert_loop_free()
