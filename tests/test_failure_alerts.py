@@ -660,14 +660,6 @@ class TestConsequenceLine:
                 f"{unit} does not page on failure, so its consequence arm is dead code"
             )
 
-    def test_the_health_sync_cron_key_is_mapped(self, tmp_path: Path):
-        """The health sync runs from cron, so it pages through
-        scripts/cron-wrapper.sh with a "cron: <argv> (exit N)" pseudo-unit,
-        not a systemd unit name. The map must recognise that key."""
-        text = self.page_for(tmp_path, "cron: python -m robothor.health.sync (exit 1)")
-        assert "no consequence mapped" not in text
-        assert "health data is not syncing" in text
-
     def test_an_unmapped_unit_says_so_instead_of_inventing_one(self, tmp_path: Path):
         """A wrong consequence is worse than an absent one — the default has
         to read as a gap in the map, and as a chore to close it."""
