@@ -820,3 +820,251 @@ def test_delete_company_takes_the_hierarchy_lock_before_any_row(committed_tenant
     )
     assert locked == []
     assert get_company(tree["child_a"], committed_tenant)["parentCompanyId"] is None
+
+
+# ── writes that race a merge or a delete ─────────────────────────────────────
+
+
+def _run_while_blocked(db_dsn, hold, write, during=None) -> tuple[Any, BaseException | None]:
+    """Run ``write`` while another transaction holds what ``hold`` locks.
+
+    Waits until ``write`` is blocked on a lock, runs ``during`` in the holding
+    transaction, commits it, and returns ``write``'s result or its error.
+    """
+    import time
+
+    holder = psycopg2.connect(db_dsn)
+    probe = psycopg2.connect(db_dsn)
+    probe.autocommit = True
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["result"] = write()
+        except BaseException as exc:  # noqa: BLE001 - returned to the test
+            box["error"] = exc
+
+    try:
+        with holder.cursor() as cur:
+            hold(cur)
+            cur.execute("SELECT pg_backend_pid()")
+            holder_pid = cur.fetchone()[0]
+        worker = threading.Thread(target=run)
+        worker.start()
+        with probe.cursor() as cur:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                cur.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                    "AND wait_event_type = 'Lock' AND pid <> %s",
+                    (holder_pid,),
+                )
+                if cur.fetchone()[0]:
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail("the write never waited for the held lock")
+        with holder.cursor() as cur:
+            if during is not None:
+                during(cur)
+        holder.commit()
+        worker.join(timeout=30)
+    finally:
+        holder.close()
+        probe.close()
+    return box.get("result"), box.get("error")
+
+
+def test_an_upsert_checks_its_parent_after_taking_the_hierarchy_lock(committed_tenant, db_dsn):
+    from robothor.crm.dal import upsert_company_by_identifier
+
+    tree = _tree(committed_tenant)
+    key = _hierarchy_lock_key(committed_tenant)
+
+    def hold(cur):
+        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+
+    def delete_the_parent(cur):
+        cur.execute("UPDATE crm_companies SET deleted_at = now() WHERE id = %s", (tree["keeper"],))
+
+    _, error = _run_while_blocked(
+        db_dsn,
+        hold,
+        lambda: upsert_company_by_identifier(
+            SYSTEM,
+            _ext(),
+            name="Late Child",
+            parent_company_id=tree["keeper"],
+            tenant_id=committed_tenant,
+        ),
+        delete_the_parent,
+    )
+    assert isinstance(error, ValueError)
+
+
+def test_an_affiliation_to_a_company_being_merged_away_is_refused(committed_tenant, db_dsn):
+    from robothor.crm.dal import set_affiliation, upsert_person_by_identifier
+
+    tree = _tree(committed_tenant)
+    alice = upsert_person_by_identifier(
+        SYSTEM, _ext("user"), first_name="Alice", tenant_id=committed_tenant
+    )["id"]
+
+    def hold(cur):  # a merge in progress holds the loser
+        cur.execute("SELECT 1 FROM crm_companies WHERE id = %s FOR UPDATE", (tree["loser"],))
+
+    def finish_the_merge(cur):
+        cur.execute("UPDATE crm_companies SET deleted_at = now() WHERE id = %s", (tree["loser"],))
+
+    _, error = _run_while_blocked(
+        db_dsn,
+        hold,
+        lambda: set_affiliation(alice, tree["loser"], "owner", tenant_id=committed_tenant),
+        finish_the_merge,
+    )
+    assert isinstance(error, ValueError)
+
+
+def test_a_merge_waits_for_an_affiliation_write_and_carries_it(committed_tenant, db_dsn):
+    from robothor.crm.dal import list_affiliations, merge_companies, upsert_person_by_identifier
+
+    tree = _tree(committed_tenant)
+    alice = upsert_person_by_identifier(
+        SYSTEM, _ext("user"), first_name="Alice", tenant_id=committed_tenant
+    )["id"]
+
+    def hold(cur):  # an affiliation write in progress on the loser
+        cur.execute("SELECT 1 FROM crm_companies WHERE id = %s FOR SHARE", (tree["loser"],))
+        cur.execute(
+            "INSERT INTO crm_affiliations (tenant_id, person_id, company_id, role) "
+            "VALUES (%s, %s, %s, 'owner')",
+            (committed_tenant, alice, tree["loser"]),
+        )
+
+    result, error = _run_while_blocked(
+        db_dsn,
+        hold,
+        lambda: merge_companies(tree["keeper"], tree["loser"], tenant_id=committed_tenant),
+    )
+    assert error is None and result is not None
+    rows = list_affiliations(person_id=alice, tenant_id=committed_tenant)
+    assert [(a["companyId"], a["role"]) for a in rows] == [(tree["keeper"], "owner")]
+
+
+def test_a_company_upsert_follows_its_outside_id_through_a_merge(committed_tenant, db_dsn):
+    from robothor.crm.dal import upsert_company_by_identifier
+
+    loser_ext, keeper_ext = _ext(), _ext()
+    loser = upsert_company_by_identifier(
+        SYSTEM, loser_ext, name="Loser", tenant_id=committed_tenant
+    )["id"]
+    keeper = upsert_company_by_identifier(
+        SYSTEM, keeper_ext, name="Keeper", tenant_id=committed_tenant
+    )["id"]
+
+    def hold(cur):  # a merge in progress holds the loser
+        cur.execute("SELECT 1 FROM crm_companies WHERE id = %s FOR UPDATE", (loser,))
+
+    def finish_the_merge(cur):
+        cur.execute(
+            "UPDATE crm_company_identifiers SET company_id = %s WHERE company_id = %s",
+            (keeper, loser),
+        )
+        cur.execute("UPDATE crm_companies SET deleted_at = now() WHERE id = %s", (loser,))
+
+    result, error = _run_while_blocked(
+        db_dsn,
+        hold,
+        lambda: upsert_company_by_identifier(
+            SYSTEM, loser_ext, name="Renamed", tenant_id=committed_tenant
+        ),
+        finish_the_merge,
+    )
+    assert error is None
+    assert result["id"] == keeper and result["deleted"] is False
+
+
+def test_a_person_upsert_follows_its_outside_id_through_a_merge(committed_tenant, db_dsn):
+    from robothor.crm.dal import upsert_person_by_identifier
+
+    loser_ext = _ext("user")
+    loser = upsert_person_by_identifier(
+        SYSTEM, loser_ext, first_name="Alice", tenant_id=committed_tenant
+    )["id"]
+    keeper = upsert_person_by_identifier(
+        SYSTEM, _ext("user"), first_name="Alice", tenant_id=committed_tenant
+    )["id"]
+
+    def hold(cur):  # a merge in progress holds the loser
+        cur.execute("SELECT 1 FROM crm_people WHERE id = %s FOR UPDATE", (loser,))
+
+    def finish_the_merge(cur):
+        cur.execute(
+            "UPDATE contact_identifiers SET person_id = %s WHERE person_id = %s", (keeper, loser)
+        )
+        cur.execute("UPDATE crm_people SET deleted_at = now() WHERE id = %s", (loser,))
+
+    result, error = _run_while_blocked(
+        db_dsn,
+        hold,
+        lambda: upsert_person_by_identifier(
+            SYSTEM, loser_ext, first_name="Alice", tenant_id=committed_tenant
+        ),
+        finish_the_merge,
+    )
+    assert error is None
+    assert result["id"] == keeper and result["deleted"] is False
+
+
+# ── merges, audit, input ─────────────────────────────────────────────────────
+
+
+class TestReviewFollowUps:
+    def test_a_person_cannot_be_merged_into_itself(self, org):
+        from robothor.crm.dal import list_affiliations, merge_people, set_affiliation
+
+        set_affiliation(org["alice"], org["company"], "owner")
+        assert merge_people(org["alice"], org["alice"]) is None
+        assert len(list_affiliations(person_id=org["alice"])) == 1
+
+    def test_a_company_cannot_be_merged_into_itself(self, org):
+        from robothor.crm.dal import get_company, list_affiliations, merge_companies
+        from robothor.crm.dal import set_affiliation as set_aff
+
+        set_aff(org["alice"], org["company"], "owner")
+        assert merge_companies(org["company"], org["company"]) is None
+        assert len(list_affiliations(company_id=org["company"])) == 1
+        assert get_company(org["company"]) is not None
+
+    def test_sync_writes_are_audited_under_their_tenant(self, org):
+        from unittest.mock import patch
+
+        from robothor.crm.dal import (
+            close_affiliation,
+            set_affiliation,
+            set_company_parent,
+            upsert_company_by_identifier,
+            upsert_person_by_identifier,
+        )
+
+        with patch("robothor.audit.logger.log_event") as log_event:
+            upsert_company_by_identifier(SYSTEM, _ext(), name="Audited", tenant_id=DEFAULT_TENANT)
+            upsert_person_by_identifier(
+                SYSTEM, _ext("user"), first_name="Bob", tenant_id=DEFAULT_TENANT
+            )
+            set_company_parent(org["company"], None, tenant_id=DEFAULT_TENANT)
+            set_affiliation(org["alice"], org["company"], "owner", tenant_id=DEFAULT_TENANT)
+            close_affiliation(org["alice"], org["company"], "owner", tenant_id=DEFAULT_TENANT)
+        assert log_event.call_count == 5
+        assert all(c.kwargs.get("tenant_id") == DEFAULT_TENANT for c in log_event.call_args_list)
+
+    @pytest.mark.parametrize("bad", ["not-an-email", "  no-at-sign  "])
+    def test_a_malformed_email_is_refused_not_dropped(self, mock_get_connection, bad):
+        from robothor.crm.dal import upsert_person_by_identifier
+
+        ext = _ext("user")
+        with pytest.raises(ValueError):
+            upsert_person_by_identifier(SYSTEM, ext, first_name="Alice", email=bad)
+        upsert_person_by_identifier(SYSTEM, ext, first_name="Alice", email="alice@example.com")
+        with pytest.raises(ValueError):
+            upsert_person_by_identifier(SYSTEM, ext, first_name="Alice", email=bad)

@@ -262,3 +262,33 @@ async def test_person_affiliations_page_with_a_total(test_client):
         r = await test_client.get(f"/api/people/{PID}/affiliations")
     assert r.json() == page
     assert mock.call_args.kwargs["person_id"] == PID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spelling", [f"urn:uuid:{CID}", "{" + CID + "}", CID.upper()])
+async def test_an_id_reaches_the_data_layer_in_its_canonical_form(test_client, spelling):
+    with patch("routers.people.list_company_children", return_value=[]) as mock:
+        r = await test_client.get(f"/api/companies/{spelling}/children")
+    assert r.status_code == 200
+    assert mock.call_args.args[0] == CID
+
+
+@pytest.mark.asyncio
+async def test_set_affiliation_passes_canonical_ids(test_client):
+    with patch("routers.people.set_affiliation", return_value=AFF) as mock:
+        r = await test_client.post(
+            f"/api/people/{PID.upper()}/affiliations",
+            json={"companyId": f"urn:uuid:{CID}", "role": "owner"},
+        )
+    assert r.status_code == 200
+    assert mock.call_args.args[:2] == (PID, CID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", ["", "%20%20"])
+async def test_a_blank_role_filter_lists_every_role(test_client, blank):
+    page = {"affiliations": [], "total": 0, "offset": 0, "limit": 100, "hasMore": False}
+    with patch("routers.people.list_affiliations_page", return_value=page) as mock:
+        r = await test_client.get(f"/api/companies/{CID}/affiliations?role={blank}")
+    assert r.status_code == 200
+    assert mock.call_args.kwargs["role"] is None

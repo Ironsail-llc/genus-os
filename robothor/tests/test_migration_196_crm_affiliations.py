@@ -18,7 +18,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 MIGRATION = "196_crm_affiliations"
-PREVIOUS = "167_agent_schedules_tenant_key"
+PREVIOUS = "185_workflow_llm_step_types"
 SQL_FILE = REPO / "crm" / "migrations" / f"{MIGRATION}.sql"
 MANIFEST = REPO / "robothor" / "migrations" / "manifest.txt"
 NEW_TABLES = ("crm_company_identifiers", "crm_affiliations")
@@ -288,3 +288,22 @@ def test_deleting_a_parent_leaves_children_without_one(scratch_db) -> None:
     cur.execute("DELETE FROM crm_companies WHERE id = %s", (parent,))
     cur.execute("SELECT parent_company_id FROM crm_companies WHERE id = %s", (child,))
     assert cur.fetchone() == (None,)
+
+
+@pytest.mark.integration
+def test_a_person_with_affiliations_cannot_change_tenant(scratch_db) -> None:
+    """An affiliation and its person stay in one tenant: moving the person to
+    another tenant is refused while an affiliation names it, however the two
+    writes interleave."""
+    db, _ = scratch_db(through=MIGRATION)
+    cur = db.cursor()
+    _seed_tenants(cur)
+    acme = _company(cur, "tenant-a", "Acme")
+    pid = _person(cur, "tenant-a", "Alice")
+    cur.execute(
+        "INSERT INTO crm_affiliations (tenant_id, person_id, company_id, role) "
+        "VALUES ('tenant-a', %s, %s, 'owner')",
+        (pid, acme),
+    )
+    with pytest.raises(psycopg2.errors.ForeignKeyViolation):
+        cur.execute("UPDATE crm_people SET tenant_id = 'tenant-b' WHERE id = %s", (pid,))
