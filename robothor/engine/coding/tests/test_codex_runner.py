@@ -440,6 +440,8 @@ async def test_job_manager_routes_codex_review_job_and_fails_without_auth(
     assert inv.model == "gpt-6.2-astra"
     assert inv.effort == "high"
     assert inv.mode == "review"
+    assert "/etc/genus" in inv.denied_read_paths
+    assert "/etc/genus/gws" not in inv.denied_read_paths
     assert str(codex_home) in inv.denied_read_paths
     assert inv.writable_paths == ()
     assert passed_env["CODEX_HOME"] == str(codex_home)
@@ -506,13 +508,9 @@ def test_code_mode_filesystem_rules_and_argv(tmp_path):
     wt_admin.mkdir(parents=True)
     worktree = tmp_path / "wt"
     worktree.mkdir()
-    home = tmp_path / "home"
-    (home / ".ssh").mkdir(parents=True)
-    workspace = tmp_path / "workspace"
-    (workspace / "brain" / "nested").mkdir(parents=True)
     paths = sandbox.JobPaths(
-        home=home,
-        workspace=workspace,
+        home=tmp_path / "home",
+        workspace=tmp_path / "workspace",
         worktree=worktree,
         git_common_dir=git_dir,
         git_admin_dir=wt_admin,
@@ -522,10 +520,13 @@ def test_code_mode_filesystem_rules_and_argv(tmp_path):
     assert str(worktree) in writable
     assert str(git_dir / "objects") in writable
     assert str(wt_admin) in writable
-    assert str(home / ".ssh") in denied
-    assert str(workspace / "brain") in denied
-    # Non-existent secret paths are omitted so bwrap on a read-only rootfs never fails.
-    assert str(home / ".aws") not in denied
+    assert "/etc/genus" in denied
+    # Descendants under an already-denied parent are collapsed so bwrap never
+    # attempts to mount inside an already-masked directory.
+    assert "/etc/genus/gws" not in denied
+    # Non-existent secret paths remain in the deny list (fail-closed).
+    assert str(tmp_path / "home" / ".aws") in denied
+    assert str(tmp_path / "workspace" / ".vault-key") in denied
 
     argv = build_codex_argv(
         CodexInvocation(
@@ -534,9 +535,10 @@ def test_code_mode_filesystem_rules_and_argv(tmp_path):
             binary="/opt/codex/bin/codex",
             model="gpt-6.2-astra",
             mode="code",
-            # Child path under an already-denied parent must be collapsed.
+            # Child path under an already-denied parent must be collapsed, and
+            # deny must still win over a writable path nested under a denied parent.
             denied_read_paths=(*denied, "/etc/genus", "/etc/genus/gws"),
-            writable_paths=writable,
+            writable_paths=(*writable, "/etc/genus/gws"),
         ),
         schema_path=None,
         last_message_path=tmp_path / "last.json",
