@@ -1,3 +1,9 @@
+## [1.144.0](https://github.com/Ironsail-llc/genus-os/compare/v1.143.0...v1.144.0) (2026-12-01)
+
+### Features
+
+* **coding:** add Codex CLI backend for coding and review jobs (GEN-1063) ([#961](https://github.com/Ironsail-llc/genus-os/issues/961)) ([d64ef34](https://github.com/Ironsail-llc/genus-os/commit/d64ef348cd08e5bf865b8e846365b8e6c8adf256))
+
 ## [1.143.0](https://github.com/Ironsail-llc/genus-os/compare/v1.142.0...v1.143.0) (2026-12-01)
 
 ### Features

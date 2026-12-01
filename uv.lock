@@ -1232,7 +1232,7 @@ wheels = [
 
 [[package]]
 name = "genusos"
-version = "1.143.0"
+version = "1.144.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiogram" },
