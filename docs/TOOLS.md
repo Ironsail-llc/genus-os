@@ -1398,12 +1398,20 @@ to a literal path moves it, behind a group, keyword or wrapper too
 (`{ cd ~; …; }`, `if cd ~; then`, `builtin cd ~`); a relative glob or brace
 word expands there too. An unquoted `cd`, `pushd` or `popd` anywhere else in a
 command (`xargs cd`) or an `eval` makes the directory unknown for the rest of
-the command. `env --chdir`/`env -C` moves only the command it wraps, and only
-when that `env` is the wrapper ahead of the command word, with its options
-read the way `env` reads them (a value-taking option consumes its value, the
-last `-C` wins, nested `env`s resolve in turn); an `env` that is just an
-argument of another command moves nothing, and an option `env` does not have
-leaves that command's directory unknown.
+the command. A wrapper ahead of the command word (`env`, `sudo`, `nice`,
+`nohup`, `time`, `timeout`, `command`, `exec`, `busybox`) is recognised by
+its name whether it is spelled bare or with a path (`/usr/bin/env`, `./env`,
+quoted or escaped), and its own options are read the way it reads them: a
+value-taking option consumes its value, `--` ends the options, and `env`
+treats every `NAME=VALUE` after its options as an assignment. `env -C`/
+`env --chdir` and `sudo -D`/`sudo --chdir` move only the command they wrap;
+the last one wins, nested wrappers resolve in turn, a path with `..` is
+resolved through the filesystem as `chdir()` does, and a wrapped program's own
+`-C` applies inside that directory. An `env` that is just an argument of
+another command moves nothing; an option `env` does not have, or
+`sudo --chroot`, leaves that command's directory unknown. `env -S`/
+`--split-string` is refused: it spells the command inside one string, which
+the guard does not read.
 After a `cd` to a directory the text does not spell, a printing command's
 relative glob that could match a secret's name (`*.key`, `id_*`, `*`) is
 refused; one that could not (`*.txt`) runs. The printing gate lets a bare `*.key`-shaped word
