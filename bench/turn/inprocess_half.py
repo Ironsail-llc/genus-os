@@ -16,7 +16,6 @@ Two things are observed from outside the runner, without changing it:
 from __future__ import annotations
 
 import asyncio
-import gc
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -99,6 +98,7 @@ async def _run(
     from robothor.engine.config import EngineConfig
     from robothor.engine.models import TriggerType
     from robothor.engine.runner import AgentRunner
+    from robothor.engine.startup import freeze_startup_gc
     from robothor.engine.task_registry import get_task_registry
     from robothor.engine.tools import set_runner
 
@@ -178,10 +178,10 @@ async def _run(
                 f"setup {turn['setup_ms']} ms, status {status}"
             )
             if warmup > 0 and i == warmup - 1:
-                # Clear startup/import garbage accumulated during warmup so
-                # measured turns start with clean GC generation counters rather
-                # than tripping a Gen-2 pause mid-run when imports shift.
-                gc.collect()
+                # Match the daemon's post-startup GC posture (collect + freeze)
+                # after warmup so measured turns run against the same GC setup
+                # as production without leftover Turn-1 import counters.
+                freeze_startup_gc()
     finally:
         llm.uninstall()
         runner_logger.removeHandler(setup)

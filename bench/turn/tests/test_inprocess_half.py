@@ -48,10 +48,9 @@ async def test_inprocess_collects_gc_once_after_warmup() -> None:
         patch("robothor.engine.task_registry.get_task_registry", return_value=fake_registry),
         patch.object(inprocess_half, "open_counter", return_value=(fake_counter, {})),
         patch.object(inprocess_half, "_LlmCalls") as mock_llm_cls,
-        patch.object(
-            inprocess_half.gc,
-            "collect",
-            side_effect=lambda: collect_turns.append(seen_turns),
+        patch(
+            "robothor.engine.startup.freeze_startup_gc",
+            side_effect=lambda: collect_turns.append(seen_turns) or 0,
         ),
     ):
         mock_llm_cls.return_value.calls = []
@@ -80,7 +79,7 @@ async def test_inprocess_skips_gc_when_warmup_zero() -> None:
         patch("robothor.engine.task_registry.get_task_registry", return_value=fake_registry),
         patch.object(inprocess_half, "open_counter", return_value=(fake_counter, {})),
         patch.object(inprocess_half, "_LlmCalls") as mock_llm_cls,
-        patch.object(inprocess_half.gc, "collect") as mock_collect,
+        patch("robothor.engine.startup.freeze_startup_gc") as mock_collect,
     ):
         mock_llm_cls.return_value.calls = []
         await inprocess_half._run(
