@@ -13,7 +13,6 @@ Episodes are built nightly by `build_episodes_from_facts()` and stored in
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -22,6 +21,7 @@ from psycopg2.extras import RealDictCursor
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
+from robothor.engine.json_utils import parse_llm_json
 from robothor.llm import ollama as llm_client
 from robothor.memory import generation
 from robothor.memory.vector_tuning import apply_hnsw_session
@@ -121,7 +121,7 @@ async def _summarize_cluster(cluster: list[dict[str, Any]]) -> tuple[str, str]:
             format=schema,
             think=False,
         )
-        data = json.loads(raw) if raw else {}
+        data = parse_llm_json(raw, expect=dict) if raw else {}
         title = (data.get("title") or "").strip() or fallback_title
         summary = (data.get("summary") or "").strip() or fallback_summary
         return title[:200], summary[:1000]

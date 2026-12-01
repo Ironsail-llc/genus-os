@@ -109,6 +109,12 @@ environment file is never shown — only the file's path — and a value from an
 `Environment=` line is masked when the setting is a secret or the name reads
 like a credential. `--json` carries the same under `systemd`.
 
+The operator's assistant has the same verbs as tools: `config_get` and
+`config_set` (with `apply`, which runs through host exec). Both are owner-only.
+The owner's assistant can also `read_file` the instance env file, with the secret
+values masked; every other caller is refused.
+See [The instance's own settings](TOOLS.md#the-instances-own-settings-config_get-config_set-and-reading-an-env-file).
+
 `genus config set NAME VALUE` without `--apply` still writes `config.yaml`,
 and warns on stderr when a unit's own value will keep winning. **`--apply`**
 changes it in the layer that wins:
@@ -165,6 +171,12 @@ says what it is actually doing. **Settings › Flags** is that page: every
 governed flag, its rungs, and the verdict — what the control has done, and when
 it last did it. A change there is live within seconds and needs no restart, and
 it records the reason you type alongside it.
+
+Config lists its sections as soon as it knows which settings exist, and each
+section's values fill in once the instance has read them; config.yaml is read
+once for the whole page, so a slow volume costs one read, not one per setting.
+The list of settings changes only when the bridge restarts, so on every load
+the browser asks whether it changed and downloads it again only when it has.
 
 After a save that is *not* hot, Config shows a banner naming the units to
 restart — `robothor-engine`, `robothor-bridge`, whatever the settings you
@@ -256,7 +268,7 @@ handful of files, each with one job:
 | Telegram bot token | `genus.env` on compose; **nowhere** on `local` | The channel and the doctor read `ROBOTHOR_TELEGRAM_BOT_TOKEN` from the environment, not the vault. `genus init --telegram-token` verifies the token and, on `local`, records only the bot's name. |
 | Slack tokens | The instance vault (`channels/slack/bot_token`, `channels/slack/app_token`) when this install has a master key; `genus.env` otherwise | `genus channel add slack` prompts for each without echoing it and prints where it wrote (a token passed as a flag is refused, not stored). Every surface -- the daemon that starts the inbound bot, the outbound channel, `genus channel verify` and `genus doctor` -- resolves them through the one reader, so either place works and all four agree. [Setting Slack up](channels/slack.md). |
 | Fleet model defaults | `<workspace>/docs/agents/_defaults.yaml` (instance data) | The probed model becomes the fleet primary, with up to two registry fallbacks — merged, never replacing a chain you wrote. |
-| Skills your agents write | `<workspace>/brain/skills` (instance data), or `ROBOTHOR_INSTANCE_SKILLS_DIR` | The skills the platform ships are read-only at `<workspace>/agents/skills`; what an instance learns is its own, so an upgrade never overwrites it and it is never committed. One of its skills shadows a bundled one of the same name. [Platform vs Instance](PLATFORM_INSTANCE.md). |
+| Skills your agents write | `<workspace>/brain/skills` (instance data), or `ROBOTHOR_INSTANCE_SKILLS_DIR` | The skills the platform ships are read-only: they ship with the code (the wheel and the image), and `<workspace>/agents/skills`, when present, is layered over them; what an instance learns is its own, so an upgrade never overwrites it and it is never committed. One of its skills shadows a bundled one of the same name. [Platform vs Instance](PLATFORM_INSTANCE.md). |
 
 A chain that ends on an `ollama_chat/` model keeps answering when no cloud
 credential works, and the engine sizes each call's context against the model it
@@ -297,6 +309,14 @@ So precedence depends on **what the credential is**:
 A name nobody declared is an **application** credential — the safe default,
 because the tokens this rule exists for are exactly the ones the platform has
 never heard of.
+
+**A vault row belongs to one tenant.** A tool reads the row of the tenant making
+the call. The GitHub tools, the PR reviewer and Claude Code jobs read
+`GITHUB_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` this way, so a token stored for the
+root tenant is not returned to a call made in a child tenant. The environment
+is not per tenant: a value an application credential falls back to there is
+read by every tenant the engine serves. Store a token meant for the root alone
+in the root's vault, never in the engine's environment.
 
 The set is a marker on the settings declaration itself (`declare(...,
 secret=True, bootstrap=True)`), never a list maintained beside it. `genus
@@ -354,6 +374,57 @@ Everything else is refused, including any sub-agent one of them spawns — a
 spawned child runs under its own agent id, so its own manifest is what is
 checked.
 
+**Credential intake in chat** is the second way through, and the only other
+one. The default chat agent (`ROBOTHOR_DEFAULT_CHAT_AGENT`) may use the vault
+tools without the tier when all three hold: the person in the conversation is
+an `owner` or `admin`, the run is a top-level run a person started by typing in
+chat (webchat, Telegram, Slack, a plugin channel or the IDE), and the run has
+no parent. The person must be one the channel verified as registered: a
+signed-in webchat or IDE account, or a sender registered with `genus user add`.
+An unregistered Telegram sender in the operator's default chat is given the
+`owner` role but not verified, and is refused; so is a run whose channel
+carries no verified identity at all. The CLI and API triggers do not count: the
+same trigger type carries unattended resumes that run as `owner`. A member or
+viewer, a sub-agent, and a cron, hook or workflow run of the same agent are
+refused.
+
+Intake is also held to what the person TYPED this turn, never to what a tool
+returned and never to the rest of the assembled turn: each channel passes the
+person's own text apart from a quoted message they replied to, an attached
+file's text and a forwarded message, and only that text counts. `vault_set`
+stores a value only when that text carries it as a whole token (not part of a
+longer word), the value is credential-sized (at least 16 characters, or at
+least 8 when it has a character that is not a letter or digit, and never
+letters alone), the value is not a URL, a path or an e-mail address, and it
+sits beside a name for where it goes, in a token of its own: `NAME=value`, or
+the same clause (no newline or `.`, `;`, `!`, `?` between them) within six
+words of the vault key, a reader's name such as `OPENWEATHER_API_KEY`, or the
+vendor, where the clause also says it is a credential (key, token, secret,
+credential, password, or the value right after `name:`). "Review
+https://github.com/example-org/example-app/pull/9" names GitHub only inside the
+value, and hands nothing over. "My openweather key is X; openrouter is fine as
+is" stores X for openweather and never for openrouter. `vault_delete` removes a
+key only when one clause of that text asks for a removal (delete, remove,
+revoke, forget, drop, clear, rotate out), names the key, and says it is a
+credential with a store word or by naming the vault key or a reader's name
+itself, and `vault_list` lists only when it asks for a list. So an instruction
+injected into an email, a web page, a file or a quoted message can make the
+agent store, remove or list only what the person typed. Every refusal carries
+`gate` (`chat_agent`, `role`, `unverified_sender`, `human_chat`,
+`not_handed_over` or `not_requested`) and `unlock`, the sentence the agent can
+give the person. There is no switch for any of it; see
+[Tools](TOOLS.md#credentials-vault_get-vault_set-vault_test-vault_list-vault_delete).
+
+A value stored with `vault_set` is then redacted by value, as
+`<redacted:b2:xxxxxxxx>`, from every later redaction pass (history, stored chat
+messages, the run's task text, logs) — which is what takes a key with no
+recognisable shape, such as 32 bare hex characters, out of the places the
+person's message reached. Each row records `stored_by`, `via` and `run_id` in
+its metadata, and `vault_get` returns them with `last_resolved_at`, when a
+reader in the engine was last served the credential under any name that
+resolves to that row. A `vault_test` probe does not count as use, the stamp is
+per process, and writing a credential clears its own stamp only.
+
 This is deliberately **not** the `role:` field. `role:` feeds RBAC, and setting
 it to a value no `role_permissions` row seeds (`main`, `operator`) denies that
 agent *every* tool under `ROBOTHOR_RBAC_MODE=enforce`. Two postures, two
@@ -402,6 +473,41 @@ default for an existing install) changes nothing and logs per agent exactly what
 what your agents actually need, then promote. New installs start at `enforce`.
 Grants apply on every rung, so promoting is never what first gives an agent a
 credential.
+
+**One class is outside the ladder.** The credentials that open the platform
+itself never reach a child process, on any rung, `off` included: the database
+and cache passwords, the signing keys, the vault's key files, and connection
+strings such as `DATABASE_URL`. No manifest can grant them. A command that needs
+the database goes through a tool instead.
+
+- **Connection settings are judged by value too.** A `ROBOTHOR_DB_*` or
+  `ROBOTHOR_REDIS_*` setting whose value holds a credential (a host set to
+  `postgresql://user:password@host/db`, say) is held back like the password.
+- **libpq's own password variables are removed at startup.** The engine removes
+  `PGPASSWORD` and `PGPASSFILE` from its environment as it starts, and libpq
+  reads them from there. An engine that reaches the database over TCP with
+  either one set and `ROBOTHOR_DB_PASSWORD` empty refuses to start and says so;
+  set `ROBOTHOR_DB_PASSWORD` instead (`PGHOST` counts as the host when
+  `ROBOTHOR_DB_HOST` is empty). Over the local socket it starts and logs a
+  warning, because peer authentication never reads them; a socket install that
+  authenticates with a password must set `ROBOTHOR_DB_PASSWORD`, or every
+  connection fails.
+- **Lifecycle hooks are not on the ladder.** A `command` hook is written by the
+  operator, so it keeps the engine's environment, its own tokens and webhook
+  URLs included, less this class only.
+- **The browser's Playwright driver** is started without this class too.
+  Playwright copies the process environment for its driver itself; the engine
+  wraps that copy when it starts.
+- **One known exception.** The Telegram button that applies an approved
+  proposal runs a script from the instance workspace with the engine's full
+  environment, because the script reads the database from it. The path is
+  fixed but the file is not: anything that can write the workspace can replace
+  it. Keep that script read-only to agents, or leave the button unused.
+- **What it does not stop.** With `ROBOTHOR_DB_HOST` empty the engine connects
+  over the local Unix socket, and if `pg_hba.conf` allows peer authentication
+  there, a child running as the engine's user can connect with no credential at
+  all. Use a TCP host with password authentication, or a distinct database role
+  for the engine, where that matters.
 
 #### What the scrub is not
 
@@ -453,6 +559,30 @@ somebody will think they performed.
 SOPS stays — as the bootstrap layer. See
 [the SOPS runbook](runbooks/SOPS_BOOTSTRAP.md) for shrinking the file to just
 that.
+
+### The Secrets page
+
+**Settings › Secrets** in the Helm is `genus secrets status` for an operator
+who is not on the box. It lists every credential the instance declares or
+holds, and for each one shows whether it is configured, which store holds it
+(vault, environment, both, or neither), when the vault row last changed, and
+which services read it: the restart units the setting's declaration names, or
+`robothor-engine` and `robothor-bridge` for a credential nothing declares. A
+row whose two copies differ says which store is not being served.
+
+It never shows a value, a fingerprint or the vault key a row sits under. The
+bridge route behind it (`GET /api/secrets`) does not send them, is
+operator-only (owner or admin of the platform tenant), and is marked
+`no-store`. On the box, `genus secrets status` shows the served value's
+fingerprint, and `genus doctor` reports when an environment value shadows the
+vault. If the vault cannot be read, the page says so and shows a credential
+with no environment value as unknown rather than missing.
+
+A credential whose last change is more than **90 days** old carries a
+*rotation overdue* chip, and one with no recorded change (an environment-only
+value, or a row from before change times were kept) says *never recorded*.
+The page does not write: set or rotate a credential with `genus vault set`,
+then restart the services listed as its readers.
 
 ### The rules the platform enforces
 
@@ -579,7 +709,7 @@ also have a home of their own, named in the row:
 | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY` (+ `_2`…`_16`) | Provider credentials. They belong to the providers, not to this platform, so they keep the providers' names rather than being renamed into a Genus namespace |
 | `BRAVE_SEARCH_API_KEY` | Brave Search API key. Set it and `web_search` prefers the Brave API; unset means the provider is absent — no call, no error |
 | `AUTH_SECRET` | The dashboard's own Auth.js secret. Read by Next.js, not by the Python settings model. Required, with `GENUS_BRIDGE_SSO_SECRET`, before the dashboard reports ready — see [Deployment](deployment.md#docker-compose) |
-| `REDIS_URL` | A full Redis URL, read by the **event bus** and the service registry only — `RedisConfig.url` in `robothor/config.py` is composed from `ROBOTHOR_REDIS_*` and never reads it. The hazard is the inverse of an override: set one and the other stays on its own default, so set both or neither |
+| `REDIS_URL` | An optional full Redis URL that overrides the `ROBOTHOR_REDIS_*` settings for the **event bus** (and is the service registry's override for the `redis` entry). Unset, the bus composes its URL from `ROBOTHOR_REDIS_HOST`, `_PORT`, `_DB` and `_PASSWORD` — the same settings every other Redis client in the engine uses — so configure the cache through those and leave this unset. Set it and the bus alone follows it: the rest of the engine stays on the settings |
 | `EVENT_BUS_ENABLED`, `EVENT_BUS_MAXLEN` | The Redis Streams event bus: **on** by default, 10,000 entries per stream. Its own page is [Event Bus](event-bus.md) |
 | `BRIDGE_URL`, `ORCHESTRATOR_URL`, `VISION_URL`, `SEARXNG_URL`, `HELM_URL`, `RTSP_URL` | Per-service base-URL overrides in the service registry, which outrank `robothor-services.json`. The MCP server reads `VISION_SERVICE_URL` for the same service — a separate name, and a real trap |
 | `ROBOTHOR_MEMORY_GENERATION_PROVIDER`, `_REMOTE_MODEL`, `_MIN_INTERVAL_S` | Offload memory generation (fact extraction, episode summaries, insight discovery) from the local GPU to a remote provider. Embeddings and reranking always stay local; a remote failure falls back to local Ollama with a `MEMORY_GENERATION_REMOTE_FALLBACK` WARNING |
@@ -598,6 +728,10 @@ to "everything" from a page that is meant to be read-only — add the unit to
 `infra/systemd/` and install it, and the route follows it. `GET /api/logs/units`
 is the live answer for any given box. See
 [Deployment](deployment.md#the-helms-observe-pages).
+
+Where there is no journald (a container), `GENUS_LOGS_URL` is the one logs
+setting: a credential-free link to where this deployment's logs are viewed,
+which the Logs page offers as **Open logs**. Helm sets it from `logs.url`.
 
 ## Channels
 
@@ -618,6 +752,66 @@ fingerprint. **Adding a channel's token is still `genus channel add` on the
 box** (and `genus init --telegram-token` for Telegram) — there is no API that
 writes channel credentials, by design.
 
+### Many conversations at once
+
+A receiving channel — Slack, or a plugin channel such as a public chat widget —
+runs every inbound message through one shared pipeline, and that pipeline keeps
+three promises. Different conversations run concurrently and never wait on each
+other. Two messages in **one** conversation (one session key) run one after the
+other, so the second sees the first's exchange in its history. And all receiving
+channels together have at most `ROBOTHOR_CHANNEL_MAX_CONCURRENT_RUNS` runs in
+flight (default 8): a message over the cap waits for a slot rather than being
+refused. A run waiting on `ask_user` keeps its slot until it is answered or its
+bounded wait times out, so a few unanswered questions can hold the cap. The
+pipeline reads the cap on every message rather than once at start,
+so it is declared `restart: no`: a new value applies as soon as the engine's
+settings are re-read.
+
+Each successful exchange is appended to the conversation's session history
+(trimmed to the platform's usual window) and saved through the same chat store
+the Helm uses, so a channel conversation is remembered across restarts; only a
+run that completed with output is recorded — a refused, failed, timed-out or
+empty one records nothing. Ordering and the cap are per engine
+process: a deployment with several replicas orders and caps within each one. A channel
+can opt out per message, or hand the run only the last few turns, through
+`handle_message`'s `record_turn` and `history_limit` arguments
+([Plugins](PLUGINS.md)).
+
+### Interactive turns and background work
+
+Every run shares one event loop, so a burst of scheduled and hook runs could
+hold the thread workers and the local inference slots a person's turn needs.
+The engine therefore splits work into two lanes.
+**Interactive** is a run a person is waiting on: Telegram, the chat panel,
+Slack, plugin channels, the IDE and the CLI. **Background** is everything else:
+cron, hooks, workflows, autodream, the curator, memory ingest and embeddings,
+and the post-turn saves. Background runs are capped by
+`ROBOTHOR_MAX_CONCURRENT_BACKGROUND` (default 2); interactive runs are uncapped
+by default (`ROBOTHOR_MAX_CONCURRENT_INTERACTIVE`, default 0). A cap there queues a turn,
+with no deadline, while other turns hold the slots, including turns waiting on
+an `ask_user` answer. Each lane has its own thread workers, so blocking
+background work cannot delay a turn's own blocking calls. When the interactive
+lane is capped and a turn is waiting, a background run asking for a slot holds
+back for up to `ROBOTHOR_LANE_BACKGROUND_YIELD_MS` (default 200): this frees no
+interactive slot, but leaves the loop, the CPU and local inference to the turns
+already running. On a device with two or more local inference slots, one is kept for interactive requests, and a waiting
+interactive request is served first.
+
+A run waiting for its lane has not started: no timeout or budget is touched
+while it waits, and a queued workflow's run row is `pending`, with no start
+time, until it takes its slot, so it never reads as a stuck run. The scheduler
+and the workflow engine take the slot before starting their own clocks (a cron run's safety timeout, a workflow's
+`timeout_seconds`), so a run queued behind a burst is never timed out, or
+counted toward its circuit breaker, for waiting. A whole workflow holds one
+background slot and its steps share it. `ROBOTHOR_MAX_CONCURRENT_BACKGROUND`
+never goes below 1. A sub-agent a run waits on shares its parent's slot.
+Work a turn leaves running after it ends, such as the background review fork,
+is background: its thread calls go to background workers, and a run it starts
+takes its own background slot. Hook runs also still share the fleet's
+`max_concurrent_agents` limit. Occupancy is on `GET /health` under
+`execution_lanes` and in the `robothor_lane_active` and `robothor_lane_waiting`
+gauges ([Observability](OBSERVABILITY.md)).
+
 ### How replies look in Telegram
 
 Agents write Markdown; Telegram is read on a phone. Every Telegram send goes
@@ -635,6 +829,39 @@ goes out. `ROBOTHOR_TELEGRAM_RICH_MESSAGES=0` turns the rich path off. Runs
 whose words reach Telegram (an interactive Telegram turn, or a manifest with
 `delivery.mode: announce` to `channel: telegram`) are also told so in their
 engine-context turn, so the model writes for a phone in the first place.
+
+### How replies look in the chat panel
+
+The dashboard's chat panel renders agent replies as Markdown — paragraphs,
+lists, headings, tables and links (which open in a new tab; footnote anchors
+stay on the page) — with typography that follows the light or dark theme. A
+webchat turn (the chat panel, and the terminal client, which shows plain text)
+gets a note in its engine-context turn, in these words: "This reply is read in
+a chat view. Answer the question first. Use short paragraphs with a blank line
+between them. Use headings and lists only when they help the reader, and bold
+sparingly. Do not give a multi-section overview of what you can do unless
+asked." The note lives in `WEBCHAT_SURFACE_NOTE` in
+`robothor/engine/prompts.py`.
+
+## Integrations
+
+The `integrations` group holds the settings for external systems the instance
+watches. Today that is one n8n instance: `ROBOTHOR_N8N_ENABLED`,
+`ROBOTHOR_N8N_BASE_URL`, `ROBOTHOR_N8N_API_KEY` (a secret, resolved from the
+vault first) and `ROBOTHOR_N8N_POLL_SECONDS`. All are off or empty by default.
+See [n8n monitoring](integrations/n8n.md) for setup, what is polled and what
+alerts, and the [settings reference](reference/configuration.md#integrations)
+for the full table.
+
+The group also holds the read-only Datadog access: `ROBOTHOR_DATADOG_API_KEY`
+and `ROBOTHOR_DATADOG_APP_KEY` (secrets, one instance-wide credential),
+`ROBOTHOR_DATADOG_SITE` and `ROBOTHOR_DATADOG_SCOPES` (what each tenant may
+read). See [Reading Datadog from Genus](OBSERVABILITY.md#reading-datadog-from-genus).
+The Datadog watch and Datadog alerts need no setting of their own: each
+finding and alert is delivered in its own tenant through the normal alerts
+path (`ROBOTHOR_ALERT_COOLDOWN_SECONDS`, `ROBOTHOR_ALERT_FALLBACK_CHANNELS`);
+see [Genus watches Datadog](OBSERVABILITY.md#genus-watches-datadog) and
+[Datadog alerts into Genus](OBSERVABILITY.md#datadog-alerts-into-genus).
 
 ## Plugins
 
@@ -707,7 +934,8 @@ What the settings do not tell you:
 accounts any more. Six operator-only Bridge routes, all scoped to the caller's
 own tenant — an account in another tenant answers 404, never 403. The Helm's
 **Settings › Users & roles** page is built on exactly these, and adds nothing of
-its own: it shows an SSO grant's expiry and issuer once, because a binding grant
+its own: an invite defaults to SSO when the instance has an identity provider,
+and it shows an SSO grant's expiry and issuer once, because a binding grant
 carries no secret to re-read — the first verified sign-in for that address spends
 it. No mail is sent by any of this; the operator passes the invitation on.
 
@@ -717,7 +945,7 @@ it. No mail is sent by any of this; the operator passes the invitation on.
 | `GET /api/users` | Every account in the tenant: id, address, display name, role, status, whether it is bound to an identity provider, whether MFA is enrolled, last sign-in. Never a password hash, an MFA secret or an IdP subject. |
 | `POST /api/users` | Creates the `user_accounts` row — **narrower than `genus user add`**, which also writes the CRM person, the tenant membership and the channel identifiers. `{"sso": true}` also arms a one-shot SSO binding grant and returns its id, expiry and issuer pin. |
 | `PATCH /api/users/{id}` | Role, display name, `status: active\|disabled`. |
-| `POST /api/users/{id}/binding-grant` | Arms a fresh one-hour binding grant for an existing account, pinned to the configured issuer when the appliance has exactly one. |
+| `POST /api/users/{id}/binding-grant` | Arms a fresh binding grant for an existing account (seven days unless `GENUS_INVITE_GRANT_TTL_SECONDS` says otherwise), pinned to the configured issuer when the appliance has exactly one. |
 | `GET /api/users/{id}/binding-grants` | Every grant armed for that account, live or spent. |
 
 **The owner role is not an ordinary role here.** Only an owner may grant or
@@ -732,7 +960,71 @@ refresh token keeps working for up to thirty days. Changing the owner is
 
 Not here, and still `genus user` on the box: setting a password, resetting a
 second factor, and deleting an account. Nothing on this surface sends mail, so
-an invited person has to be told out of band.
+an invited person has to be told out of band: the page offers instructions to
+copy that send them to the dashboard to choose "Sign in with SSO", never to the
+identity provider's own address.
+
+### Tenant switching over the API
+
+On a deployment that serves a tenant hierarchy, a root-tenant owner or admin
+can act in a descendant tenant. Off unless `GENUS_TENANT_SWITCH_MODE=enforce`,
+and enforce additionally requires row-level security to be genuinely
+enforcing — see [Tenant isolation](runbooks/TENANT_RLS.md#tenant-switching).
+
+| Route | What it does |
+|-------|--------------|
+| `GET /api/tenants/accessible` | Any signed-in human: `[{id, display_name, parent_tenant_id, is_home}]`, home first. Owners and admins also get their home's descendants; every other role gets only its home. |
+| `POST /api/auth/switch-tenant` | `{"tenant": "<id>"}` → `{access_token, refresh_token: null, user}`, the access token acting in that tenant (`tid`, `home_tid`, `act`). Naming the home tenant switches back. The refresh token is unchanged and keeps the home tenant. |
+
+### The command centre over the API
+
+`GET /api/org/overview` answers a human `owner` or `admin` signed in to their
+own tenant (not acting in another) with how their tenant and each of its
+descendants is doing. A member or other role, a service token, or a person
+acting in another tenant gets a `403`.
+
+| Field | Meaning |
+|-------|---------|
+| `as_of` | When the figures were read, for the whole reply. |
+| `home_tenant_id` | The caller's tenant, whose entry is in `tenants`. |
+| `has_children` | `false` when the tenant has no descendants; `tenants` then holds only its own entry. |
+| `switching_enabled` | Whether `GENUS_TENANT_SWITCH_MODE` is `enforce`, so a switch into a listed tenant can succeed. |
+| `tenants` | One entry per tenant, in the shape the `org_overview` tool returns ([Tools](TOOLS.md#child-tenants-org_overview-the-tenant-argument-and-dry_run)), including `status: "error"` with an `error` for a tenant that could not be read. |
+
+Every descendant read writes an `org.overview` audit row filed under that
+descendant, so each call leaves one row per child. The dashboard calls it only
+when its page is opened or refreshed. The Helm's page over this route is described in
+[Tenant hierarchy](runbooks/TENANT_HIERARCHY.md#the-command-centre).
+
+### Remote tools over the API
+
+`GET /api/org/connections` answers the same callers as `/api/org/overview`
+(a human `owner` or `admin` at home; anyone else `403`) with what each
+descendant's engine offers its parent through remote tools. The home tenant is
+not in `tenants`. Each engine is asked concurrently with a 10-second budget, so
+one slow or stopped engine is that entry's `status: "error"` and never holds
+the reply.
+
+| Field | Meaning |
+|-------|---------|
+| `as_of` | When the reply was assembled. |
+| `home_tenant_id` | The caller's tenant. |
+| `tenants` | One entry per descendant: `tenant_id`, `display_name`, `status` (`ok` or `error`), `error` (null when `ok`), and the engine's `plugins` (name, version, enabled), `tools` (name, plugin, `read` or `write`, attestations, short description) and `checks` (the plugins' doctor checks: name, status, short detail; secrets are redacted, filesystem paths replaced and any URL cut to its scheme, host and port). |
+
+Each descendant asked writes an `org.connections` audit row filed under it.
+
+`GET /api/org/remote/catalogue?tenant=<id>[&tool=<name>]` and `POST
+/api/org/remote/call` are for engines only: a service token carrying the
+`org:remote` scope (a person, whatever their role, gets `403`). The token's
+tenant is the home tenant. The bridge refuses an unknown or non-descendant
+target with `404` and the engine's unreachable sentence, checks the mode and
+who the call is for, then forwards to the target's engine (up to 165 seconds,
+one attempt) with its own `GENUS_ORG_REMOTE_ATTESTATIONS`, and answers with the
+target's status and body unchanged. Refusals have the body
+`{"error": "<code>", "message": "...", "attestation": null}`. Each call writes an
+`org.remote_call` (or `org.remote_catalogue`) audit row filed under the target,
+with a digest of the arguments, never the arguments. The agent's side is in
+[Tools](TOOLS.md#a-child-companys-own-tools-org_tools-org_tool_read-org_tool_write).
 
 ### The forwarded client address needs two allowlists to agree
 
@@ -795,6 +1087,26 @@ field a plugin reads — but two things do run `strict`: `genus doctor`'s
 manifest directory, and the repository's own template test, against every
 bundle under `templates/agents/`. So an unknown key is a recommended doctor
 finding on a live box and a hard failure in CI for a shipped template.
+
+### When a chat turn pays for a planner call
+
+A planning phase is a separate LLM call made before the tool loop. The router
+calls any message over 500 characters complex, but length alone does not buy
+that call on a chat turn: a Telegram, webchat or plugin-channel turn plans only
+when one of these holds:
+
+- the turn is in plan mode, or executes an approved plan;
+- the manifest asks for it (`planning_enabled: true` or
+  `difficulty_class: complex`);
+- the message lists at least three steps: numbered or bulleted lines, or the
+  words "then", "after that", "afterwards" and "finally" between actions. This
+  is a text match, not a model call, and it only keeps a plan the length rule
+  would have made; a short message is routed as any other run.
+
+The run keeps the rest of the complex profile (verification, checkpoints,
+scratchpad), and the model it runs on and its fallback chain do not change.
+Scheduled, workflow, hook and sub-agent runs keep the length rule. The
+classified deadline is written once per run, after routing and any planning.
 
 ## Web fetch and web search
 
@@ -859,6 +1171,19 @@ An agent can force one provider with the tool's `provider` argument
 runs the chain above. `ROBOTHOR_WEB_SEARCH_BROWSER_FALLBACK=off` disables the *implicit*
 browser fallback (it drives a headed browser on the operator's display); an
 explicit `provider="browser"` still runs.
+
+## Budgets and stops
+
+The fleet hourly cost cap (`ROBOTHOR_HOURLY_COST_CAP_USD`, 5.0) reports and
+never stops a run: a run that reaches it carries a `budget_stop` step with mode
+`observe`, the existing alert is raised, and the run continues. The per-run
+runaway-token hard cap (`ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS`, 5,000,000) stops
+the run that reaches it: the step has mode `enforce`, the run is marked
+`budget_exhausted` with the reason, a critical alert is raised, and the person
+who asked is told the request grew too large to finish and to narrow or split
+it. Raise the number for an instance whose runs legitimately need more. `genus doctor --only budget_stops.recent`
+counts the last day's stops. The full inventory of budgets, caps and stops is
+in `docs/BUDGETS_AND_STOPS.md` (repository only).
 
 ## Failure-mode detectors
 

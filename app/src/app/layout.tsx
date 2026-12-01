@@ -2,8 +2,10 @@ import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { SessionProvider } from "next-auth/react";
 import { RuntimeConfigProvider } from "@/components/runtime-config";
+import { marketplaceUrl } from "@/lib/marketplace-url";
 import { ThemeProvider } from "@/components/theme-provider";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { WebVitals } from "@/components/web-vitals";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -19,7 +21,6 @@ const geistMono = Geist_Mono({
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  maximumScale: 1,
 };
 
 export const metadata: Metadata = {
@@ -39,15 +40,17 @@ export default function RootLayout({
   // in the standalone image instead of baking it into the browser bundle.
   const runtimeValue = (name: string) => process.env[name];
   const aiName = runtimeValue("NEXT_PUBLIC_AI_NAME") || "Robothor";
+  const marketplace = marketplaceUrl(runtimeValue("NEXT_PUBLIC_PROGRAMMATIC_RESOURCES_URL"));
 
   return (
     <html lang="en" suppressHydrationWarning>
       <body
         className={`${geistSans.variable} ${geistMono.variable} antialiased`}
       >
+        <WebVitals />
         <ThemeProvider>
           <SessionProvider>
-            <RuntimeConfigProvider aiName={aiName}>
+            <RuntimeConfigProvider aiName={aiName} marketplaceUrl={marketplace}>
               <TooltipProvider>{children}</TooltipProvider>
             </RuntimeConfigProvider>
           </SessionProvider>

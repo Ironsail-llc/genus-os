@@ -28,6 +28,10 @@ DRAIN_THRESHOLD = 60_000
 # Number of recent messages to always keep verbatim
 KEEP_RECENT = 20
 
+# Compaction v2 backoff yields once the context is this far past the trigger
+# (the same 1.2x ContextControl.skip uses for "materially larger").
+BACKOFF_YIELD_RATIO = 1.2
+
 # ── Compression hooks ──────────────────────────────────────────────
 
 _pre_compress_hooks: list[Callable[..., Any]] = []
@@ -47,7 +51,7 @@ def register_post_compress_hook(fn: Callable[..., Any]) -> None:
 # Flat char-equivalent cost of an image block (≈1500 tokens after the /4),
 # matching typical vision token accounting. Used so multimodal content is
 # sized realistically — and so stripping an image to a text placeholder
-# (compaction G7 / Rip 18) produces a *visible* token reduction.
+# (the compaction pre-pass) produces a *visible* token reduction.
 _IMAGE_CHARS_EQUIV = 6000
 
 
@@ -143,6 +147,36 @@ def estimate_tokens(messages: list[dict[str, Any]], model: str | None = None) ->
     return (total_chars // 4) + (tool_call_count * 400)
 
 
+def estimate_context_tokens(messages: list[dict[str, Any]], model: str | None = None) -> int:
+    """The size compaction decides, drains and reports by.
+
+    The SAME number the trigger reads (``context_fit.estimate_for``): the trigger
+    used to price dense JSON at what it costs while everything behind it —
+    ``maybe_compress``, ``compact``, ``drain_history`` — re-measured at a flat
+    four characters a token, 0.28x of the truth on that content. A turn of large
+    tool results crossed the trigger, compaction measured itself under it and
+    returned unchanged, and the in-loop log said "Proactive compaction" on every
+    iteration while the conversation grew to 900k tokens. One estimator, so the
+    trigger and the work it triggers cannot disagree.
+
+    ``estimate_tokens`` is taken too (the larger wins) so a caller that patches
+    the flat heuristic still steers this one.
+    """
+    from robothor.engine.context_fit import estimate_for
+
+    return max(estimate_tokens(messages, model), estimate_for(messages, model))
+
+
+def _min_gap_iterations() -> int:
+    """``ROBOTHOR_COMPACTION_MIN_GAP_ITERATIONS``; never fails on config."""
+    from robothor.settings import get_settings
+
+    try:
+        return max(0, int(get_settings().providers.compaction_min_gap_iterations))
+    except Exception:  # noqa: BLE001 — compaction must never fail on config
+        return 3
+
+
 def _clear_old_tool_results(
     messages: list[dict[str, Any]], keep_last: int = 10
 ) -> list[dict[str, Any]]:
@@ -160,6 +194,19 @@ def _clear_old_tool_results(
                 "content": f"[tool result: {summary}]",
             }
     return messages
+
+
+def _text_of(content: Any) -> str:
+    """A turn's text: the string, or the text blocks of a multimodal list."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(b.get("text", ""))
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
+    return ""
 
 
 def _pin_active_request(messages: list[dict[str, Any]], request: str) -> list[dict[str, Any]]:
@@ -184,7 +231,7 @@ def _pin_active_request(messages: list[dict[str, Any]], request: str) -> list[di
         for i in range(len(messages) - 1, -1, -1):
             msg = messages[i]
             content = msg.get("content")
-            if msg.get("role") == "user" and isinstance(content, str) and wanted in content:
+            if msg.get("role") == "user" and wanted in _text_of(content):
                 return [*messages[:i], {**msg, PIN_KEY: ACTIVE_REQUEST_PIN}, *messages[i + 1 :]]
     # No surviving user turn to mark (a resumed or already-compacted history):
     # one pinned developer turn, which the idempotence check above then keeps
@@ -205,20 +252,20 @@ async def maybe_compress(
     models: list[str] | None = None,
     threshold: int | None = None,
     broken_models: set[str] | None = None,
+    preferred_model: str | None = None,
 ) -> list[dict[str, Any]]:
     """Compress conversation if above threshold.
 
     Returns potentially compressed message list. Original list is not modified.
 
-    Delegates to the graduated 4-pass compaction system:
-    1. Tool result thinning (heuristic summaries)
-    2. Structured fact extraction (LLM → retained context)
-    3. Segmented LLM summary (chunked, not lossy single-pass)
-    4. Progressive pruning (drop oldest summaries, keep facts)
+    Delegates to ``compaction.compact``: an LLM-free pre-pass, then one
+    iterative summary on the agent's chain plus retained facts, freezing the
+    messages when no model can summarise. A run does not compact again within
+    ``ROBOTHOR_COMPACTION_MIN_GAP_ITERATIONS`` unless far past the trigger.
 
     Args:
         messages: The conversation messages to potentially compress.
-        models: Optional list of models (first is used for summarization).
+        models: The agent's model chain (the fleet chain when empty).
         threshold: Token threshold for compression. Defaults to COMPRESS_THRESHOLD (80K).
     """
     from robothor.engine.compaction import compact
@@ -230,14 +277,39 @@ async def maybe_compress(
     from robothor.engine.context_fit import next_reachable_model
 
     model = next_reachable_model(models or [], broken_models)
-    est = await asyncio.to_thread(estimate_tokens, messages, model or None)
-    if est < compress_at:
-        return messages
-
+    est = await asyncio.to_thread(estimate_context_tokens, messages, model or None)
     from robothor.engine.context_control import control, fingerprint
 
     state = control.get()
+    if state is not None:
+        state.last_outcome = ""
+    if est < compress_at:
+        return messages
+
     if state is not None and state.skip(messages, model, compress_at, est):
+        state.last_outcome = (
+            "unchanged since the last compaction"
+            if state.fingerprint == fingerprint(messages)
+            else f"what compaction protects (~{state.stalled_tokens:,} tokens) does not fit "
+            "the trigger; it retries once the context grows by a fifth"
+        )
+        return messages
+    # The gap damps small growth only: a context far past the trigger is
+    # summarised anyway, or the ceiling would drop what a summary could keep.
+    if (
+        state is not None
+        and est < compress_at * BACKOFF_YIELD_RATIO
+        and state.backing_off(_min_gap_iterations())
+    ):
+        logger.info(
+            "Compaction: backing off at iteration %d (last compaction at %s)",
+            state.iteration,
+            state.last_compaction_iteration,
+        )
+        state.last_outcome = (
+            f"backing off: compacted at iteration {state.last_compaction_iteration}, "
+            f"within {_min_gap_iterations()} iterations"
+        )
         return messages
     started = time.monotonic()
     if state is not None and state.active_request:
@@ -262,13 +334,14 @@ async def maybe_compress(
         except Exception as e:
             logger.debug("Pre-compress hook failed: %s", e)
 
-    # Delegate to graduated compaction
+    # Delegate to compaction
     result = await compact(
         messages,
         models=models,
         threshold=compress_at,
         drain_to=min(DRAIN_THRESHOLD, max(1, int(compress_at * 0.75))),
         broken_models=broken_models,
+        preferred_model=preferred_model or (state.compaction_model if state else None) or None,
     )
 
     compressed = _restore_output_contract(messages, result.messages)
@@ -280,13 +353,40 @@ async def maybe_compress(
     # Off the loop for the same reason as the two estimates above, and more so:
     # this one prices every drop candidate. Measured at 2024ms on a real
     # 121-message history, which is 2s of stalled Telegram, /health and cron.
-    compressed = await asyncio.to_thread(drain_history, compressed, model, target)
-    after = await asyncio.to_thread(estimate_tokens, compressed, model or None)
+    # Freeze on failure: a summary that could not be written must not be
+    # followed by a drain that drops the middle it was meant to replace. The
+    # provider ceiling is still enforced by the caller.
+    #
+    # Last resort only: draining drops whole exchanges, stubs and all, oldest
+    # first, and the oldest result is often the one the task started from.
+    # Measured in a lab run, a pass that ended a few dozen tokens over the drain
+    # target dropped the only result holding the fact the answer needed. Below
+    # the trigger the context already fits; the next pass elides again.
+    if not result.degraded and (
+        await asyncio.to_thread(estimate_context_tokens, compressed, model or None) >= compress_at
+    ):
+        compressed = await asyncio.to_thread(drain_history, compressed, model, target)
+    after = await asyncio.to_thread(estimate_context_tokens, compressed, model or None)
     if state is not None:
+        from robothor.engine.compaction import newest_exchange_start
+
         state.fingerprint = fingerprint(compressed)
         state.model = model
         state.threshold = compress_at
-        state.stalled_tokens = after if after >= compress_at else 0
+        # Stalled means what compaction must KEEP cannot fit. The newest
+        # exchange is kept only until the model has read it, so it does not
+        # count: one oversized result must not hold every later pass off.
+        newest = compressed[newest_exchange_start(compressed) :]
+        unshrinkable = after - await asyncio.to_thread(
+            estimate_context_tokens, newest, model or None
+        )
+        state.stalled_tokens = after if unshrinkable >= compress_at else 0
+        if after >= est:
+            state.last_outcome = (
+                "degraded: no model could summarize"
+                if result.degraded
+                else "nothing older than the newest results could be elided or summarized"
+            )
         state.measurements.append(
             {
                 "duration_ms": int((time.monotonic() - started) * 1000),
@@ -294,8 +394,11 @@ async def maybe_compress(
                 "tokens_after": after,
                 "target_tokens": target,
                 "target_reached": after <= target,
+                "degraded": result.degraded,
             }
         )
+        state.last_compaction_iteration = state.iteration
+        state.degraded = state.degraded or result.degraded
     logger.info(
         "Compaction complete: %d → %d messages, ~%d → ~%d tokens, "
         "%d facts extracted, %d passes used",

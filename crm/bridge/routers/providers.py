@@ -1,6 +1,8 @@
 """Providers, models and fleet defaults — the operator-facing front door.
 
-Every route here is ``require_operator`` first line and audited, and the split
+Every route here is ``require_tenant_admin`` first line and audited — the
+keys are the ACTING tenant's vault rows and its engine reloads them — except
+the fleet-default write, which is a file on this host and root-only, and the split
 with the engine is deliberate: the engine owns the key pool, the model
 registry and the process litellm reads credentials from, so it answers "is
 this configured" and "does this key work". The bridge owns the vault write and
@@ -18,12 +20,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import tempfile
-from pathlib import Path
 from typing import Any
 
-import yaml
+from deps import get_tenant_id
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, SecretStr
@@ -33,7 +32,7 @@ from robothor.engine.key_pool import MAX_KEY_SLOTS, key_fingerprint, provider_by
 from robothor.vault.naming import provider_key
 from routers._audit import audited
 from routers._engine_client import engine_request
-from routers._operator import require_operator
+from routers._operator import require_root_operator, require_tenant_admin
 
 logger = logging.getLogger(__name__)
 
@@ -91,21 +90,8 @@ class TestConnectionProxy(BaseModel):
 class DefaultsWrite(BaseModel):
     model: str = Field(min_length=1)
     fallbacks: list[str] = Field(default_factory=list)
-
-
-def _manifest_dir() -> Path:
-    """The directory the ENGINE loads manifests from.
-
-    Resolved through ``EngineConfig`` — the same authority
-    ``admin_providers`` reads — because the bridge's own
-    ``ROBOTHOR_AGENTS_DIR`` is the legacy *fleet-listing* override and is not
-    necessarily where the engine looks. Writing ``_defaults.yaml`` to the
-    listing directory produced a save that reported success, survived a
-    reload, and changed nothing about which model the fleet actually ran.
-    """
-    from robothor.engine.config import EngineConfig
-
-    return EngineConfig.from_env().manifest_dir
+    # The visual canvas's model; ``null`` means "same as the fleet default".
+    canvas: str | None = Field(default=None, min_length=1)
 
 
 def _known_provider(provider_id: str) -> Any:
@@ -135,26 +121,26 @@ def _proxied(status: int, body: Any) -> JSONResponse:
     return JSONResponse(content=body, status_code=status)
 
 
-async def _reload_engine_secrets() -> None:
+async def _reload_engine_secrets(tenant: str) -> None:
     """Tell the engine to pick the new credential up.
 
     Without this the vault row exists and the running engine keeps dialling
     the key it started with: "saved" and "in use" would be different states
     with nothing in the UI to tell them apart.
     """
-    status, _ = await engine_request("POST", "/api/admin/secrets/reload")
+    status, _ = await engine_request("POST", "/api/admin/secrets/reload", tenant=tenant)
     if status >= 400:
         logger.warning("Engine refused a secrets reload (status %s)", status)
 
 
-async def _occupied_slots(provider_id: str) -> set[int]:
+async def _occupied_slots(provider_id: str, tenant: str) -> set[int]:
     """Which storage slots this provider already holds, per the engine.
 
     Asked of the engine rather than computed here: the engine is the process
     that resolves credentials, and the bridge's own view of the vault and the
     environment is not the one that decides what gets dialled.
     """
-    status, body = await engine_request("GET", "/api/admin/providers")
+    status, body = await engine_request("GET", "/api/admin/providers", tenant=tenant)
     if status >= 400 or not isinstance(body, dict):
         raise HTTPException(status_code=502, detail="could not read the provider state")
     for provider in body.get("providers", []):
@@ -163,7 +149,7 @@ async def _occupied_slots(provider_id: str) -> set[int]:
     return set()
 
 
-async def _refuse_a_numbering_gap(provider_id: str, slot: int) -> None:
+async def _refuse_a_numbering_gap(provider_id: str, slot: int, tenant: str) -> None:
     """A spare must extend the run, not start a second one past a hole.
 
     The pool walks slots from 1 and stops at the first empty one, so writing
@@ -175,7 +161,7 @@ async def _refuse_a_numbering_gap(provider_id: str, slot: int) -> None:
     """
     if slot == 1:
         return
-    occupied = await _occupied_slots(provider_id)
+    occupied = await _occupied_slots(provider_id, tenant)
     missing = [n for n in range(1, slot) if n not in occupied]
     if missing:
         raise HTTPException(
@@ -187,7 +173,7 @@ async def _refuse_a_numbering_gap(provider_id: str, slot: int) -> None:
         )
 
 
-async def _refuse_to_strand_a_spare(provider_id: str, slot: int) -> None:
+async def _refuse_to_strand_a_spare(provider_id: str, slot: int, tenant: str) -> None:
     """Removing a slot below an occupied one is the numbering gap, from the
     other side.
 
@@ -201,7 +187,7 @@ async def _refuse_to_strand_a_spare(provider_id: str, slot: int) -> None:
     """
     if slot >= MAX_KEY_SLOTS:
         return
-    higher = sorted(n for n in await _occupied_slots(provider_id) if n > slot)
+    higher = sorted(n for n in await _occupied_slots(provider_id, tenant) if n > slot)
     if higher:
         raise HTTPException(
             status_code=409,
@@ -212,28 +198,40 @@ async def _refuse_to_strand_a_spare(provider_id: str, slot: int) -> None:
         )
 
 
-async def _reload_engine_defaults() -> bool:
-    """Ask the engine to re-read ``_defaults.yaml``. True if it confirmed."""
-    status, body = await engine_request("POST", "/api/admin/defaults/reload")
-    if status >= 400:
-        logger.warning("Engine refused a defaults reload (status %s)", status)
-        return False
-    return bool(isinstance(body, dict) and body.get("reloaded"))
+async def _write_engine_defaults(
+    primary: str, fallbacks: list[str], **extra: Any
+) -> tuple[int, Any]:
+    """Ask the engine to write the fleet's default model block and reload it.
+
+    One call, because the engine validates, writes and reloads in the same
+    request: there is no window in which the file says one model and the fleet
+    runs another. ``(status, body)`` exactly as the engine answered.
+
+    ``extra`` carries the optional keys (``canvas``) only when the caller
+    names them, so a caller that does not know about them cannot clear them.
+    """
+    return await engine_request(
+        "PUT",
+        "/api/admin/defaults",
+        json={"model": primary, "fallbacks": list(fallbacks), **extra},
+    )
 
 
 @router.get("/api/providers")
 async def list_providers(request: Request) -> JSONResponse:
     """Which providers hold a credential, from where, and in what state."""
-    require_operator(request)
-    status, body = await engine_request("GET", "/api/admin/providers")
+    require_tenant_admin(request)
+    status, body = await engine_request(
+        "GET", "/api/admin/providers", tenant=get_tenant_id(request)
+    )
     return _proxied(status, body)
 
 
 @router.get("/api/models")
 async def list_models(request: Request) -> JSONResponse:
     """Every model the engine can route to, curated registry plus plugins."""
-    require_operator(request)
-    status, body = await engine_request("GET", "/api/admin/models")
+    require_tenant_admin(request)
+    status, body = await engine_request("GET", "/api/admin/models", tenant=get_tenant_id(request))
     return _proxied(status, body)
 
 
@@ -242,19 +240,24 @@ async def set_provider_key(
     provider_id: str, position: int, body: KeyWrite, request: Request
 ) -> dict[str, Any]:
     """Store one provider credential and put it into service."""
-    actor = require_operator(request)
+    actor = require_tenant_admin(request)
     spec = _known_provider(provider_id)
     slot = _validated_position(position)
     value = body.api_key.get_secret_value().strip()
     if not value:
         raise HTTPException(status_code=422, detail="api_key must not be empty")
-    await _refuse_a_numbering_gap(spec.id, slot)
+    tenant = get_tenant_id(request)
+    await _refuse_a_numbering_gap(spec.id, slot, tenant)
 
     # psycopg2 is synchronous; this handler is async because it awaits the
     # engine, so the database write goes to a worker thread rather than
-    # stalling the event loop for every other request on the bridge.
-    await asyncio.to_thread(vault.set, provider_key(spec.id, slot), value, category="credential")
-    await _reload_engine_secrets()
+    # stalling the event loop for every other request on the bridge. The row
+    # is the ACTING tenant's, named explicitly, and that tenant's engine is
+    # the one told to reload.
+    await asyncio.to_thread(
+        vault.set, provider_key(spec.id, slot), value, category="credential", tenant_id=tenant
+    )
+    await _reload_engine_secrets(tenant)
 
     fingerprint = key_fingerprint(value)
     audited(
@@ -272,13 +275,16 @@ async def set_provider_key(
 @router.delete("/api/providers/{provider_id}/keys/{position}")
 async def delete_provider_key(provider_id: str, position: int, request: Request) -> dict[str, Any]:
     """Remove one provider credential and take it out of service."""
-    actor = require_operator(request)
+    actor = require_tenant_admin(request)
     spec = _known_provider(provider_id)
     slot = _validated_position(position)
-    await _refuse_to_strand_a_spare(spec.id, slot)
+    tenant = get_tenant_id(request)
+    await _refuse_to_strand_a_spare(spec.id, slot, tenant)
 
-    removed = bool(await asyncio.to_thread(vault.delete, provider_key(spec.id, slot)))
-    await _reload_engine_secrets()
+    removed = bool(
+        await asyncio.to_thread(vault.delete, provider_key(spec.id, slot), tenant_id=tenant)
+    )
+    await _reload_engine_secrets(tenant)
 
     audited(
         request,
@@ -303,13 +309,14 @@ async def test_provider(
     appliance where such a value exists. It is *typed* rather than passed
     through as a dict so the key spends its time here inside a ``SecretStr``.
     """
-    require_operator(request)
+    require_tenant_admin(request)
     spec = _known_provider(provider_id)
     status, result = await engine_request(
         "POST",
         f"/api/admin/providers/{spec.id}/test",
         json=body.engine_payload(),
         timeout=_TEST_TIMEOUT_SECONDS,
+        tenant=get_tenant_id(request),
     )
     audited(
         request,
@@ -322,98 +329,37 @@ async def test_provider(
     return _proxied(status, result)
 
 
-def _write_defaults_atomically(path: Path, data: dict[str, Any]) -> None:
-    """Replace ``_defaults.yaml`` in one step.
-
-    A torn write here is not a lost setting, it is an unparseable manifest
-    layer that every agent on the instance inherits — the same shape as the
-    YAML typo that deleted the main agent for nearly four hours. Temp file in
-    the same directory (so ``os.replace`` stays atomic) and rename.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    temp_path = Path(name)
-    try:
-        with os.fdopen(descriptor, "w") as handle:
-            yaml.safe_dump(data, handle, sort_keys=False, allow_unicode=True)
-            handle.flush()
-            os.fsync(handle.fileno())
-        temp_path.replace(path)
-    except BaseException:
-        temp_path.unlink(missing_ok=True)
-        raise
-
-
-def _merge_model_block(path: Path, primary: str, fallbacks: list[str]) -> None:
-    """Set ``model.primary`` / ``model.fallbacks`` and change nothing else.
-
-    Everything already in the file survives, including the other keys inside
-    ``model:``: a hand-written ``temperature`` is not collateral for changing a
-    model id. Comments do not survive — PyYAML is what the engine parses this
-    file with, and a second YAML library on the write side would be a second
-    opinion about what the file means.
-    """
-    existing: dict[str, Any] = {}
-    if path.exists():
-        loaded = yaml.safe_load(path.read_text()) or {}
-        if not isinstance(loaded, dict):
-            raise HTTPException(status_code=500, detail="_defaults.yaml is not a mapping")
-        existing = loaded
-
-    model_block = dict(existing.get("model") or {})
-    model_block["primary"] = primary
-    model_block["fallbacks"] = list(fallbacks)
-    existing["model"] = model_block
-    _write_defaults_atomically(path, existing)
-
-
 @router.get("/api/providers/defaults")
 async def get_default_models(request: Request) -> JSONResponse:
     """The fleet's current default model and fallback chain, for the form to pre-select."""
-    require_operator(request)
-    status, body = await engine_request("GET", "/api/admin/defaults")
+    require_tenant_admin(request)
+    status, body = await engine_request("GET", "/api/admin/defaults", tenant=get_tenant_id(request))
     return _proxied(status, body)
 
 
 @router.patch("/api/providers/defaults")
-async def set_default_models(body: DefaultsWrite, request: Request) -> dict[str, Any]:
+async def set_default_models(body: DefaultsWrite, request: Request) -> JSONResponse:
     """Point the fleet at a different primary model and fallback chain.
 
-    Manifests stay the source of truth (design decision D5), so this writes
-    the ``model:`` block of ``_defaults.yaml`` and nothing else — every other
-    key in that file, and every other key inside ``model:``, survives
-    untouched. A hand-written ``temperature`` is not collateral for changing a
-    model id.
+    Manifests stay the source of truth (design decision D5): the engine writes
+    the ``model:`` block of ``_defaults.yaml`` — every other key in that file,
+    and every other key inside ``model:``, survives — validates the ids against
+    its own catalog, and reloads before it answers. The bridge never touches
+    the file. An engine refusal (an unknown model id, or the engine being
+    unreachable) is passed through as the engine gave it.
+
+    ROOT-only: the engine this reaches is the root engine, whose
+    ``_defaults.yaml`` is the platform tenant's fleet. A child tenant's lives
+    on its own engine; a per-tenant write is a follow-up.
     """
-    actor = require_operator(request)
+    actor = require_root_operator(request)
 
-    status, catalog = await engine_request("GET", "/api/admin/models")
-    if status >= 400 or not isinstance(catalog, dict):
-        raise HTTPException(status_code=502, detail="could not read the model catalog")
-    known = {entry["id"] for entry in catalog.get("models", [])}
-
-    unknown = [name for name in [body.model, *body.fallbacks] if name not in known]
-    if unknown:
-        raise HTTPException(
-            status_code=422,
-            detail=f"unknown model id(s): {', '.join(sorted(unknown))}",
-        )
-
-    # Read-modify-write plus an fsync: filesystem work, off the event loop for
-    # the same reason the vault write is.
-    await asyncio.to_thread(
-        _merge_model_block,
-        _manifest_dir() / "_defaults.yaml",
-        body.model,
-        list(body.fallbacks),
-    )
-
-    # Manifests are the source of truth, so the write is only half the act:
-    # the engine parsed the model block at boot and caches it, and until it is
-    # told, the fleet keeps running on the model the operator just replaced.
-    # This is design decision D5's "write validated YAML, then call engine
-    # reconcile".
-    in_effect = await _reload_engine_defaults()
+    # Forwarded only when the body names it: absent leaves the engine's value
+    # alone, null clears it.
+    extra = {"canvas": body.canvas} if "canvas" in body.model_fields_set else {}
+    status, result = await _write_engine_defaults(body.model, list(body.fallbacks), **extra)
+    if status >= 400 or not isinstance(result, dict):
+        return _proxied(status, result)
 
     audited(
         request,
@@ -421,14 +367,21 @@ async def set_default_models(body: DefaultsWrite, request: Request) -> dict[str,
         action=body.model,
         primary=body.model,
         fallback_count=len(body.fallbacks),
-        applied=in_effect,
+        canvas=body.canvas,
+        # ``None`` details are dropped, so a clear needs its own marker.
+        canvas_cleared=True if "canvas" in extra and body.canvas is None else None,
+        applied=True,
         actor_hint=actor,
     )
-    return {
-        "model": body.model,
-        "fallbacks": list(body.fallbacks),
-        # Whether the ENGINE is running on it, not merely whether the file says
-        # so. "Saved" and "in use" have been two different states on this
-        # appliance often enough to be worth one boolean.
-        "applied": in_effect,
-    }
+    return _proxied(
+        status,
+        {
+            "model": result.get("primary"),
+            "fallbacks": list(result.get("fallbacks") or []),
+            "canvas": result.get("canvas"),
+            # Whether the ENGINE is running on it, not merely whether the file
+            # says so. The engine reloads before it answers, so a success here
+            # is "in use"; the field stays because the dashboard reads it.
+            "applied": True,
+        },
+    )

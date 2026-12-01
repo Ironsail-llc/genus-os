@@ -81,9 +81,9 @@ export interface AgentManifestsProps {
   /**
    * Whether the Agents view is the one on screen.
    *
-   * `AppShell` mounts every view and hides them with `display: none`, so an
-   * effect with no gate here fires two operator-gated bridge calls — one of
-   * which scans the manifest directory — on every Helm page load, whatever the
+   * `AppShell` keeps every opened view mounted and hides it with
+   * `display: none`, so an effect with no gate here fires two operator-gated
+   * bridge calls — one of which scans the manifest directory — whatever the
    * operator was actually looking at. `fleet-view` and `marketplace-view` both
    * gate on this; this one now does too.
    */
@@ -172,6 +172,27 @@ export function AgentManifests({
     void loadAgents();
     void loadModels();
   }, [visible, loadAgents, loadModels]);
+
+  // `?agent=<id>` opens that agent's editor once the fleet has loaded. The
+  // chat's Tools dialog links here, because the manifest is where an agent's
+  // tools are changed. An id the fleet does not have opens nothing.
+  const [linkedAgent, setLinkedAgent] = useState<string | null>(() =>
+    typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("agent")
+  );
+  useEffect(() => {
+    if (!linkedAgent || !agents) return;
+    if (agents.some((row) => row.id === linkedAgent)) setPanel({ agentId: linkedAgent });
+    setLinkedAgent(null);
+    // Consumed: a reload or a Back must not open the editor a second time.
+    const params = new URLSearchParams(window.location.search);
+    params.delete("agent");
+    const search = params.toString();
+    window.history.replaceState(
+      window.history.state,
+      "",
+      `${window.location.pathname}${search ? `?${search}` : ""}${window.location.hash}`
+    );
+  }, [linkedAgent, agents]);
 
   /**
    * The engine's half of a write, which a 2xx alone does not settle.

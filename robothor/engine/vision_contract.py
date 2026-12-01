@@ -34,7 +34,6 @@ one.
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -247,11 +246,6 @@ _INLINE_WHY = re.compile(
     re.IGNORECASE,
 )
 
-#: A reasoning model's scratchpad, and a fenced block. Both wrap a perfectly
-#: good reply in characters the markers are then looked for inside.
-_THINK_BLOCK = re.compile(r"(?is)<(think|thinking|reasoning)>.*?</\1>")
-_FENCE = re.compile(r"(?s)\A\s*```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?\s*```\s*\Z")
-
 #: A gloss the model could not resist adding after the label it was asked for:
 #: ``chart (a bar chart with a titled axis)``. Only read when the head is a
 #: real label — see :func:`parse_reply`.
@@ -280,7 +274,9 @@ def _unwrap(text: str) -> str:
     what was asked for, and both used to hide the markers from the
     line-anchored patterns below.
     """
-    return _FENCE.sub(r"\1", _THINK_BLOCK.sub("", text).strip()).strip()
+    from robothor.engine.json_utils import strip_llm_wrappers
+
+    return strip_llm_wrappers(text)
 
 
 def _from_json(text: str) -> tuple[str, str] | None:
@@ -290,10 +286,12 @@ def _from_json(text: str) -> tuple[str, str] | None:
     number or a list is just a reply and is read as text — trying to be clever
     about a list would be guessing which element was meant.
     """
+    from robothor.engine.json_utils import parse_llm_json
+
     if not text.startswith("{"):
         return None
     try:
-        loaded = json.loads(text)
+        loaded = parse_llm_json(text, expect=dict)
     except (ValueError, TypeError):
         return None
     if not isinstance(loaded, dict):

@@ -60,14 +60,20 @@ async def test_fact_extraction_walks_to_the_local_tier():
     assert [f.text for f in facts] == ["a fact"]
 
 
+#: A summary long enough to be a real one: a few characters standing in for
+#: thousands is treated as a failed summary.
+_SUMMARY = (
+    "The agent read forty notes and recorded what each said. Every note was the same "
+    "placeholder text; nothing is pending and no file was written."
+)
+
+
 @pytest.mark.asyncio
-async def test_segment_summary_walks_to_the_local_tier():
-    """Otherwise the segment becomes a bare '[Segment: N messages]' placeholder."""
+async def test_the_summary_walks_to_the_local_tier():
+    """Otherwise the summary fails and the compaction freezes for nothing."""
     side_effect, calls = _fail_then_succeed("a real summary")
     with patch("litellm.acompletion", AsyncMock(side_effect=side_effect)):
-        summary = await compaction.summarize_segment(
-            [{"role": "user", "content": "hello there"}], model=CHAIN
-        )
+        summary = await compaction.update_summary("", "user: hello there", CHAIN)
 
     assert calls == CHAIN
     assert summary == "a real summary"
@@ -76,12 +82,14 @@ async def test_segment_summary_walks_to_the_local_tier():
 @pytest.mark.asyncio
 async def test_a_single_model_string_still_works():
     """The existing callers pass one model; they must keep working."""
-    side_effect, calls = _fail_then_succeed("summary")
+    side_effect, calls = _fail_then_succeed(
+        '{"facts":[{"text":"a fact","category":"context","priority":3}]}'
+    )
     with patch("litellm.acompletion", AsyncMock(side_effect=side_effect)):
-        out = await compaction.summarize_segment(
+        out = await compaction.extract_facts(
             [{"role": "user", "content": "hi there"}], model="ollama_chat/qwen3.8:27b"
         )
-    assert out == "summary"
+    assert [f.text for f in out] == ["a fact"]
     assert calls == ["ollama_chat/qwen3.8:27b"]
 
 
@@ -90,14 +98,11 @@ async def test_compact_hands_the_whole_chain_down_not_just_the_primary():
     """compact() picked models[0] with no awareness of the rest."""
     seen: dict[str, object] = {}
 
-    async def fake_extract(messages, model):
-        seen["model"] = model
-        return []
+    async def fake_combined(previous, slice_text, chain):
+        seen["model"] = chain
+        return _SUMMARY, []
 
-    with (
-        patch.object(compaction, "extract_facts", fake_extract),
-        patch.object(compaction, "summarize_segment", AsyncMock(return_value="s")),
-    ):
+    with patch.object(compaction, "summarize_and_extract", fake_combined):
         await compaction.compact(
             [{"role": "user", "content": "x " * 200} for _ in range(40)],
             models=CHAIN,
@@ -211,9 +216,7 @@ async def test_an_empty_answer_is_a_failure_and_the_walk_continues():
         return _resp("" if kw["model"] != "ollama_chat/qwen3.8:27b" else "a real summary")
 
     with patch("litellm.acompletion", AsyncMock(side_effect=side_effect)):
-        out = await compaction.summarize_segment(
-            [{"role": "user", "content": "hello there"}], model=CHAIN
-        )
+        out = await compaction.update_summary("", "user: hello there", CHAIN)
 
     assert calls == CHAIN, "an empty answer ended the walk"
     assert out == "a real summary"
@@ -255,14 +258,11 @@ async def test_compaction_skips_models_the_client_already_knows_are_dead():
     """
     seen: dict[str, object] = {}
 
-    async def fake_extract(messages, model):
-        seen["model"] = model
-        return []
+    async def fake_combined(previous, slice_text, chain):
+        seen["model"] = chain
+        return _SUMMARY, []
 
-    with (
-        patch.object(compaction, "extract_facts", fake_extract),
-        patch.object(compaction, "summarize_segment", AsyncMock(return_value="s")),
-    ):
+    with patch.object(compaction, "summarize_and_extract", fake_combined):
         await compaction.compact(
             [{"role": "user", "content": "x " * 200} for _ in range(40)],
             models=CHAIN,

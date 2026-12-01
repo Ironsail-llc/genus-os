@@ -9,11 +9,17 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded runs on a pull request — a new push makes the old one
+  # irrelevant. Never on main: every commit there is permanently in history and
+  # has to stay verified. Two merges landing seconds apart used to cancel the
+  # earlier commit's run, leaving it unverified with nothing to say so — and the
+  # release gate now asserts this workflow's conclusion for the commit being
+  # released, so a cancelled run would block a release over code that is fine.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   security:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -61,7 +67,20 @@ jobs:
           cache: "pip"
       - run: pip install --upgrade pip
       - run: pip install pip-audit==2.10.1
-      - run: pip install -e ".[api]"
+      # Audit the set the image ships (Dockerfile.python: `uv export --frozen
+      # --extra api --extra federation`), not a fresh resolution. `pip install
+      # -e ".[api]"` re-resolved litellm to the newest allowed release, whose
+      # `filelock<4` pin dragged filelock down to a version carrying three
+      # advisories the locked set (filelock 4.x) does not ship. That failed
+      # this job on every branch with no commit touching the repo.
+      - name: Install the locked runtime set
+        run: |
+          pip install uv==0.13.4
+          uv export --frozen --no-emit-project --no-hashes \
+            --extra api --extra federation \
+            --output-file /tmp/requirements.txt
+          uv pip install --system -r /tmp/requirements.txt
+          uv pip install --system --no-deps -e .
       # No standing advisory exceptions: a newly reported dependency issue
       # must fail the gate and receive an explicit, reviewed remediation.
       - run: pip-audit
@@ -90,7 +109,7 @@ jobs:
   changelog-fragment:
     name: Release-note fragment
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -111,7 +130,7 @@ jobs:
           --pr "$PR_NUMBER" --title "$PR_TITLE" --labels "$PR_LABELS"
 
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -123,8 +142,10 @@ jobs:
       # harness decides the project's competitive numbers and scripts/ holds
       # the backup and release machinery — neither is less load-bearing than
       # the package.
-      - run: ruff check robothor/ bench/ scripts/
-      - run: ruff format --check robothor/ bench/ scripts/
+      # crm/bridge/ is included deliberately: the release gate used to be the
+      # only thing linting it, and this job is now lint's single home.
+      - run: ruff check robothor/ bench/ scripts/ crm/bridge/
+      - run: ruff format --check robothor/ bench/ scripts/ crm/bridge/
       # The shell in scripts/ is release and backup machinery, and the
       # installer in particular is piped straight into bash from a URL. It was
       # outside every gate: ruff cannot read shell, and nothing else looked.
@@ -146,7 +167,7 @@ jobs:
       - run: shellcheck --severity=warning scripts/*.sh
 
   typecheck:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -160,9 +181,10 @@ jobs:
       # 192 untyped-def errors of pure noise, and a gate that reports noise
       # gets disabled within a week.
       - run: mypy bench/wildclaw --ignore-missing-imports --exclude 'tests/'
+      - run: mypy bench/turn --ignore-missing-imports --exclude 'tests/'
 
   validate-agents:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -172,7 +194,7 @@ jobs:
       - run: python scripts/validate_agents.py --ci
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
@@ -183,18 +205,58 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
-      - run: pip install -e ".[dev,api,vision,tui]" opencv-python-headless
+      # Install the set uv.lock pins — the same resolution Dockerfile.python
+      # ships. `pip install -e` re-resolves on every run, so an upstream release
+      # can turn this job red with no commit touching the repo. That is what
+      # happened: litellm drifted 1.92.2 (locked) -> 1.106.2 (resolved), which
+      # both reorganized its model catalog (breaking the registry-drift test
+      # against values that still match the shipped version) and added a proxy
+      # MCP module importing `mcp.types` unconditionally, so every provider call
+      # raised APIConnectionError. Testing the locked set means CI exercises
+      # what production runs.
+      - name: Install the locked dependency set
+        run: |
+          # 0.13.4, not an older pin: `pip install uv` puts uv in the same
+          # environment the gate's pip-audit step later scans, so uv's own
+          # version has to be non-vulnerable (0.11.21 carries
+          # PYSEC-2026-4321). Verified that 0.13.4 reads this lock and exports
+          # byte-identically to the version the pins were generated with.
+          pip install uv==0.13.4
+          # --output-file, not a shell redirect: uv colorizes the comment
+          # lines it writes, and the ANSI escapes make `uv pip install -r`
+          # fail with "Unexpected '', expected ... the start of a requirement".
+          uv export --frozen --no-emit-project --no-hashes \
+            --extra dev --extra api --extra vision --extra tui --extra random-order \
+            --output-file /tmp/requirements.txt
+          # opencv-python-headless is not a declared dependency — it is the
+          # headless wheel CI needs in place of the GUI one `vision` pulls — so
+          # it is resolved TOGETHER with the pins. Installed as a separate step
+          # it dragged numpy to 2.5.x, past the deliberate `numpy<2` constraint
+          # for Python < 3.13, which broke mypy: numpy 2 stubs use PEP 695
+          # `type` statements and mypy rejects those at the configured
+          # python_version = 3.11. Resolved jointly, the pin holds numpy at
+          # 1.26.4 and opencv lands on 4.11.0.86.
+          uv pip install --system -r /tmp/requirements.txt opencv-python-headless
+          # The project itself, without re-resolving what the lock just pinned.
+          uv pip install --system --no-deps -e .
+      # In a random order (pytest-randomly, the random-order extra above), so an
+      # order dependency between tests fails here rather than surviving as a
+      # flake. The seed is the run number: fixed for the run, different across
+      # runs, and printed in the header as "Using --randomly-seed=N". A failure
+      # reproduces locally with the same `-p randomly --randomly-seed=N`.
       - name: Run the complete Python unit suite
         run: >-
           pytest tests/ robothor/
           -m "not integration and not llm and not slow and not e2e"
+          -p randomly
+          --randomly-seed=${{ github.run_number }}
           --cov=robothor
           --cov-report=term-missing:skip-covered
           --cov-fail-under=60
           -v
 
   test-autonomy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     services:
       postgres:
@@ -234,7 +296,7 @@ jobs:
       - run: pytest robothor/autonomy/tests/ robothor/engine/tests/test_browser_resources.py -q
 
   test-bridge:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -248,7 +310,7 @@ jobs:
   test-integration:
     # Real-PostgreSQL integration lane. Kept out of the default unit matrix,
     # but every integration contract is release-blocking here.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     services:
       postgres:
         # pgvector image (Postgres 16 + the `vector` extension): infra/001_init.sql
@@ -272,6 +334,8 @@ jobs:
       ROBOTHOR_TEST_DB_DSN: "dbname=robothor_test user=robothor password=robothor host=localhost port=5432"
       # Admin DSN for fixtures that create scratch databases (scratch_db, rls_db).
       ROBOTHOR_TEST_ADMIN_DSN: "dbname=postgres user=robothor password=robothor host=localhost port=5432"
+      # Postgres is here: a workspace test that cannot reach it fails, never skips.
+      ROOMS_TESTS_REQUIRE_DB: "1"
       ROBOTHOR_DB_HOST: 127.0.0.1
       ROBOTHOR_DB_PORT: "5432"
       ROBOTHOR_DB_NAME: robothor_test
@@ -315,12 +379,129 @@ jobs:
       - run: pytest tests/ robothor/ -m "integration and not llm" -v
       - run: pytest crm/ -m "integration and not llm" -v
 
+  bench-turn:
+    # Per-turn latency (bench/turn/README.md). Its unit tests run on every
+    # push. The benchmark itself runs on pull requests that touch
+    # robothor/engine/ (and on a manual dispatch): the Telegram-shaped
+    # in-process half, 20 runner.execute turns against real Postgres (with
+    # pg_stat_statements preloaded, for statements per turn), Redis and the
+    # mock model. A whole compose stack per pull request is too heavy, so the
+    # webchat HTTP half runs nightly in install-gate.yml's compose job instead.
+    # The comparison is against bench/turn/baselines/ci-inprocess.json, which
+    # must be recorded on this runner class, not on a laptop.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ROBOTHOR_DB_HOST: 127.0.0.1
+      ROBOTHOR_DB_PORT: "5432"
+      ROBOTHOR_DB_NAME: robothor_test
+      ROBOTHOR_DB_USER: robothor
+      ROBOTHOR_DB_PASSWORD: robothor
+      ROBOTHOR_REDIS_HOST: 127.0.0.1
+      ROBOTHOR_REDIS_PORT: "6379"
+      ROBOTHOR_OLLAMA_URL: http://127.0.0.1:11434
+      OLLAMA_API_BASE: http://127.0.0.1:11434
+      OPENROUTER_API_BASE: http://127.0.0.1:11434/v1
+      OPENROUTER_API_KEY: mock-llm-not-a-key
+      BENCH_MODEL: openrouter/deepseek/deepseek-v4-pro
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - run: pip install -e ".[dev,api]"
+      - name: Unit-test the benchmark's parsers and comparison
+        run: pytest bench/turn/tests -q
+      - name: Decide whether this change touches the engine
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT" = "pull_request" ] \
+              && git diff --name-only "origin/${BASE_REF}...HEAD" | grep -qE '^(robothor/engine/|robothor/templates/|agents/|templates/)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "no change to the engine or the prompt's sources: the benchmark is skipped"
+          fi
+      # Not a `services:` container: those cannot take a command, and
+      # pg_stat_statements only works when the server preloads it.
+      - name: Start Postgres with pg_stat_statements preloaded
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          docker run -d --name bench-postgres -p 5432:5432 \
+            -e POSTGRES_USER=robothor -e POSTGRES_PASSWORD=robothor -e POSTGRES_DB=robothor_test \
+            pgvector/pgvector:pg16 postgres -c shared_preload_libraries=pg_stat_statements
+          for _ in $(seq 1 60); do
+            docker exec bench-postgres pg_isready -U robothor -d robothor_test >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec bench-postgres pg_isready -U robothor -d robothor_test
+      - name: Start the mock model server
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          python -m tests.acceptance.mock_llm --host 127.0.0.1 --port 11434 \
+            > "$RUNNER_TEMP/mock.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
+      - name: Schema and a minimal instance
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          python -m robothor.cli migrate
+          echo "ROBOTHOR_WORKSPACE=$RUNNER_TEMP/workspace" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/workspace/.robothor"
+          cp templates/owner.yaml.example "$RUNNER_TEMP/workspace/.robothor/owner.yaml"
+          echo "ROBOTHOR_OWNER_CONFIG=$RUNNER_TEMP/workspace/.robothor/owner.yaml" >> "$GITHUB_ENV"
+          ROBOTHOR_WORKSPACE="$RUNNER_TEMP/workspace" \
+            python -m robothor.cli agent install --preset minimal --yes
+      - name: Benchmark Telegram-shaped turns and compare with the baseline
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          # pipefail: without it the step takes tee's 0, and neither a
+          # regression (exit 1) nor a failed turn (exit 2) fails the job.
+          set -o pipefail
+          # --baseline-set ci: timings regress past 30% and 5 ms (shared
+          # runners spread ~20% run to run), db_statements past 10%, and
+          # prompt_tokens and tool_schemas on any increase.
+          python -m bench.turn --half inprocess --runs 20 --model "$BENCH_MODEL" \
+            --min-delta 5 --baseline-set ci \
+            --out "$RUNNER_TEMP/bench-turn-inprocess.json" 2>&1 \
+            | tee "$RUNNER_TEMP/bench-turn.txt"
+      - if: always() && steps.scope.outputs.run == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bench-turn
+          path: |
+            ${{ runner.temp }}/bench-turn*
+            ${{ runner.temp }}/mock.log
+          if-no-files-found: ignore
+
   wheel-smoke:
     # Builds the Python distribution and installs it into a throwaway venv,
     # the way an end user (or a later distribution PR) actually would. This
     # is the first place in CI anything builds a wheel at all — later
     # distribution-train PRs extend this job rather than re-deriving it.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -425,7 +606,7 @@ jobs:
           path: dist/
 
   frontend:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     defaults:
       run:
         working-directory: app
@@ -454,5 +635,7 @@ jobs:
       - run: pnpm exec tsc --noEmit
       - run: pnpm test
       - run: pnpm build
+      # First-load JS per page route against app/bundle-budget.json.
+      - run: pnpm bundle:check
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm exec playwright test

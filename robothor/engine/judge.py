@@ -37,6 +37,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from robothor.constants import DEFAULT_TENANT
+from robothor.engine.json_utils import parse_llm_json, strip_llm_wrappers
 
 logger = logging.getLogger(__name__)
 
@@ -289,29 +290,8 @@ def render_bundle_prompt(bundle: EvidenceBundle) -> str:
 
 
 def _strip_code_fences(text: str) -> str:
-    """Strip markdown code fences the model wraps JSON in despite json_mode.
-
-    openrouter/anthropic frequently returns ```json\n{...}\n``` even with a
-    response_format request. Pull out the fenced body, or fall back to the
-    first '{' .. last '}' span. A bare json.loads on the raw fenced string
-    fails — which would make EVERY real judgment abstain.
-    """
-    t = text.strip()
-    if t.startswith("```"):
-        # Drop the opening fence line (``` or ```json) and the closing fence.
-        t = t[3:]
-        if "\n" in t:
-            first, rest = t.split("\n", 1)
-            # first line is the optional language tag (e.g. "json")
-            t = rest if first.strip().lower() in ("", "json") else t
-        if t.rstrip().endswith("```"):
-            t = t.rstrip()[:-3]
-    t = t.strip()
-    if not t.startswith("{"):
-        start, end = t.find("{"), t.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            t = t[start : end + 1]
-    return t
+    """Strip reasoning tags and markdown code fences around JSON output."""
+    return strip_llm_wrappers(text)
 
 
 def _coerce_rating(value: Any) -> int | None:
@@ -338,9 +318,8 @@ def parse_judgment(raw: str | dict[str, Any], *, run_id: str) -> Judgment | None
     missing/out-of-range goal_achievement also abstains.
     """
     if isinstance(raw, str):
-        text = _strip_code_fences(raw)
         try:
-            data = json.loads(text)
+            data = parse_llm_json(raw, expect=dict)
         except (json.JSONDecodeError, TypeError):
             logger.debug("judge: unparseable JSON for run %s", run_id)
             return None
@@ -566,7 +545,24 @@ def _fetch_agent_context(
     return ctx
 
 
-def judge_chain(model: str = JUDGE_MODEL) -> list[str]:
+def _default_manifest_dir() -> Any:
+    """Return the configured manifest directory for tier lookups."""
+    from robothor.engine.config import EngineConfig
+
+    return EngineConfig.from_env().manifest_dir
+
+
+def _resolve_judge_model(model: str | None = None) -> str:
+    """Resolve the judge model: explicit > models.tiers.reasoning/standard > JUDGE_MODEL."""
+    if model:
+        return model
+    from robothor.engine.model_tiers import fleet_model_tiers
+
+    tiers = fleet_model_tiers(_default_manifest_dir())
+    return tiers.reasoning or tiers.standard or JUDGE_MODEL
+
+
+def judge_chain(model: str | None = None) -> list[str]:
     """The judge's model followed by the instance's offline tier.
 
     A single cloud model meant the grading layer abstained for the whole of
@@ -576,10 +572,10 @@ def judge_chain(model: str = JUDGE_MODEL) -> list[str]:
     """
     from robothor.engine.llm_client import chain_with_last_resort
 
-    return chain_with_last_resort(model)
+    return chain_with_last_resort(_resolve_judge_model(model))
 
 
-async def judge_agent_run(bundle: EvidenceBundle, *, model: str = JUDGE_MODEL) -> Judgment | None:
+async def judge_agent_run(bundle: EvidenceBundle, *, model: str | None = None) -> Judgment | None:
     """Call the judge LLM once for one run; parse + clamp. None to abstain."""
     from robothor.engine.llm_client import llm_call
 

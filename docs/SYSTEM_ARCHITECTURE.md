@@ -72,11 +72,31 @@ The Helm deployment has a different boundary from the systemd appliance:
   (`app/src/app/api/bridge/[...path]`) will not forward the path at all. Humans
   set and rotate secrets with `robothor vault` on the appliance.
   `/api/vault/list` stays open to operators because it returns key names only.
-- Bridge mutations under `/api/` either call `require_operator(request)` or are
-  scope-gated by the middleware; `crm/bridge/tests/test_mutations_are_gated.py`
+- The Datadog read keys (`ROBOTHOR_DATADOG_API_KEY`, `ROBOTHOR_DATADOG_APP_KEY`)
+  are one instance-wide credential, read vault-first from the root tenant and
+  never handed to a tenant: they are classified with the platform credentials,
+  so no exec rung, manifest grant, hook or browser driver carries them, the
+  startup drop takes them from the C environment, and the vault tools refuse
+  them. What separates tenants is the scope filter
+  `robothor/integrations/datadog/scope.py` ANDs into every query; a tenant with
+  no scope entry is refused. See
+  [Reading Datadog from Genus](OBSERVABILITY.md#reading-datadog-from-genus).
+- Bridge mutations under `/api/` either call an operator gate (the root gate
+  `require_root_operator`, the per-tenant `require_tenant_admin`, or the Inbox's
+  tenant-local `require_tenant_operator`, which for a member's own action is
+  `require_tenant_member` plus the member approval rule) or are scope-gated by
+  the middleware;
+  `crm/bridge/tests/test_mutations_are_gated.py`
   enumerates the assembled app and fails on any route that is neither, so a new
-  ungated mutation cannot ship unnoticed. Appliance-global acts (marketplace
-  agent install/update/remove) are operator-gated and write an audit row.
+  ungated mutation cannot ship unnoticed. There are two gates
+  (`crm/bridge/routers/_operator.py`): `require_tenant_admin` for the *acting*
+  tenant's own administration (its fleet, runs, approvals, accounts, provider
+  keys), and `require_root_operator` — a root owner/admin at home, not acting in
+  a child — for appliance-wide state (flags, settings, logs, plugins, the
+  doctor, marketplace installs). `crm/bridge/tests/test_tenant_admin_gates.py`
+  classifies every admin route and fails on one that is not. Calls to the
+  engine go to the acting tenant's engine (`robothor.engine_control.
+  engine_base_url(tenant)`), with a token minted for that tenant.
 - Engine non-probe HTTP routes and the IDE WebSocket independently verify
   signed, tenant-bound Engine scopes. Channel webhooks use their own
   route-specific HMAC. Empty roles do not imply privileged execution.
@@ -221,6 +241,40 @@ knowing when reading `agent_run_steps` or the journal:
   the attempt loop: the workflow's remaining budget can only ever lower the
   per-model allowance, never raise it, and a reasoning-only re-ask is a real
   provider call that has to clear both.
+
+### Context Compaction (`robothor/engine/compaction.py`)
+
+When a run's context passes the proactive threshold, `context_budget` calls
+`context.maybe_compress`, which delegates to `compaction.compact`:
+
+- **The summariser is the agent's own chain** (primary, then fallbacks, minus
+  models the run has proven dead), dialled through the same pooled completion
+  path as the agent's turns. A manifest may name a chain member as
+  `model.compaction` to be tried first, typically its small/fast model (the
+  LLM client's pre-flight compaction reads it from the run's state). A
+  caller with no chain (idle chat compression) gets the fleet chain from
+  `_defaults.yaml`, never a model the platform picked.
+- **An LLM-free pre-pass runs first**, outside the protected head and the
+  recent tail: identical tool results are deduplicated, historical media is
+  replaced by a placeholder, old tool results over 2,000 characters become a
+  one-line summary with their `tool_call_id` and size, and tool-call argument
+  JSON over 1,000 characters is truncated (still valid JSON). When that brings
+  the context under the drain target, no model is called.
+- **The summary is updated, not rebuilt**: the previous `[Conversation
+  summary]` and only the new slice are folded into it, in chunks of at most
+  32,000 characters with the summary carried from one chunk to the next, so
+  every message that leaves context reaches a summary call and a
+  fact-extraction call.
+- **Anti-thrash**: a run does not compact again within
+  `ROBOTHOR_COMPACTION_MIN_GAP_ITERATIONS` iterations of its last compaction,
+  unless the context is already 1.2x past the trigger.
+- **Freeze on failure**: when every model fails to summarise, the messages are
+  kept (no placeholder, no drain of the middle) and the run's `compaction` step
+  records `degraded: true`.
+
+The hard context ceiling (`context_fit.enforce_ceiling`) is enforced after
+every compaction attempt, so neither the backoff nor a freeze can
+send a provider more than its window.
 
 ---
 
@@ -386,6 +440,20 @@ Two databases on the same instance:
 | `pr_reviews` | One row per (tenant, repo, pull request) for the pr-reviewer suite (migration 145): head we saw, head we last reviewed, head a task is queued for, the review job bound to it, status, pending trigger, retry state, Chat thread refs, our GitHub review ids (the only threads it resolves) and the last review's findings with their inline comment ids. Tenant RLS |
 | `pr_review_messages` | Each Google Chat message the pr-review intake handled, once, with what it did or the error it raised — a failing message is recorded and skipped, never retried. Tenant RLS |
 | `pr_review_cursors` | Where each Chat source's last intake poll stopped. Tenant RLS |
+| `plugin_state` | Plugin data (migration 154): one JSON object per (tenant, plugin, kind, key), with an optional `expires_at`. A plugin wheel cannot ship a migration, so each "table" a plugin needs is a row kind here, read and written through `robothor.plugins.state.PluginState`. Expired rows are hidden from reads at once; the daemon's watchdog purges them hourly for the instance's tenant, and rows for other tenants need `PluginState.purge_expired()`. Tenant RLS |
+| `tenant_plugin_grants` | The root tenant's per-child plugin decisions (migration 164): one row per (tenant, plugin) with `state` `on` or `off`, `set_by` and `set_at`. The child's engine reads its own rows once per plugin generation through `robothor.plugins.grants`; `off` is refused before import and `on` loads despite the child's lockfile. Written only by the root-only bridge route `PUT /api/plugins/{name}/tenants/{tenant_id}`. Tenant RLS for reads; writes only from a connection scoped to the row's root tenant (`tenant_plugin_grants_root`) or unbound |
+| `kb_documents` | One curated reference document per (tenant, collection, doc\_id) for the knowledge base (migration 155): title, source URI, metadata, version and the SHA-256 that lets an unchanged upsert skip. Collections are named `<plugin>/<topic>`. Tenant RLS |
+| `kb_chunks` | A knowledge-base document split into overlapping chunks, each with a 1024-dim embedding (HNSW cosine) and a generated `tsvector` (GIN) for hybrid search; deleted with their document. Tenant RLS |
+| `n8n_workflows` | The external n8n instance's workflows as of the n8n monitor's latest listing (migration 156): name, active, tag names, n8n's own update time. A workflow deleted in n8n leaves on the next listing. Tenant RLS |
+| `n8n_executions` | Each failed n8n execution the monitor has seen: workflow, mode, start/stop, error message, and `alerted_at` once the main agent was notified, so each failure is notified once. Purged after 30 days. Tenant RLS |
+| `n8n_sync_state` | Per tenant: when the n8n monitor last polled and last succeeded, the last error class, and the workflow totals. The doctor's `n8n.poll_freshness` reads it. Tenant RLS |
+| `rooms` | A shared thread (migration 169): a company-owned sub-conversation of kind `report`, `agent` or `task`, with its agent, its session key (`agent:<agent>:room:<id>`, written and parsed only by `robothor.rooms.access`), instructions, settings, current revision `rev`, run-as user, pause and failure state, and `archived_at`. One room per CRM task (`task_id`). Its chat session is exempt from the idle-session sweep. Tenant RLS |
+| `room_members` | Who can access a room: `assigned` members manage the definition, the others are shared. Per member: read marks for messages and editions (the unread count) and notification preferences. Tenant RLS |
+| `room_revisions` | Every definition a room has had (`{title, instructions, agent_id, settings, schedule}`), numbered; an edit names the revision it read and is refused if it is stale, and a restore writes a new revision. Tenant RLS |
+| `room_editions` | What a room's run published for a period: blocks (dashboard components), suggestions, provenance, status `building`/`published`/`failed`, `preview` for a run only its requester sees, `seq` (build order, the stable number) and `published_seq` (publish order, never on a preview; read marks and unread counts use it). A partial unique index keeps one non-preview `building` row per period, so concurrent requests share a build. Tenant RLS |
+| `room_tasks` | CRM tasks linked to a room (`subject`, `suggestion` or `linked`), and who accepted or dismissed each, once. A suggestion key is unique per room (migration 172). Tenant RLS |
+| `room_member_removals` | Who was removed from a room, by whom (migration 172). Opening a task lets its human assignee join the task's room, never someone removed from it; only an explicit share (`dal.share_member`, from `definition.share_room`) clears the row; a plain `add_member` or a self-join never does. Moves with the room. Tenant RLS |
+| `remote_tool_requests` | The remote-tool request ledger (migration 184): one row per `(tenant_id, request_id)` of a write a parent tenant's agent ran here, `running` before the tool runs and `done` with the answer after, with the tool and a digest of its arguments. A `done` request answers again from its row only for the same tool and arguments (otherwise `remote_request_mismatch`); a `running` one is never run again. Untouched by a workload move. Tenant RLS |
 
 ### Canonical schema lifecycle
 
@@ -622,6 +690,31 @@ create_task ──▶ worker run (todo_write)
 |---|---|---|
 | `ROBOTHOR_PLANNER_ENABLED` | `0` (off) | The Stage 4 forward planner. Off → stage-3 bare-flag stall2 behavior. |
 | `ROBOTHOR_TODO_ESCALATE_ENABLED` | `1` (on) | Stage 5 escalation at run end. Only fires when both `parent_task_id` is set AND items remain unfinished. |
+
+### Shared threads (rooms) are not the thread pool
+
+The **thread pool** above is the planner's: CRM tasks tagged `thread` that the
+main agent's heartbeat works through. A **shared thread** (code: *room*,
+`robothor/rooms/`; the dashboard says "Workspaces", see
+[Workspaces](WORKSPACES.md)) is something else: a
+company-owned conversation people open, with its own chat session, members,
+revisioned definition, published editions and linked tasks. A CRM task can be
+opened as a room (`get_or_create_task_room`, one room per task) without
+joining or leaving the thread pool; the two never share rows. Access to a room
+comes only from the tenant role and the membership row
+(`robothor.rooms.access`): tenant owners and admins manage every room,
+assigned members manage theirs, shared members read and work in it, and a
+tenant viewer reads only.
+
+The bridge serves rooms at `/api/rooms` (`crm/bridge/routers/rooms.py`). Each
+handler resolves the caller from the verified token and asks
+`robothor.rooms.access`: no access is 404, access without the action is 403,
+a stale revision is 409 with `currentRev`. Definition changes go through
+`robothor.rooms.definition`; `POST /run` and `POST /periods` check access and
+proxy to the engine's `/api/rooms/{id}/run|periods` with the requester's id.
+Every mutation writes an audit row (`room.create`, `room.share`, …) and a
+`room.updated` event carrying ids only. `POST /api/rooms/{id}/read` needs only
+`bridge:read`, so a viewer can clear their own unread count.
 
 ### Agent Goals — unified persistent objective per agent
 
@@ -907,7 +1000,23 @@ identity shape instead of one per channel:
   is injected on the first turn of every interactive run (and re-injected
   on later turns in a lightweight form) so the agent always knows who it's
   talking to, enriched with CRM affiliation and memory-graph relationships
-  when a `person_id` is resolvable.
+  when a `person_id` is resolvable. An owner or admin acting in a descendant
+  tenant (a `switch-tenant` token) still resolves: the webchat resolver checks
+  the account against its home tenant, by the rule `switch-tenant` enforces.
+  That identity is marked `acting`: it keeps its name and role in the
+  conversation and the reach that role gives from the tenant it acts in, but
+  it is not that tenant's instance owner, so `config_get` / `config_set`, the
+  masked `.env` read, host execution and owner-only writes in a descendant
+  stay with the tenant's own owner.
+- **The `--- ORGANISATION ---` block** (`robothor/engine/org_context.py`)
+  travels with it on every interactive turn, first and follow-up, and is in
+  the scheduled-run preamble: this tenant's id and display name, its parent,
+  each child tenant the run may reach (`AgentRun.accessible_tenant_ids`), and
+  one line on what the run may do there. A member sees only their own tenant.
+  The `crm_tenants` read runs off the event loop; a failed lookup drops the
+  block with a warning and never fails the turn. The operator-facing `main`
+  agent's first turn also carries a `--- FLEET ROSTER ---` (each agent in
+  `agent_schedules`: enabled, cron, last status).
 - **"Own data + shared" scoping** — non-privileged identities (role not in
   `{owner, admin, service}`) draw only on rows linked to their own
   `person_id`, plus org-general (`person_id IS NULL`) rows; owner/admin/
@@ -1002,7 +1111,7 @@ Single daemon handling agent orchestration, Telegram delivery, and cron scheduli
 |-----------|------|---------|
 | Engine | 18800 | Agent execution, Telegram bot, health API |
 | Scheduler | — | APScheduler cron jobs from YAML manifests |
-| Event Hooks | — | Redis Stream consumers (email, calendar triggers) |
+| Event Hooks | — | Redis Stream consumers (email, calendar triggers). One consumer group per engine; events are tenant-tagged and each engine acts only on its own tenant's ([Event Bus](event-bus.md#one-engine-per-tenant)) |
 | Tool Registry | — | 54 tools, direct DAL calls (no HTTP roundtrip) |
 
 #### Schedule reconciliation
@@ -1033,14 +1142,18 @@ and reports `blocked` as `{agent-id: ErrorType}` (or `{"*": "manifest directory
 unreadable"}`). On 2026-08-23 a YAML typo made one manifest unparseable, the
 loader dropped it, reconcile could not tell "broken" from "deleted", and it
 deleted the primary agent's heartbeat and worker schedules; the operator got
-silence for 3h48m. Pruning is one-way and `agent_schedules` has no tombstone, so
-the refusal is not negotiable — and adding from a partial view is refused for
+silence for 3h48m. Pruning is one-way, per tenant (the table's key is
+`(tenant_id, agent_id)`, since tenants share job ids) and `agent_schedules` has
+no tombstone, so the refusal is not negotiable — and adding from a partial view is refused for
 the milder version of the same reason: a trigger derived from an incomplete
 fleet is one nobody can account for.
 
 A write that does not reconcile is a write that changes nothing, so every
-manifest writer calls it: `POST`/`PATCH`/`DELETE /api/agent-manifests`,
-`/api/installed-agents` install/update/remove, and `POST /api/setup/agent`.
+manifest writer calls it: the agent builder (`POST`/`PATCH`/`DELETE
+/api/agent-manifests`, which the bridge forwards to the engine's
+`/api/admin/agent-manifests` routes, where the write and the reconcile happen
+in-process), `/api/installed-agents` install/update/remove, and `POST
+/api/setup/agent`.
 
 #### Workflow budgets and step visibility
 
@@ -1113,6 +1226,24 @@ fifteen minutes". Rows still `running` when the run ends are closed out as
 were in flight. `WorkflowStepStatus` is held against that CHECK constraint by
 `test_schema_drift.py`, the same guard its three sibling enums already had.
 
+A tool step's row also says what the step was asked to do and what it got
+back: `tool_name` and `tool_input` (its arguments, templates rendered) are
+written with the `running` row, so they are there even if the step never
+returns, and `tool_output` when it ends. The stored input is redacted first,
+as `agent_run_steps.tool_input` is (`redact_tool_arguments`: a credential-named
+argument or a `vault_set` value becomes `<redacted>`); the tool still gets the
+real arguments. Each is capped at 64 KB of JSON
+(`STEP_IO_MAX_BYTES` in `robothor/engine/workflow.py`); a larger payload is
+stored as `{"_truncated": true, "original_bytes": N, "preview": "..."}` and the
+run carries on. Because these payloads hold whatever the tools saw, they are
+read only through routes for owners and admins, and never cached:
+
+| Route | Service | Returns |
+|-------|---------|---------|
+| `GET /api/workflows/runs/{run_id}` | engine (`engine:control`, the engine's tenant) | the run, and each step's tool name, input, output and error |
+| `GET /api/workflows/{workflow_id}/runs` | bridge (operator) | the workflow's recent runs, with `steps_completed`, `steps_failed`, `steps_skipped` |
+| `GET /api/workflows/{workflow_id}/runs/{run_id}` | bridge (operator) | the same step detail as the engine route; 404 for a run of another workflow |
+
 #### Engine admin routes
 
 Everything under `/api/admin` requires the `engine:control` scope
@@ -1121,13 +1252,17 @@ under that prefix inherits the requirement rather than having to remember it.
 
 | Route | Module | Purpose |
 |-------|--------|---------|
-| `GET /api/admin/providers`, `POST .../{id}/test`, `GET /api/admin/models`, `POST /api/admin/secrets/reload`, `POST /api/admin/defaults/reload` | `admin_providers.py` | Credentials, the model catalogue, a real test completion |
+| `GET /api/admin/providers`, `POST .../{id}/test`, `GET /api/admin/models`, `POST /api/admin/secrets/reload` | `admin_providers.py` | Credentials, the model catalogue, a real test completion |
+| `GET /api/admin/defaults`, `PUT /api/admin/defaults`, `POST /api/admin/defaults/reload` | `admin_providers.py` | The fleet default model block in `_defaults.yaml`. `PUT` is the only writer: it validates the ids against the engine's catalogue, replaces `model.primary` / `model.fallbacks` atomically (every other key survives) in the engine's manifest dir, and reloads before it answers. The bridge's `PATCH /api/providers/defaults` (the Providers page) and the setup wizard proxy to it, because the bridge may have no workspace volume. `reload` is for a file changed by hand on the engine's volume |
 | `POST /api/admin/scheduler/reconcile` | `admin_scheduler.py` | Re-derive the job set; answers `{added, replaced, refreshed, pruned, blocked, clean}`, or 503 when this process holds no scheduler |
 | `GET /api/admin/tools` | `admin_scheduler.py` | The registered tool names a manifest may name. The bridge's manifest validator reads this rather than importing `ToolRegistry`, because only the engine process knows what its plugins contributed |
+| `GET /api/admin/agents/{id}/tools`, `GET /api/admin/mcp/servers` | `admin_tools.py` | What an agent can reach, for the chat's Tools dialog: its tools grouped by source (core, plugin distribution, MCP server, opt-in) with its manifest's allow and deny lists, 404 for an unknown agent; and the MCP servers with health and a tool count, never `command` or `url` |
 | `POST /api/admin/approvals/escalation/{id}` | `admin_approvals.py` | Settle a pending permission escalation. The request is an `asyncio.Event` in **this** process, so the bridge proxies here rather than writing a row; 404 when the prompt is gone (timed out, already decided, previous process), 503 when this engine holds no manager |
+| `GET /api/admin/remote-tools`, `GET /api/admin/remote-tools/{tool}`, `POST /api/admin/remote-tools/call` | `admin_remote_tools.py`, `remote_tools.py` | A parent tenant's agent running a tool a plugin here declared `remote` ([Plugins](PLUGINS.md#a-tool-a-parent-tenant-may-run-here)). The bridge's service identity is the only caller (else 403 `remote_caller_forbidden`). The list carries the declared tools, the plugins and their doctor checks (cached 60 s, redacted); the call re-derives the declaration, the person's standing in the parent or the parent's grant (`parent_agent`), the attestations and the arguments, runs through the normal dispatch confined to this tenant, runs a write at most once per request id, and audits `agent.remote_tool_call` with an argument digest |
 
 Engine alerts (`robothor/engine/alerts.py`) route by severity: `critical`
-pages Telegram immediately; `warning`/`info` become `alert_digest`
+pages Telegram immediately, then each `ROBOTHOR_ALERT_FALLBACK_CHANNELS`
+channel in order when Telegram cannot deliver; `warning`/`info` become `alert_digest`
 notification rows in `crm_agent_notifications` addressed to the operator-facing
 agent. `robothor/engine/warmup.py` is the reader: both the heartbeat preamble
 and the operator's first interactive turn render an `UNREAD ALERTS (N)` section
@@ -1167,6 +1302,23 @@ registered agent context hook; `build_interactive_preamble` calls
 hooks run from the cron builder alone, and the operator was in *chat* when the
 stale fact was asserted, so a section only on the cron path would have missed
 the channel the incident happened on.
+
+**Interactive sections can run in parallel.** `build_interactive_preamble` runs
+its sections — identity,
+memory blocks, entity context, context hooks, host state, open tasks, fleet
+surfaces, agent goal — on a small bounded thread pool and joins them in that
+order, so the text is identical and the turn waits for the slowest section, not
+the sum. It fans out only when the agent's previous warmup had a section
+slower than 30 ms (`FAN_OUT_MIN_SECTION_SECONDS`): on a fast database the thread
+hand-offs cost more than the queries they overlap, so the sections stay in
+place and only the statement savings below apply. Memory blocks are read in one `SELECT`
+(`memory.blocks.read_blocks`) with the read count bumped afterwards in one
+batched `UPDATE` (`touch_blocks`); entity candidates are fetched in one
+statement, which for the case-blind recall is a call to the `SECURITY DEFINER`
+function `entity_facts_for_candidates` (migration 166) so the entities index
+stays usable under row-level security; identity enrichment is held per chat session for up to 15 minutes
+(`identity.enrichment.enrich_identity_for_session`). Each section is recorded
+as a `warmup_section:<name>` step, as the cron preamble's already are.
 
 **The manifest has to reach it.** `runner.execute` threads `agent_config` into
 `build_interactive_preamble`, because the reach sentence needs the configured
@@ -1411,11 +1563,78 @@ identity caches (60 s, and 300 s for `tenant_users`), both callers finish by
 posting `/api/admin/identities/reload`, best effort. Full rules, tables and CLI:
 [Channel access](channels/access.md).
 
-**Answering from the Helm.** `GET /api/approvals` lists both durable kinds;
-`POST /api/approvals/{kind}/{id}` answers one, with `kind` in `workflow`,
-`question`, `escalation`. Operator-scoped and audited (identifiers only — the
-answer text is content, not an identifier). `escalation` is proxied to the
-engine, because settling it means waking a coroutine in that process.
+**Answering from the Helm.** `GET /api/approvals` lists the three durable
+kinds; `POST /api/approvals/{kind}/{id}` answers one, with `kind` in
+`workflow`, `question`, `action` (an `operation_actions` row in `review`,
+decided through `Operations.decide`), `escalation`. An `action` row carries
+its `envelope` (sender, recipient, purpose, subject, claims, evidence) and its
+whole body, never truncated: approving authorizes the exact payload, so the
+Inbox card shows all of it before Approve, as the Sales review does. The durable kinds are
+tenant-local: `require_tenant_operator` admits an owner or admin of the tenant
+the session acts in, every store call filters on that tenant and runs inside
+`tenant_scope` so RLS binds it too, and another tenant's id is a 404 that
+settles nothing. Audited with `decided_by` and `tenant_id` (identifiers only —
+the answer text is content, not an identifier). `escalation` stays
+platform-only (`require_operator`) and is proxied to the engine, because
+settling it means waking a coroutine in that process.
+
+**Member approval** is the one place this gate widens, and the narrowest
+change that lets a person approve the email their own agent turn drafted.
+`require_tenant_member` admits a `member` or `user` person of the acting tenant
+(never a service token, viewer or auditor) to two things only: `GET
+/api/approvals` returns `{count, pending, scope: "own"}` with only their
+eligible `action` rows, each carrying `room_id` and `task_id`, and `POST
+/api/approvals/action/{id}` decides one. The rule, in `robothor/rooms/approvals.py`,
+holds only when ALL of these do, read from the database at decision time: the
+caller's account is active with role `member` or `user` now (not only per the
+token); the action was proposed for the caller (`proposed_for_user_id`) by a run,
+not a plugin (`proposed_by` is NULL), and is of a kind on the member
+allow-list `MEMBER_DECIDABLE_KINDS` (only `room.email`; every plugin, sales or
+future kind stays operator-only); its
+`proposed_by_run_id` is a top-level (no parent run) `agent_runs` row of the
+caller with `trigger_type='webchat'` and `trigger_detail` exactly `webchat:<the workspace's
+session key>`; the caller can post in that workspace now (`access.require(...,
+"post")`: a current member, the workspace not archived); and the workspace is a
+task workspace whose task (`rooms.task_id`, linked in `room_tasks`, not done,
+resolved or deleted) has the caller as its human assignee
+(`crm_tasks.assignee_id`). Opening a task never makes anyone its assignee: a
+task workspace's own task cannot be accepted from inside it, so a member becomes
+an assignee by accepting a suggestion or by someone assigning them. The check runs again
+inside `Operations.decide(member_check=...)` under the action's row lock, which
+also requires the row's `proposed_for_user_id` to be the deciding member.
+Anything else is a 403 that settles nothing, a check that cannot be made lists
+nothing (503) or refuses (403), and every other kind stays operator-only. The
+verdict is `member:<user id>` on the row, in `operation_audit` (with the room,
+task and run) and in the bridge audit; what executes is still bound to the
+approved payload hash. The three attribution columns are written by
+`Operations.propose` from the run it is called in
+(`robothor/operations/proposer.py`, bound by the runner around its tool loop): the run
+id always, the person only for an interactive turn of a user account, the
+workspace from the room run carrier or the turn's session key.
+
+**A member's approved email** (`robothor/rooms/outbound.py`) is what the member
+path approves. `room_propose_email`, in the member's own turn in their task
+workspace (`approvals.member_turn`, the same predicate the decision checks),
+writes a `room.email` action holding the exact email and sends nothing. It is
+sent as the company's assistant mailbox (the one the `gws_*` tools send from),
+with Reply-To the member: `outbound.sender_for` is the only place that is
+decided. After approval the engine (`robothor/engine/room_outbound.py`: a
+listener on `operation_action.approved` and a 30-second sweep, both started
+through the task registry; like the event hooks, each engine reads with its
+own consumer group, `room-outbound:<event_group>`, acts only on its own
+tenant's approvals and sweeps only its own tenant, with every connection bound
+to that tenant by `tenant_scope`) claims it by id under a lease, which re-checks the
+approved hash, re-checks the sender and the do-not-contact list, sends it
+through the workspace mail provider and records the provider's id with
+`finish_action`. A lease that runs out becomes `unknown` and is never sent
+again; a failed send is recorded and not retried. An email changed after its
+approval, or an approval that expires before delivery, is settled as
+`cancelled` with the reason, so nothing stays `approved` for ever. A receipt
+that could not be posted is not recorded as written and is tried again; a
+workspace that is really gone (missing on a read bound to the action's tenant,
+as after a tenant move) settles its receipt once, with the reason. Every outcome (sent, failed,
+uncertain, not sent, rejected, expired) writes one `room_email_receipt` turn into
+the workspace and publishes `room.message`.
 
 #### Claude Code driver (`robothor/engine/coding/`)
 
@@ -1727,6 +1946,7 @@ robothor/                                 Project root (git repo)
 │   ├── scheduler.py                      APScheduler cron from YAML manifests
 │   ├── schedule_reconcile.py             The wanted job set, as data (start + reconcile share it)
 │   ├── admin_scheduler.py                POST /api/admin/scheduler/reconcile, GET /api/admin/tools
+│   ├── admin_tools.py                    GET /api/admin/agents/{id}/tools, GET /api/admin/mcp/servers
 │   ├── hooks.py                          Redis Stream event-driven triggers
 │   ├── tracking.py                       agent_runs + agent_run_steps DAL
 │   └── tests/                            89 unit tests

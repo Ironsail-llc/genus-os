@@ -24,6 +24,19 @@ concurrency:
 permissions:
   contents: read
 
+# The Claude Code CLI baked into the python image (Dockerfile.python, stage
+# claude-cli), for the claude_code_* tools and the PR reviewer. The one place
+# the pin lives: bump all three together. Each sha256 is computed from the
+# binary downloaded from the release location the Dockerfile names, and checked
+# against that release's manifest.json; the build verifies it with sha256sum.
+env:
+  CLAUDE_CODE_VERSION: "2.1.311"
+  CLAUDE_CODE_SHA256_AMD64: 86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada
+  CLAUDE_CODE_SHA256_ARM64: 2e2496c9a8065df93acb0fca2d341f59a6b8777649b2e025ab8c9bcd5eef61f3
+  CODEX_CLI_VERSION: "0.172.0"
+  CODEX_CLI_SHA256_AMD64: 63e3b00065ed7f62166d0522e17f663cb866a31d80d03e63365482ed34a1d991
+  CODEX_CLI_SHA256_ARM64: faf17b8071927f33346a805dc8cb45de4e08c0d75cf0e5e68cecddca28b8861e
+
 jobs:
   verify:
     name: Production release gate
@@ -32,86 +45,100 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request'
         && github.event.action != 'closed')
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_USER: robothor
-          POSTGRES_PASSWORD: robothor
-          POSTGRES_DB: robothor_release_gate
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # `Require CI to have passed this commit` reads the Actions API via
+      # `gh run list`. The workflow-level grant is contents:read, under which
+      # that call returns nothing — and this gate fails closed on "no run
+      # found", so without this it would fail every time rather than pass
+      # blindly.
+      actions: read
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
-      - name: Verify workflow actions are immutably pinned
-        run: python3 scripts/check_workflow_action_pins.py
-
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: "3.12"
-          cache: pip
-      - run: pip install -e ".[dev,api,vision,tui]" opencv-python-headless
-      - run: pip install -r crm/bridge/requirements.txt
-      - name: Verify Python source and complete unit suite
-        run: |
-          ruff check robothor/ crm/bridge/
-          ruff format --check robothor/ crm/bridge/
-          mypy robothor/ --ignore-missing-imports
-          pytest tests/ robothor/ -m "not integration and not llm and not slow and not e2e" --cov=robothor --cov-fail-under=60
-          pytest crm/bridge/tests/ -m "not integration and not slow and not e2e"
-          python scripts/validate_agents.py --ci
-
-      - name: Verify canonical migrations against PostgreSQL
+      # ci.yml owns ruff, mypy, the unit matrix across three Python versions,
+      # the bridge suite, validate-agents, the integration suite, pip-audit,
+      # gitleaks, the npm allowlist and the action-pin check. It triggers on the
+      # same push and pull_request as this workflow, with no path filter, so it
+      # has already run them against this exact commit.
+      #
+      # This gate used to re-run all of it, serially, in one job: ~40 minutes of
+      # duplicate compute on every pull request and every release, and the long
+      # pole on both. It asserts the result instead. Nothing stopped being
+      # checked — the checks have one home, and this job fails if that home
+      # reports anything other than success for this SHA.
+      # Release runs only. On a pull request this assertion is both unnecessary
+      # and unsound: branch protection already requires the named CI contexts
+      # before the merge button unlocks, and PR runs are cancelled on purpose
+      # when a new push supersedes them — so a burst of pushes leaves the head
+      # commit's run `cancelled` and this step would fail a pull request for
+      # doing nothing wrong. That is exactly what happened on this PR: three
+      # pushes in quick succession, ci run for the head concluded `cancelled`,
+      # gate red.
+      #
+      # On main there is nothing to supersede a commit (cancellation is
+      # disabled there, see ci.yml's concurrency) and no merge button to gate,
+      # so this is the only place the assertion is both needed and reliable.
+      #
+      # workflow_dispatch is deliberately NOT gated, and that is a real
+      # trade-off rather than an oversight. A dispatch usually targets main's
+      # tip, which after any release is a bot commit carrying [skip ci]
+      # (semantic-release, promote-release.sh, the staging bump and reset) —
+      # ci.yml never runs for those, so there would be no conclusion to assert
+      # and every manual rebuild would fail on a missing run. The cost is that
+      # a dispatched build is verified only by the two checks below, where
+      # before this change the gate re-ran the suite against it. Dispatch is a
+      # deliberate human action on an already-released commit, so that is the
+      # better side of the trade; a dispatch of something genuinely unverified
+      # should be a pull request instead.
+      - name: Require CI to have passed this commit
+        if: github.event_name == 'push'
         env:
-          PGPASSWORD: robothor
-          ROBOTHOR_TEST_DB_DSN: "dbname=robothor_release_gate user=robothor password=robothor host=localhost port=5432"
-          ROBOTHOR_DB_HOST: 127.0.0.1
-          ROBOTHOR_DB_PORT: "5432"
-          ROBOTHOR_DB_NAME: robothor_release_gate
-          ROBOTHOR_DB_USER: robothor
-          ROBOTHOR_DB_PASSWORD: robothor
-          # The pytest DB guard (robothor/db/connection.py assert_test_database)
-          # only opens non-*_test databases that are explicitly allowed.
-          ROBOTHOR_TEST_DB_ALLOW: robothor_release_gate
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
-          python -m robothor.cli migrate
-          python -m robothor.cli migrate --check
-          pytest tests/integration/ -m integration
+          deadline=$(( SECONDS + 3600 ))
+          while :; do
+            read -r status conclusion <<<"$(
+              gh run list --commit "$SHA" --workflow ci.yml --limit 1 \
+                --json status,conclusion \
+                --jq '.[0] | "\(.status // "missing") \(.conclusion // "pending")"'
+            )"
+            case "$status" in
+              completed)
+                if [ "$conclusion" = "success" ]; then
+                  echo "CI succeeded for $SHA."
+                  exit 0
+                fi
+                if [ "$conclusion" = "cancelled" ]; then
+                  echo "::error::CI for $SHA was cancelled, so this commit is unverified. Re-run the CI workflow for it, then re-run this job. (ci.yml no longer cancels main runs; a cancelled one here predates that change or was cancelled by hand.)"
+                else
+                  echo "::error::CI concluded '$conclusion' for $SHA — the release stops here."
+                fi
+                exit 1
+                ;;
+              missing)
+                # Fail closed. A gate that passes because it could not find the
+                # run it depends on is not a gate.
+                if [ "$SECONDS" -gt "$(( deadline - 3300 ))" ]; then
+                  echo "::error::No ci.yml run found for $SHA after 5 minutes."
+                  exit 1
+                fi
+                ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::CI for $SHA still '$status' after 60 minutes."
+              exit 1
+            fi
+            sleep 30
+          done
 
-      - name: Audit Python dependencies
-        run: |
-          pip install pip-audit==2.10.1
-          pip-audit
-
-      - name: Scan repository history for secrets
-        run: |
-          mkdir -p "$RUNNER_TEMP/bin"
-          archive="$RUNNER_TEMP/gitleaks.tar.gz"
-          curl --fail --show-error --location --output "$archive" \
-            https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz
-          echo "9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c  $archive" \
-            | sha256sum --check --strict
-          tar --extract --gzip --file "$archive" \
-            --directory "$RUNNER_TEMP/bin" gitleaks
-          "$RUNNER_TEMP/bin/gitleaks" detect --source . --verbose
-
-      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
-        with:
-          version: 10.34.5
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: app/pnpm-lock.yaml
       - name: Verify product version metadata
         env:
           # Operator hatch for release-chain recovery: when release N's image
@@ -120,35 +147,28 @@ jobs:
           # repository VARIABLE GENUS_ALLOW_DEPLOYMENT_LAG=true for the
           # recovery release, then unset it — the default keeps the
           # no-lag invariant enforced.
+          #
+          # Only consulted on release runs. On a pull request the deployment
+          # tags are compared against the base branch instead of the version,
+          # so a hand-edit is still caught but somebody else's stalled release
+          # cannot block every PR (it has deadlocked this repo twice: v1.57.0
+          # and v1.108.2). The script documents the split.
           GENUS_ALLOW_DEPLOYMENT_LAG: ${{ vars.GENUS_ALLOW_DEPLOYMENT_LAG || 'false' }}
-        run: node scripts/check-version-consistency.js
+          BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || '' }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            # Fetched explicitly rather than relying on fetch-depth: the
+            # checkout above takes only the PR head.
+            git fetch --no-tags --quiet origin "$BASE_REF"
+            export GENUS_VERSION_BASELINE_REF=FETCH_HEAD
+          fi
+          node scripts/check-version-consistency.js
       # npm audit gate: named-allowlist policy, not a blanket exception. A
       # high/critical advisory must either be absent or have its GHSA id
       # explicitly tracked -- id, package, and a reviewed reason -- in
       # .npm-audit-allowlist.json (see scripts/check_npm_audit.py). Any
       # advisory NOT named in that tracked file still fails the gate,
       # including new advisories in an already-allowlisted package.
-      - name: Audit release-tooling lock
-        run: |
-          npm audit --package-lock-only --audit-level=high --json > /tmp/npm-audit.json || true
-          python3 scripts/check_npm_audit.py /tmp/npm-audit.json
-      - name: Verify dashboard and browser flows
-        working-directory: app
-        run: |
-          pnpm install --frozen-lockfile
-          # Legacy npm audit endpoints were retired 2026-07 (HTTP 410 Gone) and
-          # pnpm 10.x still queries them, so `pnpm audit` fails unconditionally — a
-          # dead-endpoint error, not a finding. Keep it visible but non-blocking
-          # until a working advisory source is wired up (see follow-up). The npm
-          # audit above still runs against the working bulk endpoint.
-          pnpm audit --audit-level=high || echo "::warning::pnpm audit skipped — npm audit endpoint retired (HTTP 410); dependency scan gap tracked as follow-up"
-          pnpm lint
-          pnpm exec tsc --noEmit
-          pnpm test
-          pnpm build
-          pnpm exec playwright install --with-deps chromium
-          pnpm exec playwright test
-
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
         with:
           version: v3.16.3
@@ -163,16 +183,33 @@ jobs:
           mkdir -p "$plugin_dir"
           tar --extract --gzip --file "$archive" --directory "$plugin_dir"
           helm repo add groundhog2k https://groundhog2k.github.io/helm-charts/
+          # Official valkey-io chart repo — the per-app cache subchart.
+          helm repo add valkey https://valkey.io/valkey-helm/
           helm dependency build helm/genus-os
           helm lint helm/genus-os --strict \
             --values helm/genus-os/values.yaml \
             --values helm/genus-os/values-production.yaml
           helm unittest helm/genus-os --strict
+          # Hook-free render for kube-linter, as helm.yml does. Helm hook Pods
+          # (chart tests) are ephemeral and never part of a release's steady
+          # state, and the valkey subchart's test hook hardcodes a pod spec
+          # with no resources, which this chart's values cannot fix.
           helm template gos helm/genus-os \
             --namespace genus \
+            --no-hooks \
             --values helm/genus-os/values.yaml \
             --values helm/genus-os/values-production.yaml \
             > /tmp/genus-production.yaml
+          # Hook-free copy for kube-linter only: a subchart's test-hook Pod
+          # hardcodes its spec with no resource limits and is never part of a
+          # release's steady state. helm lint and the full render above still
+          # see everything.
+          helm template gos helm/genus-os \
+            --namespace genus \
+            --no-hooks \
+            --values helm/genus-os/values.yaml \
+            --values helm/genus-os/values-production.yaml \
+            > /tmp/genus-production-nohooks.yaml
           curl --fail --show-error --location \
             --output "$RUNNER_TEMP/kube-linter.tar.gz" \
             https://github.com/stackrox/kube-linter/releases/download/v0.7.4/kube-linter-linux.tar.gz
@@ -180,13 +217,13 @@ jobs:
             | sha256sum --check --strict
           tar --extract --gzip --file "$RUNNER_TEMP/kube-linter.tar.gz" \
             --directory "$RUNNER_TEMP" kube-linter
-          "$RUNNER_TEMP/kube-linter" lint /tmp/genus-production.yaml
+          "$RUNNER_TEMP/kube-linter" lint /tmp/genus-production-nohooks.yaml
 
   release:
     name: Semantic Release
     needs: [verify]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write       # tag + CHANGELOG.md commit
       issues: write         # GitHub Releases issue/PR comment integration
@@ -195,10 +232,56 @@ jobs:
       new_release_published: ${{ steps.semantic.outputs.new_release_published }}
       new_release_version: ${{ steps.semantic.outputs.new_release_version }}
     steps:
+      # main's TIP, not the push SHA. This job starts after the release gate,
+      # tens of minutes after its push, and bot `[skip ci]` chores (staging
+      # bump and reset, promotion) can land on main in between. Checked out at
+      # the push SHA, semantic-release then finds the local branch behind the
+      # remote, publishes nothing and exits 0: every downstream job skips and
+      # a merged change is silently not released. From the tip it releases
+      # everything that has landed. Downstream jobs build, publish and promote
+      # the tag this job cuts (v<new_release_version>), never `github.sha`.
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ssh-key: ${{ secrets.CI_USER_PRIVATE_KEY }}
+          ref: main
           fetch-depth: 0
+
+      # The gate verified GATED_SHA, not the tip. Bot `[skip ci]` chores
+      # (release bookkeeping, deployment values) never get a CI run of their
+      # own, so the tip may carry those and nothing else: the bot's email and
+      # one of the bot's subject shapes. Anyone who can push to main could
+      # forge both, which is the trust `[skip ci]` already carries. Anything
+      # else (a direct push that landed while the gate ran, or a rewritten
+      # main) was not verified by this run: stop red rather than release it.
+      # That push started its own run, which gates its own SHA and releases
+      # the tip after this one. With `cancel-in-progress: false` a third push
+      # replaces the second run while it is pending, so the second push's CI
+      # is never asserted yet the third run releases it. Pushes to main are
+      # PR merges that passed the required CI checks, so that is acceptable.
+      - name: Refuse a tip the gate did not verify
+        env:
+          GATED_SHA: ${{ github.sha }}
+        run: |
+          if ! git merge-base --is-ancestor "$GATED_SHA" HEAD; then
+            echo "::error::The gated commit $GATED_SHA is not an ancestor of main's tip $(git rev-parse HEAD); main was rewritten. Nothing is released from this run."
+            exit 1
+          fi
+          bot_email='github-actions[bot]@users.noreply.github.com'
+          bot_subject='^(chore\(release\)|chore\(staging\)|chore\(deploy\)|revert\(deploy\)): .*\[skip ci\]'
+          unverified=""
+          for commit in $(git rev-list "$GATED_SHA..HEAD"); do
+            email="$(git log -1 --format='%ae' "$commit")"
+            subject="$(git log -1 --format='%s' "$commit")"
+            if [ "$email" != "$bot_email" ] || [[ ! "$subject" =~ $bot_subject ]]; then
+              unverified="${unverified}  ${commit} ${email}: ${subject}"$'\n'
+            fi
+          done
+          if [ -n "$unverified" ]; then
+            echo "::error::main's tip carries commits this run's gate did not verify. The run for the newest of them gates and releases the tip; this one stops here."
+            printf '%s' "$unverified"
+            exit 1
+          fi
+          echo "main's tip $(git rev-parse HEAD) is $GATED_SHA plus $(git rev-list --count "$GATED_SHA..HEAD") bot chore(s)."
 
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
@@ -225,23 +308,82 @@ jobs:
           GIT_AUTHOR_EMAIL: github-actions[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: github-actions[bot]@users.noreply.github.com
+          # Plain text, so ANSI codes cannot break the skip-line match below.
+          # semantic-release's logger (chalk 2 / supports-color 5) ignores
+          # NO_COLOR; FORCE_COLOR=0 is what forces its colour level to 0.
+          FORCE_COLOR: "0"
+          NO_COLOR: "1"
+        # Published means a v* tag on HEAD that did not exist before this
+        # run (the tip can already be a tagged release commit: a re-run, or
+        # a push whose tip is the last release) AND that is on the remote: a
+        # tag whose push failed exists only here, nothing downstream could
+        # check it out, so that fails now. Once the tag is on the remote the
+        # step never fails, so the release always ships. Only when nothing
+        # was published is the captured output checked for
+        # semantic-release's own skip line (anchored to its logger, so the
+        # commit subjects it echoes cannot match): main moved under it, it
+        # exited 0, and that must not pass green. Accepted: a commit-body
+        # line quoting that exact sentence, prefix included, could match on
+        # a run that publishes nothing and turn it red.
         run: |
+          log="$(mktemp)"
+          tags_before="$(mktemp)"
+          git tag --list 'v*' | sort > "$tags_before"
           set +e
-          npx semantic-release
-          exit_code=$?
+          npx semantic-release 2>&1 | tee "$log"
+          exit_code=${PIPESTATUS[0]}
           set -e
 
-          if [ $exit_code -ne 0 ]; then
-            echo "semantic-release failed with exit code $exit_code"
-            exit $exit_code
+          version="$(git tag --points-at HEAD --list 'v*' | sort | comm -13 "$tags_before" - | head -n1)"
+          # `ls-remote --exit-code` exits 2 only when no ref matches; any
+          # other failure (network, auth) says nothing about the tag, so it
+          # is retried and, if it never clears, fails as unverified.
+          tag_on_remote() {
+            local attempt code
+            for attempt in 1 2 3; do
+              code=0
+              git ls-remote --exit-code --tags origin "refs/tags/$1" >/dev/null || code=$?
+              case "$code" in
+                0) tag_state=present; return ;;
+                2) tag_state=missing; return ;;
+              esac
+              echo "::warning::git ls-remote exited $code checking $1 on the remote (attempt $attempt of 3)."
+              if [ "$attempt" -lt 3 ]; then sleep "${LS_REMOTE_RETRY_SECONDS:-5}"; fi
+            done
+            tag_state="unverified (git ls-remote exited $code)"
+          }
+          if [ -n "$version" ]; then
+            tag_on_remote "$version"
+            if [ "$tag_state" != present ]; then
+              echo "new_release_published=false" >> "$GITHUB_OUTPUT"
+              echo "new_release_version=" >> "$GITHUB_OUTPUT"
+              if [ "$tag_state" = missing ]; then
+                echo "::error::semantic-release cut $version but the tag is not on the remote (its push failed). Nothing was built, published or promoted. A re-run treats an existing tag as already released, so once $version is on the remote its build and promotion need a manual run."
+              else
+                echo "::error::semantic-release cut $version but this step could not verify the tag on the remote: $tag_state. Nothing was built, published or promoted. If $version is on the remote, a re-run treats it as already released, so its build and promotion need a manual run."
+              fi
+              exit 1
+            fi
           fi
-
-          if version=$(git describe --tags --exact-match HEAD 2>/dev/null); then
+          if [ -n "$version" ]; then
             echo "new_release_published=true" >> "$GITHUB_OUTPUT"
             echo "new_release_version=${version#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "new_release_published=false" >> "$GITHUB_OUTPUT"
-            echo "new_release_version=" >> "$GITHUB_OUTPUT"
+            if [ "$exit_code" -ne 0 ]; then
+              echo "::error::semantic-release exited $exit_code after cutting $version. The release ships; the log above names the step that failed."
+            fi
+            exit 0
+          fi
+          echo "new_release_published=false" >> "$GITHUB_OUTPUT"
+          echo "new_release_version=" >> "$GITHUB_OUTPUT"
+
+          if [ "$exit_code" -ne 0 ]; then
+            echo "semantic-release failed with exit code $exit_code"
+            exit "$exit_code"
+          fi
+
+          if grep -qE "^(\[[^]]*\] )?\[semantic-release\] [^[]*The local branch [^ ]+ is behind the remote one, therefore a new version won't be published" "$log"; then
+            echo "::error::semantic-release skipped the release: main moved during this run, so the local branch is behind the remote. Nothing was published. Re-run this workflow to release main's tip."
+            exit 1
           fi
 
   # ───────────────────────────────────────────────────────────────────────
@@ -258,7 +400,7 @@ jobs:
       github.event_name == 'push'
       && github.ref == 'refs/heads/main'
       && needs.release.outputs.new_release_published == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write   # gh release upload
     steps:
@@ -319,7 +461,7 @@ jobs:
     if: |
       needs.release.outputs.new_release_published == 'true'
       && vars.PYPI_PUBLISH_ENABLED == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: pypi
     permissions:
       id-token: write   # PyPI Trusted Publishing (OIDC) — no API token
@@ -347,7 +489,7 @@ jobs:
           && github.event.action != 'unlabeled'
           && contains(github.event.pull_request.labels.*.name, 'deploy-staging'))
       )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write       # GHCR push
@@ -390,6 +532,11 @@ jobs:
       - name: docker meta
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        env:
+          # On a pull_request event github.sha is GitHub's merge commit, not
+          # the head this job checked out; {{sha}} must name the head, because
+          # deploy-staging writes pr-N-sha-<head> into values-staging.yaml.
+          DOCKER_METADATA_PR_HEAD_SHA: "true"
         with:
           images: ghcr.io/ironsail-llc/genus-os/${{ matrix.image.name }}
           flavor: |
@@ -399,6 +546,8 @@ jobs:
             type=match,pattern=v(\d+\.\d+),group=1,value=v${{ steps.semver.outputs.raw_version }},enable=${{ steps.semver.outputs.raw_version != '' }}
             type=match,pattern=v(\d+),group=1,value=v${{ steps.semver.outputs.raw_version }},enable=${{ steps.semver.outputs.raw_version != '' }}
             type=raw,value=pr-${{ github.event.pull_request.number }}-sha-{{sha}},enable=${{ github.event_name == 'pull_request' }}
+            # `sha-` names the commit this run gated (github.sha); a release
+            # image is built from the release tag, so the version tags name it.
             type=sha,prefix=sha-,format=short
 
       - name: Build & push
@@ -408,6 +557,14 @@ jobs:
           context: .
           file: ./${{ matrix.image.dockerfile }}
           target: production
+          # Only Dockerfile.python has claude-cli and codex-cli stages.
+          build-args: |
+            ${{ matrix.image.name == 'python' && format('CLAUDE_CODE_VERSION={0}', env.CLAUDE_CODE_VERSION) || '' }}
+            ${{ matrix.image.name == 'python' && format('CLAUDE_CODE_SHA256_AMD64={0}', env.CLAUDE_CODE_SHA256_AMD64) || '' }}
+            ${{ matrix.image.name == 'python' && format('CLAUDE_CODE_SHA256_ARM64={0}', env.CLAUDE_CODE_SHA256_ARM64) || '' }}
+            ${{ matrix.image.name == 'python' && format('CODEX_CLI_VERSION={0}', env.CODEX_CLI_VERSION) || '' }}
+            ${{ matrix.image.name == 'python' && format('CODEX_CLI_SHA256_AMD64={0}', env.CODEX_CLI_SHA256_AMD64) || '' }}
+            ${{ matrix.image.name == 'python' && format('CODEX_CLI_SHA256_ARM64={0}', env.CODEX_CLI_SHA256_ARM64) || '' }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -487,7 +644,7 @@ jobs:
       && needs.release.outputs.new_release_published == 'true'
       && github.event_name == 'push'
       && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       packages: read
@@ -544,7 +701,7 @@ jobs:
       && needs.release.outputs.new_release_published == 'true'
       && github.event_name == 'push'
       && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
@@ -577,6 +734,8 @@ jobs:
       - name: helm dependency build
         run: |
           helm repo add groundhog2k https://groundhog2k.github.io/helm-charts/
+          # Official valkey-io chart repo — the per-app cache subchart.
+          helm repo add valkey https://valkey.io/valkey-helm/
           helm dependency build helm/genus-os
 
       - name: Log in to GHCR
@@ -634,14 +793,17 @@ jobs:
       && needs.build.result == 'success'
       && github.event_name == 'pull_request'
       && contains(github.event.pull_request.labels.*.name, 'deploy-staging')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       pull-requests: write
     steps:
       - name: Compute short SHA
         id: sha
-        run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+        env:
+          # The PR head, as the build tags it (not the merge commit).
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: echo "short=${HEAD_SHA::7}" >> "$GITHUB_OUTPUT"
       # Third-party action SHA-pinned + tag-commented.
       - uses: marocchino/sticky-pull-request-comment@0ea0beb66eb9baf113663a64ec522f60e49231c0 # v3.0.4
         with:
@@ -686,7 +848,7 @@ jobs:
       && needs.release.outputs.new_release_published == 'true'
       && github.event_name == 'push'
       && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
@@ -715,7 +877,7 @@ jobs:
         run: |
           set -e
           argocd app terminate-op ironsail-production-genus-os --grpc-web || true
-          argocd app sync ironsail-production-genus-os --grpc-web --retry-limit 2
+          argocd app sync ironsail-production-genus-os --grpc-web --prune --retry-limit 2
           argocd app wait ironsail-production-genus-os --grpc-web --health --timeout 900
 
       - name: Smoke-test live and ready endpoints
@@ -751,7 +913,7 @@ jobs:
           fi
 
           if [ "$git_rollback" = "true" ]; then
-            argocd app sync ironsail-production-genus-os --grpc-web --retry-limit 2
+            argocd app sync ironsail-production-genus-os --grpc-web --prune --retry-limit 2
           else
             echo "GitOps rollback failed; applying an emergency ArgoCD rollback." >&2
             argocd app rollback ironsail-production-genus-os --grpc-web
@@ -788,7 +950,7 @@ jobs:
       && github.event.action != 'closed'
       && github.event.action != 'unlabeled'
       && contains(github.event.pull_request.labels.*.name, 'deploy-staging')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     concurrency:
       group: staging-deploy
       cancel-in-progress: false
@@ -880,7 +1042,7 @@ jobs:
         run: |
           set -e
           argocd app terminate-op ironsail-staging-genus-os --grpc-web || true
-          argocd app sync ironsail-staging-genus-os --grpc-web --retry-limit 2
+          argocd app sync ironsail-staging-genus-os --grpc-web --prune --retry-limit 2
           argocd app wait ironsail-staging-genus-os --grpc-web --health --timeout 900
 
       - name: Sticky deploy-success comment
@@ -906,7 +1068,7 @@ jobs:
       github.event_name == 'pull_request'
       && ( github.event.action == 'closed'
            || (github.event.action == 'unlabeled' && github.event.label.name == 'deploy-staging') )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     concurrency:
       group: staging-deploy
       cancel-in-progress: false
@@ -977,7 +1139,7 @@ jobs:
           ARGOCD_SERVER: ${{ vars.ARGOCD_SERVER }}
           ARGOCD_AUTH_TOKEN: ${{ secrets.ARGOCD_TOKEN }}
         run: |
-          argocd app sync ironsail-staging-genus-os --grpc-web --retry-limit 2 || true
+          argocd app sync ironsail-staging-genus-os --grpc-web --prune --retry-limit 2 || true
           argocd app wait ironsail-staging-genus-os --grpc-web --health --timeout 900 || true
 
       - name: Sticky released-the-slot comment

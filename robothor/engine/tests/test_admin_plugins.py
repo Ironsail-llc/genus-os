@@ -296,6 +296,220 @@ class TestListing:
         reset_settings()
 
 
+class TestTrust:
+    """Each row's ``trust``: what install and sync already established, composed
+    for the Helm's badge and drawer. Nothing here is re-verified at read time --
+    the signature was checked when the index was parsed, the wheel's hash when
+    it was downloaded -- so this is the record, read back, and never a claim the
+    record does not make."""
+
+    def _record(self, **overrides):
+        fields = {
+            "version": "1.2.3",
+            "manifest_sha256": lockfile.manifest_digest(_Dist()),
+            "kinds": ("genus.tools",),
+            "verdict": "safe",
+            "dist_sha256": "b" * 64,
+            "source": lockfile.LockSource(
+                origin="registry",
+                index_url="https://index.example/index.json",
+                publisher_key_id="k1",
+                installed_at="2026-10-01T00:00:00+00:00",
+            ),
+            "members_accounted": 7,
+        }
+        fields.update(overrides)
+        lockfile.record_install("acme-tools", **fields)
+
+    def _trust(self, client):
+        return client.get("/api/admin/plugins").json()["plugins"][0]["trust"]
+
+    def test_a_signed_pinned_scanned_install_says_so(self, client, one_plugin):
+        self._record()
+        trust = self._trust(client)
+        assert trust["signature"] == {
+            "verified": True,
+            "key_id": "k1",
+            "index_url": "https://index.example/index.json",
+        }
+        assert trust["wheel"] == {"sha256": "b" * 64, "pinned": True}
+        assert trust["manifest"] == {
+            "sha256": lockfile.manifest_digest(_Dist()),
+            "matches": True,
+        }
+        assert trust["scan"] == {"verdict": "safe", "reasons": [], "members_accounted": 7}
+        assert trust["lockfile"] == {"recorded": True, "drifted": False}
+        assert trust["contract_version"] == 1
+
+    def test_the_reasons_the_scan_gave_are_carried(self, client, one_plugin):
+        self._record(verdict="review", scan_reasons=("acme/__init__.py:1: imports httpx",))
+        scan = self._trust(client)["scan"]
+        assert scan["verdict"] == "review"
+        assert scan["reasons"] == ["acme/__init__.py:1: imports httpx"]
+
+    def test_a_row_sync_recorded_is_neither_signed_nor_pinned(self, client, one_plugin):
+        lockfile.sync()
+        trust = self._trust(client)
+        assert trust["signature"] == {"verified": False, "key_id": None, "index_url": None}
+        assert trust["wheel"] == {"sha256": None, "pinned": False}
+        assert trust["manifest"]["matches"] is True
+        assert trust["scan"]["verdict"] == "unscanned"
+        assert trust["scan"]["members_accounted"] is None
+        assert trust["lockfile"] == {"recorded": True, "drifted": False}
+
+    def test_a_wheel_installed_from_disk_is_pinned_but_not_signed(self, client, one_plugin):
+        """``--sha256`` pins the bytes; no index vouched for who published them."""
+        self._record(source=lockfile.LockSource(origin="wheel", installed_at="2026-10-01"))
+        trust = self._trust(client)
+        assert trust["signature"]["verified"] is False
+        assert trust["wheel"]["pinned"] is True
+
+    def test_a_manifest_that_changed_does_not_match(self, client, one_plugin):
+        self._record(manifest_sha256="c" * 64)
+        trust = self._trust(client)
+        assert trust["manifest"] == {"sha256": "c" * 64, "matches": False}
+        assert trust["lockfile"]["drifted"] is True
+
+    def test_an_unrecorded_plugin_has_nothing_to_match(self, client, one_plugin):
+        trust = self._trust(client)
+        assert trust["lockfile"] == {"recorded": False, "drifted": False}
+        assert trust["manifest"] == {"sha256": None, "matches": None}
+        assert trust["scan"]["verdict"] is None
+
+    def test_a_hand_upgrade_recorded_by_sync_is_not_verified(self, client, lock_path):
+        """Install signed, change the installed bytes, then do what the drift
+        message says (sync). The row now describes bytes nothing signed, pinned
+        or scanned, and must not say otherwise."""
+        with patch.object(loader, "_discover", lambda: [_EP()]):
+            self._record()
+        upgraded = _EP(dist=_Dist(version="2.0.0", manifest=_MANIFEST + "jobs:\n  - x\n"))
+        with patch.object(loader, "_discover", lambda: [upgraded]):
+            lockfile.sync()
+            trust = self._trust(client)
+        assert trust["signature"]["verified"] is False
+        assert trust["wheel"]["pinned"] is False
+        assert trust["scan"]["verdict"] == "unscanned"
+        assert trust["scan"]["reasons"] == []
+        assert trust["manifest"]["matches"] is True
+
+    def test_trust_carries_no_filesystem_path(self, client, one_plugin):
+        self._record()
+        raw = json.dumps(self._trust(client))
+        assert "/home/" not in raw
+        assert str(Path.home()) not in raw
+        assert "plugins.lock" not in raw
+
+
+class TestAssets:
+    """Each row carries what the plugin wrote into the workspace, from the ledger.
+
+    The Helm card answered "which tools" and never "which agents and
+    workflows", although the ledger has recorded both since workspace assets
+    shipped.
+    """
+
+    @pytest.fixture
+    def workspace(self, tmp_path, monkeypatch):
+        import yaml
+
+        root = tmp_path / "workspace"
+        (root / ".robothor").mkdir(parents=True)
+        (root / "docs" / "agents").mkdir(parents=True)
+        (root / "docs" / "workflows").mkdir(parents=True)
+        (root / ".robothor" / "plugin-assets.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "plugins": {
+                        "acme-tools": {
+                            "version": "1.2.3",
+                            "agents": ["acme-watch"],
+                            "files": {
+                                "docs/workflows/acme-pass.yaml": {"sha256": "0" * 64},
+                                "docs/webhooks.yaml": {"sha256": "0" * 64},
+                            },
+                            "patches": [{"agent": "main", "keys": ["tools_allowed"]}],
+                        }
+                    }
+                }
+            )
+        )
+        (root / "docs" / "agents" / "acme-watch.yaml").write_text(
+            "id: acme-watch\nname: Acme Watch\nschedule:\n  cron: '0 * * * *'\n"
+        )
+        (root / "docs" / "workflows" / "acme-pass.yaml").write_text(
+            "id: acme-pass\nname: Acme pass\ntriggers:\n  - type: cron\n    cron: '0 7 * * *'\n"
+            "steps:\n  - id: s1\n    type: noop\n"
+        )
+        monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(root))
+        return root
+
+    def test_a_row_carries_the_plugins_workspace_assets(self, client, one_plugin, workspace):
+        row = client.get("/api/admin/plugins").json()["plugins"][0]
+        assert row["assets"] == {
+            "agents": [{"id": "acme-watch", "name": "Acme Watch", "schedule": "0 * * * *"}],
+            "workflows": [{"id": "acme-pass", "name": "Acme pass", "triggers": ["cron 0 7 * * *"]}],
+            "patches": ["main"],
+            "files": ["docs/webhooks.yaml"],
+        }
+
+    def test_a_plugin_with_nothing_in_the_ledger_has_empty_assets(
+        self, client, one_plugin, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(tmp_path))
+        row = client.get("/api/admin/plugins").json()["plugins"][0]
+        assert row["assets"] == {"agents": [], "workflows": [], "patches": [], "files": []}
+
+    def test_assets_carry_no_absolute_path(self, client, one_plugin, workspace):
+        raw = json.dumps(client.get("/api/admin/plugins").json())
+        assert str(workspace) not in raw
+
+    @pytest.mark.parametrize(
+        ("record", "named"),
+        [("plugin-assets.yaml", "plugin-assets.yaml"), ("installed.yaml", "installed.yaml")],
+    )
+    def test_a_corrupt_record_is_logged_and_carried_on_every_row(
+        self, client, one_plugin, workspace, caplog, record, named
+    ):
+        import logging
+
+        (workspace / ".robothor" / record).write_text("plugins: [unclosed", encoding="utf-8")
+        with caplog.at_level(logging.WARNING, logger="robothor.engine.admin_plugins"):
+            response = client.get("/api/admin/plugins")
+        assert response.status_code == 200
+        row = response.json()["plugins"][0]
+        assert named in row["assets"]["error"]
+        assert named in caplog.text
+        assert str(workspace) not in response.text
+        assert str(workspace) not in caplog.text
+
+    def test_a_damaged_installed_yaml_keeps_the_ledgers_lists_and_marks_them_partial(
+        self, client, one_plugin, workspace
+    ):
+        (workspace / ".robothor" / "installed.yaml").write_text("agents: [unclosed")
+        assets = client.get("/api/admin/plugins").json()["plugins"][0]["assets"]
+        assert assets["workflows"] == [
+            {"id": "acme-pass", "name": "Acme pass", "triggers": ["cron 0 7 * * *"]}
+        ]
+        assert [a["id"] for a in assets["agents"]] == ["acme-watch"]
+        assert "installed.yaml" in assets["error"]
+        assert assets["partial"] is True
+
+    def test_an_asset_read_failure_does_not_take_the_listing_down(
+        self, client, one_plugin, monkeypatch
+    ):
+        def refuse(*_args, **_kwargs):
+            raise PermissionError("/srv/secret-path denied")
+
+        monkeypatch.setattr("robothor.plugins.overview.workspace_assets", refuse)
+        response = client.get("/api/admin/plugins")
+        assert response.status_code == 200
+        row = response.json()["plugins"][0]
+        assert row["assets"]["agents"] == [] and row["assets"]["workflows"] == []
+        assert "PermissionError" in row["assets"]["error"]
+        assert row["assets"].get("partial") is not True  # nothing was read at all
+        assert "/srv/secret-path" not in response.text
+
+
 class TestEnableDisable:
     def test_disable_flips_the_row_and_says_it_did_not_reload(self, client, one_plugin):
         lockfile.sync()

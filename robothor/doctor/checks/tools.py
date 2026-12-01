@@ -160,17 +160,64 @@ def _adapter_names() -> set[str]:
         return set()
 
 
-def _registered_names() -> set[str]:
+def _plugin_tool_names() -> set[str]:
+    """Tools every LOADED plugin declares, from the same inventory the
+    ``plugins_overview`` tool and ``genus plugin list`` read.
+
+    A disabled or failed plugin's tools are not served, so they stay out: an
+    agent granted one still resolves it to nothing.
+    """
+    try:
+        from robothor.plugins.inventory import inventory
+
+        names: set[str] = set()
+        for row in inventory():
+            if row.state != "loaded":
+                continue
+            declared = (row.manifest or {}).get("declared") or {}
+            handlers = declared.get("handlers") if isinstance(declared, dict) else None
+            if isinstance(handlers, list | tuple | set):
+                names |= {str(name) for name in handlers}
+        return names
+    except Exception:  # noqa: BLE001 - an unreadable plugin set is not a doctor failure
+        return set()
+
+
+def _registered_names(plugin_tools: set[str] | None = None) -> set[str]:
     """Every tool name this instance can actually resolve.
 
-    Built-ins AND adapter routes. Judging ``tools_allowed`` against the
-    built-ins alone reported every MCP-adapter tool an instance grants as
-    "resolves to nothing" — a permanent red on any instance with an adapter,
-    which is how an operator learns to ignore a check.
+    Built-ins, adapter routes AND loaded plugins' tools. Judging
+    ``tools_allowed`` against the built-ins alone reported every MCP-adapter or
+    plugin tool an instance grants as "resolves to nothing" — a permanent red
+    on any instance with an adapter or a plugin, which is how an operator
+    learns to ignore a check.
     """
     from robothor.engine.tools.registry import builtin_schema_names
 
-    return builtin_schema_names() | _adapter_names()
+    plugins = plugin_tools if plugin_tools is not None else _plugin_tool_names()
+    return builtin_schema_names() | _adapter_names() | plugins
+
+
+async def _registered(ctx: DoctorContext) -> set[str]:
+    """:func:`_registered_names` once per doctor run, with the plugin tools
+    read from the run's cached inventory (``plugins.load`` measures it)."""
+    cached = ctx._registered_tool_names  # noqa: SLF001 - the context's own per-run cache
+    if cached is None:
+        from robothor.doctor.checks.plugins import _inventory
+
+        try:
+            rows = await _inventory(ctx)
+        except Exception:  # noqa: BLE001 - an unreadable plugin set is not a doctor failure
+            rows = []
+        tools = {
+            str(name)
+            for row in rows
+            if row.get("state") == "loaded"
+            for name in row.get("tools") or []
+        }
+        cached = await ctx.run_blocking(_registered_names, tools)
+        ctx._registered_tool_names = cached  # noqa: SLF001
+    return set(cached)
 
 
 def mentioned_tools(text: str, registered: set[str]) -> set[str]:
@@ -328,15 +375,15 @@ def _with_meta_tools(filtered: set[str]) -> set[str]:
     three tools its manifest omits. On the live instance that was the check's
     largest single source of noise, and the manifests were right.
 
-    The deferral test is the registry's own (``should_defer``): the flag, and
-    the advertised-tool count against the threshold. An agent below the
+    The deferral test is the registry's own (``should_defer``): the
+    advertised-tool count against the threshold. An agent below the
     threshold does NOT get them, and an instruction telling it to call one is
     the genuine finding this check exists for.
     """
-    from robothor.engine.feature_flags import deferred_tools_enabled, deferred_tools_threshold
+    from robothor.engine.feature_flags import deferred_tools_threshold
     from robothor.engine.tools.constants import TOOLSEARCH_TOOLS
 
-    if deferred_tools_enabled() and len(filtered) > deferred_tools_threshold():
+    if len(filtered) > deferred_tools_threshold():
         return filtered | set(TOOLSEARCH_TOOLS)
     return filtered
 
@@ -391,8 +438,10 @@ def _scan_manifests(directory: Path) -> list[dict[str, Any]]:
 # ── agents.tools_named_but_not_granted ────────────────────────────────
 
 
-def _scan_named_but_not_granted(directory: Path, workspace: Path) -> list[str]:
-    registered = _registered_names()
+def _scan_named_but_not_granted(
+    directory: Path, workspace: Path, registered: set[str] | None = None
+) -> list[str]:
+    registered = registered if registered is not None else _registered_names()
     lines: list[str] = []
     for manifest in _scan_manifests(directory):
         agent_id = str(manifest.get("id") or "")
@@ -438,7 +487,9 @@ async def _tools_named_but_not_granted(ctx: DoctorContext) -> Result:
     if not workspace.is_dir():
         return skip(f"no workspace at {workspace}")
     try:
-        lines = await ctx.run_blocking(_scan_named_but_not_granted, directory, workspace)
+        lines = await ctx.run_blocking(
+            _scan_named_but_not_granted, directory, workspace, await _registered(ctx)
+        )
     except Exception as exc:  # noqa: BLE001 - a scan that raises is a failure
         return fail(f"cannot scan the manifests: {type(exc).__name__}")
     if not lines:
@@ -447,6 +498,121 @@ async def _tools_named_but_not_granted(ctx: DoctorContext) -> Result:
     if len(lines) > _MAX_LISTED:
         shown += f"; and {len(lines) - _MAX_LISTED} more"
     return fail(f"{len(lines)} agent(s) with a tools/instructions mismatch: {shown}")
+
+
+# ── tools.deferred_tools_reachable ────────────────────────────────────
+
+
+def _scan_deferred_reachability(directory: Path, adapter_names: set[str]) -> list[str]:
+    """Findings, one line each: unsearchable schemas first, then per agent.
+
+    Builds the registry the engine builds (built-ins plus loaded plugins), so
+    the index judged is the one ``tool_search`` reads. Adapter tools are only
+    names offline — the registry learns their schemas by connecting — so a
+    granted adapter tool counts as reachable by its name.
+    """
+    from robothor.engine.tools.constants import CORE_TOOLS, TOOLSEARCH_TOOLS
+    from robothor.engine.tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    schemas = set(registry._schemas)  # noqa: SLF001 - the index tool_search ranks
+    unsearchable = set(registry.unsearchable_names())
+    lines: list[str] = []
+    if unsearchable:
+        lines.append("no searchable words in schema: " + ", ".join(sorted(unsearchable)))
+    # Reachable: registered and either always advertised or in the index; or
+    # an adapter tool, known offline by name only.
+    reachable = {n for n in schemas if n in CORE_TOOLS | TOOLSEARCH_TOOLS or n not in unsearchable}
+    reachable |= adapter_names
+    for manifest in _scan_manifests(directory):
+        agent_id = str(manifest.get("id") or "")
+        declared = {str(n) for n in (manifest.get("tools_allowed") or [])}
+        unreachable = sorted(declared - reachable)
+        if unreachable:
+            lines.append(f"{agent_id}: neither loaded nor searchable: " + ", ".join(unreachable))
+    return lines
+
+
+async def _deferred_tools_reachable(ctx: DoctorContext) -> Result:
+    """Every granted tool can reach the model, deferred or not.
+
+    With deferred loading on (the default), a broad agent is shown its core
+    and finds the rest through ``tool_search``. A ``tools_allowed`` entry that
+    is not advertised and not in the search index is a grant the agent can
+    never use, and from inside the turn it looks like a tool that does not
+    exist. The same holds for a registered schema — a plugin's included —
+    with no searchable word in its name, description or keywords.
+    """
+    directory = _manifest_dir(ctx)
+    if not directory.is_dir():
+        return skip(f"no manifest directory at {directory}")
+    try:
+        adapters = await ctx.run_blocking(_adapter_names)
+        lines = await ctx.run_blocking(_scan_deferred_reachability, directory, adapters)
+    except Exception as exc:  # noqa: BLE001 - a scan that raises is a failure
+        return fail(f"cannot scan the tool index: {type(exc).__name__}")
+    if not lines:
+        return ok("every granted tool is either loaded or findable through tool_search")
+    shown = "; ".join(lines[:_MAX_LISTED])
+    if len(lines) > _MAX_LISTED:
+        shown += f"; and {len(lines) - _MAX_LISTED} more"
+    return fail(f"{len(lines)} tool reachability finding(s): {shown}")
+
+
+# ── tools.inability_copy ──────────────────────────────────────────────
+
+#: A first-person or second-person statement of inability, at the start of a
+#: sentence or line. Case-sensitive on purpose: "if you cannot find it" is a
+#: condition, "You cannot edit code." is a claim the agent will repeat to the
+#: person even when it holds the tool.
+_INABILITY_RE = re.compile(
+    r"(?:^|(?<=[.!?:]\s)|(?<=^[-*]\s))(?:I|You)\s+(?:cannot|can't|can not|are unable to"
+    r"|am unable to)\b[^\n]*",
+    re.MULTILINE,
+)
+
+
+def inability_claims(text: str) -> list[str]:
+    """Inability statements in ``text`` outside fenced code and HTML comments."""
+    text = _FENCE_RE.sub("", text)
+    text = _HTML_COMMENT_RE.sub("", text)
+    return [match.group(0).strip() for match in _INABILITY_RE.finditer(text)]
+
+
+def _scan_inability_copy(directory: Path, workspace: Path) -> list[str]:
+    lines: list[str] = []
+    for manifest in _scan_manifests(directory):
+        found = inability_claims(_read_instruction_text(workspace, manifest))
+        if found:
+            lines.append(f"{manifest.get('id')}: " + " | ".join(found[:3]))
+    return lines
+
+
+async def _inability_copy(ctx: DoctorContext) -> Result:
+    """Instructions tell the agent it cannot do something.
+
+    The agent repeats such a line to the person whether or not it holds the
+    tool, and it outlives the restriction it described. State the reason and
+    the unlock instead ("n8n workflows are edited in n8n; send the operator
+    the execution link"), or name the gate the engine enforces.
+    """
+    directory = _manifest_dir(ctx)
+    if not directory.is_dir():
+        return skip(f"no manifest directory at {directory}")
+    workspace = _workspace(ctx)
+    try:
+        lines = await ctx.run_blocking(_scan_inability_copy, directory, workspace)
+    except Exception as exc:  # noqa: BLE001 - a scan that raises is a failure
+        return fail(f"cannot scan the instructions: {type(exc).__name__}")
+    if not lines:
+        return ok("no instruction file tells its agent it cannot do something")
+    shown = "; ".join(lines[:_MAX_LISTED])
+    if len(lines) > _MAX_LISTED:
+        shown += f"; and {len(lines) - _MAX_LISTED} more"
+    return fail(
+        f"{len(lines)} agent(s) told they cannot do something; say why and what unlocks "
+        f"it instead: {shown}"
+    )
 
 
 # ── tools.exec_allowlist_bypasses_denied_tool ─────────────────────────
@@ -524,8 +690,8 @@ def _has_a_shell(manifest: dict[str, Any], registered: set[str]) -> bool:
     return "exec" in _granted(manifest, registered)
 
 
-def _scan_exec_bypasses(directory: Path) -> list[str]:
-    registered = _registered_names()
+def _scan_exec_bypasses(directory: Path, registered: set[str] | None = None) -> list[str]:
+    registered = registered if registered is not None else _registered_names()
     lines: list[str] = []
     for manifest in _scan_manifests(directory):
         agent_id = str(manifest.get("id") or "")
@@ -569,7 +735,7 @@ async def _exec_allowlist_bypasses_denied_tool(ctx: DoctorContext) -> Result:
     if not directory.is_dir():
         return skip(f"no manifest directory at {directory}")
     try:
-        lines = await ctx.run_blocking(_scan_exec_bypasses, directory)
+        lines = await ctx.run_blocking(_scan_exec_bypasses, directory, await _registered(ctx))
     except Exception as exc:  # noqa: BLE001 - a scan that raises is a failure
         return fail(f"cannot scan the manifests: {type(exc).__name__}")
     if not lines:
@@ -647,7 +813,9 @@ def _approval_gate_state() -> tuple[str, str]:
     )
 
 
-def _destructive_grants(directory: Path) -> tuple[list[_Grant], list[_Grant]]:
+def _destructive_grants(
+    directory: Path, registered: set[str] | None = None
+) -> tuple[list[_Grant], list[_Grant]]:
     """``(ungated, gated)`` destructive grants across this instance's manifests.
 
     Scoped to grants the manifest has an OPINION about: a record-deleting tool
@@ -669,7 +837,7 @@ def _destructive_grants(directory: Path) -> tuple[list[_Grant], list[_Grant]]:
     actually escalates then depends entirely on the engine's two environment
     variables, which is the half nothing else brings together.
     """
-    registered = _registered_names()
+    registered = registered if registered is not None else _registered_names()
     ungated: list[_Grant] = []
     gated: list[_Grant] = []
     for manifest in _scan_manifests(directory):
@@ -765,7 +933,9 @@ async def _approval_gate_available(ctx: DoctorContext) -> Result:
     if not directory.is_dir():
         return skip(f"no manifest directory at {directory}")
     try:
-        ungated, _gated = await ctx.run_blocking(_destructive_grants, directory)
+        ungated, _gated = await ctx.run_blocking(
+            _destructive_grants, directory, await _registered(ctx)
+        )
     except Exception as exc:  # noqa: BLE001 - a scan that raises is a failure
         return fail(f"cannot scan the manifests: {type(exc).__name__}")
 
@@ -812,7 +982,9 @@ async def _approval_gate_not_armed(ctx: DoctorContext) -> Result:
     if not directory.is_dir():
         return skip(f"no manifest directory at {directory}")
     try:
-        _ungated, gated = await ctx.run_blocking(_destructive_grants, directory)
+        _ungated, gated = await ctx.run_blocking(
+            _destructive_grants, directory, await _registered(ctx)
+        )
     except Exception as exc:  # noqa: BLE001 - a scan that raises is a failure
         return fail(f"cannot scan the manifests: {type(exc).__name__}")
 
@@ -835,7 +1007,7 @@ async def _approval_gate_not_armed(ctx: DoctorContext) -> Result:
 # ── calendar.operator_calendar_writable ───────────────────────────────
 
 
-def _calendar_tool_granted(directory: Path) -> bool:
+def _calendar_tool_granted(directory: Path, registered: set[str] | None = None) -> bool:
     """Does any agent on this instance hold a calendar tool at all?
 
     The check is meaningless on an instance that does not do calendars, and a
@@ -844,7 +1016,7 @@ def _calendar_tool_granted(directory: Path) -> bool:
     """
     from robothor.engine.tools.constants import CALENDAR_READ_TOOLS, CALENDAR_WRITE_TOOLS
 
-    registered = _registered_names()
+    registered = registered if registered is not None else _registered_names()
     calendar_tools = CALENDAR_READ_TOOLS | CALENDAR_WRITE_TOOLS
     for manifest in _scan_manifests(directory):
         if _granted(manifest, registered) & calendar_tools:
@@ -908,7 +1080,7 @@ async def _operator_calendar_writable(ctx: DoctorContext) -> Result:
         # offline, so without this every poll forked a subprocess. Emptying
         # PATH does not save us: `gws_available()` probes an absolute path.
         return skip("--offline: the calendar list was not fetched")
-    if not await ctx.run_blocking(_calendar_tool_granted, directory):
+    if not await ctx.run_blocking(_calendar_tool_granted, directory, await _registered(ctx)):
         return skip("no agent on this instance is granted a calendar tool")
 
     from robothor.engine.tools.handlers.gws import gws_available
@@ -980,6 +1152,20 @@ CHECKS: tuple[Check, ...] = (
         category="agents",
         severity="info",
         run=_approval_gate_not_armed,
+    ),
+    Check(
+        id="tools.deferred_tools_reachable",
+        title="Every granted tool is loaded or findable through tool_search",
+        category="tools",
+        severity="recommended",
+        run=_deferred_tools_reachable,
+    ),
+    Check(
+        id="tools.inability_copy",
+        title="Instructions do not tell an agent it cannot do something",
+        category="tools",
+        severity="recommended",
+        run=_inability_copy,
     ),
     Check(
         id="tools.exec_allowlist_bypasses_denied_tool",

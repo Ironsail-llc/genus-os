@@ -5,6 +5,7 @@ Engine configuration — loads agent configs from YAML manifests and env vars.
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 import os
 import re
@@ -27,6 +28,10 @@ from robothor.engine.models import (
 
 logger = logging.getLogger(__name__)
 
+#: The event consumer group of the root tenant's engine. Historical name: the
+#: stream offsets an existing instance holds live under it.
+ROOT_EVENT_GROUP = "engine"
+
 from robothor.engine.manifest_schema import ManifestSchemaError  # noqa: E402
 from robothor.engine.sanitize import sanitize_log as _sanitize  # noqa: E402
 from robothor.engine.service_roles import resolve_service_role  # noqa: E402
@@ -44,6 +49,13 @@ def _default_tenant() -> str:
 # raises ValueError so the run fails loudly instead of silently losing instructions.
 # Silent truncation caused data corruption (email-log.json wipe, Apr 2026).
 BOOTSTRAP_TOTAL_MAX_CHARS = 100_000
+
+
+def _event_group() -> str:
+    """The consumer group this engine reads the event streams with."""
+    from robothor.settings import get_settings
+
+    return str(get_settings().engine.event_consumer_group or "").strip() or ROOT_EVENT_GROUP
 
 
 def _telegram() -> Any:
@@ -99,6 +111,16 @@ class EngineConfig:
     port: int = 18800
     tenant_id: str = ""  # Set from env in from_env(); empty = use DEFAULT_TENANT
 
+    # Redis consumer group the event hooks read with. Redis delivers each
+    # stream entry to ONE consumer of a group, so engines sharing a Redis (one
+    # per tenant) need a group each or they split the events between them.
+    # The root tenant keeps the historical "engine" so its stream offsets
+    # survive the upgrade; each child engine's deployment sets its own group,
+    # e.g. "engine-<tenant>" (GENUS_EVENT_CONSUMER_GROUP). Only an engine on
+    # the root group handles events that carry no tenant_id, and only a root
+    # tenant (no parent in crm_tenants) reads there; see hooks._may_read_group.
+    event_group: str = ROOT_EVENT_GROUP
+
     # Paths
     workspace: Path = field(default_factory=lambda: Path.home() / "robothor")
     manifest_dir: Path = field(default_factory=lambda: Path.home() / "robothor" / "docs" / "agents")
@@ -113,7 +135,7 @@ class EngineConfig:
     # Sub-agent spawning
     max_concurrent_spawns: int = 10  # fleet-wide default (per-agent overridable)
     max_spawn_batch: int = 10  # max agents per spawn_agents() call
-    hourly_cost_cap_usd: float = 5.0  # fleet-wide hourly cost cap (0 = unlimited)
+    hourly_cost_cap_usd: float = 5.0  # fleet-wide hourly cost cap, reported (0 = none)
 
     # LLM
     max_iterations: int = 20
@@ -146,6 +168,7 @@ class EngineConfig:
             default_chat_id=_default_chat_id(),
             port=int(os.environ.get("ROBOTHOR_ENGINE_PORT", "18800")),
             tenant_id=os.environ.get("ROBOTHOR_TENANT_ID", "") or _default_tenant(),
+            event_group=_event_group(),
             workspace=workspace,
             manifest_dir=Path(
                 os.environ.get("ROBOTHOR_MANIFEST_DIR", workspace / "docs" / "agents")
@@ -171,8 +194,15 @@ class EngineConfig:
             nats_url=os.environ.get("ROBOTHOR_NATS_URL", ""),
             max_concurrent_spawns=int(os.environ.get("ROBOTHOR_MAX_CONCURRENT_SPAWNS", "10")),
             max_spawn_batch=int(os.environ.get("ROBOTHOR_MAX_SPAWN_BATCH", "10")),
-            hourly_cost_cap_usd=float(os.environ.get("ROBOTHOR_HOURLY_COST_CAP_USD", "5.0")),
+            hourly_cost_cap_usd=_hourly_cost_cap_usd(),
         )
+
+
+def _hourly_cost_cap_usd() -> float:
+    """Through the settings, so a cap in config.yaml is the cap that applies."""
+    from robothor.settings import get_settings
+
+    return float(get_settings().providers.hourly_cost_cap_usd)
 
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -358,11 +388,12 @@ def _load_manifest_classified(
         # agent's schedules five minutes later. The detail carries paths and
         # codes only — it ends up on an operator page, and platform code must
         # not surface instance values (rules 1 and 2).
-        logger.error("Manifest %s refused by the schema: %s", name, e.summary())
+        logger.error(
+            "Manifest %s refused by the schema: %s", _sanitize(name), _sanitize(e.summary())
+        )
         return None, ManifestFailure(name, "SchemaError", e.summary(), e.agent_id), False
     except Exception as e:
-        sanitized_path = str(manifest_path).replace("\n", "\\n").replace("\r", "\\r")
-        logger.error("Failed to load manifest %s: %s", sanitized_path, _sanitize(e))
+        logger.error("Failed to load manifest %s: %s", _sanitize(manifest_path), _sanitize(e))
         error_type = "YAMLError" if isinstance(e, yaml.YAMLError) else type(e).__name__
         return None, ManifestFailure(name, error_type, _scrub_path(_sanitize(e), path)), False
 
@@ -484,6 +515,9 @@ def _tool_policy(manifest: dict[str, Any]) -> dict[str, Any]:
             for name in manifest.get("tools_opt_in", []) or []
             if str(name).strip()
         ],
+        "tools_eager": [
+            str(name).strip() for name in manifest.get("tools_eager", []) or [] if str(name).strip()
+        ],
         "secret_grants": [
             str(name).strip() for name in manifest.get("secrets", []) if str(name).strip()
         ],
@@ -520,6 +554,34 @@ def _normalized_tags(raw: Any) -> list[str]:
     return out
 
 
+def _parse_ambient(raw: Any) -> Any:
+    """The ``ambient:`` block, or ``None`` when the agent has not opted in.
+
+    Imported late: ``robothor.engine.ambient`` reaches into the tool constants,
+    and the manifest loader is imported by nearly everything.
+    """
+    from robothor.engine.ambient import parse_ambient
+
+    return parse_ambient(raw)
+
+
+def _run_model_settings(model: dict[str, Any]) -> dict[str, Any]:
+    """The ``model:`` keys a run carries with it rather than sends as a model id."""
+    return {
+        "reasoning_effort": str(model.get("reasoning_effort", "medium")),
+        "service_tier": str(model.get("service_tier", "default")),
+    }
+
+
+def _eager_tool_compression(v2: dict[str, Any]) -> Any:
+    """``v2.eager_tool_compression``, else the fleet default from the environment."""
+    return v2.get(
+        "eager_tool_compression",
+        os.environ.get("ROBOTHOR_EAGER_TOOL_COMPRESSION", "").strip().lower()
+        in ("1", "true", "yes", "on"),
+    )
+
+
 def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
     """Convert a YAML manifest dict to an AgentConfig."""
     model = manifest.get("model", {})
@@ -538,6 +600,8 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
                     stream=h["stream"],
                     event_type=h["event_type"],
                     message=h.get("message", ""),
+                    include_payload=bool(h.get("include_payload", False)),
+                    requeue_if_busy=bool(h.get("requeue_if_busy", False)),
                 )
             )
         else:
@@ -652,6 +716,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         description=manifest.get("description", ""),
         model_primary=model.get("primary", ""),
         model_fallbacks=_with_last_resort(model.get("primary", ""), model.get("fallbacks", [])),
+        model_compaction=str(model.get("compaction") or ""),
         response_format=model.get("response_format", "text"),
         provider_order=parse_provider_order(model.get("provider_order", {})),
         cron_expr=schedule.get("cron", ""),
@@ -675,7 +740,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
             str(manifest.get("id", "")),
             manifest.get("role", manifest.get("service_role", "")),
         ),
-        reasoning_effort=str(model.get("reasoning_effort", "medium")),
+        **_run_model_settings(model),
         instruction_file=manifest.get("instruction_file", ""),
         bootstrap_files=manifest.get("bootstrap_files", []),
         reports_to=manifest.get("reports_to", ""),
@@ -698,10 +763,12 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         heartbeat=heartbeat,
         worker=worker,
         channel_bus=channel_bus_config,
+        ambient=_parse_ambient(manifest.get("ambient")),
         # Safety cap — absolute max iterations (infinite-loop protection only)
         safety_cap=int(schedule.get("safety_cap", v2.get("safety_cap", 200))),
         **_spawn_options(v2),
         workspace_inventory=bool(v2.get("workspace_inventory", False)),
+        prompt_minimal=bool(v2.get("prompt_minimal", False)),
         mcp_servers=v2.get("mcp_servers", []),
         # v2 enhancements
         error_feedback=v2.get("error_feedback", True),
@@ -712,25 +779,22 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         todo_list_enabled=v2.get("todo_list_enabled", False),
         guardrails=v2.get("guardrails", []),
         rate_limit_per_minute=int(v2.get("rate_limit_per_minute", 0)),
+        child_tenant_access=v2.get("child_tenant_access", False) is True,
         guardrails_opt_out=v2.get("guardrails_opt_out", False),
         exec_allowlist=v2.get("exec_allowlist", []),
         write_path_allowlist=v2.get("write_path_allowlist", []),
         checkpoint_enabled=v2.get("checkpoint_enabled", True),
         verification_enabled=v2.get("verification_enabled", False),
         verification_prompt=v2.get("verification_prompt", ""),
+        verification_model=str(v2.get("verification_model", "") or ""),
         difficulty_class=v2.get("difficulty_class", ""),
         lifecycle_hooks=v2.get("lifecycle_hooks", []),
         sandbox=v2.get("sandbox", "local"),
         credential_tier=str(v2.get("credentials", "") or "").strip().lower(),
-        # Fleet default via env (ROBOTHOR_EAGER_TOOL_COMPRESSION); an explicit
-        # manifest value — including False as opt-out — always wins. Pairs
-        # with tool_offload_threshold: with offloading configured, thinning
-        # spills to disk and stays lossless (session.thin_previous_tool_results).
-        eager_tool_compression=v2.get(
-            "eager_tool_compression",
-            os.environ.get("ROBOTHOR_EAGER_TOOL_COMPRESSION", "").strip().lower()
-            in ("1", "true", "yes", "on"),
-        ),
+        # Fleet default via env (ROBOTHOR_EAGER_TOOL_COMPRESSION); explicit
+        # manifest value wins. Pairs with tool_offload_threshold so thinning
+        # spills to disk losslessly (session.thin_previous_tool_results).
+        eager_tool_compression=_eager_tool_compression(v2),
         # Fleet default via env so staging the offload does not mean editing
         # every manifest; an explicit manifest value (including 0 = opt out)
         # always wins. See session._offload_tool_result for the mechanism and
@@ -851,13 +915,130 @@ _defaults_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 def reset_defaults_cache() -> None:
-    """Forget every parsed ``_defaults.yaml``.
+    """Forget every parsed ``_defaults.yaml``, and every manifest built on one.
 
     The mtime check catches an ordinary edit, but not a write that preserved
     the timestamp — so the admin reload route drops the cache outright rather
-    than trusting it to notice.
+    than trusting it to notice. The merged-manifest cache goes with it: a
+    reload means "re-read the disk", and a cached merge is a read of it.
     """
     _defaults_cache.clear()
+    reset_manifest_cache()
+
+
+# ── Merged-manifest cache ───────────────────────────────────────────
+
+#: The value of every ``${VAR}`` a file named, when it was read.
+EnvSnapshot = tuple[tuple[str, str | None], ...]
+
+#: ``{(agent, path, workspace, trigger): (key, config, schema issues, ${VAR}
+#: values)}`` for :func:`load_agent_config`. The key is everything the merged
+#: document depends on (:func:`_manifest_cache_key`), so an entry is served only
+#: for the inputs it was built from; one slot per agent and trigger means an
+#: edit replaces its entry rather than piling up beside it.
+_manifest_cache: dict[
+    tuple[Any, ...], tuple[tuple[Any, ...], AgentConfig, list[Any], EnvSnapshot]
+] = {}
+
+
+def reset_manifest_cache() -> None:
+    """Forget every cached merged manifest."""
+    _manifest_cache.clear()
+
+
+def invalidate_config_caches() -> None:
+    """Drop every config cache this process holds: defaults, manifests, adapters.
+
+    In-process only. The engine's own plugin-sync route calls it; the
+    ``genus plugin sync`` CLI runs in another process and cannot, which is
+    fine: the manifests it rewrites change stat and miss on their own, and
+    the reload it tells the operator to run moves the plugin generation every
+    key carries.
+    """
+    from robothor.engine.adapters import reset_adapter_cache
+
+    reset_defaults_cache()
+    reset_adapter_cache()
+
+
+def file_identity(path: Path) -> tuple[int, int, int, int] | None:
+    """``(inode, size, mtime_ns, ctime_ns)``, or None when the file is not there.
+
+    The inode and ctime are what make this safe against an atomic rename that
+    kept the old mtime and size: ``os.replace`` brings a new inode, and no
+    unprivileged write can put a ctime back.
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def environment_fingerprint() -> int:
+    """One number for the ``ROBOTHOR_*`` environment.
+
+    Those variables shape the merged document (``ROBOTHOR_OVERRIDE_*``, the
+    schema mode, the last-resort model, the default service role). The rest of
+    the environment is left out on purpose: libraries set variables of their
+    own on import, and a key over all of them missed on every second load.
+    """
+    return hash(frozenset((k, v) for k, v in os.environ.items() if k.startswith("ROBOTHOR_")))
+
+
+def env_snapshot(text: str, pattern: re.Pattern[str] = _ENV_VAR_RE) -> EnvSnapshot:
+    """The current value of every ``${VAR}`` a file names.
+
+    Read from the raw text, so a placeholder in a comment is counted too: one
+    variable too many costs a needless miss, one too few a stale secret.
+    """
+    return tuple((name, os.environ.get(name)) for name in sorted(set(pattern.findall(text))))
+
+
+def env_snapshot_holds(snapshot: EnvSnapshot) -> bool:
+    """True while every variable in ``snapshot`` still has the value it had."""
+    return all(os.environ.get(name) == value for name, value in snapshot)
+
+
+def _inside(directory: Path, path: Path) -> Path | None:
+    """``path`` resolved, when it resolves inside ``directory``; else None.
+
+    The cache reads the manifest a second time, so it re-proves what the
+    loader's agent-id check already guarantees: the path cannot leave the
+    manifest directory. A manifest symlinked elsewhere is simply not cached.
+    """
+    root = os.path.realpath(directory)
+    real = os.path.realpath(path)
+    if not real.startswith(root + os.sep):
+        return None
+    return Path(real)
+
+
+def _manifest_cache_key(
+    agent_id: str,
+    manifest_path: Path,
+    identity: tuple[int, int, int, int],
+    manifest_dir: Path,
+    workspace: Path | None,
+    trigger_type: str | None,
+) -> tuple[Any, ...]:
+    from robothor.engine.manifest_schema import schema_mode
+    from robothor.plugins.loader import generation
+
+    project = file_identity(workspace / ".robothor" / "config.yaml") if workspace else None
+    return (
+        agent_id,
+        str(manifest_path),
+        identity,
+        file_identity(manifest_dir / "_defaults.yaml"),
+        str(workspace) if workspace else None,
+        project,
+        trigger_type,
+        schema_mode(),
+        environment_fingerprint(),
+        repr(_get_runtime_overrides()),
+        generation(),
+    )
 
 
 def _load_defaults(manifest_dir: Path) -> dict[str, Any]:
@@ -1047,6 +1228,33 @@ def _apply_conditional_config(data: dict[str, Any], trigger_type: str) -> dict[s
     return result
 
 
+#: What an agent id may be: it names ``<id>.yaml`` in the manifest directory.
+_AGENT_ID = re.compile(r"[a-zA-Z0-9_-]+")
+
+
+def _manifest_path(manifest_dir: Path, agent_id: str) -> Path | None:
+    """``manifest_dir / f"{agent_id}.yaml"``, or None when ``agent_id`` is not a
+    plain identifier or the path would leave ``manifest_dir``.
+
+    The path is built by joining and normalising, then confined to the
+    directory by prefix, so a check that can be read (by a reviewer, and by
+    code scanning) stands between an id from a request and ``open``. For an id
+    the pattern admits the result is the same path as before, byte for byte;
+    the confinement is a second line behind the pattern, not a new rule.
+    """
+    if not isinstance(agent_id, str) or not _AGENT_ID.fullmatch(agent_id):
+        return None
+    root = os.path.normpath(str(manifest_dir))
+    prefix = "" if root == os.curdir else root.rstrip(os.sep) + os.sep
+    candidate = os.path.normpath(prefix + f"{agent_id}.yaml")
+    if not candidate.startswith(prefix):
+        return None
+    name = candidate[len(prefix) :]
+    if not name or os.sep in name or (os.altsep and os.altsep in name):
+        return None
+    return manifest_dir / name
+
+
 def explain_config(
     agent_id: str,
     manifest_dir: Path,
@@ -1064,10 +1272,9 @@ def explain_config(
     layers["fleet_defaults"] = _load_defaults(manifest_dir)
 
     # Prevent path traversal — agent_id must be a simple identifier
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+", agent_id):
+    manifest_path = _manifest_path(manifest_dir, agent_id)
+    if manifest_path is None:
         raise ValueError("Invalid agent_id (must be alphanumeric with hyphens/underscores)")
-    safe_id = str(agent_id)  # break taint chain after validation
-    manifest_path = manifest_dir / f"{safe_id}.yaml"
     layers["agent_manifest"] = (
         (load_manifest(manifest_path) or {}) if manifest_path.exists() else {}
     )
@@ -1268,7 +1475,7 @@ def load_agent_config(
     """
     defaults = _load_defaults(manifest_dir)
 
-    def _build_config(manifest_data: dict[str, Any]) -> AgentConfig:
+    def _build_config(manifest_data: dict[str, Any]) -> tuple[AgentConfig, list[Any]]:
         merged = _merged_manifest(
             manifest_data,
             agent_id=agent_id,
@@ -1302,25 +1509,46 @@ def load_agent_config(
 
         config = manifest_to_agent_config(merged)
         config.validation_warnings = warnings
-        return config
+        return config, issues
 
     # Prevent path traversal — agent_id must be a simple identifier
-    import re as _re  # noqa: PLC0415
-
-    if not _re.fullmatch(r"[a-zA-Z0-9_-]+", agent_id):
+    manifest_path = _manifest_path(manifest_dir, agent_id)
+    if manifest_path is None:
         logger.error("Invalid agent_id (must be alphanumeric with hyphens/underscores)")
         return None
-    # agent_id is now validated — safe to use in path construction
-    safe_id = str(agent_id)  # break taint chain after validation
-    manifest_path = manifest_dir / f"{safe_id}.yaml"
+    cache_path = _inside(manifest_dir, manifest_path)
+    identity = file_identity(cache_path) if cache_path is not None else None
+    key = (
+        _manifest_cache_key(
+            agent_id, manifest_path, identity, manifest_dir, workspace, trigger_type
+        )
+        if identity is not None
+        else None
+    )
+    slot = (agent_id, str(manifest_path), str(workspace) if workspace else None, trigger_type)
+    entry = _manifest_cache.get(slot) if key is not None else None
+    if entry is not None and entry[0] == key and env_snapshot_holds(entry[3]):
+        _key, cached, issues, _snapshot = entry
+        # The ladder runs on every load, hit or miss: observe's counter is
+        # "how often", and enforce must refuse every time it is asked.
+        _apply_schema_mode(agent_id, issues)
+        return copy.deepcopy(cached)
     if manifest_path.is_file():
         data = load_manifest(manifest_path)
         if data:
-            return _build_config(data)
+            config, issues = _build_config(data)
+            if key is not None and cache_path is not None:
+                # A second read, for the ${VAR} names: a file gone since the
+                # parse is simply not cached, never an exception callers of
+                # this function have no answer for.
+                with contextlib.suppress(OSError):
+                    snapshot = env_snapshot(cache_path.read_text())
+                    _manifest_cache[slot] = (key, copy.deepcopy(config), issues, snapshot)
+            return config
     # Fallback: scan all manifests for matching ID
     for m in load_all_manifests(manifest_dir):
         if m["id"] == agent_id:
-            return _build_config(m)
+            return _build_config(m)[0]
     return None
 
 
@@ -1329,6 +1557,7 @@ def load_agent_config_or_broken(
     manifest_dir: Path,
     where: str = "",
     workspace: Path | None = None,
+    trigger_type: str | None = None,
 ) -> AgentConfig | None:
     """``load_agent_config``, with a schema refusal reported instead of raised.
 
@@ -1343,7 +1572,9 @@ def load_agent_config_or_broken(
     owe someone a message of their own (the CLI, the Telegram bot) catch
     :class:`ManifestSchemaError` themselves instead of using this.
     """
-    config, _reason = load_agent_config_or_reason(agent_id, manifest_dir, where, workspace)
+    config, _reason = load_agent_config_or_reason(
+        agent_id, manifest_dir, where, workspace, trigger_type
+    )
     return config
 
 
@@ -1352,6 +1583,7 @@ def load_agent_config_or_reason(
     manifest_dir: Path,
     where: str = "",
     workspace: Path | None = None,
+    trigger_type: str | None = None,
 ) -> tuple[AgentConfig | None, str]:
     """``(config, reason)`` — ``reason`` is "" on success, else why there is none.
 
@@ -1361,9 +1593,14 @@ def load_agent_config_or_reason(
     found". Those are different diagnoses: one sends the reader to a missing
     file, the other to a file that is right there with a typo in it, and a run
     row recorded a week ago is all they have.
+
+    ``trigger_type`` is the trigger of the run the config is loaded FOR: the
+    manifest's matching ``when:`` clauses are applied. A load that is not for a
+    run (a scan, the doctor, an admin page) leaves it None and reads the
+    un-triggered document.
     """
     try:
-        config = load_agent_config(agent_id, manifest_dir, workspace)
+        config = load_agent_config(agent_id, manifest_dir, workspace, trigger_type)
     except ManifestSchemaError as e:
         logger.error(
             "%s: agent %s is broken — manifest refused by the schema (SchemaError): %s",
@@ -1387,8 +1624,31 @@ SECURITY_PREAMBLE = (
 )
 
 
-# Cache: agent_id → (max_mtime_of_files, prompt_without_time)
-_prompt_cache: dict[str, tuple[float, str]] = {}
+#: agent id -> (stamp, assembled body). The stamp includes source file mtimes,
+#: skill directory mtimes/files, the capability block, and the granted toolset
+#: so any manifest, setting, or skill change rebuilds the cached prompt.
+_prompt_cache: dict[str, tuple[tuple[Any, ...], str]] = {}
+#: (agent id, manifest path) pairs already warned about as missing, so a stale
+#: path is reported once per process instead of on every prompt rebuild.
+_warned_missing_prompt_files: set[tuple[str, str]] = set()
+
+
+def _warn_missing_prompt_file(agent_id: str, kind: str, rel_path: str) -> None:
+    """Log a missing instruction or bootstrap file once per agent and path.
+
+    The file is still skipped: an agent with a stale path runs. ``genus
+    doctor``'s ``manifests.prompt_files`` check reports the same thing.
+    """
+    key = (agent_id, rel_path)
+    if key in _warned_missing_prompt_files:
+        return
+    _warned_missing_prompt_files.add(key)
+    logger.warning(
+        "%s file not found for agent %s: %s (skipped; the agent runs without it)",
+        kind,
+        _sanitize(agent_id),
+        _sanitize(rel_path),
+    )
 
 
 @dataclass(frozen=True)
@@ -1441,8 +1701,18 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
         with contextlib.suppress(OSError):
             max_mtime = max(max_mtime, fp.stat().st_mtime)
 
+    from robothor.engine.capabilities import capability_block
+    from robothor.engine.skills import skill_catalog_fingerprint
+    from robothor.engine.tools.registry import get_registry
+
+    granted_tools = frozenset(get_registry().get_tool_names(config))
+    interactive = config.delivery_mode != DeliveryMode.NONE or not config.cron_expr
+    capabilities = capability_block(config)
+    skill_stamp = skill_catalog_fingerprint()
+    stamp: tuple[Any, ...] = (max_mtime, skill_stamp, capabilities, granted_tools, interactive)
+
     cached = _prompt_cache.get(cache_key)
-    if cached and cached[0] == max_mtime:
+    if cached and cached[0] == stamp:
         body = cached[1]
     else:
         # Build from files
@@ -1453,10 +1723,10 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
         parts.append(SECURITY_PREAMBLE)
         total_chars += len(SECURITY_PREAMBLE)
 
-        # Behavioral rules — fleet-wide invariants injected after security preamble
+        # Behavioral rules — capability-scoped invariants injected after security preamble
         from robothor.engine.prompts import behavioral_rules
 
-        rules = behavioral_rules()
+        rules = behavioral_rules(tools=granted_tools, interactive=interactive)
         parts.append(rules)
         total_chars += len(rules)
 
@@ -1474,13 +1744,13 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
                 parts.append(content)
                 total_chars += len(content)
             else:
-                logger.warning("Instruction file not found: %s", instruction_path)
+                _warn_missing_prompt_file(config.id, "Instruction", config.instruction_file)
 
         # Load bootstrap files
         for bs_file in config.bootstrap_files:
             bs_path = workspace / bs_file
             if not bs_path.exists():
-                logger.warning("Bootstrap file not found: %s", bs_path)
+                _warn_missing_prompt_file(config.id, "Bootstrap", bs_file)
                 continue
 
             content = bs_path.read_text()
@@ -1495,11 +1765,17 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
                 f"files instead of silently truncating."
             )
 
-        # Skill catalog (if skills exist)
+        # What this agent can do here, and what gates the rest. After the
+        # instructions so it reads as this instance's facts about them; outside
+        # the bootstrap limit because it is the platform's text, not the agent's.
+        if capabilities:
+            parts.append(capabilities)
+
+        # Skill catalog (if skills exist and agent has skill tools)
         try:
             from robothor.engine.skills import build_skill_catalog
 
-            skill_section = build_skill_catalog()
+            skill_section = build_skill_catalog(granted_tools=granted_tools)
             if skill_section:
                 parts.append(skill_section)
                 total_chars += len(skill_section)
@@ -1507,15 +1783,17 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
             logger.debug("Skill catalog failed: %s", e)
 
         body = "\n\n---\n\n".join(parts)
-        _prompt_cache[cache_key] = (max_mtime, body)
+        _prompt_cache[cache_key] = (stamp, body)
 
     return _prompt_with_time(body, config.timezone)
 
 
 def _snapshot_prompt_body(config: AgentConfig) -> str:
     """Use captured release knowledge without filesystem or legacy cache reads."""
+    from robothor.engine.capabilities import capability_block
     from robothor.engine.prompts import behavioral_rules
     from robothor.engine.skills import build_skill_catalog
+    from robothor.engine.tools.registry import get_registry
 
     files = dict(config.knowledge_snapshot or ())
     references = [config.instruction_file, *config.bootstrap_files]
@@ -1523,12 +1801,17 @@ def _snapshot_prompt_body(config: AgentConfig) -> str:
         path and path not in files for path in [*references, *config.warmup_context_files]
     ):
         raise ValueError("Prompt references content outside its verified fleet snapshot")
-    parts = [SECURITY_PREAMBLE, behavioral_rules()]
+    granted_tools = frozenset(get_registry().get_tool_names(config))
+    interactive = config.delivery_mode != DeliveryMode.NONE or not config.cron_expr
+    parts = [SECURITY_PREAMBLE, behavioral_rules(tools=granted_tools, interactive=interactive)]
     parts.extend(files[path] for path in references if path)
     if sum(map(len, parts)) > BOOTSTRAP_TOTAL_MAX_CHARS:
         raise ValueError("Fleet snapshot system prompt exceeds the bootstrap character limit")
+    capabilities = capability_block(config)
+    if capabilities:
+        parts.append(capabilities)
     try:
-        catalog = build_skill_catalog()
+        catalog = build_skill_catalog(granted_tools=granted_tools)
         if catalog:
             parts.append(catalog)
     except Exception as exc:

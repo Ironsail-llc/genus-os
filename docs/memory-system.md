@@ -106,7 +106,9 @@ Every `search_memory` call logs fact IDs to `fact_access_log` keyed by `run_id`.
 
 ## Generation Provider
 
-All memory *generation* work (fact extraction, episode summaries, insight discovery, conflict classification, intent inference, preference distillation, consolidation) dispatches through one seam: `robothor.memory.generation`. It defaults to local Ollama, but `ROBOTHOR_MEMORY_GENERATION_PROVIDER=openrouter` offloads it to a remote model (`ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL`, default `openrouter/xiaomi/mimo-v2.5`) — useful when local generation saturates the GPU. Embeddings and reranking always stay local. Remote calls are paced (minimum interval between calls, `ROBOTHOR_MEMORY_GENERATION_MIN_INTERVAL_S`, default 1.5s) and rate-limit responses (429/503) are retried with jittered exponential backoff before giving up. Remote failures then fall back to local Ollama loudly: a WARNING containing `MEMORY_GENERATION_REMOTE_FALLBACK` plus the `generation.remote_fallback_count` counter — the marker fires only after retries are exhausted. See `docs/configuration.md` for the variables.
+All memory *generation* work (fact extraction, episode summaries, insight discovery, conflict classification, intent inference, preference distillation, consolidation) dispatches through one seam: `robothor.memory.generation`. It defaults to local Ollama, supports `ROBOTHOR_MEMORY_GENERATION_PROVIDER=litellm` (routing through the engine's pooled LiteLLM completion layer to any configured cloud provider, resolving `ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL` or `models.tiers.fast` from `_defaults.yaml`), and retains `ROBOTHOR_MEMORY_GENERATION_PROVIDER=openrouter` (`ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL`, default `openrouter/xiaomi/mimo-v2.5`). Embeddings and reranking always stay local. Remote calls are paced (minimum interval between calls, `ROBOTHOR_MEMORY_GENERATION_MIN_INTERVAL_S`, default 1.5s) and rate-limit responses (429/503) are retried with jittered exponential backoff before giving up. Remote failures then fall back to local Ollama loudly: a WARNING containing `MEMORY_GENERATION_REMOTE_FALLBACK` plus the `generation.remote_fallback_count` counter — the marker fires only after retries are exhausted. See `docs/configuration.md` for the variables.
+
+Fact extraction (`robothor.memory.facts`) also emits optional `entity_details` and `relations` jointly so `ingest_content()` persists the entity graph for stored facts without a second entity-extraction LLM call (falling back to `extract_entities_batch()` only when none were emitted). Conflict resolution (`robothor.memory.conflicts`) short-circuits exact normalized-text duplicates and high-cosine (`>= 0.95`) non-numeric duplicates before invoking `classify_relationship()`, while preserving numeric-change detection.
 
 Degradation escalates off the log and onto the alert path (`robothor.engine.alerts.alert()`), because a log line nobody reads is not a signal:
 
@@ -158,6 +160,13 @@ When a new fact arrives, the pipeline checks for similar existing facts:
 2. **classify_relationship** -- LLM classifies as `new`, `duplicate`, `update`, or `contradiction`
 3. **Act** -- store (new), skip (duplicate), or supersede (update/contradiction)
 
+An operator-confirmed match (`metadata.operator_confirmed`, set by an edit in
+the Helm) is never superseded: the new fact is stored superseded by it and the
+result's `action` is `kept_confirmed`. Prune, consolidation, dechurn and resolution capture skip
+confirmed facts too. `update_fact` re-embeds a changed text, sets
+`metadata.embedding_stale` if the embedding fails, and merges `metadata` rather
+than replacing it.
+
 ```python
 from robothor.memory.conflicts import resolve_and_store
 
@@ -166,7 +175,7 @@ result = await resolve_and_store(
     source_content="...",
     source_type="email",
 )
-# result["action"] is one of: "stored", "skipped", "superseded"
+# result["action"] is one of: "stored", "skipped", "superseded", "reinforced", "kept_confirmed"
 # If superseded: result["old_id"] points to the fact that was deactivated
 ```
 

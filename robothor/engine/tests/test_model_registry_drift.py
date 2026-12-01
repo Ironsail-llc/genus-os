@@ -29,16 +29,6 @@ from robothor.engine.model_registry import _MODEL_REGISTRY, _from_litellm_catalo
 #: model -> why the hand-maintained value differs from the catalog.
 #: Adding an entry here is a decision, and the reason is the point.
 KNOWN_DRIFT: dict[str, str] = {
-    "openrouter/xiaomi/mimo-v2.5": (
-        "registry 1,048,576 vs catalog 1,050,000 — the catalog rounds the 2**20 "
-        "window to a decimal 1.05M; a 0.1% difference, and compaction fires at "
-        "the 80,000 absolute budget long before either binds. The binary "
-        "figure is the one the serving provider allocates."
-    ),
-    "openrouter/xiaomi/mimo-v2.5-pro": (
-        "registry 1,048,576 vs catalog 1,050,000 — same rounding as mimo-v2.5 "
-        "above: the catalog's decimal 1.05M against the provider's 2**20 window."
-    ),
     "openrouter/minimax/minimax-m2.5": (
         "registry 1,048,576 vs catalog 196,608. The registry value is the "
         "optimistic one; it is inert because compaction fires at 80,000, but "
@@ -74,6 +64,18 @@ KNOWN_DRIFT: dict[str, str] = {
     "openrouter/google/gemini-3.1-pro-preview": (
         "registry 1,000,000 vs catalog 1,048,576 — we compact 5% early on a "
         "model the fleet has not used in the last 7 days."
+    ),
+    "openai/gpt-6.2-sol": (
+        "registry 272,000 vs catalog 922,000 — DELIBERATE. Above 272,000 input "
+        "tokens the provider bills the whole request at twice the input rate "
+        "and 1.5x the output rate, and the registry has no tiered-price field "
+        "to record that. Sizing to the tier boundary keeps every request on "
+        "the price the row states: compaction fires long before it, and the "
+        "ceiling enforced after compaction sits below it."
+    ),
+    "gpt-6.2-sol": (
+        "the bare id the provider reports back for openai/gpt-6.2-sol; the "
+        "same row, so the same deliberate 272,000 as the entry above."
     ),
 }
 

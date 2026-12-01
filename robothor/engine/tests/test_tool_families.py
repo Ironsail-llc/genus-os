@@ -25,6 +25,10 @@ import pytest
 
 from robothor.engine.tools import constants as c
 
+# A subprocess here may take up to 120 s by its own bound; pytest.ini's 30 s
+# would stop the test first whenever the machine is busy (tests/test_suite_hygiene.py).
+pytestmark = pytest.mark.timeout(180)
+
 ROOT = Path(__file__).resolve().parents[3]
 PACKAGE = ROOT / "robothor"
 
@@ -132,6 +136,7 @@ _CAL_WRITES = {
 _ALL = {
     "gws_gmail_search",
     "gws_gmail_get",
+    "gws_gmail_get_attachment",
     "gws_gmail_reply",
     "gws_gmail_send",
     "gws_gmail_modify",
@@ -145,7 +150,7 @@ _ALL = {
 
 def test_families_hold_the_names_they_replaced() -> None:
     assert c.WORKSPACE_TOOLS == _ALL
-    assert {"gws_gmail_search", "gws_gmail_get"} == c.MAIL_READ_TOOLS
+    assert {"gws_gmail_search", "gws_gmail_get", "gws_gmail_get_attachment"} == c.MAIL_READ_TOOLS
     assert c.MAIL_SEND_TOOLS == _SEND
     assert _SEND | {"gws_gmail_modify"} == c.MAIL_WRITE_TOOLS
     assert {"gws_calendar_list"} == c.CALENDAR_READ_TOOLS
@@ -166,6 +171,7 @@ def _attr(module: str, name: str) -> object:
 _READS = {
     "gws_gmail_search",
     "gws_gmail_get",
+    "gws_gmail_get_attachment",
     "gws_calendar_list",
     "gws_chat_list_spaces",
     "gws_chat_list_messages",
@@ -251,6 +257,8 @@ def test_post_condition_checkers_are_unchanged() -> None:
         "robothor.goals.evidence",
         "robothor.doctor.checks.tools",
         "robothor.engine.tools.verification",
+        "robothor.engine.manifest_listing",
+        "robothor.engine.manifest_store",
     ],
 )
 def test_module_imports_first_without_a_cycle(module: str) -> None:

@@ -71,7 +71,9 @@ not to Graph.
 
 The messaging endpoint must be reachable from Microsoft over public HTTPS. That
 is one path — `/api/channels/teams/messages` — on the engine's API, and it
-authenticates every request itself (see *What the endpoint refuses*).
+authenticates every request itself (see *What the endpoint refuses*). The
+engine does not ask Microsoft for an engine token on it: a `POST` to a mounted
+channel's own path skips the engine bearer, and any other request still needs it.
 
 On this platform's reference deployment the API sits behind **Cloudflare
 Access**, which challenges every request with an email OTP. Microsoft's servers
@@ -203,6 +205,22 @@ is worth fewer assumptions.
 
 See [Channel access](access.md) for the approval commands, which are identical
 for every channel.
+
+## Steer, stop and progress
+
+Two messages typed to the bot are commands rather than turns:
+
+| Message | What it does |
+|---------|--------------|
+| `/steer <text>` | Adds `<text>` to the conversation's running task, at its next step. No new turn starts |
+| `/stop` | Stops the conversation's running task the way Telegram's *Interrupt* does: at its next step at the latest |
+
+They pass the same access gate as any message, and answer "Nothing is running
+here." when nothing is. Once a run calls its first tool, the bot posts one
+progress activity (none for a reply that needs no tool) and updates it in
+place (`PUT …/activities/{id}`, at most once a second): the step or tool in
+progress and the elapsed time, never arguments or results. It reads `Done.`
+once the answer is sent.
 
 ## Targets
 

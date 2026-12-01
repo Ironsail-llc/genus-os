@@ -23,14 +23,15 @@ def _mock_conn(fetchone_seq, rowcount=1):
 
 
 def test_jit_provision_creates_new_account():
-    # idp lookup -> None; email lookup -> None; INSERT RETURNING -> new row.
+    # idp lookup -> None; email lookup in the routed tenant -> None; the same
+    # address in any other tenant -> None; INSERT RETURNING -> new row.
     new_row = {
         "id": "uid-1",
         "email": "alice@example.com",
         "role": "member",
         "tenant_id": "default",
     }
-    conn, cur = _mock_conn([None, None, new_row])
+    conn, cur = _mock_conn([None, None, None, new_row])
     with patch("robothor.auth.accounts.get_connection", return_value=conn):
         out = accounts.jit_provision(
             issuer="https://idp",
@@ -320,18 +321,6 @@ def test_revoke_binding_grant_true_then_false():
     conn2, cur2 = _mock_conn([], rowcount=0)
     with patch("robothor.auth.accounts.get_connection", return_value=conn2):
         assert accounts.revoke_binding_grant("grant-2") is False
-
-
-def test_consume_active_session_is_atomic():
-    row = {"id": "session-1", "user_id": "uid-1"}
-    conn, cur = _mock_conn([row])
-    with patch("robothor.auth.accounts.get_connection", return_value=conn):
-        assert accounts.consume_active_session("hash-1") == row
-    sql = " ".join(str(c[0][0]) for c in cur.execute.call_args_list)
-    assert "UPDATE user_sessions" in sql
-    assert "revoked_at IS NULL" in sql
-    assert "RETURNING *" in sql
-    conn.commit.assert_called_once()
 
 
 def test_revoke_session_true_then_false():

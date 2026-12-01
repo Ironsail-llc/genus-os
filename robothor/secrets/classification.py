@@ -44,12 +44,18 @@ from __future__ import annotations
 
 from functools import lru_cache
 
+# Constants only, no imports of its own: classification stays import-light.
+from robothor.integrations.datadog import names as _datadog_names
+
 __all__ = [
     "BOOTSTRAP_PREFIXES",
+    "CROSS_TENANT_CREDENTIALS",
+    "is_cross_tenant_credential",
     "bootstrap_names",
     "declared_secret_names",
     "is_bootstrap",
     "is_declared_secret",
+    "is_platform_credential",
     "non_secret_env_names",
 ]
 
@@ -60,7 +66,14 @@ __all__ = [
 #: environment itself came from. Resolving either of them vault-first is
 #: circular, so the rule is a prefix rather than a name — it holds for the next
 #: variable in the family without anyone remembering to add it.
-BOOTSTRAP_PREFIXES: tuple[str, ...] = ("ROBOTHOR_VAULT_", "SOPS_")
+#:
+#: ``AUTH_*`` is the third family, for the same structural reason: it is what
+#: the vault's own ``auth/*`` rows export as. ``auth/jwt_signing_key`` holds the
+#: session signing key; deleting or rotating it from a tool or a dashboard
+#: signs everybody out and strands every stored MFA secret. Declared names are
+#: still decided by their declaration; the prefix covers the rows nobody
+#: declares under their exported name.
+BOOTSTRAP_PREFIXES: tuple[str, ...] = ("ROBOTHOR_VAULT_", "SOPS_", "AUTH_")
 
 
 def _index() -> dict[str, dict[str, object]]:
@@ -105,6 +118,61 @@ def is_bootstrap(name: str) -> bool:
     if record is not None:
         return bool(record.get("bootstrap"))
     return name.startswith(BOOTSTRAP_PREFIXES)
+
+
+#: Connection strings and libpq's own variables. No settings field declares
+#: them, and each one opens the same database or cache as a declared bootstrap
+#: credential. The platform composes ``DATABASE_URL`` and ``REDIS_URL`` itself.
+#: libpq reads ``PGPASSWORD`` and ``PGPASSFILE`` from the C environment, which
+#: the startup drop empties, so an engine that authenticates through one of
+#: them alone refuses to start: see
+#: :func:`robothor.engine.process_hardening.drop_inherited_credentials`.
+_CONNECTION_NAMES: frozenset[str] = frozenset(
+    {"DATABASE_URL", "REDIS_URL", "PGPASSWORD", "PGPASSFILE"}
+)
+
+#: Connection settings declared non-secret, because a host or a port is not a
+#: credential. Their VALUE can be one: ``postgresql://alice:hunter2@db/genus``
+#: is an ordinary value for ``ROBOTHOR_DB_HOST``, and the pool will connect
+#: with it.
+_CONNECTION_SETTING_PREFIXES: tuple[str, ...] = ("ROBOTHOR_DB_", "ROBOTHOR_REDIS_")
+
+
+#: Application credentials that are ONE key for every tenant at once. The
+#: shared Datadog read keys read every tenant's telemetry; the only separation
+#: between tenants is the scope filter ``robothor/integrations/datadog/scope.py``
+#: ANDs into each query the platform sends. An agent holding the key itself
+#: skips that filter, so these may never be ambient in a child, granted by a
+#: manifest, or handled by a vault tool. They stay APPLICATION secrets
+#: (vault-first): held back is not the same as environment-first.
+CROSS_TENANT_CREDENTIALS: frozenset[str] = frozenset(
+    {_datadog_names.API_KEY_ENV, _datadog_names.APP_KEY_ENV}
+)
+
+
+def is_cross_tenant_credential(name: str) -> bool:
+    """True when ``name`` is one credential that reaches every tenant's data."""
+    return name.strip() in CROSS_TENANT_CREDENTIALS
+
+
+def is_platform_credential(name: str, value: str | None = None) -> bool:
+    """True when ``name`` reaches every tenant at once rather than one integration.
+
+    The bootstrap class, the connection strings, the cross-tenant application
+    credentials (:data:`CROSS_TENANT_CREDENTIALS`), and, given ``value``, a
+    connection setting whose value holds a credential. No child process is
+    ever given one: see :mod:`robothor.engine.exec_env`. Pass ``value``
+    wherever there is one; a name-only answer is for a name with no value
+    yet, such as a grant.
+    """
+    if is_bootstrap(name) or name in _CONNECTION_NAMES or is_cross_tenant_credential(name):
+        return True
+    if value is None or not name.startswith(_CONNECTION_SETTING_PREFIXES):
+        return False
+    from robothor.secrets.redaction import redact
+
+    candidate = value.strip()
+    return bool(candidate) and redact(candidate) != candidate
 
 
 def is_declared_secret(name: str) -> bool:
