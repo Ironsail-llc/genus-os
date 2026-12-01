@@ -375,3 +375,43 @@ def test_a_dot_dot_after_a_symlink_is_resolved_the_way_chdir_does(
     (project / "lnk").symlink_to(other / "inner")
     elsewhere = home.parent / "elsewhere"
     _refused_in(project, command.format(elsewhere=elsewhere, project=project))
+
+
+# ── a wrapper option the walk does not know stops it there ────────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sudo -c ls cat ~/.ssh/id_rsa",
+        "sudo -a ls cat ~/.ssh/id_rsa",
+        "sudo --login-class ls cat ~/.ssh/id_rsa",
+        "sudo --auth-type ls cat ~/.ssh/id_rsa",
+        "sudo -Q ls cat ~/.ssh/id_rsa",
+        "nice -Q ls cat ~/.ssh/id_rsa",
+        "timeout --frobnicate ls cat ~/.ssh/id_rsa",
+    ],
+)
+def test_an_option_value_never_becomes_a_metadata_command_word(
+    home: Path, project: Path, command: str
+) -> None:
+    _write(home / ".ssh" / "id_rsa")
+    _refused_in(project, command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sudo -a x cat server.key",
+        "sudo --auth-type=x -c y cat server.key",
+        "sudo -H -E cat server.key",
+    ],
+)
+def test_sudos_other_options_still_check_the_command(project: Path, command: str) -> None:
+    _write(project / "server.key")
+    _refused_in(project, command)
+
+
+@pytest.mark.parametrize("command", ["sudo -i cat server.key", "sudo --login cat server.key"])
+def test_a_sudo_login_shell_leaves_the_directory_unknown(project: Path, command: str) -> None:
+    _refused_in(project, command)
