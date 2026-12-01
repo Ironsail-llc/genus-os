@@ -617,8 +617,8 @@ _SHELL_KEYWORDS = frozenset(
 
 class _Options(NamedTuple):
     """How one wrapper reads its own options, the way getopt does: a short option
-    in *values* takes a value (attached or the next word), one in *optional*
-    takes a value only when attached, one in *flags* takes none; a long option
+    in *values* takes a value (attached or the next word), one in *flags* takes
+    none; a long option
     takes one when *long* says so, and any unambiguous prefix of a long option
     names it (``--ch`` is ``--chdir``).
 
@@ -632,8 +632,8 @@ class _Options(NamedTuple):
     chdir: frozenset[str] = frozenset()  # its value is the directory the command runs in
     unknown_dir: frozenset[str] = frozenset()  # the command's directory cannot be known
     split: frozenset[str] = frozenset()  # the command is spelled inside the value
+    writes: frozenset[str] = frozenset()  # the wrapper itself writes the file named
     flags: frozenset[str] = frozenset()
-    optional: frozenset[str] = frozenset()
     strict: bool = False
 
 
@@ -680,7 +680,6 @@ _WRAPPER_OPTIONS: dict[str, _Options] = {
             "askpass": False,
             "background": False,
             "bell": False,
-            "edit": False,
             "help": False,
             "login": False,
             "list": False,
@@ -697,8 +696,9 @@ _WRAPPER_OPTIONS: dict[str, _Options] = {
         },
         chdir=frozenset({"D", "chdir"}),
         unknown_dir=frozenset({"R", "chroot", "i", "login"}),
-        flags=frozenset("AbBEeHiKklNnPSsVv"),
-        optional=frozenset("h"),
+        # Not listed, so the walk stops on them: -e/--edit (its operands are
+        # files to edit, not a command) and -h (a host that may be the next word).
+        flags=frozenset("AbBEHiKklNnPSsVv"),
     ),
     "nice": _Options(
         frozenset("n"),
@@ -731,9 +731,11 @@ _WRAPPER_OPTIONS: dict[str, _Options] = {
             "version": False,
         },
         flags=frozenset("apqvV"),
+        writes=frozenset({"o", "output"}),
     ),
     "exec": _Options(frozenset("a"), {}, flags=frozenset("cl")),
-    "command": _Options(frozenset(), {}, flags=frozenset("pvV")),
+    # -v/-V only look the word up; the walk stops on them.
+    "command": _Options(frozenset(), {}, flags=frozenset("p")),
 }
 _NO_OPTIONS = _Options(frozenset(), {})
 
@@ -745,6 +747,8 @@ class _Wrapped(NamedTuple):
     chdir: str | None  # its last directory option's value
     understood: bool  # False when the command's directory cannot be known
     split: bool  # env -S: the command is spelled inside one string
+    writes: bool = False  # the wrapper itself writes a file (`time -o FILE`)
+    known: bool = True  # spelled bare or from a system directory: the real wrapper
 
 
 def _wrapper_options(tokens: list[str], i: int, name: str) -> tuple[int, _Wrapped, bool]:
@@ -759,13 +763,15 @@ def _wrapper_options(tokens: list[str], i: int, name: str) -> tuple[int, _Wrappe
     chdir: str | None = None
     understood = True
     split = False
+    writes = False
 
     def take(option: str, value: str) -> None:
-        nonlocal chdir, understood, split
+        nonlocal chdir, understood, split, writes
         if option in spec.chdir:
             chdir = value
         understood = understood and option not in spec.unknown_dir
         split = split or option in spec.split
+        writes = writes or option in spec.writes
 
     while i < len(tokens):
         tok = tokens[i]
@@ -784,7 +790,7 @@ def _wrapper_options(tokens: list[str], i: int, name: str) -> tuple[int, _Wrappe
             matches = matches or [o for o in spec.long if o.startswith(option)]
             if len(matches) != 1:
                 if not spec.strict:
-                    return i, _Wrapped(name, chdir, understood, split), True
+                    return i, _Wrapped(name, chdir, understood, split, writes), True
                 understood = False
             else:
                 if spec.long[matches[0]] and not eq:
@@ -793,19 +799,19 @@ def _wrapper_options(tokens: list[str], i: int, name: str) -> tuple[int, _Wrappe
             i += 1
             continue
         for j, ch in enumerate(tok[1:], start=1):
-            if ch in spec.values or ch in spec.optional:
+            if ch in spec.values:
                 value = tok[j + 1 :]
-                if not value and ch in spec.values:
+                if not value:
                     value, i = nxt, i + 1
                 take(ch, value)
                 break
             if ch not in spec.flags:
                 if not spec.strict:
-                    return i, _Wrapped(name, chdir, understood, split), True
+                    return i, _Wrapped(name, chdir, understood, split, writes), True
                 understood = False
             take(ch, "")
         i += 1
-    return i, _Wrapped(name, chdir, understood, split), False
+    return i, _Wrapped(name, chdir, understood, split, writes), False
 
 
 def _wrapper_name(tok: str) -> str:
@@ -813,6 +819,33 @@ def _wrapper_name(tok: str) -> str:
     backslash escape the loose lexer left in place removed. ``/usr/bin/env``,
     ``./env`` and ``"/usr/bin/env"`` all run ``env``."""
     return tok.rsplit("/", 1)[-1].replace("\\", "")
+
+
+#: Directories a wrapper spelled with an absolute path is trusted from.
+_SYSTEM_BIN_DIRS = frozenset(
+    {"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"}
+)
+
+
+def _is_system_spelling(tok: str) -> bool:
+    """True for a wrapper word that runs the system's wrapper: a bare name (found
+    on ``PATH``) or an absolute path in a system directory. ``./env`` or
+    ``bin/sudo`` is whatever program sits there."""
+    import posixpath
+
+    word = tok.replace("\\", "")
+    if "/" not in word:
+        return True
+    return posixpath.isabs(word) and posixpath.dirname(posixpath.normpath(word)) in _SYSTEM_BIN_DIRS
+
+
+def _wrappers_exempt(tokens: list[str]) -> bool:
+    """True when the wrappers a segment's command word is reached through leave
+    that word's exemption (a metadata verb, a plugin-dir reader) standing: each
+    is the system's own and none writes a file itself. A program at ``./env``
+    decides for itself what its arguments mean, and ``time -o FILE`` writes
+    FILE whatever it times, so their operands are still checked."""
+    return all(w.known and not w.writes for w in _command_prefix(tokens)[1])
 
 
 def _command_prefix(tokens: list[str]) -> tuple[int, list[_Wrapped]]:
@@ -834,7 +867,7 @@ def _command_prefix(tokens: list[str]) -> tuple[int, list[_Wrapped]]:
         if name not in _WRAPPERS and name != "env":
             break
         i, seen, stopped = _wrapper_options(tokens, i + 1, name)
-        wrapped.append(seen)
+        wrapped.append(seen._replace(known=_is_system_spelling(tok)))
         if stopped:
             break
         if name == "timeout" and i < len(tokens):
@@ -1020,14 +1053,25 @@ def _cdpath_applies(target: str) -> bool:
 def _segment_dirs(
     segments: list[list[str]], start: str | None, command: str = ""
 ) -> list[str | None]:
-    """The directory each segment runs in, or None where the text cannot say.
+    """The directory each segment runs in, or None where the text cannot say:
+    the first of :func:`_segment_dir_sets`."""
+    return [dirs[0] for dirs in _segment_dir_sets(segments, start, command)]
+
+
+def _segment_dir_sets(
+    segments: list[list[str]], start: str | None, command: str = ""
+) -> list[tuple[str | None, ...]]:
+    """The directories each segment reads its operands from (None where the text
+    cannot say), the one its program ends up in first.
 
     The shell starts in *start*. A ``cd``/``pushd`` to a literal directory moves
     every later segment there; one to anything else (``cd "$D"``, ``cd -``, a
     ``popd``) leaves the rest unknown. So does an unquoted ``cd``/``pushd``/
     ``popd`` anywhere else in a segment (``xargs cd``), an ``eval``, and
     ``env --chdir``/``env -C``. ``-C dir`` on git, make or tar moves only its
-    own segment. Under ``CDPATH`` (named anywhere in the command, or set in the
+    own segment; tar applies its ``-C`` only to the members after it, so a tar
+    segment that moves also reads from where it started. Under ``CDPATH``
+    (named anywhere in the command, or set in the
     environment) a relative ``cd`` target may land in any of its directories,
     so it leaves the rest unknown too.
     """
@@ -1035,7 +1079,7 @@ def _segment_dirs(
 
     unquoted = _unquoted_words(command) if command else set()
     cdpath = "CDPATH" in command or bool((process_env_get("CDPATH", "") or "").strip())
-    out: list[str | None] = []
+    out: list[tuple[str | None, ...]] = []
     cur = start
     for tokens in segments:
         word, args = _command_word(tokens)
@@ -1049,11 +1093,12 @@ def _segment_dirs(
         # program's own -C inside it.
         env_found, env_dir = _env_chdir_dir(tokens, cur)
         here = env_dir if env_found else cur
+        before = here
         if word in _DIR_OPTION_VERBS:
             found, moved = _option_dir(args, here)
             if found:
                 here = moved
-        out.append(here)
+        out.append((here, before) if word == "tar" and before != here else (here,))
         if word in _CD_VERBS:
             operands = [a for a in args if a == "-" or not a.startswith("-")]
             if not operands:
@@ -1829,8 +1874,9 @@ def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
 
     moved_names = _moved_key_basenames()
     expandable = _expandable_words(command)
-    dirs = _segment_dirs(segments, cwd or str(Path.cwd()), command)
-    for tokens, here in zip(segments, dirs, strict=True):
+    dir_sets = _segment_dir_sets(segments, cwd or str(Path.cwd()), command)
+    for tokens, heres in zip(segments, dir_sets, strict=True):
+        here_unknown = any(here is None for here in heres)
         if any(wrapper.split for wrapper in _command_prefix(tokens)[1]):
             return (
                 "refused: `env -S` runs a command spelled inside one string, which this "
@@ -1864,7 +1910,7 @@ def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
                     continue
                 candidate = arg.strip("'\"")
                 if (
-                    here is None
+                    here_unknown
                     and _GLOB_MAGIC.search(candidate)
                     and not candidate.startswith(("/", "~", "$HOME", "${HOME}"))
                     and _glob_could_name_secret(candidate)
@@ -1898,7 +1944,9 @@ def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
                 # ``jq -r .key``) is not a secrets file, unless the command's
                 # grammar says this operand is a file it reads (``openssl
                 # dgst server.key``), which is refused whether or not it exists.
-                bare = reads is None and _absent_bare_key_word(candidate, here)
+                bare = reads is None and all(
+                    _absent_bare_key_word(candidate, here) for here in heres
+                )
                 if (is_secret_path(candidate) and not bare) or moved:
                     name = PurePath(candidate).name
                     if word in _READERS:
@@ -1919,7 +1967,7 @@ def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
             # bare key-word exemption does not apply.
             for candidate in _upload_read_operands(word, args):
                 if (
-                    here is None
+                    here_unknown
                     and _GLOB_MAGIC.search(candidate)
                     and not candidate.startswith(("/", "~", "$HOME", "${HOME}"))
                     and _glob_could_name_secret(candidate)
@@ -2320,12 +2368,12 @@ def exec_names_credential(command: str, *, roots: tuple[str, ...] = ()) -> dict[
     """
     segments = _segments(command)
     feeds_reader = any(_command_word(seg)[0] in _PIPELINE_READERS for seg in segments)
-    dirs = _segment_dirs(segments, roots[0] if roots else None, command)
-    for tokens, here in zip(segments, dirs, strict=True):
+    dir_sets = _segment_dir_sets(segments, roots[0] if roots else None, command)
+    for tokens, heres in zip(segments, dir_sets, strict=True):
         word, cmd_args = _command_word(tokens)
         # A metadata verb (ls, stat, ...) reports on a file without reading it,
         # so it is exempt -- UNLESS its output feeds a reader in the pipeline.
-        skip = word in _METADATA_VERBS and not feeds_reader
+        skip = word in _METADATA_VERBS and not feeds_reader and _wrappers_exempt(tokens)
         # An uploader's file operand carries an `@`/`k=@`/option prefix that
         # hides the path from the per-token scan, so feed it stripped as well.
         extra = _upload_read_operands(word, cmd_args) if word in _UPLOADERS else []
@@ -2335,13 +2383,14 @@ def exec_names_credential(command: str, *, roots: tuple[str, ...] = ()) -> dict[
                 continue
             if (hit := _named_credential(token)) is not None:
                 return credential_refusal(hit)
-            if globbed:
-                if (hit := _glob_hits_credential(token, roots, here)) is not None:
-                    return credential_refusal(hit)
-            elif (path := _resolvable(token, roots, here)) is not None and _realpath_is_credential(
-                path
-            ):
-                return credential_refusal(token)
+            for here in heres:
+                if globbed:
+                    if (hit := _glob_hits_credential(token, roots, here)) is not None:
+                        return credential_refusal(hit)
+                elif (path := _resolvable(token, roots, here)) is not None and (
+                    _realpath_is_credential(path)
+                ):
+                    return credential_refusal(token)
     return None
 
 

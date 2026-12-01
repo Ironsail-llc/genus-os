@@ -232,6 +232,7 @@ def exec_writes_managed(command: str, *, cwd: str | None = None, _depth: int = 0
         _changed_directories,
         _command_word,
         _segments,
+        _wrappers_exempt,
     )
 
     shell_cwd = cwd or str(Path.cwd())
@@ -258,7 +259,13 @@ def exec_writes_managed(command: str, *, cwd: str | None = None, _depth: int = 0
     # A redirect's target is split off as a segment of its own, so it reads as
     # a command word no reader has: `> file` counts as a write by itself. The
     # sinks that cannot hold a file (`2>/dev/null`, `2>&1`) are not one.
-    writes = not all(_only_reads(*_command_word(seg)) for seg in segments if not _is_sink(seg))
+    # A reader behind a wrapper run from a relative path (`./env cat`) may be
+    # any program, and `time -o FILE true` writes FILE: neither is a reader.
+    writes = not all(
+        _only_reads(*_command_word(seg)) and _wrappers_exempt(seg)
+        for seg in segments
+        if not _is_sink(seg)
+    )
     return REFUSAL if writes else None
 
 
