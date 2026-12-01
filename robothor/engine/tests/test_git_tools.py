@@ -306,121 +306,150 @@ class TestGitCommitExecutor:
         assert "message" in result["error"]
 
 
-class TestGitPushExecutor:
+class FakeGit:
+    """Answers git subprocess calls by command, and records each call with its timeout."""
+
     BRANCH = "nightwatch/fix"
-    HEAD = "abc1234567890"
+    SHA = "abc1234567890abc1234567890abc1234567890a"
+    FETCH_URL = "https://example.com/upstream/repo.git"
 
-    def _run_push(self, *results, args=None):
-        """Run git_push with subprocess results in call order; return (result, commands)."""
-        commands: list[list[str]] = []
-        queue = list(results)
+    def __init__(self, *, remote_sha=SHA, push_urls=None, fail=None, head_rc=0):
+        self.remote_sha = remote_sha
+        self.push_urls = push_urls or [self.FETCH_URL]
+        self.fail = fail or {}
+        self.head_rc = head_rc
+        self.calls: list[tuple[list[str], float]] = []
 
-        def side_effect(cmd, *a, **kwargs):
-            commands.append(cmd)
-            r = queue.pop(0)
-            if isinstance(r, BaseException):
-                raise r
-            return r
+    def _ok(self, stdout="", returncode=0, stderr=""):
+        return MagicMock(stdout=stdout, returncode=returncode, stderr=stderr)
 
-        with patch("robothor.engine.tools.handlers.git.subprocess.run", side_effect=side_effect):
-            from robothor.engine.tools import _handle_sync_tool
+    def __call__(self, cmd, *a, **kwargs):
+        self.calls.append((cmd, kwargs.get("timeout")))
+        verb = cmd[1]
+        failure = self.fail.get(verb)
+        if isinstance(failure, BaseException):
+            raise failure
+        if failure:
+            return self._ok(returncode=128, stderr=failure)
+        if cmd[1:3] == ["rev-parse", "--abbrev-ref"]:
+            return self._ok(f"{self.BRANCH}\n")
+        if cmd[1:] == ["rev-parse", "HEAD"]:
+            return self._ok(f"{self.SHA}\n", returncode=self.head_rc)
+        if verb == "push":
+            return self._ok("pushed\n")
+        if cmd[1:3] == ["remote", "get-url"]:
+            return self._ok("".join(f"{u}\n" for u in self.push_urls))
+        if verb == "ls-remote":
+            out = f"{self.remote_sha}\trefs/heads/{self.BRANCH}\n" if self.remote_sha else ""
+            return self._ok(out)
+        if verb == "branch":
+            return self._ok()
+        raise AssertionError(f"unexpected git call {cmd}")
 
-            return _handle_sync_tool("git_push", args or {}, workspace="/tmp/repo"), commands
+    def commands(self, verb):
+        return [c for c, _ in self.calls if c[1] == verb]
 
-    def _branch(self):
-        return MagicMock(stdout=f"{self.BRANCH}\n", returncode=0)
 
-    def _pushed(self):
-        return MagicMock(returncode=0, stdout="pushed\n", stderr="")
+def _push(fake, args=None):
+    with patch("robothor.engine.tools.handlers.git.subprocess.run", side_effect=fake):
+        from robothor.engine.tools import _handle_sync_tool
 
-    def _head(self, sha=None, returncode=0):
-        return MagicMock(stdout=f"{sha or self.HEAD}\n", returncode=returncode, stderr="")
+        return _handle_sync_tool("git_push", args or {}, workspace="/tmp/repo")
 
-    def _remote(self, sha=None, returncode=0, stderr=""):
-        out = f"{sha}\trefs/heads/{self.BRANCH}\n" if sha else ""
-        return MagicMock(stdout=out, returncode=returncode, stderr=stderr)
+
+class TestGitPushExecutor:
+    BRANCH = FakeGit.BRANCH
+    SHA = FakeGit.SHA
 
     def test_push_success(self):
-        result, commands = self._run_push(
-            self._branch(), self._pushed(), self._head(), self._remote(self.HEAD)
-        )
+        result = _push(FakeGit())
         assert result["pushed"] is True
         assert result["verified"] is True
         assert result["branch"] == self.BRANCH
 
-    def test_push_checks_the_ref_it_pushed(self):
-        _, commands = self._run_push(
-            self._branch(), self._pushed(), self._head(), self._remote(self.HEAD)
-        )
-        assert commands[1] == ["git", "push", "-u", "origin", self.BRANCH]
-        assert commands[3] == ["git", "ls-remote", "origin", f"refs/heads/{self.BRANCH}"]
+    def test_push_sends_the_commit_captured_before_pushing(self):
+        """The push names the commit, so a commit made meanwhile is not what is verified."""
+        fake = FakeGit()
+        _push(fake)
+        verbs = [c[1] for c, _ in fake.calls]
+        assert verbs.index("rev-parse", 1) < verbs.index("push")
+        assert fake.commands("push") == [
+            ["git", "push", "origin", f"{self.SHA}:refs/heads/{self.BRANCH}"]
+        ]
+        assert [c for c, _ in fake.calls if c[1:] == ["rev-parse", "HEAD"]] == [
+            ["git", "rev-parse", "HEAD"]
+        ], "HEAD is read once, before the push"
 
-    def test_push_without_upstream_targets_the_ref_it_verifies(self):
-        """set_upstream=False must still push origin <branch>, the ref the check reads."""
-        result, commands = self._run_push(
-            self._branch(),
-            self._pushed(),
-            self._head(),
-            self._remote(self.HEAD),
-            args={"set_upstream": False},
-        )
-        assert commands[1] == ["git", "push", "origin", self.BRANCH]
-        assert commands[3] == ["git", "ls-remote", "origin", f"refs/heads/{self.BRANCH}"]
+    def test_push_verifies_every_push_url(self):
+        """origin's push URL (a fork, say) is where the ref landed, not its fetch URL."""
+        fork = "https://example.com/fork/repo.git"
+        fake = FakeGit(push_urls=[fork])
+        result = _push(fake)
+        assert fake.commands("ls-remote") == [
+            ["git", "ls-remote", fork, f"refs/heads/{self.BRANCH}"]
+        ]
+        assert fake.commands("remote") == [
+            ["git", "remote", "get-url", "--push", "--all", "origin"]
+        ]
         assert result["verified"] is True
 
-    def test_push_unverified_when_remote_head_mismatch(self):
-        """A zero exit code must not be reported as a landed push."""
-        result, _ = self._run_push(
-            self._branch(), self._pushed(), self._head(), self._remote("deadbeef0000")
-        )
+    def test_push_sets_upstream_after_a_verified_push(self):
+        fake = FakeGit()
+        _push(fake)
+        assert fake.commands("branch") == [
+            ["git", "branch", f"--set-upstream-to=origin/{self.BRANCH}", self.BRANCH]
+        ]
+
+    def test_push_without_upstream_leaves_tracking_alone(self):
+        fake = FakeGit()
+        result = _push(fake, {"set_upstream": False})
+        assert fake.commands("branch") == []
+        assert result["verified"] is True
+
+    def test_push_unverified_when_remote_head_differs(self):
+        """A zero exit code with another commit on the remote is not success."""
+        result = _push(FakeGit(remote_sha="deadbeef" * 5))
         assert result["pushed"] is False
         assert result["verified"] is False
-        assert "did not land" in result["error"]
+        assert result["remote_head"].startswith("deadbeef")
+        assert "outcome_unknown" not in result
 
     def test_push_unverified_when_branch_absent_remotely(self):
         """An empty ls-remote (branch never reached the remote) is not success."""
-        result, _ = self._run_push(self._branch(), self._pushed(), self._head(), self._remote())
+        result = _push(FakeGit(remote_sha=""))
         assert result["pushed"] is False
         assert result["verified"] is False
         assert "did not land" in result["error"]
+        assert "outcome_unknown" not in result
 
-    def test_failed_ls_remote_is_unknown_not_a_missed_push(self):
-        """A failed ls-remote says nothing about the push; report verification failed."""
-        result, _ = self._run_push(
-            self._branch(),
-            self._pushed(),
-            self._head(),
-            self._remote(returncode=128, stderr="fatal: could not read from remote"),
-        )
+    def test_failed_ls_remote_is_an_unknown_outcome(self):
+        """A failed ls-remote says nothing about the push: the ledger must hold it uncertain."""
+        result = _push(FakeGit(fail={"ls-remote": "fatal: could not read from remote"}))
         assert result["pushed"] is False
         assert result["verified"] is False
+        assert result["outcome_unknown"] is True
         assert "verification failed" in result["error"]
         assert "could not read from remote" in result["error"]
         assert "did not land" not in result["error"]
 
-    def test_failed_rev_parse_is_unknown_not_a_missed_push(self):
-        result, _ = self._run_push(
-            self._branch(),
-            self._pushed(),
-            self._head(sha=" ", returncode=128),
-            self._remote(self.HEAD),
-        )
-        assert result["verified"] is False
-        assert "verification failed" in result["error"]
-        assert "did not land" not in result["error"]
-
-    def test_ls_remote_timeout_is_unknown_not_a_missed_push(self):
-        result, _ = self._run_push(
-            self._branch(),
-            self._pushed(),
-            self._head(),
-            subprocess.TimeoutExpired(["git", "ls-remote"], 20),
-        )
-        assert result["pushed"] is False
-        assert result["verified"] is False
+    def test_failed_push_url_lookup_is_an_unknown_outcome(self):
+        result = _push(FakeGit(fail={"remote": "fatal: no such remote"}))
+        assert result["outcome_unknown"] is True
         assert "verification failed" in result["error"]
 
-    def test_push_and_verification_fit_inside_the_tool_deadline(self):
+    def test_ls_remote_timeout_is_an_unknown_outcome(self):
+        result = _push(FakeGit(fail={"ls-remote": subprocess.TimeoutExpired(["git"], 20)}))
+        assert result["verified"] is False
+        assert result["outcome_unknown"] is True
+
+    def test_unreadable_head_pushes_nothing(self):
+        fake = FakeGit(head_rc=128)
+        result = _push(fake)
+        assert "error" in result
+        assert fake.commands("push") == []
+        assert "outcome_unknown" not in result
+
+    def test_push_and_verification_fit_inside_the_default_tool_deadline(self):
         """The handler's own timeouts must end before the registry cancels the call.
 
         An outer cancellation records the push as uncertain and fences later
@@ -429,26 +458,40 @@ class TestGitPushExecutor:
         from robothor.engine.models import AgentConfig
         from robothor.engine.tool_timeouts import resolve_tool_timeout
 
-        timeouts: list[float] = []
-
-        def side_effect(cmd, *a, **kwargs):
-            timeouts.append(kwargs["timeout"])
-            return {
-                "rev-parse": self._head() if "--abbrev-ref" not in cmd else self._branch(),
-                "push": self._pushed(),
-                "ls-remote": self._remote(self.HEAD),
-            }[cmd[1]]
-
-        with patch("robothor.engine.tools.handlers.git.subprocess.run", side_effect=side_effect):
-            from robothor.engine.tools import _handle_sync_tool
-
-            _handle_sync_tool("git_push", {}, workspace="/tmp/repo")
-
+        fake = FakeGit()
+        _push(fake)
         deadline = resolve_tool_timeout(
             "git_push", AgentConfig.__dataclass_fields__["tool_timeout_seconds"].default
         )
-        assert len(timeouts) == 4
-        assert sum(timeouts) < deadline
+        assert sum(t for _, t in fake.calls) < deadline
+
+    async def test_push_fits_inside_a_shorter_configured_deadline(self):
+        from robothor.engine.spawn_cancel import tool_deadline
+        from robothor.engine.tools.dispatch import ToolContext
+        from robothor.engine.tools.handlers.git import HANDLERS
+
+        fake = FakeGit()
+        with (
+            patch("robothor.engine.tools.handlers.git.subprocess.run", side_effect=fake),
+            tool_deadline(60),
+        ):
+            result = await HANDLERS["git_push"]({}, ToolContext(workspace="/tmp/repo"))
+        assert result["verified"] is True
+        assert sum(t for _, t in fake.calls) < 60
+
+    async def test_push_refuses_when_the_deadline_leaves_no_time_to_verify(self):
+        from robothor.engine.spawn_cancel import tool_deadline
+        from robothor.engine.tools.dispatch import ToolContext
+        from robothor.engine.tools.handlers.git import HANDLERS
+
+        fake = FakeGit()
+        with (
+            patch("robothor.engine.tools.handlers.git.subprocess.run", side_effect=fake),
+            tool_deadline(20),
+        ):
+            result = await HANDLERS["git_push"]({}, ToolContext(workspace="/tmp/repo"))
+        assert fake.commands("push") == []
+        assert "tool_timeout_seconds" in result["error"]
 
     def test_push_rejects_main(self):
         branch_result = MagicMock(stdout="main\n", returncode=0)

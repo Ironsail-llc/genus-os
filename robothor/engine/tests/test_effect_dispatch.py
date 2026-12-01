@@ -124,6 +124,52 @@ async def test_git_push_success_is_never_replayed_within_a_request(gateway, monk
     assert not second.get("recovered")
 
 
+async def test_git_push_receipt_recorded_before_upgrade_is_not_replayed(gateway, monkeypatch):
+    """A git_push receipt already in the ledger (recorded by an older release) is not replayed."""
+    from unittest.mock import patch
+
+    from robothor.engine.runtime import effect_results
+
+    ctx, writes, call = gateway
+
+    async def handler(args, tool_context):
+        writes.append(args)
+        return {"pushed": True, "verified": True, "sha": f"sha-{len(writes)}"}
+
+    monkeypatch.setattr(dispatch, "_get_handlers", lambda: {"git_push": handler})
+    # The older release cached every successful result, git_push's included.
+    with patch.object(effect_results, "cacheable", lambda result, tool_name=None: True):
+        await call("git_push", {})
+    second = await call("git_push", {}, run="replacement")
+    assert len(writes) == 2, "A stored git_push receipt was replayed"
+    assert second["sha"] == "sha-2"
+    assert not second.get("recovered")
+
+
+async def test_unverifiable_git_push_is_held_uncertain(gateway, monkeypatch):
+    """A push whose readback failed is an unknown outcome in the ledger, not a finished write."""
+    from unittest.mock import MagicMock, patch
+
+    from robothor.engine.tools.handlers.git import HANDLERS
+
+    ctx, writes, call = gateway
+
+    def git(cmd, *a, **kwargs):
+        if cmd[1:3] == ["rev-parse", "--abbrev-ref"]:
+            return MagicMock(stdout="feature/x\n", returncode=0, stderr="")
+        if cmd[1:] == ["rev-parse", "HEAD"]:
+            return MagicMock(stdout="a" * 40 + "\n", returncode=0, stderr="")
+        if cmd[1] == "push":
+            return MagicMock(stdout="", returncode=0, stderr="")
+        return MagicMock(stdout="", returncode=128, stderr="fatal: unreachable")
+
+    monkeypatch.setattr(dispatch, "_get_handlers", lambda: {"git_push": HANDLERS["git_push"]})
+    with patch("robothor.engine.tools.handlers.git.subprocess.run", side_effect=git):
+        result = await call("git_push", {})
+    assert result["outcome_unknown"] is True
+    assert effects.read(ctx, result["effect_id"])["state"] == "uncertain"
+
+
 async def test_reported_response_persistence_failure_keeps_replay_fence(gateway, monkeypatch):
     from robothor.engine.runtime import effect_results
 
