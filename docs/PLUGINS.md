@@ -908,10 +908,22 @@ remove:                 # optional: without a detach, remove takes back what ins
   are applied again, in distribution-name order. The agent on disk is always
   the owner's render plus those patches, whichever plugins a sync touched and
   in whatever order; an agent that already matches is not rewritten, and an
-  agent no other plugin patches is written exactly as rendered.
+  agent no other plugin patches is written exactly as rendered. Installing a
+  patching plugin later keeps the same order: items that plugins sorting after
+  it appended stay after its own. Only plugins that are installed and not
+  disabled are applied this way; a disabled or removed plugin's patch is not
+  carried over a re-render, and `genus plugin enable` plus a sync puts it back.
+* **A waiting patch.** A patch whose agent is not installed yet is recorded and
+  takes effect when the agent arrives, whichever plugin writes it first; the
+  agent is backed up to `<agent>.yaml.pre-<distribution>` before that first
+  write. A patch that never took effect is not undone on removal, so removing
+  its plugin leaves an agent the operator made in the meantime untouched. A
+  waiting patch the agent refuses (an `append:` to an allowlist it does not
+  have) fails `genus plugin sync --strict` whichever plugin a sync reaches first.
 * **Checking.** `genus plugin sync --check` writes nothing and exits `1`,
-  naming the agent and the plugin, when an installed plugin's patch is not in
-  effect; `genus plugin sync` puts it back.
+  naming the agent and the plugin, when an installed, enabled plugin's patch is
+  not in effect — read from the installed plugins, so one installed but not yet
+  synced counts; `genus plugin sync` puts it back.
 
 A patch that uses `append:` or `detach:` belongs to a plugin that declares
 contract `2.0` (see [The rules, and why](#the-rules-and-why)).
