@@ -1,3 +1,4 @@
+from contextlib import suppress
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -410,22 +411,15 @@ async def test_a_child_stopped_short_of_the_parent_ceiling_does_not_blame_it(db)
     assert child["blocker"] == "execution budget exhausted"
 
 
-@pytest.mark.asyncio
-async def test_a_parent_too_spent_to_admit_one_request_is_named(db):  # noqa: F811
-    """The parent has 100 tokens left; one request's framing allowance alone is
-    more. Provider admission refuses before reserving anything, so nothing is
-    spent -- and the blocker still has to say which goal needs a higher ceiling.
-    """
-    from robothor.engine.request_budget import RequestBudgetError
-    from robothor.engine.runtime.provider_budget import goal_completion
-
+async def _child_under_parent(db, parent_budget):  # noqa: F811
+    """Claim a child goal with an ample ceiling under a parent with ``parent_budget``."""
     parent = store.create(
         db,
         CreateGoal(
             objective="Ship the quarter",
             success_criteria=["Shipped"],
             kind="long",
-            token_budget=100,
+            token_budget=parent_budget,
         ),
         "operator",
     )
@@ -446,27 +440,10 @@ async def test_a_parent_too_spent_to_admit_one_request_is_named(db):  # noqa: F8
         )
     claimed, attempt = store.claim(db)
     assert claimed["id"] == child["id"]
-    provider = AsyncMock()
+    return parent, claimed, attempt
 
-    async def execute(**kwargs):
-        run = AgentRun(
-            agent_id="main",
-            tenant_id=db,
-            trigger_detail=kwargs["trigger_detail"],
-            status=RunStatus.COMPLETED,
-        )
-        attach_run(run)
-        try:
-            await goal_completion(
-                provider,
-                {"messages": [{"role": "user", "content": "Draft the report"}]},
-                binding.get().provider_budget,
-            )
-        except RequestBudgetError as exc:
-            run.status = RunStatus.FAILED
-            run.error_message = str(exc)
-        return run
 
+async def _execute_goal(db, claimed, attempt, execute):  # noqa: F811
     controller = GoalController(
         SimpleNamespace(execute=execute), SimpleNamespace(tenant_id=db, manifest_dir="unused")
     )
@@ -475,7 +452,109 @@ async def test_a_parent_too_spent_to_admit_one_request_is_named(db):  # noqa: F8
         patch("robothor.goals.events.capture"),
     ):
         await controller.execute(claimed, attempt)
+    return store.get(db, claimed["id"])
+
+
+def _session(db, agent_id, trigger_detail=None):  # noqa: F811
+    from robothor.engine.session import AgentSession
+
+    session = AgentSession(agent_id, trigger_detail=trigger_detail, tenant_id=db)
+    attach_run(session.run)
+    return session
+
+
+_REQUEST = {"messages": [{"role": "user", "content": "Draft the report"}]}
+
+
+@pytest.mark.asyncio
+async def test_a_parent_too_spent_to_admit_one_request_is_named(db):  # noqa: F811
+    """The parent has 100 tokens left; one request's framing allowance alone is
+    more. Provider admission refuses before reserving anything, so nothing is
+    spent -- and the blocker still has to say which goal needs a higher ceiling.
+    The refusal ends the coordinator run the way the runner ends it.
+    """
+    from robothor.engine.request_budget import RequestBudgetError
+    from robothor.engine.runtime.failure import failed_or_stopped
+    from robothor.engine.runtime.provider_budget import goal_completion
+
+    parent, claimed, attempt = await _child_under_parent(db, 100)
+    provider = AsyncMock()
+
+    async def execute(**kwargs):
+        session = _session(db, "main", kwargs["trigger_detail"])
+        try:
+            await goal_completion(provider, _REQUEST, binding.get().provider_budget)
+        except RequestBudgetError as exc:
+            return failed_or_stopped(session, exc, None)
+        return session.run
+
+    result = await _execute_goal(db, claimed, attempt, execute)
     provider.assert_not_called()
-    result = store.get(db, child["id"])
     assert result["status"] == "blocked"
     assert f"bound by parent goal {parent['id']}" in result["blocker"]
+
+
+@pytest.mark.asyncio
+async def test_a_swallowed_refusal_does_not_block_a_run_that_carried_on(db):  # noqa: F811
+    """An auxiliary call (compaction, the planner) that is refused and caught
+    does not stop the run; a run that then ends normally is not budget-blocked.
+    """
+    from robothor.engine.request_budget import RequestBudgetError
+    from robothor.engine.runtime.provider_budget import goal_completion
+
+    _, claimed, attempt = await _child_under_parent(db, 100)
+
+    async def execute(**kwargs):
+        session = _session(db, "main", kwargs["trigger_detail"])
+        with suppress(RequestBudgetError):
+            await goal_completion(AsyncMock(), _REQUEST, binding.get().provider_budget)
+        session.run.status = RunStatus.COMPLETED
+        return session.run
+
+    result = await _execute_goal(db, claimed, attempt, execute)
+    assert result["status"] != "blocked", result["blocker"]
+
+
+@pytest.mark.asyncio
+async def test_a_sibling_refused_while_another_is_in_flight_does_not_block(db):  # noqa: F811
+    """Two spawned children share the allowance. The first reserves most of it,
+    the second is refused, then the first settles below its reservation and the
+    coordinator finishes normally: the sibling's refusal must not block the goal.
+    """
+    import asyncio
+
+    from robothor.engine.request_budget import RequestBudgetError
+    from robothor.engine.runtime.failure import failed_or_stopped
+    from robothor.engine.runtime.provider_budget import goal_completion
+
+    _, claimed, attempt = await _child_under_parent(db, 2_000)
+    release = asyncio.Event()
+
+    async def in_flight(**kwargs):
+        await release.wait()
+        return {"usage": {"total_tokens": 600}}
+
+    async def execute(**kwargs):
+        coordinator = _session(db, "main", kwargs["trigger_detail"])
+        budget = binding.get().provider_budget
+        first = _session(db, "worker")
+        call = asyncio.create_task(
+            goal_completion(in_flight, {**_REQUEST, "max_tokens": 1_000}, budget)
+        )
+        while budget.charged == 0:
+            await asyncio.sleep(0)
+        second = _session(db, "worker")
+        try:
+            await goal_completion(AsyncMock(), _REQUEST, budget)
+        except RequestBudgetError as exc:
+            failed_or_stopped(second, exc, None)
+        assert second.run.status == RunStatus.FAILED
+        release.set()
+        await call
+        first.run.status = RunStatus.COMPLETED
+        assert budget.charged == 600
+        coordinator.run.status = RunStatus.COMPLETED
+        return coordinator.run
+
+    result = await _execute_goal(db, claimed, attempt, execute)
+    assert result["status"] != "blocked", result["blocker"]
