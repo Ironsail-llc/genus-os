@@ -302,6 +302,24 @@ def test_identity_and_provider_event_holds(sales, change):
     assert sales.ops.claim("sales.draft") is None
 
 
+def _settings_timezone(sales) -> str:
+    with sales.ops.transaction() as cur:
+        cur.execute("SELECT config FROM sales_settings WHERE tenant_id=%s", (sales.tenant,))
+        row = cur.fetchone()
+    return SalesSettings.model_validate(row["config"] if row else {}).timezone
+
+
+def test_business_days_depend_on_the_zone_they_are_counted_in():
+    """Late Monday in one zone is already Tuesday in another, and four
+    business days from each land on different sides of a weekend."""
+    from robothor.sales.followups import due_at
+
+    sent = datetime(2026, 12, 1, 5, 25, tzinfo=UTC)
+    west = due_at(sent, 4, "America/Chicago")
+    east = due_at(sent, 4, "America/New_York")
+    assert east - west == timedelta(days=2)
+
+
 def test_second_delay_starts_at_actual_followup_send_not_initial_due_date(sales):
     from robothor.sales.followups import Followups, due_at
     from robothor.sales.ingestion import record_provider_message
@@ -325,7 +343,10 @@ def test_second_delay_starts_at_actual_followup_send_not_initial_due_date(sales)
         )
     with pytest.raises(Conflict, match="not due"):
         Followups(sales).basis(p["id"])
-    due = due_at(actual_send, 4, "America/Chicago")
+    # Business days are counted in the instance's timezone, so the expected
+    # date is too: a literal zone here disagrees with the code whenever the
+    # two zones are on different days either side of a weekend.
+    due = due_at(actual_send, 4, _settings_timezone(sales))
     with sales.ops.transaction() as cur:
         cur.execute(
             "UPDATE operation_jobs SET result=result || %s WHERE tenant_id=%s AND kind='sales.reconcile'",
