@@ -82,9 +82,8 @@ class TestTheProtectedPrefix:
 @pytest.mark.asyncio
 class TestTheTaskSurvives:
     async def test_the_task_statement_survives_a_compaction(self, monkeypatch):
-        monkeypatch.setattr("robothor.engine.compaction.extract_facts", _no_facts, raising=False)
         monkeypatch.setattr(
-            "robothor.engine.compaction.update_summary", _fake_summary, raising=False
+            "robothor.engine.compaction.summarize_and_extract", _fake_combined, raising=False
         )
         result = await compact(_long_conversation(), models=["x"], threshold=1, drain_to=1)
         assert result.passes_used >= 2, "the fixture must actually compact"
@@ -96,9 +95,8 @@ class TestTheTaskSurvives:
     async def test_it_survives_compacting_twice(self, monkeypatch):
         """A long run compacts repeatedly. A defence that only holds for the
         first one is a defence that holds until the run gets interesting."""
-        monkeypatch.setattr("robothor.engine.compaction.extract_facts", _no_facts, raising=False)
         monkeypatch.setattr(
-            "robothor.engine.compaction.update_summary", _fake_summary, raising=False
+            "robothor.engine.compaction.summarize_and_extract", _fake_combined, raising=False
         )
         once = await compact(_long_conversation(), models=["x"], threshold=1, drain_to=1)
         grown = list(once.messages)
@@ -109,12 +107,15 @@ class TestTheTaskSurvives:
         assert any(TASK in str(m.get("content", "")) for m in twice.messages)
 
     async def test_the_system_prompt_still_comes_first(self, monkeypatch):
-        monkeypatch.setattr("robothor.engine.compaction.extract_facts", _no_facts, raising=False)
         monkeypatch.setattr(
-            "robothor.engine.compaction.update_summary", _fake_summary, raising=False
+            "robothor.engine.compaction.summarize_and_extract", _fake_combined, raising=False
         )
         result = await compact(_long_conversation(), models=["x"], threshold=1, drain_to=1)
         assert result.messages[0]["role"] == "system"
+
+
+async def _fake_combined(*_a, **_k):
+    return (await _fake_summary(*_a, **_k), [])
 
 
 async def _no_facts(*_a, **_k):
@@ -122,7 +123,7 @@ async def _no_facts(*_a, **_k):
 
 
 async def _fake_summary(*_a, **_k):
-    return "summary of some turns"
+    return "summary of some turns. The agent read the inputs, recorded the key numbers and file paths, and has the remaining steps still to do."
 
 
 class TestTheStickyContract:

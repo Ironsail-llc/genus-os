@@ -268,7 +268,7 @@ handful of files, each with one job:
 | Telegram bot token | `genus.env` on compose; **nowhere** on `local` | The channel and the doctor read `ROBOTHOR_TELEGRAM_BOT_TOKEN` from the environment, not the vault. `genus init --telegram-token` verifies the token and, on `local`, records only the bot's name. |
 | Slack tokens | The instance vault (`channels/slack/bot_token`, `channels/slack/app_token`) when this install has a master key; `genus.env` otherwise | `genus channel add slack` prompts for each without echoing it and prints where it wrote (a token passed as a flag is refused, not stored). Every surface -- the daemon that starts the inbound bot, the outbound channel, `genus channel verify` and `genus doctor` -- resolves them through the one reader, so either place works and all four agree. [Setting Slack up](channels/slack.md). |
 | Fleet model defaults | `<workspace>/docs/agents/_defaults.yaml` (instance data) | The probed model becomes the fleet primary, with up to two registry fallbacks — merged, never replacing a chain you wrote. |
-| Skills your agents write | `<workspace>/brain/skills` (instance data), or `ROBOTHOR_INSTANCE_SKILLS_DIR` | The skills the platform ships are read-only at `<workspace>/agents/skills`; what an instance learns is its own, so an upgrade never overwrites it and it is never committed. One of its skills shadows a bundled one of the same name. [Platform vs Instance](PLATFORM_INSTANCE.md). |
+| Skills your agents write | `<workspace>/brain/skills` (instance data), or `ROBOTHOR_INSTANCE_SKILLS_DIR` | The skills the platform ships are read-only: they ship with the code (the wheel and the image), and `<workspace>/agents/skills`, when present, is layered over them; what an instance learns is its own, so an upgrade never overwrites it and it is never committed. One of its skills shadows a bundled one of the same name. [Platform vs Instance](PLATFORM_INSTANCE.md). |
 
 A chain that ends on an `ollama_chat/` model keeps answering when no cloud
 credential works, and the engine sizes each call's context against the model it
@@ -853,6 +853,16 @@ See [n8n monitoring](integrations/n8n.md) for setup, what is polled and what
 alerts, and the [settings reference](reference/configuration.md#integrations)
 for the full table.
 
+The group also holds the read-only Datadog access: `ROBOTHOR_DATADOG_API_KEY`
+and `ROBOTHOR_DATADOG_APP_KEY` (secrets, one instance-wide credential),
+`ROBOTHOR_DATADOG_SITE` and `ROBOTHOR_DATADOG_SCOPES` (what each tenant may
+read). See [Reading Datadog from Genus](OBSERVABILITY.md#reading-datadog-from-genus).
+The Datadog watch and Datadog alerts need no setting of their own: each
+finding and alert is delivered in its own tenant through the normal alerts
+path (`ROBOTHOR_ALERT_COOLDOWN_SECONDS`, `ROBOTHOR_ALERT_FALLBACK_CHANNELS`);
+see [Genus watches Datadog](OBSERVABILITY.md#genus-watches-datadog) and
+[Datadog alerts into Genus](OBSERVABILITY.md#datadog-alerts-into-genus).
+
 ## Plugins
 
 `ROBOTHOR_PLUGIN_LOCKFILE` points at the plugin lockfile — the record of which
@@ -965,6 +975,56 @@ enforcing — see [Tenant isolation](runbooks/TENANT_RLS.md#tenant-switching).
 |-------|--------------|
 | `GET /api/tenants/accessible` | Any signed-in human: `[{id, display_name, parent_tenant_id, is_home}]`, home first. Owners and admins also get their home's descendants; every other role gets only its home. |
 | `POST /api/auth/switch-tenant` | `{"tenant": "<id>"}` → `{access_token, refresh_token: null, user}`, the access token acting in that tenant (`tid`, `home_tid`, `act`). Naming the home tenant switches back. The refresh token is unchanged and keeps the home tenant. |
+
+### The command centre over the API
+
+`GET /api/org/overview` answers a human `owner` or `admin` signed in to their
+own tenant (not acting in another) with how their tenant and each of its
+descendants is doing. A member or other role, a service token, or a person
+acting in another tenant gets a `403`.
+
+| Field | Meaning |
+|-------|---------|
+| `as_of` | When the figures were read, for the whole reply. |
+| `home_tenant_id` | The caller's tenant, whose entry is in `tenants`. |
+| `has_children` | `false` when the tenant has no descendants; `tenants` then holds only its own entry. |
+| `switching_enabled` | Whether `GENUS_TENANT_SWITCH_MODE` is `enforce`, so a switch into a listed tenant can succeed. |
+| `tenants` | One entry per tenant, in the shape the `org_overview` tool returns ([Tools](TOOLS.md#child-tenants-org_overview-the-tenant-argument-and-dry_run)), including `status: "error"` with an `error` for a tenant that could not be read. |
+
+Every descendant read writes an `org.overview` audit row filed under that
+descendant, so each call leaves one row per child. The dashboard calls it only
+when its page is opened or refreshed. The Helm's page over this route is described in
+[Tenant hierarchy](runbooks/TENANT_HIERARCHY.md#the-command-centre).
+
+### Remote tools over the API
+
+`GET /api/org/connections` answers the same callers as `/api/org/overview`
+(a human `owner` or `admin` at home; anyone else `403`) with what each
+descendant's engine offers its parent through remote tools. The home tenant is
+not in `tenants`. Each engine is asked concurrently with a 10-second budget, so
+one slow or stopped engine is that entry's `status: "error"` and never holds
+the reply.
+
+| Field | Meaning |
+|-------|---------|
+| `as_of` | When the reply was assembled. |
+| `home_tenant_id` | The caller's tenant. |
+| `tenants` | One entry per descendant: `tenant_id`, `display_name`, `status` (`ok` or `error`), `error` (null when `ok`), and the engine's `plugins` (name, version, enabled), `tools` (name, plugin, `read` or `write`, attestations, short description) and `checks` (the plugins' doctor checks: name, status, short detail; secrets are redacted, filesystem paths replaced and any URL cut to its scheme, host and port). |
+
+Each descendant asked writes an `org.connections` audit row filed under it.
+
+`GET /api/org/remote/catalogue?tenant=<id>[&tool=<name>]` and `POST
+/api/org/remote/call` are for engines only: a service token carrying the
+`org:remote` scope (a person, whatever their role, gets `403`). The token's
+tenant is the home tenant. The bridge refuses an unknown or non-descendant
+target with `404` and the engine's unreachable sentence, checks the mode and
+who the call is for, then forwards to the target's engine (up to 165 seconds,
+one attempt) with its own `GENUS_ORG_REMOTE_ATTESTATIONS`, and answers with the
+target's status and body unchanged. Refusals have the body
+`{"error": "<code>", "message": "...", "attestation": null}`. Each call writes an
+`org.remote_call` (or `org.remote_catalogue`) audit row filed under the target,
+with a digest of the arguments, never the arguments. The agent's side is in
+[Tools](TOOLS.md#a-child-companys-own-tools-org_tools-org_tool_read-org_tool_write).
 
 ### The forwarded client address needs two allowlists to agree
 
@@ -1114,12 +1174,14 @@ explicit `provider="browser"` still runs.
 
 ## Budgets and stops
 
-Spend budgets report; they never stop a run. When a run reaches the fleet
-hourly cost cap (`ROBOTHOR_HOURLY_COST_CAP_USD`, 5.0) or the per-run
-runaway-token hard cap (`ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS`, 5,000,000), it
-carries a `budget_stop` step with mode `observe`, the existing alert is raised,
-and the run continues. The numbers are thresholds for that report, and no
-setting turns either into a stop. `genus doctor --only budget_stops.recent`
+The fleet hourly cost cap (`ROBOTHOR_HOURLY_COST_CAP_USD`, 5.0) reports and
+never stops a run: a run that reaches it carries a `budget_stop` step with mode
+`observe`, the existing alert is raised, and the run continues. The per-run
+runaway-token hard cap (`ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS`, 5,000,000) stops
+the run that reaches it: the step has mode `enforce`, the run is marked
+`budget_exhausted` with the reason, a critical alert is raised, and the person
+who asked is told the request grew too large to finish and to narrow or split
+it. Raise the number for an instance whose runs legitimately need more. `genus doctor --only budget_stops.recent`
 counts the last day's stops. The full inventory of budgets, caps and stops is
 in `docs/BUDGETS_AND_STOPS.md` (repository only).
 

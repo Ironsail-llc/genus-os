@@ -648,6 +648,148 @@ _PLUGIN_SCHEMAS: dict[str, dict[str, Any]] = {
     },
 }
 
+_REMOTE_TENANT = {
+    "type": "string",
+    "description": "The child tenant's id, as org_tools lists it.",
+}
+_REMOTE_TOOL = {"type": "string", "description": "The child tenant's tool, as org_tools names it."}
+_REMOTE_ARGS = {
+    "type": "object",
+    "description": "That tool's own arguments (org_tools with `tenant` and `tool` shows them).",
+}
+
+#: A child company's OWN tools, through the bridge (``handlers/org_remote.py``).
+#: They declare ``tenant`` themselves, so the engine's generic ``tenant``
+#: property is not stamped on them.
+_ORG_REMOTE_SCHEMAS: dict[str, dict[str, Any]] = {
+    "org_tools": {
+        "type": "function",
+        "function": {
+            "name": "org_tools",
+            "description": (
+                "The tools each child tenant's own connectors offer you: per tenant, its "
+                "plugins, its tools (name, read or write, short description) and their "
+                "health checks. `tenant`: that one only. `tenant` + `tool`: that tool's "
+                "parameters and notes. Read-only. Use it when the answer lives in a child's "
+                "system this tenant has no connector for; then org_tool_read."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"tenant": _REMOTE_TENANT, "tool": _REMOTE_TOOL},
+            },
+        },
+    },
+    "org_tool_read": {
+        "type": "function",
+        "function": {
+            "name": "org_tool_read",
+            "description": (
+                "Run one of a child tenant's read tools in that tenant (see org_tools) "
+                "and return its result. Read-only. For tools this tenant has itself, call "
+                "them directly; for CRM, task and run data in a child, pass `tenant` to "
+                "those tools instead."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tenant": _REMOTE_TENANT,
+                    "tool": _REMOTE_TOOL,
+                    "args": _REMOTE_ARGS,
+                },
+                "required": ["tenant", "tool"],
+            },
+        },
+    },
+    "org_tool_write": {
+        "type": "function",
+        "function": {
+            "name": "org_tool_write",
+            "description": (
+                "Run one of a child tenant's write tools in that tenant (see org_tools). "
+                "Changes that tenant's systems: only for the verified owner, in chat, "
+                "never on a scheduled run. `dry_run: true` returns what it would do without "
+                "doing it; preview first when unsure."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tenant": _REMOTE_TENANT,
+                    "tool": _REMOTE_TOOL,
+                    "args": _REMOTE_ARGS,
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "true: describe the change without making it.",
+                    },
+                },
+                "required": ["tenant", "tool"],
+            },
+        },
+    },
+}
+
+#: The organisation rollup (``handlers/org.py``). Its own block, outside
+#: ``get_engine_schemas``, for the size-ratchet reason above.
+_ORG_SCHEMAS: dict[str, dict[str, Any]] = {
+    **_ORG_REMOTE_SCHEMAS,
+    "org_overview": {
+        "type": "function",
+        "function": {
+            "name": "org_overview",
+            "description": (
+                "How every tenant this run may reach is doing, in one call: your own tenant, "
+                "then each child tenant you are allowed into. Per tenant: runs, failures "
+                "and cost over 24 hours and 7 days, stuck agents, overdue schedules, "
+                "overdue tasks with their age, last activity and a status. Read-only. "
+                "Use it FIRST when asked how the organisation's tenants are doing; then "
+                "pass `tenant` to list_tasks, list_agent_runs and the other tools that "
+                "accept it to look inside one."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    "org_watch": {
+        "type": "function",
+        "function": {
+            "name": "org_watch",
+            "description": (
+                "What changed across every tenant this run may reach since the "
+                "last watch: an agent that started failing, a stuck agent, a late schedule, "
+                "a newly overdue task, a tenant that went quiet or could not be read, and "
+                "each of those clearing. A problem is reported once, not on every call. "
+                "Returns `changes`, a plain-language `briefing` (empty when nothing "
+                "changed), `as_of`, `tenants_seen` and `limited` (true, with a `note`, when "
+                "this run reaches only its own tenant). For a heartbeat: call it, and send "
+                "the briefing to the owner only when it is not empty. It never sends "
+                "anything itself. On a heartbeat or other scheduled run it stores what it "
+                "saw, so the next call reports only newer changes; `preview: true` does "
+                "not store, and a run started by a person in chat never stores (its "
+                "`note` says so). `daily: true` adds every "
+                "tenant's state, persisting problems included. For a question asked in "
+                "chat, use org_overview instead."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "daily": {
+                        "type": "boolean",
+                        "description": (
+                            "Also summarise every tenant's current state, problems first. "
+                            "Default false."
+                        ),
+                    },
+                    "preview": {
+                        "type": "boolean",
+                        "description": (
+                            "Report the changes without storing them, so the next call "
+                            "reports them again. Default false."
+                        ),
+                    },
+                },
+            },
+        },
+    },
+}
+
 #: The secrets vault's four tools, as one cluster.
 #:
 #: Lifted out of ``get_engine_schemas`` when ``vault_test`` was added: the
@@ -1731,7 +1873,8 @@ _PR_REVIEW_SCHEMAS: dict[str, dict[str, Any]] = {
                 "time; newest 50), request-to-answer latency (median, p90), failures and "
                 "retries, problems (stuck, out of retries, dropped requests, an old queue) "
                 "and alerts — one line per problem, empty when all is well. pr=<url or "
-                "owner/repo#N> adds that pull request's state and history."
+                "owner/repo#N> adds that pull request's state and history. With paired "
+                "reviewers configured, paired compares verdicts and findings with each peer."
             ),
             "parameters": {
                 "type": "object",
@@ -1804,6 +1947,229 @@ _N8N_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
+_DATADOG_WINDOW = {
+    "start": {
+        "type": "string",
+        "description": "Window start: ISO-8601 or Datadog relative such as now-15m, now-1d "
+        "(default now-1h).",
+    },
+    "end": {"type": "string", "description": "Window end, same forms (default now)."},
+}
+_DATADOG_QUERY = {
+    "type": "string",
+    "description": "Datadog log search syntax, e.g. 'status:error service:shop-api' or "
+    "'@http.status_code:>=500'. Empty = every log your organization may read.",
+}
+
+_DATADOG_SCHEMAS: dict[str, dict[str, Any]] = {
+    "datadog_logs_search": {
+        "type": "function",
+        "function": {
+            "name": "datadog_logs_search",
+            "description": (
+                "Search your organization's application and infrastructure logs in Datadog "
+                "(read-only; only your organization's logs are ever searched). Returns log "
+                "lines with timestamp, service, status, host, message, env/version tags, "
+                "trace_id/span_id when the line belongs to a trace, and attributes; personal "
+                "data is masked. Not for what a Genus agent run did: "
+                "use the agent run tools for that."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": _DATADOG_QUERY,
+                    **_DATADOG_WINDOW,
+                    "limit": {"type": "integer", "description": "Rows per page (default 50)."},
+                    "cursor": {
+                        "type": "string",
+                        "description": "next_cursor from the previous page, with the same "
+                        "query and the start/end from that page's window.",
+                    },
+                    "newest_first": {
+                        "type": "boolean",
+                        "description": "Newest log first (default true).",
+                    },
+                },
+            },
+        },
+    },
+    "datadog_logs_aggregate": {
+        "type": "function",
+        "function": {
+            "name": "datadog_logs_aggregate",
+            "description": (
+                "Count your organization's Datadog logs, grouped by facets such as service, "
+                "status or @http.status_code (read-only, scoped to your organization). Use it "
+                "for 'how many errors, from which service' before reading lines."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": _DATADOG_QUERY,
+                    **_DATADOG_WINDOW,
+                    "group_by": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Facets to group by, e.g. ['service', 'status']. Empty = "
+                        "one total.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Groups per facet, largest first (default 25).",
+                    },
+                },
+            },
+        },
+    },
+    "datadog_spans_search": {
+        "type": "function",
+        "function": {
+            "name": "datadog_spans_search",
+            "description": (
+                "Search your organization's APM spans in Datadog (read-only; only your "
+                "organization's spans are ever searched). Returns spans with time, service, "
+                "resource, operation, duration_ms, status/error, trace_id, span_id and env; "
+                "personal data is masked. Use it for slow or failing requests; pass a trace_id "
+                "to datadog_trace_get to see the whole request."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Datadog span search syntax, e.g. 'service:shop-api "
+                        "status:error' or '@duration:>1s'. Empty = every span your "
+                        "organization may read.",
+                    },
+                    **_DATADOG_WINDOW,
+                    "limit": {"type": "integer", "description": "Spans per page (default 50)."},
+                    "cursor": {
+                        "type": "string",
+                        "description": "next_cursor from the previous page, with the same "
+                        "query and window.",
+                    },
+                    "newest_first": {
+                        "type": "boolean",
+                        "description": "Newest span first (default true).",
+                    },
+                },
+            },
+        },
+    },
+    "datadog_trace_get": {
+        "type": "function",
+        "function": {
+            "name": "datadog_trace_get",
+            "description": (
+                "Every span of one trace in your organization's Datadog APM, ordered by start "
+                "time with parent_id so you can read the call tree (read-only). Take the "
+                "trace_id from a log line or a span. A trace that is not your organization's "
+                "reads as not found."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "trace_id": {
+                        "type": "string",
+                        "description": "The trace id: hex or decimal digits.",
+                    },
+                    "start": {
+                        "type": "string",
+                        "description": "Window start: ISO-8601 or relative such as now-2d "
+                        "(default now-1d).",
+                    },
+                    "end": _DATADOG_WINDOW["end"],
+                },
+                "required": ["trace_id"],
+            },
+        },
+    },
+    "datadog_monitors_list": {
+        "type": "function",
+        "function": {
+            "name": "datadog_monitors_list",
+            "description": (
+                "List your organization's Datadog monitors with status (Alert, Warn, No Data, "
+                "OK), type, tags and when each last triggered (read-only). only_firing=true "
+                "answers 'is anything alerting right now?'."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Monitor search syntax, e.g. 'type:metric', "
+                        "'tag:\"team:checkout\"', 'status:alert' or free text in the name. "
+                        "Empty = every monitor your organization may read.",
+                    },
+                    "only_firing": {
+                        "type": "boolean",
+                        "description": "Only unmuted monitors in Alert, Warn or No Data (default false).",
+                    },
+                    "limit": {"type": "integer", "description": "Monitors per page (default 50)."},
+                    "page": {
+                        "type": "integer",
+                        "description": "Page number from 0; the result's next_page.",
+                    },
+                },
+            },
+        },
+    },
+    "datadog_metrics_query": {
+        "type": "function",
+        "function": {
+            "name": "datadog_metrics_query",
+            "description": (
+                "Query one Datadog metric for your organization as time series (read-only). "
+                "Built from parts, not query text: metric, aggregator, tags, group_by. "
+                "Returns each series with its group tags and [epoch_ms, value] points; long "
+                "series are down-sampled to fit."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "metric": {
+                        "type": "string",
+                        "description": "Metric name, e.g. trace.http.request.hits or "
+                        "system.cpu.user.",
+                    },
+                    "aggregator": {
+                        "type": "string",
+                        "enum": ["avg", "sum", "min", "max"],
+                        "description": "How series are combined (default avg).",
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Extra tag filters ANDed in, e.g. ['env:prod'].",
+                    },
+                    "group_by": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Tag keys to split series by, e.g. ['host'].",
+                    },
+                    "start": {
+                        "type": "string",
+                        "description": "Window start: ISO-8601, now, or now-<n> with s, m, h "
+                        "or d (default now-1h).",
+                    },
+                    "end": {
+                        "type": "string",
+                        "description": "Window end, same forms (default now).",
+                    },
+                    "as_count": {
+                        "type": "boolean",
+                        "description": "Counts per interval instead of a rate (for count "
+                        "metrics such as hits or errors).",
+                    },
+                },
+                "required": ["metric"],
+            },
+        },
+    },
+}
+
+
 _TEAM_SCRATCHPAD_SCHEMAS: dict[str, dict[str, Any]] = {
     "team_scratchpad_read": {
         "type": "function",
@@ -1836,6 +2202,388 @@ _TEAM_SCRATCHPAD_SCHEMAS: dict[str, dict[str, Any]] = {
             },
         },
     },
+}
+
+
+# ── Workspaces (`room_*`, robothor/engine/tools/handlers/rooms.py) ──────────
+# One contiguous block: the workspace tools of every lane go here.
+
+_ROOM_ID = {"type": "string", "description": "The workspace id (from room_list), never a title"}
+_ROOM_USER = {
+    "type": "string",
+    "description": "A colleague in this company: their user id or email address",
+}
+_ROOM_LINK_RULE = " Always give the person the result's link."
+
+
+def _room_tool(
+    name: str, description: str, properties: dict[str, Any], required: list[str]
+) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        },
+    }
+
+
+_ROOM_SCHEMAS: dict[str, dict[str, Any]] = {
+    "room_create": _room_tool(
+        "room_create",
+        "Create a workspace (shown to people as a Workspace) for the person you are talking "
+        "to: kind 'report' (a scheduled report with editions) or 'agent' (another "
+        "conversation with an agent). BEFORE calling, restate the title, the period each "
+        "run covers, the schedule and time zone, the data sources the instructions use "
+        "and who it will be shared with, and get a yes. The person becomes its assigned "
+        "owner and scheduled runs use their permissions. For a scheduled report a person "
+        "will read, use this rather than register_user_cron, which re-runs you with a "
+        "prompt and has no workspace, sharing or editions. Without a schedule it exists unscheduled; tell them how to "
+        "add one." + _ROOM_LINK_RULE,
+        {
+            "kind": {
+                "type": "string",
+                "enum": ["report", "agent"],
+                "description": "report or agent",
+            },
+            "title": {"type": "string", "description": "Short title"},
+            "instructions": {
+                "type": "string",
+                "description": "What each run does: the question, the data sources, the period",
+            },
+            "agent_id": {"type": "string", "description": "The agent it talks to (default main)"},
+            "schedule": {
+                "type": "string",
+                "description": "Optional: 'every 1h', or a 5-field cron like '0 8 * * *'",
+            },
+            "tz": {"type": "string", "description": "IANA time zone the schedule is read in"},
+            "default_grain": {
+                "type": "string",
+                "enum": ["day", "week", "month", "custom"],
+                "description": "The period an edition covers",
+            },
+            "share_with": {
+                "type": "array",
+                "items": _ROOM_USER,
+                "description": "Colleagues to share it with",
+            },
+        },
+        ["kind", "title", "instructions"],
+    ),
+    "room_update": _room_tool(
+        "room_update",
+        "Change a workspace the person is assigned to (or, as owner/admin, any). Call "
+        "room_read first, show the person the change against the current definition and "
+        "get a yes, then pass the rev you read as expected_rev. Every change writes a "
+        "revision. Never edit a workspace they are not assigned to: offer room_duplicate "
+        "instead. If their words match more than one workspace, ask which one. The agent "
+        "cannot be changed; duplicate to use another." + _ROOM_LINK_RULE,
+        {
+            "room_id": _ROOM_ID,
+            "expected_rev": {"type": "integer", "description": "The rev room_read returned"},
+            "changes": {
+                "type": "object",
+                "description": (
+                    "Any of: title, instructions, schedule_text (null removes the schedule), "
+                    "tz, default_grain, paused (true/false; resuming runs next from now), "
+                    "notify_default"
+                ),
+            },
+        },
+        ["room_id", "expected_rev", "changes"],
+    ),
+    "room_list": _room_tool(
+        "room_list",
+        "List workspaces with their links: scope 'mine' (default: the ones the person is a "
+        "member of, with unread counts) or 'all' (every workspace of the company; owner "
+        "or admin only). Use it to find a workspace by name, then pass its id.",
+        {"scope": {"type": "string", "enum": ["mine", "all"], "description": "mine or all"}},
+        [],
+    ),
+    "room_read": _room_tool(
+        "room_read",
+        "Read a workspace the person can access: its definition and rev, their access, "
+        "members, who it runs as, its schedule, the latest editions (title, period, "
+        "summary), recent messages with authors, linked tasks and the revision history "
+        "(who changed what, when). Not found and no access look the same." + _ROOM_LINK_RULE,
+        {
+            "room_id": _ROOM_ID,
+            "editions": {"type": "integer", "description": "How many editions (default 3)"},
+            "messages": {"type": "integer", "description": "How many recent messages (default 10)"},
+        },
+        ["room_id"],
+    ),
+    "room_share": _room_tool(
+        "room_share",
+        "Share a workspace with a colleague in the same company. Shared people read, "
+        "chat and run it; assigned=true also lets them change it. Leave assigned out for "
+        "someone already a member to keep their role; assigned=false demotes, never for "
+        "the person it runs as or its last assigned member. Confirm who first." + _ROOM_LINK_RULE,
+        {
+            "room_id": _ROOM_ID,
+            "user": _ROOM_USER,
+            "assigned": {
+                "type": "boolean",
+                "description": "May they change it (new members default false; omit to keep a member's role)",
+            },
+        },
+        ["room_id", "user"],
+    ),
+    "room_unshare": _room_tool(
+        "room_unshare",
+        "Remove a member from a workspace. The person it runs as and its last assigned "
+        "member cannot be removed." + _ROOM_LINK_RULE,
+        {"room_id": _ROOM_ID, "user": _ROOM_USER},
+        ["room_id", "user"],
+    ),
+    "room_archive": _room_tool(
+        "room_archive",
+        "Archive a workspace: it stays readable and its schedule stops. Confirm first."
+        + _ROOM_LINK_RULE,
+        {"room_id": _ROOM_ID},
+        ["room_id"],
+    ),
+    "room_duplicate": _room_tool(
+        "room_duplicate",
+        "Make the person their own copy of a workspace they can see: same definition, "
+        "they are assigned, no editions, conversation or tasks. A scheduled copy starts "
+        "paused until they confirm the schedule (room_update paused=false). Offer this "
+        "when they want to change a workspace they are not assigned to." + _ROOM_LINK_RULE,
+        {"room_id": _ROOM_ID},
+        ["room_id"],
+    ),
+    "room_restore_revision": _room_tool(
+        "room_restore_revision",
+        "Restore an earlier revision of a workspace's definition (from room_read's "
+        "revisions). Writes a new revision equal to it; nothing is lost. Confirm first."
+        + _ROOM_LINK_RULE,
+        {"room_id": _ROOM_ID, "rev": {"type": "integer", "description": "The revision to restore"}},
+        ["room_id", "rev"],
+    ),
+    "room_admin_reassign": _room_tool(
+        "room_admin_reassign",
+        "Owner or admin only: hand a workspace to a colleague, who becomes assigned and the "
+        "person its scheduled runs use. Confirm first." + _ROOM_LINK_RULE,
+        {"room_id": _ROOM_ID, "user": _ROOM_USER},
+        ["room_id", "user"],
+    ),
+}
+
+
+# Rooms (workspaces): publishing an edition. Handler: handlers/room_editions.py.
+_ROOM_EDITION_SCHEMAS: dict[str, dict[str, Any]] = {
+    "room_publish_edition": {
+        "type": "function",
+        "function": {
+            "name": "room_publish_edition",
+            "description": (
+                "Publish what you built in this workspace as a saved visual everyone with "
+                "access can reopen. Works only in a run inside that workspace's own "
+                "conversation. kind 'edition' (report workspaces) covers one period; kind "
+                "'dashboard' is an ad-hoc board in any workspace, with no period. Each block "
+                "is {component, props} for one of render_metric_grid, render_metric_card, "
+                "render_bar_chart, render_line_chart, render_pie_chart, render_data_table, "
+                "render_markdown, render_timeline, with that component's props. Fetch every "
+                "figure with your tools first: the server records which tool calls the run "
+                "made as the edition's provenance. Props per component (? = optional): "
+                "render_markdown {content, title?}; "
+                "render_metric_card {title, value, description?, trend? (up|down|neutral), "
+                "trendValue?, accentColor?}; "
+                "render_metric_grid {metrics: [{title, value, description?, trend?, "
+                "trendValue?}]}; "
+                "render_bar_chart {title, data: [row objects], dataKey (the numeric column), "
+                "nameKey?, color?}; "
+                "render_line_chart {title, data, dataKey, nameKey?, color?}; "
+                "render_pie_chart {title, data: [{name, value}], colors?}; "
+                "render_data_table {rows or data: [row objects], title?, columns?}; "
+                "render_timeline {events: [{id, title, timestamp, description?, type?}], "
+                "title?}. A refused block names the props it accepts: correct it and "
+                "publish again."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "room_id": {"type": "string", "description": "The workspace id"},
+                    "kind": {
+                        "type": "string",
+                        "enum": ["edition", "dashboard"],
+                        "description": "Default 'edition'",
+                    },
+                    "period": {
+                        "type": "object",
+                        "description": (
+                            "For an edition: {grain: day|week|month|custom, start, end} as "
+                            "YYYY-MM-DD. Omit to use the period the run was started for."
+                        ),
+                        "properties": {
+                            "grain": {"type": "string", "enum": ["day", "week", "month", "custom"]},
+                            "start": {"type": "string"},
+                            "end": {"type": "string"},
+                        },
+                        "required": ["grain", "start", "end"],
+                    },
+                    "title": {"type": "string", "description": "One line, at most 200 characters"},
+                    "summary": {
+                        "type": "string",
+                        "description": "Plain-text commentary, at most 4000 characters",
+                    },
+                    "blocks": {
+                        "type": "array",
+                        "description": "At most 40 blocks of {component, props}",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "component": {"type": "string"},
+                                "props": {"type": "object"},
+                            },
+                            "required": ["component", "props"],
+                        },
+                    },
+                    "suggestions": {
+                        "type": "array",
+                        "description": "At most 10 suggested tasks people can accept",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": {
+                                    "type": "string",
+                                    "description": "Stable slug, a-z 0-9 - _",
+                                },
+                                "title": {"type": "string"},
+                                "detail": {"type": "string"},
+                                "action_hint": {"type": "string"},
+                            },
+                            "required": ["key", "title"],
+                        },
+                    },
+                },
+                "required": ["room_id", "title", "summary", "blocks"],
+            },
+        },
+    },
+}
+
+
+#: Workspace periods (``robothor/rooms/periods.py``). Merged on the return line
+#: so ``get_engine_schemas`` does not grow (the function-size ratchet).
+_ROOM_PERIOD_SCHEMAS: dict[str, dict[str, Any]] = {
+    "room_request_period": {
+        "type": "function",
+        "function": {
+            "name": "room_request_period",
+            "description": (
+                "Get a report workspace's edition for a day, week (Monday to Sunday), month "
+                "or custom range, in the workspace's time zone. Returns the published "
+                "edition at once, or starts one run and returns the edition building "
+                "(started=true). Only periods that are over. The result carries the "
+                "workspace link."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "room_id": {"type": "string", "description": "The workspace id"},
+                    "grain": {"type": "string", "enum": ["day", "week", "month", "custom"]},
+                    "anchor": {
+                        "type": "string",
+                        "description": (
+                            "A date inside the period (YYYY-MM-DD; YYYY-MM for a month), "
+                            "'start/end' dates for custom, or 'latest' for the last "
+                            "complete period"
+                        ),
+                    },
+                },
+                "required": ["room_id", "grain", "anchor"],
+            },
+        },
+    },
+}
+
+
+# Rooms (workspaces): running one now or previewing it. Handler: handlers/room_runs.py.
+_ROOM_RUN_SCHEMAS: dict[str, dict[str, Any]] = {
+    "room_run": _room_tool(
+        "room_run",
+        "Run a report workspace now, or preview it. A run builds the edition for the last "
+        "complete period (or the period you name) as the workspace's run-as user and "
+        "notifies its members; a preview builds it for the person you are talking to only, "
+        "notifies nobody and creates no tasks. A run already in progress is joined. Its "
+        "cost is shown on the edition. Needs run access: a viewer is refused." + _ROOM_LINK_RULE,
+        {
+            "room_id": _ROOM_ID,
+            "preview": {"type": "boolean", "description": "Only the requester sees it"},
+            "period": {
+                "type": "object",
+                "description": "{grain: day|week|month|custom, start, end} as YYYY-MM-DD",
+                "properties": {
+                    "grain": {"type": "string", "enum": ["day", "week", "month", "custom"]},
+                    "start": {"type": "string"},
+                    "end": {"type": "string"},
+                },
+                "required": ["grain", "start", "end"],
+            },
+        },
+        ["room_id"],
+    ),
+}
+
+
+# Rooms (workspaces): tasks. Handler: handlers/room_tasks.py.
+_ROOM_TASK_ID = {"type": "string", "description": "The CRM task id, never a title"}
+_ROOM_TASK_SCHEMAS: dict[str, dict[str, Any]] = {
+    "room_task_accept": _room_tool(
+        "room_task_accept",
+        "Take a task linked to a workspace for the person you are talking to: it becomes "
+        "theirs (their name on the task). If someone else already has it, say who and do "
+        "not try again. Confirm with the person first." + _ROOM_LINK_RULE,
+        {"room_id": _ROOM_ID, "task_id": _ROOM_TASK_ID},
+        ["room_id", "task_id"],
+    ),
+    "room_task_dismiss": _room_tool(
+        "room_task_dismiss",
+        "Dismiss a suggested task in a workspace that does not apply; the same suggestion "
+        "will not come back in later editions. Only suggestions can be dismissed. Confirm "
+        "with the person first." + _ROOM_LINK_RULE,
+        {"room_id": _ROOM_ID, "task_id": _ROOM_TASK_ID},
+        ["room_id", "task_id"],
+    ),
+    "room_propose_email": _room_tool(
+        "room_propose_email",
+        "Draft an email for the person to approve, from their own conversation in a task "
+        "workspace whose task is assigned to them. Nothing is sent by this tool: it proposes "
+        "the exact email, and it is sent once, from the company's assistant mailbox with "
+        "replies going to the person, only after they approve it. Show the person the whole "
+        "draft (to, cc, subject, body) first, then tell them it is waiting for their approval. "
+        "No attachments." + _ROOM_LINK_RULE,
+        {
+            "room_id": {
+                "type": "string",
+                "description": "The workspace id; leave it out in the task workspace you are in",
+            },
+            "to": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Recipient email addresses, plain (name@example.com)",
+            },
+            "cc": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional copy recipients, plain addresses",
+            },
+            "subject": {"type": "string", "description": "One line"},
+            "body": {"type": "string", "description": "Plain text"},
+        },
+        ["to", "subject", "body"],
+    ),
+    "room_open_task": _room_tool(
+        "room_open_task",
+        "Open a CRM task as a workspace to work it with an agent: the task's workspace is "
+        "created on first open (seeded with the task) or the existing one is returned. "
+        "Someone who is not in an existing task workspace, and is not the task's assignee, "
+        "is told to ask for it to be shared." + _ROOM_LINK_RULE,
+        {"task_id": _ROOM_TASK_ID},
+        ["task_id"],
+    ),
 }
 
 
@@ -2171,7 +2919,7 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
         },
     }
 
-    schemas.update(_VAULT_SCHEMAS | _CONFIG_SCHEMAS | _PLUGIN_SCHEMAS)
+    schemas.update(_VAULT_SCHEMAS | _CONFIG_SCHEMAS | _PLUGIN_SCHEMAS | _ORG_SCHEMAS)
 
     # ── Knowledge Vault (verbatim memory store; RIP 12) ──
     # Distinct from the secrets vault above. Stores reference data the agent
@@ -4468,7 +5216,7 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
         },
     }
 
-    schemas.update(_N8N_SCHEMAS)
+    schemas.update(_N8N_SCHEMAS | _DATADOG_SCHEMAS)
 
     schemas["buddy_refresh"] = {
         "type": "function",
@@ -5041,10 +5789,10 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
     }
 
     schemas.update(_HUMAN_IN_THE_LOOP_SCHEMAS)
-
+    schemas.update(_ROOM_EDITION_SCHEMAS | _ROOM_RUN_SCHEMAS | _ROOM_PERIOD_SCHEMAS)
     schemas.update(_TEAM_SCRATCHPAD_SCHEMAS)
 
     from robothor.goals.tools import schemas as pursuit_schemas
 
     schemas.update(pursuit_schemas())
-    return schemas | SALES_SCHEMAS
+    return schemas | SALES_SCHEMAS | _ROOM_SCHEMAS | _ROOM_TASK_SCHEMAS

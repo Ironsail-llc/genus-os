@@ -327,16 +327,28 @@ def render(capabilities: list[Capability], facts: Facts) -> str:
         f"workflow and sub-agent runs act as service role '{facts.service_role}'.",
         "",
         "Never say you cannot do something listed as available: do it. When a tool is "
-        "refused, its result names the gate and the unlock; tell the person both and "
-        "offer the next step, rather than saying you cannot or looking for a way round.",
+        "refused by one of the gates above, its result names the gate and the unlock; "
+        "tell the person in plain words what is needed and who can grant it, and offer the "
+        "next step. A refusal that names no gate: "
+        "relay its own words. Rule 21 says when a refusal is final.",
     ]
     return "\n".join(lines)
 
 
 def capability_block(config: AgentConfig) -> str:
-    """The block for ``config``'s system prompt."""
+    """The block for ``config``'s system prompt.
+
+    Suppressed (returns ``""``) for agents that opt into ``prompt_minimal`` or
+    have zero granted tools (e.g. ``tools_denied: ["*"]``).
+    """
+    if getattr(config, "prompt_minimal", False):
+        return ""
+
     from robothor.engine.tools.registry import get_registry
 
-    facts = facts_for(config)
     granted = get_registry().get_tool_names(config)
+    if not granted:
+        return ""
+
+    facts = facts_for(config)
     return render(assess(granted, facts), facts)

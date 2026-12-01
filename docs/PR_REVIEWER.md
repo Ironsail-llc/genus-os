@@ -173,9 +173,15 @@ before writing the result.
 
 **Which model wrote it.** Reviews run on `ROBOTHOR_PR_REVIEW_MODEL` (`opus`,
 the CLI alias that tracks the newest Opus) at `ROBOTHOR_PR_REVIEW_EFFORT`
-(`high`). The coding job records the model Claude Code actually ran
-(`system/init`, else the `modelUsage` keys), and the review footer names it
-with the effort and the guidelines' hash, e.g. `Automated review ·
+(`high`). Set `ROBOTHOR_CODING_BACKEND=codex` (or prefix the model with
+`codex/`) to run review jobs on the Codex CLI instead of Claude Code, backed
+by ChatGPT subscription auth in `ROBOTHOR_CODEX_HOME/auth.json` (`OPENAI_API_KEY`
+is stripped so Codex never falls back to API billing). Under Codex, rounds are
+bounded by `ROBOTHOR_PR_REVIEW_ROUND_TIMEOUT` and `max_rounds` (`--max-turns`
+and USD budget caps do not apply), review jobs require sandboxing
+(`ROBOTHOR_CODING_SANDBOX=off` is refused), and network egress stays disabled.
+The coding job records the model that actually ran, and the review footer names
+it with the effort and the guidelines' hash, e.g. `Automated review ·
 claude-opus-5-5 · effort high · guidelines 42a69406da62`.
 
 **What the review job may do.** It runs in its own read-only worktree at the
@@ -295,9 +301,11 @@ never left running.
    | `ROBOTHOR_PR_REVIEW_CHAT_SPACE` | `spaces/…` to watch and announce in — comma-separated for several review channels, each watched the same way, every answer going back to the space the PR was posted in; empty for GitHub only |
    | `ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS` | the `users/…` the gws CLI posts as, so its own messages are never requests |
    | `ROBOTHOR_PR_REVIEW_BOT_LOGIN` | GitHub login whose requested reviews it picks up — requests naming that login directly (`user-review-requested:`); a review requested from a team the login belongs to is ignored |
+   | `ROBOTHOR_PR_REVIEW_PEER_LOGINS` | logins of other automated reviewers paired with this one: they are kept out of the prompt and their replies queue nothing (see [Paired reviewers](#paired-reviewers)) |
    | `ROBOTHOR_PR_REVIEW_REQUIRE_TICKET` / `_TICKET_PREFIXES` | the optional ticket rule; prefixes as `owner/repo:PREFIX` or bare `PREFIX` |
    | `ROBOTHOR_PR_REVIEW_GUIDELINES_PATH` | the team's own review guidelines (see [parity](#parity-with-an-existing-review-bot)) |
-   | `ROBOTHOR_PR_REVIEW_MODEL` | `opus` (default): the CLI alias, which each Claude Code update points at the newest Opus. Never pin a dated model id here; the model actually used is named in every review footer |
+   | `ROBOTHOR_PR_REVIEW_MODEL` | `opus` (default) for Claude Code, or a Codex CLI model id when `ROBOTHOR_CODING_BACKEND=codex` (or `codex/<model>`). The model actually used is named in every review footer |
+   | `ROBOTHOR_CODING_BACKEND` | `claude_code` (default) or `codex` (uses `codex exec` with ChatGPT subscription auth in `ROBOTHOR_CODEX_HOME`) |
    | `ROBOTHOR_PR_REVIEW_WORKERS` | reviews run at once (3) |
    | `ROBOTHOR_PR_REVIEW_MAX_CONCURRENT` | review tasks kept open (6): more than the workers, so the next review is ready the moment one frees |
    | `ROBOTHOR_CODING_MAX_CONCURRENT` | Claude Code jobs per tenant (2 by default): set it to at least the worker count, one more to keep a slot for other coding work (4 for 3 workers) |
@@ -316,10 +324,102 @@ never left running.
    its heartbeat can raise the report's `alerts` (see
    [Monitoring](#monitoring)).
 
-**Cutover from another review bot.** Never run the suite on the same
-repositories as another automated reviewer: both would claim the same links
-and post two reviews per head. Stop the other bot first, or start with a
-disjoint `ROBOTHOR_PR_REVIEW_REPOS` and move repositories over one at a time.
+**Cutover from another review bot.** Do not run the suite beside a reviewer
+it has not been told about: both would claim the same Chat links and read each
+other's findings. Stop the other bot first, start with a disjoint
+`ROBOTHOR_PR_REVIEW_REPOS` and move repositories over one at a time, or pair
+the two on purpose (below).
+
+## Paired reviewers
+
+Two automated reviewers can give independent opinions on the same pull
+requests. Each one runs under its own GitHub account and names the other in
+`ROBOTHOR_PR_REVIEW_PEER_LOGINS` (comma-separated logins). With a peer named:
+
+- **The review is blind.** Nothing the peer wrote (its reviews, inline
+  findings, comments, thread replies) reaches the review prompt, so the second
+  opinion is not an echo of the first.
+- **A peer's reply is not an answer.** Only a person's reply on a finding
+  queues a re-review. Two reviewers answering each other's threads would
+  otherwise re-review without end.
+- **Each keeps its own review and threads.** A review is found again by its
+  author and head commit, and threads are resolved by the review that opened
+  them, so neither touches the other's.
+
+Give only one of the pair a Chat space (`ROBOTHOR_PR_REVIEW_CHAT_SPACE`): a
+link is claimed and announced once. The other picks its pull requests up from
+`ROBOTHOR_PR_REVIEW_WATCH_REPOS` or from a review requested of its login.
+
+### Comparing a pair
+
+With a peer named, `pr_review_status` adds a `paired` section, computed in
+code from GitHub with no model, so the operator can see whether each reviewer
+pulls its weight:
+
+```json
+"paired": {
+  "peers": ["peer-bot"],
+  "heads": [
+    {"pr": "acme/widgets#7", "url": "...", "head_sha": "3f2a9c01b7de",
+     "reviewed_at": "2026-11-17T10:02:00+00:00", "verdict": "APPROVED",
+     "peers": {"peer-bot": {"verdict": "CHANGES_REQUESTED", "agree": false,
+                            "only_ours": 1, "only_peer": 2, "both": 1}}}
+  ],
+  "heads_not_compared": 0,
+  "summary": {"peer-bot": {"heads_compared": 1, "agreement_rate": 0.0,
+                           "only_ours": 1, "only_peer": 2, "both": 1}}
+}
+```
+
+- **Which heads.** Every pull request this reviewer posted a review on in the
+  window, at the head commit of its latest review, newest first, up to 10
+  per report (two GitHub calls each); `heads_not_compared` counts the rest.
+- **Verdict.** The peer's latest review at that same commit: `APPROVED`,
+  `CHANGES_REQUESTED` or `COMMENTED`; `DISMISSED` when its review there was
+  dismissed, for example by a later push (it did post, so no alert, but the
+  head is left out of the agreement rate); `null` when it has posted none
+  yet; `"unknown"` when GitHub could not be read (no alert then). `agree` is
+  `null` unless both verdicts are known.
+- **Findings.** Ours are the findings stored with the review that name a
+  file; the peer's are its inline comments on its reviews at that commit
+  (replies left out). Two match on the same file with lines at most 3 apart;
+  each matches once. A finding about the pull request as a whole, with no
+  file, is not counted on either side.
+- **Summary.** Per peer: heads where it posted a verdict, the share where the
+  verdicts agree, and the finding totals.
+- **Alerts.** One reviewer approves while the other requests changes; or the
+  peer has posted nothing on a head reviewed longer ago than
+  `ROBOTHOR_PR_REVIEW_STALE_AFTER_MINUTES` (180 by default).
+
+### On a hosted deployment
+
+On the Helm chart the steps above still apply, with these differences:
+
+- **Claude Code or Codex CLI** are both baked into the released image.
+  - For **Claude Code**: set `engine.coding.enabled: true` and put
+    `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) and `GITHUB_TOKEN` in
+    the `engine-providers` Secret. The chart selects token auth.
+  - For **Codex CLI**: set `engine.coding.enabled: true`,
+    `ROBOTHOR_CODING_BACKEND=codex`, and `ROBOTHOR_PR_REVIEW_MODEL` (plus
+    `GITHUB_TOKEN` in `engine-providers`). The chart sets
+    `ROBOTHOR_CODEX_HOME` to `<workspace>/coding/.codex` on the persistent
+    workspace volume; sign in once with `genus codex login --device-auth` inside
+    the engine pod so `auth.json` is stored and refreshed on disk without using
+    `OPENAI_API_KEY`.
+- **Paths.** The chart sets `ROBOTHOR_CODING_REPO_ROOTS` to
+  `<workspace>/coding`, `ROBOTHOR_PR_REVIEW_CLONE_ROOT` to
+  `<workspace>/coding/pr-review`, and `ROBOTHOR_CODEX_HOME` to
+  `<workspace>/coding/.codex`, so clones and Codex auth live on the persistent
+  workspace volume. Override repo or clone roots in `engine.env` only together
+  with each other.
+- **Sandbox.** Under the chart's default pod security every review fails at
+  its first shell command. Set `engine.coding.sandbox.relaxPodSecurity: true`
+  (engine container only) on nodes that support user namespaces, and check
+  with `genus doctor --category claude_code` from the engine pod.
+- **Egress** to the Git host and the model provider, on 443.
+
+The chart README's "Claude Code jobs" section
+([deployment](deployment.md#claude-code-jobs-pr-reviewer)) has every value.
 
 ## Parity with an existing review bot
 
@@ -464,7 +564,10 @@ coding jobs in flight:
   to 20 per call): one that is merged or closed is left out and its row
   closed, so it is never checked again; one that could not be checked is
   listed with `verified: false` and raises no alert;
-- **`pr=`** — one pull request's state, links and review history.
+- **`pr=`** — one pull request's state, links and review history;
+- **paired** — only with [paired reviewers](#paired-reviewers) configured:
+  how this reviewer compares with each peer. See
+  [Comparing a pair](#comparing-a-pair).
 
 Main opts into it: the operator can ask "how are reviews going?", "where is
 #123?" or "give me the week's review report" (`since_hours=168`), and main can

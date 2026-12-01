@@ -35,8 +35,9 @@ from robothor.constants import GUARDRAIL_BLOCKED_ERROR_TYPE
 from robothor.engine.run_deadline import wrapup_refusal
 from robothor.engine.sandbox_policy import guardrail_context
 from robothor.engine.sanitize import sanitize_log as _sanitize
+from robothor.engine.tool_throttle import wait_for_room
 from robothor.engine.tool_verdict import ToolVerdict as ToolVerdict  # re-exported
-from robothor.engine.tool_verdict import with_gate
+from robothor.engine.tool_verdict import logs_refusals, with_gate
 from robothor.engine.wrapped_call import inner_call
 
 if TYPE_CHECKING:
@@ -83,6 +84,7 @@ class ToolAdmissionMixin:
         # below and defeat the point of having the contract at all.
         _active_watchdog: Any
 
+    @logs_refusals
     async def _admit_tool_call(self, **kw: Any) -> ToolVerdict:
         """Every gate in order (``_run_gates``); a refusal carries its gate and unlock."""
         verdict = await self._run_gates(**kw)
@@ -246,6 +248,8 @@ class ToolAdmissionMixin:
         guardrail_engine: Any,
     ) -> ToolVerdict | None:
         """The guardrail gate, including human approval. None = allowed."""
+        if late := await wait_for_room(guardrail_engine, agent_config.id, session):
+            return late  # over the per-minute limit, the deadline came before room
         gr = guardrail_engine.check_pre_execution(
             tool_name,
             tool_args,

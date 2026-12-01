@@ -317,7 +317,9 @@ async def acme_execute_action(args, ctx=None):
 - **Kind.** Prefix it with the plugin name (`acme-plugin.note`), and claim by
   that kind, so one plugin never claims another's actions.
 - **Proposer.** `proposed_by=PLUGIN_NAME` is what lets the plugin's own policy
-  decide the draft. Without it, only an operator can.
+  decide the draft. Without it, only an operator can. A plugin's kind is never
+  member-decidable: the member path decides only the platform's own
+  `room.email` (`MEMBER_DECIDABLE_KINDS`), whatever `proposed_by` says.
 - **Policy actor.** `policy:<plugin>:<version>` is accepted only for drafts the
   same plugin proposed; the audit trail records the version.
 - **The Inbox card.** A tenant admin decides your draft from the card, which
@@ -350,6 +352,170 @@ transition writes `operation_audit`.
 
 [Operations ledger](OPERATIONS.md) has the statuses, the event's payload and a
 complete workflow.
+
+## A write tool's target and read-back
+
+When one of your write tools returns an unknown outcome (`outcome_unknown:
+True`: the request reached the other system, the answer did not come back),
+the engine refuses a later write that could repeat it until it is settled
+([Tools](TOOLS.md#writes-whose-outcome-is-unknown)). Two declarations in your
+`genus.tools` payload make that precise and let it clear on its own:
+
+```python
+# acme_tools/__init__.py
+from robothor.engine.runtime import effects
+
+
+async def acme_post_message(args, ctx=None):
+    record = effects.active_effect.get()       # this write's effect, while it is sent
+    client_id = str(record["id"]) if record else None
+    # Hand the effect id to the provider as the idempotency / client message key,
+    # so the read-back below can find exactly this message.
+    return await post(args["thread_id"], args["text"], client_message_id=client_id)
+
+
+def verify_acme_post_message(record):
+    """Called with the effect record: its ``id`` and its recorded ``target``."""
+    thread = record["target"]["thread_id"]
+    try:
+        found = find_by_client_id(thread, str(record["id"]))
+    except ProviderUnavailable:
+        return effects.Verification("unknown")         # cannot tell: stays fenced
+    if found:
+        return effects.Verification(
+            "applied", True, f"acme:message:{found['id']}", {"id": found["id"]}
+        )
+    if thread_history_is_complete(thread):              # absence that is definitive
+        return effects.Verification("not_applied", True, f"acme:thread:{thread}")
+    return effects.Verification("unknown")
+
+
+PLUGIN = {
+    "genus_contract_version": "1.0",
+    "handlers": {"acme_post_message": acme_post_message},
+    "effects": {
+        "acme_post_message": {
+            "target": ["thread_id"],               # what the write acts on
+            "verify": verify_acme_post_message,    # optional read-back
+        },
+    },
+}
+```
+
+- **`target`**: the argument names that say what the write acts on. A lost
+  message to `thread-1` then holds back another message to `thread-1`, however
+  it is worded and whatever else changes, and nothing else. Without it every
+  later call of the tool waits until the lost one is settled. The values are
+  kept exactly as sent (credential-shaped values are redacted), so your
+  verifier can look them up; still key the read-back on `record["id"]` where
+  the provider lets you.
+- **`fence`**: `"target"` (the default), or `"tool"` to keep every later call
+  waiting even though you declared a target (for the verifier's sake).
+- A plugin cannot declare any of this for a built-in tool; such an entry is
+  ignored.
+- **`verify`**: a synchronous function, run off the event loop, returning an
+  `effects.Verification`. `applied` and `not_applied` must be *settled*
+  (`True`) and carry a provider reference; `applied` also carries the result
+  the tool would have returned. Answer `unknown` whenever you cannot be sure:
+  an absence that may still change (an eventually consistent search, a request
+  still in flight) is not `not_applied`. The engine calls it right after an
+  uncertain call and on its periodic sweep; a verifier that raises leaves the
+  write uncertain. A tool with a verifier is never released by time alone,
+  but `genus effects resolve` still works.
+
+As with `read_only`, a plugin declares this only for tools it provides; a
+declaration naming another tool, or a malformed one, refuses the plugin.
+
+## A tool a parent tenant may run here
+
+In a tenant hierarchy, a parent tenant's agent can run some of a child
+tenant's plugin tools in that child (a remote tool). Nothing is remote unless
+the plugin that provides the tool says so, in its `genus.tools` payload beside
+`read_only` and `effects`:
+
+```python
+# acme_tools/__init__.py
+PLUGIN = {
+    "genus_contract_version": "1.0",
+    "handlers": {"acme_lookup": acme_lookup, "acme_update": acme_update},
+    "read_only": ["acme_lookup"],
+    "remote": {
+        "acme_lookup": {
+            "access": "read",
+            "notes": "Find one record by its reference; use it before acme_update.",
+        },
+        "acme_update": {"access": "write", "attestations": ["baa"]},
+    },
+}
+```
+
+- **`access`** (required): `read` or `write`. A `read` must be a tool this
+  plugin also lists in `read_only`.
+- **`attestations`** (optional, default none): tokens matching
+  `^[a-z][a-z0-9_]{0,31}$`. The parent's deployment must attest every one
+  (`GENUS_ORG_REMOTE_ATTESTATIONS` on the bridge) before the call runs; the
+  refusal names the first missing token.
+- **`notes`** (optional, at most 600 characters): when to use the tool. The
+  parent's agent reads it with the tool's schema.
+
+The rules are `read_only`'s: a plugin offers only tools it provides. A
+foreign tool, an unknown key, a bad `access`, a `read` outside `read_only`, a
+malformed token, notes over the limit, or any value of the wrong type refuse
+the whole plugin (never the other plugins), and the reason names the tool.
+
+The manifest must mirror the declaration (a dict, never a list), because the
+pre-install scan reads only the manifest:
+
+```yaml
+# acme_tools/genus-plugin.yaml
+handlers: [acme_lookup, acme_update]
+remote_tools:
+  read: [acme_lookup]
+  write: [acme_update]
+```
+
+The loader refuses a payload that declares `remote` without this mirror, and a
+payload whose read and write sets differ from it. The scan reports it
+(`remote_tools` in the scan result) and blocks a malformed one: a key other
+than `read` and `write`, a tool named for both, or a tool the manifest does not
+declare as its own.
+
+What the child tenant's engine checks before the tool runs, in order: that
+the tool is declared and for that access, who is asking (an owner or admin of the parent, and an owner
+for a write; or, with no person, the parent's child-data grant and the
+`parent_agent` role, reads only), the attestations, and the arguments against
+the tool's own schema. A write needs a request id and runs at most once for
+it; a second call with that id but another tool or other arguments is
+refused. A write whose result is over 256 kB is still reported as done, with
+the result withheld, so keep a write's result small.
+
+How a write tool reports a failure decides what the parent is told:
+
+- **It may have acted** (the request was sent and the answer lost, a timeout
+  after sending): return the error with `"outcome_unknown": true`. The parent
+  is told the system may or may not have changed, the request id is never run
+  again, and the parent's identical call is fenced until reconciled. The engine
+  sets this itself when the tool raises (`tool_crashed`), when an `httpx`
+  transport error escapes a write tool, and when the call runs out of time.
+- **It did not act** because a control stopped it (your kill switch, a
+  precondition): return `robothor.engine.refusal.refusal(...)` (`refused:
+  true`). The request id is released, so a retry runs once the control clears.
+- **It completed and the system said no** (`{"error": "slot already taken"}`):
+  return a plain error. That is a finished call: stored, replayed for the same
+  request id, never fenced.
+
+A declared name that an external MCP adapter in the child also provides is
+not offered remotely (unknown to the parent), since dispatch would route it to
+the adapter. The call then goes through the normal dispatch in the child tenant, so
+the role's permission rows, kill switches and your own audit apply as they do
+for any call. `parent_agent` is denied everything until the child grants it a
+tool ([Service roles](runbooks/SERVICE_ROLES.md#roles-available)). Your tool
+receives a `ctx` whose `tenant_id` is the child, whose `user_id` is the person
+(empty for `parent_agent`), and whose `agent_id` is `remote:<parent>:<agent>`.
+
+The engine routes are in [System architecture](SYSTEM_ARCHITECTURE.md); each
+call is audited in the child as `agent.remote_tool_call`, with a digest of the
+arguments and never the arguments or the result.
 
 ## An operator command
 
@@ -749,6 +915,29 @@ remove:                 # optional: without a detach, remove takes back what ins
 
 A patch that uses `append:` or `detach:` belongs to a plugin that declares
 contract `2.0` (see [The rules, and why](#the-rules-and-why)).
+
+#### Keeping a plugin's everyday tools loaded
+
+An agent allowed more than `ROBOTHOR_DEFERRED_TOOLS_THRESHOLD` tools (40) — any
+agent with no `tools_allowed` — is shown only its core schemas plus
+`tool_search`, `tool_describe` and `tool_call`
+([Tools](TOOLS.md)). Every other tool, a plugin's included, stays
+reachable but costs a search round-trip the first time a run uses it. To keep a
+few general-purpose tools loaded for an agent you patch, append them to its
+`tools_eager` list:
+
+```yaml
+# example_agent/patches/main.patch.yaml
+install:
+  append:
+    tools_eager: [example_catalog_search, example_order_lookup]
+```
+
+`tools_eager` is not an allowlist: `append:` creates it when it is absent, the
+agent keeps every tool it had, and removing the plugin detaches the items again.
+It never widens reach: a name the agent may not use (denied, opt-in and not
+opted in) is ignored. Keep the list short; each pinned schema is sent on every
+call.
 
 Two drop-in locations make the rest composable without a shared file:
 

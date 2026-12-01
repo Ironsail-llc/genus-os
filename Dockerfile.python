@@ -101,6 +101,42 @@ RUN set -eu; \
     rm -f /tmp/claude; \
     /opt/claude/bin/claude --version
 
+# ─── codex-cli — Codex CLI behind Codex-backed coding/review jobs (opt-in) ───
+# The native static musl Codex release package (CLI + code-mode host + bwrap
+# resources, minus voice libraries), pinned like gws and claude-cli: a version
+# and a sha256 per architecture, checked here. OPT-IN: with CODEX_CLI_VERSION
+# empty (the default) nothing is downloaded and /opt/codex/bin stays empty.
+FROM base AS codex-cli
+
+ARG CODEX_CLI_VERSION=
+ARG CODEX_CLI_SHA256_AMD64=
+ARG CODEX_CLI_SHA256_ARM64=
+ARG CODEX_CLI_DIST=https://github.com/openai/codex/releases/download
+ARG TARGETARCH
+
+RUN set -eu; \
+    mkdir -p /opt/codex/bin; \
+    if [ -z "$CODEX_CLI_VERSION" ]; then \
+        echo "codex-cli: CODEX_CLI_VERSION unset; the image carries no Codex CLI"; \
+        exit 0; \
+    fi; \
+    case "$TARGETARCH" in \
+        amd64) arch=x86_64;  sum="$CODEX_CLI_SHA256_AMD64" ;; \
+        arm64) arch=aarch64; sum="$CODEX_CLI_SHA256_ARM64" ;; \
+        *) echo "codex-cli: unsupported arch $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    if [ -z "$sum" ]; then echo "codex-cli: no sha256 pinned for $TARGETARCH" >&2; exit 1; fi; \
+    tarball="codex-package-${arch}-unknown-linux-musl.tar.gz"; \
+    curl -fsSL -o "/tmp/$tarball" \
+        "$CODEX_CLI_DIST/rust-v${CODEX_CLI_VERSION}/$tarball"; \
+    echo "$sum  /tmp/$tarball" | sha256sum -c -; \
+    tar -xzf "/tmp/$tarball" -C /opt/codex; \
+    rm -rf "/tmp/$tarball" /opt/codex/codex-resources/voice; \
+    chmod -R a+rX /opt/codex; \
+    chmod 0755 /opt/codex/bin/codex /opt/codex/bin/codex-code-mode-host; \
+    test -x /opt/codex/bin/codex-code-mode-host; \
+    /opt/codex/bin/codex --version
+
 # ─── build-deps — compile toolchain + resolved venv ──────────────────────────
 FROM base AS build-deps
 
@@ -148,9 +184,13 @@ COPY robothor /app/robothor
 COPY crm /app/crm
 COPY infra/migrations /app/infra/migrations
 COPY templates /app/templates
+# The platform's bundled skills: read from /app/agents/skills, and packed into
+# the wheel as robothor/bundled_skills by hatch_build.py.
+COPY agents/skills /app/agents/skills
 COPY conftest.py hatch_build.py /app/
 COPY --from=gws /usr/local/bin/gws /usr/local/bin/gws
 COPY --from=claude-cli /opt/claude /opt/claude
+COPY --from=codex-cli /opt/codex /opt/codex
 
 RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client \
     && rm -rf /var/lib/apt/lists/*
@@ -159,7 +199,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --no-deps -e .
 
 ENV ROBOTHOR_DEV=1 \
-    PATH="/opt/claude/bin:$PATH"
+    PATH="/opt/claude/bin:/opt/codex/bin:$PATH"
 
 # Each compose service overrides this with its own `command:`.
 CMD ["python", "-m", "robothor.engine.daemon"]
@@ -171,6 +211,9 @@ COPY robothor /app/robothor
 COPY crm /app/crm
 COPY infra/migrations /app/infra/migrations
 COPY templates /app/templates
+# The platform's bundled skills: read from /app/agents/skills, and packed into
+# the wheel as robothor/bundled_skills by hatch_build.py.
+COPY agents/skills /app/agents/skills
 COPY conftest.py hatch_build.py /app/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -181,7 +224,11 @@ FROM base AS production
 
 # git for coding jobs (clone, worktrees, push); the clone a job branches from
 # lives on a writable volume (ROBOTHOR_CODING_WORKSPACE), never under /app.
-RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client \
+# bubblewrap and socat are Claude Code's Bash sandbox: bwrap builds the
+# namespaces each shell command runs in, socat carries its network proxy.
+# robothor.engine.coding.sandbox.sandbox_problems() checks both.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git openssh-client bubblewrap socat \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -r app && useradd -r -g app -u 1000 -d /app -s /usr/sbin/nologin app
@@ -190,8 +237,9 @@ COPY --from=prod-builder --chown=app:app /opt/venv /opt/venv
 COPY --from=prod-builder --chown=app:app /app /app
 COPY --from=gws /usr/local/bin/gws /usr/local/bin/gws
 COPY --from=claude-cli /opt/claude /opt/claude
+COPY --from=codex-cli /opt/codex /opt/codex
 
-ENV PATH="/opt/claude/bin:$PATH"
+ENV PATH="/opt/claude/bin:/opt/codex/bin:$PATH"
 
 USER app
 

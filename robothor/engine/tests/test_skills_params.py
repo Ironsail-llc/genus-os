@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -162,7 +163,8 @@ class TestBuildCatalog:
                 ),
             ),
         }
-        catalog = build_skill_catalog(skills)
+        with patch.dict("os.environ", {"ROBOTHOR_RIP_3_ENABLED": "0"}):
+            catalog = build_skill_catalog(skills)
         assert "**batch**" in catalog
         assert "(glob, instruction, concurrency=3)" in catalog
         assert "Run in batch" in catalog
@@ -177,7 +179,8 @@ class TestBuildCatalog:
                 path="",
             ),
         }
-        catalog = build_skill_catalog(skills)
+        with patch.dict("os.environ", {"ROBOTHOR_RIP_3_ENABLED": "0"}):
+            catalog = build_skill_catalog(skills)
         assert "**simple**" in catalog
         assert "(" not in catalog.split("**simple**")[1].split(":")[0]
         assert "A simple skill" in catalog

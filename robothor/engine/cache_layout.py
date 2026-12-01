@@ -37,6 +37,33 @@ _TIME_MARKER = f"{_SEPARATOR}Current time:"
 _EPHEMERAL = {"type": "ephemeral"}
 
 
+def anthropic_cache_control(ttl: str | None = None) -> dict[str, Any]:
+    """Build an Anthropic ``cache_control`` marker, honoring optional ``1h`` TTL."""
+    chosen = (ttl or "").strip().lower()
+    if not chosen:
+        try:
+            from robothor.settings import get_settings
+
+            chosen = (get_settings().providers.anthropic_cache_ttl or "").strip().lower()
+        except Exception:  # noqa: BLE001 - fall back to default ephemeral marker
+            chosen = ""
+    if chosen == "1h":
+        return {"type": "ephemeral", "ttl": "1h"}
+    return dict(_EPHEMERAL)
+
+
+def _has_compaction_marker(messages: list[dict[str, Any]]) -> bool:
+    """Return True if any non-initial message indicates session compaction occurred."""
+    from robothor.engine.compaction import RETAINED_CONTEXT_MARKER, SUMMARY_MARKER
+
+    markers = (RETAINED_CONTEXT_MARKER, SUMMARY_MARKER)
+    for msg in messages[1:]:
+        content = msg.get("content")
+        if isinstance(content, str) and any(m in content for m in markers):
+            return True
+    return False
+
+
 def prepare(model: str, messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
     """(messages to send, whether the system message gets a breakpoint)."""
     from robothor.engine.model_registry import supports_cache_control
@@ -56,12 +83,15 @@ def _take_time_line(content: str) -> tuple[str, str]:
     return content[:start] + content[end:], content[line_start:end]
 
 
-def _take_task_record(content: str) -> tuple[str, str]:
+def _take_task_record(content: str, *, include_recent_context: bool = True) -> tuple[str, str]:
     """(content without the per-run task-context record, the record or "").
 
     ``task_context.install_context`` keeps the record (run id, request,
-    objective, steering) in the session's system message so it survives
-    compaction and its readers find it there. Only the copy on the wire moves.
+    steering, and recent_context) in the session's system message so it
+    survives compaction and its readers find it there. Only the copy on the
+    wire moves — and when no compaction has occurred, ``recent_context`` is
+    omitted from the wire copy because those turns are already in the message
+    list.
     """
     from robothor.engine.task_context import MARKER
 
@@ -72,10 +102,16 @@ def _take_task_record(content: str) -> tuple[str, str]:
     if instruction_end < 0:
         return content, ""
     try:
-        _, end = json.JSONDecoder().raw_decode(content, instruction_end + 1)
+        record, end = json.JSONDecoder().raw_decode(content, instruction_end + 1)
     except ValueError:
         return content, ""
-    return content[:start] + content[end:], content[start:end].strip()
+    if not include_recent_context and isinstance(record, dict) and "recent_context" in record:
+        trimmed = {k: v for k, v in record.items() if k != "recent_context"}
+        header = content[start : instruction_end + 1]
+        wire_record = (header + json.dumps(trimmed, ensure_ascii=False)).strip()
+    else:
+        wire_record = content[start:end].strip()
+    return content[:start] + content[end:], wire_record
 
 
 def move_time_to_engine_turn(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -101,7 +137,9 @@ def move_time_to_engine_turn(messages: list[dict[str, Any]]) -> list[dict[str, A
     if last_user is None:
         return messages
     content, time_line = _take_time_line(content)
-    content, record = _take_task_record(content)
+    content, record = _take_task_record(
+        content, include_recent_context=_has_compaction_marker(messages)
+    )
     per_run = "\n\n".join(part for part in (time_line, record) if part)
     if not per_run:
         return messages
@@ -122,20 +160,21 @@ def sends_cache_markers(model: str, supports_cache_control: bool) -> bool:
 
 
 def has_explicit_breakpoints(model: str) -> bool:
-    """Anthropic direct: tool and conversation breakpoints, not only the system one.
+    """Anthropic-compatible explicit breakpoints (Anthropic direct, Bedrock, Vertex Claude).
 
     Only a route that already gets the system breakpoint (the catalog's
     ``supports_cache_control``) gets these; the caller checks both.
     """
-    return model.startswith("anthropic/")
+    return model.startswith(("anthropic/", "bedrock/anthropic.", "vertex_ai/claude"))
 
 
 def add_anthropic_breakpoints(
     messages: list[dict[str, Any]], tools: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Mark the last tool and the last user/tool message before the final two turns."""
+    marker = anthropic_cache_control()
     if tools:
-        tools = [*tools[:-1], {**tools[-1], "cache_control": _EPHEMERAL}]
+        tools = [*tools[:-1], {**tools[-1], "cache_control": dict(marker)}]
     for i in range(len(messages) - 3, 0, -1):
         msg = messages[i]
         if msg.get("role") not in {"user", "tool"} or not msg.get("content"):
@@ -145,9 +184,9 @@ def add_anthropic_breakpoints(
             last = content[-1]
             if not isinstance(last, dict) or last.get("type") != "text":
                 continue
-            marked = {**msg, "content": [*content[:-1], {**last, "cache_control": _EPHEMERAL}]}
+            marked = {**msg, "content": [*content[:-1], {**last, "cache_control": dict(marker)}]}
         else:
-            marked = {**msg, "cache_control": _EPHEMERAL}
+            marked = {**msg, "cache_control": dict(marker)}
         messages = [*messages[:i], marked, *messages[i + 1 :]]
         break
     return messages, tools
