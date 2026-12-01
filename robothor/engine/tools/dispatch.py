@@ -729,6 +729,11 @@ async def _runtime_denial(
     return None
 
 
+#: Native writes whose handler re-checks the admission fingerprint
+#: (``task_recovery.task_options`` / ``note_recovery.note_options``).
+_FINGERPRINT_CHECKED_WRITES = frozenset({"create_task", "create_note"})
+
+
 async def _execute_tool(
     name: str,
     args: dict[str, Any],
@@ -773,14 +778,20 @@ async def _execute_tool(
         capability_tier=capability_tier or current_run_tier(),
         trace_id=trace_id,
     )
-    # ── CRM id arguments in their final form, before anything fingerprints them ──
-    # The CRM handler's id guard strips and clears blank optional ids in place.
-    # Doing it here first keeps the effect fingerprint taken at admission equal
-    # to the one the handler's readback identity check recomputes.
-    from robothor.crm.tool_ids import CRM_TOOLS, normalize_id_arguments
+    # ── Native task/note ids in their final form, before admission fingerprints them ──
+    # The CRM handler's id guard strips and clears blank optional ids in place,
+    # and these two handlers recompute the admission fingerprint to prove the
+    # write is the authorised one. Normalising here first keeps the two equal.
+    # Only these writes, and only when the native handler owns the call: every
+    # other write keeps the caller's fingerprint (so a retry still finds an
+    # effect recorded before this ran), and an adapter-owned tool receives the
+    # arguments exactly as sent, matching its own schema.
+    if name in _FINGERPRINT_CHECKED_WRITES:
+        from robothor.crm.tool_ids import normalize_id_arguments
+        from robothor.engine.tools import get_registry
 
-    if name in CRM_TOOLS:
-        normalize_id_arguments(name, args)
+        if not get_registry().get_adapter_route(name):
+            normalize_id_arguments(name, args)
 
     # ── A `tenant` argument: may this call act in that tenant? ──
     # Decided against the run's OWN context, before anything is reserved or
