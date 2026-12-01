@@ -1414,9 +1414,10 @@ other wrapper, an option it does not list stops the walk there, and so do the
 modes that do not run their operand as a command (`sudo -e`, `command -v`).
 A wrapper run from a relative path (`./env`), or one that writes a file
 itself (`time -o FILE`), leaves the wrapped command's operands checked even
-when that command is a metadata verb or a reader. A `tar` that moves with
-`-C` is also checked where it started, where the members before `-C` are
-read. `env -S`/`--split-string` is refused: it spells the command inside one
+when that command is a metadata verb or a reader; so does a wrapper path with
+`..` in it. A segment a wrapper moves is also checked where it starts, and a
+`tar` with `-C` in every directory it passes through, since each `-C` applies
+only to the members after it. `env -S`/`--split-string` is refused: it spells the command inside one
 string, which the guard does not read.
 After a `cd` to a directory the text does not spell, a printing command's
 relative glob that could match a secret's name (`*.key`, `id_*`, `*`) is
