@@ -913,7 +913,8 @@ remove:                 # optional: without a detach, remove takes back what ins
   agent alone is re-rendered straight after, so it settles on that one order;
   the shipping plugin's other files wait for its own sync, and nothing is
   re-rendered while its manifest cannot be read or its installed release has
-  not been synced. On an agent no plugin ships, items are added at
+  not been synced (a `genus plugin sync` that applies the shipping plugin
+  later in the same run leaves the re-render to it). On an agent no plugin ships, items are added at
   the end in the order the plugins were installed. Only plugins that are
   installed and not disabled are applied this way; a disabled or removed plugin's patch is not
   carried over a re-render, and `genus plugin enable` plus a sync puts it back.
@@ -925,8 +926,16 @@ remove:                 # optional: without a detach, remove takes back what ins
   waiting patch the agent refuses (an `append:` to an allowlist it does not
   have) fails `genus plugin sync --strict` whichever plugin a sync reaches first.
 * **An upgrade that drops a patch file** retires that file's patch, matched by
-  agent and file name; what the release still claims on the agent through
-  another patch (a list item it appends, a key it sets) is left in place.
+  agent and file name (a ledger from before file names were recorded matches
+  by the recorded patch, then by order). The retirement never takes,
+  replaces or re-adds anything the release still claims on that agent
+  through another patch — a key or nested field it sets, a list item it
+  appends or detaches, a key it deletes. A removal that would delete a whole
+  key the release still uses is narrowed to the retired patch's own fields
+  under it, and one that would replace a list the release still appends to
+  detaches only the items the retired patch added. What cannot be undone
+  without touching a claim stays in place, so the agent never loses an
+  allowlist or gains a tool.
 * **Checking.** `genus plugin sync --check` writes nothing and exits `1`,
   naming the agent and the plugin, when an installed, enabled plugin's patch is
   not in effect, or its list items on a plugin-shipped agent are not in the
