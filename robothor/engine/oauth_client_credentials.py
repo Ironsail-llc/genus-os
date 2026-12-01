@@ -10,8 +10,10 @@ that client: a generic, provider-neutral version of
 
 The cache follows the Microsoft source:
 
-* cached until :data:`REFRESH_SKEW_SECONDS` before ``expires_in``, on a
-  **monotonic** clock, so a stepped wall clock cannot keep a dead token alive;
+* cached until :data:`REFRESH_SKEW_SECONDS` before ``expires_in`` (half the
+  lifetime for a token living two minutes or less; :data:`DEFAULT_LIFETIME_SECONDS`
+  when the server sends no ``expires_in``), on a **monotonic** clock, so a
+  stepped wall clock cannot keep a dead token alive;
 * one mint at a time under an :class:`asyncio.Lock`, re-checked inside the
   lock, so a burst of calls makes one token request;
 * errors carry the OAuth ``error`` code and the HTTP status and nothing else --
@@ -37,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "AUTH_TYPE",
+    "DEFAULT_LIFETIME_SECONDS",
     "REFRESH_SKEW_SECONDS",
     "OAuthClientCredentials",
     "OAuthClientCredentialsTokenSource",
@@ -48,6 +51,11 @@ AUTH_TYPE = "oauth_client_credentials"
 
 #: How long before expiry a cached token is considered spent.
 REFRESH_SKEW_SECONDS = 60.0
+
+#: Lifetime assumed for a token whose response has no ``expires_in`` (RFC 6749
+#: only recommends the field). A server that revokes it sooner answers 401,
+#: and the session re-mints once.
+DEFAULT_LIFETIME_SECONDS = 300.0
 
 #: Every token request is bounded.
 TIMEOUT_SECONDS = 10.0
@@ -135,15 +143,27 @@ class OAuthClientCredentialsTokenSource:
         token = str(payload.get("access_token") or "") if isinstance(payload, dict) else ""
         if not token:
             raise OAuthTokenError("the token endpoint answered 200 with no access_token")
-        try:
-            expires_in = float(payload.get("expires_in") or 0)
-        except (TypeError, ValueError):
-            expires_in = 0.0
         self._token = token
-        # A token with no usable lifetime is cached for nothing, never forever.
-        self._expires_at = self._clock() + max(0.0, expires_in - REFRESH_SKEW_SECONDS)
+        self._expires_at = self._clock() + _cache_seconds(payload.get("expires_in"))
         logger.info("oauth client_credentials: token minted for client %s", creds.client_id)
         return token
+
+
+def _cache_seconds(raw: Any) -> float:
+    """How long a freshly minted token is reused.
+
+    A missing or unreadable ``expires_in`` assumes :data:`DEFAULT_LIFETIME_SECONDS`.
+    The skew is :data:`REFRESH_SKEW_SECONDS`, or half the lifetime for a token
+    that lives no longer than twice the skew. An explicit lifetime of zero or less
+    is never cached.
+    """
+    try:
+        lifetime = DEFAULT_LIFETIME_SECONDS if raw is None else float(raw)
+    except (TypeError, ValueError):
+        lifetime = DEFAULT_LIFETIME_SECONDS
+    if not lifetime > 0:  # already spent, or NaN
+        return 0.0
+    return lifetime - min(REFRESH_SKEW_SECONDS, lifetime / 2)
 
 
 def _describe(payload: Any, status: int) -> str:

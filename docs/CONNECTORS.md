@@ -241,12 +241,14 @@ How it behaves:
   in `headers:`. Keep the client id and secret in SOPS, never in the YAML.
 - **Before every request** the engine sends `Authorization: Bearer <token>`.
   The token is minted with `grant_type=client_credentials` (secret in the form
-  body) and cached until 60 seconds before its `expires_in`; a burst of calls
-  makes one token request. It overrides any static `Authorization` in
-  `headers:`, and every other static header is still sent.
+  body) and cached until 60 seconds before its `expires_in` (half its lifetime
+  for a token that lives two minutes or less, and five minutes when the server
+  sends no `expires_in`); a burst of calls makes one token request. It replaces
+  any static `Authorization` in `headers:`, whatever its case, and every other
+  static header is still sent.
 - **A 401 from the MCP server** drops the cached token, mints a new one and
   retries the request **once**. A second 401 is reported to the agent as an
-  error, as is a refusal from the token endpoint (only the OAuth `error` code
+  error without the server's response body (a server may echo the token), as is a refusal from the token endpoint (only the OAuth `error` code
   and the HTTP status are carried, never `error_description`, which some
   servers use to echo the rejected credential).
 - **Neither the secret nor a token is ever logged.** The engine log names the

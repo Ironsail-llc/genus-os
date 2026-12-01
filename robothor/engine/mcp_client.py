@@ -329,6 +329,13 @@ class McpHttpSession:
                 )
                 self._token_source.forget()
                 r = await self._post(headers, message)
+                if r.status_code == 401:
+                    # The body is not passed on: a server may echo the bearer.
+                    self._token_source.forget()
+                    return {
+                        "error": f"MCP server '{self.config.name}' refused the minted "
+                        "token (HTTP 401)"
+                    }
         except OAuthTokenError as exc:
             logger.warning("MCP server '%s': %s", self.config.name, exc)
             return {"error": f"MCP server '{self.config.name}' authentication failed: {exc}"}
@@ -348,12 +355,19 @@ class McpHttpSession:
     async def _post(self, headers: dict[str, str], message: dict[str, Any]) -> httpx.Response:
         request_headers = dict(headers)
         if self._token_source is not None:
+            # Drop a static Authorization of any case, so the minted bearer is
+            # the only one sent.
+            for key in [k for k in request_headers if k.lower() == "authorization"]:
+                del request_headers[key]
             request_headers["Authorization"] = f"Bearer {await self._token_source.token()}"
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
                 timeout=float(self.config.timeout_seconds), transport=self._transport
             )
-        return await self._client.post(self.config.url, headers=request_headers, json=message)
+        response: httpx.Response = await self._client.post(
+            self.config.url, headers=request_headers, json=message
+        )
+        return response
 
     async def start(self) -> None:
         """No-op for HTTP — connection is stateless per-request."""

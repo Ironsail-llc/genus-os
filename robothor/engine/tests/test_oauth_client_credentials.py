@@ -165,7 +165,6 @@ class TestCache:
         await source.token()
         assert len(seen) == 2
 
-
     async def test_missing_expires_in_is_cached_for_a_default_lifetime(self):
         # RFC 6749 only recommends expires_in. Without it a token must not be
         # re-minted on every request, which trips token-endpoint rate limits.
