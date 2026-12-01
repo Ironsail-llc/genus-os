@@ -88,7 +88,7 @@ Answer these BEFORE writing code or tests:
 | Tenant-scoped data?                                        | Take `tenant_id`; default from `DEFAULT_TENANT`. Never a literal.                                          |
 | Needs the operator?                                        | Rule 12: `get_owner_person()`, never a name search.                                                        |
 | Calls an LLM or external service?                          | Define the fallback; don't swallow errors. Mock LLMs in unit tests; test by properties, not exact output.  |
-| Risky behaviour change?                                    | An off/observe/enforce flag in `infra/flags.yaml` + a runbook (`docs/runbooks/GUARDRAIL_FLIPS.md`).        |
+| Risky behaviour change?                                    | Ship it on as the only code path. Prove the safety as behaviour with tests (approval tiers, allowlists, RBAC, redaction, caps that report). Never a feature flag, kill switch or observe/enforce rung for new behaviour; rollback is `git revert`. |
 | New setting or CLI verb/flag?                              | Regenerate `docs/reference/configuration.md` / `docs/reference/cli.md` (`.claude/rules/commands.md`).      |
 | Dashboard (`app/`) change a user would see?                | Vitest for logic; Playwright for the user flow.                                                            |
 | An operator, admin or agent author would notice it?        | A release-note fragment in `changelog.d/` (`changelog.d/README.md`).                                       |
@@ -201,3 +201,9 @@ WHERE TO PUT NEW CONTENT:
 
 NEVER ADD: status info, ticket ids, deployment detail, bot account names, verbose code examples, duplicate instructions
 -->
+
+## GitHub Actions runners
+
+- Never use `ubuntu-latest`; the `runner-labels` check fails on it (RD-2286).
+- New workflows: `runs-on: ubuntu-26.04`.
+- Changing an existing workflow: move all its jobs from `ubuntu-24.04` to `ubuntu-26.04` in the same PR and get CI green. Deploy/release workflows move only after the repo's CI is green on 26.04.

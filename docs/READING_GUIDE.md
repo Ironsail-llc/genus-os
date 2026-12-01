@@ -29,6 +29,7 @@ present; do not treat an instance path as a shipped security control.
 | Writing the release note for a change you are shipping | `changelog.d/README.md` + `docs/DOC_MAINTENANCE.md` |
 | Deploying (compose upgrade, systemd units, Helm) | `docs/deployment.md` |
 | Diagnosing an instance | `genus doctor`; `docs/deployment.md` (Diagnostics) |
+| Why a turn is slow, measuring it, the performance tunables | `docs/PERFORMANCE.md` |
 | What a setting does | `docs/configuration.md` (the tour) + `docs/reference/configuration.md` (generated, every setting) |
 | What a command does | `docs/reference/cli.md` (generated from the parser) |
 | Runbooks for the first instance only | `docs/instance/README.md` |
@@ -66,6 +67,8 @@ present; do not treat an instance path as a shipped security control.
 | Kubernetes deployment boundary | `helm/genus-os/README.md` + environment values |
 | Database upgrades | `robothor/migrations/manifest.txt` + `robothor/db/migrate.py` + upgrade-safety integration test |
 | Backup / restore | `docs/runbooks/SNAPSHOT_RESTORE.md` + `genus snapshot --help` |
+| Shared workspaces (rooms): kinds, access, schedules, editions | `docs/WORKSPACES.md` + `robothor/rooms/` package |
+| Parent and child tenants, SSO domains, moving accounts | `docs/runbooks/TENANT_HIERARCHY.md` + `genus tenant --help` |
 | Entity authority / treasury | `docs/ENTITY_KERNEL_TREASURY.md` |
 | Customer or Genus payment data | `docs/compliance/PAYMENT_DATA.md` |
 | Managing agents | `docs/AGENT_BUILDER.md` |

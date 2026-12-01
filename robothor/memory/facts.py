@@ -65,6 +65,39 @@ FACT_EXTRACTION_SCHEMA = {
                 "enum": VALID_CATEGORIES,
             },
             "entities": {"type": "array", "items": {"type": "string"}},
+            "entity_details": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "type": {
+                            "type": "string",
+                            "enum": [
+                                "person",
+                                "project",
+                                "organization",
+                                "technology",
+                                "location",
+                                "event",
+                            ],
+                        },
+                    },
+                    "required": ["name", "type"],
+                },
+            },
+            "relations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string"},
+                        "target": {"type": "string"},
+                        "relation_type": {"type": "string"},
+                    },
+                    "required": ["source", "target", "relation_type"],
+                },
+            },
             "confidence": {"type": "number"},
         },
         "required": ["fact_text", "category", "entities", "confidence"],
@@ -82,6 +115,7 @@ Rules:
 - Each fact MUST be specific to this content — NOT generic knowledge anyone would know
 - Include temporal context when present (dates, "yesterday", "next week", etc.)
 - Categorize each fact: decision (someone decided X), preference (someone prefers X), event (X happened), resolution (someone resolved/closed/confirmed an open item, alert, or question), contact (relationship info), project (work/technical), personal (personal life), technical (system/code)
+- Include `entity_details` (`[{{"name": "...", "type": "person|project|organization|technology|location|event"}}]`) and `relations` (`[{{"source": "...", "target": "...", "relation_type": "..."}}]`) for entities mentioned in each fact when clear from the content
 
 Skip:
 - Greetings, filler, partial sentences
@@ -108,27 +142,12 @@ def parse_extraction_response(raw: str) -> list[dict[str, Any]]:
     if not raw or not raw.strip():
         return []
 
-    text = raw.strip()
-
-    # Strip markdown code fences
-    text = re.sub(r"^```(?:json)?\s*\n?", "", text)
-    text = re.sub(r"\n?```\s*$", "", text)
-    text = text.strip()
-
-    if not text:
-        return []
+    from robothor.engine.json_utils import parse_llm_json
 
     try:
-        parsed = json.loads(text)
+        parsed = parse_llm_json(raw)
     except json.JSONDecodeError:
-        match = re.search(r"\[.*\]", text, re.DOTALL)
-        if match:
-            try:
-                parsed = json.loads(match.group())
-            except json.JSONDecodeError:
-                return []
-        else:
-            return []
+        return []
 
     if isinstance(parsed, dict):
         parsed = [parsed]
@@ -161,14 +180,43 @@ def parse_extraction_response(raw: str) -> list[dict[str, Any]]:
             entities = []
         entities = [str(e) for e in entities if e]
 
-        valid_facts.append(
-            {
-                "fact_text": fact_text.strip(),
-                "category": category,
-                "entities": entities,
-                "confidence": confidence,
-            }
+        raw_details = item.get("entity_details")
+        entity_details: list[dict[str, str]] = (
+            [
+                {
+                    "name": str(det["name"]).strip(),
+                    "type": str(det.get("type") or "person").strip().lower(),
+                }
+                for det in raw_details
+                if isinstance(det, dict) and det.get("name")
+            ]
+            if isinstance(raw_details, list)
+            else []
         )
+
+        raw_relations = item.get("relations")
+        relations: list[dict[str, str]] = []
+        if isinstance(raw_relations, list):
+            for rel in raw_relations:
+                if not isinstance(rel, dict):
+                    continue
+                src = str(rel.get("source") or "").strip()
+                tgt = str(rel.get("target") or "").strip()
+                rtype = str(rel.get("relation_type") or rel.get("relation") or "").strip()
+                if src and tgt and rtype:
+                    relations.append({"source": src, "target": tgt, "relation_type": rtype})
+
+        fact_row: dict[str, Any] = {
+            "fact_text": fact_text.strip(),
+            "category": category,
+            "entities": entities,
+            "confidence": confidence,
+        }
+        if entity_details:
+            fact_row["entity_details"] = entity_details
+        if relations:
+            fact_row["relations"] = relations
+        valid_facts.append(fact_row)
 
     # Hard quality filters — reject garbage before it enters the database
     filtered = []
@@ -516,6 +564,12 @@ async def update_fact(
         {"error": "drift_refused", "fact_id": int, "audit_snapshot_id": int|None}
 
     The drift check is fully bypassed when Rip 7 is off (default).
+
+    A changed ``fact_text`` is re-embedded between the read and the write. That
+    call is not bounded here (it has the provider client's own timeout and
+    retries), so a slow provider delays the write and widens the unlocked gap
+    after the drift check. A caller that needs a bound sets its own, as the
+    bridge's edit route does.
     """
     resolved_tenant = tenant_id or DEFAULT_TENANT
 
@@ -573,22 +627,46 @@ async def update_fact(
                     "audit_snapshot_id": snap_id,
                 }
 
-        # Apply the update with a fresh hash over the new state.
-        new_category = category if category is not None else current_category
-        new_person = str(current_person) if current_person else None
-        new_hash = compute_fact_hash(
-            fact_text,
-            tenant_id=current_tenant or resolved_tenant,
-            category=new_category or "",
-            person_id=new_person,
-        )
+    # Apply the update with a fresh hash over the new state.
+    new_category = category if category is not None else current_category
+    new_person = str(current_person) if current_person else None
+    new_hash = compute_fact_hash(
+        fact_text,
+        tenant_id=current_tenant or resolved_tenant,
+        category=new_category or "",
+        person_id=new_person,
+    )
 
+    # A changed text gets a fresh vector, the way store_fact embeds a new
+    # fact, so search ranks it by its new words. Embedded between the two
+    # connections: the call must not hold a pool slot. On failure the old
+    # vector stays (nothing backfills a missing one) and the row says it is
+    # stale; a fresh vector clears that flag.
+    vector: list[float] | None = None
+    merged: dict[str, Any] = dict(metadata or {})
+    if fact_text != (current_text or ""):
+        try:
+            vector = await llm_client.get_embedding_async(fact_text)
+        except Exception as exc:  # noqa: BLE001 -- any provider failure degrades the same way
+            logger.warning(
+                "update_fact: fact %d saved without a fresh embedding: %s",
+                fact_id,
+                type(exc).__name__,
+            )
+            merged["embedding_stale"] = True
+    cleared = ["embedding_stale"] if vector is not None else []
+
+    with get_connection() as conn:
+        cur = conn.cursor()
+        # Metadata is merged onto the stored object, never replaced, so keys the
+        # caller did not send (operator_confirmed among them) survive.
         cur.execute(
             """
             UPDATE memory_facts
                SET fact_text = %s,
                    category = COALESCE(%s, category),
-                   metadata = COALESCE(%s::jsonb, metadata),
+                   embedding = COALESCE(%s::vector, embedding),
+                   metadata = (COALESCE(metadata, '{}'::jsonb) - %s::text[]) || %s::jsonb,
                    content_hash = %s,
                    updated_at = NOW()
              WHERE id = %s AND tenant_id = %s
@@ -596,7 +674,9 @@ async def update_fact(
             (
                 fact_text,
                 category,
-                json.dumps(metadata) if metadata is not None else None,
+                vector,
+                cleared,
+                json.dumps(merged),
                 new_hash,
                 fact_id,
                 resolved_tenant,
@@ -847,15 +927,15 @@ async def _append_auxiliary(
         try:
             insights = await search_insights(query, limit=3, tenant_id=tenant_id)
             result.extend(insights)
-        except Exception:
-            pass  # Insight search is best-effort
+        except Exception as e:  # noqa: BLE001 - best-effort leg; the facts still return
+            logger.warning("search_facts: insight leg failed: %s: %s", type(e).__name__, e)
     if include_episodes:
         try:
             from robothor.memory.episodes import search_episodes
 
             result.extend(await search_episodes(query, limit=3, tenant_id=tenant_id))
-        except Exception:
-            pass  # Episode search is best-effort
+        except Exception as e:  # noqa: BLE001 - best-effort leg; the facts still return
+            logger.warning("search_facts: episode leg failed: %s: %s", type(e).__name__, e)
     if include_chat_turns and embedding is not None:
         try:
             from robothor.engine.chat_store import search_chat_turns
@@ -869,8 +949,8 @@ async def _append_auxiliary(
                 t["confidence"] = 0.5
                 t["rrf_score"] = 0.3 * float(t.get("similarity", 0))
             result.extend(turns)
-        except Exception:
-            pass  # Chat turn search is best-effort
+        except Exception as e:  # noqa: BLE001 - best-effort leg; the facts still return
+            logger.warning("search_facts: chat turn leg failed: %s: %s", type(e).__name__, e)
     return result
 
 
@@ -1130,11 +1210,16 @@ async def search_facts(
                 )
             elif include_insights:
                 # Legacy reranked-path behaviour (flag off): insights only.
-                try:
-                    insights = await search_insights(query, limit=3, tenant_id=tenant_id)
-                    reranked.extend(insights)
-                except Exception:
-                    pass
+                reranked = await _append_auxiliary(
+                    reranked,
+                    query=query,
+                    embedding=embedding,
+                    tenant_id=tenant_id,
+                    _tenant=_tenant,
+                    include_insights=True,
+                    include_episodes=False,
+                    include_chat_turns=False,
+                )
             return _mark_degraded(reranked)
         except Exception as e:
             logger.warning("search_facts rerank failed, falling back: %s", e)

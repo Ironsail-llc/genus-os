@@ -81,15 +81,12 @@ async def test_plan_mode_gets_only_read_only_tools():
 
 
 async def test_the_plan_constraints_come_before_the_identity_prompt():
-    """Appending both at the end lets a long SOUL.md bury the plan rules."""
+    """Plan rules live in mode_context (ENGINE_CONTEXT_ROLE) so system_prompt stays cache-identical."""
     with patch("robothor.engine.adapters.get_adapters_for_agent", return_value=[]):
         result = await _prep(readonly_mode=True)
 
-    assert result.system_prompt.index("IDENTITY") > 0, "nothing was prepended"
-    assert result.system_prompt.endswith(
-        result.system_prompt[result.system_prompt.index("IDENTITY") + len("IDENTITY") :]
-    )
-    assert result.system_prompt.count("IDENTITY") == 1
+    assert result.system_prompt == "IDENTITY"
+    assert result.mode_context, "mode_context must carry plan constraints"
 
 
 async def test_the_available_tools_are_named_in_the_preamble():
@@ -98,7 +95,7 @@ async def test_the_available_tools_are_named_in_the_preamble():
     with patch("robothor.engine.adapters.get_adapters_for_agent", return_value=[]):
         result = await _prep(readonly_mode=True)
 
-    assert "read_file" in result.system_prompt
+    assert "read_file" in result.mode_context
 
 
 async def test_deep_plan_uses_its_own_preamble():
@@ -106,7 +103,8 @@ async def test_deep_plan_uses_its_own_preamble():
         deep = await _prep(readonly_mode=True, deep_plan=True)
         shallow = await _prep(readonly_mode=True, deep_plan=False)
 
-    assert deep.system_prompt != shallow.system_prompt
+    assert deep.system_prompt == shallow.system_prompt == "IDENTITY"
+    assert deep.mode_context != shallow.mode_context
 
 
 # ── Adapters ──────────────────────────────────────────────────────────

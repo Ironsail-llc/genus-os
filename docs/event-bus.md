@@ -31,11 +31,75 @@ Every message uses a standard envelope:
   "source": "email-sync",
   "actor": "robothor",
   "payload": "{\"from\": \"alice@example.com\", \"subject\": \"Meeting\"}",
-  "correlation_id": "trace-abc-123"
+  "correlation_id": "trace-abc-123",
+  "tenant_id": "default"
 }
 ```
 
 The `payload` field is a JSON string (Redis Streams require flat field values).
+
+`tenant_id` is the tenant the event belongs to. `publish()` stamps it when the
+caller passes none: the enclosing `tenant_scope`, else the tenant the process
+operates as (`ROBOTHOR_TENANT_ID`, then `ROBOTHOR_DEFAULT_TENANT`), the same
+order an engine identifies itself by. A process with neither variable set
+publishes untagged events, which go to the root engine. A service that acts
+for several tenants from one process (the bridge) passes `tenant_id=` on every
+call.
+
+## One engine per tenant
+
+Several engines (one per tenant) can share one Redis. Each reads the streams
+with a consumer group of its own, `GENUS_EVENT_CONSUMER_GROUP`, because Redis
+hands each stream entry to only one reader in a group: engines sharing a group
+would split the events between them. The root tenant's engine keeps the
+historical group `engine`, so its stream offsets survive the upgrade. Each
+child engine's deployment must give it a group of its own, for example
+`engine-<tenant>`.
+
+A child engine left on the root's group would take about half of the root's
+events and drop them, so the engines on a group are not equals:
+
+- **Only a root tenant may hold the root group.** On every check an engine
+  looks up its tenant in `crm_tenants`, so a row created or re-parented later
+  takes effect without a restart. A tenant with a parent never claims or reads
+  `engine`, whatever its setting says. A tenant with no row counts as a root,
+  so a single-engine install keeps working, and the engine logs that once at
+  WARNING. If the lookup fails, an engine already verified keeps its last
+  verdict for up to two consecutive failures, so a database blip does not
+  stop it. On the third, or at once if it was never verified, it does not
+  claim or read `engine`, and asks again on the next check.
+- **Among roots, the recorded owner holds it.** A root claims `engine` in
+  Redis (`robothor:events:group-owner:engine`) if nobody has, even while a
+  child is reading it, unless its own `ROBOTHOR_TENANT_ID` and
+  `ROBOTHOR_DEFAULT_TENANT` disagree. Only the owner reads `engine`. The
+  claim has a 180-second TTL. The owner refreshes it from its own task every
+  60 seconds, separately from the read loop, so a slow read cannot let it
+  lapse. An owner that is re-parented, or that fails closed after repeated
+  lookup failures, stops refreshing and deletes the key on its next check, but
+  only while the key still names its own tenant. A dead owner's claim lapses
+  within one TTL. Either way, another root then takes the group. To hand it
+  over at once, delete the key.
+- **An engine always reads its own `engine-<tenant>` group.** On any other
+  group it reads only while no other tenant is reading.
+- **The engine that is not entitled to the group stops.** It logs an ERROR
+  telling it to set `GENUS_EVENT_CONSUMER_GROUP=engine-<tenant>`. The entitled
+  engine keeps reading and logs an ERROR naming the intruder.
+
+Consumer names carry the tenant (`engine-<tenant>`), and a consumer counts as
+reading if it read in the last minute. Every engine checks again every minute
+while it runs, so an engine that joins later is caught too. Replicas of one
+engine share a consumer name and are not affected.
+
+Every engine therefore sees every event, and acts only on those whose
+`tenant_id` is its own `ROBOTHOR_TENANT_ID`. The others are acknowledged and
+dropped (logged at DEBUG, counted in `EventHooks.foreign_events_dropped`). An
+event with no `tenant_id` was published before tagging and belongs to the
+root: only the engine on the `engine` group takes it.
+
+Retry and busy-requeue copies don't go back onto the shared stream. Each
+engine writes them to its own retry stream, `robothor:events:<stream>:retry:<group>`,
+which only that engine reads, so other engines never see them. An event whose
+retries run out goes to `robothor:events:<stream>:dlq`, which no engine reads.
 
 ## Email and calendar event contract
 
@@ -136,8 +200,8 @@ JSON body, delivery id, then published.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `signature_scheme` | `hmac_hex` | `hmac_hex`: hex HMAC-SHA256 of the raw body (an optional `sha256=` prefix is accepted). `stripe_t_v1`: a header of the form `t=<unix seconds>,v1=<hex>[,v1=<hex>...]`, valid when the timestamp is within the tolerance and some `v1` equals HMAC-SHA256 of `"<t>."` followed by the raw body. `hmac_ts_hex`: the signature header carries a hex HMAC-SHA256 of `"<timestamp>."` followed by the raw body (an optional `sha256=` prefix, in any case, is accepted), and `timestamp_header` carries the timestamp in integer unix seconds, which must be within the tolerance. `google_oidc`: see below. |
-| `signature_header` | _(unset)_ | Read the signature from this header only. Unset tries `X-Hub-Signature-256`, `X-Signature-256` and `X-Webhook-Signature`, in that order. |
+| `signature_scheme` | `hmac_hex` | `hmac_hex`: hex HMAC-SHA256 of the raw body (an optional `sha256=` prefix is accepted). `stripe_t_v1`: a header of the form `t=<unix seconds>,v1=<hex>[,v1=<hex>...]`, valid when the timestamp is within the tolerance and some `v1` equals HMAC-SHA256 of `"<t>."` followed by the raw body. `hmac_ts_hex`: the signature header carries a hex HMAC-SHA256 of `"<timestamp>."` followed by the raw body (an optional `sha256=` prefix, in any case, is accepted), and `timestamp_header` carries the timestamp in integer unix seconds, which must be within the tolerance. `header_secret`: the signature header carries the shared secret itself, compared in constant time, for senders that cannot sign a body but can send a custom header (Datadog; see [Datadog alerts into Genus](OBSERVABILITY.md#datadog-alerts-into-genus)). A wrong value is refused as `secret mismatch`, a missing one as `missing secret header`. `google_oidc`: see below. |
+| `signature_header` | _(unset)_ | Read the signature from this header only. Unset tries `X-Hub-Signature-256`, `X-Signature-256` and `X-Webhook-Signature`, in that order, or, for `header_secret`, `X-Webhook-Secret`. |
 | `timestamp_tolerance_seconds` | `300` | `stripe_t_v1` and `hmac_ts_hex`: how far the signed timestamp may be from the receiver's clock, either way. |
 | `timestamp_header` | `X-Webhook-Timestamp` | `hmac_ts_hex` only: the header carrying the signed timestamp. Seconds only: a millisecond value is refused as stale. |
 | `oidc_audience` | _(unset)_ | `google_oidc` only, required: the audience the push's ID token must carry (the push subscription's audience, usually this channel's URL). |
@@ -192,7 +256,8 @@ starts at 5 seconds and backs off to a minute, for up to about 50 minutes
 before it is parked in `<stream>:dlq`. Each event is handled off the consumer
 loop, up to 100 at a time: the event's workflows start first, its agents run
 side by side, and one agent's hook runs take turns. Hook agent runs share the
-fleet's `max_concurrent_agents` limit. A long run holds up only later events
+fleet's `max_concurrent_agents` limit and take a background lane slot (see
+[Configuration](configuration.md)). A long run holds up only later events
 for the same agent, unless 100 of them pile up, when the consumer waits. An
 event read but not yet acknowledged when the engine stops or crashes stays
 pending in Redis and is handled again at the next start if it is under an hour
@@ -206,8 +271,45 @@ with the other hook fields in `docs/agents/schema.yaml`.
 A workflow with a `hook` trigger gets the event as its run's `event` context
 (`type`, `stream`, `delivery_id`, the parsed `payload`, and `id` for webhook
 events), so its steps
-can template it, and its trigger takes the same `requeue_if_busy` option. See
+can template it, and its trigger takes the same `requeue_if_busy` option, or
+`concurrent: true` to let its runs overlap. A workflow's event is written to
+that workflow's backlog in Redis before it is acknowledged, and runs from there
+in arrival order, at the workflow's tool-call rate limit, across restarts,
+rather than being re-added after a pause. See
 [Agent Builder](AGENT_BUILDER.md#triggered-by-an-event).
+
+### Running the webhook receiver separately
+
+The engine runs as a single writer, so while it restarts its webhook route
+answers nothing. The handler itself keeps no state of its own (the delivery
+ids and rate-limit counters live in Redis), so it can also run as its own
+process, with as many replicas as you like, and keep accepting deliveries
+while the engine is down:
+
+```bash
+python -m robothor.engine.hooks_server
+```
+
+It serves exactly three routes: `POST /api/webhooks/{channel}` (the same
+handler, the same checks, the same stream and dedupe keys as the engine),
+`GET /live` (200 while the process serves) and `GET /ready` (200 when Redis
+answers a ping, 503 otherwise). There is no engine authentication in front of
+it, because each delivery is authenticated by its channel's own scheme, and the
+`GET /api/webhooks` channel listing the engine serves behind its auth is left
+out. Events wait in their streams until the engine is back and reads them.
+Each delivery logs one line (`webhook delivery channel=... outcome=accepted|duplicate|refused
+status=... reason=...`), never the payload.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `ROBOTHOR_WEBHOOKS_CONFIG` | _(unset)_ | Where the channels are read from: a YAML file (its sibling `<stem>.d/` drop-ins are merged after it), or a directory holding `webhooks.yaml` and `webhooks.d/`. Unset, `$ROBOTHOR_WORKSPACE/docs/webhooks.yaml`. The engine honours it too. |
+| `ROBOTHOR_HOOKS_HOST` | `0.0.0.0` | Address the receiver binds to. |
+| `ROBOTHOR_HOOKS_PORT` | `18801` | Port the receiver listens on. |
+
+The receiver needs the same Redis settings as the engine and each channel's
+`secret_env` variable. Point the public webhook path at the receiver instead of
+the engine; the engine's own route keeps working, so either can take a delivery
+during the switch.
 
 ## Gmail push
 
@@ -307,6 +409,10 @@ length = stream_length("email")
 ## Agent RBAC
 
 Define per-agent permissions in `agent_capabilities.json`:
+
+The bridge refuses a request carrying an agent's service token (for example
+`log_interaction`) with 403 `agent not authorized` unless that agent is listed
+under `agents`; `default_policy` does not apply to it.
 
 ```json
 {

@@ -18,24 +18,89 @@ narrower thing.
 
 ### Deferred loading
 
-When an agent's allowed set is larger than the deferral threshold, the engine
-advertises only a small always-on core plus three meta-tools, and the rest load
-on demand. A broad agent with 98 allowed tools is shown **19** schemas — the 16
-`CORE_TOOLS` that are registered, plus the three meta-tools — so it carries
-about a fifth of the schemas, and rather less than a fifth of the tokens, on
-every call.
+When an agent's allowed set is larger than the deferral threshold
+(`ROBOTHOR_DEFERRED_TOOLS_THRESHOLD`, 40), the engine advertises only the agent's always-loaded core plus three
+meta-tools, and the rest load on demand. Curated agents under the threshold
+keep their whole set and never pay a search round-trip.
+
+The core is three things, all cut to what the agent is allowed:
+
+* the platform's fixed `CORE_TOOLS` (file, shell, web, memory reads, skills,
+  calendar, the CRM task verbs, goals);
+* the tools **this agent called in its latest runs** (`agent_run_steps`, the
+  last `ROBOTHOR_DEFERRED_TOOLS_RECENT_RUNS` runs, default 10; a `tool_call`
+  counts as the tool it ran), at most 16, most-used first. So an inbox agent
+  that sends mail every day is shown `gws_gmail_send` directly. The lookup runs
+  off the event loop, waits at most a second, is cached per agent for ten
+  minutes, and on any failure the core is just `CORE_TOOLS`. `0` turns it off;
+* the manifest's **`tools_eager`** list: tools always shown to this agent,
+  recent history or not, for the ones it reaches for every day. The `main`
+  template makes `list_tasks`, `get_task`, `update_task`, `gws_gmail_search`
+  and `gws_gmail_get` eager. Measured on a live instance before that list, "the
+  five most urgent open tasks" went tool_search, tool_search, tool_describe,
+  tool_call on every run: 4 to 9 model calls instead of 2.
+* for a run that reaches another tenant (an owner or admin of a parent, or an
+  unattended run with the parent's grant), the remote tools `org_tools`,
+  `org_tool_read` and `org_tool_write`. Any other run is not shown them and
+  finds them through `tool_search`.
+
+On a stock checkout an agent with no `tools_allowed` (so every registered tool)
+is shown 30 schemas instead of 206: about 6,600 estimated schema tokens per call
+instead of about 32,000 (the `main` template's eager list adds four, about
+7,500), before any plugin adds its tools — and plugin tools
+add nothing to that figure unless the agent used them recently.
 
 The three meta-tools:
 
 | Tool | What it does |
 |---|---|
-| `tool_search(query)` | Ranks the agent's reachable tools against a free-text query. Returns names and descriptions. |
+| `tool_search(query)` | Ranks the agent's reachable tools against a free-text query. Returns names and descriptions, and the top hit's `parameters` when it is not already advertised and its score leads the second hit's by a quarter, On a closer race the hits come back without a schema and the hint says to `tool_describe` the one that fits. Its top three hits that are not advertised yet join the run's toolset with their real schemas from the next model call on (listed as `promoted`), so the model calls them directly. |
 | `tool_describe(name)` | The full parameter schema for one tool. |
 | `tool_call(name, arguments)` | Runs a tool that is not in the advertised set. |
 
+**A search hit becomes a real tool for the rest of the run.** `tool_call`
+declares `arguments` as a bare object with no properties, and some models do
+not manage that nested free-form call. So each `tool_search` promotes up to
+three of its hits, taken from the agent's allow-set, into the advertised
+toolset; the runner checks the allow-set again before adding a schema, and
+stops adding once the run is wrapping up. `tool_call` stays as the fallback,
+`tool_describe` is unchanged, and a promoted tool the agent calls counts
+toward its recent tools like any other direct call. A run that never searches
+is shown exactly its core.
+
+**`tool_search` and `tool_describe` are reads.** They are in `READONLY_TOOLS`,
+so they make no effect reservation and work when the effect store is
+unreachable, may run concurrently with other reads, and are offered in plan
+mode. A plan-mode run searches only its read-only tools and promotes nothing.
+`tool_call` is not a read of its own: it is classified as the call it wraps.
+
 **`tool_call` cannot reach outside the agent's allow-list.** It checks the name
 against the allow-set the runner published before it dispatches anything, so a
-denied tool is refused there, not at the registry.
+denied tool is refused there, not at the registry. The three meta-tools need
+no `role_permissions` row of their own: the wrapped tool's permission decides,
+checked under its own name with the same refusal a direct call gets, so
+`tool_call` grants nothing beyond that tool's permission.
+
+**Every gate judges the wrapped call.** The PRE_TOOL_USE and POST_TOOL_USE
+hooks, the guardrail engine (human approval included), its event log, the
+system-run RBAC check and the post-execution guardrails all see `name` with its
+`arguments`, exactly as they would see a direct call of that tool; a refusal
+comes back as the result of the `tool_call`, and a hook that rewrites the
+arguments rewrites the wrapped call's. Recording the step does the same: the
+result of an external-data tool keeps its `<untrusted_content>` boundary and a
+credential argument is redacted, however the tool was reached. So does counting
+the outcome: the three-failure circuit breaker, `agent_tool_events` and the
+no-progress detector see `name`, so failures of different wrapped tools never
+add up to a breaker on `tool_call` itself. The wrapped tool
+runs under the caller's whole tool context, identity included, so a data-scoped
+read through `tool_call` returns exactly what the direct call returns.
+
+**`arguments` is an object of the wrapped tool's parameters.** A JSON string
+that parses to an object is accepted as that object, since models often send
+one. A wrapper with no string `name`, `arguments` that are neither, or a
+`tool_call` wrapping another `tool_call` is refused as a bad call (not a tool
+crash) with an error that says what was wrong; `tool_describe(name)` gives the
+schema to send.
 
 **The agent is told.** On a deferred run the engine's context turn carries one
 sentence:
@@ -54,6 +119,47 @@ shelled out to a CLI.
 so (`in_toolset: true`, and a hint not to wrap them in `tool_call`). It used to
 answer `tool_search is only available on deferred runs`, which taught the agent
 nothing and did not stop it asking again.
+
+### What the human's role adds (capability tier)
+
+An agent that declares no `tools_allowed` is offered every tool except the
+opt-in families (`OPT_IN_TOOLS`: `claude_code_*`, `web_render`, the Jira and
+GitHub review writes, `pr_review_*`, `run_workflow`, `sales_*`, `room_*`) unless its
+manifest names them in `tools_opt_in`. That rule ignores who is asking, so the
+instance's owner — who holds a `*` allow in RBAC — could be told a coding tool
+is "not available to this agent".
+
+Every run is stamped with a capability tier from the human's role
+(`robothor/engine/capability_tier.py`):
+
+| Role | Tier | What it adds |
+|---|---|---|
+| `owner` | `unrestricted` | the opt-in families |
+| `admin` | `elevated` | the opt-in families |
+| `member`, `user`, `service`, any other role | `standard` | nothing |
+| `viewer`, `auditor`, `guest` | `restricted` | nothing |
+
+* **Only on a verified interactive run.** Cron, hook, event, workflow and
+  sub-agent runs stay `standard`, and so does an identity the channel could not
+  verify (an unregistered Telegram sender in the operator's chat is handed role
+  `owner` with `Verified: NO`).
+* **It only widens what the run is offered.** RBAC still decides each call, and
+  plan mode, approval, the secret-path, destructive-command and injection
+  guardrails apply to every tier. `tools_denied` still wins, and an explicit
+  `tools_allowed` list is not widened.
+* **No stock role loses a tool.** `standard` and `restricted` are offered
+  exactly the toolset they had before the tier existed; `owner` and `admin`
+  keep it and gain the opt-in families.
+* **It is recorded.** The tier lands on the run
+  (`agent_runs.runtime_context->'capability_tier'`), and a run the tier added
+  at least one tool to writes one `agent_guardrail_events` row,
+  `guardrail_name = 'role_capability'`, action `allowed`, naming them. An
+  agent with `tools_allowed`, a plan-mode run, or one whose opt-ins are
+  already named gains nothing and writes no row.
+* **To withhold a tool from the owner**, name it (or its family glob) in the
+  agent's `tools_denied`; that wins over every tier. It is configuration in
+  the manifest, not a switch on the feature. Handlers read the tier from
+  `ToolContext.capability_tier`.
 
 ### What this means for agent authors
 
@@ -177,7 +283,66 @@ and report `kind: "own"` — they degrade honestly rather than pretending.
 
 ---
 
+## Writes whose outcome is unknown
+
+Every write a tool makes is recorded before it is sent. When the answer never
+comes back (the connection dropped after the request reached the other
+system), the write is *uncertain*: it may or may not have happened, and it is
+never sent again blind. Until it is settled, the engine refuses a later write
+that could repeat it, **before anything is sent**:
+
+| The later write | Refused while the earlier one is uncertain? |
+|---|---|
+| The identical call (same tool, same arguments), in any request | Yes, until it is settled |
+| Any write in the same request, goal or goal family | Yes: the agent must not route around an action it just lost track of, and a goal's family is reconciled by the goal |
+| The same tool on the **same target** in a later request, however it is worded | Yes, for 24 hours for a tool nothing can read back; until settled for one that can |
+| The same tool on a **different** target, or any other tool, in a later request | No, when the tool declares its target; a tool that declares none waits on any later call of it, as every tool did before |
+
+The *target* is what a write acts on: a thread, a recipient, a record. A plugin
+declares it for its own write tools ([Plugins](PLUGINS.md#a-write-tools-target-and-read-back)).
+Only a declared target narrows the fence: one guessed from the arguments would
+let a retry that adds a blank optional argument look like another target and
+go out twice, so core tools and undeclared plugin tools keep the whole-tool
+fence. A refusal says so plainly: the write was **not sent**, which earlier
+action it waits on (tool, target and time), and how that action is cleared.
+
+An uncertain write is settled by:
+
+- **A read-back.** `create_task`, `create_note`, and any plugin tool that
+  registers a verifier, are read back right after the uncertain call and by
+  the engine's periodic sweep. A read-back that finds the write applied or
+  definitely not applied clears it; one that cannot tell leaves it.
+- **An operator.** `genus effects list` shows a tenant's unresolved writes
+  (tool, target, when). Having checked the other system,
+  `genus effects resolve <effect-id> --outcome applied|not-applied --reason "..."`
+  records what you found, with the reason, against the effect. `applied` keeps
+  the identical call in its own request from being sent again; `not-applied`
+  lets a new attempt go. Neither counts as the provider's evidence. A write
+  owned by a goal is left to the goal.
+- **Time**, for a tool nothing can read back: 24 hours after the call the sweep
+  releases it as expired (an audit entry, not a finding).
+
 ## The catalogue
+
+### Cases: `list_tasks` with `overdue` and `unowned`
+
+A case, meaning open work an agent or the operator has to see through, is a CRM task:
+an owner (`assignedToAgent`, or `requiresHuman` for a person), a due time
+(`dueAt`), a next action, and evidence links in `body`. To find the cases
+nobody is working, call `list_tasks` with the case filters rather than
+listing everything and filtering in the model:
+
+| Argument | Keeps |
+|---|---|
+| `overdue: true` | Open tasks whose `dueAt` has passed, oldest due first |
+| `unowned: true` | Open tasks no agent owns, or that wait on a person |
+
+Both together list, for your tenant and up to `limit` rows (50 by default),
+what the `crm.cases_overdue` doctor check counts
+(`genus doctor --only crm.cases_overdue`). `count` is the length of the page,
+not the total. Neither counts a task snoozed until a future follow-up. Use
+`list_my_tasks` for an agent's own inbox. The convention (field mapping, hand-offs) is the "Cases" section of
+`docs/CRM_DATA_FABRIC.md`.
 
 ### Sales intelligence (`sales_*`)
 
@@ -220,6 +385,65 @@ the engine decides whether it is done.
 | `claude_code_status` | The job now: status, rounds, cost, its last actions, the verify result and evidence. Only the agent that started a job (or the owner) can see or steer it. |
 | `claude_code_followup` | A specific correction into the same Claude Code session: queued for a running job, or reopening a finished one with a fresh round allowance. |
 | `claude_code_cancel` | Kill the running round and remove the worktree. The branch and any commits stay. |
+
+**From a remote to a pull request.** Two more tools take a job from a
+repository that is not on the host yet to a draft pull request:
+
+| Tool | Purpose |
+|---|---|
+| `claude_code_repo_prepare` | Clone an allowlisted remote (`repo`: `owner/repo` on GitHub, or a clone URL) into `ROBOTHOR_CODING_WORKSPACE/<owner>/<repo>`, or fetch and fast-forward the clone that is already there. Returns the `repo_path` to give `claude_code_start`, the default branch and `head_sha`, and whether it `cloned`. |
+| `claude_code_publish` | Push the commit that passed a `done` job's verify to its `genus/cc-<id>` branch on the clone's origin (refused if the branch has moved since) and open a **draft** pull request through the GitHub REST API: `job_id`, `title`, optional `body`, `ticket` (appended to the title) and `base` (default: the remote's default branch). Returns `pr_url`. Owner or admin only; never merges. |
+
+Use `claude_code_repo_prepare` when the code lives in a remote and
+`ROBOTHOR_CODING_WORKSPACE` is set; use a `repo_path` under
+`ROBOTHOR_CODING_REPO_ROOTS` for a checkout the operator already keeps on the
+host. Use `claude_code_publish` instead of the `git`/`gh` tools for a coding job's
+branch: it publishes only verified work, only to an allowlisted remote, and
+needs no `gh` binary.
+
+- **Inert until configured.** `ROBOTHOR_CODING_WORKSPACE` empty refuses every
+  prepare; `ROBOTHOR_CODING_REMOTES` empty refuses every remote, so there is
+  nothing to clone or push to, and a remote outside it is refused before git
+  runs. There is no separate publish switch: publishing is bounded by that
+  allowlist (every fetch and push URL), the verified commit, the owner or admin
+  role and the vault's `GITHUB_TOKEN`. Each refusal names what to change.
+- **The token.** `GITHUB_TOKEN` comes from the vault (a fine-grained token with
+  contents and pull-request write is enough; nothing here merges). It reaches
+  git only as an `http.https://<host>/.extraheader` passed through
+  `GIT_CONFIG_*` environment variables, and only for `https://github.com`
+  remotes (another host on the allowlist is cloned without it). It is never in
+  a git argv, never in the clone's `.git/config`, and every error is redacted.
+  These git calls run with `core.hooksPath=/dev/null` and `core.fsmonitor=false`,
+  like every other engine-side git call, so no repository hook runs with the
+  token. `claude_code_publish` opens pull requests on GitHub only.
+- **What is pushed, and where.** `claude_code_publish` pushes the verified
+  commit itself (`<sha>:refs/heads/genus/cc-<id>`) and refuses when the branch
+  no longer points at it: another job's shell can write `genus/*` refs, so the
+  tip at publish time is not trusted. Every fetch URL and every push URL of the
+  clone's origin (`pushurl`, several `url` entries, `pushInsteadOf` rewrites)
+  must be the same `ROBOTHOR_CODING_REMOTES` entry, checked again just before
+  the push.
+- **The clone path.** A directory already at `<workspace>/<owner>/<repo>` that
+  is not a clone is refused and left alone; a failed clone removes only the
+  directory it created.
+- **Who.** The handler refuses `claude_code_publish` to anyone but the owner or an
+  admin and writes a `coding.publish` audit event for every refusal, push
+  failure and published pull request. Migration 165 also denies both tools to
+  `user` and `member`, and `claude_code_publish` to `service` (every unattended run).
+- **Where a job's private home goes.** With `ROBOTHOR_CODING_WORKSPACE` set,
+  a job's `HOME`/`CLAUDE_CONFIG_DIR` is `<workspace>/.home/<job>`, so it lands on
+  the writable coding volume even where the service user's home is read-only.
+  Every job runs as the same user, so `<workspace>/.home` is on every job's
+  sandbox `denyRead` list and its `Read`/`Edit`/`Write` deny rules, as
+  `~/.config` is: no job reads another job's home or transcripts.
+- **Progress.** While a run waits on a job, every line the job reports
+  (`recent` in the status view) also reaches that run's live status as a
+  `coding_progress` event.
+- **Hosts without bubblewrap.** `ROBOTHOR_CODING_SANDBOX=off` sends no sandbox
+  settings, for containers that cannot create user namespaces. The job's Bash
+  then runs with the engine's own access inside the container; the Edit/Write
+  confinement and the secret-path read denies still apply. The default,
+  `required`, keeps the sandbox and fails a job that cannot start it.
 
 **How a job runs.** Each job gets its own git worktree
 (`ROBOTHOR_CODING_WORKTREE_ROOT`, default `<workspace>/.genus/worktrees/<job>`)
@@ -268,7 +492,8 @@ older than `ROBOTHOR_CODING_RETENTION_DAYS` (default 7) and marks the row
 
 **What it sees.** The child environment is built from nothing: `PATH`, locale,
 `TERM`, `TZ`, `TMPDIR`, a private `HOME`/`CLAUDE_CONFIG_DIR` under
-`$XDG_CONFIG_HOME/robothor/claude-code/<job>` (writable under the engine unit),
+`$XDG_CONFIG_HOME/robothor/claude-code/<job>` (writable under the engine unit;
+`<ROBOTHOR_CODING_WORKSPACE>/.home/<job>` when that is set),
 and `CLAUDE_CODE_OAUTH_TOKEN` resolved vault first. No fleet secret is
 inherited. `GH_TOKEN` travels only with `grant_github: true` **and** `GH_TOKEN`
 in the calling agent's own manifest `secrets:`. The engine's own git calls on a
@@ -280,7 +505,8 @@ as the engine's service user. The `main` template opts in to the tools on
 purpose — the operator wants Robothor to code — and the fence is what makes
 that acceptable:
 
-- **Where.** `ROBOTHOR_CODING_REPO_ROOTS` is required: with it empty every
+- **Where.** `ROBOTHOR_CODING_REPO_ROOTS` (or `ROBOTHOR_CODING_WORKSPACE`, which
+  is a root of its own) is required: with both empty every
   `claude_code_start` is refused. `repo_path` is resolved (symlinks included)
   and must sit under a root; the live workspace and the service user's home are
   refused even under a root, as is any directory containing them.
@@ -289,7 +515,17 @@ that acceptable:
   read `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.netrc`,
   `~/.git-credentials`, `~/.pgpass`, `~/.docker`, `~/.kube`, `~/.config`,
   `~/.claude`, `~/.claude.json`, `~/.robothor`, the instance workspace's `brain/`,
-  `.robothor/` and `local/`, `/run/robothor` or `/etc/robothor`. It can write
+  `.robothor/`, `local/`, `.vault-key` and `.fingerprint-salt`, `/run/robothor`,
+  `/etc/robothor`, or `/etc/genus` (where the Helm chart mounts the vault key
+  and the Google Workspace credential). Nor can it read any file a credential
+  setting names, wherever it is: `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE` and
+  its directory, `GOOGLE_WORKSPACE_CLI_CONFIG_DIR` (the CLI's token cache),
+  `GENUS_VAULT_KEY_FILE`, `GENUS_FINGERPRINT_SALT_FILE`, `ROBOTHOR_ENV_FILE`,
+  `ROBOTHOR_SECRETS_BACKEND_FILE`, `ROBOTHOR_SECRETS_FILE` and
+  `ROBOTHOR_INSTANCE_ENV`. A credential file's directory is not denied whole
+  when it is top-level (`/etc`, `/tmp`); the file still is. No directory is
+  denied whole when it is `/` or is or holds the home, the workspace, the
+  coding workspace or the job's own worktree and git directory. It can write
   the job's worktree and only what `git commit` in a linked worktree needs
   from the repository's git directory (`objects/`, the job branch's ref and
   reflog directory, the worktree's own admin directory) — never `hooks/` or
@@ -299,7 +535,9 @@ that acceptable:
 - **Read/Edit/Write/Grep/Glob** are not sandboxed (they run in the Claude Code
   process), so permission rules fence them: Edit and Write are allowed only as
   `Edit(//<worktree>/**)`/`Write(//<worktree>/**)`, and Read/Edit/Write are
-  denied on every path above.
+  denied on every path above. Claude Code applies the Read deny to Grep and
+  Glob too: aimed at a denied path they are refused, and over its parent
+  they leave the denied entries out.
 - **review/readonly** jobs run under the same sandbox with nothing writable and
   no network, with the sandbox's auto-allow of Bash turned off so the git
   allowlist stays the gate, and may not carry a `verify_command` (it would run
@@ -485,7 +723,7 @@ principal says "your own Google account" on Google (verbatim, as before) and
 
 ### GitHub pull-request review
 
-Six tools on the instance's `GITHUB_TOKEN` (vault first). The three reads are
+Six tools on the calling tenant's `GITHUB_TOKEN` (vault first; a child tenant does not read the root's row). The three reads are
 offered to every agent. The three writes are **opt-in**: an agent is offered
 them only when its manifest lists them in `tools_allowed`. Every write is
 refused on a benchmark run.
@@ -546,7 +784,7 @@ Five opt-in tools that run the pull-request reviewer without a model
 | `pr_review_prepare` | Fetch the head into a local clone, build the review prompt (repository rules read from the base branch) and start the read-only Claude Code review job itself; returns its `job_id`, bound to the pull request. `skip: true` means nothing to review; `already_started: true` returns the job a previous call started; `resumed: true` returns a finished job whose post failed, to finalize again without a new review. |
 | `pr_review_finalize` | For the `job_id` prepare bound, and no other: read the job's structured output from the job itself, validate and redact it, recompute the verdict, post through the `github_create_review` handler (once — a repeat call returns the posted review), reply on our previous threads, resolve our own threads on approval, announce in the Chat thread and record the state. Returns `review_url`. `dismiss: true` closes an ambiguous re-review request that was not one. |
 | `pr_review_work` | The review worker: take the open `pr-review` tasks oldest first, up to `ROBOTHOR_PR_REVIEW_WORKERS` (3) at once, and run each through `pr_review_prepare`, the job and `pr_review_finalize`, then resolve it with `<VERDICT>: <review_url>` or `<status>: <error>`. Jobs start as `ROBOTHOR_PR_REVIEW_AGENT`, whose manifest names `GITHUB_TOKEN`. Re-reads the queue every 30 s, takes nothing new after 45 min, returns per-task `outcomes`, sends finalize's digest lines to Telegram and rewrites the status file. Run by the `pr-review-run` workflow. |
-| `pr_review_status` | Read-only report, no model: `now` (in flight, the queue in order, free slots), the `window` (`since_hours`, 24 by default: reviews by verdict, request-to-answer latency median and p90, failures, retries, "No changes?" and "Want a re-review?" replies, and `reviews`: each posted review newest first with its pull request, title, verdict and link, up to 50, `reviews_not_listed` counting the rest), `problems` (stuck reviews, failures out of retries, dropped requests, the oldest queued request) and `alerts`, one line each, empty when all is well. `pr=` adds one pull request's state and history. |
+| `pr_review_status` | Read-only report, no model: `now` (in flight, the queue in order, free slots), the `window` (`since_hours`, 24 by default: reviews by verdict, request-to-answer latency median and p90, failures, retries, "No changes?" and "Want a re-review?" replies, and `reviews`: each posted review newest first with its pull request, title, verdict and link, up to 50, `reviews_not_listed` counting the rest), `problems` (stuck reviews, failures out of retries, dropped requests, the oldest queued request) and `alerts`, one line each, empty when all is well. `pr=` adds one pull request's state and history. With paired reviewers configured, `paired` compares this reviewer with each peer on every head it reviewed in the window (up to 10): the peer's verdict at that commit, agreement, and findings only ours, only the peer's, or both, plus a per-peer summary; an approve-versus-request-changes split or a silent peer adds an alert. |
 
 **Choosing.** A pr-reviewer agent never calls `github_create_review` itself:
 `pr_review_finalize` is the only path that applies the policy (any blocker or
@@ -572,8 +810,90 @@ With the monitor off they return `status: not_configured` and nothing else.
 **Choosing.** These are about the operator's **n8n** automations, not Genus
 workflows (`docs/workflows/*.yaml`) or agent runs. When a `workflow_failure`
 notification carries `source: n8n`, answer from `n8n_recent_failures` and give
-the operator the execution link: the agent cannot rerun or edit an n8n
-workflow, and neither tool calls n8n.
+the operator the execution link: neither tool reruns, edits or calls an n8n
+workflow, so fixing and rerunning one happens in n8n.
+
+### Datadog (read-only)
+
+Six tools over the instance's Datadog account
+([Reading Datadog from Genus](OBSERVABILITY.md#reading-datadog-from-genus)).
+They are an opt-in family (`DATADOG_TOOLS`): log lines and span resources carry
+what customers and staff typed, so an agent is offered them only when its manifest names them
+in `tools_opt_in` or `tools_allowed`, or when an owner or admin is driving the
+run (the capability tier). For the same reason their results reach the model
+inside the `<untrusted_content>` boundary (`EXTERNAL_DATA_TOOLS`), like
+`web_fetch`.
+
+| Tool | Purpose |
+|---|---|
+| `datadog_logs_search` | Log lines: `query` (Datadog log search syntax, empty for everything), `start` and `end` (ISO-8601 or relative such as `now-15m`; default `now-1h` to `now`), `limit` (rows per page, default 50), `cursor` (the previous page's `next_cursor`, with the same query and the `window` that page returned), `newest_first` (default true). Each row has `id`, `timestamp`, `service`, `status`, `host`, `message`, the `env` and `version` tags, `trace_id` and `span_id` when the line belongs to a trace (kept even when fitting drops `attributes`, so a line can be followed to its trace), and `attributes`. |
+| `datadog_logs_aggregate` | Counts: the same `query`, `start` and `end`, plus `group_by` (facets such as `service`, `status`, `@http.status_code`; empty for one total) and `limit` (groups per facet, largest first, default 25). Returns `buckets` of `{by, count}`. |
+| `datadog_spans_search` | APM spans: `query` (span search syntax, such as `service:shop-api status:error` or `@duration:>1s`), `start`, `end`, `limit`, `cursor` and `newest_first`, as for log search. Each row has `time`, `service`, `resource`, `operation`, `duration_ms`, `status`, `error` (true when the status is error), `trace_id`, `span_id` and `env`. |
+| `datadog_trace_get` | One trace: `trace_id` (hex or decimal digits, from a log line or a span), `start` and `end` (default `now-1d` to `now`). Returns `spans` ordered by start time, each with `parent_id`, so the call tree can be read; `found` is false when no span of the trace is in your organization's scope. |
+| `datadog_monitors_list` | Monitors: `query` (monitor search syntax, such as `type:metric`, `tag:"team:checkout"`, `status:alert` or words in the name), `only_firing` (true adds `(status:alert OR status:warn OR status:"no data") AND muted:false`, the Logs page's and the watch's idea of firing), `limit` (per page, default 50) and `page` (from 0; the result's `next_page`). Each monitor has `id`, `name`, `status` (`Alert`, `Warn`, `No Data`, `OK`), `type`, `tags` and `last_triggered`. |
+| `datadog_metrics_query` | One metric from parts, never query text: `metric`, `aggregator` (`avg`, `sum`, `min`, `max`; default `avg`), `tags` (filters ANDed in, such as `env:prod`), `group_by` (tag keys such as `host`), `start` and `end` (ISO-8601, `now` or `now-<n>` with `s`, `m`, `h`, `d` or `w`; default the last hour) and `as_count`. Returns each series with its group `tags` and `points` as `[epoch_ms, value]`. |
+
+**Scope.** Every query is sent as `(<this tenant's scope>) AND (<query>)`, and
+the scope comes from the tenant the call runs in, never from an argument. Each
+kind of data has its own part of the scope: logs, spans (and so traces),
+monitors, and the tags every metric query carries first in its filter. A
+tenant with no scope entry, or one whose entry grants no access to that kind of
+data, is refused ("Datadog is not configured for this organization") and
+nothing is sent; so is a query that could break out of the wrapping, such as
+one with unbalanced parentheses, a trace id that is not plain digits, or a
+metric name, tag or key with a space, comma, brace or quote. A trace outside
+the scope matches no span, so it reads as not found, never as an error that
+says it exists. Every tool takes the
+`tenant` argument (see [Child tenants](#child-tenants-org_overview-the-tenant-argument-and-dry_run)):
+a parent's top-level run naming a child reads with the child's scope. Each
+result names the tenant it read in `scope`, never the filter itself.
+
+**The window.** A relative `start` or `end` is resolved to an absolute
+ISO-8601 time once, when the call is made, and `window` in the result carries
+the times that were searched. To read the next page, pass `next_cursor`
+together with that `window`, so every page reads the same stretch of logs or
+spans. Traces and metrics resolve their window the same way.
+
+**What comes back.** Email addresses and phone numbers in messages, attribute
+values, bucket values, span resources, monitor names and tags are masked
+(`<email>`, `<phone>`). So is any attribute or tag whose key names a phone
+number (`phone`, `mobile`, `tel`, ...) when its value is an integer or a run of
+digits, which no phone pattern matches.
+Any value under a key, facet or tag name that reads as a credential
+(`password`, `api_key`, `token`, by the same name check the tool-call recorder
+uses) is replaced with `<redacted>` at any depth, including bucket values
+grouped by such a facet and `name:value` monitor and metric tags.
+A page too large for the result is fitted: long messages are shortened, then
+attributes are dropped, then trailing rows; `truncated` is true, `note` says
+how many rows came back, and `next_cursor` continues from the first row left
+out. When logs arrived while the page was being fitted, so no cursor could
+continue exactly there, `next_cursor` is null and `note` says to narrow the
+query or window. Span pages fit the same way (long resources are shortened
+first), a trace keeps its earliest spans, monitors drop trailing rows (and
+`next_page` is then null, with a `limit` that fits named in `note`), and a
+long metric series is down-sampled, keeping its first, last, lowest and
+highest points and an even spread, with `points_total` the full count. A
+Datadog failure is an `error` with a `kind` (`auth`, `rate_limit`, `network`,
+`bad_query`, `unknown`, `not_configured`) and nothing else. Each call leaves
+an audit row (`datadog.logs_read`, `datadog.spans_read`, `datadog.trace_read`,
+`datadog.monitors_read` or `datadog.metrics_read`) with the query, trace id or
+metric name (masked and shortened), the window and the counts; never a log
+line, a span or a monitor's text.
+
+**Choosing.** These read the application and infrastructure logs of your
+organization's services, wherever Datadog collects them. What a Genus agent
+run did (its steps, tools and errors) is in the run tools, `list_agent_runs`
+and `get_agent_run`, not in Datadog. Start with `datadog_logs_aggregate` to
+see where the errors are ("how many, from which service"), then read lines
+with `datadog_logs_search` narrowed to that service and window. Reach for
+`datadog_spans_search` for slow or failing requests (`@duration:>1s`,
+`status:error`), and `datadog_metrics_query` for a rate or level over time.
+
+**Following one failure.** A log row from `datadog_logs_search` carries the
+trace it belongs to as `trace_id`: pass that id to `datadog_trace_get` to see
+every span of the request, which service it reached and where it failed.
+To answer "is anything alerting right now?", call `datadog_monitors_list` with
+`only_firing: true`; a firing monitor's tags name the service to read next.
 
 ### Vision: `view_image` and `analyze_image`
 
@@ -837,11 +1157,13 @@ own message — **redacted** through the platform's credential redactor and then
 capped. So does every `analyze_image` row that failed: the batch is the worse
 half, because a 401 fails every image, and a failed row is copied into the
 result, the journal **and** the spilled table on disk that the tool tells you
-to open. A provider's 401 carries the request headers and the api_key, and
-nothing redacts a tool result that returns normally, so the redaction happens
-here, before the text reaches the agent's context, the run's step ledger or the
-journal. Redacting after the cap would be worse than useless: a cut can slice a
-token in half and leave a prefix the redactor no longer recognises. Model names
+to open. A provider's 401 carries the request headers and the api_key. Every
+tool result is redacted before it is stored or shown to the agent (see
+[Credentials](#credentials-vault_get-vault_set-vault_test-vault_list-vault_delete)),
+but that pass sees the text after the cap, so this message is redacted here
+first, before it reaches the journal and the spilled table as well. Redacting
+after the cap would be worse than useless: a cut can slice a token in half and
+leave a prefix the redactor no longer recognises. Model names
 are quoted back, because an operator needs them and they are not secrets.
 
 **Both vision tools refuse the same files.** A path that resolves outside the
@@ -932,7 +1254,7 @@ code, or the channel to the engine is gone.
 | | |
 |---|---|
 | Reach | Every tool the agent could call from a turn, and nothing else. Each proxied call passes the same admission gates in the same order, then `registry.execute` — so the repeat guard, the benchmark sandbox, the audit row and post-condition verification all apply. |
-| Never reachable | `execute_code` (no recursion), `spawn_agent`/`spawn_agents` (a spawn runs a whole child runner inline), `ask_user` (it blocks on a person). |
+| Never reachable | `execute_code` (no recursion), `spawn_agent`/`spawn_agents` (a spawn runs a whole child runner inline), `ask_user` (it blocks on a person), and the same tools wrapped in `tool_call`: every name check in the proxy (this denylist, the approval cap, the post-execution guardrails) judges a `tool_call` as the tool it wraps. |
 | Requires | `exec` in the agent's `tools_allowed`. An agent that can run commands already has this process capability; what is new is the tool proxy. |
 | Transport | A unix socket in a 0700 directory, authenticated by a token in a 0600 file. The wire carries a tool name and arguments — there is no `tool_call_id` field, so there is nothing for a snippet to forge. One call at a time, so two writes cannot race. |
 | Environment | The scrubbed child environment at **`enforce`**, always — whatever `ROBOTHOR_EXEC_ENV_MODE` the instance is on. The snippet gets the process essentials, the declared non-secret `ROBOTHOR_*` settings and this agent's own `secrets:` grants: no database password, no provider key, no channel token. Scrubbing removes INHERITANCE, though, not the credentials from the engine — and the snippet's parent IS the engine, whose `/proc/<pid>/environ` a same-uid process may read. So the handler also calls `harden_process()` (`PR_SET_DUMPABLE=0`) before spawning, which makes those entries root-only. That is a **mitigation, not a boundary**: the remedy is the engine's environment ceasing to hold application credentials at all (see the SOPS bootstrap runbook), after which procfs leaks only bootstrap values. `exec` has the same exposure and the same mitigation. |
@@ -1023,6 +1345,79 @@ resolving to a real spill file, so quoting the path in a comment buys nothing.
 
 `execute_code` has the same contract with a bigger window: see
 [its section](#execute_code-calling-tools-from-inside-python) and `stdout_file`.
+
+### `exec` — where a command ran
+
+Every `exec` result carries
+`executed_on`: `sandbox` (the run's container), `host` (the engine) or
+`host_service` (the owner's host-execution service). When the agent wanted a
+container and the engine has none, the command of an owner or admin driving
+the run runs on the engine host and the result adds an `execution_note` saying
+so; repeat it to the person rather than claiming the command was isolated.
+`execute_code` results carry `executed_on` too: an owner's snippet beside a live
+container runs on the host, and its note says so. Anyone else gets
+`error_type: exec_unavailable`, an `error` naming the missing runtime and their
+role, and an `unlock` saying who can run it or what the operator would install.
+`execute_code` is refused the same way, and the desktop and browser tools are
+blocked by the `sandbox_playground` guardrail. Nothing ran, so do not retry it:
+pass the unlock on. Who gets which outcome is in
+[Guardrail flips](runbooks/GUARDRAIL_FLIPS.md#sandbox-playground-when-a-container-cannot-be-had).
+
+### Credential files — `credential_path`
+
+`read_file`, `exec` and `execute_code` refuse credential files for every
+caller, the owner included, before anything is opened. The result has
+`error_type: credential_path` and names the file, never a value. The operator
+hands credentials over through the vault (a `secrets:` grant in the manifest,
+or `vault_get`), so a refusal means: say what is missing and ask, do not look
+for another way to read the file.
+
+The list:
+
+- anywhere on a path: `.ssh/`, `.aws/`, `.kube/`, `.docker/`, `.gnupg/`, `gcloud/`;
+- directly under `.config/`: `gh/`, and any directory whose name starts with
+  `gcloud`, `gws` or `gog` (the Google Cloud and Google Workspace CLIs);
+- by name: `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.git-credentials`,
+  `.vault-key`, `.env` and `.env.*`, `credentials*.json`, `token*.json` and
+  `tokens*.json` (not `tokenizer.json`), `client_secret*.json`;
+- `*.pem` and `*.key` under the home directory.
+
+Documentation files (`*.example`, `*.md` and the like) named like one of these
+stay readable, except inside a listed directory. The gate resolves the path
+before it decides, so neither a symlink nor a glob reaches a listed file:
+`read_file` checks the requested path and its fully resolved real path, so a
+link to a listed file or a file under a linked directory is refused. `exec`
+refuses a command when any argument, redirection or string inside it names a
+listed path (spelled with `~`, `$HOME` or `${HOME}` or not), when a glob or
+brace word expands onto one (expansion is bounded and confined to the home
+directory and the workspace; a final `**` matches files too), and when a word
+is a symlink that resolves onto one — a bare filename included, when it names
+an entry in the directory the command runs in. That directory is the
+workspace, or where an earlier `cd`/`pushd` (or `-C` on `git`, `make` or `tar`)
+to a literal path moves it, behind a group, keyword or wrapper too
+(`{ cd ~; …; }`, `if cd ~; then`, `builtin cd ~`); a relative glob or brace
+word expands there too. An unquoted `cd`, `pushd` or `popd` anywhere else in a
+command (`xargs cd`), an `eval`, or `env --chdir`/`env -C` makes the directory
+unknown for the rest of the command.
+After a `cd` to a directory the text does not spell, a printing command's
+relative glob that could match a secret's name (`*.key`, `id_*`, `*`) is
+refused; one that could not (`*.txt`) runs. The printing gate lets a bare `*.key`-shaped word
+that names no file through (`jq -r .key`); after a `cd` it looks the word up
+where the `cd` lands, and after a `cd` to a directory the text does not spell
+(`cd "$D"`, `cd -`, `popd`) it refuses the word as before. `ls`, `test`/`[`, `stat`, `wc` and `du` are let through, because they
+report on a file without reading it — except when a pipeline feeds their output
+to a reader (`ls ~/.ssh | xargs cat`), which is refused. An uploader reads its
+file operand and sends it over the network, the same leak a printer makes, so
+that operand gets the printer's check: `curl -d @X`/`--data-binary @X`,
+`curl -T X`/`--upload-file X`, `curl -F k=@X`, `wget --post-file=X`/`--body-file=X`,
+and the local source operands of `scp`/`rsync`/`sftp` (a `host:` operand is
+remote, not a read). The check runs before
+the sandbox decision, so it applies inside a container too. `execute_code`
+refuses a snippet whose source names a listed path, and a snippet that reads
+through the `read_file` tool gets the same resolved check. The masked
+`read_file` view of the instance env file (`robothor.env`, `connectors.env`)
+for the verified owner is unchanged. `.env` and `.env.*` are on the list and
+are not masked.
 
 ### Calling an API from code: `genus_tools`, not `curl`
 
@@ -1299,6 +1694,120 @@ declared: a fixed, repeatable pipeline with its own steps, timeout and run
 history. Use `spawn_agent` for open-ended work that one agent should reason
 through.
 
+### Workspaces (`room_*`)
+
+A workspace (code: a *room*) is a company-owned conversation below a person's
+main conversation: a scheduled **report** that publishes editions, or another
+conversation with an **agent**. The main agent creates, changes, shares and
+reads workspaces for the person it is talking to. The rules live in
+`robothor/rooms/definition.py`, which the bridge's `/api/rooms` routes call as
+well, so a workspace made in chat and one made in the dashboard are checked the
+same way. What people see and may do in a workspace is
+[Workspaces](WORKSPACES.md).
+
+| Tool | Does | Needs |
+|---|---|---|
+| `room_create` | `kind` report or agent, `title`, `instructions`, optional `agent_id` (default: the main agent), `schedule`, `tz`, `default_grain`, `share_with` | a staff role (not viewer) |
+| `room_update` | `room_id`, `expected_rev`, `changes` (`title`, `instructions`, `schedule_text`, `tz`, `default_grain`, `paused`, `notify_default`) | assigned, or owner/admin |
+| `room_list` | `scope` `mine` (default) or `all` | `all`: owner/admin |
+| `room_read` | `room_id`, `editions` (3), `messages` (10) | any access |
+| `room_share` / `room_unshare` | `room_id`, `user` (id or email), `assigned`. Re-sharing a member keeps their role unless `assigned` is given; `assigned: false` and unshare never touch the run-as user or the last assigned member | assigned, or owner/admin |
+| `room_archive` | `room_id`; the schedule stops | assigned, or owner/admin |
+| `room_duplicate` | `room_id`; the caller's own copy | shared or more |
+| `room_restore_revision` | `room_id`, `rev`; writes a new revision equal to it | assigned, or owner/admin |
+| `room_admin_reassign` | `room_id`, `user`; assigned and the run-as user | owner/admin |
+| `room_run` | `room_id`, `preview`, `period` (`{grain, start, end}`); runs a report workspace now | shared or more (a paused one: assigned, or owner/admin) |
+| `room_task_accept` | `room_id`, `task_id`; the task becomes the caller's (`crm_tasks.assignee_id`). Someone else's is refused, naming who has it; a task workspace's own task is never taken from inside it | shared or more, not archived |
+| `room_task_dismiss` | `room_id`, `task_id`; a suggested task only, which then never returns | shared or more, not archived |
+| `room_open_task` | `task_id`; the task's own workspace, made on first open | a staff role (not viewer) to create one |
+| `room_propose_email` | `to`, `cc`, `subject`, `body` (plain addresses, no attachments), optional `room_id` (default: the workspace the turn is in); proposes, never sends | the person's own turn in a task workspace whose open task is assigned to them |
+
+- **Who is asking.** Always the human on the run, from the tool context
+  (`user_id`, `user_role`), never the agent. An unverified identity is refused
+  by every tool. A run with no person behind it (cron, hook, workflow) may use
+  only `room_read`, only for the room the run-context carrier
+  (`robothor.rooms.run_context`) binds the run to, and only with the access
+  that room's run-as user holds at that moment. A run bound to no room reads
+  nothing, whatever id it is given.
+- **Checked before anything is written.** The instructions and title go through
+  the injection scanner (`robothor/engine/cron_safety.py`); the schedule through
+  `cron_parse.parse_schedule`, refusing a one-off (a schedule repeats) and
+  allowing anything that parser allows any user cron, with no workspace minimum
+  of its own; the agent must be
+  one this instance can load; every `share_with` entry must be an active account
+  of the same company. A refusal saves nothing.
+- **Definitions cannot be overwritten by accident.** Every change writes a
+  numbered revision and needs the `rev` the caller read (`room_read`); a stale
+  one returns `current_rev`. Pausing writes no revision but still checks it.
+  A shared caller is refused with an offer of `room_duplicate`. A room keeps its
+  agent; duplicate it to use another.
+- **The schedule row.** A scheduled workspace has one `user_cronjobs` row with
+  `room_id` and `run_as_user_id` (the creator, until an admin reassigns it),
+  read in the room's `tz` (UTC when the room has none; a plain
+  `register_user_cron` job carries no zone and keeps the host's). A unique
+  index (migration 170) keeps it to one row per room. It follows every change
+  of schedule or instructions, pause, resume (the next run is computed from
+  now), archive, restore and reassignment; a change that leaves the schedule
+  and its running state alone (an instructions edit) keeps the next run. A
+  duplicate of a scheduled workspace starts paused. The generic
+  user-cron tick skips room rows: a room's run is started by the rooms
+  scheduler, in the room, as its run-as user.
+- **Nothing leaks.** Not found and no access give the same answer, which names
+  neither the room nor its id. `room_list` shows only the caller's rooms unless
+  an owner or admin asks for `all`. `room_read` shows another person's preview
+  edition to nobody.
+- **What comes back is data.** `room_read` and `room_list` return text other
+  people and earlier runs wrote, so their results reach the model inside the
+  `<untrusted_content>` boundary (`EXTERNAL_DATA_TOOLS`), like `web_fetch`.
+- **Every result that names a room carries `link`** (`/?v=chat&room=<id>`), and
+  the descriptions tell the agent to give it.
+
+**Tasks in workspaces** (`robothor/rooms/tasks.py`, which the bridge's task
+routes call too). A published edition's suggestions become CRM tasks waiting
+for a person (`requires_human`, no agent, never tagged `thread`), one per
+suggestion key per workspace: a key that was accepted or dismissed is not
+created again, and a preview creates none. `room_task_accept` is how a person
+takes one; `room_task_dismiss` is how they say it does not apply. Use
+`room_open_task` when the person wants to work any CRM task with an agent: the
+first opener creates the task's workspace (run by the task's agent, or the
+default chat agent, seeded with the task as data) and is assigned to it. After
+that only the task's assignee joins by opening it, and never someone who was
+removed; anyone else is told to ask for it to be shared. Opening a planner
+task changes nothing about the task. The three task tools act only in the person's own
+run: a sub-agent's run (which inherits its parent's person) is refused, checked
+on its `agent_runs` row. An action the agent proposes in a task
+workspace during the assignee's own turn can be approved by that person (see
+"Member approval" in [System architecture](SYSTEM_ARCHITECTURE.md)); every
+other proposal waits for an operator.
+
+**Emailing from a task workspace.** Use `room_propose_email` when the person
+asks the agent to send an email about their task: it proposes the exact email
+and sends nothing. Show the person the whole draft, then say it waits for their
+approval in their approvals; once they approve, it is sent once and a receipt
+appears in the workspace. The email is sent from the company's assistant
+mailbox, with replies going to the person. It works only in the person's own
+conversation in a task workspace whose open task is assigned to them (never in
+a report or agent workspace, a scheduled run or a sub-agent), refuses anyone
+who opted out of contact (checked again when it is sent), and takes no
+attachments. A `member` cannot call `gws_gmail_send` at all; this is their
+only way to send.
+
+**How they reach an agent.** `room_*` is an opt-in family (`ROOM_TOOLS` in
+`OPT_IN_TOOLS`): the main agent is always given it, with or without a
+`tools_allowed` list, and `tools_denied` still wins; any other agent gets a
+tool only by naming it (`tools_allowed`, or `tools_opt_in`). RBAC is the other
+half, seeded by migration 169: `member` and `user` allow `room_*` and deny
+`room_admin_*`, `viewer` allows `room_list` and `room_read`, `owner` and
+`admin` keep `*`. A tenant tunes it with `role_permissions` rows (for example
+denying `room_create` to `member`) and per person with `user_permissions`.
+
+**Which to use.** For a report or recurring piece of work that people will
+open, read and share, use `room_create` with a schedule. Use
+`register_user_cron` only to re-run yourself later with a prompt: it has no
+workspace, no sharing, no editions and no run-as user. Before `room_create`,
+restate the title, the period, the schedule, the data sources and who it is
+shared with, and get a yes; before `room_update`, show the change.
+
 ### Knowledge base (`kb_*`)
 
 Curated reference documents, grouped in collections named `<plugin>/<topic>`
@@ -1344,6 +1853,377 @@ read; the plugins the loader reports are still listed. The tool is read-only.
 what it does, whatever provides it. [Plugins](PLUGINS.md#seeing-what-a-plugin-shipped)
 covers the same data on the dashboard and the admin API.
 
+### Child tenants: `org_overview`, the `tenant` argument and `dry_run`
+
+In a [tenant hierarchy](runbooks/TENANT_HIERARCHY.md) a parent tenant's agent
+can read and act in its child tenants. Which tenants a run may reach is decided
+once, when the run starts (see the runbook's
+[Agents in a parent tenant](runbooks/TENANT_HIERARCHY.md#agents-in-a-parent-tenant)).
+A sub-agent run and a benchmark run never reach another tenant, and neither
+does a run a person started without a verified identity, whatever grants the
+agent has.
+
+**`org_overview`** takes no arguments. It returns `as_of` and one entry per
+tenant: the run's own tenant first, then every tenant it may reach. Each entry
+has `tenant_id`, `display_name`, `parent_id`, `runs_24h`, `failures_24h`,
+`runs_7d`, `failures_7d`, both success rates, `cost_usd_24h`, `cost_usd_7d`,
+`top_failures`, `agents_with_consecutive_errors`, `overdue_schedules` (enabled
+and more than 15 minutes late), `tasks` (`open`, `overdue`, and the five
+oldest overdue with `priority`, `overdueDays` and `ageDays`), `last_activity_at`, and a
+`status`:
+
+| `status` | Meaning |
+|---|---|
+| `ok` | Ran in the last 7 days, nothing below needs attention. |
+| `attention` | A failure in 24 hours, an agent with consecutive errors, an overdue schedule, or an overdue task. |
+| `no_activity` | No runs in 7 days. `last_activity_at` says when it last ran. Not healthy, just quiet. |
+| `error` | That tenant could not be read; the others are still answered. |
+
+A run that reaches no other tenant gets its own entry and a `note` saying so.
+Benchmark spend is not broken out per tenant. The five oldest overdue tasks of
+the caller's own tenant are those the caller may read under data scoping, as
+`list_tasks` would show them; the counts are the tenant's, as
+`list_tasks_summary` shows them. The tool is read-only, and each child it reads
+leaves an audit row.
+
+**The `tenant` argument.** The tools below take an optional `tenant`: a child
+tenant's id, as `org_overview` lists them. The call then runs in that tenant,
+with the database scope bound to it, exactly as the same call made by that
+tenant's own agent would. Without `tenant` a call is unchanged. Naming a tenant
+the run cannot reach, or one that does not exist, is refused with the same
+sentence, and nothing runs; so is a `tenant` that is not a string or is longer
+than 128 characters. Naming `tenant` on any other built-in tool is refused
+too. An external MCP server's tool or a plugin tool whose own schema declares a
+`tenant` (or `dry_run`) parameter gets it untouched: the engine does not read
+it, refuse it or audit it as a crossing.
+
+- Reads: `list_agent_runs`, `get_agent_run`, `list_agent_schedules`,
+  `get_agent_stats`, `list_agent_reviews`, `get_agent_review`,
+  `get_agent_performance_summary`, `list_tasks`, `get_task`,
+  `list_tasks_summary`, `list_notes`, `get_note`, `list_people`, `get_person`,
+  `list_companies`, `get_company`, `list_conversations`, `get_conversation`,
+  `list_messages`, `search_records`, `get_contact_360`,
+  `list_contact_messages`, `devops_query_metrics`, `datadog_logs_search`,
+  `datadog_logs_aggregate`, `datadog_spans_search`, `datadog_trace_get`,
+  `datadog_monitors_list`, `datadog_metrics_query`.
+- Writes: `create_task`, `update_task`, `create_note`, `update_note`,
+  `send_notification`. Only the verified owner of the run's own tenant, on a
+  top-level run, may update a task or create or update a note in a child. Any
+  run that reaches the child may create a task or send a notification there.
+
+`search_memory` is not on the list: it adds recall from installed memory
+providers, which are not per tenant. `classify_run_failure` is not either: it
+compares a run with this engine's start time, and a child's runs belong to
+another engine.
+
+The list tools above (`list_tasks`, `list_notes`, `list_people`,
+`list_companies`, `list_conversations`, `list_agent_runs`,
+`list_agent_reviews`) also return `as_of`, and each row an `ageDays` counted
+from when it was created, with or without `tenant`.
+
+**`dry_run: true`** on any of the writes checks the call exactly as the real
+one and changes nothing. The result says what would happen: `would` (the
+fields a create or a notification would send) or `changes` (each field an
+update would change, `from` and `to`, read from the record in that tenant). A
+missing record or a malformed id is an `error`, as it would be for the real
+call, and so is a record the caller may not read under data scoping. `dry_run`
+without `tenant` is a dry run in the run's own tenant, audited like the real
+call. `dry_run` must be the boolean `true` or `false`; any other value
+(`"true"`, `1`, `null`) is refused and nothing runs.
+
+Every call that names another tenant, allowed or refused, dry run or not,
+writes an `agent.cross_tenant_call` audit row naming the home tenant, the
+target tenant, the user, the tool and the outcome, including one answered from
+an earlier identical call (outcome `repeat`) or replayed from the effect
+ledger (outcome `replay`).
+
+**`org_watch`** reports what changed across the same tenants since its last
+call. It takes `daily` (default false) and `preview` (default false) and
+returns `changes`, `briefing`, `as_of`, `tenants_seen`, `stored` and
+`limited`. A change is an agent that started failing (with the most frequent
+failure class), an agent with new consecutive errors, a schedule that became
+overdue, a newly overdue task (with its age), more overdue tasks than the five
+listed, a tenant that went quiet or could not be read, a status moving between
+`ok` and `attention`, and each problem clearing. A problem already seen is not
+reported again; a tenant that could not be read keeps the problems it had
+rather than being reported as recovered. `briefing` is plain text, one
+paragraph per company that changed, naming it by display name, and is empty
+when nothing changed. `daily: true` puts every company's current state first,
+problems and persisting problems before healthy companies, with the as-of
+time. The first call (or one after the snapshot was deleted) reports every
+problem present. `limited` is true when the run reaches only its own tenant,
+and a `note` says the parent has not granted child access. A limited
+scheduled run stores its own tenant's state and keeps the children's.
+
+`org_watch` stores what it saw in the run's own tenant's
+`org_watch_snapshot` memory block only on a scheduled or system run (cron and
+heartbeat, hook, event, workflow, channel event) and only without
+`preview: true`, so it is not read-only. A run a person started (chat, Slack,
+Telegram, a plugin channel), with or without a verified identity and whatever
+it reaches, gets the report and never stores: the result has `stored: false`
+and a `note` saying the next scheduled watch still reports it. That block is engine state: `memory_block_read`,
+`memory_block_write`, `append_to_block` and `memory_block_list` refuse or omit
+it, and the warm-up never loads it. Any text the briefing repeats from it is cut
+to one short line. Because it is not read-only, plan mode does not offer it,
+and a benchmark run never gets it. It never sends anything; the agent that
+called it delivers the briefing. Each child it reads leaves an audit row, as
+for `org_overview`.
+
+**Which to use.** Ask `org_overview` first for "how are the companies doing?":
+one call covers every company and shows which one needs attention. Then drill
+into that company by calling the ordinary tool with `tenant`, for example
+`list_tasks` with `tenant` and `overdue: true`. Use `org_watch` only on a
+heartbeat or schedule, to brief the owner when something changed: called from
+chat it records nothing and only repeats what the next beat will report. Use `dry_run` before any
+write in another tenant, and show the operator what it would change.
+
+### A child company's own tools: `org_tools`, `org_tool_read`, `org_tool_write`
+
+A run is shown these three up front only when it reaches another tenant, and
+its ORGANISATION block names them; any other run finds them through
+`tool_search`, so an instance with no child tenants pays nothing for them.
+
+Connectors (plugins) are installed per company: a child tenant's plugins run
+in the child's engine and are not in the parent's. These three tools let a
+parent's agent use a child's own tools anyway. The call goes home engine →
+bridge → the child's engine, which runs the tool under its own permissions,
+kill switches and audit. Nothing runs in the child's database scope from the
+parent's engine, and engines never call each other directly.
+
+- **`org_tools`** `{tenant?, tool?}`: with no arguments, every reachable child
+  company's plugins (name, version, enabled), its declared remote tools (name,
+  `read` or `write`, a short description) and its plugins' health checks, one
+  entry per company; a company that does not answer is that entry's
+  `status: "error"` only. With `tenant`, that company only. With `tenant` and
+  `tool`, that tool's parameters and notes. Read-only.
+- **`org_tool_read`** `{tenant, tool, args?}`: runs one of the child's
+  declared read tools and returns `outcome` and `result`. Read-only.
+- **`org_tool_write`** `{tenant, tool, args?, dry_run?}`: runs one of the
+  child's declared write tools. `dry_run: true` returns `outcome: "dry_run"`
+  and `would` without changing anything. `dry_run` goes at the top level:
+  inside `args` it is refused unless the child's tool declares its own
+  `dry_run`, and `org_tool_read` takes none.
+
+A child offers only the tools its plugins declare remote
+([Plugins](PLUGINS.md)), each as a read or a write; a tool may also require an
+attestation the parent's deployment must make (`GENUS_ORG_REMOTE_ATTESTATIONS`,
+for example a signed data agreement). The engine admits a call in this order,
+and refuses with one sentence, sending nothing, at the first that fails:
+
+1. `tenant` must look like a tenant id (anything else reads as unreachable);
+2. a live, top-level run: a sub-agent or benchmark run is refused;
+3. a tenant the run may reach that is not its own. An unknown tenant and an
+   unreachable one get the same sentence; the run's own tenant is refused with
+   a pointer to call the tool directly;
+4. a write: a person-started run by the verified owner. A scheduled or other
+   unattended run never writes;
+5. `dry_run` must be the boolean `true` or `false`.
+
+There is no setting that turns remote tools on or off. A child controls what
+it offers through its plugins' `remote` declarations, its per-tool grants and
+its roles; how an operator stops or narrows them is in the
+[tenant hierarchy runbook](runbooks/TENANT_HIERARCHY.md#using-a-childs-connectors).
+
+The bridge and the child check again (the person must be an owner or admin of
+the parent who may act in the child, an owner for a write; a person-less read
+needs the parent's child data access and a per-tool grant of the child's
+`parent_agent` role). A refusal from the child keeps its code in
+`error_code` (`remote_tool_unknown`, `remote_attestation_missing`,
+`remote_not_permitted`, …) beside the sentence in `error`. A write the child
+cannot account for (`remote_outcome_unknown`, a timeout, a 5xx or any answer
+that is neither a known outcome nor a refusal given before the call ran, or a
+child tool that reported `outcome_unknown` or crashed) is reported with
+`outcome_unknown: true` and a sentence saying the child's system may or may
+not have changed. The effect ledger then holds every later write to that
+same tool in that same company, however it is worded (a reworded retry would
+carry a new request id the child runs again), until it is reconciled; writes
+to another company or another tool, and dry runs, are not held. The refusal
+names the uncertain call by company, tool and a digest of its arguments,
+never the arguments. A plain error the child's tool returned is a finished
+call (`outcome: "error"`), not unknown, and a replay of it still reads as that
+error (the target answers `outcome: "replayed"` with `original_outcome`). A write that ran but whose result is over 256 kB is
+reported as done with `result: null`, `result_withheld` (`reason:
+"too_large"`, its size and the cap) and a note, never as a refusal, so the
+ledger records it and a retry replays it; a read over the cap is refused
+(`remote_too_large`). Each write is journalled in the home effect ledger and
+its effect id travels as the child's dedupe key, so a replay is answered from
+the ledger and never sent twice. Each call can take up to 180 seconds.
+
+Every call, allowed or refused, writes an `agent.cross_tenant_call` row under
+the home tenant with `tool` set to `org_tools`, `org_tool_read` or
+`org_tool_write` and `details.remote_tool` naming the child's tool. That
+includes a write the effect ledger holds before it runs (status `denied`,
+`details.outcome: "held_uncertain"`, and `details.held` naming the uncertain
+call by effect id and digest), and the same goes for any write held while
+crossing into another tenant with `tenant`. The child
+writes its own `agent.remote_tool_call` row, whose `status` is one word (`ok`,
+`error`, `denied`, `dry_run`, `replayed`, `unknown`) and whose
+`details.outcome` holds the exact code. Neither row carries the arguments or
+the child's own error text. Results are wrapped as untrusted
+content: they come from the child's systems.
+
+**Which to use.** For a child's tasks, runs, notes, people and other CRM data,
+pass `tenant` to the ordinary tool (`list_tasks`, `get_agent_run`, …): that
+data lives in the shared database and the `tenant` argument reads it
+directly. Use `org_tools` / `org_tool_read` only when the answer lives in a
+system the child is connected to and this company is not (its practice
+software, its ticketing system). Use `org_tool_write` only when the owner asks
+for a change in chat, preview with `dry_run: true` when the effect is not
+obvious, and never to work around a tool this company has itself.
+
+### Credentials: `vault_get`, `vault_set`, `vault_test`, `vault_list`, `vault_delete`
+
+An agent whose own manifest declares `v2.credentials: operator` holds these
+tools outright. The default chat agent holds them only for credential intake,
+which is narrower on purpose, because by the time the agent calls one it may
+have read an email, a web page or some other tool output:
+
+- **Who:** an `owner` or `admin` the channel verified as a registered person
+  (a signed-in webchat account, or a sender `genus user add` registered). A
+  sender Telegram fills in as the owner without a registration is refused
+  with `gate: unverified_sender`.
+- **Where:** a top-level run that person started by typing in chat.
+- **What, this turn, typed:** intake reads only the text the person typed
+  this turn. A quoted message they replied to, the text of a file they attached
+  and a forwarded message (Telegram's `forward_origin`, `forward_from` or
+  `forward_date`) are not theirs, so nothing in them counts. `vault_set` only
+  stores a value that text carries as a whole token (not inside a longer word),
+  that is credential-sized (16 characters or more, or 8 or more with a
+  character that is not a letter or digit, and never letters alone), that is
+  not a URL, a path or an e-mail address, and that sits beside a name for this
+  key in a different token: `NAME=value`, or in the same clause (no newline or
+  `.`, `;`, `!`, `?` between them) within six words of the vault key, a
+  reader's name such as `OPENWEATHER_API_KEY`, or the vendor, where the clause
+  also says it is a credential (key, token, secret, credential, password, API
+  key, or the value right after `name:`). A vendor named in another clause, or
+  only inside the value itself, does not qualify. Otherwise `gate:
+  not_handed_over`, so a value that came from a tool result, a file, a quote or
+  a forward is refused. `vault_delete` only removes a key when one clause of
+  the typed text asks for a removal (delete, remove, revoke, forget, drop,
+  clear, rotate out), names the key and says it is a credential (a store word,
+  or the vault key or a reader's name itself); "drop me the link to my github
+  PR" removes nothing, and `vault_list` only lists when it asks for a list;
+  otherwise `gate: not_requested`. `vault_get` and `vault_test` never return a
+  value and are not narrowed.
+
+Every refusal carries `gate` and `unlock`, the sentence the agent can pass on.
+See [Configuration](configuration.md) for the rest of the rule.
+
+The person's message reaches the model raw for that one turn, or the value
+could not be stored. Every copy kept after it is redacted: chat history, the
+recorded steps, run checkpoints (which resume reads back), and the engine log,
+which records a Telegram message's length, never its text. A checkpoint is
+redacted again when it is read back: the reading process first registers every
+credential-like value the vault stores (not the identifiers it also holds, such
+as a tenant id or a chat id), so a value handed over before a restart is still
+caught, and what the person typed also loses any opaque run of 32 or more key
+characters (a bare hex key has no other shape). What the person pointed at is
+kept: a UUID, a Telegram file id, any run labelled file_id, message_id, trace
+or run_id just before it, a 40-hex commit after commit, sha or a git verb
+(revert, cherry-pick, checkout, bisect, rebase, show, diff), and a 64-hex
+digest after sha256 or digest. A bare hex run with no label is also the shape
+of a generated secret, so it goes. Tool results keep their hashes.
+
+**Every tool result is redacted too.** A tool that returns normally can still
+carry a credential: `exec` printing a CLI credentials file, a provider error
+echoing its headers. Each result passes the secrets redactor before it reaches
+the agent's context, the run's step row, the effects record, the live tool
+stream or a checkpoint: every value the vault has been handed, every credential
+shape the redactor knows, and a `NAME=value` assignment only when the value
+itself looks like a credential (16 characters or more, mixing at least two of
+lower case, upper case and digits, and not a reference such as `$TOKEN` or
+`${API_KEY}`). An unquoted identifier, dotted name, call or number is code and
+is left alone, so `api_key = settings.api_key` reaches the agent as written and
+a file it reads and writes back comes back byte for byte. A call through
+`tool_call` is treated as the tool it reaches. The only exception is a tool on
+`SECRET_RESULT_TOOLS` (in `robothor/engine/session.py`), whose result the agent
+must read: it reaches the agent unchanged and is still masked wherever it is
+stored. The list is empty; `vault_get` and `vault_test` return a fingerprint,
+never a value.
+
+### Running a workspace: `room_run`
+
+`room_run(room_id, preview?, period?)` runs a report workspace now, the same
+run the schedule makes and the dashboard's "Run now" starts
+(`POST /api/rooms/{id}/run` on the engine). Use it for "refresh it now" or "show
+me before anyone sees it" (`preview: true`); use `room_request_period` for a past
+day, week or month someone wants to read, and `room_read` for editions that
+already exist.
+
+- The run builds the edition for the last complete period of the workspace's
+  `default_grain` (or the `period` named), as the workspace's run-as user (re-read
+  from their account at that moment, with their current role), and notifies its
+  members when it publishes. A **preview** builds it for the person you are
+  talking to only: nobody else sees it, nobody is notified, no tasks are created,
+  and nothing is written in the shared conversation.
+- A `period` follows the same rules as `room_request_period`: it must be over in
+  the workspace's time zone, and a day, week (Monday to Sunday) or month must be
+  a whole one; anything else is refused before anything runs.
+- It goes on in the background. The result is the edition being built
+  (`started: true`) and the link. A run already in progress for the same period
+  (for a preview, your own preview of it) is joined (`joined: true`), never
+  started twice; a run for another period is not joined: it waits for the
+  workspace and builds its own edition.
+- A workspace run (scheduled, run now, period or preview) and a sub-agent cannot
+  call it, nor `room_request_period`, nor change or create workspaces: a run that
+  starts runs is a loop. Only `room_read` works there. A person's own turn can.
+- Refused for a viewer, for an archived workspace, and for a paused one unless
+  the caller is assigned to it (or an owner or admin); `room_request_period`
+  follows the same paused rule. Nothing else limits it:
+  any number of runs may start in a day, and a run is never stopped for what it
+  costs. The run's cost and token counts are on its edition's provenance
+  (`cost_usd`, `input_tokens`, `output_tokens`) for anyone reading the report.
+
+### Workspace editions: `room_publish_edition`
+
+`room_publish_edition(room_id, period?, kind?, title, summary, blocks, suggestions?)`
+saves what an agent built in a workspace (a room) as a visual everyone with access
+can reopen. Editions and periods from the reader's side are in
+[Workspaces](WORKSPACES.md#editions-and-periods). Choose it over a `[RENDER:…]` marker whenever the result should
+outlast the chat turn: a marker draws once in the reply, an edition is stored with
+the workspace and listed in its history.
+
+- **Always in a workspace run's toolset.** Inside a workspace run the tool is
+  advertised with its schema to whichever agent the workspace uses, including an
+  agent whose toolset is deferred or whose manifest lists its own `tools_allowed`;
+  the run never has to find it with `tool_search`. A manifest's `tools_denied`
+  still removes it, and role permissions still apply: the role a scheduled run
+  acts as needs an allow for `room_publish_edition` (the seeded `room_*` rows
+  give it to `member` and `user`).
+- **Block props.** The tool's description lists the props each component takes,
+  and a refused block names the ones it accepts with the required ones marked
+  (`unknown props text; accepts: content (required), title`), so a run that
+  cannot look anything up can still correct itself.
+- **Where it works.** Only inside a run whose session is that workspace's own
+  conversation (an interactive turn there, or a scheduled or on-demand run), for a
+  caller who may post there. Anywhere else it refuses, including from a sub-agent
+  the workspace's run spawned: return the result to that run and publish there.
+- **Kinds.** `edition` (the default) covers one period and needs a report
+  workspace; the period is `{grain, start, end}` with ISO dates and defaults to the
+  period the run was started for. `dashboard` is an ad-hoc board in any workspace
+  and takes no period.
+- **Blocks.** At most 40 `{component, props}` blocks, 256 KiB in all, each one of
+  `render_metric_grid`, `render_metric_card`, `render_bar_chart`,
+  `render_line_chart`, `render_pie_chart`, `render_data_table`, `render_markdown`,
+  `render_timeline`, with the props that component renders (a chart's `data` rows
+  need a finite number at `dataKey`; tables at most 500 rows and 30 columns). A
+  refusal names the block index and the prop.
+- **Suggestions.** At most 10 `{key, title, detail?, action_hint?}`; `key` is a
+  stable lowercase slug. Accepting them is a later step, not this tool.
+- **Text.** The title is one line; the summary is plain text of at most 4000
+  characters. Because both are read back into later prompts, hidden characters are
+  removed and every `<`, `>`, `[` and `]` (written directly, as a look-alike, or as
+  an entity however deeply encoded) becomes `‹`, `›`, `(`, `)`: no tag or
+  `[RENDER:` marker can be written there. Everything else is kept as written:
+  `R²`, `½`, `℃`, fullwidth punctuation, `R&D`, ZWJ emoji and ZWNJ in Persian or
+  Indic text. Put visuals in blocks.
+- **Provenance** is written by the server from the run's recorded tool calls, its
+  run id, run-as user and start time. Nothing in the arguments sets it, and neither
+  does anything set the preview flag: a preview run's editions are visible to its
+  requester only and notify nobody.
+- **Revisions.** Publishing a period that already has an edition publishes the
+  next revision of it; earlier revisions stay.
+
 ### Everything else
 
 The full registry is large and changes with the release; `tool_search` over the
@@ -1359,11 +2239,142 @@ agent's own allow-set is the authoritative answer. The families:
 | Notifications | `get_inbox`, `ack_notification`, `send_notification` |
 | Skills | `list_skills`, `invoke_skill` |
 | Plugins | [`plugins_overview`](#what-plugins-contribute-plugins_overview) |
+| Child tenants | [`org_overview`, and `tenant` / `dry_run` on CRM and run tools](#child-tenants-org_overview-the-tenant-argument-and-dry_run) |
+| A child company's own tools | [`org_tools`, `org_tool_read`, `org_tool_write`](#a-child-companys-own-tools-org_tools-org_tool_read-org_tool_write) |
 | Sub-agents | `spawn_agent`, `spawn_agents` (only with `can_spawn_agents`) |
 | Workflows | [`list_workflows`, `run_workflow`, `workflow_runs`](#workflows-list_workflows-run_workflow-workflow_runs) |
+| Workspaces | [`room_create`, `room_update`, `room_list`, `room_read`, …](#workspaces-room_) (the main agent's) |
 | Vision | `view_image`, `analyze_image` (image files — see above); `look`, `who_is_here` (a real camera) |
 | Desktop | `desktop_*` (a real screen) |
 | n8n automations | `n8n_list_workflows`, `n8n_recent_failures` (the n8n monitor's snapshot — see above) |
+
+### Workspace periods: `room_request_period`
+
+`room_request_period(room_id, grain, anchor)` gets a report workspace's edition for
+one period: `day`, `week` (Monday to Sunday), `month`, or a `custom` range of
+any length. The period is whole days in the workspace's time zone
+(`settings.tz`, UTC when unset). `anchor` is a date inside the period
+(`YYYY-MM-DD`; `YYYY-MM` for a month), `start/end` for a custom range, or
+`latest` for the last complete period. Only a period that is over can be
+asked for.
+
+A published edition comes back at once (`started: false`). Otherwise one run
+starts and the building edition comes back (`started: true`); people asking at
+the same moment share that one run. Nothing limits how many periods anyone may
+ask for. A run that was interrupted (cancelled,
+or the engine restarted) fails its edition, so the period can be asked for
+again. A week or
+month run reads the summaries of the day editions inside it as data; it fetches
+its own figures and never adds the days up. Use `room_run` for "run it now" and
+`room_read` to read editions that already exist. The engine route
+`POST /api/rooms/{id}/periods` does the same for the dashboard (200 existing,
+202 started); the bridge reaches it with its engine credential
+and names the person asking.
+
+### When a tool call fails
+
+A tool fails by returning a result with an `error` key. The engine records that
+call's step as failed, with the error as text in `error_message` (an error
+object is recorded by its `message`), so the agent's tool success rate counts
+it. `store_memory` and `record_resolution` refuse a call that lacks their
+required arguments, naming what was missing and what was sent, rather than
+storing an empty fact. `log_interaction` reaches the bridge at `BRIDGE_URL`;
+the bridge refuses it with `agent not authorized` until the calling agent is
+listed in `agent_capabilities.json`.
+
+### When a tool is refused
+
+A refusal is a control declining the call, not the tool failing. Every refusal
+keeps its `error` text. The engine's refusals (plan mode, `tools_allowed`, the wrap-up window, a pre-tool-use hook,
+a guardrail, RBAC for a chat or a scheduled run, a forked task's whitelist,
+`config_get`/`config_set` for a non-owner, `config_set apply=true` without host
+exec, `send_file` to another chat, and every GitHub tool without
+`GITHUB_TOKEN`) also carry:
+
+| Key | Meaning |
+|---|---|
+| `refused` | `true` |
+| `gate` | `role`, `flag`, `allowlist`, `runtime` or `policy` |
+| `gate_name` | the control: `plan_mode`, `tools_allowed`, `rbac`, `owner_role`, `GITHUB_TOKEN`, a guardrail's name |
+| `unlock` | what a person changes for the same call to succeed |
+
+Behavioural rule 21 ships with them: **Relay a refusal as stated** — when a
+tool result has `refused: true` and a `gate`, the agent reads the gate and its
+`unlock`; when the unlock is a call the agent can make now (a deferred tool's
+"call it through `tool_call`", say), it makes that call. When a person can
+unlock it (a permission, an approval), the agent tells them in plain words what
+is needed and who can grant it. It never mentions runtime throttles, internal
+gate names or field names (`gate`, `gate_name`, `unlock`) to the person. A `refused: true` without a `gate` is a redirection,
+not a block: change the call as its `reason` says. When a tool fails or another system refuses the call
+and the result names no gate or unlock, the agent reports what the result
+itself says, says that it does not state the cause, and says that the
+administrator of that system can check. It never attributes a refusal to a
+switch, mode, setting or gate the refusal does not name, even one it saw in
+other tool output.
+
+Any other refusal is final for that action for the rest of the run. The agent stops and
+offers who can grant it. It never seeks the same effect through another tool,
+shell or code execution, another credential or connection, or by reading
+source, configuration or the environment to find a way round. A message to an
+end customer carries no error text, tool names, setting names or ids. Never say
+you cannot do something no tool refused: if a tool you have can do it, do it.
+
+The engine backs this up. Within one run, a call identical in tool and
+arguments to one that was refused or denied (an engine gate, or an HTTP 401 or
+403 answer) is not made again: it returns at once with the original refusal
+and an instruction not to retry, and logs `outcome=refused reason="repeat of a
+refused call"`. A plain error, a timeout or a gate-less redirection (the repeat guard's
+"change the call") is never short-circuited, and a call a `tool_call` wrapper
+makes (a deferred tool's unlock) always runs, as does a workflow step, which
+keeps its own declared retries.
+
+The "What you can do here" block says the same: a refusal by one of the gates
+it lists names the gate and the unlock, and the person is told in plain words
+what is needed and who can grant it; a refusal that names no gate is relayed in
+its own words; rule 21 says when a refusal is final.
+
+Behavioural rule 22 covers an interactive turn: lead with the answer; use the
+agent's own tools before asking a question, and never ask the person for facts
+the platform holds (tenants, companies, agents, links, lists); say once, in one
+sentence, what cannot be seen and then report what can; and say how old a
+record is when that matters, never presenting an old record as current. Rule 13
+keeps asking for intent only: what the person wants, not facts the agent can
+look up.
+
+A direct call to a tool the agent is granted but that a deferred turn left out
+of its schemas is refused with gate `policy`, name `deferred`, and the unlock
+to call it through `tool_call`; only a tool outside the grant gets the
+`allowlist` refusal naming `tools_allowed`.
+
+The repeat guard's `refused: true` (an identical call run too many times) has
+no `gate` on purpose: it asks for a different call, not a person.
+
+A handler that refuses builds its payload with
+`robothor.engine.refusal.refusal()`.
+
+### What an agent is told it can do
+
+Every agent's system prompt carries
+a "What you can do here" block after its instruction and bootstrap files: the
+capabilities its granted tools give it (`exec`, `write_files`, `git_pr`,
+`coding_jobs`, `browser`, `spawn`, `vault_set`, `send_mail`, and `host_exec` for
+`main`), and for each one it lacks, the gate and the unlock (a manifest key, or
+a setting such as `ROBOTHOR_CODING_REPO_ROOTS` or `ROBOTHOR_HOST_EXEC_SOCKET`).
+`vault_set` is listed as available when the manifest declares
+`credentials: operator` under `v2:`, or, for the default chat agent, in an
+owner's or admin's own chat where the build has credential intake. Coding jobs
+are available when `ROBOTHOR_CODING_REPO_ROOTS` is set, or a coding workspace
+is. Credential intake and the coding workspace (`ROBOTHOR_CODING_WORKSPACE`)
+count only in a build that has them: the block asks the vault handler and the
+coding settings, not the environment, so a variable this build does not read is
+never offered as a fix. The block tells the agent to relay a refusal's gate and
+unlock, since every refusal carries them.
+It reads only the manifest and the engine's settings, so it is the same on every
+turn of a conversation and the prompt prefix stays cacheable; a settings change
+that alters it rebuilds the prompt. `genus doctor --category capabilities
+--agent <id>` prints the same assessment, plus the two facts the prompt leaves
+to call time: whether `GITHUB_TOKEN` resolves and whether the Claude Code CLI is
+installed.
 
 ### `read_file` — documents, not just text
 
@@ -1383,6 +2394,9 @@ pointer to `view_image`; any other binary file returns its size and guessed MIME
 type instead of a decode error. Telegram attachments in these formats are
 extracted into the agent's first turn by the same code
 (`robothor/engine/file_extract.py`). Secret-path refusals run first, unchanged.
+A directory is not an error: `read_file` returns its entries (as
+`list_directory` does, unfiltered) with `"is_directory": true` and a note to
+read one of them.
 
 ---
 
@@ -1392,10 +2406,17 @@ extracted into the agent's first turn by the same code
 vocabulary** — the words a person uses, which are rarely the words a schema
 uses. Nobody asks to "search Gmail messages"; they ask to "check my email".
 
-* A keyword hit counts as much as a hit on the tool's own name.
+* A keyword hit counts as much as a hit on the tool's own name, with one
+  exception: the query's **head**, its last content word that is not a verb
+  ("tasks" in "the five most urgent open tasks"), scores a tool named for it
+  at the weight of the query's rarest word. Rare words count for more, so
+  without this a tool whose keywords said "open" (a pull request) ranked above
+  every `*_task` tool.
 * A verb ("read", "check", "cancel") only earns its routing bonus for a tool
   whose vocabulary mentions the **object** the query named. That is what keeps
   `read_file` behind Gmail for "read my emails".
+* On an equal score an opt-in tool (`OPT_IN_TOOLS`: the coding driver,
+  review posting, ticket writes, `run_workflow`) ranks below a plain one.
 * Ties break on keyword coverage, then name. They used to break alphabetically,
   which is how `browser` came first for "check my email".
 * The description comes back **whole**. It used to be cut at 200 characters,
@@ -1414,6 +2435,7 @@ because they are not part of the function-schema contract.
 genus doctor --category agents
 genus doctor --category tools
 genus doctor --category calendar
+genus doctor --category capabilities --agent main
 ```
 
 **`agents.tools_named_but_not_granted`** — for each agent, the registered tool
@@ -1426,6 +2448,13 @@ Results name agents and tools, never instruction text. "Registered" means a
 built-in, an adapter route, or a tool a loaded plugin declares; a disabled or
 failed plugin's tools still resolve to nothing.
 
+**`tools.deferred_tools_reachable`** — every `tools_allowed` entry is either
+in the always-loaded core or registered with words `tool_search` can match
+(an adapter tool counts by its name, since its schema is only known once the
+engine connects), and every registered schema — built-in or plugin — has at
+least one searchable word in its name, description or `keywords`. A granted
+tool that fails this is one a deferred agent can never reach.
+
 **`calendar.operator_calendar_writable`** (required, and skipped entirely on an
 instance where no agent holds a calendar tool) — the instance's Google account
 lists the operator's calendar with `accessRole` `owner` or `writer`. Without it
@@ -1436,12 +2465,40 @@ instance (`ROBOTHOR_WORKSPACE_PROVIDER=microsoft365`) it passes with a note
 instead: the owner's Exchange calendar is checked by
 `workspace.m365_connection` (see [Microsoft 365](workspace/microsoft365.md)).
 
+**`sandbox.runtime`** and **`sandbox.policy`** (`genus doctor --category
+sandbox`) — whether a container runtime answers on this engine, and for each
+agent holding `exec`, where its commands would run for an owner and for a member
+(`sandbox`, `host`, `host (degraded)`, `refuse`, or `run fails` with the
+playground off). Neither fails on its own: an instance with no podman is not
+broken unless an agent asks for a container.
+
 **`tools.exec_allowlist_bypasses_denied_tool`** — an `exec_allowlist` regex
 that admits a Google CLI (`gog gmail send`, `gws calendar events insert`) for
 an agent whose `tools_denied` names the native tool for the same action. The
 denial reads as a policy and is not one: the same account is reached through
 `exec`, past the do-not-contact check, the duplicate-reply guard, the threading
 and the benchmark gate.
+
+**`tools.inability_copy`** — instruction text that tells the agent it cannot
+do something ("I cannot …", "You can't …" at the start of a sentence or list
+item, outside code fences and HTML comments). The agent repeats such a line to
+the person whether or not it holds the tool, and it outlives the restriction it
+described. Say why and what unlocks it instead, or leave the gate to the
+engine, whose refusals name it.
+
+**`capabilities.agent`** (info) — one row per `<agent>:<capability>`: a pass
+for what the agent can do, a fail naming the gate and the unlock for what it
+cannot. Not a verdict on the instance; it is where to look when an agent says it
+cannot do something the person expected. `--agent <id>` reports one agent.
+
+**`capabilities.remote_tools`** (recommended) — when the tenant has child
+tenants, fails for each agent that uses the
+remote tools (`main`, and any agent granted `org_tools`, `org_tool_read` or
+`org_tool_write`) which the bridge's `agent_capabilities.json` lists without
+`"GET /api/org/remote/*"` and `"POST /api/org/remote/call"` in its
+`bridge_endpoints`, naming the file and the patterns to add. An agent the file
+does not list passes: the remote routes are authorised by the `org:remote`
+scope.
 
 ### Autonomy first
 

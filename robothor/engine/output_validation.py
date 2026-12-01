@@ -22,6 +22,12 @@ class _Validation:
 _validation: ContextVar[_Validation | None] = ContextVar("workflow_output_validation", default=None)
 
 
+def has_active_output_validation() -> bool:
+    """Return True when a deterministic workflow output validator is active."""
+    state = _validation.get()
+    return bool(state is not None and state.active)
+
+
 @contextmanager
 def output_validation_scope(
     validate: Callable[..., Any], *, max_repairs: int = 2

@@ -23,7 +23,9 @@ from __future__ import annotations
 import ast as _ast
 import asyncio
 import contextlib
+import json
 import logging
+import math
 import operator as _op
 import re
 import time
@@ -46,12 +48,14 @@ from robothor.engine.models import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from robothor.engine.config import EngineConfig
     from robothor.engine.runner import AgentRunner
 
 from robothor.engine import workflow_budget  # noqa: E402
+from robothor.engine.lanes import Lane, run_slot  # noqa: E402
 from robothor.engine.sanitize import sanitize_log as _sanitize  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -71,6 +75,74 @@ IN_FLIGHT_STEP_KEY = "_in_flight_steps"
 #: first dispatch does not pay for a close-out UPDATE that can only ever match
 #: zero rows. Survives suspend/resume with the rest of the context.
 DISPATCHED_STEPS_KEY = "_dispatched_steps"
+
+#: Ceiling on the JSON stored for one step's ``tool_input`` or ``tool_output``.
+#: A larger payload is replaced by a truncation marker carrying a preview, so
+#: one oversized tool call can neither bloat the table nor fail the run.
+STEP_IO_MAX_BYTES = 64 * 1024
+
+
+def _jsonb_safe(value: Any) -> Any:
+    """``value`` with NUL characters dropped and non-finite floats as text."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {
+            (k.replace("\x00", "") if isinstance(k, str) else k): _jsonb_safe(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_jsonb_safe(v) for v in value]
+    return value
+
+
+def _jsonb_default(value: Any) -> str:
+    return str(value).replace("\x00", "")
+
+
+def _capped_json(value: Any, limit: int = STEP_IO_MAX_BYTES) -> str | None:
+    """Serialise a step input or output for JSONB, capped at ``limit`` bytes.
+
+    Over the cap, the value becomes ``{"_truncated": true, "original_bytes":
+    N, "preview": "<the start of its JSON>"}``, still valid JSON and still
+    within the cap.
+    """
+    if value is None:
+        return None
+    # allow_nan=False and no NUL: Postgres JSONB rejects both, and a rejected
+    # value would lose the whole step row, not just this column.
+    text = json.dumps(_jsonb_safe(value), default=_jsonb_default, allow_nan=False)
+    size = len(text.encode())
+    if size <= limit:
+        return text
+    preview = text.encode()[:limit].decode("utf-8", "ignore")
+    while True:
+        marker = json.dumps(
+            {"_truncated": True, "original_bytes": size, "preview": preview},
+            ensure_ascii=False,
+        )
+        excess = len(marker.encode()) - limit
+        if excess <= 0 or not preview:
+            return marker
+        preview = preview[: max(0, len(preview) - excess)]
+
+
+def _stored_tool_input(result: WorkflowStepResult) -> str | None:
+    """A step's tool input as it is persisted: redacted, then capped.
+
+    The same rule as ``agent_run_steps.tool_input``
+    (``session.record_tool_call``): the row outlives the run and is served by
+    the run-detail routes, so a credential-named argument or a ``vault_set``
+    value is stored as the placeholder. The tool itself still receives the
+    real arguments from ``result.tool_input``.
+    """
+    from robothor.secrets.redaction import redact_tool_arguments
+
+    if result.tool_input is None:
+        return None
+    return _capped_json(redact_tool_arguments(result.tool_name or "", result.tool_input))
 
 
 # Safe expression evaluator for workflow templates/conditions. Replaces raw
@@ -195,9 +267,9 @@ _RATE_LIMIT_WAIT_SECONDS = 5
 _MAX_RATE_LIMIT_WAIT_SECONDS = 30
 
 
-def _run_lock_key(wf: WorkflowDef) -> str:
-    """The one lock key a workflow's runs take and release."""
-    return f"workflow:{wf.id}"
+def _run_lock_key(wf: WorkflowDef) -> str | None:
+    """The one lock key a workflow's runs take and release; None when they overlap."""
+    return None if wf.concurrent else f"workflow:{wf.id}"
 
 
 def _retry_delay(attempt: int) -> int:
@@ -247,9 +319,16 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             cron=t.get("cron", ""),
             timezone=t.get("timezone", "America/New_York"),
             requeue_if_busy=bool(t.get("requeue_if_busy", False)),
+            concurrent=bool(t.get("concurrent", False)),
         )
         for t in data.get("triggers", [])
     ]
+    # A concurrent workflow is never busy, so a busy requeue could never fire.
+    if any(t.concurrent for t in triggers) and any(t.requeue_if_busy for t in triggers):
+        raise ValueError(
+            f"workflow {data.get('id')!r}: a concurrent trigger cannot be combined with "
+            "requeue_if_busy (concurrent runs are never busy)"
+        )
 
     def _parse_step(s: dict[str, Any], *, inside_parallel: bool = False) -> WorkflowStepDef:
         step_type = WorkflowStepType(s.get("type", "noop"))
@@ -270,6 +349,16 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             # run has one resume point, not one per branch. Gate BEFORE the
             # parallel step instead.
             raise ValueError(f"step {s.get('id')!r}: approval steps cannot run inside parallel")
+
+        if step_type in (WorkflowStepType.LLM, WorkflowStepType.CLASSIFY):
+            if not s.get("prompt"):
+                raise ValueError(f"step {s.get('id')!r}: {step_type.value} steps require a prompt")
+            if step_type == WorkflowStepType.CLASSIFY:
+                cats = s.get("categories")
+                if not isinstance(cats, list) or not [c for c in cats if str(c).strip()]:
+                    raise ValueError(
+                        f"step {s.get('id')!r}: classify steps require non-empty categories"
+                    )
 
         if step_type == WorkflowStepType.APPROVAL:
             if not s.get("prompt"):
@@ -293,13 +382,20 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             _parse_step(sub, inside_parallel=True) for sub in s.get("parallel_steps", [])
         ]
 
+        tool_args = s.get("tool_args") or {}
+        if not isinstance(tool_args, dict):
+            raise ValueError(
+                f"step {s.get('id')!r}: tool_args must be a mapping "
+                f"(got {type(tool_args).__name__})"
+            )
+
         return WorkflowStepDef(
             id=s["id"],
             type=step_type,
             agent_id=s.get("agent_id", ""),
             message=s.get("message", ""),
             tool_name=s.get("tool_name", ""),
-            tool_args=s.get("tool_args", {}),
+            tool_args=tool_args,
             tool_timeout_seconds=tool_timeout,
             input_expr=s.get("input", ""),
             branches=branches,
@@ -307,6 +403,12 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             parallel_steps=parallel_steps,
             max_concurrent=s.get("max_concurrent", 0),
             prompt=s.get("prompt", ""),
+            system_prompt=s.get("system_prompt", ""),
+            model=str(s.get("model", "") or ""),
+            categories=[str(c) for c in (s.get("categories") or [])],
+            output_schema=s.get("output_schema"),
+            temperature=float(s.get("temperature", 0.0)),
+            max_tokens=int(s.get("max_tokens", 512)),
             approval_timeout_hours=s.get("approval_timeout_hours", 24),
             on_timeout=s.get("on_timeout", "abort"),
             on_reject=s.get("on_reject", ""),
@@ -325,6 +427,19 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             if sid in seen_ids:
                 raise ValueError(f"duplicate step id {sid!r} in workflow {data.get('id')!r}")
             seen_ids.add(sid)
+
+    # An agent step serialises on the agent's own lock and is skipped, not
+    # failed, when that lock is held: two overlapping runs would drop one
+    # event's agent step while its run reads completed.
+    if any(t.concurrent for t in triggers):
+        for step in steps:
+            for candidate in (step, *step.parallel_steps):
+                if candidate.type == WorkflowStepType.AGENT:
+                    raise ValueError(
+                        f"workflow {data.get('id')!r}: a concurrent workflow cannot have "
+                        f"agent steps (step {candidate.id!r}); overlapping runs would skip it "
+                        "while the agent is busy"
+                    )
 
     rate_limit = data.get("rate_limit_per_minute", 0)
     if "rate_limit_per_minute" in data and (
@@ -359,6 +474,13 @@ class WorkflowEngine:
         self.config: EngineConfig = config
         self.runner: AgentRunner = runner
         self._workflows: dict[str, WorkflowDef] = {}
+
+    @property
+    def _rate_slots(self) -> dict[str, float]:
+        """Run id -> the limiter slot its first tool call was given before the
+        run started (execute(rate_slot=...)), until that call takes it."""
+        slots: dict[str, float] = self.__dict__.setdefault("_rate_slot_map", {})
+        return slots
 
     def load_workflows(self, workflow_dir: Path) -> int:
         """Load all workflow YAML files from a directory."""
@@ -432,7 +554,7 @@ class WorkflowEngine:
         from robothor.engine.config import load_agent_config
 
         def _chain(agent_id: str) -> list[str]:
-            cfg = load_agent_config(agent_id, self.config.manifest_dir)
+            cfg = load_agent_config(agent_id, self.config.manifest_dir, trigger_type="workflow")
             if cfg is None:
                 return []
             # model_fallbacks already carries the instance's last-resort model
@@ -503,6 +625,8 @@ class WorkflowEngine:
         user_role: str = "",
         run_id: str | None = None,
         requeue_on_rate_limit: bool = False,
+        rate_slot: float | None = None,
+        on_start: Callable[[], Awaitable[bool]] | None = None,
     ) -> WorkflowRun:
         """Execute a workflow by ID under an explicit caller identity.
 
@@ -518,7 +642,19 @@ class WorkflowEngine:
         ``requeue_on_rate_limit`` says the caller will requeue the event when
         the tool-call rate limit would block the first step, so the run is
         deferred (``skipped``, ``rate_limited``) before it is recorded instead
-        of waiting in place. Only the hook consumer passes it.
+        of waiting in place.
+
+        ``rate_slot`` is a limiter slot the caller already reserved for the
+        first step's tool call (:meth:`reserve_first_step`); the call takes
+        it over instead of asking the limiter again. The hook backlog
+        (``robothor.engine.workflow_backlog``) passes it. A run that does not
+        start leaves the slot with the caller, to release.
+
+        ``on_start`` is awaited once the run holds its lane slot, right before
+        its first step. Returning False means the run must not start (another
+        engine already started this event's run): it ends ``skipped`` with no
+        step run. The hook backlog uses it to claim an event at the moment its
+        run starts, so a run that has started is never started again.
         """
         from robothor.engine.dedup import release
 
@@ -550,7 +686,7 @@ class WorkflowEngine:
         )
         if refused is not None:
             return refused
-        dedup_key = _run_lock_key(wf)
+        dedup_key = _run_lock_key(wf)  # None: a concurrent run holds no lock
 
         # Initialize run
         run = WorkflowRun(
@@ -561,12 +697,16 @@ class WorkflowEngine:
             trigger_type=trigger_type,
             trigger_detail=trigger_detail,
             correlation_id=correlation_id,
-            status=RunStatus.RUNNING,
-            started_at=datetime.now(UTC),
+            # Pending, with no start time, until the lane slot is taken: a
+            # queued run is not running, and the stuck-run alert, the reaper
+            # and duration_ms all read `running` and started_at.
+            status=RunStatus.PENDING,
             context={"steps": {}, **(initial_context or {})},
         )
         if run_id:
             run.id = run_id
+        if rate_slot is not None:
+            self._rate_slots[run.id] = rate_slot
 
         # Record run in DB
         self._persist_run_start(run, wf)
@@ -580,9 +720,17 @@ class WorkflowEngine:
 
         try:
             try:
-                with workflow_budget.workflow_deadline(workflow_id, wf.timeout_seconds):
-                    async with asyncio.timeout(wf.timeout_seconds):
-                        await self._execute_steps(run, wf)
+                # The lane slot before the clock: queue time is not run time. A
+                # concurrent hook workflow's runs overlap by design: their own lane.
+                async with run_slot(Lane.HOOKS if wf.concurrent else Lane.BACKGROUND):
+                    if on_start is not None and not await on_start():
+                        run.status = RunStatus.SKIPPED
+                        run.error_message = "Skipped: this event's run was already started"
+                    else:
+                        self._mark_run_running(run)
+                        with workflow_budget.workflow_deadline(workflow_id, wf.timeout_seconds):
+                            async with asyncio.timeout(wf.timeout_seconds):
+                                await self._execute_steps(run, wf)
             except TimeoutError:
                 run.status = RunStatus.TIMEOUT
                 run.error_message = self._timeout_message(run, wf)
@@ -653,7 +801,11 @@ class WorkflowEngine:
 
             return run
         finally:
-            await release(dedup_key)
+            # A slot the first call never took (the run ended first) stays
+            # counted: the run was admitted on it.
+            self._rate_slots.pop(run.id, None)
+            if dedup_key is not None:
+                await release(dedup_key)
 
     def _resolve_identity(
         self,
@@ -715,13 +867,15 @@ class WorkflowEngine:
 
         Returns None with the lock held, or an unrecorded ``skipped`` run with
         the lock free: the workflow is already running, or (for a caller that
-        requeues) the tool-call rate limit would block its first step.
+        requeues) the tool-call rate limit would block its first step. A
+        concurrent workflow takes no lock and is never already running.
         """
         from robothor.engine.dedup import release, try_acquire
 
-        # Prevent concurrent runs of the same workflow
+        # Prevent concurrent runs of the same workflow, unless its trigger
+        # allows them.
         dedup_key = _run_lock_key(wf)
-        if not await try_acquire(dedup_key):
+        if dedup_key is not None and not await try_acquire(dedup_key):
             logger.info(
                 "Workflow %s already running, skipping duplicate",
                 _sanitize(wf.id),
@@ -737,14 +891,17 @@ class WorkflowEngine:
                 error_message="Skipped: workflow already running",
             )
 
-        # A hook run whose first step the tool-call rate limit would block is
-        # deferred before anything is recorded: the hook consumer requeues the
-        # event, and a deferral is a log line, not a workflow_runs row. Busy
+        # A run whose first step the tool-call rate limit would block is
+        # deferred before anything is recorded when its caller requeues it
+        # (requeue_on_rate_limit): a deferral is a log line, not a
+        # workflow_runs row. The hook backlog does not use this; it waits for
+        # the limiter before it calls execute (robothor.engine.workflow_backlog). Busy
         # is checked first, so a busy workflow keeps its trigger's own busy
         # handling (requeue_if_busy) whatever the window holds.
         if requeue_on_rate_limit and self._first_step_rate_limited(wf):
-            await release(dedup_key)
-            logger.info(
+            if dedup_key is not None:
+                await release(dedup_key)
+            logger.debug(
                 "Workflow %s deferred: tool-call rate limit reached at first step %s (%s)",
                 _sanitize(wf.id),
                 wf.steps[0].id,
@@ -762,6 +919,41 @@ class WorkflowEngine:
                 rate_limited=True,
             )
         return None
+
+    @staticmethod
+    def first_step_is_tool(wf: WorkflowDef) -> bool:
+        """Whether the run's first step is a tool call, so the limiter gates its start."""
+        return bool(wf.steps) and wf.steps[0].type == WorkflowStepType.TOOL
+
+    def first_step_rate_wait(self, wf: WorkflowDef) -> float:
+        """Seconds until the limiter would admit the workflow's first tool call (0: now)."""
+        if not self.first_step_is_tool(wf):
+            return 0.0
+        guardrails = self._workflow_guardrails(wf.rate_limit_per_minute)
+        return float(guardrails.rate_slot_wait(f"workflow:{wf.id}"))
+
+    def first_step_free_slots(self, wf: WorkflowDef) -> int | None:
+        """Runs the limiter would let start right now; None when it does not gate the start."""
+        if not self.first_step_is_tool(wf):
+            return None
+        guardrails = self._workflow_guardrails(wf.rate_limit_per_minute)
+        free = guardrails.rate_slots_free(f"workflow:{wf.id}")
+        return None if free is None else int(free)
+
+    def reserve_first_step(self, wf: WorkflowDef) -> float | None:
+        """Take the limiter slot for a run's first tool call now; pass it as ``rate_slot``."""
+        if not self.first_step_is_tool(wf):
+            return None
+        guardrails = self._workflow_guardrails(wf.rate_limit_per_minute)
+        stamp = guardrails.reserve_rate_slot(f"workflow:{wf.id}")
+        return None if stamp is None else float(stamp)
+
+    def release_first_step(self, wf: WorkflowDef, stamp: float | None) -> None:
+        """Give back a slot :meth:`reserve_first_step` took for a run that did not start."""
+        if stamp is not None:
+            self._workflow_guardrails(wf.rate_limit_per_minute).release_rate_slot(
+                f"workflow:{wf.id}", stamp
+            )
 
     def _first_step_rate_limited(self, wf: WorkflowDef) -> bool:
         """Whether the workflow's first step is a tool call the limiter would block now."""
@@ -841,7 +1033,12 @@ class WorkflowEngine:
             from robothor.engine.task_registry import get_task_registry
 
             get_task_registry().spawn(
-                alert("critical", f"Workflow failed: {run.workflow_id}", error),
+                alert(
+                    "critical",
+                    f"Workflow failed: {run.workflow_id}",
+                    error,
+                    tenant_id=getattr(run, "tenant_id", ""),
+                ),
                 name=f"workflow-failure-alert:{run.workflow_id}",
             )
         except Exception as e:
@@ -1134,6 +1331,14 @@ class WorkflowEngine:
         redispatch = step.id in dispatched
         if not redispatch:
             dispatched.append(step.id)
+        if step.type == WorkflowStepType.TOOL:
+            # Known before dispatch, so the running row already says what the
+            # step was asked to do — even if it never returns.
+            result.tool_name = step.tool_name
+            # A definition that cannot render is left to _run_tool_step, which
+            # renders again inside the step's try and so fails the step.
+            with contextlib.suppress(Exception):
+                result.tool_input = self._render_tool_args(step, run)
         self._persist_step_start(run, result, redispatch=redispatch)
         run.context.setdefault(IN_FLIGHT_STEP_KEY, []).append(step.id)
 
@@ -1152,6 +1357,14 @@ class WorkflowEngine:
                     self._run_transform_step(step, run, result)
                 elif step.type == WorkflowStepType.APPROVAL:
                     await self._run_approval_step(step, run, result)
+                elif step.type == WorkflowStepType.LLM:
+                    from robothor.engine.workflow_llm import run_llm_step
+
+                    await run_llm_step(step, run.context, result, _render_template)
+                elif step.type == WorkflowStepType.CLASSIFY:
+                    from robothor.engine.workflow_llm import run_classify_step
+
+                    await run_classify_step(step, run.context, result, _render_template)
                 elif step.type == WorkflowStepType.NOOP:
                     result.status = WorkflowStepStatus.COMPLETED
         except workflow_budget.WorkflowDeadlineError as e:
@@ -1201,7 +1414,7 @@ class WorkflowEngine:
         # `_or_reason`: a refused manifest is a FAILED step with a reason the
         # run report can show, not a raise out of the workflow engine.
         agent_config, reason = load_agent_config_or_reason(
-            step.agent_id, self.config.manifest_dir, "workflow step"
+            step.agent_id, self.config.manifest_dir, "workflow step", trigger_type="workflow"
         )
         if not agent_config:
             result.status = WorkflowStepStatus.FAILED
@@ -1278,17 +1491,22 @@ class WorkflowEngine:
         engines[rate_limit_per_minute] = engine
         return engine
 
+    @staticmethod
+    def _render_tool_args(step: WorkflowStepDef, run: WorkflowRun) -> dict[str, Any]:
+        """The step's arguments with ``{{ }}`` templates rendered against the run."""
+        return {
+            k: _render_template(v, run.context) if isinstance(v, str) else v
+            for k, v in (step.tool_args or {}).items()
+        }
+
     async def _run_tool_step(
         self, step: WorkflowStepDef, run: WorkflowRun, result: WorkflowStepResult
     ) -> None:
         """Execute a tool step directly via registry."""
-        # Render template args
-        rendered_args = {}
-        for k, v in step.tool_args.items():
-            if isinstance(v, str):
-                rendered_args[k] = _render_template(v, run.context)
-            else:
-                rendered_args[k] = v
+        if result.tool_input is None:
+            result.tool_name = step.tool_name
+            result.tool_input = self._render_tool_args(step, run)
+        rendered_args = result.tool_input
 
         # ── [GUARDRAILS] Pre-execution check (workflow steps are otherwise unguarded) ──
         wf = self._workflows.get(run.workflow_id)
@@ -1297,6 +1515,12 @@ class WorkflowEngine:
         # earlier step again, so a step waits in place for the limiter (the
         # workflow deadline bounds the wait). A hook run blocked at its first
         # step never gets here: execute() defers it before it is recorded.
+        # A run the hook backlog started already holds its first call's slot
+        # (execute(rate_slot=...)): handing it over here means the call is
+        # admitted at once, counted once, never waits in place.
+        reserved = self._rate_slots.pop(run.id, None)
+        if reserved is not None:
+            guardrails.release_rate_slot(f"workflow:{run.workflow_id}", reserved)
         wait = _RATE_LIMIT_WAIT_SECONDS
         while True:
             gr = guardrails.check_pre_execution(
@@ -1318,16 +1542,19 @@ class WorkflowEngine:
             result.output_text = result.error_message
             return
 
-        tool_result = await self.runner.registry.execute(
-            step.tool_name,
-            rendered_args,
-            agent_id=f"workflow:{run.workflow_id}",
-            tenant_id=run.tenant_id,
-            workspace=str(self.config.workspace),
-            user_id=run.user_id,
-            user_role=run.user_role,
-            timeout=step.tool_timeout_seconds,
-        )
+        from robothor.engine.tool_call_log import run_id_scope
+
+        with run_id_scope(run.id):  # names the run on the tool_call line only
+            tool_result = await self.runner.registry.execute(
+                step.tool_name,
+                rendered_args,
+                agent_id=f"workflow:{run.workflow_id}",
+                tenant_id=run.tenant_id,
+                workspace=str(self.config.workspace),
+                user_id=run.user_id,
+                user_role=run.user_role,
+                timeout=step.tool_timeout_seconds,
+            )
 
         # ── [GUARDRAILS] Post-execution check (secrets in output, etc.) ──
         post = guardrails.check_post_execution(step.tool_name, tool_result)
@@ -1423,9 +1650,10 @@ class WorkflowEngine:
         try:
             # A resumed run gets a fresh budget (the approval wait is not work),
             # and the same deadline its steps' LLM chains must respect.
-            with workflow_budget.workflow_deadline(run.workflow_id, wf.timeout_seconds):
-                async with asyncio.timeout(wf.timeout_seconds):
-                    await self._execute_steps(run, wf, start_step_id=resume_step_id)
+            async with run_slot(Lane.BACKGROUND):
+                with workflow_budget.workflow_deadline(run.workflow_id, wf.timeout_seconds):
+                    async with asyncio.timeout(wf.timeout_seconds):
+                        await self._execute_steps(run, wf, start_step_id=resume_step_id)
         except TimeoutError:
             run.status = RunStatus.TIMEOUT
             run.error_message = f"{self._timeout_message(run, wf)} (resumed)"
@@ -1463,8 +1691,6 @@ class WorkflowEngine:
 
     def _load_suspended_run(self, run_id: str) -> tuple[WorkflowRun, str] | None:
         """Rebuild a suspended run from the ledger. Sync — called via to_thread."""
-        import json
-
         from robothor.db.connection import get_connection
 
         with get_connection() as conn:
@@ -1709,6 +1935,7 @@ class WorkflowEngine:
                     "critical",
                     f"Approval needed: {run.workflow_id}",
                     f"{req.prompt}\n\n{req.detail}",
+                    tenant_id=getattr(run, "tenant_id", ""),
                 ),
                 name=f"workflow-approval-alert:{run.workflow_id}",
             )
@@ -1769,11 +1996,26 @@ class WorkflowEngine:
         except Exception as e:
             logger.warning("Failed to persist workflow run start: %s", e)
 
+    def _mark_run_running(self, run: WorkflowRun) -> None:
+        """The run holds its slot: it starts now, in memory and in the DB."""
+        run.status = RunStatus.RUNNING
+        run.started_at = datetime.now(UTC)
+        try:
+            from robothor.db.connection import get_connection
+
+            with get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "UPDATE workflow_runs SET status = %s, started_at = %s WHERE id = %s",
+                    (run.status.value, run.started_at, run.id),
+                )
+                conn.commit()
+        except Exception as e:
+            logger.warning("Failed to mark workflow run running: %s", e)
+
     def _persist_run_end(self, run: WorkflowRun) -> None:
         """Update workflow run with final status."""
         try:
-            import json
-
             from robothor.db.connection import get_connection
 
             completed = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.COMPLETED)
@@ -1841,14 +2083,17 @@ class WorkflowEngine:
                 cur = conn.cursor()
                 cur.execute(
                     """INSERT INTO workflow_run_steps
-                       (run_id, step_id, step_type, status, started_at)
-                       VALUES (%s, %s, %s, %s, %s)""",
+                       (run_id, step_id, step_type, status, started_at,
+                        tool_name, tool_input)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s)""",
                     (
                         run.id,
                         result.step_id,
                         result.step_type.value,
                         WorkflowStepStatus.RUNNING.value,
                         result.started_at,
+                        result.tool_name,
+                        _stored_tool_input(result),
                     ),
                 )
                 conn.commit()
@@ -1907,13 +2152,22 @@ class WorkflowEngine:
         step, and a resumed run's approval step is finalized by an engine that
         never started it.
         """
+        if result.status == WorkflowStepStatus.FAILED:
+            _log_step_failure(run, result)
         try:
-            import json
-
             from robothor.db.connection import get_connection
+            from robothor.engine.guardrails import redact_secrets
 
-            output = json.dumps(result.tool_output, default=str) if result.tool_output else None
-            text = result.output_text[:2000] if result.output_text else None
+            # Redacted as the agent path redacts a tool result before recording
+            # it: the run-detail routes serve both columns.
+            output = (
+                _capped_json(redact_secrets(result.tool_output)) if result.tool_output else None
+            )
+            text = (
+                redact_secrets(result.output_text)[:2000].replace("\x00", "")
+                if result.output_text
+                else None
+            )
 
             with get_connection() as conn:
                 cur = conn.cursor()
@@ -1954,8 +2208,8 @@ class WorkflowEngine:
                             result.status.value,
                             None,
                             result.agent_run_id,
-                            None,
-                            None,
+                            result.tool_name,
+                            _stored_tool_input(result),
                             output,
                             result.condition_branch,
                             text,
@@ -1968,3 +2222,27 @@ class WorkflowEngine:
                 conn.commit()
         except Exception as e:
             logger.warning("Failed to persist workflow step: %s", e)
+
+
+def _log_step_failure(run: WorkflowRun, result: WorkflowStepResult) -> None:
+    """One ``event=workflow_step_failed`` line with the step's redacted error.
+
+    A workflow run has no trace of its own, so the line names its tenant only.
+    """
+    from robothor.engine.log_fields import kv_line, scope_fields, short_reason
+
+    with contextlib.suppress(Exception):
+        logger.warning(
+            "%s",
+            kv_line(
+                "workflow_step_failed",
+                workflow=run.workflow_id,
+                run_id=run.id,
+                step=result.step_id,
+                step_type=getattr(result.step_type, "value", result.step_type),
+                tool=result.tool_name,
+                duration_ms=result.duration_ms,
+                reason=short_reason(result.error_message),
+                **scope_fields(run.tenant_id),
+            ),
+        )

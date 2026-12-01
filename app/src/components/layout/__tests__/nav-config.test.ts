@@ -143,11 +143,13 @@ describe("role gating", () => {
     }
   });
 
-  it("shows an auditor Audit, and neither Memory nor Logs", () => {
+  it("shows an auditor Audit and Logs, and not Memory", () => {
     const items = observeItems("auditor");
     expect(items).toContain("audit");
     expect(items).not.toContain("memory");
-    expect(items).not.toContain("logs");
+    // Logs is the organization's Datadog search, an audit-reader screen; the
+    // journald source inside it stays the root operator's.
+    expect(items).toContain("logs");
     // The screens an auditor shared with everyone before are still there.
     expect(items).toContain("runs");
   });
@@ -179,5 +181,31 @@ describe("settingsPages", () => {
       expect(page.label).toBeTruthy();
       expect(page.description.length).toBeGreaterThan(10);
     }
+  });
+});
+
+describe("command centre", () => {
+  const items = (role: string | undefined, hasChildTenants?: boolean) =>
+    visibleNavGroups(role, { hasChildTenants }).flatMap((g) => g.items.map((i) => i.id));
+
+  it("is a view with a title", () => {
+    expect(ALL_VIEW_IDS).toContain("org");
+    expect(viewTitles.org).toBe("Command centre");
+  });
+
+  it("is shown to an owner or admin whose account has child tenants", () => {
+    expect(items("owner", true)).toContain("org");
+    expect(items("admin", true)).toContain("org");
+  });
+
+  it("is hidden from an operator whose account has no child tenants", () => {
+    expect(items("owner", false)).not.toContain("org");
+    expect(items("owner")).not.toContain("org");
+  });
+
+  it("is hidden from a role that is not an operator, even with child tenants", () => {
+    expect(items("member", true)).not.toContain("org");
+    expect(items("auditor", true)).not.toContain("org");
+    expect(items(undefined, true)).not.toContain("org");
   });
 });

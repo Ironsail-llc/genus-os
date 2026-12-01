@@ -231,8 +231,9 @@ class PathsSettings(SettingsGroup):
         "back from after the bundled ones. Empty means <workspace>/brain/skills "
         "-- instance-land, gitignored, so a skill an agent writes is never "
         "committed into the platform tree and survives a clean checkout. The "
-        "skills the platform ships stay read-only at <workspace>/agents/skills; "
-        "a skill here with the same name wins.",
+        "skills the platform ships stay read-only: they ship with the code, with "
+        "<workspace>/agents/skills layered over them when present; a skill here "
+        "with the same name wins.",
         since="unreleased",
     )
     agents_dir: str = declare(
@@ -609,12 +610,60 @@ class ProviderSettings(SettingsGroup):
         "somewhere to land when the cloud providers are down. Manifest "
         "validation checks each chain ends here.",
     )
+    anthropic_cache_ttl: str = declare(
+        "",
+        "ROBOTHOR_ANTHROPIC_CACHE_TTL",
+        "Optional TTL for Anthropic prompt-cache breakpoints ('1h' for extended "
+        "1-hour ephemeral cache; leave empty for the default 5-minute TTL).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    runaway_cost_usd: float = declare(
+        25.0,
+        "ROBOTHOR_RUNAWAY_COST_USD",
+        "Emergency per-run USD spend circuit-breaker. Stops a single runaway "
+        "run cleanly with a critical alert once its cost reaches this ceiling "
+        "(0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
     hourly_cost_cap_usd: float = declare(
         5.0,
         "ROBOTHOR_HOURLY_COST_CAP_USD",
-        "Fleet-wide spend ceiling per hour. The engine stops dispatching new "
-        "runs once the rolling hour exceeds it.",
+        "Fleet-wide spend per rolling hour that is reported, checked when fleet "
+        "admission is on. A scheduled run admitted past it carries a budget_stop "
+        "step (mode observe) and a warning alert is raised; the cap never defers "
+        "or stops a run. 0 turns the report off.",
         restart_required=False,
+    )
+    daily_cost_cap_usd: float = declare(
+        0.0,
+        "ROBOTHOR_DAILY_COST_CAP_USD",
+        "Fleet-wide rolling 24-hour USD spend ceiling enforced by the spend "
+        "velocity circuit-breaker once configured (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_hourly_cost_cap_usd: float = declare(
+        0.0,
+        "ROBOTHOR_AGENT_HOURLY_COST_CAP_USD",
+        "Per-agent rolling 1-hour USD spend ceiling enforced by the spend "
+        "velocity circuit-breaker once configured (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    runaway_hard_cap_tokens: int = declare(
+        5_000_000,
+        "ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS",
+        "Per-run token count (input plus output) at which the runaway guard "
+        "stops the run: a budget_stop step (mode enforce), budget_exhausted, a "
+        "critical page, and a plain answer telling the person to narrow or "
+        "split the request. The engine takes the number from the environment "
+        "variable.",
     )
     model_breaker_threshold: int = declare(
         3,
@@ -648,6 +697,15 @@ class ProviderSettings(SettingsGroup):
         restart_required=False,
         since="unreleased",
     )
+    compaction_min_gap_iterations: int = declare(
+        3,
+        "ROBOTHOR_COMPACTION_MIN_GAP_ITERATIONS",
+        "The fewest agent-loop iterations between two compactions of one run. A context that grows by one tool "
+        "result must not be summarised again on the next iteration; the hard "
+        "context ceiling is still enforced every iteration.",
+        restart_required=False,
+        since="unreleased",
+    )
     compaction_trigger_tokens: int = declare(
         80000,
         "ROBOTHOR_COMPACTION_TRIGGER_TOKENS",
@@ -660,6 +718,15 @@ class ProviderSettings(SettingsGroup):
         "Number of tools above which schemas are deferred behind tool search "
         "rather than sent in full on every request.",
         restart_required=False,
+    )
+    deferred_tools_recent_runs: int = declare(
+        10,
+        "ROBOTHOR_DEFERRED_TOOLS_RECENT_RUNS",
+        "How many of an agent's latest runs seed the tools it is always shown "
+        "when its schemas are deferred: the tools it called in them join the "
+        "core set. 0 keeps the core to the platform's fixed list.",
+        restart_required=False,
+        since="unreleased",
     )
     real_tokenizer_enabled: bool = declare(
         False,
@@ -810,16 +877,154 @@ class EngineSettings(SettingsGroup):
         "auth guard refuses the insecure dev mode on any other address.",
     )
     port: int = declare(18800, "ROBOTHOR_ENGINE_PORT", "Engine HTTP port.")
+    stuck_loop_threshold: int = declare(
+        5,
+        "ROBOTHOR_STUCK_LOOP_THRESHOLD",
+        "Consecutive identical (tool, arguments, result) calls with zero state "
+        "progress before the stuck-loop circuit-breaker stops the run (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_consecutive_errors: int = declare(
+        5,
+        "ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS",
+        "Consecutive failed or timed-out runs for an agent or workflow scope "
+        "before the error circuit-breaker opens (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_identical_errors: int = declare(
+        3,
+        "ROBOTHOR_AGENT_BREAKER_IDENTICAL_ERRORS",
+        "Consecutive failures with the same normalized error signature for a "
+        "scope before the error circuit-breaker opens early (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_error_rate: float = declare(
+        0.60,
+        "ROBOTHOR_AGENT_BREAKER_ERROR_RATE",
+        "Rolling-window failure ratio (0.0 to 1.0) at which the agent error "
+        "circuit-breaker opens once minimum samples are reached (0.0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_min_samples: int = declare(
+        5,
+        "ROBOTHOR_AGENT_BREAKER_MIN_SAMPLES",
+        "Minimum runs inside the rolling window before the error-rate ratio can "
+        "trip the agent error circuit-breaker.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_window_seconds: int = declare(
+        3600,
+        "ROBOTHOR_AGENT_BREAKER_WINDOW_SECONDS",
+        "Rolling window length in seconds for agent error-rate circuit-breaker evaluation.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    agent_breaker_cooldown_seconds: int = declare(
+        900,
+        "ROBOTHOR_AGENT_BREAKER_COOLDOWN_SECONDS",
+        "Seconds an automatically opened agent error circuit-breaker stays open "
+        "before transitioning to half-open for a single probe run.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    event_consumer_group: str = declare(
+        "engine",
+        "GENUS_EVENT_CONSUMER_GROUP",
+        "Redis consumer group this engine reads the event streams with. Redis "
+        "hands each event to one reader per group, so every engine sharing a "
+        "Redis needs a group of its own. The root tenant's engine keeps "
+        "'engine' so its stream offsets survive upgrades; each child-tenant "
+        "engine needs its own, e.g. 'engine-<tenant>', set by its deployment. "
+        "An engine on any other group ignores events that carry no tenant. The "
+        "root group is only ever read by a root tenant (one with no parent in "
+        "crm_tenants); a child engine on it stops reading and logs an error "
+        "naming this setting.",
+        aliases=("ROBOTHOR_EVENT_CONSUMER_GROUP",),
+        since="unreleased",
+    )
     url: str = declare(
         "http://127.0.0.1:18800",
         "ROBOTHOR_ENGINE_URL",
         "Base URL the dashboard's server-side client and the bridge call the engine on.",
+    )
+    webhooks_config: str = declare(
+        "",
+        "ROBOTHOR_WEBHOOKS_CONFIG",
+        "Where the webhook ingress reads its channels: a YAML file (its sibling "
+        "<stem>.d/ drop-ins are merged after it), or a directory holding "
+        "webhooks.yaml and webhooks.d/. Read by the engine and by the standalone "
+        "receiver (python -m robothor.engine.hooks_server). Empty means "
+        "<workspace>/docs/webhooks.yaml.",
+        since="unreleased",
+    )
+    hooks_host: str = declare(
+        "0.0.0.0",  # noqa: S104 -- the receiver exists to take external deliveries
+        "ROBOTHOR_HOOKS_HOST",
+        "Address the standalone webhook receiver binds to. All interfaces by "
+        "default: it serves only the signed webhook POST and two probes, and "
+        "exists to be reached from outside.",
+        restart_units=(),
+        since="unreleased",
+    )
+    hooks_port: int = declare(
+        18801,
+        "ROBOTHOR_HOOKS_PORT",
+        "Port the standalone webhook receiver (python -m robothor.engine.hooks_server) listens on.",
+        restart_units=(),
+        since="unreleased",
     )
     max_concurrent_agents: int = declare(
         3,
         "ROBOTHOR_MAX_CONCURRENT_AGENTS",
         "How many agent runs may execute at once.",
         restart_required=False,
+    )
+    max_concurrent_interactive: int = declare(
+        0,
+        "ROBOTHOR_MAX_CONCURRENT_INTERACTIVE",
+        "How many interactive runs (Telegram, webchat, Slack, plugin channels, "
+        "IDE, CLI) may execute at once. 0, the default, is uncapped: interactive "
+        "turns are never queued. A cap queues a turn with no deadline while others "
+        "hold the slots, including runs waiting on ask_user. Read at the first run.",
+        since="unreleased",
+    )
+    max_concurrent_background: int = declare(
+        2,
+        "ROBOTHOR_MAX_CONCURRENT_BACKGROUND",
+        "How many background runs (cron, hooks, workflows, everything without a "
+        "person waiting) may execute at once. "
+        "Never below 1: 0 is read as 1, not as uncapped. A cron run or workflow "
+        "takes its slot before its own timeout starts, so time queued is not "
+        "counted against it. Read at the first run.",
+        since="unreleased",
+    )
+    lane_background_yield_ms: int = declare(
+        200,
+        "ROBOTHOR_LANE_BACKGROUND_YIELD_MS",
+        "How long a background run asking for a slot holds back while an "
+        "interactive run is waiting for one. 0 disables the yield.",
+        since="unreleased",
+    )
+    lane_hooks_limit: int = declare(
+        8,
+        "ROBOTHOR_LANE_HOOKS_LIMIT",
+        "How many runs of concurrent hook workflows (a hook trigger with "
+        "`concurrent: true`) may execute at once. They have their own lane, so "
+        "overlapping events neither queue behind background runs nor take "
+        "their slots. Never below 1. Read at the first run.",
+        since="unreleased",
     )
     max_iterations: int = declare(
         20,
@@ -1076,10 +1281,22 @@ class EngineSettings(SettingsGroup):
         "path or the query string.",
         secret=True,
     )
+    alert_fallback_channels: str = declare(
+        "",
+        "ROBOTHOR_ALERT_FALLBACK_CHANNELS",
+        "Ordered, comma-separated <channel>:<target> entries a critical alert is "
+        "delivered through when the primary pager (Telegram) is not configured or "
+        "fails, for example 'email:ops@example.com,slack:C0123456'. Any channel "
+        "`genus channel list` shows can be named; the first that delivers ends "
+        "the attempt. Empty means no fallback, which `genus doctor` reports when "
+        "the primary cannot deliver either.",
+        since="unreleased",
+    )
     alert_cooldown_seconds: int = declare(
         3600,
         "ROBOTHOR_ALERT_COOLDOWN_SECONDS",
-        "Minimum seconds between repeats of the same unit-failure alert.",
+        "Minimum seconds between repeats of the same alert: per unit for the "
+        "unit-failure sender, per alert id for an engine alert raised with one.",
     )
     alert_spool_cap: int = declare(
         50,
@@ -1230,6 +1447,34 @@ class EngineSettings(SettingsGroup):
         "Interpreter a local deploy runs its pre-switch test gate with: the "
         "instance's dev interpreter, since runtime releases omit pytest. Empty "
         "means <workspace>/venv/bin/python.",
+    )
+    deferred_runs_warn_threshold: int = declare(
+        100,
+        "ROBOTHOR_DEFERRED_RUNS_WARN_THRESHOLD",
+        "How many hook workflow runs the tool-call rate limit may defer in the "
+        "last hour before genus doctor's deferred_runs.recent check warns. Past "
+        "it the check also sends a warning-level alert, which becomes an "
+        "alert-digest row and does not page, at most once an hour. The count is "
+        "summed over every workflow; the warning names the workflows that "
+        "deferred most.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    deferred_runs_page_threshold: int = declare(
+        500,
+        "ROBOTHOR_DEFERRED_RUNS_PAGE_THRESHOLD",
+        "How many hook workflow runs the tool-call rate limit may defer in the "
+        "last hour before genus doctor's deferred_runs.recent check sends a "
+        "critical alert. From the doctor's own process that reaches a person "
+        "only when an alert channel can deliver outside the engine daemon; "
+        "otherwise it is recorded as an undelivered alert (an alert_fallback "
+        "notification row). One attempt an hour, or every ten minutes while "
+        "undelivered. Never lower than ROBOTHOR_DEFERRED_RUNS_WARN_THRESHOLD: a smaller value "
+        "is read as that threshold.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
     )
 
 
@@ -1655,6 +1900,18 @@ class AuthSettings(SettingsGroup):
         "which would cover every workload in the namespace.",
         since="1.69.0",
     )
+    chat_agent_cache_ttl_ms: int = declare(
+        30_000,
+        "GENUS_CHAT_AGENT_CACHE_TTL_MS",
+        "How long (milliseconds) the DASHBOARD keeps a caller's agent listing "
+        "when checking that a chat message may be sent to the agent it names. "
+        "Kept per dashboard instance and per caller, and only for a listing the "
+        "bridge served; any manifest or agent change made through the dashboard "
+        "forgets it. An agent made unchattable some other way stays addressable "
+        "for at most this long. 0 asks the bridge on every message.",
+        restart_units=("robothor-app",),
+        since="1.123.0",
+    )
     cf_access_team_domain: str = declare(
         "",
         "CF_ACCESS_TEAM_DOMAIN",
@@ -1681,6 +1938,60 @@ class AuthSettings(SettingsGroup):
         "ROBOTHOR_DEFAULT_SERVICE_ROLE",
         "Role assigned to internal service callers. A fresh install with this "
         "unseeded denies every agent every tool.",
+    )
+    tenant_switch_mode: str = declare(
+        "off",
+        "GENUS_TENANT_SWITCH_MODE",
+        "Whether a root-tenant owner or admin may switch into a descendant "
+        "tenant (POST /api/auth/switch-tenant). 'off' refuses every switch; "
+        "'observe' runs the full check, records a would-allow / would-deny "
+        "tenant.switch audit row and still refuses; 'enforce' issues the acting token — and only while row-level "
+        "security is genuinely enforcing. Any other value reads as 'off'.",
+        aliases=("ROBOTHOR_TENANT_SWITCH_MODE",),
+        restart_units=("robothor-bridge",),
+        since="1.127.0",
+    )
+    org_remote_attestations: str = declare(
+        "",
+        "GENUS_ORG_REMOTE_ATTESTATIONS",
+        "Comma-separated attestation tokens this deployment vouches for when "
+        "it calls a descendant tenant's remote tools (each matching "
+        "^[a-z][a-z0-9_]{0,31}$). A remote tool that requires a token not "
+        "listed here is refused. The bridge presents its own value; a value "
+        "in a request is ignored. Malformed tokens are dropped and logged.",
+        restart_units=("robothor-bridge", "robothor-engine"),
+        since="1.141.0",
+    )
+    tenant_switch_allow_inert_rls: bool = declare(
+        False,
+        "GENUS_TENANT_SWITCH_ALLOW_INERT_RLS",
+        "Let tenant switching issue tokens while row-level security is inert "
+        "(ROBOTHOR_RLS_ENABLED unset, or a superuser connection). A deliberate "
+        "escape hatch: without RLS the acting tenant is enforced only by each "
+        "query's own WHERE clause.",
+        aliases=("ROBOTHOR_TENANT_SWITCH_ALLOW_INERT_RLS",),
+        restart_units=("robothor-bridge",),
+        since="1.127.0",
+    )
+    tenant_engine_urls: str = declare(
+        "",
+        "GENUS_TENANT_ENGINE_URLS",
+        "Optional JSON object mapping a tenant id to the base URL of that "
+        'tenant\'s engine, e.g. {"acme-child-a": "http://127.0.0.1:18801"}. '
+        "An explicit entry wins over GENUS_TENANT_ENGINE_URL_TEMPLATE; meant "
+        "for local development and one-off overrides. Empty means none.",
+        aliases=("ROBOTHOR_TENANT_ENGINE_URLS",),
+        since="1.127.0",
+    )
+    tenant_engine_url_template: str = declare(
+        "",
+        "GENUS_TENANT_ENGINE_URL_TEMPLATE",
+        "Base URL of a child tenant's engine, with the literal {tenant} "
+        "placeholder the bridge and dashboard substitute with the tenant id, "
+        "e.g. http://engine-{tenant}:18800. Empty means every tenant is "
+        "served by the instance's own engine.",
+        aliases=("ROBOTHOR_TENANT_ENGINE_URL_TEMPLATE",),
+        since="1.127.0",
     )
 
 
@@ -1803,7 +2114,9 @@ class FlagSettings(SettingsGroup):
         "by name under `secrets:`. observe (the default, so an upgrade takes "
         "nothing from an agent that was using it) changes nothing and logs, "
         "per agent, the names enforce would have withheld. off disables the "
-        "control. New installs are set to enforce by the init wizard.",
+        "control. New installs are set to enforce by the init wizard. The "
+        "credentials that open the platform itself never reach a child, on "
+        "any rung.",
         since="1.91.0",
     )
     manifest_schema_mode: str = declare(
@@ -2202,6 +2515,16 @@ class ServiceSettings(SettingsGroup):
     siem_syslog_port: int = declare(
         514, "ROBOTHOR_SIEM_SYSLOG_PORT", "UDP port for syslog audit forwarding."
     )
+    logs_url: str = declare(
+        "",
+        "GENUS_LOGS_URL",
+        "Where this deployment's logs are viewed when journald is not available "
+        "(a container writes to standard output). The dashboard's Logs page "
+        "links to it. A credential-free http(s) URL: it is shown to every "
+        "operator, so it must never carry a token. Empty shows no link.",
+        since="unreleased",
+        restart_units=("robothor-bridge",),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2223,6 +2546,36 @@ class SecretSettings(SettingsGroup):
         "Signing raises rather than falling back when it is unset.",
         secret=True,
         bootstrap=True,
+    )
+    vault_key_file: str = declare(
+        "",
+        "GENUS_VAULT_KEY_FILE",
+        "Path of THE vault master key file (32 bytes), instead of "
+        "<workspace>/.vault-key, so the bridge and every engine cell share one "
+        "key (typically a read-only Secret mount). Under it nothing is ever "
+        "generated: a missing or wrong-length file is an error naming this "
+        "variable. Empty keeps the workspace key, generated on first boot.",
+        aliases=("ROBOTHOR_VAULT_KEY_FILE",),
+        # Bootstrap: it says where the vault's own key is, so it can only ever
+        # come from the environment (and never reaches an agent's shell).
+        secret=True,
+        bootstrap=True,
+        since="1.127.0",
+    )
+    fingerprint_salt_file: str = declare(
+        "",
+        "GENUS_FINGERPRINT_SALT_FILE",
+        "Path of THE credential-fingerprint salt file, instead of "
+        "<workspace>/.fingerprint-salt, so fingerprints agree across the "
+        "bridge and every engine cell. Never generated under an override: a "
+        "missing file logs an error and fingerprints degrade to the unsalted "
+        "form. Empty keeps the workspace salt, created on first use.",
+        aliases=("ROBOTHOR_FINGERPRINT_SALT_FILE",),
+        # Bootstrap for the same reason as the vault key file beside it: read
+        # before the vault, from the environment only, never by an agent.
+        secret=True,
+        bootstrap=True,
+        since="1.127.0",
     )
     env_file: str = declare(
         "/etc/robothor/robothor.env",
@@ -3154,10 +3507,19 @@ class AutonomySettings(SettingsGroup):
 
 
 class CodingSettings(SettingsGroup):
-    """The Claude Code driver: the claude_code_* tools (robothor/engine/coding/)."""
+    """The coding-job driver: Claude Code or Codex CLI (robothor/engine/coding/)."""
 
     restart_units: ClassVar[tuple[str, ...]] = ("robothor-engine",)
 
+    backend: str = declare(
+        "claude_code",
+        "ROBOTHOR_CODING_BACKEND",
+        "CLI backend for delegated coding and review jobs: `claude_code` (default) or "
+        "`codex` (the Codex CLI with ChatGPT subscription auth). A model prefixed with "
+        "`codex/` selects `codex` regardless of this setting.",
+        restart_required=False,
+        since="unreleased",
+    )
     claude_bin: str = declare(
         "",
         "ROBOTHOR_CLAUDE_BIN",
@@ -3242,6 +3604,36 @@ class CodingSettings(SettingsGroup):
         restart_required=False,
         since="unreleased",
     )
+    workspace: str = declare(
+        "",
+        "ROBOTHOR_CODING_WORKSPACE",
+        "Directory claude_code_repo_prepare clones repositories into, one per remote at "
+        "<dir>/<owner>/<repo>, created on first use. Empty turns claude_code_repo_prepare off. "
+        "When set it is also a repo root for claude_code_start, in addition to "
+        "ROBOTHOR_CODING_REPO_ROOTS.",
+        restart_required=False,
+        since="unreleased",
+    )
+    remotes: str = declare(
+        "",
+        "ROBOTHOR_CODING_REMOTES",
+        "Comma-separated remotes claude_code_repo_prepare may clone and claude_code_publish may "
+        "push to: owner/repo (a GitHub repository) or a full clone URL. Empty refuses "
+        "every remote.",
+        restart_required=False,
+        since="unreleased",
+    )
+    sandbox: str = declare(
+        "required",
+        "ROBOTHOR_CODING_SANDBOX",
+        "`required` (the default) runs a coding job's Bash inside Claude Code's sandbox and "
+        "fails the job where the sandbox cannot start. `off` sends no sandbox settings, for "
+        "hosts that cannot run bubblewrap (containers without user namespaces): the job's "
+        "Bash then runs with the engine's own access, and only the Edit/Write and secret-path "
+        "permission rules still apply. Any other value is treated as `required`.",
+        restart_required=False,
+        since="unreleased",
+    )
     allowed_domains: str = declare(
         "",
         "ROBOTHOR_CODING_ALLOWED_DOMAINS",
@@ -3310,6 +3702,16 @@ class PrReviewSettings(SettingsGroup):
         "ROBOTHOR_PR_REVIEW_BOT_LOGIN",
         "GitHub login whose requested reviews are picked up, from any repository the token "
         "can read. Empty skips the requested-review source.",
+        restart_required=False,
+        since="unreleased",
+    )
+    peer_logins: str = declare(
+        "",
+        "ROBOTHOR_PR_REVIEW_PEER_LOGINS",
+        "GitHub logins (comma-separated) of other automated reviewers paired with this one "
+        "on the same pull requests. Nothing a peer wrote reaches the review prompt, so each "
+        "opinion is independent, and a peer's reply on a finding never queues a re-review. "
+        "Empty means no peer.",
         restart_required=False,
         since="unreleased",
     )
@@ -3481,10 +3883,10 @@ class PrReviewSettings(SettingsGroup):
     review_model: str = declare(
         "opus",
         "ROBOTHOR_PR_REVIEW_MODEL",
-        "Claude Code model alias for review jobs. The default `opus` is the CLI's alias, "
-        "which each Claude Code update points at the newest Opus; never pin a dated model "
-        "id here. Empty uses ROBOTHOR_CLAUDE_CODE_MODEL. The model actually used is named "
-        "in each review's footer.",
+        "Model for review jobs. Under the default `claude_code` backend this is a Claude "
+        "Code alias (default `opus`); under `ROBOTHOR_CODING_BACKEND=codex` (or with a "
+        "`codex/` prefix) it is a Codex CLI model id. Empty uses the backend's default. "
+        "The model actually used is named in each review's footer.",
         restart_required=False,
         since="unreleased",
     )
@@ -3662,6 +4064,45 @@ class IntegrationSettings(SettingsGroup):
         "Let ROBOTHOR_N8N_BASE_URL be plain http:// on a host that is not loopback, for a "
         "self-hosted n8n reachable only on a private network. Off: the base URL must be "
         "https:// (http:// only for localhost), because the API key travels in every request.",
+        since="unreleased",
+    )
+    datadog_api_key: str = declare(
+        "",
+        "ROBOTHOR_DATADOG_API_KEY",
+        "The Datadog API key Genus reads the shared Datadog account with, sent as DD-API-KEY. "
+        "One key for the whole instance, resolved vault-first from the root tenant: every "
+        "tenant's reads go through it, bounded by that tenant's entry in "
+        "ROBOTHOR_DATADOG_SCOPES. Use a key of a read-only service account.",
+        secret=True,
+        since="unreleased",
+    )
+    datadog_app_key: str = declare(
+        "",
+        "ROBOTHOR_DATADOG_APP_KEY",
+        "The Datadog application key paired with ROBOTHOR_DATADOG_API_KEY, sent as "
+        "DD-APPLICATION-KEY. Instance-wide and resolved vault-first like the API key; give it "
+        "read scopes only.",
+        secret=True,
+        since="unreleased",
+    )
+    datadog_site: str = declare(
+        "datadoghq.com",
+        "ROBOTHOR_DATADOG_SITE",
+        "The Datadog site the account lives on: datadoghq.com, us3.datadoghq.com, "
+        "us5.datadoghq.com, datadoghq.eu, ap1.datadoghq.com, ap2.datadoghq.com, ddog-gov.com "
+        "or us2.ddog-gov.com. Anything else reads as not configured, so the keys are never "
+        "sent to another host.",
+        since="unreleased",
+    )
+    datadog_scopes: str = declare(
+        "",
+        "ROBOTHOR_DATADOG_SCOPES",
+        'JSON object mapping a tenant id to what it may read, e.g. {"acme-child-a": {"logs": '
+        '"service:shop-api", "spans": "service:shop-api", "monitors": "team:shop", '
+        '"metric_tags": ["service:shop-api"]}}. Every query is ANDed with the filter; "*" '
+        "means everything. Every part is opt-in: a missing spans, monitors or metric_tags "
+        "means no access to it (the logs filter is never reused for spans). A tenant with no "
+        "entry, a blank logs filter or a malformed entry is refused.",
         since="unreleased",
     )
 

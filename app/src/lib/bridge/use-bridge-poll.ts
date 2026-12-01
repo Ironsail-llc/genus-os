@@ -9,9 +9,9 @@
  * gets the fix. Three copies of a POLL is worse than three copies of a
  * sentence, because each one carries the same four mistakes to get wrong:
  *
- * * **poll only while visible.** `AppShell` mounts every view and hides it with
- *   `display: none`, so an ungated interval puts an operator-gated listing on
- *   every Helm page load whatever the operator is actually looking at.
+ * * **poll only while visible.** `AppShell` keeps every opened view mounted and
+ *   hides it with `display: none`, so an ungated interval keeps an
+ *   operator-gated listing going whatever the operator is actually looking at.
  * * **the loader must not be the effect's dependency.** It is re-created on
  *   every render-relevant change; depending on it tears the interval down and
  *   rebuilds it on each tick, which is how a 60 s poll quietly becomes a much
@@ -76,7 +76,7 @@ export interface BridgePoll {
    * over an empty pane.
    */
   status: number | null;
-  /** Read it again now — for a Refresh button, or after a write. */
+  /** Read it again now — for a Refresh button, or after a write. No-op while hidden. */
   reload: () => void;
 }
 
@@ -97,10 +97,19 @@ export function useBridgePoll({
   const onDataRef = useRef(onData);
   onDataRef.current = onData;
 
+  // The request on the wire, if any. Aborted when the caller unmounts, hides
+  // or moves to another URL, so a pane that has gone does not leave a read
+  // running on the box, and a late answer never lands on the next pane.
+  const inFlightRef = useRef<AbortController | null>(null);
+
   const loadRef = useRef<() => Promise<void>>(async () => {});
   loadRef.current = async () => {
+    inFlightRef.current?.abort();
+    const controller = new AbortController();
+    inFlightRef.current = controller;
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: controller.signal });
+      if (controller.signal.aborted) return;
       if (!res.ok) {
         setStatus(res.status);
         if (res.status === 403) {
@@ -108,29 +117,47 @@ export function useBridgePoll({
           setError(null);
           return;
         }
-        setError(await readBridgeReply(res));
+        const reply = await readBridgeReply(res);
+        if (controller.signal.aborted) return;
+        setError(reply);
         return;
       }
       setForbidden(false);
       setStatus(null);
-      onDataRef.current(await res.json());
+      const body: unknown = await res.json();
+      if (controller.signal.aborted) return;
+      onDataRef.current(body);
       setError(null);
     } catch {
+      if (controller.signal.aborted) return;
       setStatus(null);
       setError(BRIDGE_UNREACHABLE);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
+      if (inFlightRef.current === controller) inFlightRef.current = null;
     }
   };
 
+  // `visible: false` means touch nothing, and that includes a Refresh button:
+  // a reload on a pane that is not showing sends the request the pane would
+  // have sent, and its refusal lands on a page that never asked for it.
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+
   const reload = useCallback(() => {
+    if (!visibleRef.current) return;
     void loadRef.current();
   }, []);
 
   useEffect(() => {
     if (!visible) return;
     void loadRef.current();
-    if (paused) return;
+    if (paused) {
+      return () => {
+        inFlightRef.current?.abort();
+        inFlightRef.current = null;
+      };
+    }
 
     /*
       `visible` answers "is this the view on screen in the Helm"; it says
@@ -159,6 +186,8 @@ export function useBridgePoll({
     }
     return () => {
       stop();
+      inFlightRef.current?.abort();
+      inFlightRef.current = null;
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", sync);
       }

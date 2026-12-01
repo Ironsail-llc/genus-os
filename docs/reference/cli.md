@@ -28,7 +28,7 @@ Where to start, rather than reading this top to bottom:
 Settings are documented in the [configuration reference](configuration.md),
 not here: a flag belongs to one command, a setting to the whole instance.
 
-39 verbs.
+40 verbs.
 
 ## `genus plugin`
 
@@ -421,7 +421,7 @@ Usage: `genus channel access {list,approve,deny,revoke}`
 
 Diagnose this instance and optionally repair what can be repaired.
 
-Usage: `genus doctor [--fix] [--dry-run] [--json] [--only ID] [--category C] [--offline] [--timeout S]`
+Usage: `genus doctor [--fix] [--dry-run] [--json] [--only ID] [--category C] [--agent ID] [--offline] [--timeout S]`
 
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
@@ -430,6 +430,7 @@ Usage: `genus doctor [--fix] [--dry-run] [--json] [--only ID] [--category C] [--
 | `--json` | — | off | Machine-readable output |
 | `--only` | `ID` | — | Run one check by id |
 | `--category` | `C` | — | Run one category, e.g. database |
+| `--agent` | `ID` | — | Per-agent checks (e.g. --category capabilities) report only this agent |
 | `--offline` | — | off | Make no upstream call; the provider completion check is skipped |
 | `--timeout` | `S` | `5.0` | Per-check budget in seconds |
 
@@ -561,6 +562,38 @@ Usage: `genus goals update <goal_id> [--file FILE]`
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
 | `--file` | `FILE` | — | JSON file, or - for stdin |
+
+## `genus effects`
+
+List unresolved writes and record what happened to one.
+
+Usage: `genus effects {list,resolve} [--tenant TENANT]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant id (default: the default tenant) |
+
+### `genus effects list`
+
+Writes whose outcome is unknown, oldest first.
+
+Usage: `genus effects list`
+
+### `genus effects resolve`
+
+Record whether an unresolved write took effect, and why you know.
+
+Usage: `genus effects resolve <effect_id> [--outcome OUTCOME] [--reason REASON] [--actor ACTOR]`
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `effect_id` | yes | The effect id the refusal or `list` names |
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--outcome` | `applied` \| `not-applied` | — |  |
+| `--reason` | `REASON` | — | What you checked, kept with the record |
+| `--actor` | `ACTOR` | `operator:cli` | Who is recording it (default: operator:cli) |
 
 ## `genus goal`
 
@@ -1390,7 +1423,7 @@ Usage: `genus user list [--tenant TENANT]`
 
 Register a new user with full identity linkage.
 
-Usage: `genus user add [--tenant TENANT] [--name NAME] [--role ROLE] [--telegram-id TELEGRAM_ID] [--email EMAIL] [--person-id PERSON_ID] [--create-person]`
+Usage: `genus user add [--tenant TENANT] [--name NAME] [--role ROLE] [--telegram-id TELEGRAM_ID] [--email EMAIL] [--sso] [--person-id PERSON_ID] [--create-person]`
 
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
@@ -1399,6 +1432,7 @@ Usage: `genus user add [--tenant TENANT] [--name NAME] [--role ROLE] [--telegram
 | `--role` | `ROLE` | — | Role: owner/admin/member/user/viewer/auditor |
 | `--telegram-id` | `TELEGRAM_ID` | — | Telegram user id |
 | `--email` | `EMAIL` | — | Email address |
+| `--sso` | — | off | Create the account for SSO sign-in: active, with no password, ready for `auth grant-binding` (the same shape as the Helm's SSO invite) |
 | `--person-id` | `PERSON_ID` | — | Link to an existing crm_people row |
 | `--create-person` | — | off | Force-create a new crm_people row |
 
@@ -1486,9 +1520,9 @@ Usage: `genus import [platform] [--source SOURCE] [--tenant TENANT]`
 
 ## `genus tenant`
 
-Create, list, and inspect tenants.
+Create, list, and inspect tenants; claim SSO domains; move accounts and workloads.
 
-Usage: `genus tenant {create,list,status}`
+Usage: `genus tenant {create,list,status,set-domains,move-account,move-workload}`
 
 ### `genus tenant create`
 
@@ -1521,6 +1555,48 @@ Usage: `genus tenant status <tenant_id>`
 | Argument | Required | Description |
 | --- | --- | --- |
 | `tenant_id` | yes | Tenant ID |
+
+### `genus tenant set-domains`
+
+Set the email domains whose new SSO users are provisioned into this tenant.
+
+Usage: `genus tenant set-domains <tenant_id> [domains]`
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `tenant_id` | yes | Tenant ID |
+| `domains` | no | Email domains (e.g. example.com); none clears the tenant's claim |
+
+### `genus tenant move-account`
+
+Move an account and every row linked to it to another tenant.
+
+Usage: `genus tenant move-account [--email EMAIL] [--to TO] [--from FROM_TENANT] [--role ROLE] [--detach-person] [--dry-run] [--json]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--email` | `EMAIL` | — | The account's email address |
+| `--to` | `TO` | — | Target tenant ID |
+| `--from` | `FROM_TENANT` | — | Source tenant ID, when the address has an account in more than one tenant |
+| `--role` | `admin` \| `member` \| `viewer` | — | Role in the target tenant (default: keep it; an owner moving into a child tenant needs --role admin) |
+| `--detach-person` | — | off | Leave the account's CRM contact and its history in the source tenant and give the account a new contact in the target (required when that contact has history) |
+| `--dry-run` | — | off | Show what would move; change nothing |
+| `--json` | — | off | Print the report as JSON |
+
+### `genus tenant move-workload`
+
+Move the history of named agents and workflows to another tenant.
+
+Usage: `genus tenant move-workload [--from FROM_TENANT] [--to TO] [--agent AGENT] [--workflow WORKFLOW] [--dry-run] [--json]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--from` | `FROM_TENANT` | — | Tenant the workload ran in |
+| `--to` | `TO` | — | Target tenant ID: a descendant or sibling under the same root |
+| `--agent` | `AGENT` | `[]` | Agent ID to move (repeatable) |
+| `--workflow` | `WORKFLOW` | `[]` | Workflow ID to move (repeatable) |
+| `--dry-run` | — | off | Show what would move; change nothing |
+| `--json` | — | off | Print the report as JSON |
 
 ## `genus run`
 
@@ -1572,11 +1648,12 @@ Usage: `genus codex {login,status,doctor,test}`
 
 Log in to Codex with ChatGPT.
 
-Usage: `genus codex login [--with-access-token]`
+Usage: `genus codex login [--with-access-token] [--device-auth]`
 
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
 | `--with-access-token` | — | off | Read CODEX_ACCESS_TOKEN from stdin via codex login |
+| `--device-auth` | — | off | Use ChatGPT device-code sign-in (for headless servers and pods) |
 
 ### `genus codex status`
 
@@ -1664,7 +1741,7 @@ Usage: `genus workspace connect <provider> [--tenant-id TENANT_ID] [--client-id 
 
 Manage the agent engine.
 
-Usage: `genus engine {run,start,stop,status,list,history,workflow}`
+Usage: `genus engine {run,start,stop,status,list,history,failures,workflow}`
 
 ### `genus engine run`
 
@@ -1717,6 +1794,19 @@ Usage: `genus engine history [--agent AGENT] [--limit LIMIT]`
 | `--agent` | `AGENT` | — | Filter by agent ID |
 | `--limit` | `LIMIT` | `20` | Max results |
 
+### `genus engine failures`
+
+Failed, refused and denied tool calls and failed workflow steps, grouped.
+
+Usage: `genus engine failures [--hours HOURS] [--json] [--tenant TENANT] [--limit LIMIT]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--hours` | `HOURS` | `24` | Window in hours (default 24) |
+| `--json` | — | off | Print JSON |
+| `--tenant` | `TENANT` | — | Tenant id (default: this one) |
+| `--limit` | `LIMIT` | `50` | Max groups printed |
+
 ### `genus engine workflow`
 
 Manage workflows.
@@ -1730,7 +1820,7 @@ Two commands make promises about their exit code, because scripts gate on them:
 | Command | 0 | 1 | 2 |
 | --- | --- | --- | --- |
 | `genus init` | the instance is initialized | a required check failed and **nothing was written** | — |
-| `genus doctor` | no `required` check failed | a `required` check failed | the doctor could not run (an unknown `--only` id, a registry that would not import) |
+| `genus doctor` | no `required` check failed | a `required` check failed, or the check `--only` named failed (any severity) | the doctor could not run (an unknown `--only` id, a registry that would not import) |
 
 `genus doctor`'s 2 is deliberately separate from its 1: "nothing is wrong" and
 "nothing was checked" must never share an exit code, or a typo in a CI gate

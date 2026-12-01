@@ -124,7 +124,7 @@ class ResolvedSecret(NamedTuple):
 
 #: What the vault answered for a key, so a hot caller does not ask twice.
 #:
-#: Keyed by ``(tenant, vault_key or name)`` and holding ``(value, available)``
+#: Keyed by ``(binding, tenant, vault_key or name)`` and holding ``(value, available)``
 #: — the MISS is cached too, because ``build_exec_env`` resolves an unset grant
 #: on every ``exec`` and ``_remote_enabled`` asks about a provider that may not
 #: be configured, so remembering only hits would leave the common case paying
@@ -140,7 +140,41 @@ class ResolvedSecret(NamedTuple):
 #: reach this process. And a short TTL, for the writers that cannot: the CLI and
 #: the setup wizard are separate processes, and a cache with no TTL made every
 #: one of their writes invisible to a running engine until a restart.
-_vault_cache: dict[tuple[str, str], tuple[str | None, bool, float]] = {}
+#:
+#: ``binding`` is the ambient RLS binding
+#: (:func:`robothor.db.connection.effective_tenant`). This module always names
+#: its tenant, and the vault binds an explicit tenant's connection to that
+#: tenant, so today the binding does not change the answer. It stays in the key
+#: as a guard: a cached answer must never outlive the binding it was read
+#: under, should a reader ever reach the vault through the ambient scope.
+_vault_cache: dict[tuple[str, str, str], tuple[str | None, bool, float]] = {}
+
+#: When a reader was last served each credential from the vault, as wall-clock
+#: epoch seconds, keyed by ``(tenant, env name)``. Answers "is the key I stored
+#: actually being used?" (``vault_get``'s ``last_resolved_at``) without a
+#: database write on a hot read path: an in-process stamp, so it describes THIS
+#: process's readers and starts empty at boot. Keyed by the name the READER
+#: asked for (``GITHUB_TOKEN``), so a question about a vault row looks across
+#: every name that resolves to it. Status reads and the ``vault_test`` probe do
+#: not stamp it. A write clears the stamps of the key it wrote, and only those:
+#: the cache reset that every write triggers must not erase every other
+#: credential's record of use.
+_last_resolved: dict[tuple[str, str], float] = {}
+
+
+def last_resolved_at(name: str, *, tenant_id: str = DEFAULT_TENANT) -> float | None:
+    """When this process last served ``name`` from the vault, or None."""
+    return _last_resolved.get((tenant_id, name))
+
+
+def forget_last_resolved(*names: str, tenant_id: str = DEFAULT_TENANT) -> None:
+    """Drop the usage stamps for ``names`` (all of them when none are given)."""
+    if not names:
+        _last_resolved.clear()
+        return
+    for name in names:
+        _last_resolved.pop((tenant_id, name), None)
+
 
 #: How long a cached HIT is served. Short, because this process is not the only
 #: writer: ``genus vault set``, ``genus secrets migrate``, ``genus channel add``
@@ -182,6 +216,15 @@ def _clean(value: str | None) -> str | None:
     return stripped or None
 
 
+def _rls_binding() -> str:
+    """The tenant a vault connection opened now would be RLS-bound to."""
+    try:
+        from robothor.db.connection import effective_tenant
+    except Exception:  # noqa: BLE001 - no database layer means no binding
+        return ""
+    return effective_tenant()
+
+
 def _vault_read(
     name: str, vault_key: str | None, tenant_id: str, *, live: bool = False
 ) -> tuple[str | None, bool]:
@@ -196,7 +239,7 @@ def _vault_read(
     if not live and _vault_retry_after is not None and _clock() < _vault_retry_after:
         return None, False
 
-    cache_key = (tenant_id, vault_key or name)
+    cache_key = (_rls_binding(), tenant_id, vault_key or name)
     if not live:
         cached = _vault_cache.get(cache_key)
         if cached is not None:
@@ -276,6 +319,7 @@ def resolve_secret(
     vault_key: str | None = None,
     tenant_id: str = DEFAULT_TENANT,
     live: bool = False,
+    stamp: bool = True,
 ) -> ResolvedSecret:
     """Resolve one credential and report which layer answered.
 
@@ -294,6 +338,8 @@ def resolve_secret(
             that will act on "missing" (generate a key, for instance) and must
             not act on a five-minute-old verdict about a vault that may have
             recovered.
+        stamp: record this as a use in :func:`last_resolved_at`. False for a
+            status read, which reports on a credential without using it.
     """
     # Built from the NAME, before anything is fetched. Every log line below
     # goes through it, so the only expression that reaches a logger is a field
@@ -311,12 +357,16 @@ def resolve_secret(
             label.resolved_from_env(bootstrap=True)
             return ResolvedSecret(from_env, "env")
         from_vault, available = _vault_read(name, vault_key, tenant_id, live=live)
+        if from_vault is not None and stamp:
+            _last_resolved[(tenant_id, name)] = time.time()
         return _absent_or(label, from_vault, available)
 
     # Application credential: the vault is the store the operator and the
     # assistant manage, so a row there beats whatever the box booted with.
     from_vault, available = _vault_read(name, vault_key, tenant_id, live=live)
     if from_vault is not None:
+        if stamp:
+            _last_resolved[(tenant_id, name)] = time.time()
         label.resolved_from_vault(ahead_of_env=True)
         return ResolvedSecret(from_vault, "vault")
 

@@ -91,9 +91,119 @@ escape hatch), so:
   Telegram bot writes into too. A briefing reaches the operator in the
   conversation they already have rather than a second one beside it.
 
-The turn is appended to the in-memory session as well as the database, because
-`GET /chat/history` reads RAM and the database only at boot — without that, a
-delivery would be invisible in the Helm until the next engine restart.
+The turn is appended to the in-memory session as well as the database:
+`GET /chat/history` reads the database, but falls back to RAM when the database
+cannot answer, and the agent's next turn takes its context from RAM.
+
+## Probes, test turns and other service callers
+
+A caller using a **service** token (monitoring probes, test turns, the
+benchmark harness, ops tooling) should name its own `session_key`, shaped
+`agent:{agent}:{label}`, for example `agent:main:probe-health` or one key per
+benchmark turn. A named key is honoured exactly as sent.
+
+A service caller that sends **no** key does not reach the owner's
+`agent:main:primary`. It lands in a session of its own,
+`agent:{agent}:service:{service id}`, where `{agent}` is the main session's
+agent and `{service id}` is the token's subject. The key is the same on every
+call, so a probe's history stays in one place, apart from the owner's. A
+person who sends no key is unchanged: the owner gets the main session, and a
+member gets the session the rules above give them. A service that must write into the main session on purpose names
+`agent:main:primary` explicitly.
+
+## Chat in a workspace (a room)
+
+What a workspace is and who may do what in one: [Workspaces](../WORKSPACES.md).
+
+A workspace's conversation is an ordinary session keyed
+`agent:{agent}:room:{room_id}`, served by the same routes. The browser names the
+room, never the key: `room_id` (a UUID) in the JSON body of `/chat/send`,
+`/chat/abort`, `/chat/steer`, `/chat/interrupt` and the other POST routes, and in
+the query string of `/chat/history`, `/chat/outcome` and the other GET routes.
+`robothor/engine/chat_rooms.py` holds the rules:
+
+* **Access first, in every per-user-sessions mode.** The engine checks the
+  caller with `robothor.rooms.access` before the owner and mode rules, then uses
+  the room's stored key. A raw room-shaped `session_key` is checked the same way,
+  and one naming the room under a different agent is refused. No access is
+  `404 {"error": "room_not_found"}`; access without the action (a viewer
+  sending, an archived room) is `403 {"error": "room_forbidden"}`. A request
+  naming both `room_id` and a `session_key` is `400`. Clearing a room or
+  injecting a system row needs the right to manage it (`assigned` or a tenant
+  admin). A service token skips the membership check for a room of its own
+  tenant, but not the archived-room rule.
+* **The room is echoed, the key never shown.** `/chat/send` streams
+  `event: room` with `{"roomId": ...}` before anything else; `/chat/history`,
+  `/chat/outcome`, `/chat/abort`, `/chat/steer` and `/chat/interrupt` add
+  `"roomId"` to their JSON. A room's history has no `sessionKey`.
+* **Who said what.** A user turn stores `author_user_id` and
+  `author_display_name`; history items carry `authorUserId`, `authorName` and,
+  on an edition's message, `editionId`. The model reads each user turn as
+  `[Name] text`. Ordinary sessions get none of this.
+* **One turn at a time.** A send while the room is answering someone is
+  `409 {"error": "room_busy", "answering": "<display name>"}`. The lock is held
+  until the turn's exchange is saved, its activity recorded and its event
+  published, even when the browser leaves after `done`; it is released however
+  the turn ends.
+* **Fresh history.** Each turn reloads the room's last `MAX_HISTORY` messages
+  from the database under the room's tenant, so the agent sees turns written
+  elsewhere (a published edition, another replica).
+* **Activity.** A saved exchange moves `rooms.last_activity_at` and
+  `last_message_id` and publishes `room.message` on the `agent` stream with
+  exactly `{room_id, tenant_id, message_id}`. An interrupted or stopped turn
+  that the interruption path saves keeps its author and moves the mark too.
+* **The turn is in the room.** The runner and the save of its reply run with
+  the room bound (`robothor.rooms.run_context`), so `room_publish_edition`
+  works in an interactive workspace turn and the reply carries the edition it
+  published. A main-conversation turn binds nothing, so the publish refuses it.
+* **The room's own runs.** While a scheduled run, a "run now" or a preview
+  holds the room, a send is `409 room_busy` as for a person's turn, and
+  `/chat/abort` stops that run: a run now, period run or preview by the person
+  who started it, or by an assigned member or a tenant admin; a SCHEDULED run
+  only by an assigned member or a tenant admin (`403 room_forbidden`
+  otherwise).
+* **Search.** Verbatim chat search (`chat_store.search_chat_turns`) leaves out
+  every workspace's conversation unless the caller passes the ids of the
+  workspaces they can access.
+
+## Delivering into a workspace: `delivery.channel: room`
+
+A manifest agent can deliver its output into a workspace instead of a person's
+session:
+
+```yaml
+delivery:
+  mode: announce
+  channel: room
+  to: 2f6c4a10-3b1e-4c7d-9a55-000000000000   # the workspace (room) id
+```
+
+The output is an assistant turn in the workspace's conversation, attributed to
+the agent (its id, display name and run), the workspace's activity moves, and
+each member who has not muted it gets a short note with the link in their main
+conversation and inbox (`robothor/engine/channels/room.py`). The delivery waits
+for a turn in progress in the workspace. A target that is not a workspace of the
+run's tenant is `failed:room_unknown_target`, an archived one
+`failed:room_archived`, and a turn the store did not write
+`failed:room_no_session_write`; nothing is written in those cases.
+
+## Workspace notes
+
+When a workspace's run publishes an edition, each member with an active account
+who has not muted the workspace gets a note (`robothor.rooms.fanout`): the
+edition's title, its summary cut to 280 characters, and
+`[<workspace title>](/?v=chat&room=<id>)`, written into their main conversation
+and inbox through this channel. The inbox row is type `info`, addressed to the
+user id, with `room_id` and `edition_id` in its `metadata` and never the session
+key. Each member's notification settings for the workspace decide where it
+goes (`room_members.notify`, stored as `{in_app, muted, channels}`, read by
+`robothor.rooms.notify`): `muted` is nothing at all; `in_app` off is no note in
+the main conversation and no inbox row; each channel in `channels` turned on
+(e.g. `telegram`) gets the same note when the member has that channel linked.
+Nothing stored means in-app on, not muted, no channel; when the workspace's
+`settings.notify_default` is false, a member who has not set `muted` is muted.
+A preview is never announced. Only a notification's recipient (or an owner
+or admin) may mark it read or acknowledged.
 
 ## Asking a question
 
@@ -138,7 +248,9 @@ late answer still reaches a later turn.
 The composer stays open while a reply streams. What you type then goes to the
 task that is already running instead of starting a second one, the same as on
 Telegram (see [the Telegram channel](telegram.md#adding-context-while-the-agent-is-working)
-for when the agent picks it up).
+for when the agent picks it up). While the turn's run is live, what you type
+steers it ([below](#steering-the-running-task)); the follow-up described here
+is what happens when no live run can take it.
 
 Under your message the Helm shows where it went:
 
@@ -158,6 +270,143 @@ starts a run itself; without the flag the endpoint behaves as it always has. The
 running turn's own stream adds two events: `interim` (a superseded answer) and
 `pending_followups` (messages the turn never took, to send as the next turn).
 
+### Steering the running task
+
+While a reply streams the composer is a steer input: its placeholder reads *Steer the running task...*, and what you
+send is handed to the run as an operator steering update, read before its next
+model call. The note under it reads *Steering the run*. A steer is guidance for
+the run in flight: it is not a turn of its own, but once the run has read it,
+it is kept with the turn in the conversation's history (as
+`[steered while working] …`), so a reload and the next turn still know it. The
+run also records it as a `steer` step carrying the text, so the Runs page's
+run detail and the run steps API show where it landed. A steer that arrives while the agent writes
+its final answer is not lost: the run takes another turn with it, and the
+answer already written stays on screen as its own message, exactly as for a
+follow-up. When no live run can take it, it falls back to the follow-up
+behaviour above.
+
+**Stop** then stops the run the way Telegram's *Interrupt* button and
+`POST /api/runs/{run_id}/interrupt` do, instead of cancelling the browser's
+request: the run's interrupt flag is set and the runtime's durable stop is
+recorded, so the run ends at its next iteration boundary at the latest. If no
+live run is found it falls back to the ordinary stop.
+
+Steer and Stop reach only the turn this tab sent. Two tabs on one agent are two
+turns, and each tab's steer and Stop name their own turn by its request id.
+
+For API clients: `POST /chat/steer` with `{"text": "...", "request_id": "..."}`
+and `POST /chat/interrupt` with `{"request_id": "..."}` name the turn by the
+`request_id` it was sent to `/chat/send` with, and resolve the session key
+exactly like `/chat/send`. The `request_id` must be a UUID. Only the user who
+sent that turn can reach it, and a turn sent without a `request_id` cannot be
+steered. Both answer `{"ok": …, "found": …}`; `found` is false when that turn
+has no live run, and a missing `request_id` is a 400. A steer that contains a
+payment card number is masked before the run, its steps or its log see it, as a
+follow-up is.
+
+## Attaching files
+
+The paperclip at the left of the composer adds files to the message you are
+about to send. You can also paste a screenshot into the box or drop files onto
+the composer. Each file shows as a chip with its name and size, and the × on a
+chip takes it off again. A message can be only files, with no text.
+
+| | |
+|---|---|
+| Types | Images (PNG, JPG, GIF, WebP); text, Markdown, CSV, JSON and PDF — by type **and** extension |
+| Largest file | **5 MB** |
+| Files per message | **3** |
+
+The composer states these limits and refuses a file that breaks one with a line
+under the chips, keeping everything else you added. The dashboard's send route
+and the engine check the same limits again: too many files or too large a file
+is refused with `413`, an unsupported type or a body that is not valid base64
+with `422`. A file that claims to be a picture but is not is also a `422`.
+
+The file's extension is part of its type. It must be one of `.png`, `.jpg`,
+`.jpeg`, `.gif`, `.webp`, `.txt`, `.md`, `.markdown`, `.csv`, `.json` or `.pdf`,
+and name the same kind of file as the declared type: `tool.exe` sent as
+`text/plain`, or `evil.png` sent as text, is refused as "not a supported type"
+(`422`). A name with no extension (`README`, `.env`) is taken on its declared
+type only if the bytes agree: an image's magic number, a PDF's `%PDF` header,
+or no NUL byte for text. The route checks the name; the engine checks both. Every
+refusal answers `request_admitted: false`: no turn started, and nothing was kept.
+
+The whole request, three files base64-encoded plus the message, can reach about
+21 MB. The send route runs behind the dashboard's proxy, and Next buffers a
+proxied body only up to `experimental.proxyClientMaxBodySize` (10 MB unless set),
+so `app/next.config.ts` sets it from the same constant the route reads
+(`MAX_SEND_BODY_BYTES`). A body larger than that is refused before it is read
+(`413`), as is one that grows past it while it streams or arrives shorter than
+its `Content-Length`, and one that is not JSON is a `400`.
+
+**Anything in front of the dashboard must admit the same.** A reverse proxy,
+ingress or tunnel with a smaller body limit answers its own `413` before the
+request reaches the dashboard; the Helm then says the message was too large to
+send and names the limits, and no turn starts. Let it admit about 22 MB on
+`POST /api/chat/send` (see the [production checklist](../deployment.md#production-checklist)).
+A file the engine cannot write (a full disk, say) is refused the same way, and
+whatever that turn had already written is removed.
+
+Files go with an ordinary, fresh message. In Plan or Deep mode, and while a reply
+streams, the paperclip is off and a paste or a drop is refused with a line saying
+why; switching Plan or Deep on removes the files waiting in the composer, and
+says which. Files cannot join a running task (`join_running` with attachments is
+a `422`); send them as the next message.
+
+Files land in the same inbox Telegram uses, one channel over:
+
+```
+<workspace>/inbox/webchat/<session>/<YYYY-MM-DD>/<sha256>-<safe-name>
+<workspace>/inbox/webchat/<session>/<YYYY-MM-DD>/secret/<sha256>-<safe-name>
+```
+
+They are kept `0600` and pruned by the same retention sweep (see [the Telegram inbox](telegram.md#receiving-the-inbox)).
+The agent's turn is your message first, then the same structured note Telegram
+writes: each file's path, kind and size, `call view_image on <path>` for a
+picture, and the extracted text of a text or PDF file. When the model the chat
+runs on is known to accept images, a picture is also sent to it directly; when
+it is not, or nobody has said, the note alone goes and the agent can look with
+`view_image`. A text file whose bytes are not text (a NUL in the first block) is
+named with its path but not quoted.
+
+A file is stored once per session, day and name: the same bytes sent again under
+the same name the same day reuse the earlier path, while the same bytes under
+another name are a second file. The stored name is sanitised to one safe path
+segment (`Résumé.txt` becomes `R-sum.txt`), so the row also keeps the name you
+sent as `original_name`, and that is what the chip shows. The rows use the same
+fields as Telegram's, `telegram_file_id` and `telegram_file_unique_id` included:
+for a webchat file those hold `<request id>:<n>` and the sha256 of the bytes.
+
+**A file named like a credentials file is quarantined.** The test is the
+engine's secrets-path rule (`robothor/engine/secret_paths.py`): `.env`,
+`credentials.json`, `id_rsa` and the other names it recognises are saved under
+the day's `secret/` directory, and the note says the file was kept but not read.
+A name ending in a documentation suffix (`.txt`, `.md`) is treated as notes
+*about* a secret, not the secret, so `aws_credentials.txt` is kept and quoted
+like any other text file. A quarantined file's contents never reach the
+prompt, and `read_file` and `send_file` refuse it. This is the
+Telegram rule, described in full in
+[the Telegram channel](telegram.md#the-attachment-row).
+
+The names stay with the conversation. The stored user turn records the files
+beside the text (`extras.attachments` on `GET /chat/history`, `attachments` on
+the persisted row), so a reload shows the same chips under your message.
+
+## When `done` arrives
+
+A reply's `done` event carries the final text, `run_id`, `status`, token counts
+and `duration_ms`. It is sent as soon as the final text is settled. Telemetry,
+post-run guardrail bookkeeping, claim verification, the run-row write and the
+history save finish in the background under the engine task registry, so
+`genus run` and engine shutdown still wait for them. Telegram sends its reply
+at the same point.
+
+A post-run policy that can change what you are shown still runs first: the
+deliverable contract in `enforce` mode turns the reply into the failure notice
+before `done` goes out. A failure in the background finalization is logged and
+noted on the run's `error_message`; the reply you already have stands.
+
 ## The docked chat panel
 
 Chat is the Helm's home view. On any other view the chat stays docked as a
@@ -169,6 +418,61 @@ slim tab at the right edge; click it to bring the chat back.
 The Helm remembers the choice in this browser, so a reload keeps the panel the
 way you left it. The panel opens by default, and on a phone the chat is always
 a view of its own.
+
+## What the agent can reach
+
+The wrench button beside **Plan** and **Deep** in the composer (the **Tools**
+chip on a phone) opens a read-only list of what the agent in this chat can use:
+
+- **MCP servers**, each with its health (**Ready** when the session is up and
+  initialized, **Starting** while it is still handshaking, **Stopped** when it
+  is not running) and how many tools it contributed. How the engine reaches a
+  server (its command or URL) is never shown.
+- **Tools**, counted by where they come from: core, each plugin, each MCP
+  server, and the opt-in families. Open a group to see the names.
+- **The manifest's lists**: how many tools it allows by name (or that it has no
+  allow list, which means every tool that is not opt-in), and its deny list.
+
+Nothing here turns a tool on or off. An agent's tools are set by its manifest,
+so **Manage in agent settings** opens the agent editor for that agent
+(`?v=agents&agent=<id>`), where `tools_allowed` is edited. `tools_denied` is
+set in the manifest file itself. After a save the engine reconciles, and the
+dialog shows the new list the next time it opens.
+
+The list is operator information, so a member sees a sentence saying so. A
+chat whose fleet listing names no default agent says it has no agent to list. The
+data comes from two engine routes, `GET /api/admin/agents/{id}/tools` and
+`GET /api/admin/mcp/servers`, which the bridge proxies as
+`GET /api/agents/{id}/tools` and `GET /api/mcp/servers` for operators.
+
+## Working with messages
+
+Hover over a message, or Tab into it, for its actions. Every message has
+**Copy** (the markdown as written) and **Copy as plain text**. A reply has
+**Regenerate**, which sends the question before it again as a new turn. Your
+own messages have **Edit**, which puts the text back in the composer and takes
+that message and everything after it off the screen. Both wait while a turn is
+running. Edit changes only what the Helm shows: the engine keeps its history,
+so the agent still has the earlier exchange in context when you send.
+
+Code in a reply shows its language, a **Copy** button that copies the code
+alone, and light highlighting of keywords, strings, comments and numbers.
+
+Press **?** anywhere outside a text field for the keyboard shortcuts. In the
+command palette (Ctrl/⌘+K) the arrow keys move through the list and Enter
+runs the highlighted command.
+
+### Times and older messages
+
+`GET /chat/history` is served from `chat_messages`, not the in-memory tail,
+which keeps only the last 40 rows and no times. Each message carries `id` and
+`timestamp` (when the
+row was stored; a web chat prompt keeps the time it arrived, other channels'
+prompts the time their reply finished), the response carries `hasMore`, and the Helm shows each
+message's time and a **Load earlier messages** button. Pages go back by
+`before=<id>`, or by `offset`; `limit` is the page size (50 from the Helm).
+A first page the database cannot answer falls back to the in-memory tail. A turn that ended with no reply
+text is kept in memory but never stored, so a stored page leaves it out.
 
 ## `genus channel verify webchat` exits 2
 

@@ -67,19 +67,28 @@ def review_chain(model: str | None = None) -> list[str]:
     return chain_with_last_resort(model or _get_review_model())
 
 
+def _fallback_review_model() -> str:
+    """Resolve fallback review model from fleet tiers before hardcoded default."""
+    from robothor.engine.model_tiers import fleet_model_tiers
+
+    tiers = fleet_model_tiers(AGENTS_DIR)
+    return tiers.reasoning or tiers.standard or DEFAULT_REVIEW_MODEL
+
+
 def _get_review_model() -> str:
     """Return buddy's `model.primary` from the manifest.
 
     Cached by buddy.yaml's mtime — a manifest edit invalidates the cache on
-    the next call. Returns DEFAULT_REVIEW_MODEL if the manifest is missing,
-    unparseable, or declares no primary model.
+    the next call. Falls back to fleet reasoning/standard tier, then
+    DEFAULT_REVIEW_MODEL if the manifest is missing, unparseable, or declares
+    no primary model.
     """
     global _review_model_cache
     manifest_path = AGENTS_DIR / "buddy.yaml"
     try:
         mtime = manifest_path.stat().st_mtime
     except OSError:
-        return DEFAULT_REVIEW_MODEL
+        return _fallback_review_model()
 
     if _review_model_cache is not None and _review_model_cache[0] == mtime:
         return _review_model_cache[1]
@@ -98,8 +107,9 @@ def _get_review_model() -> str:
         _review_model_cache = (mtime, config.model_primary)
         return config.model_primary
 
-    _review_model_cache = (mtime, DEFAULT_REVIEW_MODEL)
-    return DEFAULT_REVIEW_MODEL
+    fallback = _fallback_review_model()
+    _review_model_cache = (mtime, fallback)
+    return fallback
 
 
 # Findings below this severity are not escalated to a task — they stay as
@@ -530,30 +540,16 @@ async def review_run(
 
 
 def _extract_json(raw: str) -> dict[str, Any] | None:
-    """Best-effort JSON extraction from an LLM response."""
-    raw = raw.strip()
-    if not raw:
+    """Best-effort JSON object extraction from an LLM response."""
+    from robothor.engine.json_utils import parse_llm_json
+
+    if not raw or not raw.strip():
         return None
-    # Trim markdown code fences if present
-    if raw.startswith("```"):
-        parts = raw.split("```")
-        if len(parts) >= 3:
-            inner = parts[1]
-            inner = inner.removeprefix("json\n")
-            raw = inner.strip()
     try:
-        return json.loads(raw)  # type: ignore[no-any-return]
+        parsed = parse_llm_json(raw, expect=dict)
     except json.JSONDecodeError:
-        pass
-    # Look for the first {...} span
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start != -1 and end > start:
-        try:
-            return json.loads(raw[start : end + 1])  # type: ignore[no-any-return]
-        except json.JSONDecodeError:
-            return None
-    return None
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 # ─── Persistence ─────────────────────────────────────────────────────

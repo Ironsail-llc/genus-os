@@ -4,7 +4,10 @@ A per-router test only proves the routers someone remembered to test.  This
 test walks the *assembled* FastAPI app instead, so a new POST/PUT/PATCH/DELETE
 fails the suite the moment it is added unless it either
 
-  * calls ``require_operator(request)`` in its handler body, or
+  * calls one of the human operator gates in its handler body
+    (``require_tenant_admin(request)`` for the acting tenant's own
+    administration, ``require_root_operator(request)`` — or its legacy alias
+    ``require_operator(request)`` — for appliance-wide state), or
   * appears in ``JUSTIFIED_WITHOUT_OPERATOR_GATE`` or the exact-method/path
     exception table below with a reason.
 
@@ -32,10 +35,10 @@ MUTATION_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 # Provider ingress has its own authentication rather than a human session.
 # Exact method/path pairs are intentional: a prefix would exempt neighboring
-# routes that AuthMiddleware's is_instantly_webhook() matcher does not exempt.
+# routes that BridgeMiddleware's is_instantly_webhook() matcher does not exempt.
 EXACT_JUSTIFIED_WITHOUT_OPERATOR_GATE = {
     ("POST", "/api/integrations/instantly/{tenant_id}/webhook"): (
-        "AuthMiddleware delegates this exact POST to ingestion.webhook(), which "
+        "BridgeMiddleware delegates this exact POST to ingestion.webhook(), which "
         "compares the Authorization bearer header with the selected tenant's vault "
         "secret before reading the body. Workspace identity and owned campaign "
         "checks precede effects. robothor/sales/tests/test_ingestion.py covers "
@@ -68,7 +71,7 @@ def test_provider_ingress_justification_does_not_cover_neighbors_or_other_method
 # without such a clause the route must be gated instead of listed here.
 JUSTIFIED_WITHOUT_OPERATOR_GATE: dict[str, str] = {
     "/api/autonomy": (
-        "Personal resources and grants, not appliance credentials: AuthMiddleware "
+        "Personal resources and grants, not appliance credentials: BridgeMiddleware "
         "requires bridge:write and every route calls require_personal_owner, "
         "which refuses service/read-only principals and binds tenant plus CRM "
         "person from verified identity. Payment posture changes additionally "
@@ -83,35 +86,43 @@ JUSTIFIED_WITHOUT_OPERATOR_GATE: dict[str, str] = {
     ),
     "/api/goals": (
         "Tenant-owned goals: goal_operator dependency rejects service tokens and "
-        "non-owner/admin roles; TenantMiddleware pins the verified tenant. "
+        "non-owner/admin roles; BridgeMiddleware pins the verified tenant. "
         "Platform-only require_operator would exclude other tenants' own operators. "
         "Dependency enforcement is exercised in robothor/goals/tests/test_api.py."
     ),
     "/api/auth": (
-        "Public session bootstrap/rotation — AuthMiddleware._PUBLIC_PATHS lists "
+        "Public session bootstrap/rotation — BridgeMiddleware._PUBLIC_PATHS lists "
         "/api/auth/sso|refresh|logout and _authorization_denial() returns None for "
         "/api/auth/*; requiring an operator session to *create* a session is circular."
     ),
+    "/api/org/remote": (
+        "Engine-to-engine remote tool calls, never a person: _authorization_denial() "
+        "refuses any caller that is not a service token carrying org:remote, and "
+        "routers/org_remote.py repeats that check, takes the home tenant from the "
+        "token, requires the target to be a descendant, an acting owner for a write "
+        "and the parent's child data access for a person-less read. Covered by "
+        "crm/bridge/tests/test_org_remote.py."
+    ),
     "/api/people": (
         "Tenant CRM data written by member sessions and agent tokens — "
-        "_authorization_denial() requires the bridge:write scope and TenantMiddleware "
+        "_authorization_denial() requires the bridge:write scope and BridgeMiddleware "
         "pins every row to the verified token's tenant."
     ),
     "/api/companies": (
         "Tenant CRM data written by member sessions and agent tokens — bridge:write "
-        "scope + TenantMiddleware tenant pinning, same as /api/people."
+        "scope + BridgeMiddleware tenant pinning, same as /api/people."
     ),
     "/api/conversations": (
         "Tenant CRM data written by member sessions and agent tokens — bridge:write "
-        "scope + TenantMiddleware tenant pinning, same as /api/people."
+        "scope + BridgeMiddleware tenant pinning, same as /api/people."
     ),
     "/api/notes": (
         "Tenant CRM data written by member sessions and agent tokens — bridge:write "
-        "scope + TenantMiddleware tenant pinning, same as /api/people."
+        "scope + BridgeMiddleware tenant pinning, same as /api/people."
     ),
     "/api/notifications": (
         "Tenant CRM data written by member sessions and agent tokens — bridge:write "
-        "scope + TenantMiddleware tenant pinning, same as /api/people. The inbox "
+        "scope + BridgeMiddleware tenant pinning, same as /api/people. The inbox "
         "READ is additionally caller-scoped in the handler (owner/admin any id, "
         "everybody else their own actor_id) because the webchat channel puts "
         "member-private chat deliveries in there; see "
@@ -119,7 +130,15 @@ JUSTIFIED_WITHOUT_OPERATOR_GATE: dict[str, str] = {
     ),
     "/api/routines": (
         "Tenant-scoped scheduled work (every DAL call takes tenant_id) — bridge:write "
-        "scope + TenantMiddleware tenant pinning, same as /api/people."
+        "scope + BridgeMiddleware tenant pinning, same as /api/people."
+    ),
+    "/api/rooms": (
+        "Workspaces are per-room, not per-tenant, so no tenant-wide operator gate "
+        "fits: bridge:write scope + BridgeMiddleware tenant pinning, and every "
+        "handler opens with _guard(request, ...) or _human(request), which refuse "
+        "service tokens and ask robothor.rooms.access (404 without access, 403 "
+        "without the action). Admin-only routes (reassign, unarchive, scope=all) "
+        "need the tenant owner/admin role there. test_rooms_router_gates.py pins it."
     ),
     "/api/tasks": (
         "Tenant CRM data under bridge:write; the authority-bearing actions "
@@ -132,7 +151,7 @@ JUSTIFIED_WITHOUT_OPERATOR_GATE: dict[str, str] = {
     "/api/memory/search": (
         "A read (a POST only because the query goes in the body) that "
         "_memory_admin_scope() does NOT cover — it falls back to plain bridge:write, "
-        "and is tenant-pinned by TenantMiddleware like any other tenant-data read."
+        "and is tenant-pinned by BridgeMiddleware like any other tenant-data read."
     ),
     "/api/memory": (
         "Scope-gated by _memory_admin_scope() in _authorization_denial() — memory:write "
@@ -234,6 +253,42 @@ def _justification(path: str) -> str | None:
     return None
 
 
+#: The handler-body gates that count. ``require_tenant_audit_reader`` and
+#: ``require_root_audit_reader`` are deliberately absent: they admit the
+#: read-only ``auditor`` role and must never guard a mutation.
+MUTATION_GATES = (
+    "require_operator(",
+    "require_root_operator(",
+    "require_tenant_admin(",
+    "require_tenant_operator(",
+)
+
+#: Appliance-wide mutation surfaces: guardrail flags, settings, what plugins
+#: are installed and the root's per-child plugin grants, the marketplace
+#: install state (which writes the bridge host's own workspace) and the
+#: fleet-default model file. These must carry the ROOT gate — a tenant admin
+#: gate would let a child tenant's admin change every tenant's appliance.
+#: Plugin enable, disable and reload are NOT here: each tenant's engine runs
+#: its own set, so those are the acting tenant's administration.
+ROOT_ONLY_PREFIXES = (
+    "/api/controls",
+    "/api/settings",
+    "/api/plugins/install",
+    "/api/plugins/sync",
+    "/api/plugins/{name}/remove",
+    "/api/plugins/{name}/tenants",
+    "/api/installed-agents",
+    "/api/providers/defaults",
+)
+
+ROOT_GATES = ("require_operator(", "require_root_operator(")
+
+
+def _gated(route: Any) -> bool:
+    source = inspect.getsource(route.endpoint)
+    return any(gate in source for gate in MUTATION_GATES)
+
+
 def _describe(route: Any) -> str:
     methods = ",".join(sorted(set(route.methods) & MUTATION_METHODS))
     endpoint = route.endpoint
@@ -274,12 +329,15 @@ EXPECTED_ROUTER_MODULES = frozenset(
         # above — a mount that silently stopped contributing these routes would
         # leave every gate assertion in test_users_router.py vacuously green.
         "routers.users",
-        # Forgetting a fact: the only network-reachable way to change what the
-        # fleet believes. Named rather than only counted because /api/memory is
+        # Forgetting or editing a fact: the only network-reachable ways to change
+        # what the fleet believes. Named rather than only counted because /api/memory is
         # on the justification allowlist below — so if this router stopped
         # contributing routes, the prefix would keep the count honest while the
         # one gated route under it disappeared.
         "routers.memory_facts",
+        # Workspaces: on the allowlist above, so named here for the same reason
+        # as memory_facts -- the prefix must not outlive the routes it excuses.
+        "routers.rooms",
     }
 )
 
@@ -299,9 +357,10 @@ def test_the_app_actually_exposes_mutation_routes() -> None:
     # is to notice an enumeration collapse, and one set 28 routes below reality
     # would have let nearly half the mutation surface disappear silently. Raise
     # it whenever routes are added, the same way the module ratchets are kept
-    # tight. -> 73 with the memory forget preview and the forget itself.
+    # tight. -> 73 with the memory forget preview and the forget itself. -> 74 with
+    # the memory edit.
     routes = _mutation_routes()
-    assert len(routes) >= 73, f"route enumeration collapsed — only found {len(routes)}"
+    assert len(routes) >= 74, f"route enumeration collapsed — only found {len(routes)}"
 
     seen = {route.endpoint.__module__ for route in routes}
     missing = EXPECTED_ROUTER_MODULES - seen
@@ -312,12 +371,12 @@ def test_every_mutation_route_is_operator_gated_or_justified() -> None:
     ungated = [
         _describe(route)
         for route in _mutation_routes()
-        if "require_operator(" not in inspect.getsource(route.endpoint)
+        if not _gated(route)
         and _justification(route.path) is None
         and not _has_exact_justification(route)
     ]
     assert not ungated, (
-        "Mutation routes with neither require_operator(request) nor a justified "
+        "Mutation routes with neither an operator gate nor a justified "
         "allowlist entry:\n  " + "\n  ".join(sorted(ungated))
     )
 
@@ -345,7 +404,35 @@ def test_install_state_mutations_are_gated_in_the_handler() -> None:
     ]
     assert len(install_routes) == 4, f"expected install/update/remove/export, got {install_routes}"
     for route in install_routes:
-        assert "require_operator(" in inspect.getsource(route.endpoint), _describe(route)
+        source = inspect.getsource(route.endpoint)
+        assert "require_root_operator(" in source, _describe(route)
+
+
+def test_appliance_wide_mutations_carry_the_root_gate() -> None:
+    """A child tenant's admin passes ``require_tenant_admin``; these must not."""
+    routes = [
+        route
+        for route in _mutation_routes()
+        if any(_matches(route.path, prefix) for prefix in ROOT_ONLY_PREFIXES)
+    ]
+    # 11, not 12: plugin enable/disable/reload became tenant administration
+    # and the root's per-child grant route joined the root set.
+    assert len(routes) >= 11, f"root-only enumeration collapsed: {len(routes)}"
+    wrong = [
+        _describe(route)
+        for route in routes
+        if not any(gate in inspect.getsource(route.endpoint) for gate in ROOT_GATES)
+        or "require_tenant_admin(" in inspect.getsource(route.endpoint)
+    ]
+    assert not wrong, "appliance-wide mutations without the root gate:\n  " + "\n  ".join(wrong)
+
+
+def test_the_legacy_gate_name_is_the_root_gate() -> None:
+    """Every route still calling ``require_operator`` keeps its old meaning."""
+    from routers import _operator
+
+    assert _operator.require_operator is _operator.require_root_operator
+    assert _operator.require_audit_reader is _operator.require_root_audit_reader
 
 
 def test_every_allowlist_entry_still_matches_a_live_route() -> None:
