@@ -176,6 +176,32 @@ class TestHierarchy:
         delete_company(leaf_b["id"])
         assert [c["id"] for c in list_company_children(mid["id"])] == [leaf_a["id"]]
 
+    def test_deleting_a_parent_keeps_the_tree_consistent(self, mock_get_connection):
+        """A soft-deleted parent leaves nothing pointing at it, so the child's
+        ``parentCompanyId``, the view's ``parent`` and the children lists agree."""
+        from robothor.crm.dal import (
+            delete_company,
+            get_company,
+            get_company_view,
+            list_company_children,
+            upsert_company_by_identifier,
+        )
+
+        top = upsert_company_by_identifier(SYSTEM, _ext(), name="Top")["id"]
+        mid = upsert_company_by_identifier(SYSTEM, _ext(), name="Mid", parent_company_id=top)["id"]
+        leaf = upsert_company_by_identifier(SYSTEM, _ext(), name="Leaf", parent_company_id=mid)[
+            "id"
+        ]
+
+        assert delete_company(mid) is True
+
+        assert get_company(leaf)["parentCompanyId"] is None
+        view = get_company_view(leaf)
+        assert view["company"]["parentCompanyId"] is None
+        assert view["parent"] is None
+        assert view["parentChain"] == []
+        assert list_company_children(top) == []
+
     def test_set_company_parent_refuses_a_cycle_and_can_clear(self, mock_get_connection):
         from robothor.crm.dal import get_company, set_company_parent, upsert_company_by_identifier
 
@@ -625,3 +651,172 @@ class TestAffiliationPaging:
         view = get_company_view(company)
         assert view["affiliationsTotal"] == 3
         assert len(view["affiliations"]) == 3
+
+    def test_company_view_for_one_person_finds_that_persons_rows(self, mock_get_connection):
+        """Narrowed to one person, the view lists and counts only that person's
+        rows, however many other people the company has."""
+        from robothor.crm.dal import get_company_view, set_affiliation, upsert_person_by_identifier
+
+        company = self._many(4)
+        zoe = upsert_person_by_identifier(SYSTEM, _ext("user"), first_name="Zz Last")["id"]
+        set_affiliation(zoe, company, "owner")
+
+        view = get_company_view(company, person_id=zoe)
+        assert [a["personId"] for a in view["affiliations"]] == [zoe]
+        assert view["affiliationsTotal"] == 1
+        assert get_company_view(company)["affiliationsTotal"] == 5
+
+
+# ── lock order: hierarchy writes take the tenant lock before any row lock ────
+
+
+def _hierarchy_lock_key(tenant: str) -> str:
+    return f"crm_company_hierarchy:{tenant}"
+
+
+def _while_the_hierarchy_lock_is_held(db_dsn, tenant: str, write) -> list[str]:
+    """Run ``write`` while another session holds the tenant's hierarchy lock.
+
+    Returns the ids of companies the blocked write had already row-locked:
+    a write that takes the tenant lock first holds none while it waits, so it
+    cannot deadlock against a writer that holds a row and waits for the lock.
+    """
+    import time
+
+    holder = psycopg2.connect(db_dsn)
+    holder.autocommit = True
+    probe = psycopg2.connect(db_dsn)
+    probe.autocommit = True
+    with holder.cursor() as cur:
+        cur.execute(
+            "SELECT pg_advisory_lock(hashtextextended(%s, 0))", (_hierarchy_lock_key(tenant),)
+        )
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            write()
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            errors.append(exc)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    locked: list[str] = []
+    try:
+        with probe.cursor() as cur:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                cur.execute(
+                    "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
+                    "WHERE l.locktype = 'advisory' AND NOT l.granted "
+                    "AND d.datname = current_database()"
+                )
+                if cur.fetchone()[0]:
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail("the write never waited for the hierarchy lock")
+            cur.execute("SELECT id FROM crm_companies WHERE tenant_id = %s", (tenant,))
+            for (company_id,) in cur.fetchall():
+                try:
+                    cur.execute(
+                        "SELECT 1 FROM crm_companies WHERE id = %s FOR UPDATE NOWAIT", (company_id,)
+                    )
+                except psycopg2.errors.LockNotAvailable:
+                    locked.append(str(company_id))
+    finally:
+        with holder.cursor() as cur:
+            cur.execute(
+                "SELECT pg_advisory_unlock(hashtextextended(%s, 0))",
+                (_hierarchy_lock_key(tenant),),
+            )
+        worker.join(timeout=30)
+        holder.close()
+        probe.close()
+    assert not errors, errors
+    return locked
+
+
+def _tree(tenant: str) -> dict[str, str]:
+    from robothor.crm.dal import upsert_company_by_identifier
+
+    def make(name: str, parent: str | None = None) -> str:
+        return upsert_company_by_identifier(
+            SYSTEM, _ext(), name=name, parent_company_id=parent, tenant_id=tenant
+        )["id"]
+
+    top = make("Top")
+    keeper = make("Keeper", top)
+    loser = make("Loser", top)
+    return {
+        "top": top,
+        "keeper": keeper,
+        "loser": loser,
+        "child_a": make("Child A", loser),
+        "child_b": make("Child B", loser),
+    }
+
+
+def test_merge_companies_takes_the_hierarchy_lock_before_any_row(committed_tenant, db_dsn):
+    from robothor.crm.dal import get_company, merge_companies
+
+    tree = _tree(committed_tenant)
+    locked = _while_the_hierarchy_lock_is_held(
+        db_dsn,
+        committed_tenant,
+        lambda: merge_companies(tree["keeper"], tree["loser"], tenant_id=committed_tenant),
+    )
+    assert locked == []
+    for child in ("child_a", "child_b"):
+        assert get_company(tree[child], committed_tenant)["parentCompanyId"] == tree["keeper"]
+
+
+def test_set_company_parent_takes_the_hierarchy_lock_before_the_row(committed_tenant, db_dsn):
+    from robothor.crm.dal import get_company, set_company_parent
+
+    tree = _tree(committed_tenant)
+    locked = _while_the_hierarchy_lock_is_held(
+        db_dsn,
+        committed_tenant,
+        lambda: set_company_parent(tree["child_a"], tree["keeper"], tenant_id=committed_tenant),
+    )
+    assert locked == []
+    assert get_company(tree["child_a"], committed_tenant)["parentCompanyId"] == tree["keeper"]
+
+
+def test_upsert_with_a_new_parent_takes_the_hierarchy_lock_first(committed_tenant, db_dsn):
+    from robothor.crm.dal import get_company, upsert_company_by_identifier
+
+    tree = _tree(committed_tenant)
+    upsert_company_by_identifier(
+        SYSTEM, "lock-ext", name="Moved", parent_company_id=tree["top"], tenant_id=committed_tenant
+    )
+    locked = _while_the_hierarchy_lock_is_held(
+        db_dsn,
+        committed_tenant,
+        lambda: upsert_company_by_identifier(
+            SYSTEM,
+            "lock-ext",
+            name="Moved",
+            parent_company_id=tree["keeper"],
+            tenant_id=committed_tenant,
+        ),
+    )
+    assert locked == []
+    moved = upsert_company_by_identifier(
+        SYSTEM, "lock-ext", name="Moved", tenant_id=committed_tenant
+    )["id"]
+    assert get_company(moved, committed_tenant)["parentCompanyId"] == tree["keeper"]
+
+
+def test_delete_company_takes_the_hierarchy_lock_before_any_row(committed_tenant, db_dsn):
+    from robothor.crm.dal import delete_company, get_company
+
+    tree = _tree(committed_tenant)
+    locked = _while_the_hierarchy_lock_is_held(
+        db_dsn,
+        committed_tenant,
+        lambda: delete_company(tree["loser"], committed_tenant),
+    )
+    assert locked == []
+    assert get_company(tree["child_a"], committed_tenant)["parentCompanyId"] is None

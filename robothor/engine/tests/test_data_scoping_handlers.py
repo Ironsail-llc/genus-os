@@ -680,3 +680,73 @@ class TestAffiliationReadsScoping:
                 user_role="member",
             )
         assert result["affiliationsTotal"] == 1
+
+    @pytest.mark.asyncio
+    async def test_company_view_asks_for_the_callers_own_rows_in_enforce(self):
+        """At a company with more than one page of people, the caller's own row
+        can sort past the first page. The view is asked for that person's rows,
+        so the caller is never told it has none when it has one."""
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.get_company_view") as mock_view,
+        ):
+            mock_view.return_value = {
+                "company": {"id": self.COMPANY_ID},
+                "children": [],
+                "affiliations": [self._rows()[0]],
+                "affiliationsTotal": 1,
+            }
+            result = await _call(
+                "get_contact_360",
+                {"companyId": self.COMPANY_ID},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert mock_view.call_args.kwargs.get("person_id") == OWN_PERSON_ID
+        assert [a["id"] for a in result["affiliations"]] == ["a1"]
+        assert result["affiliationsTotal"] == 1
+
+    @pytest.mark.asyncio
+    async def test_company_view_for_a_restricted_caller_with_no_person_has_no_people(self):
+        identity = IdentityContext(
+            tenant_id="tenant-a",
+            channel="webchat",
+            identifier="user-2",
+            verified=True,
+            role="member",
+            person_id=None,
+        )
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.get_company_view") as mock_view,
+        ):
+            mock_view.return_value = {
+                "company": {"id": self.COMPANY_ID},
+                "children": [],
+                "affiliations": self._rows(),
+                "affiliationsTotal": 600,
+            }
+            result = await _call(
+                "get_contact_360",
+                {"companyId": self.COMPANY_ID},
+                identity=identity,
+                user_role="member",
+            )
+        assert result["company"] == {"id": self.COMPANY_ID}
+        assert result["affiliations"] == [] and result["affiliationsTotal"] == 0
+
+    @pytest.mark.asyncio
+    async def test_company_view_owner_is_not_narrowed(self):
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.get_company_view") as mock_view,
+        ):
+            mock_view.return_value = {
+                "company": {"id": self.COMPANY_ID},
+                "children": [],
+                "affiliations": self._rows(),
+                "affiliationsTotal": 2,
+            }
+            result = await _call("get_contact_360", {"companyId": self.COMPANY_ID})
+        assert mock_view.call_args.kwargs.get("person_id") is None
+        assert result["affiliationsTotal"] == 2

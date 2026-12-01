@@ -60,7 +60,81 @@ async def test_set_affiliation_refusal_is_a_400(test_client):
             f"/api/people/{PID}/affiliations", json={"companyId": CID, "role": "owner"}
         )
     assert r.status_code == 400
-    assert r.json() == {"error": "company x not found"}
+    assert "error" in r.json()
+
+
+# The DAL's refusal text can carry a database message; the response must not.
+LEAK = "parent company 1234 is not a company of tenant secret-tenant"
+
+
+@pytest.mark.asyncio
+async def test_set_affiliation_refusal_does_not_echo_the_exception(test_client):
+    with patch("routers.people.set_affiliation", side_effect=ValueError(LEAK)):
+        r = await test_client.post(
+            f"/api/people/{PID}/affiliations", json={"companyId": CID, "role": "owner"}
+        )
+    assert r.status_code == 400
+    assert LEAK not in r.text
+    assert "secret-tenant" not in r.text
+
+
+@pytest.mark.asyncio
+async def test_close_affiliation_refusal_does_not_echo_the_exception(test_client):
+    with patch("routers.people.close_affiliation", side_effect=ValueError(LEAK)):
+        r = await test_client.post(
+            f"/api/people/{PID}/affiliations/close", json={"companyId": CID, "role": "owner"}
+        )
+    assert r.status_code == 400
+    assert LEAK not in r.text
+    assert "secret-tenant" not in r.text
+
+
+BAD = "not-a-uuid"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path", "body", "dal"),
+    [
+        ("get", f"/api/people/{BAD}/affiliations", None, "list_affiliations_page"),
+        ("get", f"/api/companies/{BAD}/children", None, "list_company_children"),
+        ("get", f"/api/companies/{BAD}/affiliations", None, "list_affiliations_page"),
+        ("get", f"/api/companies/{BAD}/structure", None, "get_company_view"),
+        (
+            "post",
+            f"/api/people/{BAD}/affiliations/close",
+            {"companyId": CID, "role": "owner"},
+            "close_affiliation",
+        ),
+        (
+            "post",
+            f"/api/people/{PID}/affiliations/close",
+            {"companyId": BAD, "role": "owner"},
+            "close_affiliation",
+        ),
+        (
+            "post",
+            f"/api/people/{BAD}/affiliations",
+            {"companyId": CID, "role": "owner"},
+            "set_affiliation",
+        ),
+        (
+            "post",
+            f"/api/people/{PID}/affiliations",
+            {"companyId": BAD, "role": "owner"},
+            "set_affiliation",
+        ),
+    ],
+)
+async def test_a_malformed_id_is_a_400_not_a_500(test_client, method, path, body, dal):
+    with patch(f"routers.people.{dal}") as mock:
+        if method == "get":
+            r = await test_client.get(path)
+        else:
+            r = await test_client.post(path, json=body)
+    assert r.status_code == 400
+    assert "error" in r.json()
+    mock.assert_not_called()
 
 
 @pytest.mark.asyncio
