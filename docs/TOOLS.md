@@ -2137,12 +2137,16 @@ lower case, upper case and digits, and not a reference such as `$TOKEN` or
 the same names as `NAME=value`) follows the same rule, including with escaped
 quotes inside a string (`\"api_key\": \"…\"`, one level deep). A value with
 escapes of its own (a quote, a backslash, `\u00e9`, `\/`) goes whole, and is
-replaced inside the quotes, so the document still parses. The
+replaced inside the quotes, so the document still parses. Length and character
+classes are judged on the decoded value, so `"d\u00e9monstration"` is a word,
+and a kept value that holds a serialized document still loses that document's
+credential members. The
 `"client_secret"` and `"refresh_token"` of an OAuth credentials file go
 whatever their value. Kept: a key about a credential (`"max_tokens"`,
-`"token_type"`, `"token_count"`, `"sortKey"`), a key that says where one lives
+`"token_type"`, `"token_count"`, `"sortKey"`, `"sshPublicKey"`), a key that says where one lives
 or how much is left (`"token_uri"`, `"token_endpoint"`, `"secret_arn"`,
-`"secret_version"`, `"*_url"`, `"*_budget"`), a page or sync token, an empty
+`"secret_version"`, `"*_url"`, `"*_budget"`), a page, sync, next or
+continuation token, an empty
 string, a non-string value, and a value that is a whole reference (`${API_KEY}`,
 `$(gh auth token)`, `~/.ssh/id_ed25519`). Logs and error text, which go
 through the same redactor, lose every other non-empty value under such a key.
