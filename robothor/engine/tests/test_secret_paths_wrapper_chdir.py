@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import random
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -540,6 +540,37 @@ def test_the_position_free_reading_alone_refuses(
     assert _refused(project, command), command
 
 
+def test_the_position_free_reading_is_judged_whenever_its_text_differs(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its text is judged even when it lexes to the same words as the other
+    readings: the inner gate also reads the raw text, quotes included."""
+    command = "cat notes.txt # don't /usr/bin/env it's"
+    respelled = secret_paths._respelled(command)
+    unpathed = secret_paths._wrappers_unpathed(command)
+    assert unpathed not in (command, respelled)
+    assert secret_paths._tokens(unpathed) == secret_paths._tokens(respelled)
+    printing: list[str] = []
+    naming: list[str] = []
+    inner_reads = secret_paths._exec_reads_secret
+    inner_names = secret_paths._exec_names_credential
+
+    def reads(text: str, **kwargs: Any) -> str | None:
+        printing.append(text)
+        return inner_reads(text, **kwargs)
+
+    def names(text: str, **kwargs: Any) -> dict[str, str] | None:
+        naming.append(text)
+        return inner_names(text, **kwargs)
+
+    monkeypatch.setattr(secret_paths, "_exec_reads_secret", reads)
+    monkeypatch.setattr(secret_paths, "_exec_names_credential", names)
+    exec_reads_secret(command, cwd=str(project))
+    exec_names_credential(command, roots=credential_roots(str(project)))
+    assert unpathed in printing
+    assert unpathed in naming
+
+
 # ── linear in the command's length ───────────────────────────────────────────
 
 
@@ -556,13 +587,15 @@ _ADVERSARIAL = {
     "unbalanced quote after path wrappers": _long("/usr/bin/env cat notes.txt; ", suffix="'"),
 }
 
-#: The multiple of the inner gate's time a shape may take. With every wrapper
+#: The multiple of the inner gate's time a shape may take. A single size
+#: cannot show linearity, so these are loose bounds against a slow runner; the
+#: three-size test below is the linearity check. With every wrapper
 #: spelled with a path, the second reading judges commands the first never
 #: reached, so it costs more than the first; an unbalanced quote makes both
 #: fall back to the loose split, which costs the most.
 _ALLOWED_MULTIPLE = {
-    "quoted path wrappers": 4,
-    "unbalanced quote after path wrappers": 5,
+    "quoted path wrappers": 8,
+    "unbalanced quote after path wrappers": 8,
 }
 
 
@@ -570,6 +603,25 @@ def _timed(gate, command: str) -> float:
     started = time.perf_counter()
     gate(command)
     return time.perf_counter() - started
+
+
+@pytest.mark.parametrize(
+    "shape", ["quoted path wrappers", "unbalanced quote after path wrappers", "many path wrappers"]
+)
+def test_the_printing_gate_scales_linearly(project: Path, shape: str) -> None:
+    unit = {
+        "quoted path wrappers": "\"/usr/bin/env\" '-i' ",
+        "unbalanced quote after path wrappers": "/usr/bin/env cat notes.txt; ",
+        "many path wrappers": "/usr/bin/sudo /bin/env ",
+    }[shape]
+    times = []
+    for size in (50_000, 100_000, 200_000):
+        command = unit * (size // len(unit)) + ("'" if "unbalanced" in shape else "cat notes.txt")
+        times.append(
+            min(_timed(lambda c: exec_reads_secret(c, cwd=str(project)), command) for _ in range(3))
+        )
+    assert times[1] < 3 * times[0] + 0.02, times
+    assert times[2] < 3 * times[1] + 0.02, times
 
 
 @pytest.mark.parametrize("shape", sorted(_ADVERSARIAL))
