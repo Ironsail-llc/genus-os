@@ -1738,23 +1738,25 @@ def _respelled(command: str) -> str:
     becomes its bare name, so the walk that skips wrappers reaches the command
     it wraps. The separate value of an ``env`` option the walk does not know
     takes a value (``-a NAME``, ``-iu NAME``) becomes ``--``, which the walk
-    skips, so the value is not taken for the command. Every other word is left
-    as written, and no word is added or removed. One pass over the words.
+    skips, so the value is not taken for the command; the value of one it does
+    know (``-u NAME``, ``-C DIR``) is kept, and the options after either are
+    still read as ``env`` options. Every other word is left as written, and no
+    word is added or removed. One pass over the words.
     """
     out: list[str] = []
     last = 0
     in_env = False
-    replace_next = False
+    replace_next = keep_next = False
     for match in _SHELL_WORD.finditer(command):
         gap = command[last : match.start()]
         if not _COMMAND_ENDS.isdisjoint(gap):
-            in_env = replace_next = False
+            in_env = replace_next = keep_next = False
         out.append(gap)
         last = match.end()
         word = match.group(0)
-        if replace_next:
-            out.append("--")
-            replace_next = False
+        if replace_next or keep_next:
+            out.append("--" if replace_next else word)
+            replace_next = keep_next = False
             continue
         value = word.replace("'", "").replace('"', "").replace("\\", "")
         name = value.rsplit("/", 1)[-1]
@@ -1765,6 +1767,7 @@ def _respelled(command: str) -> str:
         elif in_env and value.startswith("-"):
             _, takes_next = _env_option(value)
             replace_next = takes_next and value not in _ENV_VALUES_MAIN_SKIPS
+            keep_next = takes_next and value in _ENV_VALUES_MAIN_SKIPS
         elif "=" not in value:
             in_env = False
         out.append(word)
@@ -1779,10 +1782,15 @@ _ENV_VALUE_LONGS = ("unset", "argv0")
 _ENV_VALUE_SHORTS = frozenset("uaP")
 
 _ENV_UNFOLLOWED_REFUSAL = (
-    "refused: this `env` runs its command in a directory, or from a string, this "
-    "guard does not follow (`-S`/`--split-string`, `-C` inside an option cluster "
-    "such as `-iC`, an abbreviated `--chdir`, or more than one `-C`). `cd` to the "
-    "directory first, or spell the command out, instead."
+    "refused: this `env` runs its command in a directory this guard does not "
+    "follow (`-C` inside an option cluster such as `-iC`, an abbreviated "
+    "`--chdir`, more than one `-C`, or one after another option's value). `cd` "
+    "to the directory first instead."
+)
+
+_ENV_SPLIT_REFUSAL = (
+    "refused: `env -S`/`--split-string` builds its command from one string, which "
+    "this guard does not read. Run the command directly instead."
 )
 
 _ENV_ARGUMENT_REFUSAL = (
@@ -1855,7 +1863,7 @@ def _env_unfollowed(tokens: list[str], written: list[str]) -> str | None:
             option = tokens[i]
             kind, takes_next = _env_option(option) if option.startswith("-") else (None, False)
             if kind == "split":
-                return _ENV_UNFOLLOWED_REFUSAL
+                return _ENV_SPLIT_REFUSAL
             if kind == "chdir":
                 if option != "--chdir" and not option.startswith(("-C", "--chdir=")):
                     return _ENV_UNFOLLOWED_REFUSAL  # a cluster or an abbreviation
@@ -1882,17 +1890,20 @@ def _env_unfollowed(tokens: list[str], written: list[str]) -> str | None:
 
 
 def _env_refusal(command: str, respelled: str) -> str | None:
-    """:func:`_env_unfollowed` for each segment, in both readings."""
-    if "env" not in respelled:
-        return None  # no `env` word in either reading: nothing to follow
+    """:func:`_env_unfollowed` for each segment, in both readings, on the
+    tokens :func:`_segments` reads (quotes and escapes removed, so ``e''nv``
+    and ``e\\nv`` are ``env``). A split-string refusal wins over the others."""
     written = _segments(command)
     read = _segments(respelled) if respelled != command else written
     if len(read) != len(written):
         return _ENV_UNFOLLOWED_REFUSAL  # the readings disagree on the commands
+    first: str | None = None
     for tokens, original in zip(read, written, strict=True):
-        if (refused := _env_unfollowed(tokens, original)) is not None:
+        refused = _env_unfollowed(tokens, original)
+        if refused == _ENV_SPLIT_REFUSAL:
             return refused
-    return None
+        first = first or refused
+    return first
 
 
 def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
@@ -1907,18 +1918,21 @@ def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
     * An ``env -C``/``--chdir`` the guard does not follow (see
       :func:`_env_unfollowed`), or any ``-S``/``--split-string``, is refused.
 
-    A reading that raises where the written command did not is a refusal.
+    A reading that raises where the written command did not is a refusal. The
+    split-string reason replaces the inner verdict's (``env -S'cat x'`` reads to
+    it as a bare ``env``); every other refusal keeps the inner reason.
     """
     refused = _exec_reads_secret(command, cwd=cwd)
-    if refused is not None:
-        return refused
     try:
         respelled = _respelled(command)
-        if respelled != command:
+        env_refused = _env_refusal(command, respelled)
+        if env_refused == _ENV_SPLIT_REFUSAL:
+            return env_refused
+        if refused is None and respelled != command:
             refused = _exec_reads_secret(respelled, cwd=cwd)
-        return refused or _env_refusal(command, respelled)
+        return refused or env_refused
     except Exception:  # the rewrite may not raise past the guard: refuse instead
-        return _UNREADABLE_REFUSAL
+        return refused or _UNREADABLE_REFUSAL
 
 
 # ── credential_path: never read, never named in a command ─────────────────────
