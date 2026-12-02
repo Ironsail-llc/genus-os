@@ -276,6 +276,10 @@ async def _git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         except Exception as e:
             return {"error": f"Failed to determine current branch: {e}"}
         ref = ref_proc.stdout.strip()
+        # symbolic-ref -q exits 1 only for a detached HEAD; anything else (128
+        # outside a repository) is git's own error, reported as such.
+        if ref_proc.returncode not in (0, 1):
+            return {"error": _scrub(f"Not pushed: {ref_proc.stderr.strip()}")}
         if ref_proc.returncode != 0 or not ref.startswith("refs/heads/"):
             return {"error": "Not pushed: HEAD is detached; check out a branch first"}
         current_branch = ref.removeprefix("refs/heads/")
