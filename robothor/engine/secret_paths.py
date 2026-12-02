@@ -1810,18 +1810,6 @@ def _wrappers_unpathed(command: str) -> str:
     return _RAW_WORD.sub(unpath, command)
 
 
-def _unpathed_differs(command: str, respelled: str) -> bool:
-    """True when :func:`_wrappers_unpathed` reads *command* differently from
-    both the written command and :func:`_respelled`. Text that differs from
-    the respelled one only in the quotes around a wrapper's name lexes to the
-    same words, and a wrapper's name holds no glob, ``cd`` or ``eval`` for
-    quoting to matter to, so it is judged the same and is not judged twice."""
-    unpathed = _wrappers_unpathed(command)
-    if unpathed in (command, respelled):
-        return False
-    return _tokens(unpathed) != _tokens(respelled)
-
-
 #: ``env`` long options that take the next word as a value, and short options
 #: that take the rest of their cluster (or the next word). GNU accepts any
 #: unambiguous prefix of a long option, so a prefix counts.
@@ -2024,8 +2012,10 @@ def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
             return env_refused
         if refused is None and respelled != command:
             refused = _exec_reads_secret(respelled, cwd=cwd)
-        if refused is None and _unpathed_differs(command, respelled):
-            refused = _exec_reads_secret(_wrappers_unpathed(command), cwd=cwd)
+        if refused is None:
+            unpathed = _wrappers_unpathed(command)
+            if unpathed not in (command, respelled):
+                refused = _exec_reads_secret(unpathed, cwd=cwd)
         return refused or env_refused
     except Exception:  # the rewrite may not raise past the guard: refuse instead
         return refused or _UNREADABLE_REFUSAL
@@ -2408,8 +2398,9 @@ def exec_names_credential(command: str, *, roots: tuple[str, ...] = ()) -> dict[
         respelled = _respelled(command)
         if respelled != command:
             refused = _exec_names_credential(respelled, roots=roots)
-        if refused is None and _unpathed_differs(command, respelled):
-            refused = _exec_names_credential(_wrappers_unpathed(command), roots=roots)
+        unpathed = _wrappers_unpathed(command)
+        if refused is None and unpathed not in (command, respelled):
+            refused = _exec_names_credential(unpathed, roots=roots)
         return refused
     except Exception:  # the rewrite may not raise past the guard: refuse instead
         return {"error": _UNREADABLE_REFUSAL, "error_type": CREDENTIAL_GATE}
