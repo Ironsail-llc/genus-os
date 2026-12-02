@@ -82,5 +82,101 @@
     "package": "tar",
     "reason": "synchronous unpack never completes after a failing entry; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
     "added": "2026-12-01"
+  },
+  {
+    "id": "GHSA-mhqm-9wj8-w7r4",
+    "package": "tar",
+    "reason": "symlink containment bypass via nested symlink + '..' (lexical linkpath check); the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-jmj2-9c5q-vw73",
+    "package": "tar",
+    "reason": "symlink linkpath containment bypass via entry paths ending in '/.'; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-hqgx-p3r3-2cfg",
+    "package": "tar",
+    "reason": "symbolicLink extraction escapes the extraction directory on non-Windows hosts via a backslash separator differential; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-gvrf-jx37-rjv5",
+    "package": "tar",
+    "reason": "symlink linkpath escape check is lexical: '..' after an in-archive symlink creates symlinks outside the extraction directory; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-6wwr-g865-f46r",
+    "package": "tar",
+    "reason": "nested symlink target can escape extraction root; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-4pf9-5fpx-xmr6",
+    "package": "tar",
+    "reason": "symlink target escapes the extraction directory through an in-archive symlink chain; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-3wwj-8j6r-q339",
+    "package": "tar",
+    "reason": "symlink containment bypass via chained symlinks lets tar.x() create links that resolve outside the extraction directory (regression since 7.5.5); the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-98v3-7xjr-fg83",
+    "package": "tar",
+    "reason": "async extraction deadlocks permanently when an entry's linkpath is a hierarchical relative of its own path; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-wpwg-r92p-fjjh",
+    "package": "tar",
+    "reason": "incomplete NUL-byte truncation in ustar, GNU, and PAX names causes name differentials and async crashes; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-rgjp-p5j7-w36x",
+    "package": "tar",
+    "reason": "parses PAX extended headers by newline-splitting instead of length-delimiting, causing record dropping and forged-field injection; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-qv2w-fc3h-pm27",
+    "package": "tar",
+    "reason": "archive framing differential from PAX size still being applied to GNU/PAX meta entries via ReadEntry and related size/precedence inconsistencies; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-mpg7-vg3p-wc3m",
+    "package": "tar",
+    "reason": "newline injection in PAX extended-header records enables entry-attribute forgery (path overwrite → npm postinstall RCE on Windows); the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-ffhw-4r4q-5cwv",
+    "package": "tar",
+    "reason": "global PAX extended header injects attacker-controlled linkpath into tar.Parser entries, bypassing strict-mode validation; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-7c32-79xj-j3jp",
+    "package": "tar",
+    "reason": "a small archive exhausts memory or CPU through path-reservation bookkeeping; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.2 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-72fp-85cc-g945",
+    "package": "tar",
+    "reason": "crashes the process with an uncaught exception on a 4-byte zstd magic header when the Node runtime lacks native zstd; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-ph3c-p786-j4rp",
+    "package": "tar",
+    "reason": "non-finite PAX size (Infinity) bypasses validation, causing extraction entry loss and an uncaught exception when re-packing; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
   }
 ]
