@@ -570,6 +570,12 @@ TOOL_HINTS: dict[str, ToolHint] = {
     "github_resolve_threads": ToolHint(
         keywords=(*_PR, "review", "resolve", "thread", "close", "comment")
     ),
+    "github_search_code": ToolHint(
+        keywords=("github", "code", "search", "repo", "repository", "grep", "find", "source"),
+    ),
+    "github_read_file": ToolHint(
+        keywords=("github", "code", "file", "read", "repo", "repository", "source", "directory"),
+    ),
     # ── pr-reviewer suite ─────────────────────────────────────────────
     "pr_review_intake": ToolHint(keywords=(*_PR, "review", "intake", "poll", "queue", "chat")),
     "pr_review_prepare": ToolHint(

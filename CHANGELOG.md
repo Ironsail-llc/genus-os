@@ -1,3 +1,9 @@
+## [1.146.0](https://github.com/Ironsail-llc/genus-os/compare/v1.145.0...v1.146.0) (2026-12-02)
+
+### Features
+
+* **tools:** add read-only github_search_code and github_read_file tools (GEN-1083) ([#971](https://github.com/Ironsail-llc/genus-os/issues/971)) ([fbdfc48](https://github.com/Ironsail-llc/genus-os/commit/fbdfc48e15d684e464ecc564ad419e208e0cfdbc))
+
 ## [1.145.0](https://github.com/Ironsail-llc/genus-os/compare/v1.144.1...v1.145.0) (2026-12-01)
 
 ### Features

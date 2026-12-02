@@ -234,6 +234,8 @@ GITHUB_API_TOOLS = frozenset(
         "github_pr_diff",
         "github_pr_files",
         "github_compare",
+        "github_search_code",
+        "github_read_file",
     }
 )
 
@@ -592,6 +594,8 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         "github_pr_diff",
         "github_pr_files",
         "github_compare",
+        "github_search_code",
+        "github_read_file",
         # DevOps metrics read-only tools
         "devops_query_metrics",
         # n8n monitor: the poller's snapshot, read-only

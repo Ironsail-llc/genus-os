@@ -257,6 +257,9 @@ _BENCHMARK_WITHHELD_READS: frozenset[str] = frozenset(
     # The company's REAL workspaces: their definitions, editions and
     # conversations. The writes among them are withheld with the reads.
     | ROOM_TOOLS
+    # Live GitHub repository code search and file reads: a graded agent must
+    # not read live repositories with the operator's token during a benchmark.
+    | {"github_search_code", "github_read_file"}
 )
 
 
