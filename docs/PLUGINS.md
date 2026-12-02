@@ -922,7 +922,10 @@ remove:                 # optional: without a detach, remove takes back what ins
   takes effect when the agent arrives, whichever plugin writes it first; the
   agent is backed up to `<agent>.yaml.pre-<distribution>` before that first
   write. A patch that never took effect is not undone on removal, so removing
-  its plugin leaves an agent the operator made in the meantime untouched. A
+  its plugin leaves an agent the operator made in the meantime untouched, and
+  an upgrade never detaches an item such a patch only declared. The plugin
+  that ships the agent applies a waiting patch only while the installed
+  release of the patching plugin still declares it. A
   waiting patch the agent refuses (an `append:` to an allowlist it does not
   have) fails `genus plugin sync --strict` whichever plugin a sync reaches first.
 * **Checking.** `genus plugin sync --check` writes nothing and exits `1`,

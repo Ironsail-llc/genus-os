@@ -801,6 +801,38 @@ def _foreign_patches(
     return found
 
 
+def _still_declared(foreign: list[Foreign], installed: dict[str, Any] | None) -> list[Foreign]:
+    """*foreign* without a waiting record (``skipped``: it never took effect)
+    whose plugin's installed release no longer declares that patch -- the
+    owner must not apply, for the first time, a patch the release dropped.
+    A record already in effect is kept: replaying it changes nothing new,
+    and the patcher's own apply retires it."""
+    if not any(recorded.get("skipped") for _, _, recorded in foreign):
+        return foreign
+    from robothor.plugins import lockfile
+
+    found = lockfile.installed_distributions() if installed is None else installed
+    by_name = {canonical(name): d for name, d in found.items()}
+    declared: dict[str, list[Any]] = {}
+    kept: list[Foreign] = []
+    for dist, raw, recorded in foreign:
+        if recorded.get("skipped"):
+            if dist not in declared:
+                try:
+                    found_dist = by_name.get(dist)
+                    patches = (
+                        declaration_from_distribution(found_dist).patches if found_dist else ()
+                    )
+                except AssetError:
+                    patches = ()
+                declared[dist] = list(patches)
+            agent_id = recorded.get("agent")
+            if not any(p.agent == agent_id and p.install == raw for p in declared[dist]):
+                continue
+        kept.append((dist, raw, recorded))
+    return kept
+
+
 def _eligible_patchers(distributions: dict[str, Any] | None = None) -> set[str]:
     """The installed distributions a sync would apply: every one the operator
     has not disabled. (``genus plugin sync`` re-records the lockfile first, so
@@ -1886,7 +1918,9 @@ def apply(
     token = _JOURNAL.set(journal)
     try:
         for agent in assets.agents:
-            allowed = _foreign_patches(ledger, agent.agent_id, dist, eligible)
+            allowed = _still_declared(
+                _foreign_patches(ledger, agent.agent_id, dist, eligible), installed
+            )
             dropped = _dropped_foreign(ledger, agent.agent_id, dist, eligible)
             entry["agent_files"][agent.agent_id] = _install_agent(
                 agent,
@@ -1908,7 +1942,7 @@ def apply(
             recorded = _write_file(item, dist, root, before_files.get(item.dest), report)
             if recorded is not None:
                 entry["files"][item.dest] = recorded
-        for patch, previous_patch in _previous_records(assets.patches, before_patches):
+        for patch, last_record, previous_patch in _previous_records(assets.patches, before_patches):
             target = workspace_path(
                 root,
                 f"docs/agents/{patch.agent}.yaml",
@@ -1927,7 +1961,7 @@ def apply(
                 kept: list[str] = []
                 section = _with_dropped(
                     patch.install,
-                    previous_patch,
+                    _ran(last_record),
                     target,
                     kept,
                     still=_still_appended(assets.patches, patch.agent),
@@ -2052,13 +2086,16 @@ def _reconcile_owners(
         return
     found = lockfile.installed_distributions() if installed is None else installed
     by_name = {canonical(name): d for name, d in found.items()}
-    allowed = eligible if eligible is not None else _eligible_patchers(found)
+    # The plugin that just wrote is applying now, whether or not this
+    # process's metadata discovery can see it yet (an install into a plugin
+    # directory may not be).
+    allowed = (eligible if eligible is not None else _eligible_patchers(found)) | {dist}
     for owner, agent_id in sorted(owned):
         owner_dist = by_name.get(owner)
         if owner not in allowed or owner_dist is None:
             continue
         try:
-            _rerender_owned(owner, owner_dist, agent_id, allowed, root, instance, report)
+            _rerender_owned(owner, owner_dist, agent_id, allowed, root, instance, report, found)
         except (AssetError, OSError) as exc:
             report.warnings.append(
                 f"{owner} could not re-render {agent_id!r} to put the patches in order: "
@@ -2074,6 +2111,7 @@ def _rerender_owned(
     root: Path,
     instance: Path,
     report: Report,
+    installed: dict[str, Any] | None = None,
 ) -> None:
     """Re-render one agent *owner* ships, with every eligible patch replayed,
     and record what it wrote -- nothing else of the owner's is touched.
@@ -2107,7 +2145,7 @@ def _rerender_owned(
             previous=files.get(agent_id),
             retired=retired,
             patched=_patched_keys(ledger, agent_id, declared.patches),
-            foreign=_foreign_patches(ledger, agent_id, owner, eligible),
+            foreign=_still_declared(_foreign_patches(ledger, agent_id, owner, eligible), installed),
             dropped=_dropped_foreign(ledger, agent_id, owner, eligible),
         )
         _write_ledger(instance, ledger, retired)
@@ -2187,13 +2225,32 @@ def _records_by_agent(entry: Any) -> dict[str, list[dict[str, Any]]]:
 
 def _previous_records(
     patches: tuple[Any, ...] | list[Any], records: dict[str, list[dict[str, Any]]]
-) -> list[tuple[Any, dict[str, Any] | None]]:
-    """Each declared patch with the plugin's last record for its agent."""
-    paired: list[tuple[Any, dict[str, Any] | None]] = []
+) -> list[tuple[Any, dict[str, Any] | None, dict[str, Any] | None]]:
+    """Each declared patch with two records from the last apply: the
+    plugin's last record for its agent (whose ``appended`` says what an
+    upgrade dropped, as before) and the patch's OWN record -- the one whose
+    recorded ``install`` is the patch's, else that last one -- which carries
+    its own state (whether it has ever taken effect)."""
+    used: set[int] = set()
+    paired: list[tuple[Any, dict[str, Any] | None, dict[str, Any] | None]] = []
     for patch in patches:
-        mine = records.get(patch.agent)
-        paired.append((patch, mine[-1] if mine else None))
+        mine = records.get(patch.agent) or []
+        last = mine[-1] if mine else None
+        own = next(
+            (r for r in mine if id(r) not in used and r.get("install") == patch.install), None
+        )
+        if own is not None:
+            used.add(id(own))
+        paired.append((patch, last, own if own is not None else last))
     return paired
+
+
+def _ran(recorded: dict[str, Any] | None) -> dict[str, Any] | None:
+    """*recorded*, or None when it never took effect: a patch that never
+    wrote to the agent has nothing there to detach."""
+    if isinstance(recorded, dict) and recorded.get("skipped"):
+        return None
+    return recorded
 
 
 def _still_appended(patches: tuple[Any, ...] | list[Any], agent_id: str) -> dict[str, list[Any]]:
@@ -2502,7 +2559,7 @@ def missing_patches(
             raise AssetError(f"{name}: its {MANIFEST_NAME} is installed but could not be read.")
         declared = declaration_from_distribution(dist)
         before = _records_by_agent(ledger.get(name))
-        for patch, previous in _previous_records(declared.patches, before):
+        for patch, previous, _ in _previous_records(declared.patches, before):
             try:
                 target = workspace_path(
                     root,
@@ -2514,7 +2571,7 @@ def missing_patches(
                     continue
                 section = _with_dropped(
                     patch.install,
-                    previous,
+                    _ran(previous),
                     target,
                     still=_still_appended(declared.patches, patch.agent),
                 )
@@ -2544,7 +2601,9 @@ def _out_of_order(
             continue
         declared = declaration_from_distribution(by_name[owner])
         for agent in declared.agents:
-            foreign = _foreign_patches(ledger, agent.agent_id, owner, eligible)
+            foreign = _still_declared(
+                _foreign_patches(ledger, agent.agent_id, owner, eligible), found
+            )
             target = root / "docs" / "agents" / f"{agent.agent_id}.yaml"
             current = _manifest_data(target) if target.is_file() else None
             if not foreign or current is None:
