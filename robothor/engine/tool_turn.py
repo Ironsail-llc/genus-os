@@ -303,20 +303,14 @@ class ToolTurnMixin:
             getattr(req.agent_config, "tool_timeout_seconds", 120),
             call.tool_args,
         )
-        kwargs = {
-            "agent_id": req.agent_config.id,
-            "run_id": req.session.run.id,
-            "tenant_id": req.session.run.tenant_id,
-            "workspace": str(self.config.workspace),
-            "user_id": req.session.run.user_id,
-            "user_role": req.session.run.user_role,
-            "timeout": timeout,
-            "accessible_tenant_ids": req.session.run.accessible_tenant_ids,
-            "task_author_override": req.agent_config.task_author_override,
-            "is_benchmark": req.session.run.is_benchmark,
-            "identity": getattr(req.session, "identity", None),
-            "trace_id": getattr(req.session, "trace_id", ""),
-        }
+        from robothor.engine.tools.dispatch import run_execute_kwargs
+
+        kwargs = run_execute_kwargs(
+            req.session,
+            req.agent_config,
+            workspace=str(self.config.workspace),
+            timeout=timeout,
+        )
         if req.trace:
             with req.trace.span("tool_call", tool=call.tool_name):
                 call.result = await self.registry.execute(call.tool_name, call.tool_args, **kwargs)
