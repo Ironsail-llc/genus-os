@@ -314,13 +314,22 @@ class FakeGit:
     FETCH_URL = "https://example.com/upstream/repo.git"
 
     def __init__(
-        self, *, remote_sha=SHA, push_urls=None, fail=None, head_rc=0, detached=False, slow=False
+        self,
+        *,
+        remote_sha=SHA,
+        push_urls=None,
+        fail=None,
+        head_rc=0,
+        detached=False,
+        slow=False,
+        not_a_repo=False,
     ):
         self.remote_sha = remote_sha
         self.push_urls = push_urls or [self.FETCH_URL]
         self.fail = fail or {}
         self.head_rc = head_rc
         self.detached = detached
+        self.not_a_repo = not_a_repo
         # slow: every call takes its whole timeout on the fake clock
         self.slow = slow
         self.now = 1000.0
@@ -342,6 +351,11 @@ class FakeGit:
         if failure:
             return self._ok(returncode=128, stderr=failure)
         if cmd[1:] == ["symbolic-ref", "-q", "HEAD"]:
+            if self.not_a_repo:
+                return self._ok(
+                    returncode=128,
+                    stderr="fatal: not a git repository (or any of the parent directories): .git\n",
+                )
             if self.detached:
                 return self._ok(returncode=1)
             return self._ok(f"refs/heads/{self.BRANCH}\n")
@@ -400,6 +414,19 @@ class TestGitPushExecutor:
         assert fake.commands("push") == []
         assert "error" in result
         assert result.get("pushed") is not True
+
+    def test_path_that_is_not_a_repository_says_so(self):
+        """symbolic-ref exits 128 outside a repository: that is not a detached HEAD."""
+        fake = FakeGit(not_a_repo=True)
+        result = _push(fake)
+        assert fake.commands("push") == []
+        assert result.get("pushed") is not True
+        assert "not a git repository" in result["error"]
+        assert "detached" not in result["error"]
+
+    def test_detached_head_error_names_it(self):
+        result = _push(FakeGit(detached=True))
+        assert "detached" in result["error"]
 
     def test_push_url_with_a_space_is_one_destination(self):
         mirror = "../release mirror.git"
