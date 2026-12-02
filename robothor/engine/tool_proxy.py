@@ -263,23 +263,16 @@ class RunToolProxy:
         timeout = _resolve_tool_timeout(
             name, getattr(req.agent_config, "tool_timeout_seconds", 120), verdict.tool_args
         )
+        from robothor.engine.tools.dispatch import run_execute_kwargs
+
         started = asyncio.get_running_loop().time()
-        result = await self._runner.registry.execute(
-            name,
-            verdict.tool_args,
-            agent_id=req.agent_config.id,
-            run_id=session.run.id,
-            tenant_id=session.run.tenant_id,
+        kwargs = run_execute_kwargs(
+            session,
+            req.agent_config,
             workspace=str(self._runner.config.workspace),
-            user_id=session.run.user_id,
-            user_role=session.run.user_role,
             timeout=timeout,
-            accessible_tenant_ids=session.run.accessible_tenant_ids,
-            task_author_override=req.agent_config.task_author_override,
-            is_benchmark=session.run.is_benchmark,
-            identity=getattr(session, "identity", None),
-            trace_id=getattr(session, "trace_id", ""),
         )
+        result = await self._runner.registry.execute(name, verdict.tool_args, **kwargs)
         elapsed_ms = int((asyncio.get_running_loop().time() - started) * 1000)
 
         error_msg = error_text(result)
