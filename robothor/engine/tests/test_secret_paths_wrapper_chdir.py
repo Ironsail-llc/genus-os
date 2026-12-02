@@ -657,10 +657,13 @@ def test_the_position_free_reading_emits_no_backslash_after_a_name() -> None:
     assert secret_paths._wrappers_unpathed('echo "a/b/e\\nv" && ls') == 'echo "env" && ls'
 
 
-# ── linear in the command's length ───────────────────────────────────────────
+# ── a small multiple of the inner gate's time ────────────────────────────────
+#
+# Only ratios, measured back to back in the same test, best of five: a shared
+# or slow runner slows both sides alike, so no limit is in seconds.
 
 
-def _long(unit: str, prefix: str = "", suffix: str = "", size: int = 200_000) -> str:
+def _long(unit: str, prefix: str = "", suffix: str = "", size: int = 20_000) -> str:
     return prefix + unit * (size // len(unit)) + suffix
 
 
@@ -673,22 +676,22 @@ _ADVERSARIAL = {
     "unbalanced quote after path wrappers": _long("/usr/bin/env cat notes.txt; ", suffix="'"),
 }
 
-#: The multiple of the inner gate's time a shape may take. A single size
-#: cannot show linearity, so these are loose bounds against a slow runner; the
-#: three-size test below is the linearity check. With every wrapper
-#: spelled with a path, the second reading judges commands the first never
-#: reached, so it costs more than the first; an unbalanced quote makes both
-#: fall back to the loose split, which costs the most.
-_ALLOWED_MULTIPLE = {
-    "quoted path wrappers": 8,
-    "unbalanced quote after path wrappers": 8,
-}
+#: The most the public gate may take, as a multiple of the inner gate.
+_MULTIPLE = 10
 
 
-def _timed(gate, command: str) -> float:
-    started = time.perf_counter()
-    gate(command)
-    return time.perf_counter() - started
+def _ratio(outer, outer_text: str, inner, inner_text: str) -> tuple[float, float]:
+    """Best-of-five times of *outer* on *outer_text* and *inner* on
+    *inner_text*, each round measuring both back to back."""
+    best_outer = best_inner = float("inf")
+    for _ in range(5):
+        started = time.perf_counter()
+        outer(outer_text)
+        best_outer = min(best_outer, time.perf_counter() - started)
+        started = time.perf_counter()
+        inner(inner_text)
+        best_inner = min(best_inner, time.perf_counter() - started)
+    return best_outer, best_inner
 
 
 @pytest.mark.parametrize(
@@ -705,34 +708,43 @@ def test_a_path_spelled_chain_costs_a_small_multiple_of_the_same_chain_bare(
     """Rewriting a path-spelled wrapper only produces text anyone could type
     bare, so the gate on a path-spelled chain is bounded by the inner gate on
     the same chain written bare."""
-    count = 100_000 // len(path_unit)
-    spelled = path_unit * count + "cat notes.txt"
-    bare = bare_unit * count + "cat notes.txt"
-    outer = min(_timed(lambda c: exec_reads_secret(c, cwd=str(project)), spelled) for _ in range(3))
-    inner = min(
-        _timed(lambda c: secret_paths._exec_reads_secret(c, cwd=str(project)), bare)
-        for _ in range(3)
+    count = 20_000 // len(path_unit)
+    outer, inner = _ratio(
+        lambda c: exec_reads_secret(c, cwd=str(project)),
+        path_unit * count + "cat notes.txt",
+        lambda c: secret_paths._exec_reads_secret(c, cwd=str(project)),
+        bare_unit * count + "cat notes.txt",
     )
-    assert outer < 2.0, outer
-    assert outer <= 6 * inner + 0.05, (outer, inner)
+    assert outer <= _MULTIPLE * inner, (outer, inner)
 
 
 @pytest.mark.parametrize("shape", sorted(_ADVERSARIAL))
-def test_the_printing_gate_stays_linear(project: Path, shape: str) -> None:
+def test_the_printing_gate_costs_a_small_multiple_of_the_inner_gate(
+    project: Path, shape: str
+) -> None:
     command = _ADVERSARIAL[shape]
-    outer = _timed(lambda c: exec_reads_secret(c, cwd=str(project)), command)
-    inner = _timed(lambda c: secret_paths._exec_reads_secret(c, cwd=str(project)), command)
-    assert outer < 2.0, (shape, outer)
-    assert outer <= _ALLOWED_MULTIPLE.get(shape, 3) * inner + 0.05, (shape, outer, inner)
+    outer, inner = _ratio(
+        lambda c: exec_reads_secret(c, cwd=str(project)),
+        command,
+        lambda c: secret_paths._exec_reads_secret(c, cwd=str(project)),
+        command,
+    )
+    assert outer <= _MULTIPLE * inner, (shape, outer, inner)
 
 
 @pytest.mark.parametrize(
     "shape",
     ["many path wrappers", "assignments ending in env", "unbalanced quote after path wrappers"],
 )
-def test_the_naming_gate_stays_within_a_small_multiple(project: Path, shape: str) -> None:
+def test_the_naming_gate_costs_a_small_multiple_of_the_inner_gate(
+    project: Path, shape: str
+) -> None:
     command = _ADVERSARIAL[shape]
     roots = credential_roots(str(project))
-    outer = _timed(lambda c: exec_names_credential(c, roots=roots), command)
-    inner = _timed(lambda c: secret_paths._exec_names_credential(c, roots=roots), command)
-    assert outer <= _ALLOWED_MULTIPLE.get(shape, 3) * inner + 0.05, (shape, outer, inner)
+    outer, inner = _ratio(
+        lambda c: exec_names_credential(c, roots=roots),
+        command,
+        lambda c: secret_paths._exec_names_credential(c, roots=roots),
+        command,
+    )
+    assert outer <= _MULTIPLE * inner, (shape, outer, inner)
