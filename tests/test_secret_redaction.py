@@ -915,3 +915,13 @@ class TestSecretNamedJsonMemberRoundThree:
 
         text = json.dumps({name: self.VALUE})
         assert getattr(redaction, redactor)(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["PASSWORD=<redacted>", "x PASSWORD=<redacted>\nready", "GITHUB_TOKEN=<redacted>, next"],
+)
+def test_redacting_a_redacted_assignment_changes_nothing(text):
+    """A checkpoint is redacted when saved and again when restored. The second
+    pass used to read ``<redacted`` as the value and append a stray ``>``."""
+    assert redact(text) == text
