@@ -1436,7 +1436,7 @@ the command. A single `env -C DIR` (or `-CDIR`, `--chdir DIR`, `--chdir=DIR`)
 moves only the command it wraps into `DIR`. `env -S`/`--split-string` in any
 spelling is refused, and so is an `env -C` in any other spelling: inside an
 option cluster (`-iC`), an abbreviated `--ch`, more than one, or one after
-`-u NAME`. So is the word `env` followed by `-C`/`--chdir` anywhere else in a
+`-u NAME` -- also on an `env` that `xargs` or `find -exec` runs. So is the word `env` followed by `-C`/`--chdir` anywhere else in a
 command (`cat env -C dir key`, `grep env -C 3 file`): put the option before the
 word (`grep -C 3 env file`). A wrapper spelled with a path (`/usr/bin/env`,
 `./sudo`, `/usr/bin/timeout 5`) is also judged as if it were spelled bare, and
