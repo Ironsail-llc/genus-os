@@ -1440,7 +1440,7 @@ option cluster (`-iC`), an abbreviated `--ch`, more than one, or one after
 command (`cat env -C dir key`, `grep env -C 3 file`): put the option before the
 word (`grep -C 3 env file`). A wrapper spelled with a path (`/usr/bin/env`,
 `./sudo`, `/usr/bin/timeout 5`) is also judged as if it were spelled bare, so
-the command it wraps is checked. Where `env` runs a command, any option the
+the command it wraps is checked; one with a backslash in it is refused. Where `env` runs a command, any option the
 guard does not read is refused with the option named: it reads only
 `-i`/`--ignore-environment`/`-`, `-v`, `-0`, `--`, `-u NAME`/`-uNAME`/
 `--unset NAME`/`--unset=NAME`, `NAME=value` and the plain `-C DIR` forms, so

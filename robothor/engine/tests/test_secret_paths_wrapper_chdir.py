@@ -665,8 +665,13 @@ def test_a_path_spelled_wrapper_with_a_backslash_is_refused(project: Path, comma
     """The position-free reading does not know whether a backslash sits inside
     single quotes, so a wrapper word with a directory and a backslash is
     refused outright."""
-    reason = exec_reads_secret(command, cwd=str(project))
-    assert reason is not None, command
+    assert exec_reads_secret(command, cwd=str(project)) is not None, command
+    assert secret_paths._backslashed_wrapper(command), command
+
+
+def test_the_backslash_refusal_says_why(project: Path) -> None:
+    reason = exec_reads_secret("/tmp/a=b/e\\nv cat notes.txt", cwd=str(project))
+    assert reason is not None
     assert "backslash" in reason, reason
 
 

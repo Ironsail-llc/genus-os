@@ -1782,14 +1782,7 @@ _RAW_WORD = re.compile(r"[^\s;&|()<>]+")
 #: A shell variable assignment at the start of a word: ``NAME=``.
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
-#: A quote character that opens or closes a string, or an escaped character.
-_QUOTE_OR_ESCAPE = re.compile(r"""\\[\s\S]|(['"])""")
-
-
-def _quote_characters(text: str) -> str:
-    """The unescaped quote characters of *text*, in order: what keeps the
-    quoting around a rewritten word balanced. Escapes are dropped."""
-    return "".join(m.group(1) for m in _QUOTE_OR_ESCAPE.finditer(text) if m.group(1))
+_QUOTING = frozenset("'\"\\")
 
 
 def _wrappers_unpathed(command: str) -> str:
@@ -1799,9 +1792,8 @@ def _wrappers_unpathed(command: str) -> str:
 
     It does not tell where a command starts, so no lexing difference can hide
     a wrapper from it. A word that starts as a shell assignment (``A=b/env``)
-    is left alone. The word's unescaped quote characters are kept, in order,
-    so the quoting around it stays balanced; no backslash follows the name.
-    One pass over the words.
+    is left alone. The word's quote and backslash characters are kept, in
+    order, so the quoting around it is unchanged. One pass over the words.
     """
 
     def unpath(match: re.Match[str]) -> str:
@@ -1812,9 +1804,34 @@ def _wrappers_unpathed(command: str) -> str:
         name = raw[cut + 1 :].replace("'", "").replace('"', "").replace("\\", "")
         if name not in _WRAPPERS and name != "env":
             return raw
-        return _quote_characters(raw[:cut]) + name + _quote_characters(raw[cut + 1 :])
+        kept = "".join(ch for ch in raw[:cut] if ch in _QUOTING)
+        return kept + name + "".join(ch for ch in raw[cut + 1 :] if ch in _QUOTING)
 
     return _RAW_WORD.sub(unpath, command)
+
+
+def _backslashed_wrapper(command: str) -> bool:
+    """True when a word of :func:`_wrappers_unpathed` that it would rewrite --
+    a directory, then a known wrapper or ``env`` -- holds a backslash. That
+    reading does not track quotes, so it cannot tell a literal backslash in
+    single quotes from an escape; such a command is refused instead."""
+    for match in _RAW_WORD.finditer(command):
+        raw = match.group(0)
+        if "\\" not in raw:
+            continue
+        cut = raw.rfind("/")
+        if cut < 0 or _ASSIGNMENT.match(raw):
+            continue
+        name = raw[cut + 1 :].replace("'", "").replace('"', "").replace("\\", "")
+        if name in _WRAPPERS or name == "env":
+            return True
+    return False
+
+
+_BACKSLASHED_WRAPPER_REFUSAL = (
+    "refused: a wrapper spelled with a path (such as `/usr/bin/env`) has a backslash "
+    "in it, which this guard does not read. Write the wrapper without a backslash."
+)
 
 
 #: ``env`` long options that take the next word as a value, and short options
@@ -2058,6 +2075,8 @@ def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
             unpathed = _wrappers_unpathed(command)
             if unpathed not in (command, respelled):
                 refused = _exec_reads_secret(unpathed, cwd=cwd)
+        if refused is None and _backslashed_wrapper(command):
+            refused = _BACKSLASHED_WRAPPER_REFUSAL
         return refused or env_refused
     except Exception:  # the rewrite may not raise past the guard: refuse instead
         return refused or _UNREADABLE_REFUSAL
