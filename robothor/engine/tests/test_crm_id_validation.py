@@ -300,6 +300,39 @@ class TestBlankIdsAreNormalisedBeforeTheEffectIsFingerprinted:
         remote.assert_awaited_once()
         assert remote.await_args.args[1]["personId"] == ""
 
+    async def test_an_adapter_registered_mid_call_does_not_get_normalised_arguments(
+        self, journal, monkeypatch
+    ):
+        """Run preparation can register an adapter while admission awaits the
+        database. The route decided before normalisation is the route the
+        call takes, so an adapter never receives arguments rewritten for the
+        native handler."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        call, _ = journal
+        lookups: list[str] = []
+
+        def route(name):
+            lookups.append(name)
+            return None if len(lookups) == 1 else "synthetic"
+
+        remote = AsyncMock(return_value={"id": "remote-note"})
+        pool = SimpleNamespace(
+            get_session=AsyncMock(return_value=SimpleNamespace(call_tool=remote))
+        )
+        monkeypatch.setattr(
+            "robothor.engine.tools.get_registry",
+            lambda: SimpleNamespace(get_adapter_route=route),
+        )
+        monkeypatch.setattr("robothor.engine.mcp_client.get_mcp_client_pool", lambda: pool)
+        with patch("robothor.crm.dal.create_note", return_value="new-note") as dal_create:
+            result = await call("create_note", {"title": "N", "body": "b", "personId": ""})
+        assert not result.get("tool_crashed"), result
+        remote.assert_not_awaited()
+        dal_create.assert_called_once()
+        assert dal_create.call_args.kwargs["person_id"] is None
+
 
 # Every id-bearing argument in the module, with an id an LLM might invent.
 # A handler added later inherits the guard from the decorator; a handler
