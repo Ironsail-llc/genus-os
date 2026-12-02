@@ -741,3 +741,93 @@ def test_an_upgrade_does_not_detach_what_a_patch_that_never_ran_declared(fleet) 
     fleet.sync_one("alpha-patcher")
     data = yaml.safe_load((fleet.ws / AGENT_YAML).read_text())
     assert data["tools_denied"] == ["send_email", "web_fetch"]
+
+
+# --- one prior history everywhere; disables and unreadable patches ---------
+
+
+def test_a_changed_patch_does_not_take_a_siblings_waiting_state(fleet) -> None:
+    """v1: both patches wait; then a writes and b (already so) stays waiting.
+    v2 changes a's install so it writes nothing new; a must keep its own
+    'took effect' state, so removal still takes its tool back."""
+    a1 = "install:\n  append:\n    tools_allowed:\n      - card_lookup\n"
+    b = "install:\n  set:\n    escalation:\n      channel: ops\n"
+    fleet.put(_file_patcher("1.0.0", {"a.yaml": a1, "b.yaml": b}))
+    fleet.sync_one("alpha-patcher")  # both wait
+    _operator_agent(fleet)
+    path = fleet.ws / AGENT_YAML
+    path.write_text(path.read_text() + "escalation:\n  channel: ops\n")
+    fleet.sync_one("alpha-patcher")  # a writes; b changes nothing and stays waiting
+    data = yaml.safe_load(path.read_text())
+    data["tools_allowed"] = [*BASE, "card_lookup", "log_contact"]  # the operator adds one
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+    a2 = "install:\n  append:\n    tools_allowed:\n      - card_lookup\n      - log_contact\n"
+    fleet.put(_file_patcher("2.0.0", {"a.yaml": a2, "b.yaml": b}))
+    fleet.sync_one("alpha-patcher")  # a's new section changes nothing
+    assets.retire("alpha-patcher")
+    assert "card_lookup" not in fleet.tools()
+
+
+def test_reinstalling_a_disabled_patcher_does_not_put_its_patch_back(fleet, capsys) -> None:
+    fleet.put(_owner("omega-owner"))
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
+    assert fleet.sync_all() == 0
+    assert fleet.disable("alpha-patcher") == 0
+    assert fleet.sync_all() == 0
+    assert fleet.tools() == BASE
+    declared = assets.declaration_from_distribution(fleet.dists["alpha-patcher"])
+    fleet.drop("alpha-patcher")  # reinstalled into the plugin directory, not yet discoverable
+    assets.apply(declared, "alpha-patcher", "1.0.0")
+    assert fleet.tools() == BASE
+
+
+def test_an_upgrade_detaches_what_an_earlier_patch_actually_added(fleet) -> None:
+    """Both files append card_lookup; the first wrote it, the second waited
+    as a no-op. v2 keeps both files and drops the tool from both."""
+    both = "install:\n  append:\n    tools_allowed:\n      - card_lookup\n"
+    fleet.put(_file_patcher("1.0.0", {"a.yaml": both, "b.yaml": both}))
+    fleet.sync_one("alpha-patcher")  # both wait
+    _operator_agent(fleet)
+    fleet.sync_one("alpha-patcher")
+    assert fleet.tools() == [*BASE, "card_lookup"]
+    other = "install:\n  append:\n    tools_allowed:\n      - {tool}\n"
+    fleet.put(
+        _file_patcher(
+            "2.0.0",
+            {
+                "a.yaml": other.format(tool="log_contact"),
+                "b.yaml": other.format(tool="ledger_read"),
+            },
+        )
+    )
+    fleet.sync_one("alpha-patcher")
+    assert "card_lookup" not in fleet.tools()
+    assert fleet.check() == 0
+
+
+def test_planning_an_upgrade_ignores_what_a_waiting_patch_declared(fleet, capsys) -> None:
+    v1 = "install:\n  append:\n    requires_human_tags:\n      - review\n"
+    fleet.put(_file_patcher("1.0.0", {"a.yaml": v1}))
+    fleet.sync_one("alpha-patcher")  # waiting
+    _operator_agent(fleet)
+    path = fleet.ws / AGENT_YAML
+    path.write_text(path.read_text() + "requires_human_tags: review\n")
+    v2 = "install:\n  set:\n    requires_human_tags: review\n"
+    fleet.put(_file_patcher("2.0.0", {"a.yaml": v2}))
+    capsys.readouterr()
+    assert fleet.check() == 0
+    fleet.sync_one("alpha-patcher")  # planning must not try to detach from the scalar
+    assert yaml.safe_load(path.read_text())["requires_human_tags"] == "review"
+
+
+def test_an_unreadable_waiting_patch_does_not_stop_the_owner_installing(fleet, capsys) -> None:
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
+    assert fleet.sync_all() == 0  # waiting
+    patch_file = (
+        fleet.root / "alpha-patcher-1.0.0" / "alpha_patcher" / "patches" / "agent.patch.yaml"
+    )
+    patch_file.write_bytes(b"install:\n  append:\n    tools_allowed: [\xff\xfe]\n")
+    fleet.put(_owner("omega-owner"))
+    fleet.sync_one("omega-owner")
+    assert (fleet.ws / AGENT_YAML).is_file()
+    assert fleet.tools() == BASE
