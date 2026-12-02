@@ -243,6 +243,45 @@ class ToolContext:
     # The run's trace id, "" outside a traced run. Carried so a call made on
     # the caller's behalf (``tool_call``) names the same trace on its log line.
     trace_id: str = ""
+    # The run's trigger type (e.g. "webchat", "telegram", "cron", "workflow"),
+    # "" outside a run. Used by handlers that enforce interactive-only policies.
+    trigger_type: str = ""
+    # Whether a live person is driving this run (sandbox_policy.person_drives).
+    # False by default (fails closed) so unattended continuations (such as
+    # repair-resume MANUAL runs) and direct calls without a person cannot pass
+    # interactive-only policy gates.
+    person_driven: bool = False
+
+
+def run_execute_kwargs(
+    session: Any,
+    agent_config: Any,
+    *,
+    workspace: str,
+    timeout: int,
+) -> dict[str, Any]:
+    """Build the shared ``ToolRegistry.execute`` keyword arguments for a run."""
+    from robothor.engine.sandbox_policy import person_drives
+
+    run = session.run
+    raw_trigger = getattr(run, "trigger_type", "")
+    trigger_type = str(getattr(raw_trigger, "value", raw_trigger) or "")
+    return {
+        "agent_id": agent_config.id,
+        "run_id": run.id,
+        "tenant_id": run.tenant_id,
+        "workspace": workspace,
+        "user_id": run.user_id,
+        "user_role": run.user_role,
+        "timeout": timeout,
+        "accessible_tenant_ids": run.accessible_tenant_ids,
+        "task_author_override": agent_config.task_author_override,
+        "is_benchmark": run.is_benchmark,
+        "identity": getattr(session, "identity", None),
+        "trace_id": getattr(session, "trace_id", ""),
+        "trigger_type": trigger_type,
+        "person_driven": person_drives(run),
+    }
 
 
 def get_db() -> Any:
@@ -750,6 +789,8 @@ async def _execute_tool(
     identity: IdentityContext | None = None,
     capability_tier: str = "",
     trace_id: str = "",
+    trigger_type: str = "",
+    person_driven: bool = False,
 ) -> dict[str, Any]:
     """Route tool call to the correct handler.
 
@@ -777,6 +818,8 @@ async def _execute_tool(
         # An explicit tier is a caller's (tool_call's call_kwargs); else the run's.
         capability_tier=capability_tier or current_run_tier(),
         trace_id=trace_id,
+        trigger_type=trigger_type,
+        person_driven=person_driven,
     )
     # ── Native task/note ids in their final form, before admission fingerprints them ──
     # The CRM handler's id guard strips and clears blank optional ids in place,

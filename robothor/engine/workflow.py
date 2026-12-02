@@ -1554,6 +1554,8 @@ class WorkflowEngine:
                 user_id=run.user_id,
                 user_role=run.user_role,
                 timeout=step.tool_timeout_seconds,
+                trigger_type=str(TriggerType.WORKFLOW),
+                person_driven=False,
             )
 
         # ── [GUARDRAILS] Post-execution check (secrets in output, etc.) ──
