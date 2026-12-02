@@ -558,6 +558,8 @@ def parse(manifest_text: str | None, base: Path) -> PluginAssets:
             body = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except yaml.YAMLError as exc:
             raise AssetError(f"{entry.get('file')} is not valid YAML.") from exc
+        except (OSError, UnicodeDecodeError) as exc:
+            raise AssetError(f"{entry.get('file')} could not be read.") from exc
         if not isinstance(body, dict) or set(body) - {"install", "remove"}:
             raise AssetError(
                 f"{entry.get('file')} must be a mapping with `install:` and `remove:` sections."
@@ -823,7 +825,7 @@ def _still_declared(foreign: list[Foreign], installed: dict[str, Any] | None) ->
                     patches = (
                         declaration_from_distribution(found_dist).patches if found_dist else ()
                     )
-                except AssetError:
+                except (AssetError, OSError, UnicodeDecodeError):
                     patches = ()
                 declared[dist] = list(patches)
             agent_id = recorded.get("agent")
@@ -1146,9 +1148,7 @@ def plan(
             if isinstance(recorded, dict):
                 for key in recorded.get("keys") or []:
                     claimed[(str(recorded.get("agent")), str(key))] = owner
-    own_patches = {
-        p.get("agent"): p for p in (own_ledger or {}).get("patches") or [] if isinstance(p, dict)
-    }
+    own_patches = _records_by_agent(own_ledger)
     for patch in assets.patches:
         try:
             target = workspace_path(
@@ -1163,7 +1163,13 @@ def plan(
             # Dry-run the edit on a copy: a list that is not one, or an
             # allowlist append would narrow, is refused here, before pip.
             kept: list[str] = []
-            section = _with_dropped(patch.install, own_patches.get(patch.agent), target, kept)
+            section = _with_dropped(
+                patch.install,
+                _dropped_history(own_patches.get(patch.agent)),
+                target,
+                kept,
+                still=_still_appended(assets.patches, patch.agent),
+            )
             _patch_would_change(target, section)
             lines.extend(f"warning  docs/agents/{patch.agent}.yaml: {w}" for w in kept)
         for key in sorted(patch_keys(patch.install) | patch_keys(patch.remove)):
@@ -1942,7 +1948,7 @@ def apply(
             recorded = _write_file(item, dist, root, before_files.get(item.dest), report)
             if recorded is not None:
                 entry["files"][item.dest] = recorded
-        for patch, last_record, previous_patch in _previous_records(assets.patches, before_patches):
+        for patch, previous_patch in _previous_records(assets.patches, before_patches):
             target = workspace_path(
                 root,
                 f"docs/agents/{patch.agent}.yaml",
@@ -1961,7 +1967,7 @@ def apply(
                 kept: list[str] = []
                 section = _with_dropped(
                     patch.install,
-                    _ran(last_record),
+                    _dropped_history(before_patches.get(patch.agent)),
                     target,
                     kept,
                     still=_still_appended(assets.patches, patch.agent),
@@ -2089,7 +2095,9 @@ def _reconcile_owners(
     # The plugin that just wrote is applying now, whether or not this
     # process's metadata discovery can see it yet (an install into a plugin
     # directory may not be).
-    allowed = (eligible if eligible is not None else _eligible_patchers(found)) | {dist}
+    allowed = eligible if eligible is not None else _eligible_patchers(found)
+    if not _disabled(dist):
+        allowed = allowed | {dist}
     for owner, agent_id in sorted(owned):
         owner_dist = by_name.get(owner)
         if owner not in allowed or owner_dist is None:
@@ -2101,6 +2109,15 @@ def _reconcile_owners(
                 f"{owner} could not re-render {agent_id!r} to put the patches in order: "
                 f"{exc} Run `genus plugin sync` once it is fixed."
             )
+
+
+def _disabled(dist: str) -> bool:
+    """Whether the operator has disabled *dist* in the lockfile."""
+    from robothor.plugins import lockfile
+
+    rows = lockfile.read_lockfile().rows
+    row = rows.get(dist) or next((r for n, r in rows.items() if canonical(n) == dist), None)
+    return row is not None and not row.enabled
 
 
 def _rerender_owned(
@@ -2225,32 +2242,50 @@ def _records_by_agent(entry: Any) -> dict[str, list[dict[str, Any]]]:
 
 def _previous_records(
     patches: tuple[Any, ...] | list[Any], records: dict[str, list[dict[str, Any]]]
-) -> list[tuple[Any, dict[str, Any] | None, dict[str, Any] | None]]:
-    """Each declared patch with two records from the last apply: the
-    plugin's last record for its agent (whose ``appended`` says what an
-    upgrade dropped, as before) and the patch's OWN record -- the one whose
-    recorded ``install`` is the patch's, else that last one -- which carries
-    its own state (whether it has ever taken effect)."""
+) -> list[tuple[Any, dict[str, Any] | None]]:
+    """Each declared patch with its OWN record from the last apply, which
+    carries its state (whether it has ever taken effect): first every record
+    whose recorded ``install`` is a patch's, then each remaining patch takes
+    the next record on its agent no other patch claimed, and only then the
+    agent's last one."""
     used: set[int] = set()
-    paired: list[tuple[Any, dict[str, Any] | None, dict[str, Any] | None]] = []
-    for patch in patches:
-        mine = records.get(patch.agent) or []
-        last = mine[-1] if mine else None
-        own = next(
-            (r for r in mine if id(r) not in used and r.get("install") == patch.install), None
+    own: dict[int, dict[str, Any] | None] = {}
+    for index, patch in enumerate(patches):
+        match = next(
+            (
+                r
+                for r in records.get(patch.agent) or []
+                if id(r) not in used and r.get("install") == patch.install
+            ),
+            None,
         )
-        if own is not None:
-            used.add(id(own))
-        paired.append((patch, last, own if own is not None else last))
-    return paired
+        if match is not None:
+            used.add(id(match))
+            own[index] = match
+    for index, patch in enumerate(patches):
+        if index in own:
+            continue
+        mine = records.get(patch.agent) or []
+        match = next((r for r in mine if id(r) not in used), None)
+        if match is not None:
+            used.add(id(match))
+        own[index] = match if match is not None else (mine[-1] if mine else None)
+    return [(patch, own[index]) for index, patch in enumerate(patches)]
 
 
-def _ran(recorded: dict[str, Any] | None) -> dict[str, Any] | None:
-    """*recorded*, or None when it never took effect: a patch that never
-    wrote to the agent has nothing there to detach."""
-    if isinstance(recorded, dict) and recorded.get("skipped"):
-        return None
-    return recorded
+def _dropped_history(records: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """What the plugin's records on one agent appended, from every record
+    that took effect -- the history an upgrade's dropped items come from. A
+    record that never took effect wrote nothing, so it supplies nothing to
+    detach. Used alike by plan, apply and the check."""
+    merged: dict[str, list[Any]] = {}
+    for recorded in records or []:
+        if recorded.get("skipped") or not isinstance(recorded.get("appended"), dict):
+            continue
+        for key, items in recorded["appended"].items():
+            if isinstance(items, list):
+                merged.setdefault(key, []).extend(items)
+    return {"appended": merged} if merged else None
 
 
 def _still_appended(patches: tuple[Any, ...] | list[Any], agent_id: str) -> dict[str, list[Any]]:
@@ -2559,7 +2594,7 @@ def missing_patches(
             raise AssetError(f"{name}: its {MANIFEST_NAME} is installed but could not be read.")
         declared = declaration_from_distribution(dist)
         before = _records_by_agent(ledger.get(name))
-        for patch, previous, _ in _previous_records(declared.patches, before):
+        for patch, _ in _previous_records(declared.patches, before):
             try:
                 target = workspace_path(
                     root,
@@ -2571,7 +2606,7 @@ def missing_patches(
                     continue
                 section = _with_dropped(
                     patch.install,
-                    _ran(previous),
+                    _dropped_history(before.get(patch.agent)),
                     target,
                     still=_still_appended(declared.patches, patch.agent),
                 )
