@@ -2188,9 +2188,11 @@ A tool turn in a checkpoint, the chat history or a trajectory export keeps
 the stricter log rule for `NAME=value` (`PASSWORD=hunter2x` goes even though
 the live result kept it), while its JSON members are judged as in the live
 result, so a resumed agent reads the same `{"password": "test"}` it read
-before. An unquoted identifier, dotted name, call or number is code and is
-left alone, so `api_key = settings.api_key` reaches the agent as written and
-a file it reads and writes back comes back byte for byte. A call through
+before. In the live result, an unquoted identifier, dotted name, call or
+number is code and is left alone, so `api_key = settings.api_key` reaches the
+agent as written and a file it reads and writes back comes back byte for byte;
+a stored copy applies the strict rule to code too, so there it reads
+`api_key=<redacted>`. A call through
 `tool_call` is treated as the tool it reaches. The only exception is a tool on
 `SECRET_RESULT_TOOLS` (in `robothor/engine/session.py`), whose result the agent
 must read: it reaches the agent unchanged and is still masked wherever it is
