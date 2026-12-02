@@ -28,7 +28,7 @@ Where to start, rather than reading this top to bottom:
 Settings are documented in the [configuration reference](configuration.md),
 not here: a flag belongs to one command, a setting to the whole instance.
 
-40 verbs.
+42 verbs.
 
 ## `genus plugin`
 
@@ -846,16 +846,127 @@ Usage: `genus legacy-goal remove-target <target_id> [--json]`
 
 Run the memory retrieval benchmark suite.
 
-Usage: `genus memory-eval [--suite SUITE] [--tenant TENANT] [--keep] [--json] [--record] [--triggered-by TRIGGERED_BY]`
+Usage: `genus memory-eval [--suite SUITE] [--tenant TENANT] [--keep] [--json] [--record] [--triggered-by TRIGGERED_BY] [--world] [--world-seed WORLD_SEED] [--world-size WORLD_SIZE] [--split SPLIT] [--answers] [--systems SYSTEMS] [--reference REFERENCE] [--token-budget TOKEN_BUDGET] [--repeats REPEATS] [--answer-model ANSWER_MODEL] [--judge-model JUDGE_MODEL] [--limit-per-stratum LIMIT_PER_STRATUM] [--concurrency CONCURRENCY] [--cache-dir CACHE_DIR] [--report REPORT] [--progress PROGRESS] [--extraction] [--fixtures FIXTURES] [--baseline BASELINE] [--from-report FROM_REPORT] [--extraction-model EXTRACTION_MODEL] [--record-baseline] [--benchmark BENCHMARK] [--benchmark-path BENCHMARK_PATH] [--limit LIMIT] [--limit-per-type LIMIT_PER_TYPE] [--abstention-stratum] [--half HALF] [--split-seed SPLIT_SEED] [--ingest INGEST] [--context-tokens CONTEXT_TOKENS] [--cells CELLS] [--answer-models ANSWER_MODELS] [--bench-dir BENCH_DIR] [--carry-forward CARRY_FORWARD] [--include-adversarial] [--extract-concurrency EXTRACT_CONCURRENCY] [--dry-run] [--rescore RESCORE]`
 
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
 | `--suite` | `SUITE` | `docs/benchmarks/memory/suite.yaml` | Path to the eval suite YAML |
-| `--tenant` | `TENANT` | — | Isolated eval tenant (default: memory-eval) |
+| `--tenant` | `TENANT` | — | Isolated eval tenant (default: memory-eval; memory-eval-world with --world) |
 | `--keep` | — | off | Skip cleanup of seeded facts (debugging) |
 | `--json` | — | off | Output JSON |
 | `--record` | — | off | Write the result to benchmark_results so the fleet grader can see it |
 | `--triggered-by` | `TRIGGERED_BY` | `manual` | Provenance recorded alongside the result (e.g. cron) |
+| `--world` | — | off | Run the generated synthetic world instead of the suite file |
+| `--world-seed` | `WORLD_SEED` | `1` | Seed for the synthetic world (same seed, same world) |
+| `--world-size` | `small` \| `full` | `full` | Synthetic world size |
+| `--split` | `dev` \| `held_out` \| `all` | `dev` | Which world cases, or with --extraction which labelled conversations, to score |
+| `--answers` | — | off | With --world: answer and judge each case per system instead of substring scoring |
+| `--systems` | `SYSTEMS` | `recall,recall_budget,keyword_only,raw_verbatim,full_context` | Comma-separated systems to compare (first is the system under test) |
+| `--reference` | `REFERENCE` | — | Reference system for the deciding comparison (default: keyword_only) |
+| `--token-budget` | `TOKEN_BUDGET` | `2048` | Context tokens every system may fill |
+| `--repeats` | `REPEATS` | `1` | Repeat the answer runs to measure spread |
+| `--answer-model` | `ANSWER_MODEL` | — | Model that answers (default: the generation model) |
+| `--judge-model` | `JUDGE_MODEL` | — | Model for answers the rule judge cannot settle |
+| `--limit-per-stratum` | `LIMIT_PER_STRATUM` | — | At most this many cases per stratum |
+| `--concurrency` | `CONCURRENCY` | `4` | Cases answered at once (model slots) |
+| `--cache-dir` | `CACHE_DIR` | — | Embedding cache directory (default: ~/.cache/...) |
+| `--report` | `REPORT` | — | Write the JSON report here and a .md summary beside it |
+| `--progress` | `PROGRESS` | — | Append each judged case to this JSONL; rerunning with it resumes |
+| `--extraction` | — | off | Measure conversation fact extraction on the labelled set (no database) |
+| `--fixtures` | `FIXTURES` | `docs/benchmarks/memory/conversation-facts.yaml` | With --extraction: the labelled conversations |
+| `--baseline` | `BASELINE` | — | With --extraction: compare against this recorded baseline; exit 2 on a regression |
+| `--from-report` | `FROM_REPORT` | — | With --extraction --record-baseline: record from this saved run report (repeatable) |
+| `--extraction-model` | `EXTRACTION_MODEL` | — | With --extraction: the local model that extracts (default: the generation model) |
+| `--record-baseline` | — | off | Write the report as the recorded baseline (world: under docs/benchmarks/memory/; extraction: to --baseline, or beside the fixtures) |
+| `--benchmark` | `longmemeval` \| `locomo` | — | Run a public long-memory benchmark from --benchmark-path instead of the suite |
+| `--benchmark-path` | `BENCHMARK_PATH` | — | Local benchmark file (downloaded, never committed) |
+| `--limit` | `LIMIT` | — | With --benchmark: at most this many questions, stratified by type |
+| `--limit-per-type` | `LIMIT_PER_TYPE` | — | With --benchmark: at most this many questions per type |
+| `--abstention-stratum` | — | off | With --benchmark: abstention questions get their own quota in --limit / --limit-per-type |
+| `--half` | `dev` \| `held_out` \| `all` | `all` | With --benchmark: only the seeded dev half, only the held-out half, or both |
+| `--split-seed` | `SPLIT_SEED` | — | With --benchmark: seed of the dev / held-out split |
+| `--ingest` | `segments` \| `extract` | `segments` | With --benchmark: raw chat and segments only, or also the product's fact extraction |
+| `--context-tokens` | `CONTEXT_TOKENS` | — | With --benchmark: context budget(s) per question, comma-separated (default: the product's recall cap) |
+| `--cells` | `CELLS` | — | With --benchmark: budget:answer-model pairs to run, comma-separated (default: every --context-tokens with every --answer-models) |
+| `--answer-models` | `ANSWER_MODELS` | — | With --benchmark: comma-separated answer models, one cell each (openai/<id> is hosted) |
+| `--bench-dir` | `BENCH_DIR` | — | With --benchmark: cache of contexts, answers and judgements, reused across runs |
+| `--carry-forward` | `CARRY_FORWARD` | — | With --benchmark: systems whose cached contexts from any code version are reused |
+| `--include-adversarial` | — | off | With --benchmark locomo: keep category 5, which published comparisons drop |
+| `--extract-concurrency` | `EXTRACT_CONCURRENCY` | `1` | With --benchmark --ingest extract: extraction calls in flight (a server's parallel slots) |
+| `--dry-run` | — | off | With --benchmark: print the questions, tokens and spend per cell; ingest and call nothing |
+| `--rescore` | `RESCORE` | — | With --benchmark: re-score saved report(s), comma-separated, from their cached contexts (answer-turn evidence, loss split); no model call, no database |
+
+## `genus memory-replay`
+
+Replay real recall questions through today's and the new recall (read-only).
+
+Usage: `genus memory-replay [--tenant TENANT] [--from-runs] [--from-chat] [--questions QUESTIONS] [--as-person AS_PERSON] [--as-user AS_USER] [--since SINCE] [--limit LIMIT] [--sample] [--seed SEED] [--compare COMPARE] [--json] [--out OUT] [--redact]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant whose questions and memory to read |
+| `--from-runs` | — | off | The queries of past search_memory tool calls, read as the run could read |
+| `--from-chat` | — | off | Recent user chat turns, each read as its conversation's owner |
+| `--questions` | `QUESTIONS` | — | File with one question per line |
+| `--as-person` | `AS_PERSON` | — | With --questions: read as this CRM person |
+| `--as-user` | `AS_USER` | — | With --questions: read as this user id |
+| `--since` | `SINCE` | — | Only questions since: 7d, 12h, 30m or a date |
+| `--limit` | `LIMIT` | `50` | Questions to replay |
+| `--sample` | — | off | A seeded random sample, not the newest |
+| `--seed` | `SEED` | `1` | Seed for --sample |
+| `--compare` | `COMPARE` | — | Two presets A,B (default today,new; also new+graph, new-segments) |
+| `--json` | — | off | Output JSON |
+| `--out` | `OUT` | — | Write the report here instead of stdout |
+| `--redact` | — | off | Replace recalled text and questions with ids and lengths |
+
+## `genus memory-identity`
+
+CRM-anchored memory identity: seed, backfill, reverse.
+
+Usage: `genus memory-identity {sync,backfill,reverse}`
+
+### `genus memory-identity sync`
+
+Give every CRM person and company exactly one linked memory node.
+
+Usage: `genus memory-identity sync [--tenant TENANT] [--json] [--dry-run]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant to act on (required) |
+| `--json` | — | off | Output JSON |
+| `--dry-run` | — | off | Report what would change and write nothing |
+
+### `genus memory-identity backfill`
+
+Resolve the names in existing facts into mentions (resumable).
+
+Usage: `genus memory-identity backfill [--tenant TENANT] [--json] [--dry-run] [--resume-from RESUME_FROM] [--batch-size BATCH_SIZE]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant to act on (required) |
+| `--json` | — | off | Output JSON |
+| `--dry-run` | — | off | Report what would change and write nothing |
+| `--resume-from` | `RESUME_FROM` | — | Continue after this fact id (the last_fact_id of a previous run) |
+| `--batch-size` | `BATCH_SIZE` | `500` | Facts per batch, one transaction each |
+
+### `genus memory-identity reverse`
+
+Reverse a resolution decision and re-point its mentions.
+
+Usage: `genus memory-identity reverse [--tenant TENANT] [--json] [--dry-run] [--decision DECISION] [--reason REASON] [--entity ENTITY] [--fact FACT] [--all]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant to act on (required) |
+| `--json` | — | off | Output JSON |
+| `--dry-run` | — | off | Report what would change and write nothing |
+| `--decision` | `DECISION` | — | Decision id to reverse |
+| `--reason` | `REASON` | — | Why the decision was wrong |
+| `--entity` | `ENTITY` | — | Entity id the mentions belong to instead (omit to leave them unresolved) |
+| `--fact` | `FACT` | — | Only the decision's mention on this fact (repeatable); the decision stays live |
+| `--all` | — | off | Every mention the decision carries, and the name from now on (preview with --dry-run) |
 
 ## `genus status`
 
