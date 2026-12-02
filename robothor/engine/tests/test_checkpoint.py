@@ -131,7 +131,9 @@ def test_a_stored_tool_turn_still_loses_a_short_named_credential():
 
     for content in (
         "exit 0\nPASSWORD=hunter2x\nready",
-        json.dumps({"stdout": "PASSWORD=hunter2x\nready", "exit_code": 0}),
+        # Inside JSON an escaped newline is part of the value, as on main, so the
+        # rest of the line is what resume must still read.
+        json.dumps({"stdout": "PASSWORD=hunter2x ready", "exit_code": 0}),
     ):
         turn = {"role": "tool", "tool_call_id": "call_1", "content": content}
         saved = _at_rest([turn])
