@@ -54,6 +54,9 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (ws / "sub" / "only.key").write_text(FAKE + "\n")
     (ws / "sub" / "link.txt").symlink_to(home / ".aws" / "credentials")
     (ws / "notes.txt").write_text("notes\n")
+    (ws / "server.key").write_text(FAKE + "\n")
+    (ws / "link.txt").symlink_to(home / ".aws" / "credentials")
+    (ws / "emptydir").mkdir()
     (ws / "script.py").write_text("print(1)\n")
     monkeypatch.chdir(ws)
     return ws
@@ -161,7 +164,6 @@ def test_env_that_moves_or_respells_its_command_is_refused(project: Path, comman
         "/usr/bin/sudo ls",
         "/usr/bin/time cat notes.txt",
         "./env cat notes.txt",
-        "grep env -C 3 notes.txt",
         "grep -C 3 env notes.txt",
         "git -C sub status",
         "make -C sub",
@@ -174,6 +176,77 @@ def test_env_that_moves_or_respells_its_command_is_refused(project: Path, comman
 )
 def test_ordinary_commands_stay_allowed(project: Path, command: str) -> None:
     assert not _refused(project, command), command
+
+
+# ── an env -C the command does not run through still moves the lookup ──────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat env -C emptydir server.key",
+        "cat server.key env --chdir=emptydir",
+        "head -n 1 env -Cemptydir server.key",
+        "env -u -Cemptydir cat server.key",
+        "env -u -Cemptydir cat link.txt",
+    ],
+)
+def test_an_env_chdir_the_command_does_not_run_through_is_refused(
+    project: Path, command: str
+) -> None:
+    assert _refused(project, command), command
+
+
+def test_a_search_for_the_word_env_before_its_context_option_is_refused(project: Path) -> None:
+    reason = exec_reads_secret("grep env -C 3 notes.txt", cwd=str(project))
+    assert reason is not None
+    assert "grep -C 3 env" in reason, reason
+
+
+@pytest.mark.parametrize("command", ["grep -C 3 env notes.txt", "grep -rn env -- notes.txt"])
+def test_a_search_for_the_word_env_with_the_option_first_is_allowed(
+    project: Path, command: str
+) -> None:
+    assert not _refused(project, command), command
+
+
+# ── an env option's value is not the command ─────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -a x cat server.key",
+        "env --argv0 x cat server.key",
+        "env -ia x cat server.key",
+        "/usr/bin/env -a x cat server.key",
+        "sudo env -a x cat sub/only.key",
+        "env -iu FOO cat server.key",
+        "env --un FOO cat server.key",
+    ],
+)
+def test_the_command_after_an_env_option_value_is_judged(project: Path, command: str) -> None:
+    assert _refused(project, command), command
+
+
+@pytest.mark.parametrize(
+    "command", ["env -a x ls", "env --argv0 x ls", "env -ax ls", "env -iu FOO ls"]
+)
+def test_an_env_option_value_with_a_harmless_command_is_allowed(
+    project: Path, command: str
+) -> None:
+    assert not _refused(project, command), command
+
+
+# ── the rewritten reading never raises where the written one does not ────────
+
+
+def test_a_rewrite_the_inner_gate_cannot_read_is_a_refusal(project: Path) -> None:
+    command = "~'''/usr/bin/env)--\x00>"
+    roots = credential_roots(str(project))
+    secret_paths._exec_names_credential(command, roots=roots)  # the written text reads
+    assert exec_names_credential(command, roots=roots) is not None
+    assert exec_reads_secret(command, cwd=str(project)) is not None
 
 
 # ── nothing the inner gates refuse is allowed ────────────────────────────────
@@ -246,7 +319,12 @@ _ADVERSARIAL = {
     "many env -C words": _long("env -C d1 ", suffix="cat notes.txt"),
     "many path wrappers": _long("/usr/bin/sudo /bin/env ", suffix="cat notes.txt"),
     "quoted path wrappers": _long("\"/usr/bin/env\" '-i' ", suffix="cat notes.txt"),
+    "unbalanced quote after path wrappers": _long("/usr/bin/env cat notes.txt; ", suffix="'"),
 }
+
+#: The multiple of the inner gate's time a shape may take. An unbalanced quote
+#: makes both readings fall back to the loose split, which costs the most.
+_ALLOWED_MULTIPLE = {"unbalanced quote after path wrappers": 5}
 
 
 def _timed(gate, command: str) -> float:
@@ -261,13 +339,16 @@ def test_the_printing_gate_stays_linear(project: Path, shape: str) -> None:
     outer = _timed(lambda c: exec_reads_secret(c, cwd=str(project)), command)
     inner = _timed(lambda c: secret_paths._exec_reads_secret(c, cwd=str(project)), command)
     assert outer < 2.0, (shape, outer)
-    assert outer <= 3 * inner + 0.05, (shape, outer, inner)
+    assert outer <= _ALLOWED_MULTIPLE.get(shape, 3) * inner + 0.05, (shape, outer, inner)
 
 
-@pytest.mark.parametrize("shape", ["many path wrappers", "assignments ending in env"])
+@pytest.mark.parametrize(
+    "shape",
+    ["many path wrappers", "assignments ending in env", "unbalanced quote after path wrappers"],
+)
 def test_the_naming_gate_stays_within_a_small_multiple(project: Path, shape: str) -> None:
     command = _ADVERSARIAL[shape]
     roots = credential_roots(str(project))
     outer = _timed(lambda c: exec_names_credential(c, roots=roots), command)
     inner = _timed(lambda c: secret_paths._exec_names_credential(c, roots=roots), command)
-    assert outer <= 3 * inner + 0.05, (shape, outer, inner)
+    assert outer <= _ALLOWED_MULTIPLE.get(shape, 3) * inner + 0.05, (shape, outer, inner)
