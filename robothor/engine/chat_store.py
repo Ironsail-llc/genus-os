@@ -31,6 +31,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: How long an un-pinned, unreferenced chat turn is kept (lifecycle step 10).
+#: Conversation segments, which copy the turns, are kept no longer.
+CHAT_TURN_TTL_DAYS = 90
+
 
 # ── Sync functions (called from async wrappers via run_in_executor) ──
 
@@ -124,6 +128,7 @@ def build_user_extras(
     user_message_id: str | None = None,
     reply_ctx: dict[str, Any] | None = None,
     attachments: list[dict[str, Any]] | None = None,
+    sender_telegram_id: str | None = None,
 ) -> dict[str, Any] | None:
     """The additive JSONB fields recorded on one inbound user turn, or None.
 
@@ -139,7 +144,7 @@ def build_user_extras(
     ``telegram.py`` was two lines over its cap — and this is where it belonged
     anyway. A second inbound channel would otherwise have grown its own copy.)
     """
-    if not (user_message_id or reply_ctx or attachments):
+    if not (user_message_id or reply_ctx or attachments or sender_telegram_id):
         return None
     extras: dict[str, Any] = {}
     if attachments:
@@ -149,6 +154,10 @@ def build_user_extras(
         extras["attachments"] = list(attachments)
     if user_message_id:
         extras["telegram_message_id"] = user_message_id
+    if sender_telegram_id:
+        # Who sent it: conversation memory takes a turn as the chat owner's
+        # own words only when its sender is proven to be the owner.
+        extras["sender_telegram_id"] = str(sender_telegram_id)
     if reply_ctx:
         extras["replies_to"] = {
             "platform_message_id": str(reply_ctx.get("platform_message_id", "")),
@@ -157,6 +166,13 @@ def build_user_extras(
             "chat_message_id": reply_ctx.get("chat_message_id"),
         }
     return extras
+
+
+def with_sender(extras: dict[str, Any] | None, *, user_id: Any) -> dict[str, Any] | None:
+    """A webchat user turn's extras with its authenticated member (``sender_user_id``)."""
+    if not user_id:
+        return extras
+    return {**(extras or {}), "sender_user_id": str(user_id)}
 
 
 @contextlib.contextmanager
@@ -758,8 +774,34 @@ async def save_exchange_async(
     if inserted_ids:
         texts = [user_content, assistant_content]
         asyncio.create_task(_embed_turns(inserted_ids, texts))
+        # After the commit, so the indexer reads the turn it is indexing.
+        from robothor.engine.task_registry import get_task_registry
+
+        get_task_registry().spawn(
+            _index_segments(session_key, tenant_id),
+            name=f"segment-index:{session_key}",
+        )
 
     return inserted_ids
+
+
+async def _index_segments(session_key: str, tenant_id: str) -> None:
+    """Background task: fold the session's new turns into conversation segments.
+
+    Best-effort — a failure is logged and never reaches the turn; the next
+    saved exchange retries the same turns (``robothor.memory.segments``).
+    """
+    try:
+        from robothor.memory.segments import index_conversation
+
+        await index_conversation(session_key, tenant_id=tenant_id)
+    except Exception as e:
+        logger.warning(
+            "conversation segment indexing failed for %s: %s: %s",
+            sanitize_log(session_key),
+            type(e).__name__,
+            e,
+        )
 
 
 async def _embed_turns(message_ids: list[int], texts: list[str]) -> None:

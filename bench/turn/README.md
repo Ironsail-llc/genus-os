@@ -26,7 +26,7 @@ Two halves, chosen with `--half http|inprocess|both` (default `both`):
 | `finalize_tail_ms` | both | `done` minus the last `delta` (http), or `execute` returning minus the last model call returning (inprocess). |
 | `tool_ms` | both | Summed duration of the turn's tool-call steps: the handlers' own time. |
 | `tool_overhead_ms` | both | For each gap between two model calls with tool calls in it, the gap minus the tools' own time: what the loop spends around a tool. |
-| `db_statements` | both | `pg_stat_statements` calls in the engine's database, before the turn and after it plus `--settle-ms` (default 500 ms, so the run's background persist is counted). The bench's own reads of the view are left out; other activity on the database in that window is not, so run it on a quiet stack. |
+| `db_statements` | both | `pg_stat_statements` calls in the engine's database, before the turn and after it plus `--settle-ms` (default 500 ms, so the run's background persist is counted). The bench's own reads of the view are left out; other activity on the database in that window is not, so run it on a quiet stack. The in-process half clears the governed-flag cache (`robothor/flags/store.py`) before each turn, so every turn counts its flag reads (see below). |
 | `prompt_tokens` | inprocess | The first model call's messages and tool schemas, at four characters a token. A stable number to compare, not an exact count. |
 | `tool_schemas` | inprocess | How many tool schemas the first model call carried. |
 | `engine_ready_ms` | http | With `--restart-cmd "<command>"`: the command run, then `/ready` polled until it answers 200. Measured once per bench run. |
@@ -46,11 +46,32 @@ kept in the result. To turn it on for a local stack, start Postgres with
 `command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]` to
 the `postgres` service), then restart it.
 
+### Governed flags
+
+The engine reads governed flags through `robothor/flags/store.py`, which keeps
+each value for five seconds of wall time. The in-process turns come about half
+a second apart, so left alone most turns would find the flags cached and about
+every tenth turn would re-read them: five flags at three statements each
+(`BEGIN`, the `SELECT`, `COMMIT`). Where the expiry fell decided whether those
+15 statements landed in one turn or split across two (3 + 12, 6 + 9, and so
+on), so the same code moved the `db_statements` p95 between 45 and 54. The
+in-process half clears the cache before each turn instead: every turn reads
+its flags, as a turn more than five seconds after the last one does in the
+daemon, the count is the same every turn, and a flag newly read on the turn
+path shows in every turn rather than in one turn in ten. The http half drives
+an engine in another process and cannot clear its cache, so its count still
+moves this way.
+
 ## Output and baselines
 
 Each half first runs `--warmup` turns (default 1, the cold first turn, which
 on CI takes ten times as long as the rest) and leaves them out of the summary;
-they are kept under `warmup` in the JSON. Every run then prints p50 and p95 per metric (linear interpolation; turns that did
+they are kept under `warmup` in the JSON. The in-process half runs a full
+garbage collection before every turn, outside its timing: a full collection
+pauses the process for over 100 ms on a CI runner, comes round every few
+dozen turns, and would otherwise land in whichever measured turn the heap
+size dictates. A long-running engine still pays that pause; the benchmark
+compares turn with turn. Every run then prints p50 and p95 per metric (linear interpolation; turns that did
 not record a metric are left out of it) and, with `--out FILE`, writes the
 JSON result: the summary, every turn's numbers, each turn's `run_id` and
 status, and `notes`. With `--half both`, `--out` and `--baseline` get `-http`
@@ -67,7 +88,7 @@ The threshold depends on the metric:
 |--------|-----------------------------------|
 | `tool_schemas` (exact) | above the baseline at all (0%). The same code gives the same number every run, so one more tool schema is a regression. A decrease passes and prints a hint to re-record the baseline, so the gain is locked in. |
 | `prompt_tokens` | more than 25 tokens or 1% over the baseline, whichever is larger. It is characters / 4 of the first call, so a word in a template moves it by a token; a longer preamble or a new schema still fails. A decrease passes with the same hint. |
-| `db_statements` | more than `--threshold` (default 10%) over the baseline, with no absolute floor. Background persists move its p95 by a few statements from run to run (80 and 84 on the same code). |
+| `db_statements` | more than `--threshold` (default 10%) over the baseline, with no absolute floor. In-process, the same code gives the same count every turn (see [Governed flags](#governed-flags)); over http its p95 still moves by a few statements from run to run (80 and 84 on the same code), and the flag cache is one thing that moves it. |
 | Timings: every `*_ms` metric | more than `--timing-threshold` over the baseline **and** more than `--min-delta` (default 5 ms) over it in absolute terms. `--timing-threshold` defaults to 30% with `--baseline-set ci` and to `--threshold` otherwise. |
 
 The two looser timing defaults come from measurements. Three CI runs of the

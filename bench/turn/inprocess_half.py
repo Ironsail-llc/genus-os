@@ -16,6 +16,7 @@ Two things are observed from outside the runner, without changing it:
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -101,6 +102,7 @@ async def _run(
     from robothor.engine.startup import freeze_startup_gc
     from robothor.engine.task_registry import get_task_registry
     from robothor.engine.tools import set_runner
+    from robothor.flags.store import invalidate as invalidate_flags
 
     config = EngineConfig.from_env()
     runner = AgentRunner(config)
@@ -121,8 +123,21 @@ async def _run(
     meta: list[dict[str, Any]] = []
     try:
         for i in range(runs):
+            # A full collection pauses the whole process (over 100 ms on a
+            # CI runner) and comes round every few dozen turns. Which turn it
+            # lands in depends on the heap, not on the turn, and with 20
+            # samples one such turn moves p95. Collecting before each turn,
+            # outside its timing, leaves no turn long enough to reach one.
+            gc.collect()
             llm.calls.clear()
             setup.values.clear()
+            # Governed flags are cached for a few seconds of wall time, and
+            # these turns come about half a second apart: without this most
+            # turns find them cached, and every tenth or so re-reads them,
+            # split across two turns by where the expiry falls. Clearing the
+            # cache makes every turn read them, as a turn more than a few
+            # seconds after the last one does in the daemon.
+            invalidate_flags()
             before = counter.snapshot()
             t0 = time.perf_counter()
             run = await runner.execute(
