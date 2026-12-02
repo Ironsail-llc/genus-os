@@ -889,14 +889,22 @@ remove:                 # optional: without a detach, remove takes back what ins
   leaves the rest; an identity that is not there is a no-op. A `hooks` item in
   `detach` needs only `stream` and `event_type`.
 * **Remove.** `genus plugin remove` applies the `remove:` section; when it has
-  no `detach:`, the items the plugin last appended (recorded in the ledger) are
+  no `detach:`, the items the plugin **added** (recorded in the ledger) are
   detached for it. An upgrade that stops appending an item detaches it too,
   unless that would leave a tool allowlist empty: then the item is kept, the
   upgrade goes ahead with a warning naming the key, and the item is the
   operator's from then on (a later removal does not take it back).
-  Detach removes every identity the plugin declared — including one that was
-  already in the list before the plugin was installed (the original manifest is
-  kept once as `.pre-<distribution>`).
+  An item the agent already had when the plugin appended it is not the
+  plugin's, so neither a removal nor an upgrade takes it away; an item that
+  moves from one of the plugin's patch files to another stays the plugin's.
+  A `remove: delete:` deletes only keys the patch's own `set:` created, so a
+  key the agent already had survives the removal (the original manifest is
+  kept once as `.pre-<distribution>`). A patch that never changed the agent
+  itself — it only matched what was there — is not undone at all. An upgrade
+  never detaches from a list the new release `set`s outright, nor an item it
+  still appends. `genus plugin sync --check`, the plan and the sync compose a
+  plugin's patches on an agent the same way, so the check is clean exactly
+  when the sync would change nothing.
 * **Claims.** The ledger records each appended item as `hooks[<stream>:<event_type>]`
   or `<key>[<value>]`. Two plugins appending different items to the same list
   coexist; two appending the same identity are refused, as is one plugin

@@ -1149,6 +1149,7 @@ def plan(
                 for key in recorded.get("keys") or []:
                     claimed[(str(recorded.get("agent")), str(key))] = owner
     own_patches = _records_by_agent(own_ledger)
+    planned: set[str] = set()
     for patch in assets.patches:
         try:
             target = workspace_path(
@@ -1159,19 +1160,17 @@ def plan(
             )
         except TemplateSecurityError as exc:
             raise AssetError(str(exc)) from exc
-        if target.is_file():
-            # Dry-run the edit on a copy: a list that is not one, or an
-            # allowlist append would narrow, is refused here, before pip.
-            kept: list[str] = []
-            section = _with_dropped(
-                patch.install,
-                _dropped_history(own_patches.get(patch.agent)),
-                target,
-                kept,
-                still=_still_appended(assets.patches, patch.agent),
+        if target.is_file() and patch.agent not in planned:
+            # Dry-run the composed edit on a copy, as apply will make it: a
+            # list that is not one, or an allowlist append would narrow, is
+            # refused here, before pip.
+            planned.add(patch.agent)
+            edit = _edit_agent(
+                _manifest_mapping(target),
+                [p for p in assets.patches if p.agent == patch.agent],
+                own_patches.get(patch.agent),
             )
-            _patch_would_change(target, section)
-            lines.extend(f"warning  docs/agents/{patch.agent}.yaml: {w}" for w in kept)
+            lines.extend(f"warning  docs/agents/{patch.agent}.yaml: {w}" for w in edit.warnings)
         for key in sorted(patch_keys(patch.install) | patch_keys(patch.remove)):
             for (target_agent, theirs), owner in claimed.items():
                 if target_agent == patch.agent and _overlaps(key, theirs):
@@ -1627,8 +1626,15 @@ def _reapply_foreign(
                 continue
             if recorded.get("skipped"):
                 _backup_once(manifest, dist, root)
+            current = _manifest_mapping(manifest)
+            new = _new_items(current, section)
+            made = _created_keys(current, section.get("set") or {})
             _patch_manifest(manifest, section)
             recorded.pop("skipped", None)
+            if section.get("append"):
+                recorded["added"] = new
+            if section.get("set"):
+                recorded["created"] = made
             report.lines.append(f"patched  docs/agents/{agent_id}.yaml (kept {dist}'s patch)")
         except AssetError as exc:
             _refuse_foreign(report, dist, agent_id, str(exc))
@@ -1948,53 +1954,61 @@ def apply(
             recorded = _write_file(item, dist, root, before_files.get(item.dest), report)
             if recorded is not None:
                 entry["files"][item.dest] = recorded
-        for patch, previous_patch in _previous_records(assets.patches, before_patches):
+        paired = _previous_records(assets.patches, before_patches)
+        by_agent: dict[str, list[int]] = {}
+        for index, (patch, _) in enumerate(paired):
+            by_agent.setdefault(patch.agent, []).append(index)
+        effects = [False] * len(paired)
+        added: list[dict[str, list[Any]]] = [{} for _ in paired]
+        created: list[list[str]] = [[] for _ in paired]
+        present: dict[str, bool] = {}
+        for agent_id, indexes in by_agent.items():
             target = workspace_path(
                 root,
-                f"docs/agents/{patch.agent}.yaml",
+                f"docs/agents/{agent_id}.yaml",
                 allowed_prefix="docs/agents",
                 label="patched manifest",
             )
-            wrote = False
+            present[agent_id] = target.is_file()
             if not target.is_file():
                 # Recorded all the same: the plugin that ships the agent applies
                 # it the moment it renders the agent (see _foreign_patches).
-                report.warnings.append(
-                    f"patch for {patch.agent!r} skipped: docs/agents/{patch.agent}.yaml "
-                    "does not exist"
+                report.warnings.extend(
+                    f"patch for {agent_id!r} skipped: docs/agents/{agent_id}.yaml does not exist"
+                    for _ in indexes
                 )
-            else:
-                kept: list[str] = []
-                section = _with_dropped(
-                    patch.install,
-                    _dropped_history(before_patches.get(patch.agent)),
-                    target,
-                    kept,
-                    still=_still_appended(assets.patches, patch.agent),
-                )
-                report.warnings.extend(f"patch for {patch.agent!r}: {w}" for w in kept)
-                if _patch_would_change(target, section):
-                    if previous_patch is None or previous_patch.get("skipped"):
-                        # First write to this agent (one it was waiting for counts).
-                        _backup_once(target, dist, root)
-                    _patch_manifest(target, section)
-                    wrote = True
-                    patched_agents.add(patch.agent)
-                    report.lines.append(f"patched  docs/agents/{patch.agent}.yaml")
+                continue
+            data = _manifest_mapping(target)
+            edit = _edit_agent(data, [paired[i][0] for i in indexes], before_patches.get(agent_id))
+            report.warnings.extend(f"patch for {agent_id!r}: {w}" for w in edit.warnings)
+            for position, index in enumerate(indexes):
+                effects[index] = edit.effects[position]
+                added[index] = edit.added[position]
+                created[index] = edit.created[position]
+            if edit.after != data:
+                if not any(not r.get("skipped") for r in before_patches.get(agent_id) or []):
+                    # The plugin's first write to this agent (a waiting patch's counts).
+                    _backup_once(target, dist, root)
+                _patch_manifest_sections(target, edit.sections)
+                patched_agents.add(agent_id)
+                report.lines.append(f"patched  docs/agents/{agent_id}.yaml")
+        for index, (patch, previous_patch) in enumerate(paired):
             recorded = {
                 "agent": patch.agent,
                 "keys": sorted(patch_keys(patch.install) | patch_keys(patch.remove)),
                 "install": patch.install,
                 "remove": patch.remove,
             }
-            if not target.is_file() or (
-                # Still waiting: it has never written to the agent, so a
-                # removal has nothing of its own to undo there.
-                isinstance(previous_patch, dict) and previous_patch.get("skipped") and not wrote
-            ):
+            ran_before = isinstance(previous_patch, dict) and not previous_patch.get("skipped")
+            if not present[patch.agent] or not (effects[index] or ran_before):
+                # It has never changed the agent itself, so a removal has
+                # nothing of its own to undo there.
                 recorded["skipped"] = True
             if patch.install.get("append"):
                 recorded["appended"] = patch.install["append"]
+                recorded["added"] = {} if recorded.get("skipped") else added[index]
+            if patch.install.get("set"):
+                recorded["created"] = [] if recorded.get("skipped") else created[index]
             entry["patches"].append(recorded)
 
         # What an upgrade stopped shipping is retired like a removal would.
@@ -2175,61 +2189,6 @@ def _rerender_owned(
         _JOURNAL.reset(token)
 
 
-def _with_dropped(
-    install: dict[str, Any],
-    previous: Any,
-    target: Path | None = None,
-    warnings: list[str] | None = None,
-    still: dict[str, list[Any]] | None = None,
-) -> dict[str, Any]:
-    """*install*, plus a ``detach`` of every item the plugin's last release
-    appended (the ledger's ``appended``) that this release no longer does.
-    *still* is what the release appends to the same agent through any of its
-    patches: an item one of them adds is not dropped by another.
-
-    A dropped allowlist item whose detach would leave the allowlist at
-    *target* empty -- which allows every tool -- is kept instead (fail
-    closed), and a line saying so goes to *warnings*: the upgrade proceeds.
-    """
-    appended = previous.get("appended") if isinstance(previous, dict) else None
-    if not isinstance(appended, dict):
-        return install
-    now = install.get("append") or {}
-    dropped: dict[str, list[Any]] = {}
-    for key, items in appended.items():
-        if not isinstance(items, list):
-            continue
-        kept = {
-            _identity(key, item) for item in [*(now.get(key) or []), *(still or {}).get(key, [])]
-        }
-        kept.add(None)
-        gone = [item for item in items if _identity(key, item) not in kept]
-        if gone:
-            dropped[key] = gone
-    after = _after_edit(target, install) if target is not None else None
-    for key in [k for k in dropped if _is_allowlist(k) and after is not None]:
-        try:
-            current = _list_at(after, key, create=False)
-        except AssetError:
-            continue  # the edit itself refuses it, with its own message
-        gone_ids = {_identity(key, item) for item in dropped[key]}
-        if current and all(_identity(key, entry) in gone_ids for entry in current):
-            names = ", ".join(str(_identity(key, item)) for item in dropped.pop(key))
-            if warnings is not None:
-                warnings.append(
-                    f"this release no longer adds {names} to `{key}`, but removing it "
-                    "would leave the allowlist empty, which allows every tool, so it was "
-                    "kept. Edit the agent's allowlist by hand if it should go."
-                )
-    if not dropped:
-        return install
-    section = copy.deepcopy(install)
-    detach = section.setdefault("detach", {})
-    for key, items in dropped.items():
-        detach[key] = [*detach.get(key, []), *items]
-    return section
-
-
 def _records_by_agent(entry: Any) -> dict[str, list[dict[str, Any]]]:
     """A ledger entry's patch records, grouped by agent, in declaration order."""
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -2273,36 +2232,219 @@ def _previous_records(
     return [(patch, own[index]) for index, patch in enumerate(patches)]
 
 
-def _dropped_history(records: list[dict[str, Any]] | None) -> dict[str, Any] | None:
-    """What the plugin's records on one agent appended, from every record
-    that took effect -- the history an upgrade's dropped items come from. A
-    record that never took effect wrote nothing, so it supplies nothing to
-    detach. Used alike by plan, apply and the check."""
-    merged: dict[str, list[Any]] = {}
+def _manifest_mapping(path: Path) -> dict[str, Any]:
+    """The manifest at *path* as a mapping, or :class:`AssetError`."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (yaml.YAMLError, UnicodeDecodeError) as exc:
+        raise AssetError(f"{path.name} is not valid YAML; it was not patched.") from exc
+    if not isinstance(data, dict):
+        raise AssetError(f"{path.name} is not a YAML mapping; it was not patched.")
+    return data
+
+
+def _owned(records: list[dict[str, Any]] | None) -> dict[str, list[Any]]:
+    """The list items this plugin ADDED to one agent, from its records that
+    took effect: each record's ``added`` (a record written before that was
+    kept: what it appended). Only these are ever detached on its behalf; an
+    item the agent already had is not the plugin's to take away."""
+    owned: dict[str, list[Any]] = {}
     for recorded in records or []:
-        if recorded.get("skipped") or not isinstance(recorded.get("appended"), dict):
+        if recorded.get("skipped"):
             continue
-        for key, items in recorded["appended"].items():
-            if isinstance(items, list):
-                merged.setdefault(key, []).extend(items)
-    return {"appended": merged} if merged else None
+        source = recorded.get("added") if "added" in recorded else recorded.get("appended")
+        if not isinstance(source, dict):
+            continue
+        for key, items in source.items():
+            if not isinstance(items, list):
+                continue
+            have = {_identity(key, i) for i in owned.get(key, [])}
+            for item in items:
+                identity = _identity(key, item)
+                if identity is not None and identity not in have:
+                    have.add(identity)
+                    owned.setdefault(key, []).append(item)
+    return owned
 
 
-def _still_appended(patches: tuple[Any, ...] | list[Any], agent_id: str) -> dict[str, list[Any]]:
-    """Every item the release's patches on *agent_id* append, by list key."""
-    out: dict[str, list[Any]] = {}
+def _created_keys(document: dict[str, Any], to_set: dict[str, Any]) -> list[str]:
+    """The keys *to_set* brings into existence on *document*: for each leaf it
+    sets, the shortest dotted prefix the document does not have yet."""
+    created: list[str] = []
+    for leaf in sorted(patch_keys({"set": to_set})):
+        node: Any = document
+        parts = leaf.split(".")
+        for depth, part in enumerate(parts, start=1):
+            if not isinstance(node, dict) or part not in node:
+                prefix = ".".join(parts[:depth])
+                if prefix not in created:
+                    created.append(prefix)
+                break
+            node = node[part]
+    return created
+
+
+def _owned_created(records: list[dict[str, Any]] | None) -> set[str]:
+    """The keys this plugin's records that took effect created."""
+    out: set[str] = set()
+    for recorded in records or []:
+        if not recorded.get("skipped") and isinstance(recorded.get("created"), list):
+            out.update(str(k) for k in recorded["created"])
+    return out
+
+
+@dataclass
+class _AgentEdit:
+    """One plugin's patches on one agent, composed in declaration order."""
+
+    sections: list[dict[str, Any]]
+    #: Per patch: whether its OWN install changed the agent.
+    effects: list[bool]
+    #: Per patch: the items it appends that the plugin added (now or before).
+    added: list[dict[str, list[Any]]]
+    #: Per patch: the keys its ``set`` created (now or before).
+    created: list[list[str]]
+    after: dict[str, Any]
+    warnings: list[str]
+
+
+def _edit_agent(
+    document: dict[str, Any], patches: list[Any], records: list[dict[str, Any]] | None
+) -> _AgentEdit:
+    """Compose *patches* (one plugin's, on one agent) on *document*, then one
+    cleanup: a detach of what the plugin added before (:func:`_owned`) and
+    no longer appends. The one composition plan, the check and apply all
+    use, so they cannot disagree.
+
+    * Each patch's own effect is judged on its install alone, never on the
+      cleanup, so cleaning up a sibling's item cannot make a patch that only
+      matched the agent count as applied.
+    * The release's explicit lists come first: nothing is detached from a key
+      a current patch sets or deletes outright, nor an item a current patch
+      appends.
+    * A detach that would leave a tool allowlist empty -- every tool -- is
+      kept instead, and said (fail closed).
+
+    Raises :class:`AssetError` when an edit is refused.
+    """
+    doc = copy.deepcopy(document)
+    owned = _owned(records)
+    owned_keys = _owned_created(records)
+    created: list[list[str]] = []
+    owned_ids = {key: {_identity(key, i) for i in items} for key, items in owned.items()}
+    sections: list[dict[str, Any]] = []
+    effects: list[bool] = []
+    added: list[dict[str, list[Any]]] = []
+    still: dict[str, set[Any]] = {}
+    explicit: set[str] = set()
     for patch in patches:
-        if patch.agent == agent_id:
-            for key, items in (patch.install.get("append") or {}).items():
-                out.setdefault(key, []).extend(items)
+        before = copy.deepcopy(doc)
+        _edit(doc, patch.install)
+        effects.append(doc != before)
+        to_set = patch.install.get("set") or {}
+        leaves = patch_keys({"set": to_set})
+        mine_created = _created_keys(before, to_set)
+        mine_created += [
+            k
+            for k in sorted(owned_keys)
+            if k not in mine_created
+            and any(leaf == k or leaf.startswith(k + ".") for leaf in leaves)
+        ]
+        created.append(mine_created)
+        sections.append(patch.install)
+        mine: dict[str, list[Any]] = {}
+        for key, items in (patch.install.get("append") or {}).items():
+            try:
+                had = {_identity(key, i) for i in _list_at(before, key, create=False) or []}
+            except AssetError:
+                had = set()
+            keep = [
+                i
+                for i in items
+                if _identity(key, i) not in had or _identity(key, i) in owned_ids.get(key, set())
+            ]
+            if keep:
+                mine[key] = keep
+            still.setdefault(key, set()).update(_identity(key, i) for i in items)
+        added.append(mine)
+        explicit |= patch_keys(
+            {"set": patch.install.get("set") or {}, "delete": patch.install.get("delete") or []}
+        )
+    dropped: dict[str, list[Any]] = {}
+    for key, items in owned.items():
+        if any(_overlaps(key, k) for k in explicit):
+            continue
+        gone = [i for i in items if _identity(key, i) not in still.get(key, set())]
+        if gone:
+            dropped[key] = gone
+    warnings: list[str] = []
+    for key in [k for k in dropped if _is_allowlist(k)]:
+        try:
+            current = _list_at(doc, key, create=False)
+        except AssetError:
+            continue
+        gone_ids = {_identity(key, item) for item in dropped[key]}
+        if current and all(_identity(key, entry) in gone_ids for entry in current):
+            names = ", ".join(str(_identity(key, item)) for item in dropped.pop(key))
+            warnings.append(
+                f"this release no longer adds {names} to `{key}`, but removing it "
+                "would leave the allowlist empty, which allows every tool, so it was "
+                "kept. Edit the agent's allowlist by hand if it should go."
+            )
+    if dropped:
+        cleanup = {"detach": dropped}
+        _edit(doc, cleanup)
+        sections.append(cleanup)
+    return _AgentEdit(sections, effects, added, created, doc, warnings)
+
+
+def _patch_manifest_sections(path: Path, sections: list[dict[str, Any]]) -> None:
+    """Apply *sections* to *path* in order, in one comment-preserving write."""
+    from robothor.cli.agent import _load_manifest, _save_manifest
+
+    _touch(path)
+    document, handler = _load_manifest(path)
+    for section in sections:
+        _edit(document, section)
+    _save_manifest(path, document, handler)
+
+
+def _new_items(document: dict[str, Any], section: dict[str, Any]) -> dict[str, list[Any]]:
+    """The items *section* appends that *document*'s lists do not have yet."""
+    out: dict[str, list[Any]] = {}
+    for key, items in (section.get("append") or {}).items():
+        try:
+            had = {_identity(key, i) for i in _list_at(document, key, create=False) or []}
+        except AssetError:
+            had = set()
+        new = [i for i in items if _identity(key, i) not in had]
+        if new:
+            out[key] = new
     return out
 
 
 def _removal(recorded: dict[str, Any]) -> dict[str, Any]:
     """The section that undoes one recorded patch: its own ``remove:``, which
-    detaches what it appended unless it names its own ``detach:``."""
+    detaches what it added unless it names its own ``detach:``, and deletes
+    only keys the patch created (a record from before that was kept: as
+    declared)."""
     section = _patch_section(recorded.get("remove"), "ledger remove")
-    appended = recorded.get("appended")
+    created = recorded.get("created")
+    if isinstance(created, list):
+        # A key is deleted only where this patch created it: a delete of a
+        # key that was there before (the operator's) narrows to the keys the
+        # patch created under it, and to nothing when it created none.
+        keys = [str(c) for c in created]
+        narrowed: list[str] = []
+        for key in section.get("delete") or []:
+            if any(key == c or key.startswith(c + ".") for c in keys):
+                candidates = [key]
+            else:
+                candidates = [c for c in keys if c.startswith(key + ".")]
+            narrowed.extend(c for c in candidates if c not in narrowed)
+        section["delete"] = narrowed
+    # What it added; a record from before that was kept: what it appended.
+    appended = recorded.get("added") if "added" in recorded else recorded.get("appended")
     if not section.get("detach") and appended:
         section["detach"] = _list_section(appended, "ledger appended")
     return section
@@ -2594,26 +2736,26 @@ def missing_patches(
             raise AssetError(f"{name}: its {MANIFEST_NAME} is installed but could not be read.")
         declared = declaration_from_distribution(dist)
         before = _records_by_agent(ledger.get(name))
-        for patch, _ in _previous_records(declared.patches, before):
+        for agent_id in dict.fromkeys(p.agent for p in declared.patches):
             try:
                 target = workspace_path(
                     root,
-                    f"docs/agents/{patch.agent}.yaml",
+                    f"docs/agents/{agent_id}.yaml",
                     allowed_prefix="docs/agents",
                     label="patched manifest",
                 )
                 if not target.is_file():
                     continue
-                section = _with_dropped(
-                    patch.install,
-                    _dropped_history(before.get(patch.agent)),
-                    target,
-                    still=_still_appended(declared.patches, patch.agent),
+                data = _manifest_mapping(target)
+                edit = _edit_agent(
+                    data,
+                    [p for p in declared.patches if p.agent == agent_id],
+                    before.get(agent_id),
                 )
-                if _patch_would_change(target, section):
-                    missing.append(MissingPatch(name, patch.agent))
+                if edit.after != data:
+                    missing.append(MissingPatch(name, agent_id))
             except (TemplateSecurityError, AssetError):
-                missing.append(MissingPatch(name, patch.agent))
+                missing.append(MissingPatch(name, agent_id))
     missing.extend(_out_of_order(root, instance, ledger, found, eligible))
     return list(dict.fromkeys(missing))
 
