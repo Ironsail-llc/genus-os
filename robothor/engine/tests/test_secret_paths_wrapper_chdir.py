@@ -53,6 +53,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (ws / "sub").mkdir(parents=True)
     (ws / "sub" / "only.key").write_text(FAKE + "\n")
     (ws / "sub" / "link.txt").symlink_to(home / ".aws" / "credentials")
+    (ws / "sub" / "sublink.txt").symlink_to(home / ".aws" / "credentials")
     (ws / "notes.txt").write_text("notes\n")
     (ws / "server.key").write_text(FAKE + "\n")
     (ws / "link.txt").symlink_to(home / ".aws" / "credentials")
@@ -236,6 +237,64 @@ def test_an_env_option_value_with_a_harmless_command_is_allowed(
     project: Path, command: str
 ) -> None:
     assert not _refused(project, command), command
+
+
+# ── env spelled with quotes or a backslash is still env ──────────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat e''nv -C emptydir server.key",
+        "cat e\\nv -C emptydir server.key",
+        'cat "e"nv -C emptydir server.key',
+        "cat 'en'v --chdir=emptydir server.key",
+        'cat en""v -Cemptydir link.txt',
+        "e''nv -u -Cemptydir cat server.key",
+        "e\\nv -u -Cemptydir cat server.key",
+        '"e"nv -iCsub cat only.key',
+        "e''nv -iCsub cat sublink.txt",
+        "e\\nv -C emptydir -C . cat server.key",
+        "e\\nv -u FOO -C sub cat only.key",
+    ],
+)
+def test_a_quoted_or_escaped_env_is_judged_like_env(project: Path, command: str) -> None:
+    assert _refused(project, command), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -S 'cat server.key'",
+        "env -S'cat server.key'",
+        "env --split-string='cat server.key'",
+        "env --sp 'cat server.key'",
+        "e''nv -S 'cat server.key'",
+        "e\\nv -S 'cat server.key'",
+        "\"e\"nv --split-string='cat server.key'",
+        "'env' -S 'cat server.key'",
+        "env '-S' 'cat server.key'",
+        "en\"\"v -vS'cat server.key'",
+    ],
+)
+def test_env_split_string_is_refused_for_what_it_is(project: Path, command: str) -> None:
+    reason = exec_reads_secret(command, cwd=str(project))
+    assert reason is not None, command
+    assert "--split-string" in reason, reason
+
+
+# ── an env option after another option's value is still read ────────────────
+
+
+@pytest.mark.parametrize(
+    "command", ["env -u FOO -P /bin cat server.key", "env -u FOO -a x cat server.key"]
+)
+def test_an_option_after_a_value_is_still_an_env_option(project: Path, command: str) -> None:
+    assert _refused(project, command), command
+
+
+def test_an_option_after_a_value_with_a_harmless_command_is_allowed(project: Path) -> None:
+    assert not _refused(project, "env -u FOO -a x ls")
 
 
 # ── the rewritten reading never raises where the written one does not ────────
