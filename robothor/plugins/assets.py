@@ -558,6 +558,8 @@ def parse(manifest_text: str | None, base: Path) -> PluginAssets:
             body = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except yaml.YAMLError as exc:
             raise AssetError(f"{entry.get('file')} is not valid YAML.") from exc
+        except (OSError, UnicodeDecodeError) as exc:
+            raise AssetError(f"{entry.get('file')} could not be read.") from exc
         if not isinstance(body, dict) or set(body) - {"install", "remove"}:
             raise AssetError(
                 f"{entry.get('file')} must be a mapping with `install:` and `remove:` sections."
@@ -2432,16 +2434,49 @@ def missing_patches(
         declared = declaration_from_distribution(dist)
         missing.extend(
             MissingPatch(name, agent_id)
-            for agent_id in _would_patch(root, declared.patches, ledger.get(name))
+            for agent_id in _would_patch(
+                root, declared.patches, ledger.get(name), _shipped_by_others(instance, name, found)
+            )
         )
     missing.extend(_out_of_order(root, instance, ledger, found, eligible))
     return list(dict.fromkeys(missing))
 
 
-def _would_patch(root: Path, patches: tuple[Any, ...], previous: Any) -> list[str]:
+def _shipped_by_others(instance: Path, dist: str, found: dict[str, Any]) -> set[str]:
+    """Agents another installed plugin ships (their owner re-renders them)."""
+    installed = {canonical(n) for n in found}
+    try:
+        from robothor.templates.instance import InstanceConfig
+
+        agents = InstanceConfig.load(instance).installed_agents
+    except (ValueError, OSError, yaml.YAMLError):
+        return set()
+    return {
+        agent_id
+        for agent_id in agents
+        if (owner := _owner_of(instance, agent_id)) and owner != dist and owner in installed
+    }
+
+
+def _unordered(value: Any) -> Any:
+    """*value* with every list's order dropped, for comparing contents."""
+    if isinstance(value, dict):
+        return {k: _unordered(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return sorted((_unordered(v) for v in value), key=repr)
+    return value
+
+
+def _would_patch(
+    root: Path, patches: tuple[Any, ...], previous: Any, shipped: set[str] | None = None
+) -> list[str]:
     """The agents apply's patch steps would change (or refuse), found by
     running exactly those steps -- the same sections, in the same order --
-    on scratch copies of the agents."""
+    on scratch copies of the agents.
+
+    On an agent another plugin ships (*shipped*), the owner's re-render
+    after those steps decides list order (and :func:`_out_of_order` checks
+    it), so there the lists are compared by their contents."""
     found = previous.get("patches") if isinstance(previous, dict) else None
     before = {p.get("agent"): p for p in found or [] if isinstance(p, dict)}
     copies: dict[str, Path] = {}
@@ -2472,9 +2507,11 @@ def _would_patch(root: Path, patches: tuple[Any, ...], previous: Any) -> list[st
             if agent_id in failed:
                 continue
             original = root / "docs" / "agents" / f"{agent_id}.yaml"
-            if yaml.safe_load(copied.read_text(encoding="utf-8")) != yaml.safe_load(
-                original.read_text(encoding="utf-8")
-            ):
+            after = yaml.safe_load(copied.read_text(encoding="utf-8"))
+            before = yaml.safe_load(original.read_text(encoding="utf-8"))
+            if agent_id in (shipped or set()):
+                after, before = _unordered(after), _unordered(before)
+            if after != before:
                 changed.append(agent_id)
     return changed + failed
 
