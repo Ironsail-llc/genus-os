@@ -1431,8 +1431,14 @@ workspace, or where an earlier `cd`/`pushd` (or `-C` on `git`, `make` or `tar`)
 to a literal path moves it, behind a group, keyword or wrapper too
 (`{ cd ~; …; }`, `if cd ~; then`, `builtin cd ~`); a relative glob or brace
 word expands there too. An unquoted `cd`, `pushd` or `popd` anywhere else in a
-command (`xargs cd`), an `eval`, or `env --chdir`/`env -C` makes the directory
-unknown for the rest of the command.
+command (`xargs cd`) or an `eval` makes the directory unknown for the rest of
+the command. A single `env -C DIR` (or `-CDIR`, `--chdir DIR`, `--chdir=DIR`)
+moves only the command it wraps into `DIR`. `env -S`/`--split-string` in any
+spelling is refused, and so is an `env -C` in any other spelling: inside an
+option cluster (`-iC`), an abbreviated `--ch`, more than one, or one after
+`-u NAME`. A wrapper spelled with a path (`/usr/bin/env`, `./sudo`,
+`/usr/bin/timeout 5`) is also judged as if it were spelled bare, so the command
+it wraps is checked.
 After a `cd` to a directory the text does not spell, a printing command's
 relative glob that could match a secret's name (`*.key`, `id_*`, `*`) is
 refused; one that could not (`*.txt`) runs. The printing gate lets a bare `*.key`-shaped word
