@@ -601,7 +601,7 @@ def test_a_ledger_from_an_earlier_release_keeps_owner_items_in_place(fleet, caps
     assert fleet.tools() == ["list_tasks", "create_note", "card_lookup", "ledger_read"]
 
 
-# --- a narrow owner reconcile, and a check that sees a dropped patch -------
+# --- patch files matched by name, a narrow owner reconcile, pending removals -
 
 
 def _file_patcher(version: str, files: dict[str, str]) -> dict:
@@ -615,10 +615,27 @@ def _file_patcher(version: str, files: dict[str, str]) -> dict:
     return spec
 
 
+_OPT_IN = "install:\n  append:\n    tools_opt_in:\n      - card_lookup\n"
+_ESCALATION = (
+    "install:\n  set:\n    escalation:\n      channel: ops\nremove:\n  delete:\n    - escalation\n"
+)
+
+
 def _operator_agent(fleet) -> None:
     (fleet.ws / AGENT_YAML).write_text(
         _AGENT_MANIFEST.format(version="1.0.0", description="Hand made")
     )
+
+
+def test_dropping_the_first_of_two_patch_files_keeps_the_second_in_effect(fleet) -> None:
+    _operator_agent(fleet)
+    fleet.put(_file_patcher("1.0.0", {"a.yaml": _OPT_IN, "b.yaml": _ESCALATION}))
+    fleet.sync_one("alpha-patcher")
+    fleet.put(_file_patcher("2.0.0", {"b.yaml": _ESCALATION}))
+    fleet.sync_one("alpha-patcher")
+    data = yaml.safe_load((fleet.ws / AGENT_YAML).read_text())
+    assert data.get("escalation") == {"channel": "ops"}
+    assert "card_lookup" not in (data.get("tools_opt_in") or [])
 
 
 def test_installing_a_patcher_never_retires_an_owner_whose_manifest_is_unreadable(
@@ -650,6 +667,401 @@ def test_sync_check_reports_a_patch_an_upgrade_will_retire(fleet, capsys) -> Non
     fleet.sync_one("alpha-patcher")
     assert fleet.tools() == [*BASE, "card_lookup"]
     assert fleet.check() == 0
+
+
+# --- retiring a dropped patch never takes what a surviving patch claims -----
+#
+# One plugin ships two patch files on an operator-owned agent; its next
+# release drops R and keeps S. R's `remove:` (or the detach of what it
+# appended) must not delete, overwrite or narrow anything S still claims,
+# and must never leave the agent with a broader tool set. Each case names
+# R's removal op x S's claim, and whether the key is the same, a parent or
+# child, or a sibling.
+
+_TABLE_AGENT = f"""\
+id: {AGENT}
+name: Desk Monitor
+description: Hand made
+version: "1.0.0"
+department: custom
+instruction_file: brain/agents/{AGENT}.md
+tools_allowed:
+  - list_tasks
+  - create_note
+delivery:
+  mode: none
+  channel: main
+heartbeat:
+  heartbeat_tools_allowed:
+    - list_tasks
+"""
+
+
+def _y(text: str) -> str:
+    return text.strip("\n") + "\n"
+
+
+_RETIREMENT_TABLE = [
+    # (id, R body, S body, check(data))
+    (
+        "delete-top-vs-append-item",  # Orion 4761635012: the file replacement
+        _y("""
+install:
+  set:
+    tools_allowed: [list_tasks, create_note]
+remove:
+  delete: [tools_allowed]
+"""),
+        _y("""
+install:
+  append:
+    tools_allowed: [card_lookup]
+"""),
+        lambda d: d.get("tools_allowed") == ["list_tasks", "create_note", "card_lookup"],
+    ),
+    (
+        "delete-top-vs-set-child",
+        _y("""
+install:
+  set:
+    delivery: {channel: ops}
+remove:
+  delete: [delivery]
+"""),
+        _y("""
+install:
+  set:
+    delivery: {mode: announce}
+"""),
+        lambda d: (d.get("delivery") or {}).get("mode") == "announce",
+    ),
+    (
+        "delete-child-vs-set-same-child",
+        _y("""
+install:
+  set:
+    delivery: {mode: announce}
+remove:
+  delete: [delivery.mode]
+"""),
+        _y("""
+install:
+  set:
+    delivery: {mode: announce}
+"""),
+        lambda d: (d.get("delivery") or {}).get("mode") == "announce",
+    ),
+    (
+        "delete-child-vs-set-sibling",  # independent: R's delete still runs
+        _y("""
+install:
+  set:
+    delivery: {channel: ops}
+remove:
+  delete: [delivery.channel]
+"""),
+        _y("""
+install:
+  set:
+    delivery: {mode: announce}
+"""),
+        lambda d: d.get("delivery") == {"mode": "announce"},
+    ),
+    (
+        "set-sibling-vs-set-sibling",  # Orion 4761635026
+        _y("""
+install:
+  set:
+    delivery: {channel: ops}
+remove:
+  set:
+    delivery: {channel: main}
+"""),
+        _y("""
+install:
+  set:
+    delivery: {mode: announce}
+"""),
+        lambda d: d.get("delivery") == {"mode": "announce", "channel": "main"},
+    ),
+    (
+        "set-parent-vs-set-child",
+        _y("""
+install:
+  set:
+    delivery: {mode: announce, channel: ops}
+remove:
+  set:
+    delivery: {mode: none, channel: main}
+"""),
+        _y("""
+install:
+  set:
+    delivery: {mode: announce}
+"""),
+        lambda d: d.get("delivery") == {"mode": "announce", "channel": "main"},
+    ),
+    (
+        "set-list-vs-append-item",
+        _y("""
+install:
+  set:
+    tools_allowed: [list_tasks, create_note, log_contact]
+remove:
+  set:
+    tools_allowed: [list_tasks, create_note]
+"""),
+        _y("""
+install:
+  append:
+    tools_allowed: [card_lookup]
+"""),
+        lambda d: "card_lookup" in (d.get("tools_allowed") or []),
+    ),
+    (
+        "detach-item-vs-append-same-item",
+        _y("""
+install:
+  append:
+    tools_allowed: [card_lookup]
+"""),
+        _y("""
+install:
+  append:
+    tools_allowed: [card_lookup]
+"""),
+        lambda d: "card_lookup" in (d.get("tools_allowed") or []),
+    ),
+    (
+        "detach-item-vs-set-whole-list",
+        _y("""
+install:
+  append:
+    tools_allowed: [card_lookup]
+"""),
+        _y("""
+install:
+  set:
+    tools_allowed: [list_tasks, create_note, card_lookup]
+"""),
+        lambda d: d.get("tools_allowed") == ["list_tasks", "create_note", "card_lookup"],
+    ),
+    (
+        "append-item-vs-detach-same-item",  # R's removal would re-add what S takes out
+        _y("""
+install:
+  detach:
+    tools_allowed: [create_note]
+remove:
+  append:
+    tools_allowed: [create_note]
+"""),
+        _y("""
+install:
+  detach:
+    tools_allowed: [create_note]
+"""),
+        lambda d: d.get("tools_allowed") == ["list_tasks"],
+    ),
+    (
+        "set-top-vs-delete-same-key",  # R's removal would restore what S deletes
+        _y("""
+install:
+  delete: [delivery]
+remove:
+  set:
+    delivery: {mode: none, channel: main}
+"""),
+        _y("""
+install:
+  delete: [delivery]
+"""),
+        lambda d: "delivery" not in d,
+    ),
+]
+
+
+_HB = "heartbeat_tools_allowed"
+_RETIREMENT_TABLE += [
+    (
+        "delete-child-vs-set-parent-scalar",
+        _y("""
+install:
+  set:
+    delivery: {channel: ops}
+remove:
+  delete: [delivery.channel]
+"""),
+        _y("""
+install:
+  set:
+    delivery: none
+"""),
+        lambda d: d.get("delivery") == "none",
+    ),
+    (
+        "delete-list-vs-set-whole-list",
+        _y("""
+install:
+  set:
+    tools_allowed: [list_tasks, create_note, log_contact]
+remove:
+  delete: [tools_allowed]
+"""),
+        _y("""
+install:
+  set:
+    tools_allowed: [list_tasks, card_lookup]
+"""),
+        lambda d: d.get("tools_allowed") == ["list_tasks", "card_lookup"],
+    ),
+    (
+        "explicit-detach-vs-append-same-item",
+        _y("""
+install:
+  append:
+    tools_allowed: [card_lookup]
+remove:
+  detach:
+    tools_allowed: [card_lookup]
+"""),
+        _y("""
+install:
+  append:
+    tools_allowed: [card_lookup]
+"""),
+        lambda d: "card_lookup" in d.get("tools_allowed"),
+    ),
+    (
+        "append-item-vs-set-whole-list",  # R's removal would widen S's list
+        _y("""
+install:
+  detach:
+    tools_allowed: [create_note]
+remove:
+  append:
+    tools_allowed: [create_note, log_contact]
+"""),
+        _y("""
+install:
+  set:
+    tools_allowed: [list_tasks]
+"""),
+        lambda d: d.get("tools_allowed") == ["list_tasks"],
+    ),
+    (
+        "set-scalar-over-mapping-vs-set-child",
+        _y("""
+install:
+  set:
+    delivery: {mode: announce}
+remove:
+  set:
+    delivery: none
+"""),
+        _y("""
+install:
+  set:
+    delivery: {mode: announce}
+"""),
+        lambda d: (d.get("delivery") or {}).get("mode") == "announce",
+    ),
+    (
+        "set-nested-list-vs-append-nested-item",
+        _y(f"""
+install:
+  set:
+    heartbeat: {{{_HB}: [list_tasks, log_contact]}}
+remove:
+  set:
+    heartbeat: {{{_HB}: [list_tasks]}}
+"""),
+        _y(f"""
+install:
+  append:
+    heartbeat.{_HB}: [card_lookup]
+"""),
+        lambda d: d["heartbeat"][_HB] == ["list_tasks", "card_lookup"],
+    ),
+    (
+        "delete-nested-list-vs-append-nested-item",
+        _y(f"""
+install:
+  append:
+    heartbeat.{_HB}: [log_contact]
+remove:
+  delete: [heartbeat.{_HB}]
+"""),
+        _y(f"""
+install:
+  append:
+    heartbeat.{_HB}: [card_lookup]
+"""),
+        lambda d: "card_lookup" in (d.get("heartbeat") or {}).get(_HB, []),
+    ),
+    (
+        "delete-parent-vs-append-nested-item",
+        _y("""
+install:
+  set:
+    heartbeat: {interval: 30}
+remove:
+  delete: [heartbeat]
+"""),
+        _y(f"""
+install:
+  append:
+    heartbeat.{_HB}: [card_lookup]
+"""),
+        lambda d: d["heartbeat"] == {_HB: ["list_tasks", "card_lookup"]},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("r_body", "s_body", "check"),
+    [case[1:] for case in _RETIREMENT_TABLE],
+    ids=[case[0] for case in _RETIREMENT_TABLE],
+)
+def test_retiring_a_dropped_patch_leaves_what_a_surviving_patch_claims(
+    fleet, r_body, s_body, check
+) -> None:
+    (fleet.ws / AGENT_YAML).write_text(_TABLE_AGENT)
+    fleet.put(_file_patcher("1.0.0", {"r.yaml": r_body, "s.yaml": s_body}))
+    fleet.sync_one("alpha-patcher")
+    fleet.put(_file_patcher("2.0.0", {"s.yaml": s_body}))
+    fleet.sync_one("alpha-patcher")
+    data = yaml.safe_load((fleet.ws / AGENT_YAML).read_text())
+    assert data.get("tools_allowed"), "the agent must never lose its allowlist"
+    assert check(data), {k: data.get(k) for k in ("tools_allowed", "delivery")}
+    assert fleet.check() == 0
+
+
+def test_a_ledger_without_file_names_pairs_each_patch_with_its_own_record(fleet) -> None:
+    """An older ledger has no ``file``; the surviving patch takes the record
+    whose recorded ``install`` is its own, so the dropped one is retired."""
+    _operator_agent(fleet)
+    a = _y("""
+install:
+  set:
+    escalation: {channel: ops}
+remove:
+  delete: [escalation]
+""")
+    b = "install:\n  append:\n    tools_allowed:\n      - card_lookup\n"
+    fleet.put(_file_patcher("1.0.0", {"a.yaml": a, "b.yaml": b}))
+    fleet.sync_one("alpha-patcher")
+    ledger = fleet.ws / ".robothor" / "plugin-assets.yaml"
+    document = yaml.safe_load(ledger.read_text())
+    for entry in (document.get("plugins") or document).values():
+        for recorded in (entry.get("patches") if isinstance(entry, dict) else None) or []:
+            recorded.pop("file", None)
+    ledger.write_text(yaml.safe_dump(document))
+    fleet.put(_file_patcher("2.0.0", {"b.yaml": b}))
+    fleet.sync_one("alpha-patcher")
+    data = yaml.safe_load((fleet.ws / AGENT_YAML).read_text())
+    assert "escalation" not in data
+    assert data["tools_allowed"] == [*BASE, "card_lookup"]
 
 
 def test_a_sync_that_re_renders_the_owner_later_does_not_warn_it_is_unsynced(fleet, capsys) -> None:
