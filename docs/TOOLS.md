@@ -2271,6 +2271,33 @@ the workspace and listed in its history.
 - **Revisions.** Publishing a period that already has an edition publishes the
   next revision of it; earlier revisions stay.
 
+### Storing a memory: `store_memory`
+
+`store_memory` takes `content` (and optionally `content_type`) and stores it
+through the same write path as every other memory
+([Memory System — Write path](memory-system.md#write-path)): one extraction
+turns the content into facts, each naming the people, organisations, projects
+and other entities it mentions and the relations it states; each fact then goes
+through conflict handling. So a call that repeats a known fact reinforces it
+rather than adding a copy, an update supersedes the older fact, and a call that
+contradicts an operator-confirmed fact is kept on record but leaves the
+operator's fact the active one. What the tool stores is agent-generated, and
+content you pass as an email, web page or document (`content_type` `email`,
+`web`, `document`, ...) is stored as external; both rank below what a user or
+the CRM said. Facts are shared within the tenant, as before.
+
+The result has `id` (the first fact now in memory, a new one or one it
+reinforced) and `facts_stored` (new facts), plus, when they apply,
+`facts_skipped`, `facts_kept_confirmed` (facts the operator's word overruled),
+`already_known_ids`, `relations_stored`, `graph_errors` and
+`conflict_checks_timed_out`. If extraction fails, or finds nothing, the content
+is stored as written and the result says `extraction_failed` with the reason. If
+the store itself fails (the embedding service or database is down) the result
+has an `error` naming the reason and nothing was kept; a partial failure is
+`facts_failed` with a `warning`. Conflict classification is one
+short model call made only when a similar fact already exists; past the call's
+time budget the fact is stored as new rather than lost.
+
 ### Everything else
 
 The full registry is large and changes with the release; `tool_search` over the
@@ -2294,6 +2321,63 @@ agent's own allow-set is the authoritative answer. The families:
 | Vision | `view_image`, `analyze_image` (image files — see above); `look`, `who_is_here` (a real camera) |
 | Desktop | `desktop_*` (a real screen) |
 | n8n automations | `n8n_list_workflows`, `n8n_recent_failures` (the n8n monitor's snapshot — see above) |
+
+### Whose memory: every entry point acts as the caller's tenant
+
+Memory is read and written as the tenant of whoever is asking, on every way in:
+
+| Entry point | Where the tenant comes from |
+|---|---|
+| Engine memory tools | The run's tenant |
+| `deep_reason` (its `search_memory`, `get_entity` and `memory_block_read`, and memory, block and entity `context_sources`) | The run's tenant |
+| The `robothor-memory` MCP server (`genus mcp`) | The tenant the server process runs as: `ROBOTHOR_TENANT_ID`, then `ROBOTHOR_DEFAULT_TENANT`. A `tenant_id` argument can repeat that tenant but not change it |
+| The orchestrator's `/ingest`, `/stats`, `/query` and `/v1/chat/completions` | Only a verified bearer token's tenant. The dashboard forwards its session token, and services send a minted service token. An invalid token gets a 401, and an `X-Tenant-Id` that disagrees with the token gets a 403 |
+| The vision service's camera events | Sent to `/ingest` with a service token for the tenant its process runs as. A process with no signing key provisioned, or bound to no tenant, sends no token |
+
+A call that names no tenant gets the default tenant only on a deployment with
+at most one active tenant, so a single-tenant install behaves exactly as it did
+before. On a deployment with more than one, the call is refused and nothing is
+read or written: `deep_reason` and the MCP tools return an `error` that names the
+entry point, and the orchestrator answers 400.
+
+`deep_reason`'s inner model writes Python that runs inside the engine process.
+That code reaches memory through `search_memory`, `get_entity` and
+`memory_block_read`. It cannot import the platform's own modules (`robothor`,
+`crm`), the database and Redis drivers, or `importlib`, `sys` and `builtins`, so
+an `import` of any of them in a REPL cell raises `ImportError`. The whole session
+also runs bound to the run's tenant, so a database connection taken anywhere in
+it is bound to that tenant for row-level security. This is not a sandbox. Code
+running in the same process can still find a way round the import guard, and the
+connection binding only holds where row-level security is on and the engine
+connects as its non-superuser role ([Tenant RLS](runbooks/TENANT_RLS.md)). Don't grant
+`deep_reason` to an agent whose prompts an untrusted party controls on a
+multi-tenant deployment.
+
+On the orchestrator, `X-Tenant-Id` on its own never chooses a tenant. A request
+with no token may send it only to name the tenant the rule above already gives
+it. A request that names any other tenant this way gets a 401, because acting as
+a named tenant takes a token.
+
+The orchestrator applies the bridge's checks to a token:
+
+- Reading (`/stats`, `/query`, `/v1/chat/completions`) needs `bridge:read`, and
+  `/ingest` needs `bridge:write`. A token without the scope gets a 403, so a
+  viewer can query memory but cannot write to it.
+- A token whose session no longer stands is refused. That covers an account
+  that has been moved or disabled (401), and an acting token once tenant
+  switching is turned off (403).
+- Each request's database connections are bound to the token's tenant, so
+  row-level security lets it see and write only that tenant's rows.
+
+An OpenAI-compatible client (Open WebUI, LiteLLM, the `openai` SDK) always sends
+its API key as a bearer. A key that is not a JWT, such as a placeholder, counts
+as no token. On a single-tenant install such a client works as it did before. On
+a deployment with more than one tenant, give the client a token for its tenant
+as its API key.
+
+Some callers send no token, so on a deployment with more than one tenant the
+orchestrator now refuses them. `scripts/thermal-shed.sh` is one of them: its
+best-effort thermal events no longer reach memory on such a deployment.
 
 ### Workspace periods: `room_request_period`
 

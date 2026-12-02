@@ -82,6 +82,7 @@ from robothor.engine.models import (
 )
 from robothor.engine.output_validation import validated_completion
 from robothor.engine.plan_integrity import nudge_for_plan_research
+from robothor.engine.private_recall import private_reader_for_run
 from robothor.engine.prompts import with_surface_note
 from robothor.engine.request_runtime import observe_request
 from robothor.engine.run_attribution import attribute_run
@@ -781,19 +782,18 @@ class AgentRunner(
         elif warmup_kind == "interactive":
             from robothor.engine.warmup import (
                 build_interactive_preamble,
+                sender_name_for,
                 set_warmup_kind,
             )
 
             _extra_blocks = agent_config.warmup_memory_blocks or []
             _tenant = resolved_tenant
 
-            # Extract sender name from trigger_detail (format: "chat:123|sender:Name")
-            # Falls back to operator_name from config for the primary chat.
-            _sender = ""
-            if trigger_detail and "|sender:" in trigger_detail:
-                _sender = trigger_detail.split("|sender:", 1)[1]
-            elif self.config.operator_name:
-                _sender = self.config.operator_name
+            _sender = sender_name_for(trigger_detail, self.config.operator_name)
+
+            _private_reader = private_reader_for_run(  # the only private reader
+                trigger_type, trigger_detail, effective_user_id, effective_identity
+            )
 
             def _build_interactive_warmup() -> tuple[str, dict[str, float]]:
                 # Filled per section with its elapsed seconds.
@@ -811,6 +811,7 @@ class AgentRunner(
                         agent_config=agent_config,
                         section_timings=_timings,
                         accessible_tenant_ids=_accessible_tenants,
+                        private_reader=_private_reader,
                     )
                 return text, _timings
 

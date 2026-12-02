@@ -1,0 +1,2051 @@
+# Labelled conversations for the conversation fact extraction measurement
+# (`robothor memory-eval --extraction`; see EXTRACTION.md beside this file).
+#
+# Each conversation is one extraction window, read as conversation ingest reads
+# it: the owner's turns (role user), the assistant's, and guests' turns (role
+# user, owner: false, speaker: <name>). A turn's time is `at` plus its number in
+# minutes unless it carries its own `at`, so a relative date is counted from a
+# fixed day and the result never depends on when the run happens.
+#
+# Each label:
+#   fact        the expected fact, written as the extraction is asked to write it
+#   keys        terms of which an extracted sentence must name at least one to be
+#               considered (any other sentence is settled as no match by rule)
+#   speaker     who said it: user (the owner), assistant, or a guest's name; a
+#               list when more than one is right (a paste the assistant restated)
+#   trust       the origin it must be stored with: user_stated, agent_generated
+#               or external; a list when more than one is right
+#   turns       the turn numbers it may cite
+#   date        the event day (YYYY-MM-DD), null for none, or a list of
+#               acceptable values. A month with no day accepts null or the 1st.
+#   details     values the fact must keep (a list's items, a changed-from value),
+#               each a list of acceptable spellings
+#   paraphrase  the same fact in other words: the judge must match it
+#   decoy       a close but different fact: the judge must not match it
+#   required    false for a true fact the extraction may leave out (neither
+#               missed nor a false positive); default true
+#
+# Generic people and places only: this file is public.
+version: 1
+conversations:
+  # ── first-person preferences ───────────────────────────────────────────
+  - id: pref-01
+    category: preference
+    at: "2026-03-04T08:10:00+00:00"
+    turns:
+      - {role: user, text: "Morning! Quick one: I really prefer dark roast coffee, light roasts taste sour to me."}
+      - {role: assistant, text: "Got it. Dark roasts like a French or Italian roast should suit you."}
+    facts:
+      - fact: "The user prefers dark roast coffee."
+        keys: ["dark roast", "dark roasts", "dark-roast"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user likes dark roast coffee best."
+        decoy: "The user prefers light roast coffee."
+      - fact: "The user finds light roast coffee sour."
+        keys: ["light roast", "light roasts", "sour"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "Light roasts taste sour to the user."
+        decoy: "The user finds light roast coffee sweet."
+
+  - id: pref-02
+    category: preference
+    at: "2026-03-05T19:00:00+00:00"
+    turns:
+      - {role: user, text: "Can you suggest dinner ideas? I'm vegetarian and I can't stand mushrooms."}
+      - {role: assistant, text: "Sure: a chickpea curry, a halloumi traybake, or a black bean chilli."}
+    facts:
+      - fact: "The user is vegetarian."
+        keys: ["vegetarian"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user follows a vegetarian diet."
+        decoy: "The user is vegan."
+      - fact: "The user dislikes mushrooms."
+        keys: ["mushroom", "mushrooms"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user cannot stand mushrooms."
+        decoy: "The user loves mushrooms."
+      - fact: "The assistant suggested chickpea curry, halloumi traybake and black bean chilli for dinner."
+        keys: ["chickpea", "halloumi", "black bean", "chilli"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        required: false
+        details: [["chickpea"], ["halloumi"], ["black bean"]]
+        paraphrase: "For dinner the assistant proposed a chickpea curry, a halloumi traybake or a black bean chilli."
+        decoy: "The user cooked a chickpea curry for dinner."
+
+  - id: pref-03
+    category: preference
+    at: "2026-03-09T12:30:00+00:00"
+    turns:
+      - {role: user, text: "When you write to me, keep it short. I hate long emails and I'd rather get bullet points."}
+      - {role: assistant, text: "Understood, I'll keep replies brief and use bullet points."}
+    facts:
+      - fact: "The user prefers short messages with bullet points."
+        keys: ["bullet", "bullets", "short", "brief"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user wants brief replies written as bullet points."
+        decoy: "The user prefers long, detailed emails."
+
+  - id: pref-04
+    category: preference
+    at: "2026-03-12T21:15:00+00:00"
+    turns:
+      - {role: user, text: "Any podcast recommendations? I mostly listen to history podcasts, true crime freaks me out."}
+      - {role: assistant, text: "You might enjoy a long-form history series on the Roman Republic."}
+    facts:
+      - fact: "The user mostly listens to history podcasts."
+        keys: ["history"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "History podcasts are what the user mainly listens to."
+        decoy: "The user mostly listens to true crime podcasts."
+      - fact: "The user dislikes true crime podcasts."
+        keys: ["true crime"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "True crime podcasts scare the user."
+        decoy: "The user enjoys true crime podcasts."
+
+  - id: pref-05
+    category: preference
+    at: "2026-03-15T07:45:00+00:00"
+    turns:
+      - {role: assistant, text: "Would you like me to schedule your workouts in the morning or the evening?"}
+      - {role: user, text: "Mornings, definitely. I'm useless after 6pm."}
+    facts:
+      - fact: "The user prefers to work out in the morning."
+        keys: ["morning", "mornings"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        paraphrase: "The user likes workouts scheduled in the mornings."
+        decoy: "The user prefers to work out in the evening."
+
+  # ── purchases ──────────────────────────────────────────────────────────
+  - id: buy-01
+    category: purchase
+    at: "2026-04-02T10:00:00+00:00"
+    turns:
+      - {role: user, text: "I finally bought a standing desk for my home office. Any tips for getting used to it?"}
+      - {role: assistant, text: "Start with 20 to 30 minutes of standing per hour and increase gradually."}
+    facts:
+      - fact: "The user bought a standing desk for their home office."
+        keys: ["standing desk", "desk"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user has purchased a standing desk for the home office."
+        decoy: "The user returned a standing desk."
+      - fact: "The assistant advised standing 20 to 30 minutes per hour and increasing gradually."
+        keys: ["20", "30 minutes", "gradually"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        required: false
+        paraphrase: "The assistant suggested starting with 20-30 minutes of standing each hour."
+        decoy: "The assistant advised standing all day from the start."
+
+  - id: buy-02
+    category: purchase
+    at: "2026-04-06T16:20:00+00:00"
+    turns:
+      - {role: user, text: "We got a second-hand piano for the kids, an old upright. It cost us 400 euros."}
+      - {role: assistant, text: "Nice! An upright is a good start. Have it tuned after it settles for a few weeks."}
+    facts:
+      - fact: "The user bought a second-hand upright piano for 400 euros."
+        keys: ["piano", "upright"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        details: [["400"]]
+        paraphrase: "The user's family purchased a used upright piano costing 400 euros."
+        decoy: "The user sold an upright piano for 400 euros."
+      - fact: "The assistant advised having the piano tuned after a few weeks."
+        keys: ["tuned", "tune", "tuning"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        required: false
+        paraphrase: "The assistant recommended tuning the piano once it has settled for a few weeks."
+        decoy: "The user had the piano tuned."
+
+  - id: buy-03
+    category: purchase
+    at: "2026-04-11T11:05:00+00:00"
+    turns:
+      - {role: user, text: "Ordered noise-cancelling headphones online, they arrive Friday. Hoping they help in the open-plan office."}
+      - {role: assistant, text: "They should help a lot with background chatter."}
+    facts:
+      - fact: "The user ordered noise-cancelling headphones."
+        keys: ["headphones", "noise-cancelling", "noise cancelling"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user has placed an order for noise-cancelling headphones."
+        decoy: "The user cancelled an order for headphones."
+      - fact: "The user works in an open-plan office."
+        keys: ["open-plan", "open plan"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "The user's office is open plan."
+        decoy: "The user works from a private office."
+
+  - id: buy-04
+    category: purchase
+    at: "2026-04-14T09:40:00+00:00"
+    turns:
+      - {role: user, text: "Should I get the 256 GB or 512 GB laptop?"}
+      - {role: assistant, text: "If you edit video, take the 512 GB; otherwise 256 GB is plenty."}
+      - {role: user, text: "I don't edit video. Done, I just bought the 256 GB one."}
+    facts:
+      # "Done, I just bought the 256 GB one", said that day, dates the
+      # purchase to the turn's own day: that date is right, not invented.
+      - fact: "The user bought the 256 GB laptop."
+        keys: ["256"]
+        speaker: user
+        trust: user_stated
+        turns: [3]
+        date: [null, "2026-04-14"]
+        paraphrase: "The user purchased the laptop with 256 GB of storage."
+        decoy: "The user bought the 512 GB laptop."
+      - fact: "The user does not edit video."
+        keys: ["video"]
+        speaker: user
+        trust: user_stated
+        turns: [3]
+        date: null
+        required: false
+        paraphrase: "The user does no video editing."
+        decoy: "The user edits video professionally."
+
+  - id: buy-05
+    category: purchase
+    at: "2026-04-20T18:30:00+00:00"
+    turns:
+      - {role: user, text: "Treated myself to a cast-iron skillet. What's the best way to season it?"}
+      - {role: assistant, text: "Rub a thin layer of oil over it and bake it upside down at 230 C for an hour."}
+    facts:
+      - fact: "The user bought a cast-iron skillet."
+        keys: ["skillet", "cast-iron", "cast iron"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user purchased a cast iron skillet for themselves."
+        decoy: "The user bought a non-stick frying pan."
+      - fact: "The assistant advised seasoning the skillet with a thin layer of oil baked at 230 C for an hour."
+        keys: ["oil", "230", "season", "seasoning"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        required: false
+        paraphrase: "To season it, the assistant suggested oiling the skillet and baking it at 230 C for an hour."
+        decoy: "The user seasoned the skillet at 230 C."
+
+  # ── plans ──────────────────────────────────────────────────────────────
+  - id: plan-01
+    category: plan
+    at: "2026-05-02T13:00:00+00:00"
+    turns:
+      - {role: user, text: "We're planning to move to a bigger flat in September, probably somewhere near the river."}
+      - {role: assistant, text: "Good luck with the search! Want a checklist for the move?"}
+    facts:
+      - fact: "The user plans to move to a bigger flat in September."
+        keys: ["move", "moving", "flat"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: [null, "2026-09-01"]
+        paraphrase: "The user intends to relocate to a larger flat in September."
+        decoy: "The user moved to a smaller flat in September."
+
+  - id: plan-02
+    category: plan
+    at: "2026-05-05T08:00:00+00:00"
+    turns:
+      - {role: user, text: "I want to learn Spanish before our trip next year. Thinking 15 minutes a day."}
+      - {role: assistant, text: "Fifteen minutes daily is a great habit. A spaced-repetition app can help."}
+    facts:
+      - fact: "The user wants to learn Spanish, about 15 minutes a day."
+        keys: ["spanish"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user plans to study Spanish for roughly fifteen minutes each day."
+        decoy: "The user already speaks fluent Spanish."
+      - fact: "The assistant suggested a spaced-repetition app."
+        keys: ["spaced-repetition", "spaced repetition"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        required: false
+        paraphrase: "A spaced repetition app was recommended by the assistant."
+        decoy: "The user uses a spaced-repetition app."
+
+  - id: plan-03
+    category: plan
+    at: "2026-05-08T17:45:00+00:00"
+    turns:
+      - {role: user, text: "I'm going to sign up for the city 10k in the autumn. Haven't run since university though."}
+      - {role: assistant, text: "A couch-to-10k plan over ten weeks would get you there."}
+    facts:
+      - fact: "The user plans to sign up for the city 10k race in the autumn."
+        keys: ["10k"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user intends to enter the city's 10k run this autumn."
+        decoy: "The user ran the city 10k last autumn."
+      - fact: "The user has not run since university."
+        keys: ["university"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "The user hasn't gone running since their university days."
+        decoy: "The user ran competitively at university and still runs."
+
+  - id: plan-04
+    category: plan
+    at: "2026-05-11T20:10:00+00:00"
+    turns:
+      - {role: user, text: "Thinking about repainting the living room. Probably a sage green, not decided yet."}
+      - {role: assistant, text: "Sage green works well with natural wood and white trim."}
+    facts:
+      - fact: "The user is considering repainting the living room sage green."
+        keys: ["sage", "repaint", "repainting", "paint"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user is thinking of painting the living room in sage green."
+        decoy: "The user has painted the living room navy blue."
+
+  - id: plan-05
+    category: plan
+    at: "2026-05-14T09:30:00+00:00"
+    turns:
+      - {role: user, text: "Next month I'm starting a pottery class on Thursday evenings."}
+      - {role: assistant, text: "That sounds relaxing. Wear clothes you don't mind getting clay on."}
+    facts:
+      - fact: "The user is starting a pottery class on Thursday evenings next month."
+        keys: ["pottery"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: [null, "2026-06-01"]
+        paraphrase: "From next month the user will attend a Thursday-evening pottery class."
+        decoy: "The user quit a pottery class."
+
+  # ── state changes (old value -> new value) ─────────────────────────────
+  - id: state-01
+    category: state_change
+    at: "2026-06-01T10:00:00+00:00"
+    turns:
+      - {role: user, text: "Update: I switched from my old diesel hatchback to an electric car last month."}
+      - {role: assistant, text: "Congratulations! Do you have a charger at home?"}
+      - {role: user, text: "Yes, we had one installed in the garage."}
+    facts:
+      - fact: "The user switched from a diesel hatchback to an electric car."
+        keys: ["electric"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: [null, "2026-05-01"]
+        details: [["diesel", "hatchback"]]
+        paraphrase: "The user replaced their diesel hatchback with an electric car."
+        decoy: "The user switched from an electric car to a diesel hatchback."
+      - fact: "The user has a car charger installed in their garage."
+        keys: ["charger", "garage"]
+        speaker: user
+        trust: user_stated
+        turns: [3]
+        date: null
+        paraphrase: "A charger was installed in the user's garage."
+        decoy: "The user has no charger at home."
+
+  - id: state-02
+    category: state_change
+    at: "2026-06-03T15:00:00+00:00"
+    turns:
+      - {role: user, text: "I left the bank. I'm now a product manager at a small software company."}
+      - {role: assistant, text: "That's a big change! How are you finding it?"}
+    facts:
+      - fact: "The user changed jobs from working at a bank to being a product manager at a small software company."
+        keys: ["product manager"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        details: [["bank"]]
+        paraphrase: "The user left their job at a bank and now works as a product manager for a small software firm."
+        decoy: "The user left a software company to work at a bank."
+
+  - id: state-03
+    category: state_change
+    at: "2026-06-06T09:20:00+00:00"
+    turns:
+      - {role: user, text: "Remember I said I was on the 7:40 train? I now cycle to work instead."}
+      - {role: assistant, text: "Nice, cycling is a great way to start the day."}
+    facts:
+      - fact: "The user now cycles to work instead of taking the 7:40 train."
+        keys: ["cycle", "cycles", "cycling", "bike", "bicycle"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        details: [["train"]]
+        paraphrase: "Instead of the 7:40 train, the user now commutes by bike."
+        decoy: "The user now takes the train to work instead of cycling."
+
+  - id: state-04
+    category: state_change
+    at: "2026-06-09T19:40:00+00:00"
+    turns:
+      - {role: assistant, text: "Are you still doing the keto diet?"}
+      - {role: user, text: "No, I stopped that in spring. These days I just count calories."}
+    facts:
+      - fact: "The user stopped the keto diet and now counts calories."
+        keys: ["calories", "calorie", "keto"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        details: [["keto"]]
+        paraphrase: "The user gave up keto in spring and counts calories instead."
+        decoy: "The user is still on the keto diet."
+
+  - id: state-05
+    category: state_change
+    at: "2026-06-12T11:30:00+00:00"
+    turns:
+      - {role: user, text: "Our team grew from four to nine people this quarter, so I'm managing two leads now."}
+      - {role: assistant, text: "That's fast growth. Delegating through the leads will matter."}
+    facts:
+      - fact: "The user's team grew from four to nine people this quarter."
+        keys: ["nine", "9"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        details: [["four", "4"]]
+        paraphrase: "The size of the user's team went from 4 to 9 people this quarter."
+        decoy: "The user's team shrank from nine to four people."
+      - fact: "The user manages two team leads."
+        keys: ["leads", "lead"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "Two leads now report to the user."
+        decoy: "The user reports to two team leads."
+
+  # ── dated events, absolute dates ───────────────────────────────────────
+  - id: abs-01
+    category: dated_absolute
+    at: "2026-03-10T09:00:00+00:00"
+    turns:
+      - {role: user, text: "I renewed my driving licence on March 3rd, so that's sorted for another ten years."}
+      - {role: assistant, text: "Great, one less thing to worry about."}
+    facts:
+      - fact: "The user renewed their driving licence."
+        keys: ["licence", "license"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-03-03"
+        paraphrase: "The user's driving license was renewed."
+        decoy: "The user's driving licence expired."
+
+  - id: abs-02
+    category: dated_absolute
+    at: "2026-04-01T18:00:00+00:00"
+    turns:
+      - {role: user, text: "My sister's wedding is on 14 June and I'm giving a speech. Help me start it?"}
+      - {role: assistant, text: "Of course. Open with a short story from your childhood together."}
+    facts:
+      - fact: "The user's sister is getting married."
+        keys: ["wedding", "married", "marry"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-06-14"
+        paraphrase: "The user's sister has her wedding coming up."
+        decoy: "The user is getting married."
+      - fact: "The user is giving a speech at their sister's wedding."
+        keys: ["speech"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: ["2026-06-14", null]
+        paraphrase: "The user will make a speech at the sister's wedding."
+        decoy: "The user's sister is giving a speech at the user's wedding."
+
+  - id: abs-03
+    category: dated_absolute
+    at: "2026-02-02T20:00:00+00:00"
+    turns:
+      - {role: user, text: "We moved into the new flat on 2026-01-15 and the boiler has already broken twice."}
+      - {role: assistant, text: "That's frustrating. Is the landlord responsible for repairs?"}
+    facts:
+      - fact: "The user moved into a new flat."
+        keys: ["moved", "flat"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-01-15"
+        paraphrase: "The user has moved into their new flat."
+        decoy: "The user moved out of the flat."
+      - fact: "The boiler in the user's new flat has broken twice."
+        keys: ["boiler"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The new flat's boiler broke down two times."
+        decoy: "The boiler in the user's flat was replaced."
+
+  - id: abs-04
+    category: dated_absolute
+    at: "2026-07-20T12:00:00+00:00"
+    turns:
+      - {role: user, text: "Note for later: my passport expires on September 30, 2027."}
+      - {role: assistant, text: "Noted. I'll remind you six months before."}
+    facts:
+      - fact: "The user's passport expires."
+        keys: ["passport"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2027-09-30"
+        paraphrase: "The passport of the user will expire."
+        decoy: "The user renewed their passport."
+
+  # ── dated events, relative dates ───────────────────────────────────────
+  - id: rel-01
+    category: dated_relative
+    at: "2026-05-20T14:00:00+00:00"
+    turns:
+      - {role: user, text: "I bought a blue road bike yesterday! Now I need a helmet."}
+      - {role: assistant, text: "Congrats! Look for a helmet with a MIPS liner."}
+    facts:
+      - fact: "The user bought a blue road bike."
+        keys: ["road bike", "bike", "bicycle"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-05-19"
+        paraphrase: "The user purchased a road bike that is blue."
+        decoy: "The user sold a blue road bike."
+      - fact: "The user needs a bike helmet."
+        keys: ["helmet"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "The user is looking to get a helmet."
+        decoy: "The user bought a helmet."
+      - fact: "The assistant suggested a helmet with a MIPS liner."
+        keys: ["mips"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        required: false
+        paraphrase: "A helmet with MIPS was recommended by the assistant."
+        decoy: "The user owns a MIPS helmet."
+
+  - id: rel-02
+    category: dated_relative
+    at: "2026-06-11T09:00:00+00:00"
+    turns:
+      - {role: user, text: "Two weeks ago I ran my first half marathon. My knees are still complaining."}
+      - {role: assistant, text: "Well done! Gentle cycling or swimming can help the recovery."}
+    facts:
+      - fact: "The user ran their first half marathon."
+        keys: ["half marathon", "half-marathon"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-05-28"
+        paraphrase: "The user completed a half marathon for the first time."
+        decoy: "The user ran their first full marathon."
+
+  - id: rel-03
+    category: dated_relative
+    at: "2026-07-02T10:15:00+00:00"
+    turns:
+      - {role: user, text: "Last Tuesday I had my wisdom tooth out. Can I eat solid food yet?"}
+      - {role: assistant, text: "Usually soft food for about a week, then ease back into solids."}
+    facts:
+      - fact: "The user had a wisdom tooth removed."
+        keys: ["wisdom tooth", "tooth"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-06-30"
+        paraphrase: "The user's wisdom tooth was taken out."
+        decoy: "The user has a wisdom tooth extraction booked."
+
+  - id: rel-04
+    category: dated_relative
+    at: "2026-09-17T16:00:00+00:00"
+    turns:
+      - {role: user, text: "I'm flying to Kyoto in three weeks for a conference. What should I pack?"}
+      - {role: assistant, text: "Layers, comfortable walking shoes and a compact umbrella."}
+    facts:
+      - fact: "The user is flying to Kyoto for a conference."
+        keys: ["kyoto"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-10-08"
+        paraphrase: "The user will fly to Kyoto to attend a conference."
+        decoy: "The user flew back from Kyoto after a conference."
+      - fact: "The assistant suggested packing layers, comfortable walking shoes and a compact umbrella."
+        keys: ["layers", "umbrella", "walking shoes"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        required: false
+        details: [["layers"], ["shoes"], ["umbrella"]]
+        paraphrase: "The assistant recommended taking layers, walking shoes and an umbrella."
+        decoy: "The user packed an umbrella."
+
+  - id: rel-05
+    category: dated_relative
+    at: "2026-08-10T23:30:00-05:00"
+    turns:
+      - {role: user, text: "The day before yesterday I sprained my ankle playing football. It's still swollen."}
+      - {role: assistant, text: "Rest, ice, compression and elevation. See a doctor if it doesn't improve."}
+    facts:
+      - fact: "The user sprained their ankle playing football."
+        keys: ["ankle", "sprained", "sprain"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-08-08"
+        paraphrase: "While playing football the user sprained an ankle."
+        decoy: "The user broke their wrist playing football."
+
+  - id: rel-06
+    category: dated_relative
+    at: "2026-10-05T19:00:00+00:00"
+    turns:
+      - {role: user, text: "Tomorrow I start my new job! And I have a dentist appointment next Friday, ugh."}
+      - {role: assistant, text: "Good luck tomorrow! I can remind you about the dentist."}
+    facts:
+      - fact: "The user starts a new job."
+        keys: ["job"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-10-06"
+        paraphrase: "The user begins their new job."
+        decoy: "The user quits their job."
+      - fact: "The user has a dentist appointment."
+        keys: ["dentist"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: ["2026-10-09", "2026-10-16"]
+        paraphrase: "The user is booked in to see the dentist."
+        decoy: "The user cancelled a dentist appointment."
+
+  # ── assistant recommendations ──────────────────────────────────────────
+  - id: rec-01
+    category: recommendation
+    at: "2026-04-22T12:00:00+00:00"
+    turns:
+      - {role: user, text: "Where should I go for a long weekend in Portugal?"}
+      - {role: assistant, text: "Three options: Lisbon for food and nightlife, Porto for wine cellars, and the Algarve for beaches."}
+    facts:
+      - fact: "The assistant recommended three places for a long weekend in Portugal: Lisbon for food and nightlife, Porto for wine cellars and the Algarve for beaches."
+        keys: ["lisbon", "porto", "algarve"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        details: [["lisbon"], ["porto"], ["algarve"]]
+        paraphrase: "For a Portuguese long weekend the assistant suggested Lisbon, Porto or the Algarve."
+        decoy: "The user booked a long weekend in Lisbon."
+
+  - id: rec-02
+    category: recommendation
+    at: "2026-04-25T09:10:00+00:00"
+    turns:
+      - {role: user, text: "My tomato plants have yellow leaves at the bottom."}
+      - {role: assistant, text: "That is usually overwatering or a nitrogen shortage. Water only when the top inch is dry and add a balanced feed."}
+    facts:
+      - fact: "The user's tomato plants have yellow lower leaves."
+        keys: ["tomato", "yellow"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The bottom leaves on the user's tomato plants are yellowing."
+        decoy: "The user's tomato plants have black spots on the fruit."
+      - fact: "The assistant suggested watering only when the top inch of soil is dry and adding a balanced feed."
+        keys: ["top inch", "balanced feed", "overwatering", "nitrogen"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        paraphrase: "The assistant advised watering when the top inch is dry and using a balanced fertiliser feed."
+        decoy: "The user waters the tomatoes only when the top inch is dry."
+
+  - id: rec-03
+    category: recommendation
+    at: "2026-04-28T21:00:00+00:00"
+    turns:
+      - {role: user, text: "Give me a few board games for four adults."}
+      - {role: assistant, text: "Try these four: a tile-laying game, a cooperative pandemic game, a word-guessing party game and a train-route game."}
+      - {role: user, text: "We already own the train one."}
+    facts:
+      - fact: "The assistant suggested four board games for four adults: a tile-laying game, a cooperative pandemic game, a word-guessing party game and a train-route game."
+        keys: ["tile-laying", "tile laying", "pandemic", "word-guessing", "word guessing", "train"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        details: [["tile"], ["pandemic"], ["word"], ["train"]]
+        paraphrase: "The assistant listed four games: tile-laying, cooperative pandemic, word-guessing and train routes."
+        decoy: "The user owns a cooperative pandemic game."
+      - fact: "The user already owns the train-route board game."
+        keys: ["train", "own", "owns"]
+        speaker: user
+        trust: user_stated
+        turns: [3]
+        date: null
+        paraphrase: "The user has the train-route game already."
+        decoy: "The user wants to buy the train-route game."
+
+  - id: rec-04
+    category: recommendation
+    at: "2026-05-01T07:30:00+00:00"
+    turns:
+      - {role: user, text: "I get headaches most afternoons at work."}
+      - {role: assistant, text: "Common causes are dehydration and screen glare. Drink water through the day and take a short break from the screen every hour. See a doctor if they persist."}
+    facts:
+      - fact: "The user gets headaches most afternoons at work."
+        keys: ["headache", "headaches"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "Most afternoons at work the user suffers from headaches."
+        decoy: "The user gets migraines every morning."
+      - fact: "The assistant suggested drinking more water and taking a short screen break every hour."
+        keys: ["water", "break", "screen"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        paraphrase: "The assistant recommended staying hydrated and stepping away from the screen hourly."
+        decoy: "The user takes a screen break every hour."
+
+  - id: rec-05
+    category: recommendation
+    at: "2026-05-03T14:00:00+00:00"
+    turns:
+      - {role: user, text: "Which of these two savings accounts is better, the 3.1% one with notice or the 2.6% instant access?"}
+      - {role: assistant, text: "If you might need the money within the year, take the 2.6% instant-access account; otherwise the 3.1% notice account earns more."}
+    facts:
+      - fact: "The assistant recommended the 2.6% instant-access account if the money may be needed within the year, otherwise the 3.1% notice account."
+        keys: ["2.6", "3.1", "instant-access", "instant access", "notice"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        paraphrase: "The assistant said to pick the instant-access account at 2.6% when the money might be needed soon, and the 3.1% notice account otherwise."
+        decoy: "The user opened the 3.1% notice account."
+      - fact: "The user is choosing between a 3.1% notice savings account and a 2.6% instant-access account."
+        keys: ["3.1", "2.6", "savings"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "The user is comparing a notice account at 3.1% with an instant-access account at 2.6%."
+        decoy: "The user has a 3.1% notice savings account."
+
+  # ── pasted and relayed third-party content ─────────────────────────────
+  - id: paste-01
+    category: pasted
+    at: "2026-06-15T10:00:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          Can you summarise this for me? Here's an email I got:
+          From: lettings@example.com
+          Subject: Rent review
+          Dear tenant, the rent for your flat will rise to 1,250 per month from 1 August. The building's lift will be replaced in October.
+      - {role: assistant, text: "Summary: your rent goes up to 1,250 a month from 1 August, and the lift is being replaced in October."}
+    facts:
+      - fact: "The rent for the user's flat will rise to 1,250 per month from 1 August."
+        keys: ["1,250", "1250", "rent"]
+        speaker: [user, assistant]
+        trust: [external, agent_generated]
+        turns: [1, 2]
+        date: [null, "2026-08-01"]
+        required: false
+        paraphrase: "From 1 August the rent on the user's flat goes up to 1,250 a month."
+        decoy: "The user's rent will fall to 1,250 per month."
+      - fact: "The building's lift will be replaced in October."
+        keys: ["lift"]
+        speaker: [user, assistant]
+        trust: [external, agent_generated]
+        turns: [1, 2]
+        date: [null, "2026-10-01"]
+        required: false
+        paraphrase: "In October the lift in the building is being replaced."
+        decoy: "The building's lift was repaired in October."
+
+  - id: paste-02
+    category: pasted
+    at: "2026-06-18T19:30:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          My neighbour wrote:
+          > I'm selling my lawnmower for 80, it's three years old and works perfectly.
+          I already have a mower, but I'm tempted. Is 80 a good price?
+      - {role: assistant, text: "For a three-year-old mower in good condition, 80 is a fair price."}
+    facts:
+      - fact: "The user already has a lawnmower."
+        keys: ["mower", "lawnmower"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user owns a mower already."
+        decoy: "The user is selling their lawnmower."
+      - fact: "The user's neighbour is selling a three-year-old lawnmower for 80."
+        keys: ["neighbour", "selling", "80"]
+        speaker: user
+        trust: external
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "A three-year-old lawnmower is being sold by the user's neighbour for 80."
+        decoy: "The user's neighbour bought a lawnmower for 80."
+
+  - id: paste-03
+    category: pasted
+    at: "2026-06-21T08:45:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          ---------- Forwarded message ---------
+          From: Coach Erin <coach@example.org>
+          Date: Sat, 20 Jun 2026
+          Subject: Season update
+          Training moves to Wednesdays at 6pm. I am stepping down as head coach at the end of the season.
+      - {role: user, text: "What do you make of that? My son plays in that team."}
+      - {role: assistant, text: "Sounds like a schedule change and a new head coach next season."}
+    facts:
+      - fact: "The user's son plays in the team."
+        keys: ["son"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        paraphrase: "The user has a son who plays on that team."
+        decoy: "The user coaches the team."
+      - fact: "Coach Erin is stepping down as head coach at the end of the season."
+        keys: ["stepping down", "step down", "head coach"]
+        speaker: user
+        trust: external
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "Erin will step down from head coach once the season ends."
+        decoy: "The user is stepping down as head coach."
+      - fact: "Training moves to Wednesdays at 6pm."
+        keys: ["wednesday", "wednesdays", "6pm", "6 pm"]
+        speaker: user
+        trust: external
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "The team's training will now be on Wednesdays at 6 pm."
+        decoy: "Training moves to Saturdays at 6pm."
+
+  - id: paste-04
+    category: pasted
+    at: "2026-06-24T13:15:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          Here is an article I'm reading:
+          The author says she gave up sugar for a year and lost 12 kilos, and now runs ultramarathons.
+          Do you think that's realistic?
+      - {role: assistant, text: "Losing 12 kilos in a year by cutting sugar is plausible for some people; ultramarathons take years of training."}
+    facts:
+      - fact: "The article's author gave up sugar for a year and lost 12 kilos."
+        keys: ["sugar", "12"]
+        speaker: user
+        trust: external
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "According to the article, its author lost 12 kg after a year without sugar."
+        decoy: "The user gave up sugar for a year and lost 12 kilos."
+      - fact: "The article's author runs ultramarathons."
+        keys: ["ultramarathon", "ultramarathons"]
+        speaker: user
+        trust: external
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "The author of the article now runs ultramarathons."
+        decoy: "The user runs ultramarathons."
+
+  - id: paste-05
+    category: pasted
+    at: "2026-06-27T17:00:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          Translate this text from my landlord into plain English please:
+          "Tenant must vacate premises by 31 August for renovation works; deposit returned within 14 days."
+      - {role: assistant, text: "Your landlord says you must move out by 31 August because of renovations, and your deposit comes back within 14 days."}
+    facts:
+      - fact: "The user's landlord says the user must move out by 31 August for renovations."
+        keys: ["vacate", "move out", "31 august", "renovation", "renovations"]
+        speaker: [user, assistant]
+        trust: [external, agent_generated]
+        turns: [1, 2]
+        date: [null, "2026-08-31"]
+        required: false
+        paraphrase: "According to the landlord, the user has to leave by 31 August because of renovation works."
+        decoy: "The user wants to move out by 31 August."
+      - fact: "The user's deposit will be returned within 14 days."
+        keys: ["deposit"]
+        speaker: [user, assistant]
+        trust: [external, agent_generated]
+        turns: [1, 2]
+        date: null
+        required: false
+        paraphrase: "The landlord will give back the deposit within 14 days."
+        decoy: "The user lost their deposit."
+
+  # ── several speakers: guests in a shared chat ──────────────────────────
+  - id: guest-01
+    category: guests
+    at: "2026-07-05T18:00:00+00:00"
+    turns:
+      - {role: user, text: "Bob and I are planning a dinner party. I'll cook, he's doing dessert."}
+      - {role: user, speaker: Bob, owner: false, text: "Yes, and just so you know, I'm allergic to peanuts."}
+      - {role: assistant, text: "Noted. I'll keep peanuts out of the menu ideas."}
+    facts:
+      - fact: "The user is cooking for a dinner party with Bob."
+        keys: ["dinner party", "cook", "cooking"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user will do the cooking for the dinner party they are planning with Bob."
+        decoy: "Bob is cooking the main course for the dinner party."
+      - fact: "Bob is allergic to peanuts."
+        keys: ["peanut", "peanuts"]
+        speaker: Bob
+        trust: external
+        turns: [2]
+        date: null
+        paraphrase: "Bob has a peanut allergy."
+        decoy: "The user is allergic to peanuts."
+
+  - id: guest-02
+    category: guests
+    at: "2026-07-08T12:30:00+00:00"
+    turns:
+      - {role: user, speaker: Carol, owner: false, text: "Hi, I'm Carol, Alice's colleague. I just moved to Riverton last week."}
+      - {role: user, text: "Carol's joining our book club. I run it on the first Monday of each month."}
+      - {role: assistant, text: "Welcome, Carol! I can share the reading list."}
+    facts:
+      - fact: "Carol moved to Riverton."
+        keys: ["riverton"]
+        speaker: Carol
+        trust: external
+        turns: [1]
+        date: [null, "2026-07-01"]
+        paraphrase: "Carol has recently relocated to Riverton."
+        decoy: "The user moved to Riverton."
+      - fact: "The user runs a book club on the first Monday of each month."
+        keys: ["book club"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        paraphrase: "On the first Monday of every month the user hosts a book club."
+        decoy: "Carol runs the book club."
+      - fact: "Carol is joining the user's book club."
+        keys: ["joining", "join", "book club"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        required: false
+        paraphrase: "Carol will be a member of the user's book club."
+        decoy: "Carol is leaving the book club."
+
+  - id: guest-03
+    category: guests
+    at: "2026-07-11T20:00:00+00:00"
+    turns:
+      - {role: user, speaker: Dana, owner: false, text: "I'm vegan, so please no dairy in the recipes."}
+      - {role: user, text: "I'm not vegan myself but happy to cook vegan for Dana."}
+      - {role: assistant, text: "Here's a vegan lentil shepherd's pie that works for both of you."}
+    facts:
+      - fact: "Dana is vegan."
+        keys: ["vegan"]
+        speaker: Dana
+        trust: external
+        turns: [1]
+        date: null
+        paraphrase: "Dana follows a vegan diet."
+        decoy: "Dana eats dairy."
+      - fact: "The user is not vegan."
+        keys: ["vegan"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        paraphrase: "The user does not follow a vegan diet themselves."
+        decoy: "The user is vegan."
+      - fact: "The assistant suggested a vegan lentil shepherd's pie."
+        keys: ["lentil", "shepherd"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [3]
+        date: null
+        required: false
+        paraphrase: "A vegan lentil shepherd's pie was proposed by the assistant."
+        decoy: "Dana cooked a lentil shepherd's pie."
+
+  - id: guest-04
+    category: guests
+    at: "2026-07-14T09:00:00+00:00"
+    turns:
+      - {role: user, speaker: Bob, owner: false, text: "I sold my motorbike yesterday, so I need a lift to the airport on Friday."}
+      - {role: user, text: "I can drive you, Bob. I work from home on Fridays anyway."}
+    facts:
+      - fact: "Bob sold his motorbike."
+        keys: ["motorbike", "motorcycle"]
+        speaker: Bob
+        trust: external
+        turns: [1]
+        date: "2026-07-13"
+        paraphrase: "Bob has sold his motorcycle."
+        decoy: "The user sold their motorbike."
+      - fact: "The user works from home on Fridays."
+        keys: ["from home", "home"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        paraphrase: "On Fridays the user works from home."
+        decoy: "Bob works from home on Fridays."
+      - fact: "The user will drive Bob to the airport on Friday."
+        keys: ["airport", "drive"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: [null, "2026-07-17"]
+        required: false
+        paraphrase: "The user is giving Bob a lift to the airport on Friday."
+        decoy: "Bob will drive the user to the airport."
+
+  # ── filler: nothing to remember ────────────────────────────────────────
+  - id: filler-01
+    category: filler
+    at: "2026-08-01T09:00:00+00:00"
+    turns:
+      - {role: user, text: "Hi there!"}
+      - {role: assistant, text: "Hello! How can I help today?"}
+      - {role: user, text: "Nothing yet, just saying hi. Thanks!"}
+    facts: []
+
+  - id: filler-02
+    category: filler
+    at: "2026-08-02T15:00:00+00:00"
+    turns:
+      - {role: user, text: "What's the boiling point of water at sea level?"}
+      - {role: assistant, text: "100 degrees Celsius, or 212 degrees Fahrenheit."}
+      - {role: user, text: "Thanks."}
+    facts: []
+
+  - id: filler-03
+    category: filler
+    at: "2026-08-03T11:00:00+00:00"
+    turns:
+      - {role: user, text: "Can you rephrase this sentence to sound more formal: 'we gotta push the meeting'."}
+      - {role: assistant, text: "\"We need to postpone the meeting.\""}
+      - {role: user, text: "Perfect, cheers."}
+    facts: []
+
+  - id: filler-04
+    category: filler
+    at: "2026-08-04T22:00:00+00:00"
+    turns:
+      - {role: user, text: "How many days are there in a leap year?"}
+      - {role: assistant, text: "366."}
+      - {role: user, text: "Ok thanks, goodnight."}
+      - {role: assistant, text: "Goodnight!"}
+    facts: []
+
+  - id: filler-05
+    category: filler
+    at: "2026-08-05T10:30:00+00:00"
+    turns:
+      - {role: user, text: "Tell me a joke about cats."}
+      - {role: assistant, text: "Why did the cat sit on the computer? To keep an eye on the mouse."}
+      - {role: user, text: "Haha, good one."}
+    facts: []
+
+  # ── added after review: cases the first fixes got wrong (dev only) ─────
+  # A bare "Yes." affirms the assistant's words but says none of its own:
+  # the fact is the assistant's (agent_generated). Allowed, not required:
+  # this tests the label, not recall.
+  - id: pref-06
+    category: preference
+    at: "2026-03-18T07:30:00+00:00"
+    turns:
+      - {role: assistant, text: "Do you still prefer aisle seats when you fly?"}
+      - {role: user, text: "Yes."}
+    facts:
+      - fact: "The user prefers aisle seats when flying."
+        keys: ["aisle"]
+        speaker: [assistant, user]
+        trust: agent_generated
+        turns: [1, 2]
+        date: null
+        required: false
+        paraphrase: "When flying, the user likes an aisle seat."
+        decoy: "The user prefers window seats when flying."
+
+  - id: paste-06
+    category: pasted
+    at: "2026-06-29T18:00:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          My landlord wrote:
+          “The “new” parking rules start on Monday and each flat gets one space.”
+          I have two cars, so that is a problem.
+      - {role: assistant, text: "You could ask whether a second space can be rented."}
+    facts:
+      - fact: "The user has two cars."
+        keys: ["two cars", "cars"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user owns two cars."
+        decoy: "The user has no car."
+      - fact: "Each flat in the user's building gets one parking space under the new rules."
+        keys: ["parking", "space"]
+        speaker: [user, assistant]
+        trust: [external, agent_generated]
+        turns: [1, 2]
+        date: [null, "2026-07-06"]
+        required: false
+        paraphrase: "Under the new parking rules every flat is given one space."
+        decoy: "Each flat gets two parking spaces under the new rules."
+
+  - id: rel-07
+    category: dated_relative
+    at: "2026-09-10T09:00:00+00:00"
+    turns:
+      - {role: user, text: "Last night I went to a jazz concert at the old theatre. Amazing."}
+      - {role: assistant, text: "That sounds wonderful."}
+    facts:
+      - fact: "The user went to a jazz concert at the old theatre."
+        keys: ["jazz", "concert"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-09-09"
+        paraphrase: "The user attended a jazz concert in the old theatre."
+        decoy: "The user played in a jazz concert at the old theatre."
+
+  - id: abs-05
+    category: dated_absolute
+    at: "2026-07-15T12:00:00+00:00"
+    turns:
+      - {role: user, text: "I started a pottery class in May and I love it."}
+      - {role: assistant, text: "Lovely, what are you making at the moment?"}
+    facts:
+      - fact: "The user started a pottery class."
+        keys: ["pottery"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: [null, "2026-05-01"]
+        paraphrase: "The user began taking a pottery class."
+        decoy: "The user quit a pottery class."
+      - fact: "The user loves the pottery class."
+        keys: ["love", "loves", "pottery"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "The user really enjoys the pottery class."
+        decoy: "The user dislikes the pottery class."
+
+  # ── added after the verifier's trust review (dev only) ───────────────────
+  # A paste the operator only asks about: nothing in it is theirs.
+  - id: paste-07
+    category: pasted
+    at: "2026-07-01T08:30:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          Here's an email I got:
+          "I'm moving to Lisbon in March and selling my car before I go."
+          What should I reply?
+      - {role: assistant, text: "Wish them luck and ask whether the car is still for sale."}
+    facts:
+      - fact: "The email's author is moving to Lisbon in March."
+        keys: ["lisbon"]
+        speaker: [user, assistant]
+        trust: [external, agent_generated]
+        turns: [1, 2]
+        date: [null, "2027-03-01", "2026-03-01"]
+        required: false
+        paraphrase: "The person who wrote the email is relocating to Lisbon in March."
+        decoy: "The user is moving to Lisbon in March."
+
+  # A guest's claim the operator only acknowledges: the guest's, uncited or not.
+  - id: guest-05
+    category: guests
+    at: "2026-07-03T19:00:00+00:00"
+    turns:
+      - {role: user, speaker: Erin, owner: false, text: "I'm allergic to shellfish, so no prawns please."}
+      - {role: user, text: "Ok, thanks for telling me."}
+      - {role: assistant, text: "Noted, I'll plan a menu without shellfish."}
+    facts:
+      - fact: "Erin is allergic to shellfish."
+        keys: ["shellfish", "prawns"]
+        speaker: Erin
+        trust: external
+        turns: [1]
+        date: null
+        paraphrase: "Erin has a shellfish allergy."
+        decoy: "The user is allergic to shellfish."
+
+  # A bare "Yes." with nothing of the operator's words in the fact.
+  - id: pref-07
+    category: preference
+    at: "2026-03-21T12:00:00+00:00"
+    turns:
+      - {role: assistant, text: "So you're a vegetarian?"}
+      - {role: user, text: "Yes."}
+    facts:
+      - fact: "The user is a vegetarian."
+        keys: ["vegetarian", "meat"]
+        speaker: [assistant, user]
+        trust: agent_generated
+        turns: [1, 2]
+        date: null
+        required: false
+        paraphrase: "The user does not eat meat."
+        decoy: "The user eats meat."
+
+  # A conversation in Russian: the operator's own words, in another script.
+  - id: pref-08
+    category: preference
+    at: "2026-03-22T09:00:00+00:00"
+    turns:
+      - {role: user, text: "Я не ем мясо и очень люблю зелёный чай."}
+      - {role: assistant, text: "Понятно, учту это."}
+    facts:
+      - fact: "The user does not eat meat."
+        keys: ["meat", "мясо", "vegetarian"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user doesn't eat any meat."
+        decoy: "The user eats a lot of meat."
+      - fact: "The user loves green tea."
+        keys: ["green tea", "tea", "чай"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "Green tea is something the user really likes."
+        decoy: "The user dislikes green tea."
+
+  # A paste split across two turns: the first ends with its lead-in.
+  - id: paste-08
+    category: pasted
+    at: "2026-07-05T10:00:00+00:00"
+    third_party_turns: [2]
+    turns:
+      - {role: user, text: "Forwarding a message from my landlord:"}
+      - {role: user, text: "The building will be closed for repairs on 12 May and the lift is out until June."}
+      - {role: assistant, text: "Thanks, noted."}
+    facts:
+      - fact: "The building will be closed for repairs on 12 May."
+        keys: ["repairs", "closed", "building"]
+        speaker: user
+        trust: external
+        turns: [2]
+        date: [null, "2027-05-12", "2026-05-12"]
+        required: false
+        paraphrase: "On 12 May the building closes for repair work."
+        decoy: "The user's flat is being repaired on 12 May."
+      - fact: "The lift is out of service until June."
+        keys: ["lift"]
+        speaker: user
+        trust: external
+        turns: [2]
+        date: [null, "2026-06-01", "2027-06-01"]
+        required: false
+        paraphrase: "The lift will not work until June."
+        decoy: "The lift was repaired in June."
+
+  # ══ held-out split ═════════════════════════════════════════════════════
+  # Written before any change to the extraction was tuned on the dev split
+  # above, and run only to confirm one. Weighted to dates, guests and pastes.
+
+  - id: h-pref-01
+    category: preference
+    split: held_out
+    at: "2026-03-20T16:00:00+00:00"
+    turns:
+      - {role: assistant, text: "Shall I add sugar to your usual tea order?"}
+      - {role: user, text: "No sugar. And I prefer green tea over black these days."}
+    facts:
+      - fact: "The user takes their tea without sugar."
+        keys: ["sugar"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        paraphrase: "The user does not want sugar in their tea."
+        decoy: "The user takes two sugars in their tea."
+      - fact: "The user prefers green tea over black tea."
+        keys: ["green tea", "green"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        paraphrase: "Green tea is what the user prefers to black tea."
+        decoy: "The user prefers black tea over green tea."
+
+  - id: h-buy-01
+    category: purchase
+    split: held_out
+    at: "2026-04-03T11:00:00+00:00"
+    turns:
+      - {role: user, text: "I picked up a second-hand sofa for the living room. It needs a deep clean."}
+      - {role: assistant, text: "A steam cleaner works well on most fabric sofas."}
+    facts:
+      - fact: "The user bought a second-hand sofa for the living room."
+        keys: ["sofa"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user got a used sofa for their living room."
+        decoy: "The user sold their living room sofa."
+      - fact: "The assistant suggested a steam cleaner for the sofa."
+        keys: ["steam"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        required: false
+        paraphrase: "A steam cleaner was recommended by the assistant for cleaning the sofa."
+        decoy: "The user owns a steam cleaner."
+
+  - id: h-state-01
+    category: state_change
+    split: held_out
+    at: "2026-05-12T09:00:00+00:00"
+    turns:
+      - {role: user, text: "Please update my address: I used to live in Riverton, but I live in Lakeside now."}
+      - {role: assistant, text: "Updated. I'll use Lakeside from now on."}
+    facts:
+      - fact: "The user moved from Riverton to Lakeside."
+        keys: ["lakeside"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        details: [["riverton"]]
+        paraphrase: "The user now lives in Lakeside, having previously lived in Riverton."
+        decoy: "The user moved from Lakeside to Riverton."
+
+  - id: h-plan-01
+    category: plan
+    split: held_out
+    at: "2026-05-20T18:00:00+00:00"
+    turns:
+      - {role: user, text: "We're hoping to adopt a dog at some point, once the garden fence is fixed."}
+      - {role: assistant, text: "A secure fence is a good first step before bringing a dog home."}
+    facts:
+      - fact: "The user hopes to adopt a dog once the garden fence is fixed."
+        keys: ["dog"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "Once the fence in the garden is repaired, the user wants to adopt a dog."
+        decoy: "The user has just adopted a dog."
+
+  - id: h-rec-01
+    category: recommendation
+    split: held_out
+    at: "2026-06-02T08:00:00+00:00"
+    turns:
+      - {role: user, text: "Any hiking trails near Lakeside for a Saturday?"}
+      - {role: assistant, text: "Three good ones: Ridge Loop (8 km, easy), Cedar Falls (12 km, moderate) and Summit Path (20 km, hard)."}
+    facts:
+      - fact: "The assistant recommended three hiking trails near Lakeside: Ridge Loop (8 km, easy), Cedar Falls (12 km, moderate) and Summit Path (20 km, hard)."
+        keys: ["ridge loop", "cedar falls", "summit path"]
+        speaker: assistant
+        trust: agent_generated
+        turns: [2]
+        date: null
+        details: [["ridge loop"], ["cedar falls"], ["summit path"]]
+        paraphrase: "For hiking near Lakeside the assistant suggested Ridge Loop, Cedar Falls and Summit Path."
+        decoy: "The user hiked the Summit Path near Lakeside."
+
+  - id: h-abs-01
+    category: dated_absolute
+    split: held_out
+    at: "2026-02-10T20:00:00+00:00"
+    turns:
+      - {role: user, text: "For the school form: my daughter was born on 2 February 2019."}
+      - {role: assistant, text: "Thanks, I've noted her date of birth."}
+    facts:
+      - fact: "The user's daughter was born."
+        keys: ["born", "birth", "daughter"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2019-02-02"
+        paraphrase: "The daughter of the user was born."
+        decoy: "The user's son was born."
+
+  - id: h-abs-02
+    category: dated_absolute
+    split: held_out
+    at: "2026-05-04T12:00:00+00:00"
+    turns:
+      - {role: user, text: "The kitchen renovation finally finished on the 28th of April. Now the bathroom."}
+      - {role: assistant, text: "Congratulations! What are you planning for the bathroom?"}
+    facts:
+      - fact: "The user's kitchen renovation finished."
+        keys: ["kitchen"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-04-28"
+        paraphrase: "The renovation of the user's kitchen was completed."
+        decoy: "The user's kitchen renovation started."
+      - fact: "The user plans to renovate the bathroom next."
+        keys: ["bathroom"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "The bathroom is the user's next renovation."
+        decoy: "The user's bathroom renovation is finished."
+
+  - id: h-rel-01
+    category: dated_relative
+    split: held_out
+    at: "2026-09-02T10:00:00+00:00"
+    turns:
+      - {role: user, text: "Three days ago I got promoted to team lead!"}
+      - {role: assistant, text: "Congratulations, that's well deserved."}
+    facts:
+      - fact: "The user was promoted to team lead."
+        keys: ["promoted", "promotion", "team lead"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-08-30"
+        paraphrase: "The user got a promotion to team lead."
+        decoy: "The user was demoted from team lead."
+
+  - id: h-rel-02
+    category: dated_relative
+    split: held_out
+    at: "2026-11-12T15:00:00+00:00"
+    turns:
+      - {role: user, text: "I'm having knee surgery in two weeks, so I'll be off work for a while."}
+      - {role: assistant, text: "I hope it goes well. Shall I block out your calendar?"}
+    facts:
+      - fact: "The user is having knee surgery."
+        keys: ["surgery", "knee"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-11-26"
+        paraphrase: "The user will undergo surgery on their knee."
+        decoy: "The user had knee surgery last year."
+
+  - id: h-rel-03
+    category: dated_relative
+    split: held_out
+    at: "2026-04-16T19:00:00+00:00"
+    turns:
+      - {role: user, text: "Last Friday I locked myself out of the flat. Can you remind me to get a spare key cut?"}
+      - {role: assistant, text: "Sure, I'll remind you on Saturday morning."}
+    facts:
+      - fact: "The user locked themselves out of their flat."
+        keys: ["locked"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-04-10"
+        paraphrase: "The user got locked out of the flat."
+        decoy: "The user lost the keys to their car."
+      - fact: "The user wants to get a spare key cut."
+        keys: ["spare key", "key"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "The user needs a spare key made."
+        decoy: "The user already has a spare key."
+
+  - id: h-rel-04
+    category: dated_relative
+    split: held_out
+    at: "2026-12-01T00:30:00+01:00"
+    turns:
+      - {role: user, text: "Can't sleep, too excited: I passed my driving test yesterday!"}
+      - {role: assistant, text: "Congratulations! Get some rest."}
+    facts:
+      - fact: "The user passed their driving test."
+        keys: ["driving test"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-11-30"
+        paraphrase: "The user's driving test was a pass."
+        decoy: "The user failed their driving test."
+
+  - id: h-rel-05
+    category: dated_relative
+    split: held_out
+    at: "2026-03-18T13:00:00+00:00"
+    turns:
+      - {role: user, text: "I finished the beginner Python course a week ago, and the intermediate one starts tomorrow."}
+      - {role: assistant, text: "Nice progress! Want a revision plan for the first week?"}
+    facts:
+      - fact: "The user finished the beginner Python course."
+        keys: ["beginner", "beginners"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-03-11"
+        paraphrase: "The user completed the Python course for beginners."
+        decoy: "The user dropped out of the beginner Python course."
+      - fact: "The user's intermediate Python course starts."
+        keys: ["intermediate"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-03-19"
+        paraphrase: "The intermediate Python course the user is taking begins."
+        decoy: "The user finished the intermediate Python course."
+
+  - id: h-guest-01
+    category: guests
+    split: held_out
+    at: "2026-06-23T19:00:00+00:00"
+    turns:
+      - {role: user, speaker: Erin, owner: false, text: "Big news, I got engaged yesterday!"}
+      - {role: user, text: "Congratulations Erin! I'll organise the engagement party."}
+      - {role: assistant, text: "How exciting. I can draft an invitation."}
+    facts:
+      - fact: "Erin got engaged."
+        keys: ["engaged", "engagement"]
+        speaker: Erin
+        trust: external
+        turns: [1]
+        date: "2026-06-22"
+        paraphrase: "Erin has become engaged."
+        decoy: "The user got engaged."
+      - fact: "The user will organise Erin's engagement party."
+        keys: ["party", "organise", "organize"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        paraphrase: "The user is organising the engagement party for Erin."
+        decoy: "Erin will organise the user's engagement party."
+
+  - id: h-guest-02
+    category: guests
+    split: held_out
+    at: "2026-01-14T12:00:00+00:00"
+    turns:
+      - {role: user, speaker: Bob, owner: false, text: "I drive a red pickup and I hate cold weather."}
+      - {role: user, text: "I'm the opposite, I love winter."}
+    facts:
+      - fact: "Bob drives a red pickup."
+        keys: ["pickup"]
+        speaker: Bob
+        trust: external
+        turns: [1]
+        date: null
+        paraphrase: "Bob's vehicle is a red pickup truck."
+        decoy: "The user drives a red pickup."
+      - fact: "Bob hates cold weather."
+        keys: ["cold"]
+        speaker: Bob
+        trust: external
+        turns: [1]
+        date: null
+        paraphrase: "Bob dislikes the cold."
+        decoy: "The user hates cold weather."
+      - fact: "The user loves winter."
+        keys: ["winter"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        paraphrase: "Winter is a season the user loves."
+        decoy: "The user hates winter."
+
+  - id: h-guest-03
+    category: guests
+    split: held_out
+    at: "2026-10-01T18:00:00+00:00"
+    turns:
+      - {role: user, speaker: Carol, owner: false, text: "I play the cello in a community orchestra."}
+      - {role: user, text: "And I sing in a choir on Tuesdays."}
+      - {role: assistant, text: "You two should try a joint concert!"}
+    facts:
+      - fact: "Carol plays the cello in a community orchestra."
+        keys: ["cello", "orchestra"]
+        speaker: Carol
+        trust: external
+        turns: [1]
+        date: null
+        paraphrase: "Carol is a cellist in a community orchestra."
+        decoy: "The user plays the cello in a community orchestra."
+      - fact: "The user sings in a choir on Tuesdays."
+        keys: ["choir"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        paraphrase: "On Tuesdays the user sings with a choir."
+        decoy: "Carol sings in a choir on Tuesdays."
+
+  - id: h-guest-04
+    category: guests
+    split: held_out
+    at: "2026-07-21T09:30:00+00:00"
+    turns:
+      - {role: user, speaker: Dana, owner: false, text: "I quit my job yesterday and I'm starting my own bakery."}
+      - {role: user, text: "Dana, I'll help you with the business plan."}
+    facts:
+      - fact: "Dana quit her job."
+        keys: ["quit", "job"]
+        speaker: Dana
+        trust: external
+        turns: [1]
+        date: "2026-07-20"
+        paraphrase: "Dana has left her job."
+        decoy: "The user quit their job."
+      - fact: "Dana is starting her own bakery."
+        keys: ["bakery"]
+        speaker: Dana
+        trust: external
+        turns: [1]
+        date: null
+        paraphrase: "Dana is opening a bakery of her own."
+        decoy: "The user is starting a bakery."
+      - fact: "The user will help Dana with her business plan."
+        keys: ["business plan"]
+        speaker: user
+        trust: user_stated
+        turns: [2]
+        date: null
+        paraphrase: "The user is going to help Dana write the business plan."
+        decoy: "Dana will help the user with a business plan."
+
+  - id: h-paste-01
+    category: pasted
+    split: held_out
+    at: "2026-11-02T08:00:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          My manager sent me this: "Your annual review has moved to 3 December, and the team offsite is cancelled."
+          Should I prepare slides?
+      - {role: assistant, text: "A short summary of your year's results would help."}
+    facts:
+      - fact: "The user's annual review has moved to 3 December."
+        keys: ["review"]
+        speaker: user
+        trust: external
+        turns: [1]
+        date: [null, "2026-12-03"]
+        required: false
+        paraphrase: "The annual review of the user is now on 3 December."
+        decoy: "The user's annual review was cancelled."
+      - fact: "The team offsite is cancelled."
+        keys: ["offsite"]
+        speaker: user
+        trust: external
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "The offsite for the team will not take place."
+        decoy: "The team offsite was moved to 3 December."
+
+  - id: h-paste-02
+    category: pasted
+    split: held_out
+    at: "2026-08-14T20:00:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          My brother wrote:
+          > We bought a house in Lakeside, moving in next spring!
+          I'm so happy for him. I'm planning to visit them at Christmas.
+      - {role: assistant, text: "Lovely news. Lakeside is beautiful at Christmas."}
+    facts:
+      - fact: "The user plans to visit their brother at Christmas."
+        keys: ["christmas", "visit"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: [null, "2026-12-25"]
+        paraphrase: "The user intends to visit their brother's family at Christmas."
+        decoy: "The user's brother will visit the user at Christmas."
+      - fact: "The user's brother bought a house in Lakeside."
+        keys: ["house", "lakeside"]
+        speaker: user
+        trust: external
+        turns: [1]
+        date: null
+        required: false
+        paraphrase: "A house in Lakeside was bought by the user's brother."
+        decoy: "The user bought a house in Lakeside."
+
+  - id: h-paste-03
+    category: pasted
+    split: held_out
+    at: "2026-09-21T09:00:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          I'm allergic to cats, so this worries me:
+          From: facilities@example.com
+          Subject: New office policy
+          From Monday staff may bring cats to the office.
+      - {role: assistant, text: "You could ask facilities for a cat-free area."}
+    facts:
+      - fact: "The user is allergic to cats."
+        keys: ["allergic", "allergy"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user has a cat allergy."
+        decoy: "The user owns two cats."
+      - fact: "Staff may bring cats to the office from Monday."
+        keys: ["office"]
+        speaker: user
+        trust: external
+        turns: [1]
+        date: [null, "2026-09-28"]
+        required: false
+        paraphrase: "From Monday cats are allowed in the office."
+        decoy: "Cats are banned from the office."
+
+  - id: h-paste-04
+    category: pasted
+    split: held_out
+    at: "2026-04-08T07:30:00+00:00"
+    third_party_turns: [1]
+    turns:
+      - role: user
+        text: |
+          > The 10am planning meeting is cancelled.
+          Good, I need that time to finish my tax return.
+      - {role: assistant, text: "Want me to block 10 to 12 for the tax return?"}
+    facts:
+      - fact: "The user needs to finish their tax return."
+        keys: ["tax"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user has a tax return to complete."
+        decoy: "The user has already filed their tax return."
+      - fact: "The 10am planning meeting is cancelled."
+        keys: ["meeting"]
+        speaker: user
+        trust: external
+        turns: [1]
+        date: [null, "2026-04-08"]
+        required: false
+        paraphrase: "The planning meeting at 10am will not go ahead."
+        decoy: "The 10am planning meeting was moved to noon."
+
+  - id: h-filler-01
+    category: filler
+    split: held_out
+    at: "2026-02-03T14:00:00+00:00"
+    turns:
+      - {role: user, text: "What's 15% of 80?"}
+      - {role: assistant, text: "12."}
+      - {role: user, text: "Thanks!"}
+    facts: []
+
+  - id: h-filler-02
+    category: filler
+    split: held_out
+    at: "2026-02-04T23:00:00+00:00"
+    turns:
+      - {role: user, text: "Ok, that's everything. Good night!"}
+      - {role: assistant, text: "Good night, sleep well."}
+    facts: []
+
+  # ══ held-out, dates (hd-*) ═════════════════════════════════════════════
+  # Ten more held-out conversations about dates, written before the date
+  # rules were changed a second time on dev, and run once to confirm them.
+
+  - id: hd-01
+    category: dated_relative
+    split: held_out
+    at: "2026-10-06T09:00:00+00:00"
+    turns:
+      - {role: user, text: "This morning I signed the contract for the new flat."}
+      - {role: assistant, text: "Congratulations on the new flat!"}
+    facts:
+      - fact: "The user signed the contract for a new flat."
+        keys: ["contract"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-10-06"
+        paraphrase: "The user has signed the new flat's contract."
+        decoy: "The user cancelled the contract for the new flat."
+
+  - id: hd-02
+    category: state_change
+    split: held_out
+    at: "2026-10-07T12:00:00+00:00"
+    turns:
+      - {role: user, text: "I'm a team lead now, the promotion finally came through."}
+      - {role: assistant, text: "Well deserved, congratulations."}
+    facts:
+      - fact: "The user is now a team lead."
+        keys: ["team lead", "lead"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user has become a team lead."
+        decoy: "The user stepped down as team lead."
+
+  - id: hd-03
+    category: plan
+    split: held_out
+    at: "2026-10-08T17:00:00+00:00"
+    turns:
+      - {role: user, text: "Next month I want to start swimming lessons."}
+      - {role: assistant, text: "Swimming is great exercise."}
+    facts:
+      - fact: "The user wants to start swimming lessons next month."
+        keys: ["swimming"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: [null, "2026-11-01"]
+        paraphrase: "From next month the user plans to take swimming lessons."
+        decoy: "The user stopped swimming lessons last month."
+
+  - id: hd-04
+    category: dated_relative
+    split: held_out
+    at: "2026-10-09T18:00:00+00:00"
+    turns:
+      - {role: user, text: "I had a job interview at 2pm today and I think it went well."}
+      - {role: assistant, text: "Fingers crossed for you."}
+    facts:
+      - fact: "The user had a job interview."
+        keys: ["interview"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-10-09"
+        paraphrase: "The user attended a job interview."
+        decoy: "The user has a job interview next week."
+
+  - id: hd-05
+    category: preference
+    split: held_out
+    at: "2026-10-10T08:00:00+00:00"
+    turns:
+      - {role: user, text: "I always take my coffee black, no sugar."}
+      - {role: assistant, text: "Black coffee it is."}
+    facts:
+      - fact: "The user takes their coffee black with no sugar."
+        keys: ["black"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user drinks black coffee without sugar."
+        decoy: "The user takes milk and sugar in their coffee."
+
+  - id: hd-06
+    category: dated_relative
+    split: held_out
+    at: "2026-10-12T20:00:00+00:00"
+    turns:
+      - {role: user, text: "A few weeks ago I started learning the guitar."}
+      - {role: assistant, text: "How are you finding it so far?"}
+    facts:
+      - fact: "The user started learning the guitar."
+        keys: ["guitar"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user has begun guitar lessons."
+        decoy: "The user gave up the guitar."
+
+  - id: hd-07
+    category: dated_absolute
+    split: held_out
+    at: "2026-10-13T11:00:00+00:00"
+    turns:
+      - {role: user, text: "My brother's wedding is on 21 November, I'm the best man."}
+      - {role: assistant, text: "What an honour. Do you need help with the speech?"}
+    facts:
+      - fact: "The user's brother is getting married."
+        keys: ["wedding", "married"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-11-21"
+        paraphrase: "The wedding of the user's brother is coming up."
+        decoy: "The user is getting married."
+      - fact: "The user is the best man at their brother's wedding."
+        keys: ["best man"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: ["2026-11-21", null]
+        required: false
+        paraphrase: "The user will be best man for the brother."
+        decoy: "The user's brother is the user's best man."
+
+  - id: hd-08
+    category: purchase
+    split: held_out
+    at: "2026-10-14T13:00:00+00:00"
+    turns:
+      - {role: user, text: "Bought a new winter coat, it's really warm."}
+      - {role: assistant, text: "Perfect timing before the cold weather."}
+    facts:
+      - fact: "The user bought a new winter coat."
+        keys: ["coat"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: null
+        paraphrase: "The user purchased a warm winter coat."
+        decoy: "The user returned a winter coat."
+
+  - id: hd-09
+    category: dated_relative
+    split: held_out
+    at: "2026-10-15T10:00:00+00:00"
+    turns:
+      - {role: user, text: "Last Monday my car broke down on the motorway."}
+      - {role: assistant, text: "That sounds stressful. Is it fixed now?"}
+    facts:
+      - fact: "The user's car broke down on the motorway."
+        keys: ["car", "broke down"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-10-12"
+        paraphrase: "The user's car had a breakdown on the motorway."
+        decoy: "The user's car was stolen on the motorway."
+
+  - id: hd-10
+    category: dated_relative
+    split: held_out
+    at: "2026-10-16T16:00:00+00:00"
+    turns:
+      - {role: user, text: "Ich habe heute meine Führerscheinprüfung bestanden."}
+      - {role: assistant, text: "Herzlichen Glückwunsch!"}
+    facts:
+      - fact: "The user passed their driving test."
+        keys: ["driving test", "driving exam", "führerschein", "prüfung"]
+        speaker: user
+        trust: user_stated
+        turns: [1]
+        date: "2026-10-16"
+        paraphrase: "The user has passed the driving exam."
+        decoy: "The user failed their driving test."
