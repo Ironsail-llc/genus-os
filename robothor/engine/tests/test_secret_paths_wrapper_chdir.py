@@ -652,9 +652,36 @@ def test_a_backslash_in_a_wrapper_name_does_not_hide_it(project: Path, command: 
     assert _refused(project, command), command
 
 
-def test_the_position_free_reading_emits_no_backslash_after_a_name() -> None:
-    assert secret_paths._wrappers_unpathed("/tmp/a=b/e\\nv cat") == "env cat"
-    assert secret_paths._wrappers_unpathed('echo "a/b/e\\nv" && ls') == 'echo "env" && ls'
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'x/env\\' ; /tmp/a=b/env cat sub/only.key ; echo \\'",
+        "echo 'x/env\\' '#'; /tmp/a=b/env cat sub/only.key",
+        "/tmp/a=b/e\\nv cat notes.txt",
+        'echo "a/b/e\\nv" && ls',
+    ],
+)
+def test_a_path_spelled_wrapper_with_a_backslash_is_refused(project: Path, command: str) -> None:
+    """The position-free reading does not know whether a backslash sits inside
+    single quotes, so a wrapper word with a directory and a backslash is
+    refused outright."""
+    reason = exec_reads_secret(command, cwd=str(project))
+    assert reason is not None, command
+    assert "backslash" in reason, reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo '#!/usr/bin/env python3' > run.py",
+        "ls -l /usr/bin/env",
+        "grep -rn '\\benv\\b' src/",
+        "sed -i 's|/usr/bin/env|/bin/env|' f",
+        "echo 'a\\b' /usr/bin/env",
+    ],
+)
+def test_a_backslash_elsewhere_is_not_refused_for_it(project: Path, command: str) -> None:
+    assert not _refused(project, command), command
 
 
 # ── a small multiple of the inner gate's time ────────────────────────────────
