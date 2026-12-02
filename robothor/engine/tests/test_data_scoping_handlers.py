@@ -555,6 +555,25 @@ class TestAffiliationReadsScoping:
         assert mock_list.call_args.kwargs["person_id"] == OWN_PERSON_ID
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "spelling", ["{" + OWN_PERSON_ID + "}", OWN_PERSON_ID.replace("-", "")]
+    )
+    async def test_list_affiliations_own_id_in_another_spelling_in_enforce(self, spelling):
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.list_affiliations_page") as mock_list,
+        ):
+            mock_list.return_value = self._page()
+            result = await _call(
+                "list_affiliations",
+                {"personId": spelling},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert mock_list.call_args.kwargs["person_id"] == OWN_PERSON_ID
+        assert [a["id"] for a in result["affiliations"]] == ["a1"]
+
+    @pytest.mark.asyncio
     async def test_list_affiliations_observe_logs_without_filtering(self, caplog):
         import logging
 
