@@ -116,3 +116,29 @@ def test_a_tool_turn_survives_a_checkpoint_round_trip_unchanged():
     secret = "Fake" + "Value0123456789abcdXYZ"
     leaked = {**tool_turn, "content": json.dumps({"content": json.dumps({"password": secret})})}
     assert secret not in json.dumps(_at_rest([leaked]))
+
+
+def test_a_stored_tool_turn_still_loses_a_short_named_credential():
+    """Stored copies keep main's stricter ``NAME=value`` rule for tool turns.
+
+    The live tool result keeps ``PASSWORD=hunter2x`` (too short to look like a
+    credential), but a checkpoint outlives the turn and must not. Resume still
+    reads the rest of the result, and a JSON member keeps its ordinary value.
+    """
+    import json
+
+    from robothor.engine.checkpoint import _at_rest, _redacted
+
+    for content in (
+        "exit 0\nPASSWORD=hunter2x\nready",
+        json.dumps({"stdout": "PASSWORD=hunter2x\nready", "exit_code": 0}),
+    ):
+        turn = {"role": "tool", "tool_call_id": "call_1", "content": content}
+        saved = _at_rest([turn])
+        assert "hunter2x" not in json.dumps(saved)
+        assert "ready" in saved[0]["content"]
+        resumed = _redacted(saved)
+        assert resumed == saved
+
+    kept = {"role": "tool", "tool_call_id": "call_2", "content": '{"password": "test"}'}
+    assert _at_rest([kept]) == [kept]
