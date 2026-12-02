@@ -840,7 +840,7 @@ example_agent = ["genus-plugin.yaml", "agents/**/*", "workflows/*", "patches/*",
 |---|---|---|
 | `agents` | a directory laid out like `templates/agents/core/main`: `manifest.template.yaml`, `instructions.template.md`, optional `setup.yaml` and `SKILL.md` | rendered by the agent-template installer — the same code as `genus agent install` — into `docs/agents/<id>.yaml` and the instruction file under the instance's `brain/`, and recorded in `.robothor/installed.yaml` with `source: plugin:<distribution>`. With no `setup.yaml`, the agent id is the directory name and the version is the plugin's. `.robothor/overrides/<id>.yaml` applies exactly as it does to any template |
 | `workflows` | a file | copied to `docs/workflows/<basename>` |
-| `patches` | `agent:` an agent id the plugin does **not** ship, `file:` a YAML file with top-level `install:` and `remove:` sections | each section has `set:` — a deep merge for mappings; any other value, lists included, replaces — `delete:`, a list of keys, dotted for nested ones, and `append:` / `detach:`, which add or take out single list items (see [Composable patches](#composable-patches-append-and-detach)). The order is `set`, `append`, `delete`, `detach`. A patch may not touch `id`. A patch whose target agent does not exist is skipped with a warning, and takes effect when that agent is installed. **A list replaces**: `set: {tools_allowed: [x]}` on an agent with no `tools_allowed` (which means every non-opt-in tool) narrows it to `x`. `append:` does not help there either: it refuses to create or fill an absent or empty `tools_allowed` (or `heartbeat_tools_allowed` / `worker_tools_allowed`), and only adds `x` to an allowlist the agent already has. To give an unrestricted agent a plugin tool that is opt-in, append it to `tools_opt_in` |
+| `patches` | `agent:` an agent id the plugin does **not** ship, `file:` a YAML file with top-level `install:` and `remove:` sections | each section has `set:` — a deep merge for mappings; any other value, lists included, replaces — `delete:`, a list of keys, dotted for nested ones, and `append:` / `detach:`, which add or take out single list items (see [Composable patches](#composable-patches-append-and-detach)). The order is `set`, `append`, `delete`, `detach`. A patch may not touch `id`. A patch whose target agent does not exist is skipped with a warning. **A list replaces**: `set: {tools_allowed: [x]}` on an agent with no `tools_allowed` (which means every non-opt-in tool) narrows it to `x`. `append:` does not help there either: it refuses to create or fill an absent or empty `tools_allowed` (or `heartbeat_tools_allowed` / `worker_tools_allowed`), and only adds `x` to an allowlist the agent already has. To give an unrestricted agent a plugin tool that is opt-in, append it to `tools_opt_in` |
 | `files` | `src`, `dest`, `mode` (`overwrite`, the default, or `if_missing`) | `dest` must be under `brain/`, `docs/workflows/` or `docs/hooks/`, be exactly `docs/webhooks.yaml`, or be one `<name>.yaml` directly in `docs/webhooks.d/`. `if_missing` never replaces a file that exists. `brain/` has ownership rules, below (all of these are instance paths) |
 
 ### Composable patches: `append` and `detach`
@@ -889,22 +889,14 @@ remove:                 # optional: without a detach, remove takes back what ins
   leaves the rest; an identity that is not there is a no-op. A `hooks` item in
   `detach` needs only `stream` and `event_type`.
 * **Remove.** `genus plugin remove` applies the `remove:` section; when it has
-  no `detach:`, the items the plugin **added** (recorded in the ledger) are
+  no `detach:`, the items the plugin last appended (recorded in the ledger) are
   detached for it. An upgrade that stops appending an item detaches it too,
   unless that would leave a tool allowlist empty: then the item is kept, the
   upgrade goes ahead with a warning naming the key, and the item is the
   operator's from then on (a later removal does not take it back).
-  An item the agent already had when the plugin appended it is not the
-  plugin's, so neither a removal nor an upgrade takes it away; an item that
-  moves from one of the plugin's patch files to another stays the plugin's.
-  A `remove: delete:` deletes only keys the patch's own `set:` created, so a
-  key the agent already had survives the removal (the original manifest is
-  kept once as `.pre-<distribution>`). A patch that never changed the agent
-  itself — it only matched what was there — is not undone at all. An upgrade
-  never detaches from a list the new release `set`s outright, nor an item it
-  still appends. `genus plugin sync --check`, the plan and the sync compose a
-  plugin's patches on an agent the same way, so the check is clean exactly
-  when the sync would change nothing.
+  Detach removes every identity the plugin declared — including one that was
+  already in the list before the plugin was installed (the original manifest is
+  kept once as `.pre-<distribution>`).
 * **Claims.** The ledger records each appended item as `hooks[<stream>:<event_type>]`
   or `<key>[<value>]`. Two plugins appending different items to the same list
   coexist; two appending the same identity are refused, as is one plugin
@@ -912,37 +904,28 @@ remove:                 # optional: without a detach, remove takes back what ins
 
 * **Patches survive a re-render.** When a plugin re-renders an agent it ships
   (an upgrade, a reinstall, or any sync where the file differs from its
-  render), the patches every other installed plugin recorded for that agent
-  are applied again, in distribution-name order. The agent on disk is always
-  the owner's render plus those patches, whichever plugins a sync touched and
-  in whatever order; an agent that already matches is not rewritten, and an
-  agent no other plugin patches is written exactly as rendered. When a
-  patching plugin writes to such an agent (installed later, or upgraded), that
-  agent alone is re-rendered straight after, so it settles on that one order;
-  the shipping plugin's other files wait for its own sync, and nothing is
-  re-rendered while its manifest cannot be read or its installed release has
-  not been synced (a `genus plugin sync` that applies the shipping plugin
-  later in the same run leaves the re-render to it). On an agent no plugin ships, items are added at
-  the end in the order the plugins were installed. Only plugins that are
-  installed and not disabled are applied this way; a disabled or removed plugin's patch is not
-  carried over a re-render, and `genus plugin enable` plus a sync puts it back.
-* **A waiting patch.** A patch whose agent is not installed yet is recorded and
-  takes effect when the agent arrives, whichever plugin writes it first; the
-  agent is backed up to `<agent>.yaml.pre-<distribution>` before that first
-  write. A patch that never took effect is not undone on removal, so removing
-  its plugin leaves an agent the operator made in the meantime untouched, and
-  an upgrade never detaches an item such a patch only declared. The plugin
-  that ships the agent applies a waiting patch only while the installed
-  release of the patching plugin still declares it. A
-  waiting patch the agent refuses (an `append:` to an allowlist it does not
-  have) fails `genus plugin sync --strict` whichever plugin a sync reaches first.
+  render), the patches every other installed, enabled plugin has applied to
+  that agent are applied again, in distribution-name order. The agent on disk
+  is always the owner's render plus those patches, whichever plugins a sync
+  touched and in whatever order; an agent that already matches is not
+  rewritten, and an agent no other plugin patches is written exactly as
+  rendered. When a patching plugin writes to such an agent (installed later,
+  or upgraded), that agent alone is re-rendered straight after, so it settles
+  on that one order; nothing is re-rendered while the shipping plugin's
+  manifest cannot be read or its installed release has not been synced, and a
+  `genus plugin sync` that applies the shipping plugin later in the same run
+  leaves the re-render to it. A disabled or removed plugin's patch is not
+  carried over a re-render; `genus plugin enable` plus a sync puts it back. A
+  patch the re-render refuses (an `append:` to an allowlist the new render no
+  longer has) fails `genus plugin sync --strict` as the patching plugin's
+  failure, whichever plugin a sync reaches first.
 * **Checking.** `genus plugin sync --check` writes nothing and exits `1`,
-  naming the agent and the plugin, when an installed, enabled plugin's patch is
-  not in effect, or its list items on a plugin-shipped agent are not in the
-  order the re-render gives — read from the
-  installed plugins, so one installed but not yet synced counts; `genus plugin
-  sync` puts it back. It exits `2` when an installed plugin's manifest cannot be
-  read.
+  naming the agent and the plugin, when a sync would still change an agent an
+  installed, enabled plugin patches — it runs the sync's own patch steps on
+  copies — or when a plugin-shipped agent's patched lists are not in the order
+  the re-render gives. It reads the installed plugins, so one installed but not
+  yet synced counts; `genus plugin sync` puts it right. It exits `2` when an
+  installed plugin's manifest cannot be read.
 
 A patch that uses `append:` or `detach:` belongs to a plugin that declares
 contract `2.0` (see [The rules, and why](#the-rules-and-why)).
