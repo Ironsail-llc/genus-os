@@ -178,5 +178,17 @@
     "package": "tar",
     "reason": "non-finite PAX size (Infinity) bypasses validation, causing extraction entry loss and an uncaught exception when re-packing; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
     "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-xm6h-2993-3ch9",
+    "package": "tar",
+    "reason": "pathReservations.getDirs() quadratic memory amplification via unbounded symlink linkpath depth — uncatchable OOM process kill; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-9hmx-4f52-v64x",
+    "package": "tar",
+    "reason": "decompression within the ratio limit is buffered in memory without backpressure, and zero-size entries queue without bound; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
+    "added": "2026-12-02"
   }
 ]
