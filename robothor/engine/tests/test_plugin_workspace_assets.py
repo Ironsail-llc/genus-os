@@ -1909,8 +1909,12 @@ def test_append_to_a_scalar_list_upserts_by_value(ws, capsys) -> None:
     assert _install(ws, **_patcher(_BETA, beta)) == 0, capsys.readouterr().err
     assets.retire(_ALPHA)
     data = _main(ws)
-    # the derived detach takes back exactly what alpha appended
-    assert data["bootstrap_files"] == ["brain/agents/main.d/beta-plugin.md"]
+    # the derived detach takes back exactly what alpha added: base.md was
+    # already the agent's, so it stays
+    assert data["bootstrap_files"] == [
+        "brain/agents/main.d/base.md",
+        "brain/agents/main.d/beta-plugin.md",
+    ]
     assert data["warmup"]["memory_blocks"] == []
 
 
@@ -2172,13 +2176,22 @@ def test_append_never_fills_an_empty_allowlist(ws, capsys) -> None:
     assert _main(ws)["tools_allowed"] == []
 
 
+def _trim_allowlist_to(ws, tools: list[str]) -> None:
+    """The operator narrows the agent's allowlist by hand."""
+    data = _main(ws)
+    data["tools_allowed"] = tools
+    (ws / _MAIN_YAML).write_text(yaml.safe_dump(data, sort_keys=False))
+
+
 def test_removal_never_empties_a_tool_allowlist(ws, capsys) -> None:
-    """Detaching the last item would turn "only these tools" into "every tool"."""
+    """Detaching the last item would turn "only these tools" into "every tool".
+    The plugin added alpha_probe; the operator then trimmed the list to it."""
     from robothor.plugins import assets
 
-    (ws / _MAIN_YAML).write_text(_MAIN + "tools_allowed: [alpha_probe]\n")
+    (ws / _MAIN_YAML).write_text(_MAIN + "tools_allowed: [read_file]\n")
     patch = "install:\n  append:\n    tools_allowed: [alpha_probe]\n"
     assert _install(ws, **_patcher(_ALPHA, patch)) == 0, capsys.readouterr().err
+    _trim_allowlist_to(ws, ["alpha_probe"])
     report = assets.retire(_ALPHA)
     assert _main(ws)["tools_allowed"] == ["alpha_probe"]
     assert any("tools_allowed" in w and "every tool" in w for w in report.warnings)
@@ -2187,10 +2200,12 @@ def test_removal_never_empties_a_tool_allowlist(ws, capsys) -> None:
 def test_an_upgrade_that_drops_the_last_allowlist_item_keeps_it_and_proceeds(ws, capsys) -> None:
     """The operator already restricted the agent to the one tool v1 appended;
     v2 stops appending it. Detaching it would empty the allowlist (every
-    tool), so the item stays, the upgrade goes ahead and says so."""
-    (ws / _MAIN_YAML).write_text(_MAIN + "tools_allowed: [alpha_probe]\n")
+    tool), so the item stays, the upgrade goes ahead and says so. (v1 added
+    the tool; the operator then trimmed the list to it.)"""
+    (ws / _MAIN_YAML).write_text(_MAIN + "tools_allowed: [read_file]\n")
     v1 = "install:\n  append:\n    tools_allowed: [alpha_probe]\n    hooks:\n" + _HOOK_A
     assert _install(ws, **_patcher(_ALPHA, v1)) == 0, capsys.readouterr().err
+    _trim_allowlist_to(ws, ["alpha_probe"])
     capsys.readouterr()
     v2 = "install:\n  append:\n    hooks:\n" + _HOOK_A
     assert _install(ws, **_patcher(_ALPHA, v2, version="1.1.0")) == 0, capsys.readouterr().err
@@ -2214,10 +2229,12 @@ def test_an_upgrade_that_drops_an_allowlist_item_others_remain_beside_detaches_i
 
 
 def test_an_upgrade_that_drops_the_whole_patch_keeps_the_last_allowlist_item(ws, capsys) -> None:
-    """The stale-patch path: v2 ships no patch for the agent at all."""
-    (ws / _MAIN_YAML).write_text(_MAIN + "tools_allowed: [alpha_probe]\n")
+    """The stale-patch path: v2 ships no patch for the agent at all. (v1
+    added the tool; the operator then trimmed the list to it.)"""
+    (ws / _MAIN_YAML).write_text(_MAIN + "tools_allowed: [read_file]\n")
     v1 = "install:\n  append:\n    tools_allowed: [alpha_probe]\n"
     assert _install(ws, **_patcher(_ALPHA, v1)) == 0, capsys.readouterr().err
+    _trim_allowlist_to(ws, ["alpha_probe"])
     capsys.readouterr()
     v2 = _patcher(_ALPHA, v1, version="1.1.0")
     v2["manifest"] = v2["manifest"].split("patches:")[0]

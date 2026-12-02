@@ -831,3 +831,154 @@ def test_an_unreadable_waiting_patch_does_not_stop_the_owner_installing(fleet, c
     fleet.sync_one("omega-owner")
     assert (fleet.ws / AGENT_YAML).is_file()
     assert fleet.tools() == BASE
+
+
+# --- a patch's own effect, and the release's explicit lists, come first -----
+
+
+def test_cleanup_for_a_sibling_never_marks_a_waiting_patch_as_applied(fleet) -> None:
+    """Orion 4770437252: the escalation patch only ever matched the
+    operator's value; cleaning up the other file's dropped tool must not
+    make it 'applied', or a later release would delete the operator's key."""
+    tool = "install:\n  append:\n    tools_allowed:\n      - {tool}\n"
+    esc = "install:\n  set:\n    escalation:\n      channel: ops\nremove:\n  delete:\n    - escalation\n"
+    fleet.put(_file_patcher("1.0.0", {"a.yaml": tool.format(tool="card_lookup"), "b.yaml": esc}))
+    fleet.sync_one("alpha-patcher")  # both wait
+    _operator_agent(fleet)
+    path = fleet.ws / AGENT_YAML
+    path.write_text(path.read_text() + "escalation:\n  channel: ops\n")
+    fleet.sync_one("alpha-patcher")  # a adds its tool; b matches the operator and stays waiting
+    fleet.put(_file_patcher("2.0.0", {"b.yaml": esc, "a.yaml": tool.format(tool="log_contact")}))
+    fleet.sync_one("alpha-patcher")
+    assets.retire("alpha-patcher")  # b never took effect: its removal must not run
+    assert yaml.safe_load(path.read_text())["escalation"] == {"channel": "ops"}
+
+
+def test_a_release_that_sets_a_list_outright_keeps_every_item_it_sets(fleet) -> None:
+    """Orion 4770437238: v2 replaces tools_denied outright; generated
+    cleanup of what v1 appended must not take an item back out of it."""
+    fleet.put(
+        _file_patcher(
+            "1.0.0",
+            {
+                "a.yaml": "install:\n  append:\n    tools_denied:\n      - web_fetch\n",
+                "b.yaml": "install:\n  set:\n    plugin_note: v1\n",
+            },
+        )
+    )
+    _operator_agent(fleet)
+    path = fleet.ws / AGENT_YAML
+    path.write_text(path.read_text() + "tools_denied:\n  - send_email\n")
+    fleet.sync_one("alpha-patcher")
+    fleet.put(
+        _file_patcher(
+            "2.0.0",
+            {
+                "a.yaml": "install:\n  set:\n    tools_denied: [send_email, web_fetch, exec]\n",
+                "b.yaml": "install:\n  set:\n    plugin_note: v1\n",
+            },
+        )
+    )
+    assert fleet.check() == 1
+    fleet.sync_one("alpha-patcher")
+    assert yaml.safe_load(path.read_text())["tools_denied"] == ["send_email", "web_fetch", "exec"]
+    assert fleet.check() == 0
+
+
+# --- property: generated patch histories -----------------------------------
+#
+# An operator-owned agent with the operator's own allowlist, denylist and
+# escalation. One plugin ships 1-3 patch files over 2-3 releases: items
+# appended, dropped and moved between files, lists set outright, a
+# plugin-own key set and deleted on removal, and a no-op set of the
+# operator's own escalation that deletes it on removal (it never took
+# effect, so that must never run). Sometimes the first release waits for the
+# agent. Then the plugin is removed.
+#
+# (a) The operator's own items and settings survive every upgrade and the
+#     removal: nothing a patch did not add is ever detached or deleted.
+# (b) plan, --check and apply agree: after every sync --check is clean, and
+#     when --check is clean before a sync, the sync changes nothing.
+
+import random  # noqa: E402
+
+_OP_ALLOWED = ["list_tasks", "create_note"]
+_OP_DENIED = ["send_email"]
+_OP_ESCALATION = {"channel": "ops"}
+_PLUGIN_ALLOWED = ["card_lookup", "log_contact", "ledger_read"]
+_PLUGIN_DENIED = ["web_fetch", "exec"]
+
+
+def _random_file(rng: random.Random) -> str:
+    install: dict = {}
+    remove: dict = {}
+    allowed = rng.sample(_PLUGIN_ALLOWED + _OP_ALLOWED[:1], rng.randint(0, 2))
+    if allowed:
+        install.setdefault("append", {})["tools_allowed"] = allowed
+    kind = rng.choice(["append", "set", "none"])
+    if kind == "append":
+        install.setdefault("append", {})["tools_denied"] = rng.sample(
+            _PLUGIN_DENIED + _OP_DENIED, rng.randint(1, 2)
+        )
+    elif kind == "set":
+        extra = rng.sample(_PLUGIN_DENIED, rng.randint(0, 2))
+        install.setdefault("set", {})["tools_denied"] = [*_OP_DENIED, *extra]
+    if rng.random() < 0.4:
+        install.setdefault("set", {})["plugin_note"] = rng.choice(["a", "b"])
+        remove.setdefault("delete", []).append("plugin_note")
+    if rng.random() < 0.3:
+        install.setdefault("set", {})["escalation"] = dict(_OP_ESCALATION)
+        remove.setdefault("delete", []).append("escalation")
+    if not install:
+        install = {"set": {"plugin_note": "a"}}
+    body = {"install": install}
+    if remove:
+        body["remove"] = remove
+    return yaml.safe_dump(body, sort_keys=False)
+
+
+def _releases(rng: random.Random) -> list[dict[str, str]]:
+    names = ["a.yaml", "b.yaml", "c.yaml"]
+    out = []
+    for _ in range(rng.randint(2, 3)):
+        files = rng.sample(names, rng.randint(1, 3))
+        out.append({name: _random_file(rng) for name in files})
+    return out
+
+
+def _operator_items_survive(data: dict) -> None:
+    allowed = data.get("tools_allowed") or []
+    denied = data.get("tools_denied") or []
+    assert all(t in allowed for t in _OP_ALLOWED), allowed
+    assert all(t in denied for t in _OP_DENIED), denied
+    assert data.get("escalation") == _OP_ESCALATION, data.get("escalation")
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_generated_patch_histories_keep_operator_settings_and_agree(fleet, seed) -> None:
+    rng = random.Random(seed)
+    releases = _releases(rng)
+    path = fleet.ws / AGENT_YAML
+    operator_manifest = (
+        _AGENT_MANIFEST.format(version="1.0.0", description="Hand made")
+        + "tools_denied:\n  - send_email\nescalation:\n  channel: ops\n"
+    )
+    waits = rng.random() < 0.4
+    if not waits:
+        path.write_text(operator_manifest)
+    for number, files in enumerate(releases, start=1):
+        fleet.put(_file_patcher(f"{number}.0.0", files))
+        if path.is_file():
+            clean_before = fleet.check() == 0
+            before = yaml.safe_load(path.read_text())
+        fleet.sync_one("alpha-patcher")
+        if not path.is_file():
+            path.write_text(operator_manifest)  # the operator makes the agent meanwhile
+            continue
+        data = yaml.safe_load(path.read_text())
+        _operator_items_survive(data)
+        assert fleet.check() == 0, (seed, number, releases)
+        if clean_before:
+            assert data == before, (seed, number, releases)
+    assets.retire("alpha-patcher")
+    _operator_items_survive(yaml.safe_load(path.read_text()))
