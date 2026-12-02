@@ -231,7 +231,7 @@ def test_the_command_after_an_env_option_value_is_judged(project: Path, command:
 
 
 @pytest.mark.parametrize(
-    "command", ["env -a x ls", "env --argv0 x ls", "env -ax ls", "env -iu FOO ls"]
+    "command", ["env -u FOO ls", "env -uFOO ls", "env --unset=FOO ls", "env -i ls"]
 )
 def test_an_env_option_value_with_a_harmless_command_is_allowed(
     project: Path, command: str
@@ -294,7 +294,9 @@ def test_an_option_after_a_value_is_still_an_env_option(project: Path, command: 
 
 
 def test_an_option_after_a_value_with_a_harmless_command_is_allowed(project: Path) -> None:
-    assert not _refused(project, "env -u FOO -a x ls")
+    assert not _refused(project, "env -u FOO -i ls")
+    # `-a` is an option the guard does not read, whatever command follows.
+    assert _refused(project, "env -u FOO -a x ls")
 
 
 # ── the rewritten reading never raises where the written one does not ────────
@@ -571,6 +573,90 @@ def test_the_position_free_reading_is_judged_whenever_its_text_differs(
     assert unpathed in naming
 
 
+# ── an env option the guard does not read is refused ────────────────────────
+
+_COMMENTED = "# Let's check\n{}\n# That's all"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        _COMMENTED.format("env -a x cat server.key"),
+        _COMMENTED.format("/usr/bin/env -a x cat server.key"),
+        _COMMENTED.format("ls ~/.ssh | env -a x xargs cat"),
+        _COMMENTED.format("env -iu FOO cat server.key"),
+        "/tmp/a=b/env -a x cat sub/only.key",
+        "/tmp/a=b/env -iu FOO cat sub/only.key",
+        "env -a x ls",
+        "env --argv0 x ls",
+        "env -ax ls",
+        "env -iu FOO ls",
+        "env -P /bin cat server.key",
+        "env --ign ls",
+        "env -x ls",
+        "stdbuf -oL env -P /bin -C sub cat only.key",
+        "find . -exec nice -n 5 env -iCsub cat only.key ;",
+        "xargs nice -n 5 env -S 'cat server.key'",
+        "/usr/bin/env /a=b/timeout cat server.key",
+        "/usr/bin/env /a=b/nice",
+    ],
+)
+def test_an_env_option_the_guard_does_not_read_is_refused(project: Path, command: str) -> None:
+    reason = exec_reads_secret(command, cwd=str(project))
+    assert reason is not None, command
+
+
+def test_the_refusal_names_the_env_option(project: Path) -> None:
+    reason = exec_reads_secret("env -a x cat notes.txt", cwd=str(project))
+    assert reason is not None
+    assert "`-a`" in reason, reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env FOO=1 ls",
+        "env -i ls",
+        "env - ls",
+        "env -iv ls",
+        "env --ignore-environment ls",
+        "env -u FOO ls",
+        "env -uFOO ls",
+        "env --unset FOO ls",
+        "env --unset=FOO ls",
+        "env -- ls",
+        "env -C sub cat notes.txt",
+        "/usr/bin/env python3 script.py",
+        "/usr/bin/env -i FOO=1 ls",
+    ],
+)
+def test_env_options_the_guard_reads_are_allowed(project: Path, command: str) -> None:
+    assert not _refused(project, command), command
+
+
+# ── a backslash inside a path-spelled wrapper's name ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "/tmp/a=b/e\\nv cat sub/only.key",
+        "/tmp/a=b/\\env cat sub/only.key",
+        "/opt/x=y/s\\udo cat sub/only.key",
+        "/usr/bin/\\env cat server.key",
+        "# don't\n/usr/bin/\\env cat sub/only.key\n# isn't",
+        "ls ~/.ssh | /tmp/a=b/\\env xargs cat",
+    ],
+)
+def test_a_backslash_in_a_wrapper_name_does_not_hide_it(project: Path, command: str) -> None:
+    assert _refused(project, command), command
+
+
+def test_the_position_free_reading_emits_no_backslash_after_a_name() -> None:
+    assert secret_paths._wrappers_unpathed("/tmp/a=b/e\\nv cat") == "env cat"
+    assert secret_paths._wrappers_unpathed('echo "a/b/e\\nv" && ls') == 'echo "env" && ls'
+
+
 # ── linear in the command's length ───────────────────────────────────────────
 
 
@@ -606,22 +692,29 @@ def _timed(gate, command: str) -> float:
 
 
 @pytest.mark.parametrize(
-    "shape", ["quoted path wrappers", "unbalanced quote after path wrappers", "many path wrappers"]
+    ("path_unit", "bare_unit"),
+    [
+        ("/usr/bin/env ", "env "),
+        ("/usr/bin/env -i ", "env -i "),
+        ("/usr/bin/sudo /usr/bin/env -i ", "sudo env -i "),
+    ],
 )
-def test_the_printing_gate_scales_linearly(project: Path, shape: str) -> None:
-    unit = {
-        "quoted path wrappers": "\"/usr/bin/env\" '-i' ",
-        "unbalanced quote after path wrappers": "/usr/bin/env cat notes.txt; ",
-        "many path wrappers": "/usr/bin/sudo /bin/env ",
-    }[shape]
-    times = []
-    for size in (50_000, 100_000, 200_000):
-        command = unit * (size // len(unit)) + ("'" if "unbalanced" in shape else "cat notes.txt")
-        times.append(
-            min(_timed(lambda c: exec_reads_secret(c, cwd=str(project)), command) for _ in range(3))
-        )
-    assert times[1] < 3 * times[0] + 0.02, times
-    assert times[2] < 3 * times[1] + 0.02, times
+def test_a_path_spelled_chain_costs_a_small_multiple_of_the_same_chain_bare(
+    project: Path, path_unit: str, bare_unit: str
+) -> None:
+    """Rewriting a path-spelled wrapper only produces text anyone could type
+    bare, so the gate on a path-spelled chain is bounded by the inner gate on
+    the same chain written bare."""
+    count = 100_000 // len(path_unit)
+    spelled = path_unit * count + "cat notes.txt"
+    bare = bare_unit * count + "cat notes.txt"
+    outer = min(_timed(lambda c: exec_reads_secret(c, cwd=str(project)), spelled) for _ in range(3))
+    inner = min(
+        _timed(lambda c: secret_paths._exec_reads_secret(c, cwd=str(project)), bare)
+        for _ in range(3)
+    )
+    assert outer < 2.0, outer
+    assert outer <= 6 * inner + 0.05, (outer, inner)
 
 
 @pytest.mark.parametrize("shape", sorted(_ADVERSARIAL))
