@@ -828,13 +828,17 @@ async def _execute_tool(
     # Only these writes, and only when the native handler owns the call: every
     # other write keeps the caller's fingerprint (so a retry still finds an
     # effect recorded before this ran), and an adapter-owned tool receives the
-    # arguments exactly as sent, matching its own schema.
+    # arguments exactly as sent, matching its own schema. The route is decided
+    # once, here: an adapter registered while admission awaits the database
+    # must not receive arguments already rewritten for the native handler.
+    native_only = False
     if name in _FINGERPRINT_CHECKED_WRITES:
         from robothor.crm.tool_ids import normalize_id_arguments
         from robothor.engine.tools import get_registry
 
         if not get_registry().get_adapter_route(name):
             normalize_id_arguments(name, args)
+            native_only = True
 
     # ── A `tenant` argument: may this call act in that tenant? ──
     # Decided against the run's OWN context, before anything is reserved or
@@ -855,7 +859,12 @@ async def _execute_tool(
 
     from robothor.engine.runtime.effect_dispatch import invoke
 
-    return await invoke(name, args, ctx, lambda: _dispatch_admitted(name, args, ctx, crossing))
+    return await invoke(
+        name,
+        args,
+        ctx,
+        lambda: _dispatch_admitted(name, args, ctx, crossing, native_only=native_only),
+    )
 
 
 async def _dispatch_admitted(
@@ -863,12 +872,15 @@ async def _dispatch_admitted(
     args: dict[str, Any],
     ctx: ToolContext,
     crossing: Any = None,
+    *,
+    native_only: bool = False,
 ) -> dict[str, Any]:
     agent_id, run_id, tenant_id = ctx.agent_id, ctx.run_id, ctx.tenant_id
     user_id, workspace, is_benchmark = ctx.user_id, ctx.workspace, ctx.is_benchmark
     from robothor.engine.tools import get_registry
 
-    route = get_registry().get_adapter_route(name)
+    # `native_only`: _execute_tool already chose the native handler for this call.
+    route = None if native_only else get_registry().get_adapter_route(name)
     if route:
         from robothor.engine.mcp_client import get_mcp_client_pool
 
