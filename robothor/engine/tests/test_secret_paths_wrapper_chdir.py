@@ -322,9 +322,14 @@ _ADVERSARIAL = {
     "unbalanced quote after path wrappers": _long("/usr/bin/env cat notes.txt; ", suffix="'"),
 }
 
-#: The multiple of the inner gate's time a shape may take. An unbalanced quote
-#: makes both readings fall back to the loose split, which costs the most.
-_ALLOWED_MULTIPLE = {"unbalanced quote after path wrappers": 5}
+#: The multiple of the inner gate's time a shape may take. With every wrapper
+#: spelled with a path, the second reading judges commands the first never
+#: reached, so it costs more than the first; an unbalanced quote makes both
+#: fall back to the loose split, which costs the most.
+_ALLOWED_MULTIPLE = {
+    "quoted path wrappers": 4,
+    "unbalanced quote after path wrappers": 5,
+}
 
 
 def _timed(gate, command: str) -> float:
