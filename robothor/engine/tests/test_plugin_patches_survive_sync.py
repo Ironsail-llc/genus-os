@@ -536,3 +536,37 @@ def test_sync_check_errors_when_an_installed_manifest_cannot_be_read(fleet, caps
     path.write_text(yaml.safe_dump(data, sort_keys=False))
     (fleet.root / "alpha-patcher-1.0.0" / "alpha_patcher" / "genus-plugin.yaml").unlink()
     assert fleet.check() == 2
+
+
+def test_sync_check_passes_after_sync_when_a_plugin_re_appends_an_owner_item(fleet, capsys) -> None:
+    """Two patch files: the first appends a new tool, the second one the owner
+    already ships. Apply's own steps move that item; the owner's re-render puts
+    it back. The check compares what the sync leaves, so it is clean."""
+    spec = _patcher("alpha-patcher", ["card_lookup"])
+    spec["manifest"] += f"  - agent: {AGENT}\n    file: patches/second.patch.yaml\n"
+    spec["files"]["alpha_patcher/patches/second.patch.yaml"] = (
+        "install:\n  append:\n    tools_allowed:\n      - list_tasks\n"
+    )
+    _owner_installed(fleet, "omega-owner")
+    fleet.put(spec)
+    assert fleet.sync_all() == 0, capsys.readouterr().err
+    assert fleet.tools() == [*BASE, "card_lookup"]
+    capsys.readouterr()
+    assert fleet.check() == 0, capsys.readouterr().out
+
+
+def test_an_owner_patch_file_that_cannot_be_read_does_not_abort_a_patcher_install(
+    fleet, capsys
+) -> None:
+    owner = _owner("omega-owner")
+    owner["manifest"] = owner["manifest"].replace("contract_version: 1", "contract_version: 2")
+    owner["manifest"] += "patches:\n  - agent: other-agent\n    file: patches/other.patch.yaml\n"
+    owner["files"]["omega_owner/patches/other.patch.yaml"] = "install:\n  set:\n    note: a\n"
+    fleet.put(owner)
+    assert fleet.sync_all() == 0, capsys.readouterr().err
+    unreadable = fleet.root / "omega-owner-1.0.0" / "omega_owner" / "patches" / "other.patch.yaml"
+    unreadable.write_bytes(b"install:\n  set:\n    note: \xff\xfe\n")
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
+    report = fleet.sync_one("alpha-patcher")
+    assert fleet.tools() == [*BASE, "card_lookup"]
+    assert any("omega-owner" in w for w in report.warnings)
