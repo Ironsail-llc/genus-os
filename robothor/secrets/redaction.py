@@ -272,6 +272,12 @@ def _redact_assignment(match: re.Match[str]) -> str:
     if body and _VALUE_IS_A_REFERENCE.match(body):
         # A pointer to the credential, not the credential.
         return match.group(0)
+    if body == PLACEHOLDER or (
+        body == PLACEHOLDER[:-1] and match.string.startswith(PLACEHOLDER[-1], match.end())
+    ):
+        # Already redacted. The value class stops before ``>``, so the second
+        # pass of a checkpoint restore read ``<redacted`` and left ``>>``.
+        return match.group(0)
     if quote:
         return f"{name}={quote}{PLACEHOLDER}{quote}"
     return f"{name}={PLACEHOLDER}"
@@ -574,6 +580,24 @@ def redact(text: str) -> str:
         return PLACEHOLDER
 
 
+def _redact_stored_tool_text(text: str) -> str:
+    """:func:`redact` for a tool turn in a STORED copy (checkpoint, history, export).
+
+    The strict ``NAME=value`` pass of :func:`redact`: a stored copy outlives
+    the turn, so ``PASSWORD=hunter2x`` goes even though the live result kept
+    it. JSON members get the tool-result judgement, so a file the agent read
+    (``{"password": "test"}``) reads the same after a resume.
+    """
+    if not text:
+        return text
+    try:
+        known = _redact_known(text) if _known_snapshot else text
+        named = _ASSIGNMENT.sub(_redact_assignment, cut_private_input(known))
+        return _redact_shapes(named, result=True)
+    except Exception:  # noqa: BLE001 - pragma: no cover - a regex that cannot fail
+        return PLACEHOLDER
+
+
 #: argparse's own wording, and the only message whose tail is raw ``argv``.
 _UNRECOGNIZED_RE = re.compile(r"(unrecognized arguments:\s*)(.+)\Z", re.IGNORECASE | re.DOTALL)
 
@@ -722,9 +746,9 @@ def redact_message(message: Any) -> Any:
     if not isinstance(message, dict):
         return message
     cleaned = redact_assistant_turn(message)
-    # A tool turn is a tool result: the rule the live turn used, so a resumed
-    # agent reads the same file it read before.
-    scrub = redact_result_text if cleaned.get("role") == "tool" else redact
+    # A tool turn keeps the strict ``NAME=value`` rule, but its JSON members
+    # are judged as a tool result's, so a resumed agent reads the same file.
+    scrub = _redact_stored_tool_text if cleaned.get("role") == "tool" else redact
     content = cleaned.get("content")
     if isinstance(content, str) and content:
         scrubbed = scrub(content)
