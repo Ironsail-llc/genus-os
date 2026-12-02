@@ -2,10 +2,11 @@
 
 * A known wrapper spelled with a path (``/usr/bin/env``, ``./sudo``) is also
   judged as if it were spelled bare, so the command it wraps is checked.
-* ``env`` with ``-C``/``--chdir`` (it runs the command somewhere else) or
-  ``-S``/``--split-string`` (it builds the command line from one string) is
-  refused, in any spelling: an option cluster, an attached value, an
-  abbreviated long option.
+* ``env -S``/``--split-string`` (it builds the command line from one string)
+  is refused in any spelling, and so is an ``env -C``/``--chdir`` the guard
+  does not follow: one inside an option cluster (``-iC``), an abbreviated
+  ``--ch``, more than one, or one behind ``-u NAME``. A single plain
+  ``-C DIR`` is still followed into ``DIR``, as before.
 
 Both only ever add a refusal. Whatever the guard refused before is still
 refused, which the property test checks against the unchanged inner gates.
@@ -126,7 +127,9 @@ def test_a_path_spelled_wrapper_does_not_hide_a_pipeline_reader(project: Path) -
         "sudo env --chdir sub cat link.txt",
         "timeout 5 env -C sub cat only.key",
         "env -i env -C sub cat only.key",
-        "env -C sub cat notes.txt",
+        "env -C . env -C sub cat only.key",
+        "env -C sub -C . cat only.key",
+        "env -a x -C sub cat only.key",
         "env -S 'cat sub/only.key'",
         "env -S'cat sub/only.key'",
         "env -vS 'cat sub/only.key'",
@@ -139,8 +142,7 @@ def test_a_path_spelled_wrapper_does_not_hide_a_pipeline_reader(project: Path) -
     ],
 )
 def test_env_that_moves_or_respells_its_command_is_refused(project: Path, command: str) -> None:
-    reason = exec_reads_secret(command, cwd=str(project))
-    assert reason is not None, command
+    assert _refused(project, command), command
 
 
 # ── ordinary commands stay allowed ───────────────────────────────────────────
@@ -163,6 +165,9 @@ def test_env_that_moves_or_respells_its_command_is_refused(project: Path, comman
         "grep -C 3 env notes.txt",
         "git -C sub status",
         "make -C sub",
+        "env -C sub cat notes.txt",
+        "/usr/bin/env --chdir=sub cat notes.txt",
+        "env -i -C sub ls",
         "cat notes.txt",
         "ls /usr/bin/env",
     ],

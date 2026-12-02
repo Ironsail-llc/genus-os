@@ -1555,7 +1555,7 @@ def _read_operands(command: str) -> list[str]:
     return [f.strip("'\"") for f in found if f.strip("'\"")]
 
 
-def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
+def _exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
     """The reason a shell command is refused, or None when it may run.
 
     Refused: a printing command (``cat``, ``grep``, ``head``, ``sed``,
@@ -1716,6 +1716,134 @@ def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
                         "upload one."
                     )
     return None
+
+
+#: One shell word of the raw command text: unquoted characters, escapes and
+#: quoted strings. Each alternative starts with a different character, so the
+#: scan is linear in the command's length.
+_SHELL_WORD = re.compile(r"""(?:[^\s;&|()<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+""")
+
+
+def _wrappers_spelled_bare(command: str) -> str:
+    """*command* with each known wrapper spelled with a path (``/usr/bin/env``,
+    ``'./sudo'``) replaced by its bare name, so the walk that skips wrappers
+    reaches the command it wraps. Every other word is left as written."""
+
+    def bare(match: re.Match[str]) -> str:
+        word = match.group(0)
+        value = word.replace("'", "").replace('"', "").replace("\\", "")
+        if "/" not in value or "=" in value:
+            return word
+        name = value.rsplit("/", 1)[-1]
+        return name if name in _WRAPPERS or name == "env" else word
+
+    return _SHELL_WORD.sub(bare, command)
+
+
+#: ``env`` long options that take the next word as a value, and short options
+#: that take the rest of their cluster (or the next word). GNU accepts any
+#: unambiguous prefix of a long option, so a prefix counts.
+_ENV_VALUE_LONGS = ("unset", "argv0")
+_ENV_VALUE_SHORTS = frozenset("uaP")
+
+_ENV_UNFOLLOWED_REFUSAL = (
+    "refused: this `env` runs its command in a directory, or from a string, this "
+    "guard does not follow (`-S`/`--split-string`, `-C` inside an option cluster "
+    "such as `-iC`, an abbreviated `--chdir`, or more than one `-C`). `cd` to the "
+    "directory first, or spell the command out, instead."
+)
+
+
+def _env_option(option: str) -> tuple[str | None, bool]:
+    """``(kind, takes_next)`` for one ``env`` option word. *kind* is ``chdir``
+    or ``split`` for those options in any spelling (``-iC``, ``-Sx``,
+    ``--ch=d``), else None; *takes_next* is whether the next word is the
+    option's value (``-u NAME``, ``-C DIR``)."""
+    if option.startswith("--"):
+        name, eq, _ = option[2:].partition("=")
+        if not name:
+            return None, False
+        if "chdir".startswith(name):
+            return "chdir", not eq
+        if "split-string".startswith(name):
+            return "split", not eq
+        return None, not eq and any(long.startswith(name) for long in _ENV_VALUE_LONGS)
+    for index, letter in enumerate(option[1:], start=2):
+        last = index == len(option)  # nothing attached: the value is the next word
+        if letter == "C":
+            return "chdir", last
+        if letter == "S":
+            return "split", last
+        if letter in _ENV_VALUE_SHORTS:
+            return None, last
+    return None, False
+
+
+def _env_unfollowed(tokens: list[str]) -> bool:
+    """True when the segment's command is reached through an ``env`` whose
+    directory or command line :func:`_exec_reads_secret` does not follow.
+
+    It follows exactly one shape: a single ``-C DIR``/``-CDIR``/``--chdir DIR``/
+    ``--chdir=DIR`` that its own :func:`_env_chdir_dir` finds, with the same
+    directory. Anything else -- ``-S``, ``-C`` in a cluster, an abbreviated
+    ``--chdir``, two of them, or one behind ``-u NAME`` -- is refused. One pass
+    over the words the command-word walk skips: keywords, ``VAR=val``, wrappers.
+    """
+    chdirs: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        name = tok.rsplit("/", 1)[-1]
+        if tok in _SHELL_KEYWORDS or ("=" in tok and not tok.startswith(("-", "/"))):
+            i += 1
+            continue
+        if name in _WRAPPERS:
+            i += 2 if name == "timeout" else 1
+            continue
+        if name != "env":
+            break
+        i += 1
+        while i < len(tokens) and (tokens[i].startswith("-") or "=" in tokens[i]):
+            option = tokens[i]
+            kind, takes_next = _env_option(option) if option.startswith("-") else (None, False)
+            if kind == "split":
+                return True
+            if kind == "chdir":
+                if option != "--chdir" and not option.startswith(("-C", "--chdir=")):
+                    return True  # a cluster or an abbreviation
+                if takes_next:
+                    chdirs.append(tokens[i + 1] if i + 1 < len(tokens) else "")
+                else:
+                    chdirs.append(
+                        option[2:] if option.startswith("-C") else option.split("=", 1)[1]
+                    )
+            i += 2 if takes_next else 1
+    if not chdirs:
+        return False
+    if len(chdirs) > 1:
+        return True
+    return _env_chdir_dir(tokens, "/") != (True, _dir_target(chdirs[0], "/"))
+
+
+def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
+    """The reason a shell command is refused, or None when it may run.
+
+    :func:`_exec_reads_secret`'s verdict, plus two refusals that never allow
+    anything it refuses: its verdict is returned whenever it refuses.
+
+    * The same verdict on the command with each path-spelled wrapper
+      (``/usr/bin/env``, ``./sudo``) spelled bare, so the command it wraps is
+      judged.
+    * An ``env`` whose ``-C``/``--chdir`` that verdict does not follow, or any
+      ``-S``/``--split-string``, is refused whatever it wraps.
+    """
+    refused = _exec_reads_secret(command, cwd=cwd)
+    bare = _wrappers_spelled_bare(command)
+    if refused is None and bare != command:
+        refused = _exec_reads_secret(bare, cwd=cwd)
+    if refused is None and any(_env_unfollowed(seg) for seg in _segments(bare)):
+        refused = _ENV_UNFOLLOWED_REFUSAL
+    return refused
 
 
 # ── credential_path: never read, never named in a command ─────────────────────
@@ -2080,6 +2208,22 @@ def _resolvable(token: str, roots: tuple[str, ...], base: str | None = None) -> 
 
 
 def exec_names_credential(command: str, *, roots: tuple[str, ...] = ()) -> dict[str, str] | None:
+    """The refusal for a command that reaches a credential path, or None.
+
+    :func:`_exec_names_credential`'s verdict, and when it allows the command,
+    the same verdict on the command with each path-spelled wrapper spelled
+    bare, so ``ls ~/.ssh | /usr/bin/env xargs cat`` is seen to feed a reader.
+    Never allows anything the inner gate refuses.
+    """
+    refused = _exec_names_credential(command, roots=roots)
+    if refused is None:
+        bare = _wrappers_spelled_bare(command)
+        if bare != command:
+            refused = _exec_names_credential(bare, roots=roots)
+    return refused
+
+
+def _exec_names_credential(command: str, *, roots: tuple[str, ...] = ()) -> dict[str, str] | None:
     """The refusal for a command that reaches a credential path, or None.
 
     Three ways a command reaches one: it NAMES it; a path-like word is
