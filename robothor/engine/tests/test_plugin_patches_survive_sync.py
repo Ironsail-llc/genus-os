@@ -663,3 +663,81 @@ def test_a_sync_that_re_renders_the_owner_later_does_not_warn_it_is_unsynced(fle
     out = capsys.readouterr().out
     assert "has not been synced yet" not in out, out
     assert fleet.tools() == [*BASE, "card_lookup", "log_contact"]
+
+
+# --- each waiting patch keeps its own state; replay follows the release -----
+
+
+def _one_file(dist: str, body: str, *, target: str = AGENT, version: str = "1.0.0") -> dict:
+    """*dist* with one patch file onto *target*, its body given raw."""
+    spec = _patcher(dist, [], target=target, version=version)
+    spec["files"] = {f"{dist.replace('-', '_')}/patches/agent.patch.yaml": body}
+    return spec
+
+
+def test_each_waiting_patch_keeps_its_own_state_through_removal(fleet) -> None:
+    """Two patches wait for the agent; once it exists the first writes and the
+    second is a no-op. An unchanged sync must not hand the first the second's
+    'never ran' state, or removing the plugin would leave its tool behind."""
+    fleet.put(
+        _file_patcher(
+            "1.0.0",
+            {
+                "a.yaml": "install:\n  append:\n    tools_allowed:\n      - card_lookup\n",
+                "b.yaml": "install:\n  set:\n    delivery:\n      mode: none\n",
+            },
+        )
+    )
+    fleet.sync_one("alpha-patcher")  # both wait: the agent is not installed
+    _operator_agent(fleet)
+    fleet.sync_one("alpha-patcher")
+    assert fleet.tools() == [*BASE, "card_lookup"]
+    fleet.sync_one("alpha-patcher")  # unchanged
+    assets.retire("alpha-patcher")
+    assert fleet.tools() == BASE
+
+
+def test_the_owner_does_not_replay_a_waiting_patch_the_installed_release_dropped(
+    fleet, capsys
+) -> None:
+    fleet.put(_one_file("omega-patcher", "install:\n  delete:\n    - tools_allowed\n"))
+    assert fleet.sync_all() == 0  # waiting: its agent is not installed
+    fleet.put(
+        _one_file(
+            "omega-patcher",
+            "install:\n  append:\n    tools_allowed:\n      - card_lookup\n",
+            target="other-agent",
+            version="2.0.0",
+        )
+    )
+    fleet.put(_owner("alpha-owner"))  # sorts before the patcher
+    assert fleet.sync_all() == 0, capsys.readouterr().out
+    assert fleet.tools() == BASE
+
+
+def test_reconciling_the_owner_keeps_a_patcher_discovery_cannot_see_yet(fleet) -> None:
+    """An install into a plugin directory can be invisible to this process's
+    metadata discovery; the patch it just wrote must survive the re-render."""
+    fleet.put(_owner("omega-owner"))
+    assert fleet.sync_all() == 0
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
+    declared = assets.declaration_from_distribution(fleet.dists["alpha-patcher"])
+    fleet.drop("alpha-patcher")
+    assets.apply(declared, "alpha-patcher", "1.0.0")
+    assert fleet.tools() == [*BASE, "card_lookup"]
+
+
+def test_an_upgrade_does_not_detach_what_a_patch_that_never_ran_declared(fleet) -> None:
+    """A waiting patch never wrote its item; when the agent arrives already
+    holding it and an upgrade drops the item, the agent keeps it."""
+    deny = "install:\n  append:\n    tools_denied:\n      - {tool}\n"
+    fleet.put(_file_patcher("1.0.0", {"a.yaml": deny.format(tool="send_email")}))
+    fleet.sync_one("alpha-patcher")  # waiting
+    (fleet.ws / AGENT_YAML).write_text(
+        _AGENT_MANIFEST.format(version="1.0.0", description="Hand made")
+        + "tools_denied:\n  - send_email\n"
+    )
+    fleet.put(_file_patcher("2.0.0", {"a.yaml": deny.format(tool="web_fetch")}))
+    fleet.sync_one("alpha-patcher")
+    data = yaml.safe_load((fleet.ws / AGENT_YAML).read_text())
+    assert data["tools_denied"] == ["send_email", "web_fetch"]
