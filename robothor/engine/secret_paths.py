@@ -801,9 +801,9 @@ def _segment_dirs(
     The shell starts in *start*. A ``cd``/``pushd`` to a literal directory moves
     every later segment there; one to anything else (``cd "$D"``, ``cd -``, a
     ``popd``) leaves the rest unknown. So does an unquoted ``cd``/``pushd``/
-    ``popd`` anywhere else in a segment (``xargs cd``), an ``eval``, and
-    ``env --chdir``/``env -C``. ``-C dir`` on git, make or tar moves only its
-    own segment. Under ``CDPATH`` (named anywhere in the command, or set in the
+    ``popd`` anywhere else in a segment (``xargs cd``), and an ``eval``.
+    ``env -C dir``/``env --chdir dir``, like ``-C dir`` on git, make or tar,
+    moves only its own segment. Under ``CDPATH`` (named anywhere in the command, or set in the
     environment) a relative ``cd`` target may land in any of its directories,
     so it leaves the rest unknown too.
     """
@@ -1782,7 +1782,14 @@ _RAW_WORD = re.compile(r"[^\s;&|()<>]+")
 #: A shell variable assignment at the start of a word: ``NAME=``.
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
-_QUOTING = frozenset("'\"\\")
+#: A quote character that opens or closes a string, or an escaped character.
+_QUOTE_OR_ESCAPE = re.compile(r"""\\[\s\S]|(['"])""")
+
+
+def _quote_characters(text: str) -> str:
+    """The unescaped quote characters of *text*, in order: what keeps the
+    quoting around a rewritten word balanced. Escapes are dropped."""
+    return "".join(m.group(1) for m in _QUOTE_OR_ESCAPE.finditer(text) if m.group(1))
 
 
 def _wrappers_unpathed(command: str) -> str:
@@ -1792,8 +1799,9 @@ def _wrappers_unpathed(command: str) -> str:
 
     It does not tell where a command starts, so no lexing difference can hide
     a wrapper from it. A word that starts as a shell assignment (``A=b/env``)
-    is left alone. The word's quote and backslash characters are kept, in
-    order, so the quoting around it is unchanged. One pass over the words.
+    is left alone. The word's unescaped quote characters are kept, in order,
+    so the quoting around it stays balanced; no backslash follows the name.
+    One pass over the words.
     """
 
     def unpath(match: re.Match[str]) -> str:
@@ -1804,8 +1812,7 @@ def _wrappers_unpathed(command: str) -> str:
         name = raw[cut + 1 :].replace("'", "").replace('"', "").replace("\\", "")
         if name not in _WRAPPERS and name != "env":
             return raw
-        kept = "".join(ch for ch in raw[:cut] if ch in _QUOTING)
-        return kept + name + "".join(ch for ch in raw[cut + 1 :] if ch in _QUOTING)
+        return _quote_characters(raw[:cut]) + name + _quote_characters(raw[cut + 1 :])
 
     return _RAW_WORD.sub(unpath, command)
 
@@ -1918,22 +1925,32 @@ def _launched_env_refusal(tokens: list[str]) -> str | None:
     return None
 
 
-def _env_unfollowed(tokens: list[str], written: list[str]) -> str | None:
-    """The refusal when the segment's directory comes from an ``env`` this
-    guard does not follow, else None. *tokens* is the segment as
-    :func:`_respelled` reads it, *written* the same segment as written.
+def _env_unknown_refusal(option: str) -> str:
+    return (
+        f"refused: `env` is given `{option}`, an option this guard does not read, so it "
+        "cannot tell which command runs. Run the command without that `env` option."
+    )
 
-    It follows exactly one shape: the command reached through an ``env`` with
-    a single ``-C DIR``/``-CDIR``/``--chdir DIR``/``--chdir=DIR`` that is the
-    very option :func:`_env_chdir_dir` takes the directory from. ``-S``, ``-C``
-    in a cluster, an abbreviated ``--chdir``, two of them, or one where that
-    lookup takes another word (``env -u -C/x -C x``) are refused; so is any
-    other segment where the lookup finds a directory in either reading -- an
-    ``env -C`` that is only an argument (``cat env -C d key``) or the value of
-    another option (``env -u -Cd``) -- and an ``env`` with such an option that
-    ``xargs`` or ``find -exec`` runs. One pass over the words the command-word
-    walk skips: keywords, ``VAR=val``, wrappers.
-    """
+
+def _env_option_unread(option: str) -> bool:
+    """True for an ``env`` option the command-word walk does not read: anything
+    but ``-``, ``--``, ``-i``/``-v``/``-0`` flags (alone or clustered),
+    ``--ignore-environment``, ``-u NAME``/``-uNAME``, ``--unset NAME`` and
+    ``--unset=NAME``. Chdir and split-string options are judged before this."""
+    if option in ("-", "--", "--ignore-environment", "--unset") or option.startswith(
+        ("--unset=", "-u")
+    ):
+        return False
+    return option.startswith("--") or not set(option[1:]) <= {"i", "v", "0"}
+
+
+def _env_chain(tokens: list[str]) -> tuple[str | None, list[int]]:
+    """Walk the words in front of the segment's command: keywords, ``VAR=val``,
+    wrappers and ``env`` with its options. Returns the refusal for an ``env``
+    option it cannot follow -- ``-S``, a ``-C`` in a cluster or abbreviated, an
+    option the walk does not read (see :func:`_env_option_unread`) -- or for
+    such an ``env`` anywhere after ``xargs`` or ``find``, and the positions of
+    the plain ``-C`` options. One pass."""
     chdirs: list[int] = []
     i = 0
     while i < len(tokens):
@@ -1947,19 +1964,43 @@ def _env_unfollowed(tokens: list[str], written: list[str]) -> str | None:
             continue
         if name != "env":
             if name in _LAUNCHERS and (refused := _launched_env_refusal(tokens[i + 1 :])):
-                return refused
+                return refused, chdirs
             break
         i += 1
         while i < len(tokens) and (tokens[i].startswith("-") or "=" in tokens[i]):
             option = tokens[i]
             kind, takes_next = _env_option(option) if option.startswith("-") else (None, False)
             if kind == "split":
-                return _ENV_SPLIT_REFUSAL
+                return _ENV_SPLIT_REFUSAL, chdirs
             if kind == "chdir":
                 if option != "--chdir" and not option.startswith(("-C", "--chdir=")):
-                    return _ENV_UNFOLLOWED_REFUSAL  # a cluster or an abbreviation
+                    return _ENV_UNFOLLOWED_REFUSAL, chdirs  # a cluster or an abbreviation
                 chdirs.append(i)
+            elif option.startswith("-") and _env_option_unread(option):
+                return _env_unknown_refusal(option), chdirs
             i += 2 if takes_next else 1
+    return None, chdirs
+
+
+def _env_unfollowed(tokens: list[str], written: list[str]) -> str | None:
+    """The refusal when the segment's command or directory comes from an
+    ``env`` this guard does not follow, else None. *tokens* is the segment as
+    :func:`_respelled` reads it, *written* the same segment as written.
+
+    It follows exactly one directory shape: a single ``-C DIR``/``-CDIR``/
+    ``--chdir DIR``/``--chdir=DIR`` that is the very option
+    :func:`_env_chdir_dir` takes the directory from. Refused: an ``env`` option
+    :func:`_env_chain` cannot follow, in either reading; two ``-C``; one where
+    that lookup takes another word (``env -u -C/x -C x``); and any segment
+    where the lookup finds a directory in either reading without one -- an
+    ``env -C`` that is only an argument (``cat env -C d key``) or the value of
+    another option (``env -u -Cd``).
+    """
+    refused, chdirs = _env_chain(tokens)
+    if refused is None:
+        refused, _ = _env_chain(written)
+    if refused is not None:
+        return refused
     if len(chdirs) > 1:
         return _ENV_UNFOLLOWED_REFUSAL
     legacy = _legacy_chdir_index(tokens)
@@ -1997,8 +2038,9 @@ def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
       ``env`` option's separate value not taken for the command), so the
       command a wrapper runs is judged; and on :func:`_wrappers_unpathed`,
       which drops a wrapper's directory wherever the word stands.
-    * An ``env -C``/``--chdir`` the guard does not follow (see
-      :func:`_env_unfollowed`), or any ``-S``/``--split-string``, is refused.
+    * An ``env`` option the guard does not read or follow (see
+      :func:`_env_chain` and :func:`_env_unfollowed`), any
+      ``-S``/``--split-string`` included, is refused.
 
     A reading that raises where the written command did not is a refusal. The
     split-string reason replaces the inner verdict's (``env -S'cat x'`` reads to

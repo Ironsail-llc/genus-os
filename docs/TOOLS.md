@@ -1439,9 +1439,13 @@ option cluster (`-iC`), an abbreviated `--ch`, more than one, or one after
 `-u NAME` -- also on an `env` that `xargs` or `find -exec` runs. So is the word `env` followed by `-C`/`--chdir` anywhere else in a
 command (`cat env -C dir key`, `grep env -C 3 file`): put the option before the
 word (`grep -C 3 env file`). A wrapper spelled with a path (`/usr/bin/env`,
-`./sudo`, `/usr/bin/timeout 5`) is also judged as if it were spelled bare, and
-the separate value of an `env` option (`env -a NAME cmd`, `env -iu NAME cmd`)
-is not taken for the command, so the command it wraps is checked.
+`./sudo`, `/usr/bin/timeout 5`) is also judged as if it were spelled bare, so
+the command it wraps is checked. Where `env` runs a command, any option the
+guard does not read is refused with the option named: it reads only
+`-i`/`--ignore-environment`/`-`, `-v`, `-0`, `--`, `-u NAME`/`-uNAME`/
+`--unset NAME`/`--unset=NAME`, `NAME=value` and the plain `-C DIR` forms, so
+`env -a NAME cmd`, `env -P DIR cmd` or `env -iu NAME cmd` is refused: run the
+command without that option.
 After a `cd` to a directory the text does not spell, a printing command's
 relative glob that could match a secret's name (`*.key`, `id_*`, `*`) is
 refused; one that could not (`*.txt`) runs. The printing gate lets a bare `*.key`-shaped word
