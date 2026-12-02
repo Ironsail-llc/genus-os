@@ -803,6 +803,40 @@ returned. A thread belongs to the review its first comment was posted in. So a
 thread someone opened by hand from the same account is never resolved, even
 though it has the same author.
 
+### GitHub code search and file read
+
+Two read-only tools on the calling tenant's `GITHUB_TOKEN` (vault first) for
+inspecting remote GitHub repositories without cloning them locally. Both are in
+`READONLY_TOOLS` and `GITHUB_API_TOOLS`.
+
+| Tool | Purpose |
+|---|---|
+| `github_search_code` | Searches remote repository code via `GET /search/code` with text-match snippets (`per_page` 1–20, default 10). Supports optional `repo`, `path`, and `language` filters. Omits credential/secret paths and unfiltered upstream counts from results, and caps the complete serialized result payload at 16 KB. |
+| `github_read_file` | Reads a UTF-8 text file or lists a directory via `GET /repos/{owner}/{repo}/contents/{path}` at an optional `ref` (redirects refused fail-closed). Refuses credential/secret paths before and after calling GitHub, rejects files over 512 KB or binary content, and bounds reads to 250 lines and 32 KB per call (directories capped at 100 entries with secret paths filtered out). |
+
+**Safety guards.**
+
+* `ROBOTHOR_GITHUB_ALLOWED_REPOS` (comma-separated `owner/repo` list, matched
+  case-insensitively): when set, both tools fail closed on any repository
+  outside the list without making an outbound request. On `github_search_code`
+  with `repo` omitted, up to 10 allowed repositories are auto-scoped into the
+  query and returned items are post-filtered against the allowlist (over 10
+  requires an explicit `repo`). `github_read_file` refuses HTTP redirects so a
+  renamed or transferred repository cannot escape the allowlist.
+* `ROBOTHOR_GITHUB_CODE_INTERACTIVE_ONLY`: when enabled, both tools require a
+  person-driven interactive run (`webchat`, `telegram`, `slack`, `channel`,
+  `ide`, or `manual` where a live person drives the run) and refuse autonomous
+  triggers (`cron`, `hook`, `event`, `workflow`, `sub_agent`, `federation`,
+  `channel_event`, `webhook`), unattended `repair-resume:` continuations, and
+  unknown/empty triggers before calling GitHub.
+* Both tools are classified in `EXTERNAL_DATA_TOOLS` (wrapped as untrusted
+  content in session transcripts) and withheld/refused on benchmark runs.
+
+**Choosing.** Use `search_files` and `read_file` for files inside the local
+workspace. Use `github_search_code` and `github_read_file` when inspecting a
+remote GitHub repository that is not checked out locally, and `github_pr_diff`
+/ `github_pr_files` when reviewing a pull request's changes.
+
 ### pr-reviewer suite (`pr_review_*`)
 
 Five opt-in tools that run the pull-request reviewer without a model
