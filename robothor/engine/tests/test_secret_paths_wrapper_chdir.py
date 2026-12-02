@@ -365,6 +365,181 @@ def test_every_command_the_inner_gates_refuse_is_still_refused(project: Path) ->
             assert exec_names_credential(command, roots=roots) is not None, command
 
 
+# ── a comment is a comment around a path-spelled wrapper ─────────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "# Let's look at the key\n/usr/bin/env cat sub/only.key\n# That's all",
+        "ls  # don't care\n/usr/bin/sudo cat sub/only.key\necho ok  # that's it",
+        "/usr/bin/env cat sub/only.key  # it's here",
+    ],
+)
+def test_apostrophes_in_comments_do_not_hide_a_wrapped_reader(project: Path, command: str) -> None:
+    assert _refused(project, command), command
+
+
+# ── env launched by xargs or find -exec ─────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "xargs env -S 'cat server.key'",
+        "xargs -0 /usr/bin/env -S 'cat server.key'",
+        "find . -exec env -S 'cat server.key' ;",
+        "find . -name x -exec env --split-string='cat server.key' {} +",
+        "find . -ok env -S 'cat server.key' ;",
+    ],
+)
+def test_env_split_string_behind_a_launcher_is_refused(project: Path, command: str) -> None:
+    reason = exec_reads_secret(command, cwd=str(project))
+    assert reason is not None, command
+    assert "--split-string" in reason, reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "xargs env -iC sub cat only.key",
+        "xargs env --ch sub cat only.key",
+        "find . -exec env -iC sub cat only.key ;",
+        "find . -execdir env --chd=sub cat only.key ;",
+        "xargs env -u FOO -C sub cat only.key",
+    ],
+)
+def test_env_chdir_behind_a_launcher_is_refused(project: Path, command: str) -> None:
+    assert _refused(project, command), command
+
+
+@pytest.mark.parametrize("command", ["xargs env FOO=1 ls", "find . -exec env -i ls ;"])
+def test_a_plain_env_behind_a_launcher_is_allowed(project: Path, command: str) -> None:
+    assert not _refused(project, command), command
+
+
+# ── the directory comes from the option the command runs with ────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -u -C/sub -C sub cat only.key",
+        "env --unset -C/sub --chdir=sub cat only.key",
+        "env -u -C/sub -C sub cat sublink.txt",
+        "env -u --chdir=/sub -C sub cat only.key",
+    ],
+)
+def test_a_chdir_that_is_another_options_value_does_not_decide_the_directory(
+    project: Path, command: str
+) -> None:
+    assert _refused(project, command), command
+
+
+# ── a wrapper path may hold an equals sign ───────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "/tmp/a=b/env cat sub/only.key",
+        "/opt/x=y/sudo cat sub/only.key",
+        "'/tmp/a=b/env' cat sub/only.key",
+        "/tmp/a=b/env -u FOO cat sub/only.key",
+    ],
+)
+def test_a_wrapper_path_with_an_equals_sign_is_still_a_wrapper(project: Path, command: str) -> None:
+    assert _refused(project, command), command
+
+
+@pytest.mark.parametrize("command", ["A=b/env ls", "PATH=/usr/bin/env ls", "a=/env cat notes.txt"])
+def test_an_assignment_that_ends_in_a_wrapper_name_is_not_a_wrapper(
+    project: Path, command: str
+) -> None:
+    assert not _refused(project, command), command
+
+
+# ── a backslash-newline is not a command ─────────────────────────────────────
+
+_CONTINUED = [
+    "\\\n /usr/bin/env cat server.key",
+    "true && \\\n /usr/bin/env cat server.key",
+    "true;\\\n\t/usr/bin/nice cat server.key",
+    "nice \\\n /usr/bin/env cat server.key",
+    "FOO=1 \\\n /usr/bin/env cat server.key",
+    "true && \\\n \\\n /usr/bin/env cat server.key",
+    "\\\n /usr/bin/env FOO=1 printenv",
+]
+
+
+@pytest.mark.parametrize("command", _CONTINUED)
+def test_a_wrapper_after_a_backslash_newline_is_still_a_wrapper(
+    project: Path, command: str
+) -> None:
+    assert _refused(project, command), command
+
+
+@pytest.mark.parametrize(
+    "command", [*_CONTINUED, "/usr/bin/env cat sub/only.key", "ls | /usr/bin/env xargs cat"]
+)
+def test_the_wrapper_net_alone_refuses_a_path_spelled_wrapper(
+    project: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """With the position-aware reading switched off, the reading that drops a
+    wrapper's directory wherever it stands still refuses."""
+    if command.startswith("ls"):
+        command = "ls ~/.ssh | /usr/bin/env xargs cat"
+    monkeypatch.setattr(secret_paths, "_respelled", lambda text: text)
+    assert _refused(project, command), command
+
+
+def test_an_eval_behind_a_path_spelled_env_is_still_refused(project: Path) -> None:
+    assert _refused(project, "/usr/bin/env -i eval cat only.key")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls -l /usr/bin/env",
+        "cat /usr/bin/env",
+        "echo '#!/usr/bin/env python3' > run.py",
+        "file /usr/bin/sudo",
+        "which /usr/bin/env",
+        "head -n 1 /usr/bin/env notes.txt",
+    ],
+)
+def test_naming_a_wrapper_binary_as_data_is_allowed(project: Path, command: str) -> None:
+    assert not _refused(project, command), command
+
+
+# ── the position-free reading: wrapper chains, continuations, comments ──────
+
+_POSITION_FREE = [
+    "/usr/bin/nice /usr/bin/env",
+    "/usr/bin/env /usr/bin/env",
+    "/usr/bin/time /usr/bin/env | grep -c HOME",
+    "/usr/bin/nice /usr/bin/env \\\n -i cat server.key",
+    "/usr/bin/nice /usr/bin/env \\\n -iCsub cat only.key",
+    "/usr/bin/time /usr/bin/env \\\n -S 'cat server.key'",
+    "/usr/bin/nice /usr/bin/env # it's here\n -i cat server.key",
+    "# don't\n/usr/bin/env cat sub/only.key\n# isn't",
+    "/tmp/a=b/env cat sub/only.key",
+]
+
+
+@pytest.mark.parametrize("command", _POSITION_FREE)
+def test_the_position_free_reading_refuses(project: Path, command: str) -> None:
+    assert _refused(project, command), command
+
+
+@pytest.mark.parametrize("command", _POSITION_FREE)
+def test_the_position_free_reading_alone_refuses(
+    project: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.setattr(secret_paths, "_respelled", lambda text: text)
+    assert _refused(project, command), command
+
+
 # ── linear in the command's length ───────────────────────────────────────────
 
 
