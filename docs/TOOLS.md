@@ -2150,8 +2150,10 @@ continuation token, an empty
 string, a non-string value, and a value that is a whole reference (`${API_KEY}`,
 `$(gh auth token)`, `~/.ssh/id_ed25519`). Logs and error text, which go
 through the same redactor, lose every other non-empty value under such a key.
-A tool turn in a checkpoint, the chat history or a trajectory export is
-redacted with the tool-result rule, so a resumed agent reads what it read
+A tool turn in a checkpoint, the chat history or a trajectory export keeps
+the stricter log rule for `NAME=value` (`PASSWORD=hunter2x` goes even though
+the live result kept it), while its JSON members are judged as in the live
+result, so a resumed agent reads the same `{"password": "test"}` it read
 before. An unquoted identifier, dotted name, call or number is code and is
 left alone, so `api_key = settings.api_key` reaches the agent as written and
 a file it reads and writes back comes back byte for byte. A call through
