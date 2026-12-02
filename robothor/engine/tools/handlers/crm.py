@@ -1340,7 +1340,7 @@ async def _list_affiliations(args: dict[str, Any], ctx: ToolContext) -> dict[str
     from robothor.engine.feature_flags import data_scoping_mode
     from robothor.identity.scope import scope_for_query
 
-    person_id = (args.get("personId") or "").strip() or None
+    person_id = _canonical_uuid((args.get("personId") or "").strip()) or None
     company_id = (args.get("companyId") or "").strip() or None
     if person_id is None and company_id is None:
         return {"error": "personId or companyId is required"}
