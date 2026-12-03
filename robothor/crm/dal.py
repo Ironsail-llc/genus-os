@@ -1270,6 +1270,7 @@ def upsert_company_by_identifier(
                             "tenant_id": tenant_id,
                         },
                     )
+                    _keep_memory_link(tenant_id, "company", new_id)
                     return {"id": new_id, "created": True, "updated": False, "deleted": False}
                 # Another writer claimed the identifier first: drop our row, read theirs.
                 cur.execute("ROLLBACK TO SAVEPOINT crm_upsert_company")
@@ -1314,6 +1315,7 @@ def upsert_company_by_identifier(
                     tenant_id=tenant_id,
                     details={"fields": sorted(changes), "via": "upsert_by_identifier"},
                 )
+                _keep_memory_link(tenant_id, "company", company_id)
             return {
                 "id": company_id,
                 "created": False,
@@ -1426,6 +1428,7 @@ def upsert_person_by_identifier(
                             "tenant_id": tenant_id,
                         },
                     )
+                    _keep_memory_link(tenant_id, "person", new_id)
                     return {"id": new_id, "created": True, "updated": False, "deleted": False}
                 cur.execute("ROLLBACK TO SAVEPOINT crm_upsert_person")
             if person_id is None:
@@ -1472,6 +1475,7 @@ def upsert_person_by_identifier(
                     tenant_id=tenant_id,
                     details={"fields": sorted(changes), "via": "upsert_by_identifier"},
                 )
+                _keep_memory_link(tenant_id, "person", person_id)
             return {
                 "id": person_id,
                 "created": False,
