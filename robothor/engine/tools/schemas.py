@@ -1445,6 +1445,84 @@ _GITHUB_REVIEW_SCHEMAS: dict[str, dict[str, Any]] = {
     },
 }
 
+_GITHUB_CODE_SCHEMAS: dict[str, dict[str, Any]] = {
+    "github_search_code": {
+        "type": "function",
+        "function": {
+            "name": "github_search_code",
+            "description": (
+                "Read-only code search across remote GitHub repositories via GET /search/code. "
+                "Enforces ROBOTHOR_GITHUB_ALLOWED_REPOS when set, skips credential/secret paths, "
+                "and returns bounded text-match snippets. Prefer workspace search_files for local files."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Code search query string (without repo:/org:/user: qualifiers when scoped)",
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "Optional repository filter in owner/repo format",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional path prefix or filename filter",
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Optional programming language filter (e.g. python, typescript)",
+                    },
+                    "per_page": {
+                        "type": "integer",
+                        "description": "Results to return (default 10, clamped 1..20)",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    "github_read_file": {
+        "type": "function",
+        "function": {
+            "name": "github_read_file",
+            "description": (
+                "Read a file or list a directory from a remote GitHub repository via the Contents API. "
+                "Enforces ROBOTHOR_GITHUB_ALLOWED_REPOS when set, refuses credential/secret paths before "
+                "calling GitHub, rejects binary or oversized (>512 KB) files, and returns at most 250 lines "
+                "and 32 KB per call. Prefer workspace read_file for local files."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository in owner/repo format",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Repository-relative path (no leading slash or .. segments)",
+                    },
+                    "ref": {
+                        "type": "string",
+                        "description": "Optional branch name, tag, or commit SHA",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "1-based starting line number (default 1)",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "1-based inclusive ending line number (default start_line + 249; max window 250 lines)",
+                    },
+                },
+                "required": ["repo", "path"],
+            },
+        },
+    },
+}
+
 
 _JOB_ID_PARAM = {"type": "string", "description": "The job_id claude_code_start returned"}
 
@@ -5153,7 +5231,7 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
         },
     }
 
-    schemas.update(_GITHUB_REVIEW_SCHEMAS | _PR_REVIEW_SCHEMAS)
+    schemas.update(_GITHUB_REVIEW_SCHEMAS | _GITHUB_CODE_SCHEMAS | _PR_REVIEW_SCHEMAS)
 
     # ── DevOps metrics storage tools ──
 

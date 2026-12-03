@@ -1,3 +1,15 @@
+## [1.147.0](https://github.com/Ironsail-llc/genus-os/compare/v1.146.0...v1.147.0) (2026-12-02)
+
+### Features
+
+* **memory:** memory and knowledge graph system (GEN-859) ([#959](https://github.com/Ironsail-llc/genus-os/issues/959)) ([d41941d](https://github.com/Ironsail-llc/genus-os/commit/d41941d1e2530b260d3aa29611dbbf1ae346974d))
+
+## [1.146.0](https://github.com/Ironsail-llc/genus-os/compare/v1.145.0...v1.146.0) (2026-12-02)
+
+### Features
+
+* **tools:** add read-only github_search_code and github_read_file tools (GEN-1083) ([#971](https://github.com/Ironsail-llc/genus-os/issues/971)) ([fbdfc48](https://github.com/Ironsail-llc/genus-os/commit/fbdfc48e15d684e464ecc564ad419e208e0cfdbc))
+
 ## [1.145.0](https://github.com/Ironsail-llc/genus-os/compare/v1.144.1...v1.145.0) (2026-12-01)
 
 ### Features

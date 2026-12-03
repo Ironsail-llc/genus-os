@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-532 settings in 18 groups.
+535 settings in 18 groups.
 
 ## autonomy
 
@@ -141,6 +141,8 @@ External systems the instance watches, such as an n8n instance.
 | `ROBOTHOR_DATADOG_APP_KEY` | str | _(unset)_ | `robothor-engine`, `robothor-bridge` | yes | unreleased | The Datadog application key paired with ROBOTHOR_DATADOG_API_KEY, sent as DD-APPLICATION-KEY. Instance-wide and resolved vault-first like the API key; give it read scopes only. |
 | `ROBOTHOR_DATADOG_SCOPES` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | unreleased | JSON object mapping a tenant id to what it may read, e.g. {"acme-child-a": {"logs": "service:shop-api", "spans": "service:shop-api", "monitors": "team:shop", "metric_tags": ["service:shop-api"]}}. Every query is ANDed with the filter; "*" means everything. Every part is opt-in: a missing spans, monitors or metric_tags means no access to it (the logs filter is never reused for spans). A tenant with no entry, a blank logs filter or a malformed entry is refused. |
 | `ROBOTHOR_DATADOG_SITE` | str | `datadoghq.com` | `robothor-engine`, `robothor-bridge` | no | unreleased | The Datadog site the account lives on: datadoghq.com, us3.datadoghq.com, us5.datadoghq.com, datadoghq.eu, ap1.datadoghq.com, ap2.datadoghq.com, ddog-gov.com or us2.ddog-gov.com. Anything else reads as not configured, so the keys are never sent to another host. |
+| `ROBOTHOR_GITHUB_ALLOWED_REPOS` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | unreleased | Comma-separated owner/repo allowlist for GitHub code search and file read tools (github_search_code, github_read_file), matched case-insensitively. Empty allows any repository the tenant's GITHUB_TOKEN can read; non-empty fails closed on any repository outside the list. |
+| `ROBOTHOR_GITHUB_CODE_INTERACTIVE_ONLY` | bool | `false` | `robothor-engine`, `robothor-bridge` | no | unreleased | Require an interactive human trigger (webchat, telegram, slack, channel, ide, manual) for github_search_code and github_read_file. True refuses autonomous triggers (cron, hook, event, workflow, sub_agent, federation, channel_event, webhook) and empty or unknown triggers before making any GitHub API request. |
 | `ROBOTHOR_N8N_ALLOW_INSECURE_HTTP` | bool | `false` | `robothor-engine`, `robothor-bridge` | no | unreleased | Let ROBOTHOR_N8N_BASE_URL be plain http:// on a host that is not loopback, for a self-hosted n8n reachable only on a private network. Off: the base URL must be https:// (http:// only for localhost), because the API key travels in every request. |
 | `ROBOTHOR_N8N_API_KEY` | str | _(unset)_ | `robothor-engine`, `robothor-bridge` | yes | unreleased | An n8n public-API key (Settings > n8n API in n8n), sent as X-N8N-API-KEY. Resolved vault-first. Read-only use: the monitor never changes a workflow. |
 | `ROBOTHOR_N8N_BASE_URL` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | unreleased | Root URL of the n8n instance, e.g. https://n8n.example.com (no /api/v1). The poller calls its public API under it, and execution links in notifications point into it. |
@@ -335,6 +337,7 @@ The agent execution layer: bind address, concurrency, pacing, sandbox.
 | `ROBOTHOR_MAX_SPAWN_BATCH` | int | `10` | no | no | legacy | Largest number of sub-agents one parent may spawn in a single batch. |
 | `ROBOTHOR_MAX_WALLCLOCK_SECONDS` | int | `0` | no | no | legacy | Hard wall-clock ceiling for one run before the stall watchdog ends it. 0 disables the ceiling. |
 | `ROBOTHOR_MEMORY_BLOCK_MAX_CHARS` | int | `5000` | `robothor-engine` | no | legacy | Character ceiling on one agent memory block before it is compacted. |
+| `ROBOTHOR_MEMORY_RECALL_CONTEXT_CHARS` | int | `4000` | `robothor-engine`, `robothor-bridge` | no | unreleased | Characters of memory text one recall returns: the search_memory tool, the routed recall and MCP search_memory pack their rows into it, best first. Read once per process. |
 | `ROBOTHOR_MEMORY_TTL_HOURS` | int | `48` | `robothor-engine` | no | legacy | How long short-term memory rows survive before decay considers them. |
 | `ROBOTHOR_MIN_AGENT_COUNT` | int | `1` | `robothor-engine` | no | legacy | Fewest loaded agents the fleet guard accepts before /ready reports unhealthy — the tripwire for a manifest directory that went missing. |
 | `ROBOTHOR_OPERATOR_NAME` | str | _(empty)_ | `robothor-engine` | no | legacy | Display name the engine uses for the operator in prompts. Prefer ~/.robothor/owner.yaml, which is the canonical identity source. |

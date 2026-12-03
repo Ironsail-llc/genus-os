@@ -1361,6 +1361,15 @@ class EngineSettings(SettingsGroup):
         "ROBOTHOR_MEMORY_BLOCK_MAX_CHARS",
         "Character ceiling on one agent memory block before it is compacted.",
     )
+    recall_context_chars: int = declare(
+        4000,
+        "ROBOTHOR_MEMORY_RECALL_CONTEXT_CHARS",
+        "Characters of memory text one recall returns: the search_memory tool, the "
+        "routed recall and MCP search_memory pack their rows into it, best first. "
+        "Read once per process.",
+        restart_units=("robothor-engine", "robothor-bridge"),
+        since="unreleased",
+    )
     importance_threshold: float = declare(
         0.3,
         "ROBOTHOR_IMPORTANCE_THRESHOLD",
@@ -4123,6 +4132,24 @@ class IntegrationSettings(SettingsGroup):
         "means everything. Every part is opt-in: a missing spans, monitors or metric_tags "
         "means no access to it (the logs filter is never reused for spans). A tenant with no "
         "entry, a blank logs filter or a malformed entry is refused.",
+        since="unreleased",
+    )
+    github_allowed_repos: str = declare(
+        "",
+        "ROBOTHOR_GITHUB_ALLOWED_REPOS",
+        "Comma-separated owner/repo allowlist for GitHub code search and file read tools "
+        "(github_search_code, github_read_file), matched case-insensitively. Empty allows any "
+        "repository the tenant's GITHUB_TOKEN can read; non-empty fails closed on any repository "
+        "outside the list.",
+        since="unreleased",
+    )
+    github_code_interactive_only: bool = declare(
+        False,
+        "ROBOTHOR_GITHUB_CODE_INTERACTIVE_ONLY",
+        "Require an interactive human trigger (webchat, telegram, slack, channel, ide, manual) "
+        "for github_search_code and github_read_file. True refuses autonomous triggers (cron, "
+        "hook, event, workflow, sub_agent, federation, channel_event, webhook) and empty or "
+        "unknown triggers before making any GitHub API request.",
         since="unreleased",
     )
 

@@ -13,11 +13,13 @@ import httpx
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.engine.capability_tier import current_run_tier
+from robothor.engine.private_recall import current_private_reader
 from robothor.engine.tools.response_failure import http_status_failure, tool_response_failure
 from robothor.engine.wrapped_call import MalformedToolCallError
 
 if TYPE_CHECKING:
     from robothor.config import Config
+    from robothor.engine.private_recall import PrivateReader
     from robothor.identity import IdentityContext
 
 logger = logging.getLogger(__name__)
@@ -240,9 +242,53 @@ class ToolContext:
     # user_role, trigger and identity. Read from the run's published toolset
     # (capability_tier.current_run_tier) when the call is dispatched.
     capability_tier: str = ""
+    # The person this run serves in their own one-to-one conversation
+    # (robothor/engine/private_recall.py), or None. The only key to a private
+    # conversation segment: the run's principal (``user_id``) is not one, since
+    # an unattended or workspace run can execute as a member.
+    private_reader: PrivateReader | None = None
     # The run's trace id, "" outside a traced run. Carried so a call made on
     # the caller's behalf (``tool_call``) names the same trace on its log line.
     trace_id: str = ""
+    # The run's trigger type (e.g. "webchat", "telegram", "cron", "workflow"),
+    # "" outside a run. Used by handlers that enforce interactive-only policies.
+    trigger_type: str = ""
+    # Whether a live person is driving this run (sandbox_policy.person_drives).
+    # False by default (fails closed) so unattended continuations (such as
+    # repair-resume MANUAL runs) and direct calls without a person cannot pass
+    # interactive-only policy gates.
+    person_driven: bool = False
+
+
+def run_execute_kwargs(
+    session: Any,
+    agent_config: Any,
+    *,
+    workspace: str,
+    timeout: int,
+) -> dict[str, Any]:
+    """Build the shared ``ToolRegistry.execute`` keyword arguments for a run."""
+    from robothor.engine.sandbox_policy import person_drives
+
+    run = session.run
+    raw_trigger = getattr(run, "trigger_type", "")
+    trigger_type = str(getattr(raw_trigger, "value", raw_trigger) or "")
+    return {
+        "agent_id": agent_config.id,
+        "run_id": run.id,
+        "tenant_id": run.tenant_id,
+        "workspace": workspace,
+        "user_id": run.user_id,
+        "user_role": run.user_role,
+        "timeout": timeout,
+        "accessible_tenant_ids": run.accessible_tenant_ids,
+        "task_author_override": agent_config.task_author_override,
+        "is_benchmark": run.is_benchmark,
+        "identity": getattr(session, "identity", None),
+        "trace_id": getattr(session, "trace_id", ""),
+        "trigger_type": trigger_type,
+        "person_driven": person_drives(run),
+    }
 
 
 def get_db() -> Any:
@@ -744,7 +790,10 @@ async def _execute_tool(
     is_benchmark: bool = False,
     identity: IdentityContext | None = None,
     capability_tier: str = "",
+    private_reader: PrivateReader | None = None,
     trace_id: str = "",
+    trigger_type: str = "",
+    person_driven: bool = False,
 ) -> dict[str, Any]:
     """Route tool call to the correct handler.
 
@@ -771,7 +820,12 @@ async def _execute_tool(
         identity=identity,
         # An explicit tier is a caller's (tool_call's call_kwargs); else the run's.
         capability_tier=capability_tier or current_run_tier(),
+        # An explicit reader is a caller's (tool_call's call_kwargs); else the
+        # one the run's tool turn published (robothor/engine/private_recall.py).
+        private_reader=private_reader if private_reader is not None else current_private_reader(),
         trace_id=trace_id,
+        trigger_type=trigger_type,
+        person_driven=person_driven,
     )
     # ── A `tenant` argument: may this call act in that tenant? ──
     # Decided against the run's OWN context, before anything is reserved or

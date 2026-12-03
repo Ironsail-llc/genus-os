@@ -159,6 +159,17 @@ class TestGateIsActuallyWired:
         assert fact_id == 0, "an enforced gate must refuse a fragment"
 
     @pytest.mark.asyncio
+    async def test_a_refusal_logs_the_reason_and_not_the_text(self, monkeypatch, caplog):
+        from robothor.memory.facts import store_fact
+
+        monkeypatch.setenv("MEMORY_QUALITY_GATE", "enforce")
+        text = "zq-secret-fragment"
+        with caplog.at_level("INFO", logger="robothor.memory.facts"):
+            assert await store_fact({**self.FACT, "fact_text": text}, "src", "test") == 0
+        lines = [r.getMessage() for r in caplog.records if "quality gate" in r.getMessage()]
+        assert lines and all(text not in line for line in lines)
+
+    @pytest.mark.asyncio
     async def test_off_stores_it(self, monkeypatch):
         # Negative control: without this the test above only proves the write
         # path is broken, not that the gate did the refusing.
