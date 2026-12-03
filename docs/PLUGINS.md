@@ -422,6 +422,11 @@ PLUGIN = {
   uncertain call and on its periodic sweep; a verifier that raises leaves the
   write uncertain. A tool with a verifier is never released by time alone,
   but `genus effects resolve` still works.
+- A tool that knows nothing was written (the provider refused the input) can
+  say so in its result: an `error` with `"outcome_unknown": false` and
+  `"applied": false`. The engine then records the call as not applied, which
+  releases the fence and keeps the refusal visible in chat recovery. Say it only
+  when the refusal is certain; otherwise report `outcome_unknown`.
 
 As with `read_only`, a plugin declares this only for tools it provides; a
 declaration naming another tool, or a malformed one, refuses the plugin.

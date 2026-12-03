@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from psycopg2.extras import RealDictCursor
 
 from robothor.engine.runtime import effects
 from robothor.engine.runtime.current import active_context
@@ -475,3 +476,40 @@ async def test_read_only_utilities_are_never_journalled(gateway, effect_db, monk
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(call(tool, {"pattern": "x", "seconds": 1}), 0.3)
     assert _effect_rows(effect_db, tool) == []
+
+
+class _ParentForeignKeyError(Exception):
+    pgcode = "23503"
+    diag = SimpleNamespace(constraint_name="crm_tasks_parent_task_id_fkey")
+
+
+async def test_missing_parent_rejection_is_stored_as_not_applied(gateway, effect_db, monkeypatch):  # noqa: F811
+    """A refused create_task names its own outcome; the journal must keep it."""
+    from robothor.crm.dal import classify_create_task_error
+
+    ctx, writes, call = gateway
+    parent = "00000000-0000-4000-8000-000000000001"
+
+    async def create_task(args, tool_context):
+        writes.append(args)
+        if args.get("parentTaskId"):
+            return classify_create_task_error(_ParentForeignKeyError(), parent)
+        return {"id": "synthetic-task", "title": args["title"]}
+
+    monkeypatch.setattr(dispatch, "_get_handlers", lambda: {"create_task": create_task})
+    rejected = await call("create_task", {"title": "Child", "parentTaskId": parent})
+    assert rejected["code"] == "invalid_parent_task"
+    assert rejected["outcome_unknown"] is False
+
+    with effect_db() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            "SELECT state,resolution FROM agent_runtime_effects WHERE tenant_id=%s",
+            (ctx.tenant_id,),
+        )
+        (row,) = cur.fetchall()
+    assert row["state"] == "not_applied"
+    assert row["resolution"]["source"] == "tool_response"
+    assert row["resolution"]["result"]["code"] == "invalid_parent_task"
+
+    created = await call("create_task", {"title": "Child"})
+    assert created["id"] == "synthetic-task" and len(writes) == 2
