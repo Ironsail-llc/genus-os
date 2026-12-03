@@ -85,6 +85,9 @@ MOVED_TABLES: dict[str, str] = {
     "workflow_approvals": f"run_id IN {_WF_RUNS}",
     "chat_sessions": "id IN (SELECT id FROM _mw_sessions)",
     "chat_approval_receipts": f"session_key IN {_SESSION_KEYS}",
+    # A conversation segment is a verbatim copy of a moved session's turns;
+    # leaving it behind would leave that conversation readable in the source.
+    "memory_segments": "chat_session_id IN (SELECT id FROM _mw_sessions)",
     # By session only. The channel bus maps a non-main agent's delivery into
     # MAIN's session with the workload's run as author; that row belongs to
     # main's conversation, which stays (``author_run_id`` has no foreign key).
@@ -110,6 +113,8 @@ FOLLOWS_PARENT: dict[str, tuple[str, str]] = {
     "agent_tool_events": ("agent_runs", "run_id"),
     "workflow_run_steps": ("workflow_runs", "run_id"),
     "chat_messages": ("chat_sessions", "session_id"),
+    # A segment's windows: copies of the same turns, with no tenant of their own.
+    "memory_segment_windows": ("memory_segments", "segment_id"),
 }
 
 #: table -> (the workload's rows in it, why their presence refuses the move).
@@ -214,8 +219,13 @@ UNTOUCHED_TABLES: dict[str, str] = {
     "memory_facts_audit": _MEMORY,
     "memory_insights": _MEMORY,
     "memory_intents": _MEMORY,
+    # The graph's joins (migration 186) stay with the facts, entities and
+    # edges they join, which stay with the tenant.
+    "memory_mentions": _MEMORY,
     "memory_procedures": _MEMORY,
+    "memory_relation_evidence": _MEMORY,
     "memory_relations": _MEMORY,
+    "memory_resolution_decisions": _MEMORY,
     "memory_vault": _SECRETS,
     "message": _WORKSPACE,
     "message_participant": _WORKSPACE,

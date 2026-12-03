@@ -24,10 +24,13 @@ from typing import Any
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.memory.fusion import rrf_fuse
+from robothor.memory.recall import RECALL_CONTEXT_CHARS
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BUDGET_CHARS = 4000
+# The cap's default; ``recall`` packs to the setting
+# (``recall.recall_context_chars``) unless the caller passes ``budget_chars``.
+DEFAULT_BUDGET_CHARS = RECALL_CONTEXT_CHARS
 
 QUERY_CLASSES = ("exact_lookup", "temporal", "how_to", "who_is", "intent", "default")
 
@@ -82,8 +85,71 @@ def classify_query(query: str) -> str:
     return "default"
 
 
+#: Fields a conversation segment row keeps through normalisation, so the tool
+#: output can say where it came from.
+SEGMENT_FIELDS = (
+    "kind",
+    "topic",
+    "source_kind",
+    "source_ref",
+    "start_ref",
+    "end_ref",
+    "part",
+    "started_at",
+    "ended_at",
+    # A conversation row is a window: where it sits, so that packing can
+    # join it with a neighbour (``turn_windows.merge_neighbours``).
+    "segment_id",
+    "conversation_seq",
+    "exchange_ref",
+    "exchange_part",
+    "start_char",
+    "end_char",
+    "prefix_chars",
+    "speakers",
+)
+
+
 def _normalize_fact(r: dict[str, Any]) -> dict[str, Any]:
+    row = _normalized_fact_fields(r)
+    # A row the graph leg found keeps its labels: who asserted it, the path of
+    # entities that reached it, and which legs found it (the shared formatter,
+    # ``recall.row_text``, labels a row only the graph found).
+    for key in (
+        "origin",
+        "graph_hops",
+        "graph_path",
+        "leg_ranks",
+        "budget_tail",
+        # A conversation row judged in beside a head of facts: packing cuts it
+        # where it is reached (``recall.is_judged_in``).
+        "judged_in",
+        # A value since replaced: its label and which row replaced it.
+        "superseded",
+        "superseded_at",
+        "superseded_reason",
+        "superseded_by",
+        "earlier_of",
+        "conflict_open",
+        "conflict_with",
+        # The current facts that replaced what a conversation row restates:
+        # packing leaves the row out beside one of them
+        # (``recall.superseded_restatements``).
+        "restates_superseded",
+    ):
+        if key in r:
+            row[key] = r[key]
+    # A fact row says so. Packing tells facts from the rows of other stores by
+    # it, and a vault or procedure row (no kind) can share a fact's id.
+    if r.get("kind") == "fact":
+        row["kind"] = "fact"
+    return row
+
+
+def _normalized_fact_fields(r: dict[str, Any]) -> dict[str, Any]:
+    extra = {k: r.get(k) for k in SEGMENT_FIELDS} if r.get("kind") == "segment" else {}
     return {
+        **extra,
         "id": r.get("id"),
         "source": r.get("source") or "fact",
         "text": r.get("fact_text") or r.get("insight_text") or r.get("content") or "",
@@ -106,17 +172,31 @@ async def recall(
     *,
     tenant_id: str = "",
     limit: int = 10,
-    budget_chars: int = DEFAULT_BUDGET_CHARS,
+    budget_chars: int | None = None,
     scope: Any = None,
+    reader_person_id: str | None = None,
+    room_ids: Any = None,
+    reader_user_id: str | None = None,
+    reader_scope_id: str | None = None,
 ) -> dict[str, Any]:
     """Route a recall query to the relevant stores, fuse, and budget-cap.
 
     Returns ``{"query_class": str, "results": [ {id, source, text, score, ...} ]}``.
 
+    ``budget_chars`` None packs to the recall context cap setting
+    (``ROBOTHOR_MEMORY_RECALL_CONTEXT_CHARS``).
+
     ``scope`` is the caller's :class:`~robothor.identity.scope.DataScope`, or
     None for unrestricted. It must be threaded to every store that can return
     person-linked rows; a store that cannot express person scoping is excluded
     for restricted callers rather than returned unfiltered.
+
+    ``reader_person_id`` / ``reader_user_id`` / ``room_ids`` decide which conversation segments the
+    reader may see, on every call (``robothor.memory.segments``).
+
+    ``reader_person_id`` / ``reader_user_id`` are also the facts' reader
+    (``robothor.memory.visibility``); ``reader_scope_id`` is one more reader id
+    for a caller outside a run, and the engine passes none.
     """
     resolved_tenant = tenant_id or DEFAULT_TENANT
     cls = classify_query(query)
@@ -133,8 +213,18 @@ async def recall(
         include_insights=(cls == "default"),
         include_episodes=(cls == "temporal"),
         scope=scope,
+        reader_person_id=reader_person_id,
+        reader_user_id=reader_user_id,
+        room_ids=room_ids,
+        reader_scope_id=reader_scope_id,
     )
-    ranked_lists.append([_normalize_fact(r) for r in fact_rows])
+    # Earlier values (a replaced value after its current row) sit out the
+    # fusion, the re-sort, the budget and the limit, and are put back after
+    # their current row at the end: extra rows that never displace one.
+    from robothor.memory.recall import attach_earlier, split_earlier
+
+    fact_ranked, fact_earlier = split_earlier(fact_rows)
+    ranked_lists.append([_normalize_fact(r) for r in fact_ranked])
 
     # --- exact lookup → Knowledge Vault captions (no values) ---
     # Fails closed for restricted callers. The vault holds credential and PII
@@ -205,21 +295,31 @@ async def recall(
 
     fused = rrf_fuse(ranked_lists)
 
-    # Temporal queries want the newest matching fact first.
+    # Temporal queries want the newest matching fact first, within the head.
+    # Rows that follow the head stay behind it in their own order, so a newer
+    # one never pushes the head out: a row only the graph leg found, then the
+    # budget fill's tail rows (unscored, ``budget_tail``).
     if cls == "temporal":
-        fused.sort(
+        from robothor.memory.recall import graph_only
+
+        head = [r for r in fused if not r.get("budget_tail") and not graph_only(r)]
+        related = [r for r in fused if graph_only(r) and not r.get("budget_tail")]
+        tail = [r for r in fused if r.get("budget_tail")]
+        head.sort(
             key=lambda r: (r.get("created_at") is not None, r.get("created_at")), reverse=True
         )
+        fused = head + related + tail
 
-    # Budget cap: stop once the accumulated text would exceed budget_chars.
-    capped: list[dict[str, Any]] = []
-    used = 0
-    for r in fused:
-        if len(capped) >= limit:
-            break
-        used += len(r.get("text") or "")
-        if capped and used > budget_chars:
-            break
-        capped.append(r)
+    # Budget cap: the one packing rule (recall.pack_within), then the limit.
+    from robothor.memory.recall import pack_rows, recall_context_chars, row_chars
+
+    cap = recall_context_chars() if budget_chars is None else budget_chars
+    capped = pack_rows(fused, cap)[:limit]
+    room = cap - sum(row_chars(r) for r in capped) if cap else None
+    capped = attach_earlier(
+        capped,
+        [_normalize_fact(r) for r in fact_earlier],
+        room=max(0, room) if room is not None else None,
+    )
 
     return {"query_class": cls, "results": capped}

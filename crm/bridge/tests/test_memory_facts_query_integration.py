@@ -57,12 +57,19 @@ def make_fact(db_conn, tenants):
     """Insert a fact and return its id; every fact made here is deleted after."""
     created: list[int] = []
 
-    def _make(text: str, *, tenant: str, entities: list[str] | None = None, active: bool = True):
+    def _make(
+        text: str,
+        *,
+        tenant: str,
+        entities: list[str] | None = None,
+        active: bool = True,
+        scope: tuple[str, str | None] = ("shared", None),
+    ):
         with db_conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO memory_facts (fact_text, category, entities, tenant_id, is_active) "
-                "VALUES (%s, 'fact', %s, %s, %s) RETURNING id",
-                (text, entities or [], tenant, active),
+                "INSERT INTO memory_facts (fact_text, category, entities, tenant_id, is_active, "
+                "scope_kind, scope_id) VALUES (%s, 'fact', %s, %s, %s, %s, %s) RETURNING id",
+                (text, entities or [], tenant, active, scope[0], scope[1]),
             )
             fact_id = int(cur.fetchone()[0])
         db_conn.commit()
@@ -419,6 +426,53 @@ def test_the_second_forget_is_a_409(controls_client_as_operator, live_db, make_f
     assert again.json()["detail"].strip().endswith(".")
 
 
+def test_a_replaced_value_can_still_be_forgotten_once(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    """Recall shows a replaced value after the current one, so the operator
+    must be able to forget it; the forget keeps its validity bound and marks
+    it, and a second forget is still a 409."""
+    platform, _ = tenants
+    current = make_fact("Alice moved to Denver", tenant=platform)
+    earlier = make_fact("Alice lives in Boston", tenant=platform, active=False)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE memory_facts SET superseded_by = %s, valid_to = now() - interval '1 day' "
+            "WHERE id = %s",
+            (current, earlier),
+        )
+    db_conn.commit()
+    before = _row(db_conn, earlier)["valid_to"]
+
+    resp = controls_client_as_operator.post(f"{FACTS}/{earlier}/forget", json={"reason": "wrong"})
+    assert resp.status_code == 200
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT metadata, valid_to FROM memory_facts WHERE id = %s", (earlier,))
+        metadata, valid_to = cur.fetchone()
+    assert metadata.get("forgotten")
+    assert valid_to == before
+    assert _row(db_conn, current)["is_active"] is True
+    again = controls_client_as_operator.post(
+        f"{FACTS}/{earlier}/forget", json={"reason": "forget it again"}
+    )
+    assert again.status_code == 409
+
+
+def test_the_preview_lists_a_replaced_value_it_would_forget(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    platform, _ = tenants
+    current = make_fact("Alice moved to Denver", tenant=platform)
+    earlier = make_fact("Alice lives in Boston", tenant=platform, active=False)
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE memory_facts SET superseded_by = %s WHERE id = %s", (current, earlier))
+    db_conn.commit()
+    body = controls_client_as_operator.post(f"{FACTS}/{earlier}/forget/preview").json()
+    assert body["would_deactivate"] == [earlier]
+    assert body["already_inactive"] is False
+    assert body["replaced"] is True
+
+
 def test_forgetting_another_tenants_fact_is_404_and_changes_nothing(
     controls_client_as_operator, live_db, make_fact, tenants, db_conn
 ):
@@ -427,6 +481,49 @@ def test_forgetting_another_tenants_fact_is_404_and_changes_nothing(
     resp = controls_client_as_operator.post(f"{FACTS}/{fact_id}/forget", json={"reason": "nosy"})
     assert resp.status_code == 404
     assert _row(db_conn, fact_id)["is_active"] is True
+
+
+#: A fact private to one person, as the write path scopes it.
+PRIVATE = ("user", "person:00000000-0000-0000-0000-0000000000a1")
+
+
+def test_a_query_finds_a_private_fact_so_it_can_be_forgotten(
+    controls_client_as_operator, live_db, make_fact, tenants, monkeypatch
+):
+    """The real search, not a stand-in: an admin erasing a private fact finds
+    it by searching, as browsing already does. Agents never read it."""
+    import httpx
+
+    from robothor.memory import facts
+
+    async def _no_embedding(_text: str):
+        raise httpx.ConnectError("embedding service down in this test")
+
+    monkeypatch.setattr(facts, "_embed_query", _no_embedding)
+    monkeypatch.setenv("MEMORY_RERANK_ENABLED", "0")
+    platform, _ = tenants
+    marker = uuid.uuid4().hex
+    hidden = make_fact(f"Alice's locker combination {marker}", tenant=platform, scope=PRIVATE)
+
+    body = controls_client_as_operator.get(f"{FACTS}?q={marker}&limit=5").json()
+
+    assert hidden in [f["id"] for f in body["facts"]]
+
+
+def test_forget_bounds_a_private_fact(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn, audit_rows
+):
+    platform, _ = tenants
+    fact_id = make_fact("Alice's locker combination", tenant=platform, scope=PRIVATE)
+
+    preview = controls_client_as_operator.post(f"{FACTS}/{fact_id}/forget/preview")
+    assert preview.status_code == 200
+    resp = controls_client_as_operator.post(
+        f"{FACTS}/{fact_id}/forget", json={"reason": "erasure request"}
+    )
+    assert resp.status_code == 200
+    assert _row(db_conn, fact_id)["is_active"] is False
+    assert [r["event_type"] for r in audit_rows] == ["memory.forget"]
 
 
 def test_forgetting_a_fact_that_does_not_exist_is_404(controls_client_as_operator, live_db):

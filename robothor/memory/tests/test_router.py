@@ -147,3 +147,72 @@ class TestHandlerRouting:
         rec.assert_awaited_once()
         assert out["query_class"] == "default"
         assert out["results"][0]["fact"] == "hi"
+
+
+async def test_a_graph_only_row_is_labelled_on_the_routed_path() -> None:
+    """The routed path (RIP 15) normalises rows; it must keep what the shared
+    formatter needs, so a row only the graph found reads "Related via ..."
+    there too, and a row the head legs found keeps its text."""
+    from robothor.engine.tools.handlers.memory import _format_results
+    from robothor.memory import router
+
+    graph_only = {
+        "id": 7, "fact_text": "Example Co is headquartered in Brelford.", "category": "event",
+        "leg_ranks": {"graph": 0}, "graph_path": ["Alice Smith", "Example Co"],
+        "origin": "user_stated",
+    }  # fmt: skip
+    head = {"id": 8, "fact_text": "Alice Smith works at Example Co.", "category": "event",
+            "leg_ranks": {"vector": 0, "graph": 1}, "graph_path": ["Alice Smith"]}  # fmt: skip
+    rows = AsyncMock(return_value=[graph_only, head])
+    with patch("robothor.memory.facts.search_facts", new=rows):
+        out = await router.recall("Where is Alice Smith's employer based?", tenant_id="test-tenant")
+    facts_out = {
+        r["id"]: r["fact"] for r in _format_results(out["results"], out["query_class"])["results"]
+    }
+    assert (
+        facts_out[7]
+        == "Related via Alice Smith → Example Co: Example Co is headquartered in Brelford."
+    )
+    assert facts_out[8] == "Alice Smith works at Example Co."
+
+
+class TestTemporalKeepsGraphRowsBehindTheHead:
+    @pytest.mark.asyncio
+    async def test_a_newer_graph_row_does_not_pass_the_ranked_head(self) -> None:
+        """A row only the graph leg found follows the head; recency never lifts it."""
+        rows = [
+            {"id": 1, "fact_text": "older decision", "created_at": 100},
+            {"id": 2, "fact_text": "newer decision", "created_at": 200},
+            {
+                "id": 3,
+                "fact_text": "related company fact",
+                "created_at": 300,
+                "graph_path": ["Alice Smith", "Example Co"],
+                "leg_ranks": {"graph": 1},
+            },
+        ]
+        with (
+            patch("robothor.memory.facts.search_facts", new=AsyncMock(return_value=rows)),
+            patch("robothor.memory.episodes.search_episodes", new=AsyncMock(return_value=[])),
+        ):
+            out = await router.recall("what did Alice decide most recently", tenant_id="t1")
+        assert [r["id"] for r in out["results"]] == [2, 1, 3]
+
+    @pytest.mark.asyncio
+    async def test_a_row_another_leg_also_found_is_still_sorted_with_the_head(self) -> None:
+        rows = [
+            {"id": 1, "fact_text": "older decision", "created_at": 100},
+            {
+                "id": 2,
+                "fact_text": "newer decision",
+                "created_at": 200,
+                "graph_path": ["Alice Smith"],
+                "leg_ranks": {"graph": 1, "dense": 4},
+            },
+        ]
+        with (
+            patch("robothor.memory.facts.search_facts", new=AsyncMock(return_value=rows)),
+            patch("robothor.memory.episodes.search_episodes", new=AsyncMock(return_value=[])),
+        ):
+            out = await router.recall("what did Alice decide most recently", tenant_id="t1")
+        assert [r["id"] for r in out["results"]] == [2, 1]
