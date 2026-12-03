@@ -71,6 +71,7 @@ def _no_pending_list_leaks(monkeypatch):
     each test so no later test's ``main`` inherits a pending list and pages."""
     monkeypatch.setattr(daemon, "_pending_at_startup", [])
     monkeypatch.setattr(daemon, "_ledger_missing_at_startup", False, raising=False)
+    monkeypatch.setattr(daemon, "_conflicts_at_startup", [], raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -223,7 +224,14 @@ def test_an_uninitialised_ledger_is_an_error_for_a_least_privilege_role(
     message = errors[0].getMessage()
     assert "never been initialised" in message
     assert "genus migrate" in message
-    assert "genus migrate --adopt-baseline" in message
+    # --adopt-baseline without a side-ledger adopts only the first migration
+    # and executes the rest against the restored data, so it is never offered
+    # as the fix by itself: the operator first establishes the last migration
+    # applied, per the deployment guide, and checks with the doctor.
+    assert "if this database was created from a snapshot" not in message
+    assert "last migration" in message
+    assert "deployment" in message.lower()
+    assert "genus doctor --only db.migrations" in message
     assert not [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
@@ -240,6 +248,8 @@ def test_an_uninitialised_ledger_pages_once_and_says_what_is_true(
     body = " ".join(str(a) for a in args[1:])
     assert "never been initialised" in body
     assert "--adopt-baseline" in body
+    assert "if this database was created from a snapshot" not in body
+    assert "genus doctor --only db.migrations" in body
     assert "pending on this database" not in body
     assert "120_agent_writes" not in body
 
@@ -430,3 +440,166 @@ def test_without_a_usable_runtime_dir_the_temp_fallback_still_holds(
 
     assert mock_alert.await_count == 1
     assert _stamps_under(tmp_path / "tmp")
+
+
+# ── review round: secrets, a runnable diagnostic, and ledger conflicts ──────
+
+_DSN = "postgresql://user:SECRET@host/db"
+
+
+def test_a_probe_failure_never_logs_a_connection_string(monkeypatch, caplog, mock_alert):
+    def _raise(*_a: Any, **_k: Any) -> Any:
+        raise ConnectionError(f"Cannot connect to PostgreSQL via {_DSN}: timeout")
+
+    monkeypatch.setattr("robothor.db.migrate.status_with_fallback", _raise)
+    with caplog.at_level(logging.DEBUG):
+        daemon._log_pending_migrations()
+        _start()
+
+    assert "SECRET" not in caplog.text
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings and "ConnectionError" in warnings[0].getMessage()
+    mock_alert.assert_not_called()
+
+
+def test_an_alert_failure_never_logs_a_connection_string(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(
+        "robothor.engine.alerts.alert", AsyncMock(side_effect=RuntimeError(f"via {_DSN}"))
+    )
+    with caplog.at_level(logging.DEBUG):
+        _start(["120_agent_writes"])
+    assert "SECRET" not in caplog.text
+
+
+def test_a_probe_failure_names_a_check_the_service_role_can_run(monkeypatch, caplog):
+    """`genus migrate --status` calls the privileged status(); the doctor
+    falls back to SELECT, so it works with the engine's own credentials."""
+
+    def _raise(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("connection reset")
+
+    monkeypatch.setattr("robothor.db.migrate.status_with_fallback", _raise)
+    with caplog.at_level(logging.DEBUG, logger=daemon.logger.name):
+        daemon._log_pending_migrations()
+
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "genus doctor --only db.migrations" in text
+    assert "genus migrate --status" not in text
+
+
+def _ledger_rows(monkeypatch, rows: list[dict]) -> None:
+    monkeypatch.setattr("robothor.db.migrate.status_with_fallback", lambda *_a, **_k: rows)
+
+
+_PENDING_BESIDE_AHEAD = [
+    {"migration_id": "001", "status": "applied"},
+    {"migration_id": "120_agent_writes", "status": "pending"},
+    {"migration_id": "999_newer_feature", "status": "AHEAD"},
+]
+
+
+def test_pending_beside_a_conflict_names_the_conflict_and_the_doctor(
+    monkeypatch, caplog, mock_alert
+) -> None:
+    """The migrator refuses this ledger even as the schema owner, so "run
+    genus migrate" is advice that fails. Name the verdict, send them to the
+    doctor's recovery guidance."""
+    _ledger_rows(monkeypatch, _PENDING_BESIDE_AHEAD)
+    with caplog.at_level(logging.DEBUG, logger=daemon.logger.name):
+        daemon._log_pending_migrations()
+    _start()
+
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "999_newer_feature" in errors[0] and "AHEAD" in errors[0]
+    assert "genus doctor --only db.migrations" in errors[0]
+    assert "Run `genus migrate` as the account" not in errors[0]
+
+    mock_alert.assert_awaited_once()
+    args, kwargs = mock_alert.call_args
+    body = " ".join(str(a) for a in args[1:])
+    assert "AHEAD" in body and "genus doctor --only db.migrations" in body
+    assert "Fix: run `genus migrate`" not in body
+    assert kwargs["alert_id"] != "db-migrations-pending"
+
+
+def test_a_conflict_with_nothing_pending_is_still_an_error_and_a_page(
+    monkeypatch, caplog, mock_alert
+) -> None:
+    _ledger_rows(
+        monkeypatch,
+        [
+            {"migration_id": "001", "status": "applied"},
+            {"migration_id": "037_x", "status": "DRIFT"},
+        ],
+    )
+    with caplog.at_level(logging.DEBUG, logger=daemon.logger.name):
+        daemon._log_pending_migrations()
+    _start()
+
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1 and "037_x" in errors[0] and "DRIFT" in errors[0]
+    mock_alert.assert_awaited_once()
+
+
+def test_a_changed_conflict_pages_again_inside_the_cooldown(monkeypatch, mock_alert) -> None:
+    _ledger_rows(monkeypatch, _PENDING_BESIDE_AHEAD)
+    daemon._log_pending_migrations()
+    _start()
+    daemon._log_pending_migrations()
+    _start()
+    assert mock_alert.await_count == 1
+
+    _ledger_rows(
+        monkeypatch,
+        [
+            {"migration_id": "120_agent_writes", "status": "pending"},
+            {"migration_id": "037_x", "status": "DRIFT"},
+        ],
+    )
+    daemon._log_pending_migrations()
+    _start()
+    assert mock_alert.await_count == 2
+
+
+@needs_non_root
+def test_a_fallback_writable_by_others_is_refused_and_the_page_still_goes(
+    tmp_path, monkeypatch, mock_alert
+) -> None:
+    """mkdir(exist_ok=True) does not chmod an existing directory, so a
+    group-writable one would let another user plant a stamp and suppress a
+    page. Refuse it: no stamp, so every start pages."""
+    from robothor.settings import reset_settings
+
+    runtime = _root_owned_primary(tmp_path, monkeypatch)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o770)
+    monkeypatch.setenv("ROBOTHOR_ALERT_FALLBACK_STATE_DIR", str(shared))
+    reset_settings()
+    try:
+        _start(["120_agent_writes"])
+        _start(["120_agent_writes"])
+    finally:
+        (runtime / "alert-cooldown").chmod(0o755)
+
+    assert mock_alert.await_count == 2
+    assert not _stamps_under(shared)
+
+
+@needs_non_root
+def test_a_world_writable_primary_is_not_trusted_either(tmp_path, monkeypatch, mock_alert):
+    from robothor.settings import reset_settings
+
+    runtime = tmp_path / "run"
+    primary = runtime / "alert-cooldown"
+    primary.mkdir(parents=True)
+    primary.chmod(0o777)
+    monkeypatch.setenv("ROBOTHOR_ALERT_STATE_DIR", str(primary))
+    monkeypatch.setenv("ROBOTHOR_ALERT_FALLBACK_STATE_DIR", "")
+    reset_settings()
+
+    _start(["120_agent_writes"])
+
+    assert not _stamps_under(primary)
+    assert _stamps_under(runtime / "engine-alert-cooldown")
