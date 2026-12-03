@@ -27,15 +27,28 @@ import tempfile
 import time
 from pathlib import Path
 
+from robothor.engine.log_fields import short_reason
+
 logger = logging.getLogger(__name__)
 
 
+def _private(directory: Path) -> bool:
+    """A real directory (not a symlink) that no group or other user can write.
+
+    Anyone who can write the stamp directory can create or refresh a stamp and
+    suppress a page nobody received. ``mkdir(mode=0o700, exist_ok=True)`` does
+    not chmod a directory that already exists, so the mode is checked, not
+    assumed -- as ``scripts/send_failure_alert.sh`` re-checks its fallback.
+    """
+    if directory.is_symlink() or not directory.is_dir():
+        return False
+    return directory.stat().st_mode & 0o022 == 0
+
+
 def _trusted(directory: Path) -> bool:
-    """A real directory (not a symlink) owned by this user: anything else
-    could let another local user plant a stamp and suppress a real page."""
-    return (
-        directory.is_dir() and not directory.is_symlink() and directory.stat().st_uid == os.getuid()
-    )
+    """A private directory this user owns: the rule for a fallback the engine
+    created (or finds) itself."""
+    return _private(directory) and directory.stat().st_uid == os.getuid()
 
 
 def fallback_candidates(primary: Path, configured: str) -> list[Path]:
@@ -66,8 +79,11 @@ def _state_dir() -> Path | None:
     ops = get_settings().ops
     primary = Path(ops.alert_state_dir)
     with contextlib.suppress(OSError):
-        primary.mkdir(parents=True, exist_ok=True)
-    if primary.is_dir() and os.access(primary, os.W_OK):
+        primary.mkdir(mode=0o755, parents=True, exist_ok=True)
+    # The shared dir is root's by design (the root-run pager creates it 0755),
+    # so its owner is not checked: only that it is private and writable by us.
+    # Writable by us and by no group or other means we own it, or we are root.
+    if _private(primary) and os.access(primary, os.W_OK):
         return primary
     for candidate in fallback_candidates(primary, ops.alert_fallback_state_dir):
         with contextlib.suppress(OSError):
@@ -98,7 +114,12 @@ def recently_paged(alert_id: str, condition: str) -> bool:
         age = time.time() - stamp.stat().st_mtime
         return age < float(get_settings().engine.alert_cooldown_seconds)
     except Exception as exc:  # noqa: BLE001 - fail open: page rather than stay silent
-        logger.warning("alert cooldown for %s unreadable (%s); paging", alert_id, exc)
+        logger.warning(
+            "alert cooldown for %s unreadable (%s: %s); paging",
+            alert_id,
+            type(exc).__name__,
+            short_reason(exc),
+        )
         return False
 
 
@@ -114,4 +135,9 @@ def record_paged(alert_id: str, condition: str) -> None:
         stamp.touch()
         os.utime(stamp)
     except Exception as exc:  # noqa: BLE001 - a stamp must never break startup
-        logger.warning("could not stamp alert cooldown for %s: %s", alert_id, exc)
+        logger.warning(
+            "could not stamp alert cooldown for %s: %s: %s",
+            alert_id,
+            type(exc).__name__,
+            short_reason(exc),
+        )

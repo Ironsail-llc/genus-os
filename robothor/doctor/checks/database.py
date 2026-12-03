@@ -142,35 +142,29 @@ async def _migrations(ctx: DoctorContext) -> Result:
     finding -- no migration has ever been recorded -- and it must never read as
     "not applicable".
     """
-    from robothor.db.migrate import LedgerNotInitialisedError
+    from robothor.db.migrate import LedgerNotInitialisedError, classify
 
     try:
         rows = await ctx.run_blocking(_migration_rows, ctx)
     except LedgerNotInitialisedError:
         return fail(
             "the migration ledger has never been initialised, so no migration is "
-            "recorded as applied — run 'genus migrate' (as the account that owns the "
-            "schema), or 'genus migrate --adopt-baseline' if this database was created "
-            "from a snapshot"
+            "recorded as applied — on an empty database run 'genus migrate' (as the "
+            "account that owns the schema); on one that already holds data, first establish "
+            "the last migration it applied (docs/deployment.md, --adopt-baseline / "
+            "--adopt-through)"
         )
     except Exception as exc:  # noqa: BLE001 - a ledger that will not read is a result
         return fail(f"cannot read the migration ledger: {type(exc).__name__}")
 
-    pending = [row["migration_id"] for row in rows if row["status"] == "pending"]
-    broken = [
-        f"{row['migration_id']} ({row['status']})"
-        for row in rows
-        if row["status"] in {"DRIFT", "MISSING"}
-    ]
+    verdict = classify(rows)
+    pending, broken, ahead = verdict.pending, verdict.broken, verdict.ahead
     if broken:
         return fail(
             f"{len(broken)} migration(s) the ledger and this checkout disagree about: "
             + ", ".join(broken[:5])
             + " — this cannot be repaired by applying migrations; see 'genus migrate --status'"
         )
-    from robothor.db.migrate import AHEAD_STATUS
-
-    ahead = [row["migration_id"] for row in rows if row["status"] == AHEAD_STATUS]
     if ahead and pending:
         # The migrator refuses this ledger (robothor/db/migrate.py), so neither
         # "the release runs" nor a --fix that applies the pending one is true.

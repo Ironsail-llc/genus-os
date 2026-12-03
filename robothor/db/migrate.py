@@ -902,6 +902,50 @@ def readonly_status(
     return rows
 
 
+@dataclass(frozen=True)
+class LedgerVerdict:
+    """What a set of status rows means, for anything that reports on them.
+
+    ``broken`` is ``DRIFT``/``MISSING`` (``"<id> (<STATUS>)"``), which no
+    amount of applying fixes; ``ahead`` is a later release's rows, which the
+    migrator refuses beside a pending one of this release's; and an unadopted
+    baseline is refused by ``apply()`` until it is adopted. ``conflicts`` is
+    every one of those: a ledger with any of them is not fixed by running
+    ``genus migrate``.
+    """
+
+    pending: list[str]
+    broken: list[str]
+    ahead: list[str]
+    baseline_unadopted: list[str]
+
+    @property
+    def conflicts(self) -> list[str]:
+        return [
+            *self.broken,
+            *(f"{mid} ({AHEAD_STATUS})" for mid in self.ahead),
+            *(f"{mid} ({BASELINE_UNADOPTED_STATUS})" for mid in self.baseline_unadopted),
+        ]
+
+
+def classify(rows: list[dict[str, Any]]) -> LedgerVerdict:
+    """Sort status rows into the verdicts callers act on."""
+
+    def _ids(*statuses: str) -> list[str]:
+        return [str(row["migration_id"]) for row in rows if row.get("status") in statuses]
+
+    return LedgerVerdict(
+        pending=_ids("pending"),
+        broken=[
+            f"{row['migration_id']} ({row['status']})"
+            for row in rows
+            if row.get("status") in {"DRIFT", "MISSING"}
+        ],
+        ahead=_ids(AHEAD_STATUS),
+        baseline_unadopted=_ids(BASELINE_UNADOPTED_STATUS),
+    )
+
+
 def status_with_fallback(
     migrations_dir: Path | None = None,
     *,
