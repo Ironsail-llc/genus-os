@@ -1390,9 +1390,10 @@ def _log_pending_migrations() -> list[str]:
     SELECT for that role. ERROR, naming what it found: pending migrations; a
     ledger table that does not exist (the doctor's most serious migration
     finding); and verdicts ``genus migrate`` refuses or cannot repair (DRIFT,
-    MISSING, AHEAD, an unadopted baseline -- ``migrate.classify``, as the doctor
-    reads them), which send the operator to the doctor instead. A probe that
-    fails for any other reason is a WARNING with a redacted reason.
+    MISSING, an unadopted baseline, or AHEAD beside a pending migration --
+    ``migrate.classify``, as the doctor reads them), which send the operator to
+    the doctor instead. AHEAD alone, the state a rollback leaves, is a WARNING.
+    A probe that fails for any other reason is a WARNING with a redacted reason.
 
     Deliberately not a refusal to start: an instance that will not boot is a
     worse failure than the one it is reporting. The page is
