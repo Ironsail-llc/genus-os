@@ -300,6 +300,70 @@ async def test_schema_alert_carries_no_tool_arguments(gateway, monkeypatch, sche
     assert "synthetic_column" in text, "the alert should name the missing object"
 
 
+def _schema_behind_begin(monkeypatch):
+    def behind(*args, **kwargs):
+        raise _undefined_column()
+
+    monkeypatch.setattr(effects, "begin", behind)
+
+
+async def test_undelivered_schema_alert_is_tried_again(gateway, monkeypatch, schema_alert):
+    ctx, writes, call = gateway
+    schema_alert.return_value = False
+    _schema_behind_begin(monkeypatch)
+    await call("create_note")
+    await _settle()
+    await call("create_note", run="later")
+    await _settle()
+    assert schema_alert.await_count == 2, "an undelivered page silenced the process"
+    assert writes == []
+
+
+async def test_raising_schema_alert_is_tried_again(gateway, monkeypatch, schema_alert):
+    ctx, writes, call = gateway
+    schema_alert.side_effect = RuntimeError("synthetic pager outage")
+    _schema_behind_begin(monkeypatch)
+    await call("create_note")
+    await _settle()
+    await call("create_note", run="later")
+    await _settle()
+    assert schema_alert.await_count == 2, "a failed page silenced the process"
+    assert writes == []
+
+
+async def test_delivered_schema_alert_is_not_repeated(gateway, monkeypatch, schema_alert):
+    ctx, writes, call = gateway
+    schema_alert.return_value = True
+    _schema_behind_begin(monkeypatch)
+    for i in range(4):
+        await call("create_note", {"body": f"attempt {i}"}, run=f"run-{i}")
+        await _settle()
+    assert schema_alert.await_count == 1
+    assert writes == []
+
+
+async def test_in_flight_schema_alert_is_not_doubled(gateway, monkeypatch, schema_alert):
+    ctx, writes, call = gateway
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_page(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return True
+
+    schema_alert.side_effect = slow_page
+    _schema_behind_begin(monkeypatch)
+    await call("create_note")
+    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.gather(*(call("create_note", run=f"concurrent-{i}") for i in range(5)))
+    assert schema_alert.await_count == 1
+    release.set()
+    await _settle()
+    assert schema_alert.await_count == 1
+    assert writes == []
+
+
 async def test_adapter_mutation_uses_the_same_journal(gateway, monkeypatch):
     ctx, writes, call = gateway
     remote = AsyncMock(side_effect=TimeoutError("synthetic adapter response lost"))
