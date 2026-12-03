@@ -1969,10 +1969,7 @@ def _owner_of(instance: Path, agent_id: str) -> str | None:
         record = InstanceConfig.load(instance).installed_agents.get(agent_id)
     except (ValueError, OSError, yaml.YAMLError):
         return None
-    source = record.get("source") if isinstance(record, dict) else None
-    if isinstance(source, str) and source.startswith("plugin:"):
-        return canonical(source.split(":", 1)[1])
-    return None
+    return _plugin_source(record)
 
 
 def _reconcile_owners(
@@ -2445,17 +2442,33 @@ def missing_patches(
 def _shipped_by_others(instance: Path, dist: str, found: dict[str, Any]) -> set[str]:
     """Agents another installed plugin ships (their owner re-renders them)."""
     installed = {canonical(n) for n in found}
-    try:
-        from robothor.templates.instance import InstanceConfig
-
-        agents = InstanceConfig.load(instance).installed_agents
-    except (ValueError, OSError, yaml.YAMLError):
-        return set()
     return {
         agent_id
-        for agent_id in agents
-        if (owner := _owner_of(instance, agent_id)) and owner != dist and owner in installed
+        for agent_id, record in _registered_agents(instance).items()
+        if (owner := _plugin_source(record)) and owner != dist and owner in installed
     }
+
+
+def _registered_agents(instance: Path) -> dict[str, Any]:
+    """``installed.yaml``'s agents, read without creating anything (unlike
+    ``InstanceConfig.load``): empty when the instance directory is absent or
+    the registry cannot be read."""
+    from robothor.templates.instance import InstanceConfig
+
+    if not instance.is_dir():
+        return {}
+    try:
+        return InstanceConfig(instance.resolve(strict=True)).installed_agents
+    except (ValueError, OSError, yaml.YAMLError):
+        return {}
+
+
+def _plugin_source(record: Any) -> str | None:
+    """The plugin an install-registry record says ships the agent, if any."""
+    source = record.get("source") if isinstance(record, dict) else None
+    if isinstance(source, str) and source.startswith("plugin:"):
+        return canonical(source.split(":", 1)[1])
+    return None
 
 
 def _unordered(value: Any) -> Any:
