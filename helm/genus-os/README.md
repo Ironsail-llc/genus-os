@@ -696,6 +696,33 @@ engine, give that cell's `tenants[]` entry its own `coding` block with the same
 keys; the paths land on the cell's own workspace volume, and
 `sandbox.relaxPodSecurity` then applies to that cell's engine alone.
 
+The reviewer's own settings go in that entry's `env`. To have it watch every
+Google Chat space its Google account is a member of, rather than a hand-kept
+list, set the all-spaces flag and name the account's Chat user so its own
+messages are never requests:
+
+```yaml
+tenants:
+  - id: child-a
+    coding: {enabled: true}
+    googleWorkspace: {enabled: true}
+    env:
+      ROBOTHOR_PR_REVIEW_REPOS: "example-org/app"
+      ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES: "true"
+      ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS: "users/000000000000000000000"
+      # ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES: "spaces/AAAAexample1"
+```
+
+To review every repository of an organisation instead of a hand-kept list
+(pull requests already open when it is first watched are baselined, not
+reviewed, until their next push):
+
+```yaml
+    env:
+      ROBOTHOR_PR_REVIEW_WATCH_ORGS: "example-org"
+      # ROBOTHOR_PR_REVIEW_EXCLUDE_REPOS: "example-org/archive-mirror"
+```
+
 **Credentials.** Put `GITHUB_TOKEN` (for cloning, pushing and reviews) in the
 `engine-providers` class, never in `engine.env`. For Claude Code jobs, also put
 `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`; the chart selects token

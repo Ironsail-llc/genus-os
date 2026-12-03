@@ -852,6 +852,10 @@ class TestTheRlsWideningCallersArePinned:
     EXPECTED_CALLERS: set[str] = {
         "robothor/engine/analytics.py::_benchmark_spend",
         "robothor/engine/analytics.py::get_fleet_health",
+        # The tool-outage detector joins tool events to agent_runs to drop
+        # benchmark-sandbox runs; a production-scoped read cannot see those
+        # runs, so the exclusion would silently pass every sandbox event.
+        "robothor/engine/detectors.py::check_tool_outage",
         "robothor/engine/tracking.py::get_agent_stats",
         # Operator-only (`genus tenant move-account`): moving an account changes
         # its rows' tenant, so the transaction must see the source tenant's rows

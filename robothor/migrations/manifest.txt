@@ -207,3 +207,5 @@ crm/192_memory_graph_analyze.sql
 crm/193_memory_graph_question_relevance.sql
 crm/194_memory_segment_windows.sql
 crm/195_memory_facts_superseded_by_index.sql
+crm/196_crm_affiliations.sql
+crm/197_crm_find_tools_read_only.sql

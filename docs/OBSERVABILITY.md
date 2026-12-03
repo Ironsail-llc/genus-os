@@ -150,7 +150,7 @@ deduped in-process (1h for fast signals, 24h for the sustained-outage ones).
 | `search_quota_detector` | 2 h | Brave reports under a tenth of the month left (warning) or none (critical) |
 | `runaway_burn_detector` | 2 min | a running run has crossed 500K tokens |
 | `zombie_runner_detector` | 10 min | `running` >15 min with no step activity for 5 min |
-| `stuck_workflow_detector` | 10 min | `workflow_runs` running past timeout + grace |
+| `stuck_workflow_detector` | 10 min | `workflow_runs` running past their own workflow's `timeout_seconds` (900 s when unknown) + 10 min grace |
 | `workflow_failure_streak_detector` | 10 min | the same workflow's last 3 terminal runs all failed |
 
 Disable all of them with `ROBOTHOR_DETECTORS_ENABLED=0`. The Datadog watch

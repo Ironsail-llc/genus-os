@@ -572,3 +572,175 @@ async def test_a_dismissed_peer_review_is_not_a_silent_peer():
     assert report["alerts"] == []
     summary = report["paired"]["summary"][PEER]
     assert summary["heads_compared"] == 0 and summary["agreement_rate"] is None
+
+
+# ── Chat coverage ───────────────────────────────────────────────────────
+
+_LISTED = "spaces/AAAAlisted"
+_D1 = "spaces/AAAAexample1"
+_D2 = "spaces/AAAAexample2"
+
+
+async def _discovery(store, at: datetime) -> None:
+    import json
+
+    await store.set_cursor(
+        TENANT,
+        "chat-spaces",
+        json.dumps(
+            {
+                "at": at.isoformat(),
+                "spaces": [
+                    {"name": _LISTED, "displayName": "Reviews"},
+                    {"name": _D1, "displayName": "Team"},
+                    {"name": _D2, "displayName": "Noisy"},
+                ],
+            }
+        ),
+    )
+
+
+async def test_chat_coverage_lists_listed_and_discovered_spaces():
+    store = MemoryStore()
+    await _discovery(store, NOW - timedelta(minutes=5))
+    await store.set_cursor(TENANT, "chat", "2026-10-13T11:50:00.000000Z")
+    await store.set_cursor(TENANT, f"chat:{_D1}", "2026-10-13T11:55:00.000000Z")
+    cfg = ReviewerConfig(
+        repos=(REPO,), chat_space=_LISTED, chat_all_spaces=True, chat_exclude_spaces=(_D2,)
+    )
+    report = await _report(store, cfg=cfg)
+    chat = report["coverage"]["chat"]
+    assert chat["mode"] == "all"
+    assert chat["discovered_at"] == (NOW - timedelta(minutes=5)).isoformat()
+    assert chat["excluded"] == [_D2]
+    assert chat["spaces"] == [
+        {
+            "name": _LISTED,
+            "display_name": "Reviews",
+            "origin": "listed",
+            "last_message_at": "2026-10-13T11:50:00.000000Z",
+        },
+        {
+            "name": _D1,
+            "display_name": "Team",
+            "origin": "discovered",
+            "last_message_at": "2026-10-13T11:55:00.000000Z",
+        },
+    ]
+    assert not [a for a in report["alerts"] if "discovery" in a]
+
+
+async def test_stale_space_discovery_is_an_alert():
+    store = MemoryStore()
+    await _discovery(store, NOW - timedelta(minutes=31))
+    cfg = ReviewerConfig(repos=(REPO,), chat_all_spaces=True)
+    report = await _report(store, cfg=cfg)
+    assert [a for a in report["alerts"] if "discovery" in a]
+
+
+async def test_a_listed_only_reviewer_reports_its_spaces_and_no_discovery_alert():
+    store = MemoryStore()
+    cfg = ReviewerConfig(repos=(REPO,), chat_space=f"{_LISTED}, {_D1}")
+    await store.set_cursor(TENANT, f"chat:{_D1}", "2026-10-13T11:55:00.000000Z")
+    report = await _report(store, cfg=cfg)
+    chat = report["coverage"]["chat"]
+    assert chat["mode"] == "listed" and chat["discovered_at"] is None
+    assert [(s["name"], s["origin"], s["last_message_at"]) for s in chat["spaces"]] == [
+        (_LISTED, "listed", None),
+        (_D1, "listed", "2026-10-13T11:55:00.000000Z"),
+    ]
+    assert report["alerts"] == []
+
+
+# ── Repository coverage ─────────────────────────────────────────────────
+
+
+async def _org_cursor(store, org: str, polled_at: datetime, repos: list[str]) -> None:
+    import json
+
+    await store.set_cursor(
+        TENANT,
+        f"github:org:{org}",
+        json.dumps(
+            {
+                "since": (NOW - timedelta(days=2)).isoformat(),
+                "polled_at": polled_at.isoformat(),
+                "repos": repos,
+                "open_prs": 3,
+            }
+        ),
+    )
+
+
+async def _org_row(store, repo: str, n: int, **kw) -> None:
+    await store.save(
+        PrReviewRow(
+            tenant_id=TENANT,
+            repo=repo,
+            number=n,
+            url=f"https://github.com/{repo}/pull/{n}",
+            **kw,
+        )
+    )
+
+
+async def test_repo_coverage_shows_each_org_its_repos_and_the_baselined_count():
+    store = MemoryStore()
+    await _org_cursor(store, "acme", NOW - timedelta(minutes=2), ["acme/widgets", "acme/gadgets"])
+    await _org_row(store, "acme/widgets", 1, source="baseline", head_sha="1" * 40)
+    await _org_row(store, "acme/gadgets", 2, source="baseline", head_sha="2" * 40)
+    await _org_row(store, "acme/gadgets", 3, source="github")
+    await _org_row(store, "globex/tools", 4, source="baseline")
+    cfg = ReviewerConfig(
+        repos=("initech/tools",),
+        watch_repos=True,
+        watch_orgs=("acme",),
+        exclude_repos=("acme/secret",),
+    )
+    report = await _report(store, cfg=cfg)
+    repos = report["coverage"]["repos"]
+    assert repos["listed"] == ["initech/tools"]
+    assert repos["watch_repos"] is True
+    assert repos["excluded"] == ["acme/secret"]
+    [org] = repos["orgs"]
+    assert org["org"] == "acme"
+    assert org["since"] == (NOW - timedelta(days=2)).isoformat()
+    assert org["polled_at"] == (NOW - timedelta(minutes=2)).isoformat()
+    assert org["repos"] == ["acme/widgets", "acme/gadgets"]
+    assert org["open_prs"] == 3
+    assert org["baselined"] == 2
+    assert not [a for a in report["alerts"] if "acme" in a]
+
+
+async def test_an_org_not_polled_for_half_an_hour_or_never_is_an_alert():
+    store = MemoryStore()
+    await _org_cursor(store, "acme", NOW - timedelta(minutes=31), ["acme/widgets"])
+    cfg = ReviewerConfig(watch_orgs=("acme", "globex"))
+    report = await _report(store, cfg=cfg)
+    assert [a for a in report["alerts"] if "acme" in a]
+    assert [a for a in report["alerts"] if "globex" in a]
+    never = [o for o in report["coverage"]["repos"]["orgs"] if o["org"] == "globex"][0]
+    assert never["polled_at"] is None and never["repos"] == []
+
+
+async def test_without_watched_orgs_repo_coverage_lists_only_the_configured_repos():
+    report = await _report(MemoryStore())
+    repos = report["coverage"]["repos"]
+    assert repos["orgs"] == [] and repos["excluded"] == []
+    assert report["alerts"] == []
+
+
+async def test_chat_coverage_names_the_space_a_tick_ran_out_of_time_before():
+    store = MemoryStore()
+    await _discovery(store, NOW - timedelta(minutes=5))
+    cfg = ReviewerConfig(repos=(REPO,), chat_space=_LISTED, chat_all_spaces=True)
+    assert (await _report(store, cfg=cfg))["coverage"]["chat"]["deferred_from"] is None
+    await store.set_cursor(TENANT, "chat-spaces-next", _D2)
+    assert (await _report(store, cfg=cfg))["coverage"]["chat"]["deferred_from"] == _D2
+
+
+async def test_chat_coverage_reports_nothing_deferred_once_all_spaces_is_off():
+    store = MemoryStore()
+    await store.set_cursor(TENANT, "chat-spaces-next", _D2)  # left from when it was on
+    cfg = ReviewerConfig(repos=(REPO,), chat_space=_LISTED)
+    assert (await _report(store, cfg=cfg))["coverage"]["chat"]["deferred_from"] is None

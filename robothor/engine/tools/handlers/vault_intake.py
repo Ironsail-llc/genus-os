@@ -107,9 +107,15 @@ def pasted_by_the_person(message: str, value: str) -> bool:
     What a refused or failed ``vault_set`` still registers for redaction: the
     person pasted it, so it must not stay in history. An invented value an
     injected call supplies is not in their message, and is not registered,
-    which keeps it from crowding real values out of the bounded registry.
+    which keeps it from crowding real values out of the bounded registry. An
+    e-mail address is a person to ask, never a credential, so a refused one
+    is not registered either. A URL or a value that starts with ``/`` still
+    is: a webhook URL is a secret, and so is a base64 key that happens to
+    start with a slash.
     """
     value = (value or "").strip()
+    if _EMAIL.match(value):
+        return False
     return _is_credential_sized(value) and _is_a_whole_token(message or "", value)
 
 
@@ -123,12 +129,15 @@ _STORE_WORD = re.compile(
     r"\b(?:api[\s_-]?keys?|keys?|tokens?|secrets?|credentials?|passwords?)\b", re.IGNORECASE
 )
 
-#: A URL, a host path or a filesystem path: a place, never a credential.
-_LOCATION = re.compile(
-    r"://|^(?:\.{0,2}/|~/)|^(?:www\.)?[\w-]+(?:\.[\w-]+)+/"
-    # An e-mail address is a person to ask, never their credential.
-    r"|^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$"
-)
+#: An e-mail address is a person to ask, never their credential.
+_EMAIL_SHAPE = r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$"
+#: A plain address and nothing else: no ``:``, ``/`` or ``?`` that would make
+#: it a ``user:password@host`` login or a URL with an address in its query.
+_EMAIL = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$")
+
+#: A URL, a host path, a filesystem path or an e-mail address: never stored
+#: from a chat hand-over.
+_LOCATION = re.compile(r"://|^(?:\.{0,2}/|~/)|^(?:www\.)?[\w-]+(?:\.[\w-]+)+/|" + _EMAIL_SHAPE)
 
 
 def _means_a_store(clause: str, tokens: list[str], values: list[int], value: str) -> bool:

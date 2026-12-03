@@ -79,6 +79,21 @@ def tool_deadline(timeout: float) -> Iterator[None]:
         _tool_deadline.reset(token)
 
 
+def tool_seconds_left() -> float | None:
+    """Seconds until the enclosing per-tool deadline fires, or None with no deadline.
+
+    For a handler that bounds its own blocking work, so its own timeout fires
+    (and it returns a clean error) before the registry cancels it.
+    """
+    deadline = _tool_deadline.get()
+    if deadline is None:
+        return None
+    try:
+        return deadline - asyncio.get_running_loop().time()
+    except RuntimeError:  # pragma: no cover - no loop means no deadline
+        return None
+
+
 def parent_deadline_expired(grace: float = DEADLINE_GRACE_SECONDS) -> bool:
     """Did the enclosing per-tool deadline cause this cancellation?
 

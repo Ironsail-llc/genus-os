@@ -55,7 +55,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -70,6 +70,9 @@ from robothor.templates.safety import (
     workspace_path,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -78,6 +81,7 @@ __all__ = [
     "apply",
     "declaration_from_distribution",
     "declaration_from_wheel",
+    "missing_patches",
     "parse",
     "plan",
     "retire",
@@ -157,6 +161,10 @@ class Report:
 
     lines: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    #: (plugin, agent, reason) for another plugin's patch this apply could not
+    #: put back on an agent it rendered. Sync reports that plugin as failed
+    #: while the patch it still declares is refused.
+    refused: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -553,6 +561,8 @@ def parse(manifest_text: str | None, base: Path) -> PluginAssets:
             body = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except yaml.YAMLError as exc:
             raise AssetError(f"{entry.get('file')} is not valid YAML.") from exc
+        except (OSError, UnicodeDecodeError) as exc:
+            raise AssetError(f"{entry.get('file')} could not be read.") from exc
         if not isinstance(body, dict) or set(body) - {"install", "remove"}:
             raise AssetError(
                 f"{entry.get('file')} must be a mapping with `install:` and `remove:` sections."
@@ -759,6 +769,76 @@ def _patched_keys(ledger: dict[str, Any], agent_id: str, patches: tuple[Any, ...
         if patch.agent == agent_id:
             keys.update(_top_key(k) for k in patch_keys(patch.install) | patch_keys(patch.remove))
     return keys
+
+
+#: One other plugin's patch onto an agent: its distribution, its recorded
+#: ``install:`` section, and the ledger record itself.
+Foreign = tuple[str, Any, dict[str, Any]]
+
+
+def _foreign_patches(
+    ledger: dict[str, Any], agent_id: str, owner: str, eligible: set[str] | None = None
+) -> list[Foreign]:
+    """Every other plugin's recorded ``install:`` section for *agent_id*.
+
+    In distribution-name order, so re-applying them after the owner re-renders
+    the agent gives the same manifest whichever plugin a sync happened to
+    touch. A ledger written before the section was recorded still has what the
+    plugin ``appended``, which is the part a re-render can drop. With
+    *eligible*, only those distributions: one the loader's gate refuses, or
+    one no longer installed, writes nothing through another plugin either.
+    """
+    found: list[Foreign] = []
+    for dist in sorted(ledger):
+        entry = ledger[dist]
+        if dist == owner or not isinstance(entry, dict):
+            continue
+        if eligible is not None and dist not in eligible:
+            continue
+        for recorded in entry.get("patches") or []:
+            if not isinstance(recorded, dict) or recorded.get("agent") != agent_id:
+                continue
+            section = recorded.get("install")
+            if section is None and isinstance(recorded.get("appended"), dict):
+                section = {"append": recorded["appended"]}
+            if section is not None:
+                found.append((dist, section, recorded))
+    return found
+
+
+def _eligible_patchers(distributions: dict[str, Any] | None = None) -> set[str]:
+    """The installed distributions a sync would apply: every one the operator
+    has not disabled. (``genus plugin sync`` re-records the lockfile first, so
+    the gate's drift half never refuses there; the installer records the row
+    before it writes.)"""
+    from robothor.plugins import lockfile
+
+    found = lockfile.installed_distributions() if distributions is None else distributions
+    lock = lockfile.read_lockfile()
+    return {
+        canonical(name)
+        for name, dist in found.items()
+        if lockfile.refusal_for(dist, lock) != lockfile.DISABLED_REASON
+    }
+
+
+def _with_foreign_patches(
+    data: dict[str, Any], foreign: list[Foreign], refused: list[tuple[str, str]] | None = None
+) -> dict[str, Any]:
+    """*data* with each foreign section applied in turn; one that cannot apply
+    is left out (and named in *refused*) rather than stopping the owner."""
+    result = copy.deepcopy(data)
+    for dist, raw, _ in foreign:
+        try:
+            section = _patch_section(raw, f"{dist}'s recorded patch")
+            trial = copy.deepcopy(result)
+            _edit(trial, section)
+        except AssetError as exc:
+            if refused is not None:
+                refused.append((dist, str(exc)))
+            continue
+        result = trial
+    return result
 
 
 def _manifest_edited(path: Path, recorded: Any, ignore: set[str]) -> bool:
@@ -1484,6 +1564,31 @@ def _mark_adopted(agent: AgentDecl, dist: str, version: str, instance: Path) -> 
     config._save_installed(agents)
 
 
+def _manifest_data(path: Path) -> dict[str, Any] | None:
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _refuse_foreign(report: Report, dist: str, agent_id: str, reason: str) -> None:
+    message = f"{dist}'s patch on {agent_id!r} was not re-applied: {reason}"
+    report.warnings.append(message)
+    report.refused.append((dist, agent_id, message))
+
+
+def _reapply_foreign(manifest: Path, agent_id: str, foreign: list[Foreign], report: Report) -> None:
+    """Put back, in order, every other plugin's patch the owner's render dropped."""
+    for dist, raw, _ in foreign:
+        try:
+            section = _patch_section(raw, f"{dist}'s recorded patch")
+            if _patch_manifest(manifest, section):
+                report.lines.append(f"patched  docs/agents/{agent_id}.yaml (kept {dist}'s patch)")
+        except AssetError as exc:
+            _refuse_foreign(report, dist, agent_id, str(exc))
+
+
 def _install_agent(
     agent: AgentDecl,
     dist: str,
@@ -1495,6 +1600,7 @@ def _install_agent(
     previous: dict[str, Any] | None = None,
     retired: dict[str, Any] | None = None,
     patched: set[str] | None = None,
+    foreign: list[Foreign] | None = None,
 ) -> dict[str, Any]:
     """Render one agent; return what the ledger records of what it wrote.
 
@@ -1507,6 +1613,12 @@ def _install_agent(
     new release. Manifest keys in *patched* belong to some plugin's patch and
     are not an operator edit. *retired* is :func:`read_retired`, for an agent
     being installed again after a remove.
+
+    *foreign* is every other installed, enabled plugin's patch onto this
+    agent (:func:`_foreign_patches`). The agent on disk is the render with
+    those patches applied: a file that already equals it is left alone, and a
+    re-render re-applies them, in order, so the owner never drops what another
+    plugin added.
     """
     from robothor.templates.installer import install
 
@@ -1576,9 +1688,20 @@ def _install_agent(
             "and sync again to take the plugin's version."
         )
 
-    manifest_same = manifest in keep or (
-        manifest.is_file() and _matches(agent, rendered, root, exact=not adopted, only="manifest")
-    )
+    if foreign:
+        refused: list[tuple[str, str]] = []
+        expected = _with_foreign_patches(rendered.manifest, foreign, refused)
+        manifest_same = manifest in keep or (
+            manifest.is_file() and _manifest_data(manifest) == expected
+        )
+        if manifest_same and manifest not in keep:
+            for refused_dist, reason in refused:
+                _refuse_foreign(report, refused_dist, agent.agent_id, reason)
+    else:
+        manifest_same = manifest in keep or (
+            manifest.is_file()
+            and _matches(agent, rendered, root, exact=not adopted, only="manifest")
+        )
     instruction_same = (
         instruction is None
         or rendered.instruction is None
@@ -1619,6 +1742,8 @@ def _install_agent(
             raise AssetError(f"agent {agent.agent_id}: {exc}") from exc
     for path, data in keep.items():
         _write_atomically(path, data)
+    if foreign and manifest not in keep:
+        _reapply_foreign(manifest, agent.agent_id, foreign, report)
     _engine_would_load(manifest, agent.agent_id)
     # Only facts this module owns reach the report: the id and the plugin's
     # version, never values from the install result. That result carries the
@@ -1686,8 +1811,23 @@ def apply(
     *,
     workspace: Path | None = None,
     instance_dir: Path | None = None,
+    eligible: set[str] | None = None,
+    installed: dict[str, Any] | None = None,
+    later: set[str] | None = None,
 ) -> Report:
     """Write the declared workspace files. Idempotent; see the module docstring.
+
+    *eligible* is the distributions whose patches the owner of an agent
+    replays when it renders it (see :func:`_foreign_patches`); by default,
+    every installed plugin the operator has not disabled. *installed* is the
+    installed distributions by name (discovered when omitted).
+
+    When this plugin's patch changes an agent another installed, enabled
+    plugin ships, that agent is re-rendered straight after
+    (:func:`_reconcile_owners`): its render plus every patch, in name order,
+    is the one order the agent settles on, whichever plugin was installed
+    last. An owner in *later* is skipped: the caller (``sync``) applies it
+    after this plugin, and that re-renders the agent anyway.
 
     All or nothing per plugin: on any failure every file this call touched is
     restored and the ledger is left as it was, then the :class:`AssetError`
@@ -1726,6 +1866,9 @@ def apply(
         "files": {},
         "patches": [],
     }
+    if eligible is None and any(_foreign_patches(ledger, a.agent_id, dist) for a in assets.agents):
+        eligible = _eligible_patchers(installed)
+    patched_agents: set[str] = set()
     journal: dict[Path, bytes | None] = {}
     token = _JOURNAL.set(journal)
     try:
@@ -1740,6 +1883,7 @@ def apply(
                 previous=before_agent_files.get(agent.agent_id),
                 retired=retired,
                 patched=_patched_keys(ledger, agent.agent_id, assets.patches),
+                foreign=_foreign_patches(ledger, agent.agent_id, dist, eligible),
             )
             entry["agents"].append(agent.agent_id)
             if agent.instruction and _reclaimable(retired, agent.instruction, dist, agent.agent_id):
@@ -1768,10 +1912,14 @@ def apply(
                 if patch.agent not in before_patches:
                     _backup_once(target, dist, root)
                 _patch_manifest(target, section)
+                patched_agents.add(patch.agent)
                 report.lines.append(f"patched  docs/agents/{patch.agent}.yaml")
             recorded = {
                 "agent": patch.agent,
                 "keys": sorted(patch_keys(patch.install) | patch_keys(patch.remove)),
+                # What the plugin that ships the agent replays when it
+                # re-renders it (see _foreign_patches).
+                "install": patch.install,
                 "remove": patch.remove,
             }
             if patch.install.get("append"):
@@ -1802,7 +1950,142 @@ def apply(
         raise AssetError(f"{type(exc).__name__}: {exc}") from exc
     finally:
         _JOURNAL.reset(token)
+    if patched_agents:
+        _reconcile_owners(
+            patched_agents,
+            dist,
+            report,
+            later=later or set(),
+            eligible=eligible,
+            installed=installed,
+            workspace=workspace,
+            instance_dir=instance_dir,
+        )
     return report
+
+
+def _owner_of(instance: Path, agent_id: str) -> str | None:
+    """The plugin that ships *agent_id*, from ``.robothor/installed.yaml``."""
+    from robothor.templates.instance import InstanceConfig
+
+    try:
+        record = InstanceConfig.load(instance).installed_agents.get(agent_id)
+    except (ValueError, OSError, yaml.YAMLError):
+        return None
+    source = record.get("source") if isinstance(record, dict) else None
+    if isinstance(source, str) and source.startswith("plugin:"):
+        return canonical(source.split(":", 1)[1])
+    return None
+
+
+def _reconcile_owners(
+    agent_ids: set[str],
+    dist: str,
+    report: Report,
+    *,
+    later: set[str],
+    eligible: set[str] | None,
+    installed: dict[str, Any] | None,
+    workspace: Path | None,
+    instance_dir: Path | None,
+) -> None:
+    """Re-render each of *agent_ids* that another installed, enabled plugin
+    ships, so every patch on it is in name order now rather than at the next
+    sync. Only those agents: the owner's other files, and its upgrade or
+    retirement, are its own sync's business. A failure is a warning, since
+    *dist*'s own files are already written."""
+    from robothor.plugins import lockfile
+
+    root = _workspace(workspace)
+    instance = _instance_dir(root, instance_dir)
+    owned = {
+        (owner, agent_id)
+        for agent_id in agent_ids
+        if (owner := _owner_of(instance, agent_id)) and owner != dist and owner not in later
+    }
+    if not owned:
+        return
+    found = lockfile.installed_distributions() if installed is None else installed
+    by_name = {canonical(name): d for name, d in found.items()}
+    # The plugin that just wrote is applying now, whether or not this
+    # process's metadata discovery can see it yet (an install into a plugin
+    # directory may not be).
+    allowed = eligible if eligible is not None else _eligible_patchers(found)
+    if not _disabled(dist):
+        allowed = allowed | {dist}
+    for owner, agent_id in sorted(owned):
+        owner_dist = by_name.get(owner)
+        if owner not in allowed or owner_dist is None:
+            continue
+        try:
+            _rerender_owned(owner, owner_dist, agent_id, allowed, root, instance, report)
+        except (AssetError, OSError) as exc:
+            report.warnings.append(
+                f"{owner} could not re-render {agent_id!r} to put the patches in order: "
+                f"{exc} Run `genus plugin sync` once it is fixed."
+            )
+
+
+def _disabled(dist: str) -> bool:
+    """Whether the operator has disabled *dist* in the lockfile."""
+    from robothor.plugins import lockfile
+
+    rows = lockfile.read_lockfile().rows
+    row = rows.get(dist) or next((r for n, r in rows.items() if canonical(n) == dist), None)
+    return row is not None and not row.enabled
+
+
+def _rerender_owned(
+    owner: str,
+    owner_dist: Any,
+    agent_id: str,
+    eligible: set[str],
+    root: Path,
+    instance: Path,
+    report: Report,
+) -> None:
+    """Re-render one agent *owner* ships, with every eligible patch replayed,
+    and record what it wrote -- nothing else of the owner's is touched.
+    Refused (AssetError) when the owner's manifest cannot be read, or the
+    installed release is not the one its files were written from."""
+    from robothor.plugins.manifest import read_manifest_text
+
+    if read_manifest_text(owner_dist) is None and _lists_manifest(owner_dist):
+        raise AssetError(f"its {MANIFEST_NAME} is installed but could not be read.")
+    ledger = read_ledger(instance)
+    entry = ledger.get(owner)
+    version = str(getattr(owner_dist, "version", "") or "")
+    if not isinstance(entry, dict) or entry.get("version") != version:
+        raise AssetError("its installed release has not been synced yet.")
+    declared = declaration_from_distribution(owner_dist)
+    agent = next((a for a in declared.agents if a.agent_id == agent_id), None)
+    if agent is None:
+        raise AssetError(f"its installed release does not ship {agent_id!r}.")
+    retired = read_retired(instance)
+    files = entry.setdefault("agent_files", {})
+    journal: dict[Path, bytes | None] = {}
+    token = _JOURNAL.set(journal)
+    try:
+        files[agent_id] = _install_agent(
+            agent,
+            owner,
+            version,
+            root,
+            instance,
+            report,
+            previous=files.get(agent_id),
+            retired=retired,
+            patched=_patched_keys(ledger, agent_id, declared.patches),
+            foreign=_foreign_patches(ledger, agent_id, owner, eligible),
+        )
+        _write_ledger(instance, ledger, retired)
+    except Exception as exc:
+        _rollback(journal)
+        if isinstance(exc, AssetError):
+            raise
+        raise AssetError(f"{type(exc).__name__}: {exc}") from exc
+    finally:
+        _JOURNAL.reset(token)
 
 
 def _with_dropped(
@@ -2074,6 +2357,241 @@ def retire(dist: str, *, workspace: Path | None = None, instance_dir: Path | Non
 # ---------------------------------------------------------------------------
 
 
+def _lists_manifest(dist: Any) -> bool:
+    """Whether the distribution's ``RECORD`` lists a manifest. Read raw:
+    ``Distribution.files`` leaves out a listed file that is missing."""
+    try:
+        record = dist.read_text("RECORD") or ""
+    except Exception:  # noqa: BLE001 - unreadable metadata lists nothing
+        return False
+    return any(
+        pathlib.PurePosixPath(line.split(",", 1)[0]).name == MANIFEST_NAME
+        for line in record.splitlines()
+    )
+
+
+def _still_refused(root: Path, instance: Path, patcher: str, agent_id: str) -> bool:
+    """Whether *patcher*'s recorded patch onto *agent_id* is refused there now,
+    or is still not in effect."""
+    target = root / "docs" / "agents" / f"{agent_id}.yaml"
+    if not target.is_file():
+        return False
+    entry = read_ledger(instance).get(patcher)
+    for recorded in (entry.get("patches") if isinstance(entry, dict) else None) or []:
+        if not isinstance(recorded, dict) or recorded.get("agent") != agent_id:
+            continue
+        try:
+            section = _patch_section(recorded.get("install"), "recorded patch")
+            if _patch_would_change(target, section):
+                return True  # still not in effect: the refused write is outstanding
+        except AssetError:
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class MissingPatch:
+    """An installed plugin's patch that is not in effect on its agent."""
+
+    plugin: str
+    agent: str
+
+
+def missing_patches(
+    distributions: dict[str, Any] | None = None,
+    *,
+    workspace: Path | None = None,
+    instance_dir: Path | None = None,
+) -> list[MissingPatch]:
+    """Every agent an installed, enabled plugin's patches would still change
+    -- the agent is out of sync. Read-only.
+
+    The declarations come from the installed distributions, as a sync reads
+    them; the ledger supplies what each plugin recorded before. The answer is
+    the sync's own: apply's patch steps run on scratch copies of the agents
+    (:func:`_would_patch`), so the check and the sync cannot disagree. Also
+    reported: a plugin-shipped agent whose patched lists are not in the order
+    its owner's re-render gives. A patch whose agent is not installed is
+    skipped, as sync skips it; a patch the agent refuses is missing.
+    """
+    from robothor.plugins import lockfile
+    from robothor.plugins.manifest import read_manifest_text
+
+    root = _workspace(workspace)
+    instance = _instance_dir(root, instance_dir)
+    ledger = read_ledger(instance) if instance.is_dir() else {}
+    found = lockfile.installed_distributions() if distributions is None else distributions
+    lock = lockfile.read_lockfile()
+    eligible = {
+        canonical(n)
+        for n, d in found.items()
+        if lockfile.refusal_for(d, lock) != lockfile.DISABLED_REASON
+    }
+    reordered = {
+        agent.agent_id: (owner, _appended_keys(foreign))
+        for owner, agent, _, foreign in _rerendered(root, instance, ledger, found, eligible)
+    }
+    missing: list[MissingPatch] = []
+    for name, dist in sorted(found.items()):
+        name = canonical(name)
+        if name not in eligible:
+            continue
+        if read_manifest_text(dist) is None and _lists_manifest(dist):
+            raise AssetError(f"{name}: its {MANIFEST_NAME} is installed but could not be read.")
+        declared = declaration_from_distribution(dist)
+        missing.extend(
+            MissingPatch(name, agent_id)
+            for agent_id in _would_patch(
+                root,
+                declared.patches,
+                ledger.get(name),
+                {a: keys for a, (owner, keys) in reordered.items() if owner != name},
+            )
+        )
+    missing.extend(_out_of_order(root, instance, ledger, found, eligible))
+    return list(dict.fromkeys(missing))
+
+
+def _appended_keys(foreign: list[Foreign]) -> set[str]:
+    """The list keys *foreign* patches append to: the lists whose order
+    :func:`_out_of_order` checks against the owner's re-render."""
+    return {
+        key
+        for _, raw, _ in foreign
+        for key in (raw.get("append") if isinstance(raw, dict) else None) or {}
+    }
+
+
+def _ignore_order_at(data: Any, keys: set[str]) -> None:
+    """Sort the lists at *keys* in *data* in place, to compare their contents."""
+    for key in keys:
+        try:
+            found = _list_at(data, key, create=False) if isinstance(data, dict) else None
+        except AssetError:
+            continue
+        if found is not None:
+            found.sort(key=repr)
+
+
+def _would_patch(
+    root: Path,
+    patches: tuple[Any, ...],
+    previous: Any,
+    reordered: dict[str, set[str]] | None = None,
+) -> list[str]:
+    """The agents apply's patch steps would change (or refuse), found by
+    running exactly those steps -- the same sections, in the same order --
+    on scratch copies of the agents.
+
+    *reordered* maps an agent another plugin ships, and that a sync
+    re-renders, to the appended lists whose order the re-render decides
+    after those steps (and :func:`_out_of_order` checks): only those lists
+    are compared by their contents. Every other list -- one a patch sets
+    outright, or any list on an agent nothing re-renders -- is compared in
+    order, as a sync would write it."""
+    found = previous.get("patches") if isinstance(previous, dict) else None
+    before = {p.get("agent"): p for p in found or [] if isinstance(p, dict)}
+    copies: dict[str, Path] = {}
+    failed: list[str] = []
+    changed: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="genus-plugin-check-") as raw:
+        scratch = Path(raw)
+        for patch in patches:
+            if patch.agent in failed:
+                continue
+            try:
+                target = workspace_path(
+                    root,
+                    f"docs/agents/{patch.agent}.yaml",
+                    allowed_prefix="docs/agents",
+                    label="patched manifest",
+                )
+                if not target.is_file():
+                    continue
+                if patch.agent not in copies:
+                    copies[patch.agent] = scratch / f"{patch.agent}.yaml"
+                    shutil.copyfile(target, copies[patch.agent])
+                section = _with_dropped(patch.install, before.get(patch.agent), copies[patch.agent])
+                _patch_manifest(copies[patch.agent], section)
+            except (TemplateSecurityError, AssetError):
+                failed.append(patch.agent)
+        for agent_id, copied in copies.items():
+            if agent_id in failed:
+                continue
+            original = root / "docs" / "agents" / f"{agent_id}.yaml"
+            after = yaml.safe_load(copied.read_text(encoding="utf-8"))
+            before = yaml.safe_load(original.read_text(encoding="utf-8"))
+            unordered = (reordered or {}).get(agent_id, set())
+            _ignore_order_at(after, unordered)
+            _ignore_order_at(before, unordered)
+            if after != before:
+                changed.append(agent_id)
+    return changed + failed
+
+
+def _out_of_order(
+    root: Path,
+    instance: Path,
+    ledger: dict[str, Any],
+    found: dict[str, Any],
+    eligible: set[str],
+) -> list[MissingPatch]:
+    """Patches whose lists on a plugin-shipped agent are not in the order
+    the owner's re-render gives (its render, then every patch in name
+    order) -- what a sync would rewrite."""
+    by_name = {canonical(n): d for n, d in found.items()}
+    out: list[MissingPatch] = []
+    for owner, agent, current, foreign in _rerendered(root, instance, ledger, found, eligible):
+        version = str(getattr(by_name[owner], "version", "") or "")
+        expected = _with_foreign_patches(
+            _render(agent, owner, version, root, instance).manifest, foreign
+        )
+        for dist, raw, _ in foreign:
+            for key in (raw.get("append") if isinstance(raw, dict) else None) or {}:
+                try:
+                    differs = _list_at(current, key, create=False) != _list_at(
+                        expected, key, create=False
+                    )
+                except AssetError:
+                    differs = True
+                if differs and MissingPatch(dist, agent.agent_id) not in out:
+                    out.append(MissingPatch(dist, agent.agent_id))
+    return out
+
+
+def _rerendered(
+    root: Path,
+    instance: Path,
+    ledger: dict[str, Any],
+    found: dict[str, Any],
+    eligible: set[str],
+) -> Iterator[tuple[str, AgentDecl, dict[str, Any], list[Foreign]]]:
+    """Each plugin-shipped agent with other plugins' patches on it that a
+    sync re-renders, so the re-render decides its patched lists' order:
+    ``(owner, agent, manifest on disk, foreign patches)``. Left out: an
+    owner that is disabled, not installed or never synced, and an agent the
+    operator edited -- sync keeps that one as it is."""
+    by_name = {canonical(n): d for n, d in found.items()}
+    for owner, entry in sorted(ledger.items()):
+        if owner not in eligible or owner not in by_name or not isinstance(entry, dict):
+            continue
+        declared = declaration_from_distribution(by_name[owner])
+        for agent in declared.agents:
+            foreign = _foreign_patches(ledger, agent.agent_id, owner, eligible)
+            target = root / "docs" / "agents" / f"{agent.agent_id}.yaml"
+            current = _manifest_data(target) if target.is_file() else None
+            if not foreign or current is None:
+                continue
+            files = entry.get("agent_files")
+            written = files.get(agent.agent_id) if isinstance(files, dict) else None
+            patched = _patched_keys(ledger, agent.agent_id, declared.patches)
+            if isinstance(written, dict) and _manifest_edited(
+                target, written.get("manifest"), patched
+            ):
+                continue
+            yield owner, agent, current, foreign
+
+
 @dataclass
 class SyncedPlugin:
     name: str
@@ -2127,7 +2645,12 @@ def sync_installed(
     found = lockfile.installed_distributions() if distributions is None else distributions
     lock = lockfile.read_lockfile(lock_path)
     results: list[SyncedPlugin] = []
-    for name, dist in sorted(found.items()):
+    eligible = {
+        canonical(name) for name, dist in found.items() if lockfile.refusal_for(dist, lock) is None
+    }
+    refusals: list[tuple[str, str, str]] = []
+    order = [canonical(n) for n in sorted(found)]
+    for position, (name, dist) in enumerate(sorted(found.items())):
         try:
             declared = declaration_from_distribution(dist)
         except AssetError as exc:
@@ -2145,6 +2668,9 @@ def sync_installed(
                 str(getattr(dist, "version", "") or ""),
                 workspace=workspace,
                 instance_dir=instance_dir,
+                eligible=eligible,
+                installed=found,
+                later=set(order[position + 1 :]) & eligible,
             )
         except (AssetError, OSError) as exc:
             results.append(
@@ -2157,9 +2683,20 @@ def sync_installed(
             continue
         if report.lines or report.warnings:
             results.append(SyncedPlugin(name, report=report))
+        refusals.extend(report.refused)
 
     raw = workspace if workspace is not None else default_workspace_root()
     instance = _instance_dir(Path(raw), instance_dir)
+    # A replay refusal is the patching plugin's failure, whichever plugin a
+    # sync reached first -- while the patch it declares now is still refused
+    # (an upgrade that dropped the patch has nothing left to fail).
+    for patcher, agent_id, reason in refusals:
+        if (
+            patcher in eligible
+            and not any(r.name == patcher and r.failed for r in results)
+            and _still_refused(_workspace(raw), instance, patcher, agent_id)
+        ):
+            results.append(SyncedPlugin(patcher, skipped=reason, failed=True))
     if instance.is_dir():
         present = {canonical(n) for n in found}
         results.extend(

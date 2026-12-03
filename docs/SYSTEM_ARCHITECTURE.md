@@ -1312,10 +1312,15 @@ its sections — identity,
 memory blocks, entity context, context hooks, host state, open tasks, fleet
 surfaces, agent goal — on a small bounded thread pool and joins them in that
 order, so the text is identical and the turn waits for the slowest section, not
-the sum. It fans out only when the agent's previous warmup had a section
+the sum. It fans out only when the agent's last in-place warmup had a section
 slower than 30 ms (`FAN_OUT_MIN_SECTION_SECONDS`): on a fast database the thread
 hand-offs cost more than the queries they overlap, so the sections stay in
-place and only the statement savings below apply. Memory blocks are read in one `SELECT`
+place and only the statement savings below apply. A slow fanned-out timing is
+not remembered, because a section run beside others also measures its wait for
+them (a fast one is, and returns the agent to in place at once); instead every
+tenth warmup of a fanned-out agent (`FAN_OUT_RECHECK_EVERY`) runs
+in place to measure again, so an agent whose database has turned fast returns
+to in place. Memory blocks are read in one `SELECT`
 (`memory.blocks.read_blocks`) with the read count bumped afterwards in one
 batched `UPDATE` (`touch_blocks`); entity candidates are fetched in one
 statement, which for the case-blind recall is a call to the `SECURITY DEFINER`

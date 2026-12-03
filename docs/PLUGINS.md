@@ -422,6 +422,11 @@ PLUGIN = {
   uncertain call and on its periodic sweep; a verifier that raises leaves the
   write uncertain. A tool with a verifier is never released by time alone,
   but `genus effects resolve` still works.
+- A tool that knows nothing was written (the provider refused the input) can
+  say so in its result: an `error` with `"outcome_unknown": false` and
+  `"applied": false`. The engine then records the call as not applied, which
+  releases the fence and keeps the refusal visible in chat recovery. Say it only
+  when the refusal is certain; otherwise report `outcome_unknown`.
 
 As with `read_only`, a plugin declares this only for tools it provides; a
 declaration naming another tool, or a malformed one, refuses the plugin.
@@ -901,6 +906,31 @@ remove:                 # optional: without a detach, remove takes back what ins
   or `<key>[<value>]`. Two plugins appending different items to the same list
   coexist; two appending the same identity are refused, as is one plugin
   appending to a list another `set`s or `delete`s (and the reverse).
+
+* **Patches survive a re-render.** When a plugin re-renders an agent it ships
+  (an upgrade, a reinstall, or any sync where the file differs from its
+  render), the patches every other installed, enabled plugin has applied to
+  that agent are applied again, in distribution-name order. The agent on disk
+  is always the owner's render plus those patches, whichever plugins a sync
+  touched and in whatever order; an agent that already matches is not
+  rewritten, and an agent no other plugin patches is written exactly as
+  rendered. When a patching plugin writes to such an agent (installed later,
+  or upgraded), that agent alone is re-rendered straight after, so it settles
+  on that one order; nothing is re-rendered while the shipping plugin's
+  manifest cannot be read or its installed release has not been synced, and a
+  `genus plugin sync` that applies the shipping plugin later in the same run
+  leaves the re-render to it. A disabled or removed plugin's patch is not
+  carried over a re-render; `genus plugin enable` plus a sync puts it back. A
+  patch the re-render refuses (an `append:` to an allowlist the new render no
+  longer has) fails `genus plugin sync --strict` as the patching plugin's
+  failure, whichever plugin a sync reaches first.
+* **Checking.** `genus plugin sync --check` writes nothing and exits `1`,
+  naming the agent and the plugin, when a sync would still change an agent an
+  installed, enabled plugin patches — it runs the sync's own patch steps on
+  copies — or when a plugin-shipped agent's patched lists are not in the order
+  the re-render gives. It reads the installed plugins, so one installed but not
+  yet synced counts; `genus plugin sync` puts it right. It exits `2` when an
+  installed plugin's manifest cannot be read.
 
 A patch that uses `append:` or `detach:` belongs to a plugin that declares
 contract `2.0` (see [The rules, and why](#the-rules-and-why)).

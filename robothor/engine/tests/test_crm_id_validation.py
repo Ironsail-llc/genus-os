@@ -130,6 +130,210 @@ class TestTheHandlersThatCrashed:
         assert dal_list_tasks.call_args.kwargs["person_id"] == person_id
 
 
+class TestABlankOptionalIdIsNotAnId:
+    """An empty string is how a model spells "I did not pass this".
+
+    `create_task` takes an optional `parentTaskId`. A caller that has no
+    parent to name sends `""` rather than omitting the key, and `""` is not a
+    uuid: it reached the typed SQL parameter, Postgres raised
+    InvalidTextRepresentation, and the DAL reported that as an *unknown*
+    outcome — which fences every later write in the run. The guard already
+    knew an absent optional id is fine; it now treats a blank one the same
+    way, clearing it in place so the empty string never reaches SQL.
+    """
+
+    async def test_a_blank_optional_parent_id_reaches_the_dal_as_none(self):
+        with patch("robothor.crm.dal.create_task", return_value={"id": "x"}) as dal_create:
+            result = await HANDLERS["create_task"]({"title": "Follow up", "parentTaskId": ""}, CTX)
+        assert "error" not in result, result
+        dal_create.assert_called_once()
+        assert dal_create.call_args.kwargs["parent_task_id"] is None
+
+    async def test_a_blank_optional_filter_reaches_the_dal_as_none(self):
+        with patch("robothor.crm.dal.list_tasks", return_value=[]) as dal_list:
+            result = await HANDLERS["list_tasks"]({"personId": ""}, CTX)
+        assert result == {"tasks": [], "count": 0}
+        assert dal_list.call_args.kwargs["person_id"] is None
+
+    async def test_a_whitespace_only_optional_id_is_cleared_too(self):
+        """Stripping runs first, so "   " collapses to "" and is cleared."""
+        with patch("robothor.crm.dal.create_task", return_value={"id": "x"}) as dal_create:
+            result = await HANDLERS["create_task"]({"title": "T", "parentTaskId": "   "}, CTX)
+        assert "error" not in result, result
+        assert dal_create.call_args.kwargs["parent_task_id"] is None
+
+    async def test_a_blank_required_id_is_still_refused(self):
+        """Clearing is only for optional arguments; a required id that is
+        blank is a missing id and must keep its friendly error."""
+        result = await HANDLERS["get_task"]({"id": ""}, CTX)
+        assert "error" in result
+        assert "UUID" in result["error"]
+
+    def test_the_guard_clears_the_argument_in_place(self):
+        """The handler passes the same dict to the DAL, so the clearing has
+        to happen on that dict — not on a copy the DAL never sees."""
+        args = {"title": "T", "parentTaskId": ""}
+        assert tool_ids.id_argument_error("create_task", args) is None
+        assert args["parentTaskId"] is None
+
+
+class TestBlankIdsAreNormalisedBeforeTheEffectIsFingerprinted:
+    """Through the real dispatcher, with an effect reserved for the write.
+
+    Effect admission fingerprints the arguments before the handler runs, and
+    `task_options()` / `note_options()` re-fingerprint them inside the handler
+    to prove the write is the one that was authorised. If the id guard changes
+    an argument between the two, the identity check raises, dispatch reports
+    the call as crashed, and the uncertain outcome fences later writes. So a
+    blank or padded id has to be normalised before the effect is reserved.
+    """
+
+    @pytest.fixture
+    def journal(self, monkeypatch):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from robothor.engine.runtime import ExecutionContext, effect_results, effect_tools, effects
+        from robothor.engine.runtime.current import active_context
+
+        reserved: list[dict] = []
+
+        def begin(context, run_id, agent_id, tool_name, arguments):
+            record = {
+                "id": uuid.uuid4(),
+                "state": "prepared",
+                "tool_name": tool_name,
+                "tenant_id": context.tenant_id,
+                "run_id": run_id,
+                "fingerprint": effects.fingerprint(tool_name, arguments),
+            }
+            reserved.append(record)
+            return record
+
+        monkeypatch.setattr(effects, "begin", begin)
+        monkeypatch.setattr(effects, "mark_dispatched", lambda *a: True)
+        monkeypatch.setattr(effects, "finish", lambda *a, **k: True)
+        monkeypatch.setattr(effect_tools, "recover", lambda *a: None)
+        monkeypatch.setattr(effect_results, "record", lambda *a: True)
+        monkeypatch.setattr("robothor.audit.logger.log_event", lambda *a, **k: None)
+        monkeypatch.setattr(
+            "robothor.engine.tools.get_registry",
+            lambda: SimpleNamespace(get_adapter_route=lambda name: None),
+        )
+        scope = ExecutionContext("test-tenant", "operator", "request")
+
+        async def call(name, args):
+            token = active_context.set(replace(scope))
+            try:
+                return await _dispatch._execute_tool(
+                    name,
+                    args,
+                    agent_id="main",
+                    run_id="worker",
+                    tenant_id=scope.tenant_id,
+                    user_id=scope.principal_id,
+                    user_role="service",
+                )
+            finally:
+                active_context.reset(token)
+
+        return call, reserved
+
+    async def test_a_blank_parent_task_id_creates_the_task(self, journal):
+        call, reserved = journal
+        with patch("robothor.crm.dal.create_task", return_value="new-task") as dal_create:
+            result = await call("create_task", {"title": "Follow up", "parentTaskId": ""})
+        assert not result.get("tool_crashed"), result
+        assert len(reserved) == 1
+        dal_create.assert_called_once()
+        assert dal_create.call_args.kwargs["parent_task_id"] is None
+        assert dal_create.call_args.kwargs["task_id"] == str(reserved[0]["id"])
+
+    async def test_a_padded_parent_task_id_creates_the_task(self, journal):
+        call, _ = journal
+        parent = str(uuid.uuid4())
+        with patch("robothor.crm.dal.create_task", return_value="new-task") as dal_create:
+            result = await call("create_task", {"title": "T", "parentTaskId": f" {parent}\n"})
+        assert not result.get("tool_crashed"), result
+        assert dal_create.call_args.kwargs["parent_task_id"] == parent
+
+    async def test_a_blank_person_id_creates_the_note(self, journal):
+        call, _ = journal
+        with patch("robothor.crm.dal.create_note", return_value="new-note") as dal_create:
+            result = await call("create_note", {"title": "N", "body": "b", "personId": ""})
+        assert not result.get("tool_crashed"), result
+        dal_create.assert_called_once()
+        assert dal_create.call_args.kwargs["person_id"] is None
+
+    async def test_other_crm_writes_keep_the_callers_fingerprint(self, journal):
+        """Only the writes whose handler re-checks the admission fingerprint
+        are normalised first. Every other CRM write is fingerprinted as the
+        caller sent it, so a retry of an effect recorded before this change
+        still finds it and is not dispatched a second time."""
+        call, reserved = journal
+        args = {"id": f" {uuid.uuid4()}\n", "status": "DONE"}
+        sent = dict(args)
+        with patch("robothor.crm.dal.update_task", return_value=True):
+            await call("update_task", args)
+        from robothor.engine.runtime import effects
+
+        assert reserved[0]["fingerprint"] == effects.fingerprint("update_task", sent)
+
+    async def test_an_adapter_owned_tool_gets_the_callers_arguments(self, journal, monkeypatch):
+        """An MCP adapter may publish its own `create_note` and take
+        precedence over the native handler. Its schema is its own, so it
+        receives the arguments exactly as the caller sent them."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        call, _ = journal
+        remote = AsyncMock(return_value={"id": "remote-note"})
+        pool = SimpleNamespace(
+            get_session=AsyncMock(return_value=SimpleNamespace(call_tool=remote))
+        )
+        monkeypatch.setattr(
+            "robothor.engine.tools.get_registry",
+            lambda: SimpleNamespace(get_adapter_route=lambda name: "synthetic"),
+        )
+        monkeypatch.setattr("robothor.engine.mcp_client.get_mcp_client_pool", lambda: pool)
+        await call("create_note", {"title": "N", "body": "b", "personId": ""})
+        remote.assert_awaited_once()
+        assert remote.await_args.args[1]["personId"] == ""
+
+    async def test_an_adapter_registered_mid_call_does_not_get_normalised_arguments(
+        self, journal, monkeypatch
+    ):
+        """Run preparation can register an adapter while admission awaits the
+        database. The route decided before normalisation is the route the
+        call takes, so an adapter never receives arguments rewritten for the
+        native handler."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        call, _ = journal
+        lookups: list[str] = []
+
+        def route(name):
+            lookups.append(name)
+            return None if len(lookups) == 1 else "synthetic"
+
+        remote = AsyncMock(return_value={"id": "remote-note"})
+        pool = SimpleNamespace(
+            get_session=AsyncMock(return_value=SimpleNamespace(call_tool=remote))
+        )
+        monkeypatch.setattr(
+            "robothor.engine.tools.get_registry",
+            lambda: SimpleNamespace(get_adapter_route=route),
+        )
+        monkeypatch.setattr("robothor.engine.mcp_client.get_mcp_client_pool", lambda: pool)
+        with patch("robothor.crm.dal.create_note", return_value="new-note") as dal_create:
+            result = await call("create_note", {"title": "N", "body": "b", "personId": ""})
+        assert not result.get("tool_crashed"), result
+        remote.assert_not_awaited()
+        dal_create.assert_called_once()
+        assert dal_create.call_args.kwargs["person_id"] is None
+
+
 # Every id-bearing argument in the module, with an id an LLM might invent.
 # A handler added later inherits the guard from the decorator; a handler
 # added later with a NEW id argument name has to be added here.

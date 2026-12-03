@@ -54,7 +54,7 @@ The three meta-tools:
 
 | Tool | What it does |
 |---|---|
-| `tool_search(query)` | Ranks the agent's reachable tools against a free-text query. Returns names and descriptions, and the top hit's `parameters` when it is not already advertised and its score leads the second hit's by a quarter, On a closer race the hits come back without a schema and the hint says to `tool_describe` the one that fits. Its top three hits that are not advertised yet join the run's toolset with their real schemas from the next model call on (listed as `promoted`), so the model calls them directly. |
+| `tool_search(query)` | Ranks the agent's reachable tools against a free-text query. Returns names and descriptions, and the top hit's `parameters` when it is not already advertised and its score leads the second hit's by a quarter. On a closer race the hits come back without a schema and the hint says to `tool_describe` the one that fits. Its top three hits that are not advertised yet join the run's toolset with their real schemas from the next model call on (listed as `promoted`), so the model calls them directly. |
 | `tool_describe(name)` | The full parameter schema for one tool. |
 | `tool_call(name, arguments)` | Runs a tool that is not in the advertised set. |
 
@@ -66,7 +66,9 @@ toolset; the runner checks the allow-set again before adding a schema, and
 stops adding once the run is wrapping up. `tool_call` stays as the fallback,
 `tool_describe` is unchanged, and a promoted tool the agent calls counts
 toward its recent tools like any other direct call. A run that never searches
-is shown exactly its core.
+is shown exactly its core. Only a deferred run promotes: a sub-agent that is
+not deferred promotes nothing of its own and does not see its deferred parent's
+promoted tools.
 
 **`tool_search` and `tool_describe` are reads.** They are in `READONLY_TOOLS`,
 so they make no effect reservation and work when the effect store is
@@ -321,6 +323,36 @@ An uncertain write is settled by:
   owned by a goal is left to the goal.
 - **Time**, for a tool nothing can read back: 24 hours after the call the sweep
   releases it as expired (an audit entry, not a finding).
+
+`git_push` checks its own outcome instead of trusting the exit code. It reads
+`HEAD` once, pushes that commit to `origin`'s `refs/heads/<branch>` (so a commit
+made in the checkout meanwhile is neither sent nor checked by mistake), then
+reads the branch back from every push URL of `origin` (`git remote get-url
+--push --all origin`, which can be a fork rather than the fetch URL):
+
+| What the check finds | Result |
+|---|---|
+| The branch is at the pushed commit everywhere | `pushed: true, verified: true`, with the pushed `sha`; with `set_upstream` (the default) tracking is set to `origin/<branch>` and `upstream_set` says whether that worked |
+| The branch is absent | `pushed: false, verified: false`, "the push did not land" |
+| The branch is at another commit | `pushed: false, verified: false`, with `local_head` and `remote_head`: the push did not land, or the branch moved since |
+| A readback fails or times out | `pushed: false, verified: false, outcome_unknown: true`: the write is held uncertain, like any write whose outcome is unknown |
+
+A detached `HEAD` is refused before anything is sent. The readbacks share one
+20s budget, and their errors never carry a URL's credentials. An uncertain
+`git_push` is held like any other: until it is settled, later `git_push` calls
+from the same principal and other writes in the same request are refused.
+Outside a goal, settle it with `genus effects resolve` once you have checked
+the remote, or let the 24-hour expiry release it. A push made under a goal is
+settled by the goal's reconciliation control instead
+([Runtime recovery](features/runtime-recovery.md)); neither the command nor
+the expiry touches it.
+
+A `git_push` result is never replayed: every call in a request pushes and
+checks again, because each one pushes whatever `HEAD` is at that moment. The
+push gets what the tool's deadline leaves after its other steps (at most 70s;
+110s in all under the default 120s deadline), so a slow push returns an error
+instead of being cancelled mid-flight. A deadline too short to push and verify
+refuses before sending anything and names `tool_timeout_seconds`.
 
 ## The catalogue
 
@@ -814,11 +846,11 @@ Five opt-in tools that run the pull-request reviewer without a model
 
 | Tool | Purpose |
 |---|---|
-| `pr_review_intake` | Poll the configured repositories (`ROBOTHOR_PR_REVIEW_REPOS`), pull requests requesting `ROBOTHOR_PR_REVIEW_BOT_LOGIN`'s review (in any repository the token can read; one it cannot read is listed under `unreadable`), and the Chat spaces (`ROBOTHOR_PR_REVIEW_CHAT_SPACE`, comma-separated); claim new links with a reaction; file one `pr-review` CRM task per pull-request head. No model; one run per tenant at a time (a concurrent run returns `skipped: locked`). `count_only: true` only reports the queue (the `pr-review-run` workflow). Returns counts including `open_tasks` and `queued_tasks`. Run by the `pr-review-intake` workflow. |
+| `pr_review_intake` | Poll the configured repositories (`ROBOTHOR_PR_REVIEW_REPOS`), pull requests requesting `ROBOTHOR_PR_REVIEW_BOT_LOGIN`'s review (in any repository the token can read; one it cannot read is listed under `unreadable`), and the Chat spaces (`ROBOTHOR_PR_REVIEW_CHAT_SPACE`, comma-separated, plus every space the account is in with `ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES`); claim new links with a reaction; file one `pr-review` CRM task per pull-request head. No model; one run per tenant at a time (a concurrent run returns `skipped: locked`). `count_only: true` only reports the queue (the `pr-review-run` workflow). Returns counts including `open_tasks` and `queued_tasks`. Run by the `pr-review-intake` workflow. |
 | `pr_review_prepare` | Fetch the head into a local clone, build the review prompt (repository rules read from the base branch) and start the read-only Claude Code review job itself; returns its `job_id`, bound to the pull request. `skip: true` means nothing to review; `already_started: true` returns the job a previous call started; `resumed: true` returns a finished job whose post failed, to finalize again without a new review. |
 | `pr_review_finalize` | For the `job_id` prepare bound, and no other: read the job's structured output from the job itself, validate and redact it, recompute the verdict, post through the `github_create_review` handler (once — a repeat call returns the posted review), reply on our previous threads, resolve our own threads on approval, announce in the Chat thread and record the state. Returns `review_url`. `dismiss: true` closes an ambiguous re-review request that was not one. |
 | `pr_review_work` | The review worker: take the open `pr-review` tasks oldest first, up to `ROBOTHOR_PR_REVIEW_WORKERS` (3) at once, and run each through `pr_review_prepare`, the job and `pr_review_finalize`, then resolve it with `<VERDICT>: <review_url>` or `<status>: <error>`. Jobs start as `ROBOTHOR_PR_REVIEW_AGENT`, whose manifest names `GITHUB_TOKEN`. Re-reads the queue every 30 s, takes nothing new after 45 min, returns per-task `outcomes`, sends finalize's digest lines to Telegram and rewrites the status file. Run by the `pr-review-run` workflow. |
-| `pr_review_status` | Read-only report, no model: `now` (in flight, the queue in order, free slots), the `window` (`since_hours`, 24 by default: reviews by verdict, request-to-answer latency median and p90, failures, retries, "No changes?" and "Want a re-review?" replies, and `reviews`: each posted review newest first with its pull request, title, verdict and link, up to 50, `reviews_not_listed` counting the rest), `problems` (stuck reviews, failures out of retries, dropped requests, the oldest queued request) and `alerts`, one line each, empty when all is well. `pr=` adds one pull request's state and history. With paired reviewers configured, `paired` compares this reviewer with each peer on every head it reviewed in the window (up to 10): the peer's verdict at that commit, agreement, and findings only ours, only the peer's, or both, plus a per-peer summary; an approve-versus-request-changes split or a silent peer adds an alert. |
+| `pr_review_status` | Read-only report, no model: `now` (in flight, the queue in order, free slots), the `window` (`since_hours`, 24 by default: reviews by verdict, request-to-answer latency median and p90, failures, retries, "No changes?" and "Want a re-review?" replies, and `reviews`: each posted review newest first with its pull request, title, verdict and link, up to 50, `reviews_not_listed` counting the rest), `problems` (stuck reviews, failures out of retries, dropped requests, the oldest queued request) and `alerts`, one line each, empty when all is well. `coverage.chat` lists the watched Chat spaces (listed or discovered, each with its last message time); a stale all-spaces discovery adds an alert. `coverage.repos` lists the listed and excluded repositories and each watched organisation (when its watch started, its last search, the repositories it found and how many pull requests are baselined there); an organisation not searched for 30 minutes adds an alert. `pr=` adds one pull request's state and history. With paired reviewers configured, `paired` compares this reviewer with each peer on every head it reviewed in the window (up to 10): the peer's verdict at that commit, agreement, and findings only ours, only the peer's, or both, plus a per-peer summary; an approve-versus-request-changes split or a silent peer adds an alert. |
 
 **Choosing.** A pr-reviewer agent never calls `github_create_review` itself:
 `pr_review_finalize` is the only path that applies the policy (any blocker or
@@ -1431,8 +1463,21 @@ workspace, or where an earlier `cd`/`pushd` (or `-C` on `git`, `make` or `tar`)
 to a literal path moves it, behind a group, keyword or wrapper too
 (`{ cd ~; …; }`, `if cd ~; then`, `builtin cd ~`); a relative glob or brace
 word expands there too. An unquoted `cd`, `pushd` or `popd` anywhere else in a
-command (`xargs cd`), an `eval`, or `env --chdir`/`env -C` makes the directory
-unknown for the rest of the command.
+command (`xargs cd`) or an `eval` makes the directory unknown for the rest of
+the command. A single `env -C DIR` (or `-CDIR`, `--chdir DIR`, `--chdir=DIR`)
+moves only the command it wraps into `DIR`. `env -S`/`--split-string` in any
+spelling is refused, and so is an `env -C` in any other spelling: inside an
+option cluster (`-iC`), an abbreviated `--ch`, more than one, or one after
+`-u NAME` -- also on an `env` that `xargs` or `find -exec` runs. So is the word `env` followed by `-C`/`--chdir` anywhere else in a
+command (`cat env -C dir key`, `grep env -C 3 file`): put the option before the
+word (`grep -C 3 env file`). A wrapper spelled with a path (`/usr/bin/env`,
+`./sudo`, `/usr/bin/timeout 5`) is also judged as if it were spelled bare, so
+the command it wraps is checked; one with a backslash in it is refused. Where `env` runs a command, any option the
+guard does not read is refused with the option named: it reads only
+`-i`/`--ignore-environment`/`-`, `-v`, `-0`, `--`, `-u NAME`/`-uNAME`/
+`--unset NAME`/`--unset=NAME`, `NAME=value` and the plain `-C DIR` forms, so
+`env -a NAME cmd`, `env -P DIR cmd` or `env -iu NAME cmd` is refused: run the
+command without that option.
 After a `cd` to a directory the text does not spell, a printing command's
 relative glob that could match a secret's name (`*.key`, `id_*`, `*`) is
 refused; one that could not (`*.txt`) runs. The printing gate lets a bare `*.key`-shaped word
@@ -2155,8 +2200,10 @@ characters (a bare hex key has no other shape). What the person pointed at is
 kept: a UUID, a Telegram file id, any run labelled file_id, message_id, trace
 or run_id just before it, a 40-hex commit after commit, sha or a git verb
 (revert, cherry-pick, checkout, bisect, rebase, show, diff), and a 64-hex
-digest after sha256 or digest. A bare hex run with no label is also the shape
-of a generated secret, so it goes. Tool results keep their hashes.
+digest after sha256 or digest. The label must be in the run's own sentence: a
+`.`, `;`, `!` or `?` before a space, or a newline, between them means it names
+something else. A bare hex run with no label is also the shape of a generated
+secret, so it goes. Tool results keep their hashes.
 
 **Every tool result is redacted too.** A tool that returns normally can still
 carry a credential: `exec` printing a CLI credentials file, a provider error
@@ -2166,9 +2213,33 @@ stream or a checkpoint: every value the vault has been handed, every credential
 shape the redactor knows, and a `NAME=value` assignment only when the value
 itself looks like a credential (16 characters or more, mixing at least two of
 lower case, upper case and digits, and not a reference such as `$TOKEN` or
-`${API_KEY}`). An unquoted identifier, dotted name, call or number is code and
-is left alone, so `api_key = settings.api_key` reaches the agent as written and
-a file it reads and writes back comes back byte for byte. A call through
+`${API_KEY}`). A JSON member whose key names a credential (`"api_key"`,
+`"access_token"`, `"password"`, camelCase `"apiKey"` or `"accessToken"`, with
+the same names as `NAME=value`) follows the same rule, including with escaped
+quotes inside a string (`\"api_key\": \"…\"`, one level deep). A value with
+escapes of its own (a quote, a backslash, `\u00e9`, `\/`) goes whole, and is
+replaced inside the quotes, so the document still parses. Length and character
+classes are judged on the decoded value, so `"d\u00e9monstration"` is a word,
+and a kept value that holds a serialized document still loses that document's
+credential members. The
+`"client_secret"` and `"refresh_token"` of an OAuth credentials file go
+whatever their value. Kept: a key about a credential (`"max_tokens"`,
+`"token_type"`, `"token_count"`, `"sortKey"`, `"sshPublicKey"`), a key that says where one lives
+or how much is left (`"token_uri"`, `"token_endpoint"`, `"secret_arn"`,
+`"secret_version"`, `"*_url"`, `"*_budget"`), a page, sync, next or
+continuation token, an empty
+string, a non-string value, and a value that is a whole reference (`${API_KEY}`,
+`$(gh auth token)`, `~/.ssh/id_ed25519`). Logs and error text, which go
+through the same redactor, lose every other non-empty value under such a key.
+A tool turn in a checkpoint, the chat history or a trajectory export keeps
+the stricter log rule for `NAME=value` (`PASSWORD=hunter2x` goes even though
+the live result kept it), while its JSON members are judged as in the live
+result, so a resumed agent reads the same `{"password": "test"}` it read
+before. In the live result, an unquoted identifier, dotted name, call or
+number is code and is left alone, so `api_key = settings.api_key` reaches the
+agent as written and a file it reads and writes back comes back byte for byte;
+a stored copy applies the strict rule to code too, so there it reads
+`api_key=<redacted>`. A call through
 `tool_call` is treated as the tool it reaches. The only exception is a tool on
 `SECRET_RESULT_TOOLS` (in `robothor/engine/session.py`), whose result the agent
 must read: it reaches the agent unchanged and is still masked wherever it is
@@ -2257,6 +2328,29 @@ the workspace and listed in its history.
   requester only and notify nobody.
 - **Revisions.** Publishing a period that already has an edition publishes the
   next revision of it; earlier revisions stay.
+
+### Company structure: `set_affiliation`, `list_affiliations`, `list_company_children`, `find_*_by_identifier`
+
+The CRM knows which company sits under which and each person's role at each
+company. These tools read and write that structure; the data model is in
+[CRM Data Fabric](CRM_DATA_FABRIC.md#organization-structure).
+
+| Tool | Use it to | Not |
+|---|---|---|
+| `set_affiliation` | Record a person's role at a company (`personId`, `companyId`, `role`, optional `attributes`, `isActive=false` to close). Repeating the same call changes nothing; closing keeps the row and sets its end date. | `update_person`'s `companyId`, which is the person's single primary company. Use both when that is what you mean. |
+| `list_affiliations` | A person's companies (`personId`) or a company's people (`companyId`), optionally one `role`; `activeOnly=false` includes closed ones. One page at a time (`limit` up to 500, `offset`); `total` and `hasMore` say whether there is more. | `list_people`, which cannot filter by role. |
+| `list_company_children` | The companies directly under one company. | `list_companies`, which is a flat name search. |
+| `find_company_by_identifier`, `find_person_by_identifier` | Look a record up by its id in an outside system (`system`, `identifier`). Exact match only; `found=false` when there is none. | `list_companies` / `search_people`, which match names and can return the wrong record. |
+| `get_contact_360` | Everything about a person, now including `affiliations` (each with its company's `parentChain`); with `companyId` instead, a company's parent, children, people by role and outside ids. | |
+
+Viewer and member sessions (read-only) may use the reads, including the two
+`find_*` tools; `set_affiliation` is a write and follows the role's write
+rules. Identity data scoping applies to the people in these results as it does
+to `get_person`: under `ROBOTHOR_DATA_SCOPING=enforce` a restricted caller gets
+only affiliations of its own person, `set_affiliation` refuses any other
+person, and `find_person_by_identifier` answers `found=false` for anyone else.
+Companies are not scoped. Plugins that sync an organization chart use the DAL upserts directly
+(`upsert_company_by_identifier`, `upsert_person_by_identifier`).
 
 ### Storing a memory: `store_memory`
 
