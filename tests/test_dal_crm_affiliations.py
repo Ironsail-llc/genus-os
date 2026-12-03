@@ -302,6 +302,67 @@ class TestUpsertPersonByIdentifier:
             upsert_person_by_identifier(SYSTEM, _ext("user"), first_name="x")
 
 
+# ── memory link ──────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def memory_links(monkeypatch):
+    """Every memory-link call the DAL makes, as (tenant, kind, record id)."""
+    from robothor.crm import hooks
+
+    seen: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(hooks, "sync_crm_record", lambda *a: seen.append(a))
+    return seen
+
+
+class TestUpsertsKeepTheMemoryLink:
+    """Like create_* and update_*, an upsert that writes a row links its memory node."""
+
+    def test_a_company_is_linked_when_created_and_when_changed(
+        self, memory_links, mock_get_connection
+    ):
+        from robothor.crm.dal import upsert_company_by_identifier
+
+        ext = _ext()
+        made = upsert_company_by_identifier(SYSTEM, ext, name="Linked Co")
+        assert memory_links == [(DEFAULT_TENANT, "company", made["id"])]
+
+        upsert_company_by_identifier(SYSTEM, ext, name="Linked Co")
+        assert len(memory_links) == 1, "an unchanged upsert writes nothing"
+
+        upsert_company_by_identifier(SYSTEM, ext, name="Linked Co Renamed")
+        assert memory_links[-1] == (DEFAULT_TENANT, "company", made["id"])
+        assert len(memory_links) == 2
+
+    def test_a_person_is_linked_when_created_and_when_changed(
+        self, memory_links, mock_get_connection
+    ):
+        from robothor.crm.dal import upsert_person_by_identifier
+
+        ext = _ext("user")
+        made = upsert_person_by_identifier(SYSTEM, ext, first_name="Alice", last_name="Old")
+        assert memory_links == [(DEFAULT_TENANT, "person", made["id"])]
+
+        upsert_person_by_identifier(SYSTEM, ext, first_name="Alice", last_name="Old")
+        assert len(memory_links) == 1, "an unchanged upsert writes nothing"
+
+        upsert_person_by_identifier(SYSTEM, ext, first_name="Alice", last_name="New")
+        assert memory_links[-1] == (DEFAULT_TENANT, "person", made["id"])
+        assert len(memory_links) == 2
+
+    def test_a_failing_link_never_fails_the_upsert(self, monkeypatch, mock_get_connection):
+        from robothor.crm import hooks
+        from robothor.crm.dal import get_company, upsert_company_by_identifier
+
+        def _down(*_a: Any) -> None:
+            raise RuntimeError("memory store down")
+
+        monkeypatch.setattr(hooks, "sync_crm_record", _down)
+        made = upsert_company_by_identifier(SYSTEM, _ext(), name="Still Made")
+        assert made["created"] is True
+        assert get_company(made["id"]) is not None
+
+
 # ── affiliations ─────────────────────────────────────────────────────────────
 
 
