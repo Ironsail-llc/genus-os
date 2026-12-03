@@ -3655,9 +3655,10 @@ class CodingSettings(SettingsGroup):
     retention_days: int = declare(
         7,
         "ROBOTHOR_CODING_RETENTION_DAYS",
-        "Days a finished coding job's worktree, private config directory and "
-        "genus/cc-* branch are kept before the reaper removes them. Merge or push a "
-        "job's branch before then.",
+        "Days a finished coding job's private config directory and genus/cc-* branch, "
+        "and a failed code job's worktree, are kept before the reaper removes them. "
+        "Merge or push a job's branch before then. A review or read-only job never "
+        "keeps its worktree, failed or not.",
         restart_required=False,
         since="unreleased",
     )
@@ -3701,8 +3702,10 @@ class PrReviewSettings(SettingsGroup):
         False,
         "ROBOTHOR_PR_REVIEW_WATCH_REPOS",
         "Review every open, non-draft pull request in the configured repositories, and "
-        "re-review when its head moves. False reviews only pull requests posted in the "
-        "Chat space or that request the bot login's review.",
+        "re-review when its head moves. False reviews a pull request only once someone "
+        "asked: it requests the bot login's review, its link is posted in the Chat space, "
+        "or the operator asks. A pull request that was asked for is then re-reviewed when "
+        "its head moves, without asking again.",
         restart_required=False,
         since="unreleased",
     )
