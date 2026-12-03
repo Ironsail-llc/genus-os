@@ -570,3 +570,13 @@ def test_an_owner_patch_file_that_cannot_be_read_does_not_abort_a_patcher_instal
     report = fleet.sync_one("alpha-patcher")
     assert fleet.tools() == [*BASE, "card_lookup"]
     assert any("omega-owner" in w for w in report.warnings)
+
+
+def test_sync_check_on_a_fresh_workspace_writes_nothing(fleet, capsys) -> None:
+    fleet.put(_owner("omega-owner"))
+    fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
+    before = sorted(p.relative_to(fleet.ws) for p in fleet.ws.rglob("*"))
+    fleet.check()
+    assert sorted(p.relative_to(fleet.ws) for p in fleet.ws.rglob("*")) == before
+    assert not (fleet.ws / ".robothor").exists()
+
