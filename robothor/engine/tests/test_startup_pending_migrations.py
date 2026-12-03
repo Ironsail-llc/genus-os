@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
+import tempfile
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -81,6 +83,9 @@ def cooldown_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("ROBOTHOR_ALERT_STATE_DIR", str(state))
     monkeypatch.setenv("ROBOTHOR_ALERT_FALLBACK_STATE_DIR", str(tmp_path / "fallback"))
     monkeypatch.setenv("ROBOTHOR_ALERT_COOLDOWN_SECONDS", "3600")
+    # The last-resort fallback is under the temp dir; keep it in this test's too.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    (tmp_path / "tmp").mkdir()
     reset_settings()
     yield state
     reset_settings()
@@ -344,3 +349,84 @@ def test_the_ledger_missing_page_is_held_across_restarts_too(
     daemon._log_pending_migrations()
     _start()
     assert mock_alert.await_count == 2
+
+
+# ── where the stamp lives when the shared state dir is root's ───────────────
+
+needs_non_root = pytest.mark.skipif(
+    os.getuid() == 0, reason="root writes a 0555 directory; cannot simulate it"
+)
+
+
+def _root_owned_primary(tmp_path, monkeypatch, *, runtime_writable: bool = True):
+    """The shared state dir as the root-run pager leaves it: present, not ours
+    to write. Its parent stands in for the engine's runtime directory."""
+    from robothor.settings import reset_settings
+
+    runtime = tmp_path / "run"
+    primary = runtime / "alert-cooldown"
+    primary.mkdir(parents=True)
+    primary.chmod(0o555)
+    if not runtime_writable:
+        runtime.chmod(0o555)
+    monkeypatch.setenv("ROBOTHOR_ALERT_STATE_DIR", str(primary))
+    monkeypatch.setenv("ROBOTHOR_ALERT_FALLBACK_STATE_DIR", "")
+    reset_settings()
+    return runtime
+
+
+def _stamps_under(directory) -> list:
+    return [p for p in directory.rglob("*") if p.is_file()] if directory.exists() else []
+
+
+@needs_non_root
+def test_a_root_owned_state_dir_falls_back_into_the_runtime_dir(
+    tmp_path, monkeypatch, mock_alert
+) -> None:
+    """Not into /tmp: the engine unit has PrivateTmp, which systemd wipes on
+    every restart, so a stamp there cannot hold a page across a crash loop."""
+    runtime = _root_owned_primary(tmp_path, monkeypatch)
+    try:
+        _start(["120_agent_writes"])
+        _start(["120_agent_writes"])
+    finally:
+        (runtime / "alert-cooldown").chmod(0o755)
+
+    assert mock_alert.await_count == 1
+    assert _stamps_under(runtime / "engine-alert-cooldown")
+    assert not _stamps_under(tmp_path / "tmp")
+
+
+@needs_non_root
+def test_an_explicit_fallback_dir_still_wins(tmp_path, monkeypatch, mock_alert) -> None:
+    from robothor.settings import reset_settings
+
+    runtime = _root_owned_primary(tmp_path, monkeypatch)
+    chosen = tmp_path / "chosen"
+    monkeypatch.setenv("ROBOTHOR_ALERT_FALLBACK_STATE_DIR", str(chosen))
+    reset_settings()
+    try:
+        _start(["120_agent_writes"])
+    finally:
+        (runtime / "alert-cooldown").chmod(0o755)
+
+    assert _stamps_under(chosen)
+    assert not _stamps_under(runtime / "engine-alert-cooldown")
+
+
+@needs_non_root
+def test_without_a_usable_runtime_dir_the_temp_fallback_still_holds(
+    tmp_path, monkeypatch, mock_alert
+) -> None:
+    """In a container /tmp is an emptyDir that survives a container restart,
+    so it is still the right last resort."""
+    runtime = _root_owned_primary(tmp_path, monkeypatch, runtime_writable=False)
+    try:
+        _start(["120_agent_writes"])
+        _start(["120_agent_writes"])
+    finally:
+        runtime.chmod(0o755)
+        (runtime / "alert-cooldown").chmod(0o755)
+
+    assert mock_alert.await_count == 1
+    assert _stamps_under(tmp_path / "tmp")
