@@ -1,3 +1,9 @@
+## [1.148.1](https://github.com/Ironsail-llc/genus-os/compare/v1.148.0...v1.148.1) (2026-12-03)
+
+### Bug Fixes
+
+* **pr-review:** follow asked pull requests; failed reviews clean up and alert (GEN-1125) ([#984](https://github.com/Ironsail-llc/genus-os/issues/984)) ([16ec758](https://github.com/Ironsail-llc/genus-os/commit/16ec75861175c9f38449eb2f93d8939456685792))
+
 ## [1.148.0](https://github.com/Ironsail-llc/genus-os/compare/v1.147.0...v1.148.0) (2026-12-03)
 
 ### Features
