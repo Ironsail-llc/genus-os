@@ -1347,6 +1347,14 @@ async def _start_channels(runner: Any, config: Any, tasks: list[asyncio.Task[Any
 #: What the startup check found pending, for ``_alert_pending_migrations``, so
 #: the ledger is read once per start rather than twice.
 _pending_at_startup: list[str] = []
+#: The startup check found no ledger table at all: nothing was ever recorded.
+_ledger_missing_at_startup = False
+
+_LEDGER_MISSING = (
+    "The migration ledger has never been initialised, so no migration is recorded "
+    "as applied. Run `genus migrate` as the account that owns the schema, or "
+    "`genus migrate --adopt-baseline` if this database was created from a snapshot."
+)
 
 
 def _name_pending(pending: list[str]) -> str:
@@ -1362,18 +1370,27 @@ def _log_pending_migrations() -> list[str]:
     advisory lock, the engine's least-privilege role may do neither, and the
     refusal was swallowed at DEBUG. ``status_with_fallback`` reads the ledger by
     SELECT for that role, so a pending migration is an ERROR line naming it,
-    and a probe that fails for any other reason is a WARNING naming why.
+    a ledger table that does not exist is an ERROR too (the doctor's most
+    serious migration finding; a privileged role would see every migration
+    pending), and a probe that fails for any other reason is a WARNING naming
+    why.
 
     Deliberately not a refusal to start: an instance that will not boot is a
     worse failure than the one it is reporting. The page is
     ``_alert_pending_migrations``; this returns (and keeps) the pending list.
     """
-    global _pending_at_startup
+    global _pending_at_startup, _ledger_missing_at_startup
     _pending_at_startup = []
+    _ledger_missing_at_startup = False
     try:
-        from robothor.db.migrate import status_with_fallback
+        from robothor.db.migrate import LedgerNotInitialisedError, status_with_fallback
 
-        rows = status_with_fallback()
+        try:
+            rows = status_with_fallback()
+        except LedgerNotInitialisedError:
+            _ledger_missing_at_startup = True
+            logger.error("%s Until then, actions that write may be refused.", _LEDGER_MISSING)
+            return []
     except Exception as exc:  # noqa: BLE001 - a status probe must not stop the engine
         logger.warning(
             "Could not read the migration ledger at startup (%s: %s); pending "
@@ -1398,25 +1415,28 @@ async def _alert_pending_migrations(pending: list[str] | None = None) -> None:
 
     A log line is read by whoever goes looking; an engine whose writes are
     being refused needs someone to be told. ``pending`` defaults to what
-    ``_log_pending_migrations`` found at startup. The cooldown is per process,
-    so each start pages once while migrations stay pending; the stable
+    ``_log_pending_migrations`` found at startup, including a ledger that was
+    never initialised, which pages under its own id. The cooldown is per
+    process, so each start pages once while the condition holds; the stable
     ``alert_id`` names the condition in the alert log. Never raises.
     """
-    pending = _pending_at_startup if pending is None else pending
-    if not pending:
-        return
+    if pending is None and _ledger_missing_at_startup:
+        title, alert_id = "Database migration ledger missing", "db-migration-ledger-missing"
+        body = f"{_LEDGER_MISSING} Actions that write may be refused until then."
+    else:
+        pending = _pending_at_startup if pending is None else pending
+        if not pending:
+            return
+        title, alert_id = "Database migrations pending", "db-migrations-pending"
+        body = (
+            f"{len(pending)} migration(s) pending on this database: {_name_pending(pending)}. "
+            "Actions that write may be refused until they are applied.\n\n"
+            "Fix: run `genus migrate` as the account that owns the schema."
+        )
     try:
         from robothor.engine.alerts import alert
 
-        await alert(
-            "critical",
-            "Database migrations pending",
-            f"{len(pending)} migration(s) pending on this database: {_name_pending(pending)}. "
-            "Actions that write may be refused until they are applied.\n\n"
-            "Fix: run `genus migrate` as the account that owns the schema.",
-            alert_id="db-migrations-pending",
-            kind="db_migrations_pending",
-        )
+        await alert("critical", title, body, alert_id=alert_id, kind=alert_id.replace("-", "_"))
     except Exception:  # noqa: BLE001 - an alert must never break daemon startup
         logger.exception("could not alert on pending migrations")
 
