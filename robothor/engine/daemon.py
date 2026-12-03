@@ -1344,36 +1344,80 @@ async def _start_channels(runner: Any, config: Any, tasks: list[asyncio.Task[Any
     return slack_bot
 
 
-def _log_pending_migrations() -> None:
+#: What the startup check found pending, for ``_alert_pending_migrations``, so
+#: the ledger is read once per start rather than twice.
+_pending_at_startup: list[str] = []
+
+
+def _name_pending(pending: list[str]) -> str:
+    return ", ".join(pending[:10]) + ("" if len(pending) <= 10 else f" (+{len(pending) - 10} more)")
+
+
+def _log_pending_migrations() -> list[str]:
     """Name the migrations this database has not taken. Never raises.
 
-    The engine runs fine against a database one migration behind, right up to
-    the point where a writer names a column that is not there — and the failure
-    is quiet: ``flush_new_steps_sync`` catches the ``ProgrammingError``, logs
-    per step, and advances its counter, so runs keep completing while the run
-    viewer fills with nothing. ``tracking`` now degrades to the older insert
-    rather than losing the trail, but degrading silently is how a migration
-    stays unapplied for a month. One line at startup, naming what is pending,
-    is what turns that into something an operator can act on.
+    An instance ran for days against a database five migrations behind: every
+    agent write was refused, and nobody was told. This check existed and could
+    not fire -- ``migrate.status()`` creates its ledger table and takes an
+    advisory lock, the engine's least-privilege role may do neither, and the
+    refusal was swallowed at DEBUG. ``status_with_fallback`` reads the ledger by
+    SELECT for that role, so a pending migration is an ERROR line naming it,
+    and a probe that fails for any other reason is a WARNING naming why.
 
-    Deliberately not a refusal to start: an instance that will not boot because
-    of an additive column is a worse failure than the one it is reporting.
+    Deliberately not a refusal to start: an instance that will not boot is a
+    worse failure than the one it is reporting. The page is
+    ``_alert_pending_migrations``; this returns (and keeps) the pending list.
     """
+    global _pending_at_startup
+    _pending_at_startup = []
     try:
-        from robothor.db.migrate import status
+        from robothor.db.migrate import status_with_fallback
 
-        pending = [row["migration_id"] for row in status() if row.get("status") == "pending"]
+        rows = status_with_fallback()
     except Exception as exc:  # noqa: BLE001 - a status probe must not stop the engine
-        logger.debug("migration status unavailable at startup: %s", type(exc).__name__)
-        return
-    if pending:
         logger.warning(
-            "%d migration(s) pending on this database: %s. Run `genus migrate` "
-            "(or `genus doctor --only db.migrations --fix`). Until then, features "
-            "that write new columns degrade to the older shape.",
-            len(pending),
-            ", ".join(pending[:10]) + ("" if len(pending) <= 10 else f" (+{len(pending) - 10})"),
+            "Could not read the migration ledger at startup (%s: %s); pending "
+            "migrations cannot be reported. Check with `genus migrate --status`.",
+            type(exc).__name__,
+            exc,
         )
+        return []
+    _pending_at_startup = [row["migration_id"] for row in rows if row.get("status") == "pending"]
+    if _pending_at_startup:
+        logger.error(
+            "%d migration(s) pending on this database: %s. Run `genus migrate` as the "
+            "account that owns the schema. Until then, actions that write may be refused.",
+            len(_pending_at_startup),
+            _name_pending(_pending_at_startup),
+        )
+    return list(_pending_at_startup)
+
+
+async def _alert_pending_migrations(pending: list[str] | None = None) -> None:
+    """Page once when the engine started on a database behind its code.
+
+    A log line is read by whoever goes looking; an engine whose writes are
+    being refused needs someone to be told. ``pending`` defaults to what
+    ``_log_pending_migrations`` found at startup. The stable ``alert_id`` lets
+    the alert cooldown fold restarts into one page. Never raises.
+    """
+    pending = _pending_at_startup if pending is None else pending
+    if not pending:
+        return
+    try:
+        from robothor.engine.alerts import alert
+
+        await alert(
+            "critical",
+            "Database migrations pending",
+            f"{len(pending)} migration(s) pending on this database: {_name_pending(pending)}. "
+            "Actions that write may be refused until they are applied.\n\n"
+            "Fix: run `genus migrate` as the account that owns the schema.",
+            alert_id="db-migrations-pending",
+            kind="db_migrations_pending",
+        )
+    except Exception:  # noqa: BLE001 - an alert must never break daemon startup
+        logger.exception("could not alert on pending migrations")
 
 
 def _harden_and_state_posture() -> None:
@@ -1791,7 +1835,7 @@ async def main() -> int:
 
     await _announce_startup(config, scan)
 
-    # Alert delivery self-test (env-gated, best-effort) — see docstring.
+    await _alert_pending_migrations()
     await _maybe_run_alert_selftest()
 
     _install_plugin_reload_signal()

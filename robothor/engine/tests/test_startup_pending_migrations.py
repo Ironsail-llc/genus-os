@@ -61,6 +61,13 @@ class _SelectOnlyConnection:
         return _Cursor(self._applied)
 
 
+@pytest.fixture(autouse=True)
+def _no_pending_list_leaks(monkeypatch):
+    """The startup check keeps its finding for the alert; restore it after
+    each test so no later test's ``main`` inherits a pending list and pages."""
+    monkeypatch.setattr(daemon, "_pending_at_startup", [])
+
+
 @pytest.fixture
 def least_privilege_ledger(monkeypatch):
     """A database one migration behind, reachable only by SELECT."""

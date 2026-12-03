@@ -56,11 +56,6 @@ WHERE pt.schemaname = 'public'
 ORDER BY pt.tablename
 """
 
-#: PostgreSQL's SQLSTATE for insufficient_privilege. Matched on the code rather
-#: than the exception class so this module never imports psycopg2 -- the doctor
-#: has to import on a box where the database driver may not be installed at all.
-_INSUFFICIENT_PRIVILEGE = "42501"
-
 
 def _migration_sql(name: str) -> str:
     """Read a migration's SQL out of the canonical manifest.
@@ -102,87 +97,22 @@ async def _connect(ctx: DoctorContext) -> Result:
     return ok(f"connected to {name}")
 
 
-class LedgerNotInitialisedError(RuntimeError):
-    """The ledger table does not exist, so nothing has ever been recorded."""
-
-
 def _readonly_rows(ctx: DoctorContext) -> list[dict[str, Any]]:
-    """The same verdicts as ``migrate.status()``, using SELECT only.
-
-    ``status()`` calls ``_prepare_history()``, which issues ``CREATE TABLE IF
-    NOT EXISTS`` and takes an advisory lock. The deployment this platform
-    recommends runs its services as a role that deliberately cannot do either,
-    with migrations applied by a separate account -- so on precisely the
-    correctly configured instance, the privileged path raises. Answering
-    "skipped" there made the check unable to fail anywhere it mattered.
-
-    What this path CANNOT do, and why it is a fallback rather than the
-    implementation: it does not reconcile the legacy numeric ledger and does
-    not notice an unadopted baseline. Both need writes. Where ``status()``
-    works it stays the authority.
-    """
+    """The ledger by SELECT only, on the doctor's connection
+    (``migrate.readonly_status``)."""
     from robothor.db import migrate
 
-    migrations = migrate._discover()
     with ctx.db() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT to_regclass(%s)", (migrate._HISTORY_TABLE,))
-        found = cursor.fetchone()
-        if not found or found[0] is None:
-            raise LedgerNotInitialisedError(migrate._HISTORY_TABLE)
-        cursor.execute(  # noqa: S608 - the table name is a module constant
-            f"SELECT migration_id, version, filename, source, checksum, applied_at "  # noqa: S608
-            f"FROM {migrate._HISTORY_TABLE}"
-        )
-        applied = {str(row[0]): row for row in cursor.fetchall()}
-
-    rows: list[dict[str, Any]] = []
-    discovered: set[str] = set()
-    for migration in migrations:
-        discovered.add(migration.migration_id)
-        record = applied.get(migration.migration_id)
-        if record is None:
-            rows.append({"migration_id": migration.migration_id, "status": "pending"})
-            continue
-        drifted = (
-            record[1] != migration.version
-            or record[2] != migration.filename
-            or record[3] != migration.source
-            or record[4] != migration.checksum
-        )
-        rows.append(
-            {
-                "migration_id": migration.migration_id,
-                "status": "DRIFT" if drifted else "applied",
-            }
-        )
-    rows.extend(
-        {
-            "migration_id": migration_id,
-            "status": (
-                migrate.AHEAD_STATUS
-                if migrate.newer_than_manifest(migrations, str(record[1]))
-                else "MISSING"
-            ),
-        }
-        for migration_id, record in applied.items()
-        if migration_id not in discovered
-    )
-    return rows
+        return migrate.readonly_status(connection=conn)
 
 
 def _migration_rows(ctx: DoctorContext) -> list[dict[str, Any]]:
     """The ledger, through the migrator where it is allowed and by SELECT
-    where it is not. A role's privileges decide HOW the question is asked,
-    never WHETHER it is answered."""
+    where it is not (``migrate.status_with_fallback``). A role's privileges
+    decide HOW the question is asked, never WHETHER it is answered."""
     from robothor.db import migrate
 
-    try:
-        return migrate.status()
-    except Exception as exc:
-        if getattr(exc, "pgcode", "") != _INSUFFICIENT_PRIVILEGE:
-            raise
-    return _readonly_rows(ctx)
+    return migrate.status_with_fallback(readonly_connection=ctx.db)
 
 
 async def _migrations(ctx: DoctorContext) -> Result:
@@ -212,6 +142,8 @@ async def _migrations(ctx: DoctorContext) -> Result:
     finding -- no migration has ever been recorded -- and it must never read as
     "not applicable".
     """
+    from robothor.db.migrate import LedgerNotInitialisedError
+
     try:
         rows = await ctx.run_blocking(_migration_rows, ctx)
     except LedgerNotInitialisedError:
