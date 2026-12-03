@@ -531,6 +531,10 @@ def committed_tenant(db_dsn):
         cur.execute("INSERT INTO crm_tenants (id, display_name) VALUES (%s, 'Race')", (tenant,))
     yield tenant
     with conn.cursor() as cur:
+        # DAL writes link each person and company to a memory node, and a merge
+        # records how the loser's node resolves; both reference the tenant.
+        cur.execute("DELETE FROM memory_resolution_decisions WHERE tenant_id = %s", (tenant,))
+        cur.execute("DELETE FROM memory_entities WHERE tenant_id = %s", (tenant,))
         cur.execute("DELETE FROM crm_affiliations WHERE tenant_id = %s", (tenant,))
         cur.execute("DELETE FROM crm_company_identifiers WHERE tenant_id = %s", (tenant,))
         cur.execute("DELETE FROM contact_identifiers WHERE tenant_id = %s", (tenant,))
