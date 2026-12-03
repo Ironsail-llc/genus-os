@@ -153,12 +153,25 @@ class GoalController:
             "main", self.config.manifest_dir, "goal pursuit", trigger_type=TriggerType.CRON
         )
         remaining = self.run_budget(goal, config)
+        # Name the goal whose ceiling actually bound this run. A child with its
+        # own generous ceiling can still be stopped by a nearly-spent parent,
+        # and the blocker used to name neither -- which is what made the
+        # "shared budget exhausted" blocks so hard to diagnose.
+        bound_by = goal["id"]
         if goal["parent_goal_id"]:
             parent = await asyncio.to_thread(store.control, tenant, goal["parent_goal_id"])
-            remaining = min(remaining, self.run_budget(parent, config))
+            parent_remaining = self.run_budget(parent, config)
+            if parent_remaining < remaining:
+                remaining = parent_remaining
+                bound_by = goal["parent_goal_id"]
         if remaining <= 0:
             await asyncio.to_thread(
-                store.finish, tenant, goal["id"], attempt, budget_exhausted=True
+                store.finish,
+                tenant,
+                goal["id"],
+                attempt,
+                budget_exhausted=True,
+                budget_bound_by=bound_by,
             )
             return
         current = Binding(tenant, goal["id"], attempt, remaining)
@@ -247,18 +260,27 @@ class GoalController:
             live_run = run or current.runs.get(current.run_id)
             all_runs = list(current.runs.values()) or ([run] if run else [])
             binding.reset(token)
+            spent = max(
+                sum(r.input_tokens + r.output_tokens for r in all_runs),
+                current.provider_budget.charged if current.provider_budget else 0,
+            )
             await asyncio.to_thread(
                 store.finish,
                 tenant,
                 goal["id"],
                 attempt,
                 run_id=run.id if run else current.run_id or None,
-                tokens=max(
-                    sum(r.input_tokens + r.output_tokens for r in all_runs),
-                    current.provider_budget.charged if current.provider_budget else 0,
-                ),
+                tokens=spent,
                 cost=sum(r.total_cost_usd for r in all_runs),
-                budget_exhausted=any(r.budget_exhausted for r in all_runs),
+                budget_exhausted=(
+                    current.admission_refused or any(r.budget_exhausted for r in all_runs)
+                ),
+                # Only blame the parent when its clamped ceiling is what stopped
+                # the run: either it was reached, or it could not admit even one
+                # request. A run stopped by something smaller is its own.
+                budget_bound_by=(
+                    bound_by if spent >= remaining or current.admission_refused else goal["id"]
+                ),
                 checkpoint=live_run.output_text or "" if live_run else "",
                 interrupted=run is None,
                 error=error,

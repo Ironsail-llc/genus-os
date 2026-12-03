@@ -296,12 +296,29 @@ class TestTheJournalLine:
             # Two more compounds where "key" is the English noun.
             "composite_key=a+b",
             "natural_key=email",
+            # A budget is a count of tokens, not a token.
+            "TOKEN_BUDGET=50000",
+            "token_budget=50000",
+            "ROBOTHOR_GOAL_TOKEN_BUDGET=1000000",
+            "ROBOTHOR_PR_REVIEW_BUDGET_USD=25",
+            "ROBOTHOR_KEY_BUDGET=3",
         ],
     )
     def test_a_name_about_a_credential_is_not_one(self, innocent: str) -> None:
         """The rotation suffix (``…_KEY_2``) must not turn ``…_KEY_POOL_SIZE``
         into a key by giving it something to end with."""
         assert redact(innocent) == innocent
+
+    def test_a_budget_argument_survives_while_a_real_token_beside_it_goes(self) -> None:
+        """A goal's ``token_budget`` is what an operator reads to see why it
+        blocked; redacting it hid the number that explains the block."""
+        from robothor.secrets.redaction import redact_tool_arguments
+
+        cleaned = redact_tool_arguments(
+            "create_pursuit_goal", {"token_budget": "50000", "api_token": SLACK_BOT}
+        )
+        assert cleaned["token_budget"] == "50000"
+        assert cleaned["api_token"] == PLACEHOLDER
 
     @pytest.mark.parametrize("assignment", ['GENUS_AUTH_SIGNING_KEY="hunter2"'])
     def test_a_quoted_credential_goes_too(self, assignment: str) -> None:
