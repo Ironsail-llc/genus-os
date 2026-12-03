@@ -18,6 +18,7 @@ def make_pr(
     state: str = "open",
     author: str = "alice",
     labels: tuple[str, ...] = (),
+    created_at: str = "2026-01-01T00:00:00Z",
 ) -> dict[str, Any]:
     return {
         "number": number,
@@ -30,6 +31,7 @@ def make_pr(
         "head": {"sha": head, "ref": "feature"},
         "base": {"sha": "0" * 40, "ref": "main", "repo": {"full_name": repo}},
         "html_url": f"https://github.com/{repo}/pull/{number}",
+        "created_at": created_at,
     }
 
 
@@ -43,6 +45,12 @@ class FakeGitHub:
         self.fail_list: set[str] = set()
         self.thread_comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.reviews: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        #: Every repository ``list_open_prs`` was asked for, in call order.
+        self.listed: list[str] = []
+        #: Every organisation ``list_org_open_prs`` was asked for, in call order.
+        self.org_calls: list[str] = []
+        #: Organisations whose search raises.
+        self.fail_orgs: set[str] = set()
 
     def add(self, pr: dict[str, Any], repo: str = REPO, files: list | None = None) -> None:
         self.prs[(repo, pr["number"])] = pr
@@ -51,9 +59,21 @@ class FakeGitHub:
         ]
 
     async def list_open_prs(self, repo: str) -> list[dict[str, Any]]:
+        self.listed.append(repo)
         if repo in self.fail_list:
             raise RuntimeError("boom")
         return [p for (r, _), p in self.prs.items() if r == repo and p["state"] == "open"]
+
+    async def list_org_open_prs(self, org: str) -> list[dict[str, Any]]:
+        """Every open pull request (drafts too) in the organisation's repositories."""
+        self.org_calls.append(org)
+        if org in self.fail_orgs:
+            raise RuntimeError("org search failed: boom")
+        return [
+            p
+            for (r, _), p in self.prs.items()
+            if r.split("/", 1)[0].lower() == org.lower() and p["state"] == "open"
+        ]
 
     async def review_requested(self, login: str) -> list[tuple[str, int]]:
         return list(self.requested)
@@ -88,6 +108,14 @@ class FakeChat:
         self.unreactions: list[tuple[str, str]] = []
         self.replies: list[tuple[str, str, str]] = []
         self.list_calls: list[str] = []
+        #: ``(space, since)`` for every message list, in call order.
+        self.polled: list[tuple[str, str]] = []
+        #: The spaces the signed-in account is a member of, as Chat lists them.
+        self.spaces: list[dict[str, Any]] = []
+        self.list_spaces_calls = 0
+        self.fail_list_spaces = False
+        #: Spaces whose message list raises.
+        self.fail_spaces: set[str] = set()
         self._n = 0
 
     def post(
@@ -115,8 +143,23 @@ class FakeChat:
         self.messages.append(msg)
         return msg
 
+    def join(self, name: str, display_name: str = "", space_type: str = "SPACE") -> None:
+        """Make the signed-in account a member of ``name``."""
+        self.spaces.append(
+            {"name": name, "displayName": display_name or name, "spaceType": space_type}
+        )
+
+    async def list_spaces(self) -> list[dict[str, Any]]:
+        self.list_spaces_calls += 1
+        if self.fail_list_spaces:
+            raise RuntimeError("gws chat spaces list failed: boom")
+        return [dict(s) for s in self.spaces]
+
     async def list_messages(self, space: str, since: str) -> list[dict[str, Any]]:
         self.list_calls.append(since)
+        self.polled.append((space, since))
+        if space in self.fail_spaces:
+            raise RuntimeError("gws chat list failed: boom")
         return [
             m
             for m in self.messages

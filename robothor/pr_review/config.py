@@ -53,11 +53,19 @@ def parse_repo_specs(
 class ReviewerConfig:
     repos: tuple[str, ...] = ()
     watch_repos: bool = False
+    #: GitHub organisations whose every readable repository is watched, lowercased.
+    watch_orgs: tuple[str, ...] = ()
+    #: ``owner/repo`` never watched through an organisation, lowercased.
+    exclude_repos: tuple[str, ...] = ()
     bot_login: str = ""
     #: Other automated reviewers on the same pull requests, lowercased.
     peer_logins: tuple[str, ...] = ()
     chat_space: str = ""
     chat_self_users: tuple[str, ...] = ()
+    #: Also watch every space the signed-in Google account is a member of.
+    chat_all_spaces: bool = False
+    #: Spaces discovery never watches (an explicitly listed one still is).
+    chat_exclude_spaces: tuple[str, ...] = ()
     chat_lookback_minutes: int = 60
     claim_reaction: str = "\U0001f440"
     approved_reaction: str = "\U0001f44d"
@@ -98,8 +106,13 @@ class ReviewerConfig:
         return _csv(self.chat_space)
 
     @property
+    def chat_enabled(self) -> bool:
+        """Whether there is any Chat space to watch: listed, or discovered."""
+        return bool(self.chat_space or self.chat_all_spaces)
+
+    @property
     def configured(self) -> bool:
-        return bool(self.repos or self.bot_login or self.chat_space)
+        return bool(self.repos or self.bot_login or self.chat_enabled or self.watch_orgs)
 
     def allows_repo(self, repo: str) -> bool:
         """Whether ``repo`` is listed: watched proactively, with its prefixes.
@@ -114,21 +127,34 @@ class ReviewerConfig:
         return next((r for r in self.repos if r.lower() == repo.lower()), None)
 
     def lists_owner(self, repo: str) -> bool:
-        """Whether ``repo``'s owner also owns a listed repository."""
+        """Whether ``repo``'s owner also owns a listed repository, or is a
+        watched organisation."""
         owner = repo.split("/", 1)[0].lower()
-        return any(r.split("/", 1)[0].lower() == owner for r in self.repos)
+        return self.watches_org_of(repo) or any(
+            r.split("/", 1)[0].lower() == owner for r in self.repos
+        )
+
+    def watches_org_of(self, repo: str) -> bool:
+        """Whether ``repo``'s owner is a watched organisation."""
+        return repo.split("/", 1)[0].lower() in {o.lower() for o in self.watch_orgs}
+
+    def excludes_repo(self, repo: str) -> bool:
+        """Whether ``repo`` is excluded from organisation watching (any case)."""
+        return repo.lower() in {r.lower() for r in self.exclude_repos}
 
     def requires_ticket(self, repo: str) -> bool:
         """Whether the ticket rule applies to ``repo``.
 
         A repository reviewed only because someone asked, with no prefixes of
         its own, has nothing to match a ticket key against, so the rule
-        does not block it.
+        does not block it. A repository watched through its organisation is
+        held to the rule like a listed one.
         """
         if not self.require_ticket:
             return False
         own = any(r.lower() == repo.lower() for r, _ in self.repo_ticket_prefixes)
-        return own or self.allows_repo(repo)
+        watched = self.watches_org_of(repo) and not self.excludes_repo(repo)
+        return own or self.allows_repo(repo) or watched
 
     def prefixes_for(self, repo: str) -> tuple[str, ...]:
         """The ticket prefixes for ``repo``: its own, else the global ones."""
@@ -171,10 +197,14 @@ def load_config() -> ReviewerConfig:
     return ReviewerConfig(
         repos=repos,
         watch_repos=bool(s.watch_repos),
+        watch_orgs=tuple(org.lower() for org in _csv(s.watch_orgs)),
+        exclude_repos=tuple(repo.lower() for repo in _csv(s.exclude_repos)),
         bot_login=s.bot_login.strip(),
         peer_logins=tuple(login.lower() for login in _csv(s.peer_logins)),
         chat_space=s.chat_space.strip(),
         chat_self_users=_csv(s.chat_self_users),
+        chat_all_spaces=bool(s.chat_all_spaces),
+        chat_exclude_spaces=_csv(s.chat_exclude_spaces),
         chat_lookback_minutes=max(1, int(s.chat_lookback_minutes)),
         claim_reaction=s.claim_reaction.strip(),
         telegram_digest=bool(s.telegram_digest),
