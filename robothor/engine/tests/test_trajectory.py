@@ -117,3 +117,27 @@ class TestSaveTrajectory:
                 session, completed=True, base=tmp_path, sample_rate_override=0.1
             )
         assert result is not None
+
+
+def test_a_trajectory_export_loses_a_short_named_credential_in_a_tool_turn():
+    """The export keeps main's stricter ``NAME=value`` rule for tool turns."""
+    from robothor.engine.trajectory import _to_sharegpt
+
+    out = _to_sharegpt(
+        [
+            {"role": "tool", "tool_call_id": "c1", "content": "PASSWORD=hunter2x\nready"},
+            {"role": "tool", "tool_call_id": "c2", "content": '{"password": "test"}'},
+        ]
+    )
+
+    assert "hunter2x" not in out[0]["value"]
+    assert "ready" in out[0]["value"]
+    assert out[1]["value"] == '{"password": "test"}'
+
+
+def test_chat_history_loses_a_short_named_credential_in_a_tool_turn():
+    from robothor.engine.chat_history import as_history
+
+    rows = as_history([{"role": "tool", "tool_call_id": "c1", "content": "PASSWORD=hunter2x"}])
+
+    assert "hunter2x" not in rows[0]["content"]

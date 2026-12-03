@@ -447,3 +447,436 @@ class TestSearchRecordsPerTableObserve:
         assert any("would_drop=1" in m and "table=crm_people" in m for m in msgs)
         assert any("would_drop=1" in m and "table=crm_notes" in m for m in msgs)
         assert not any("table=crm_companies" in m for m in msgs)
+
+
+class TestAffiliationReadsScoping:
+    """The affiliation reads carry people (ids and names). A restricted caller
+    in enforce mode sees only its own person, as with get_person and
+    get_contact_360; observe mode logs what it would drop and filters
+    nothing. Companies themselves are unscoped by design."""
+
+    COMPANY_ID = "33333333-3333-4333-8333-333333333333"
+
+    def _page(self):
+        rows = self._rows()
+        return {
+            "affiliations": rows,
+            "total": len(rows),
+            "offset": 0,
+            "limit": 200,
+            "hasMore": False,
+        }
+
+    def _rows(self):
+        return [
+            {"id": "a1", "personId": OWN_PERSON_ID, "role": "owner"},
+            {"id": "a2", "personId": OTHER_PERSON_ID, "role": "provider"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_find_person_hides_someone_else_in_enforce(self):
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.get_person_by_identifier") as mock_get,
+        ):
+            mock_get.return_value = {"id": OTHER_PERSON_ID}
+            result = await _call(
+                "find_person_by_identifier",
+                {"system": "email", "identifier": "bob@example.com"},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert result == {"found": False, "person": None}
+
+    @pytest.mark.asyncio
+    async def test_find_person_returns_own_record_in_enforce(self):
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.get_person_by_identifier") as mock_get,
+        ):
+            mock_get.return_value = {"id": OWN_PERSON_ID}
+            result = await _call(
+                "find_person_by_identifier",
+                {"system": "email", "identifier": "alice@example.com"},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert result == {"found": True, "person": {"id": OWN_PERSON_ID}}
+
+    @pytest.mark.asyncio
+    async def test_find_person_observe_logs_without_hiding(self, caplog):
+        import logging
+
+        caplog.set_level(logging.INFO, logger="robothor.identity.scope")
+        with (
+            _mode_env("observe"),
+            patch("robothor.crm.dal.get_person_by_identifier") as mock_get,
+        ):
+            mock_get.return_value = {"id": OTHER_PERSON_ID}
+            result = await _call(
+                "find_person_by_identifier",
+                {"system": "email", "identifier": "bob@example.com"},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert result == {"found": True, "person": {"id": OTHER_PERSON_ID}}
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("data_scoping" in m and "find_person_by_identifier" in m for m in msgs)
+
+    @pytest.mark.asyncio
+    async def test_find_person_unrestricted_caller_unaffected(self):
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.get_person_by_identifier") as mock_get,
+        ):
+            mock_get.return_value = {"id": OTHER_PERSON_ID}
+            result = await _call(
+                "find_person_by_identifier",
+                {"system": "email", "identifier": "bob@example.com"},
+            )
+        assert result["found"] is True
+
+    @pytest.mark.asyncio
+    async def test_list_affiliations_keeps_only_own_rows_in_enforce(self):
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.list_affiliations_page") as mock_list,
+        ):
+            mock_list.return_value = self._page()
+            result = await _call(
+                "list_affiliations",
+                {"companyId": self.COMPANY_ID},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert [a["id"] for a in result["affiliations"]] == ["a1"]
+        assert result["count"] == 1
+        # The query itself is narrowed to the caller's person, so the total counts only those.
+        assert mock_list.call_args.kwargs["person_id"] == OWN_PERSON_ID
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "spelling", ["{" + OWN_PERSON_ID + "}", OWN_PERSON_ID.replace("-", "")]
+    )
+    async def test_list_affiliations_own_id_in_another_spelling_in_enforce(self, spelling):
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.list_affiliations_page") as mock_list,
+        ):
+            mock_list.return_value = self._page()
+            result = await _call(
+                "list_affiliations",
+                {"personId": spelling},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert mock_list.call_args.kwargs["person_id"] == OWN_PERSON_ID
+        assert [a["id"] for a in result["affiliations"]] == ["a1"]
+
+    @pytest.mark.asyncio
+    async def test_list_affiliations_observe_logs_without_filtering(self, caplog):
+        import logging
+
+        caplog.set_level(logging.INFO, logger="robothor.identity.scope")
+        with (
+            _mode_env("observe"),
+            patch("robothor.crm.dal.list_affiliations_page") as mock_list,
+        ):
+            mock_list.return_value = self._page()
+            result = await _call(
+                "list_affiliations",
+                {"companyId": self.COMPANY_ID},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert result["count"] == 2
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("data_scoping" in m and "would_drop=1" in m for m in msgs)
+
+    @pytest.mark.asyncio
+    async def test_list_affiliations_owner_sees_all(self):
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.list_affiliations_page") as mock_list,
+        ):
+            mock_list.return_value = self._page()
+            result = await _call("list_affiliations", {"companyId": self.COMPANY_ID})
+        assert result["count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_company_view_keeps_only_own_affiliations_in_enforce(self):
+        view = {"company": {"id": self.COMPANY_ID}, "children": [], "affiliations": self._rows()}
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.get_company_view") as mock_view,
+        ):
+            mock_view.return_value = view
+            result = await _call(
+                "get_contact_360",
+                {"companyId": self.COMPANY_ID},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert result["company"] == {"id": self.COMPANY_ID}
+        assert [a["id"] for a in result["affiliations"]] == ["a1"]
+
+    @pytest.mark.asyncio
+    async def test_company_view_observe_logs_without_filtering(self, caplog):
+        import logging
+
+        caplog.set_level(logging.INFO, logger="robothor.identity.scope")
+        view = {"company": {"id": self.COMPANY_ID}, "children": [], "affiliations": self._rows()}
+        with (
+            _mode_env("observe"),
+            patch("robothor.crm.dal.get_company_view") as mock_view,
+        ):
+            mock_view.return_value = view
+            result = await _call(
+                "get_contact_360",
+                {"companyId": self.COMPANY_ID},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert len(result["affiliations"]) == 2
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("data_scoping" in m and "would_drop=1" in m for m in msgs)
+
+    @pytest.mark.asyncio
+    async def test_list_affiliations_for_someone_else_is_empty_in_enforce(self):
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.list_affiliations_page") as mock_list,
+        ):
+            result = await _call(
+                "list_affiliations",
+                {"personId": OTHER_PERSON_ID},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert result["affiliations"] == [] and result["total"] == 0
+        mock_list.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_restricted_caller_with_no_person_gets_no_total(self):
+        identity = IdentityContext(
+            tenant_id="tenant-a",
+            channel="webchat",
+            identifier="user-2",
+            verified=True,
+            role="member",
+            person_id=None,
+        )
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.list_affiliations_page") as mock_list,
+        ):
+            result = await _call(
+                "list_affiliations",
+                {"companyId": self.COMPANY_ID},
+                identity=identity,
+                user_role="member",
+            )
+        assert result["affiliations"] == [] and result["total"] == 0
+        mock_list.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_company_view_total_counts_only_what_a_restricted_caller_sees(self):
+        view = {
+            "company": {"id": self.COMPANY_ID},
+            "children": [],
+            "affiliations": self._rows(),
+            "affiliationsTotal": 600,
+        }
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.get_company_view") as mock_view,
+        ):
+            mock_view.return_value = view
+            result = await _call(
+                "get_contact_360",
+                {"companyId": self.COMPANY_ID},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert result["affiliationsTotal"] == 1
+
+    @pytest.mark.asyncio
+    async def test_company_view_asks_for_the_callers_own_rows_in_enforce(self):
+        """At a company with more than one page of people, the caller's own row
+        can sort past the first page. The view is asked for that person's rows,
+        so the caller is never told it has none when it has one."""
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.get_company_view") as mock_view,
+        ):
+            mock_view.return_value = {
+                "company": {"id": self.COMPANY_ID},
+                "children": [],
+                "affiliations": [self._rows()[0]],
+                "affiliationsTotal": 1,
+            }
+            result = await _call(
+                "get_contact_360",
+                {"companyId": self.COMPANY_ID},
+                identity=RESTRICTED_IDENTITY,
+                user_role="member",
+            )
+        assert mock_view.call_args.kwargs.get("person_id") == OWN_PERSON_ID
+        assert [a["id"] for a in result["affiliations"]] == ["a1"]
+        assert result["affiliationsTotal"] == 1
+
+    @pytest.mark.asyncio
+    async def test_company_view_for_a_restricted_caller_with_no_person_has_no_people(self):
+        identity = IdentityContext(
+            tenant_id="tenant-a",
+            channel="webchat",
+            identifier="user-2",
+            verified=True,
+            role="member",
+            person_id=None,
+        )
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.get_company_view") as mock_view,
+        ):
+            mock_view.return_value = {
+                "company": {"id": self.COMPANY_ID},
+                "children": [],
+                "affiliations": self._rows(),
+                "affiliationsTotal": 600,
+            }
+            result = await _call(
+                "get_contact_360",
+                {"companyId": self.COMPANY_ID},
+                identity=identity,
+                user_role="member",
+            )
+        assert result["company"] == {"id": self.COMPANY_ID}
+        assert result["affiliations"] == [] and result["affiliationsTotal"] == 0
+
+    @pytest.mark.asyncio
+    async def test_company_view_owner_is_not_narrowed(self):
+        with (
+            _mode_env("enforce"),
+            patch("robothor.crm.dal.get_company_view") as mock_view,
+        ):
+            mock_view.return_value = {
+                "company": {"id": self.COMPANY_ID},
+                "children": [],
+                "affiliations": self._rows(),
+                "affiliationsTotal": 2,
+            }
+            result = await _call("get_contact_360", {"companyId": self.COMPANY_ID})
+        assert mock_view.call_args.kwargs.get("person_id") is None
+        assert result["affiliationsTotal"] == 2
+
+
+class TestSetAffiliationScoping:
+    """``set_affiliation`` writes and returns a person's row, so a restricted
+    caller in enforce mode may set only its own person's affiliations, the
+    same rule the affiliation reads follow."""
+
+    COMPANY_ID = "33333333-3333-4333-8333-333333333333"
+    USER = IdentityContext(
+        tenant_id="tenant-a",
+        channel="webchat",
+        identifier="user-1",
+        verified=True,
+        role="user",
+        person_id=OWN_PERSON_ID,
+    )
+
+    def _args(self, person_id):
+        return {"personId": person_id, "companyId": self.COMPANY_ID, "role": "owner"}
+
+    @pytest.mark.asyncio
+    async def test_someone_else_is_refused_in_enforce(self):
+        with _mode_env("enforce"), patch("robothor.crm.dal.set_affiliation") as mock_set:
+            result = await _call(
+                "set_affiliation",
+                self._args(OTHER_PERSON_ID),
+                identity=self.USER,
+                user_role="user",
+            )
+        assert "error" in result
+        mock_set.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_caller_with_no_person_is_refused_in_enforce(self):
+        identity = IdentityContext(
+            tenant_id="tenant-a",
+            channel="webchat",
+            identifier="user-2",
+            verified=True,
+            role="user",
+            person_id=None,
+        )
+        with _mode_env("enforce"), patch("robothor.crm.dal.set_affiliation") as mock_set:
+            result = await _call(
+                "set_affiliation", self._args(OWN_PERSON_ID), identity=identity, user_role="user"
+            )
+        assert "error" in result
+        mock_set.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_own_person_is_allowed_in_enforce(self):
+        with _mode_env("enforce"), patch("robothor.crm.dal.set_affiliation") as mock_set:
+            mock_set.return_value = {"id": "a1", "personId": OWN_PERSON_ID}
+            result = await _call(
+                "set_affiliation",
+                self._args(OWN_PERSON_ID),
+                identity=self.USER,
+                user_role="user",
+            )
+        assert result["id"] == "a1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "spelling",
+        ["{" + OWN_PERSON_ID + "}", OWN_PERSON_ID.replace("-", "")],
+    )
+    async def test_own_person_in_another_spelling_is_allowed_in_enforce(self, spelling):
+        with _mode_env("enforce"), patch("robothor.crm.dal.set_affiliation") as mock_set:
+            mock_set.return_value = {"id": "a1", "personId": OWN_PERSON_ID}
+            result = await _call(
+                "set_affiliation", self._args(spelling), identity=self.USER, user_role="user"
+            )
+        assert result["id"] == "a1"
+        assert mock_set.call_args.args[0] == OWN_PERSON_ID
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "spelling",
+        ["{" + OTHER_PERSON_ID + "}", OTHER_PERSON_ID.replace("-", "")],
+    )
+    async def test_someone_else_in_any_spelling_is_refused_in_enforce(self, spelling):
+        with _mode_env("enforce"), patch("robothor.crm.dal.set_affiliation") as mock_set:
+            result = await _call(
+                "set_affiliation", self._args(spelling), identity=self.USER, user_role="user"
+            )
+        assert "error" in result
+        mock_set.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_observe_logs_and_writes(self, caplog):
+        import logging
+
+        caplog.set_level(logging.INFO, logger="robothor.identity.scope")
+        with _mode_env("observe"), patch("robothor.crm.dal.set_affiliation") as mock_set:
+            mock_set.return_value = {"id": "a2", "personId": OTHER_PERSON_ID}
+            result = await _call(
+                "set_affiliation",
+                self._args(OTHER_PERSON_ID),
+                identity=self.USER,
+                user_role="user",
+            )
+        assert result["id"] == "a2"
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("data_scoping" in m and "set_affiliation" in m for m in msgs)
+
+    @pytest.mark.asyncio
+    async def test_an_unrestricted_caller_is_unaffected(self):
+        with _mode_env("enforce"), patch("robothor.crm.dal.set_affiliation") as mock_set:
+            mock_set.return_value = {"id": "a3", "personId": OTHER_PERSON_ID}
+            result = await _call("set_affiliation", self._args(OTHER_PERSON_ID))
+        assert result["id"] == "a3"

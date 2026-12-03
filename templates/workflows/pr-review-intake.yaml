@@ -6,9 +6,11 @@
 # reviews is instance data. See docs/PR_REVIEWER.md.
 #
 # Pattern: one deterministic tool step, no model. pr_review_intake polls the
-# configured GitHub repositories and Chat space (ROBOTHOR_PR_REVIEW_*), claims
-# new pull requests in Chat, and files one pr-review CRM task per head for the
-# pr-reviewer agent. Kept apart from pr-review-run so a review that takes
+# configured GitHub repositories and organisations (ROBOTHOR_PR_REVIEW_REPOS,
+# ROBOTHOR_PR_REVIEW_WATCH_ORGS) and Chat spaces (ROBOTHOR_PR_REVIEW_CHAT_SPACE,
+# plus every space the account is a member of with
+# ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES), claims new pull requests in Chat, and
+# files one pr-review CRM task per head for the pr-reviewer agent. Kept apart from pr-review-run so a review that takes
 # twenty minutes never delays the next claim.
 
 id: pr-review-intake

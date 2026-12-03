@@ -247,9 +247,19 @@ async def _dispatch_reserved(
     try:
         from robothor.engine.runtime import effect_results
 
-        if not uncertain and not verify_success and effect_results.cacheable(result):
+        if not uncertain and not verify_success and effect_results.cacheable(result, name):
             recorded = await asyncio.to_thread(
                 effect_results.record, context, record["id"], ctx.run_id, result
+            )
+        elif not uncertain and effect_results.not_applied(result):
+            # The tool proved nothing was written: keep that as the receipt.
+            recorded = await asyncio.to_thread(
+                effect_results.record,
+                context,
+                record["id"],
+                ctx.run_id,
+                result,
+                state="not_applied",
             )
         else:
             recorded = await asyncio.to_thread(

@@ -77,6 +77,30 @@ class TestLiteLLMMemoryGeneration:
         assert mock_pool.await_count == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [500, 502, 504])
+    async def test_litellm_provider_retries_transient_5xx_before_falling_back(
+        self, monkeypatch: pytest.MonkeyPatch, status: int
+    ) -> None:
+        monkeypatch.setenv(generation.PROVIDER_ENV, "litellm")
+        monkeypatch.setenv(generation.REMOTE_MODEL_ENV, "vertex_ai/gemini-2.5-flash")
+        monkeypatch.setenv(generation.MIN_INTERVAL_ENV, "0")
+
+        class _GatewayError(RuntimeError):
+            status_code = status
+
+        mock_pool = AsyncMock(
+            side_effect=[_GatewayError(str(status)), _fake_litellm_response("recovered")]
+        )
+        with (
+            patch("robothor.engine.pooled_completion.acompletion", mock_pool),
+            patch("robothor.memory.generation.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            out = await generation.chat([{"role": "user", "content": "hi"}], think=False)
+
+        assert out == "recovered"
+        assert mock_pool.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_litellm_provider_uses_fleet_fast_tier_when_remote_model_unset(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

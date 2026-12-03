@@ -15,6 +15,15 @@ Read-only. It answers from the review rows (``pr_reviews``), the review tasks
   over an hour), a failure out of retries, and the age of the oldest queued
   request. ``alerts`` says each in one line and is empty when all is well —
   what a heartbeat reports on.
+* **coverage.chat** — the watched Chat spaces (listed, then discovered with
+  ``chat_all_spaces``), each with the newest message time its cursor reached,
+  and ``deferred_from`` when the last intake ran out of time before a space;
+  an alert when discovery has not refreshed for :data:`DISCOVERY_STALE`.
+* **coverage.repos** — the listed repositories, whether they are watched,
+  the excluded ones, and each watched organisation with its ``since``, last
+  search, the repositories it found open pull requests in and how many pull
+  requests are baselined there; an alert when an organisation has not been
+  searched for :data:`ORG_POLL_STALE` (or ever).
 * **pr** — one pull request's state and its review history.
 * **paired** (only with ``peer_logins``) — for each head reviewed in the
   window (newest :data:`MAX_PAIRED_HEADS`), each peer's verdict at that
@@ -38,7 +47,19 @@ import statistics
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from robothor.pr_review.intake import ASK_REPLY, MAX_ATTEMPTS, NO_CHANGES_REPLY, parse_pr_ref
+from robothor.pr_review.intake import (
+    ASK_REPLY,
+    CHAT_RESUME_SOURCE,
+    CHAT_SPACES_SOURCE,
+    MAX_ATTEMPTS,
+    NO_CHANGES_REPLY,
+    chat_targets,
+    is_baselined,
+    org_cursor_source,
+    parse_org_cursor,
+    parse_pr_ref,
+    parse_space_cache,
+)
 from robothor.pr_review.store import ACTIVE_STATUSES, FINAL_STATUSES
 
 if TYPE_CHECKING:
@@ -52,9 +73,11 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_WINDOW",
+    "DISCOVERY_STALE",
     "MATCH_LINES",
     "MAX_PAIRED_HEADS",
     "MAX_STATE_CHECKS",
+    "ORG_POLL_STALE",
     "QUEUE_ALERT",
     "STUCK_AFTER",
     "status_report",
@@ -68,6 +91,12 @@ DEFAULT_WINDOW = timedelta(hours=24)
 STUCK_AFTER = timedelta(hours=1)
 #: The oldest queued request waiting longer than this is worth a word.
 QUEUE_ALERT = timedelta(minutes=30)
+#: With every space watched, a space list older than this means newly joined
+#: spaces are not being picked up (the intake refreshes it every 10 minutes).
+DISCOVERY_STALE = timedelta(minutes=30)
+#: A watched organisation not searched for longer than this is missing new
+#: pull requests (the intake searches it every tick).
+ORG_POLL_STALE = timedelta(minutes=30)
 #: GitHub look-ups of dropped-request candidates per report.
 MAX_STATE_CHECKS = 20
 _VERDICT_RE = re.compile(r"^(APPROVE|REQUEST_CHANGES|COMMENT):\s")
@@ -486,6 +515,91 @@ def _one_pr(rows: list[PrReviewRow], tasks: list[dict[str, Any]], pr: str) -> di
     }
 
 
+async def _chat_coverage(
+    cfg: ReviewerConfig, store: PrReviewStore, tenant_id: str, now: datetime
+) -> tuple[dict[str, Any], list[str]]:
+    """Which Chat spaces are watched: listed ones, then discovered ones, each
+    with the time of the newest message its cursor has reached."""
+    cache = parse_space_cache(await store.get_cursor(tenant_id, CHAT_SPACES_SOURCE))
+    names = {s["name"]: s["displayName"] for s in (cache or {}).get("spaces") or []}
+    spaces = [
+        {
+            "name": space,
+            "display_name": names.get(space, ""),
+            "origin": "listed" if listed else "discovered",
+            "last_message_at": await store.get_cursor(tenant_id, source) or None,
+        }
+        for space, source, listed in chat_targets(cfg, list(names))
+    ]
+    at = cache["at"] if cache else None
+    alerts: list[str] = []
+    if cfg.chat_all_spaces:
+        if at is None:
+            alerts.append("Chat space discovery has not completed yet")
+        elif now - at > DISCOVERY_STALE:
+            alerts.append(
+                f"Chat space discovery has not refreshed for {_minutes(now - at):.0f} min"
+            )
+    deferred = await store.get_cursor(tenant_id, CHAT_RESUME_SOURCE) if cfg.chat_all_spaces else ""
+    return (
+        {
+            "mode": "all" if cfg.chat_all_spaces else "listed",
+            "discovered_at": at.isoformat() if at else None,
+            "excluded": list(cfg.chat_exclude_spaces),
+            # The discovered space the last intake ran out of time before.
+            "deferred_from": deferred or None,
+            "spaces": spaces,
+        },
+        alerts,
+    )
+
+
+async def _repo_coverage(
+    cfg: ReviewerConfig,
+    store: PrReviewStore,
+    tenant_id: str,
+    rows: list[PrReviewRow],
+    now: datetime,
+) -> tuple[dict[str, Any], list[str]]:
+    """Which repositories are watched: the listed ones, and each watched
+    organisation as its last completed search found it."""
+    orgs: list[dict[str, Any]] = []
+    alerts: list[str] = []
+    for org in cfg.watch_orgs:
+        cursor = parse_org_cursor(await store.get_cursor(tenant_id, org_cursor_source(org)))
+        since = cursor["since"] if cursor else None
+        polled_at = cursor["polled_at"] if cursor else None
+        orgs.append(
+            {
+                "org": org,
+                "since": since.isoformat() if since else None,
+                "polled_at": polled_at.isoformat() if polled_at else None,
+                "repos": cursor["repos"] if cursor else [],
+                "open_prs": cursor["open_prs"] if cursor else 0,
+                "baselined": sum(
+                    1
+                    for r in rows
+                    if is_baselined(r) and r.repo.split("/", 1)[0].lower() == org.lower()
+                ),
+            }
+        )
+        if polled_at is None:
+            alerts.append(f"GitHub org {org} has not been searched yet")
+        elif now - polled_at > ORG_POLL_STALE:
+            alerts.append(
+                f"GitHub org {org} has not been searched for {_minutes(now - polled_at):.0f} min"
+            )
+    return (
+        {
+            "listed": list(cfg.repos),
+            "watch_repos": cfg.watch_repos,
+            "excluded": list(cfg.exclude_repos),
+            "orgs": orgs,
+        },
+        alerts,
+    )
+
+
 async def status_report(
     cfg: ReviewerConfig,
     store: PrReviewStore,
@@ -536,7 +650,13 @@ async def status_report(
         paired, paired_alerts = await _paired(cfg, rows, reviewed_at, github, now)
         alerts += paired_alerts
 
+    chat, chat_alerts = await _chat_coverage(cfg, store, tenant_id, now)
+    alerts += chat_alerts
+    repos, repo_alerts = await _repo_coverage(cfg, store, tenant_id, rows, now)
+    alerts += repo_alerts
+
     report: dict[str, Any] = {
+        "coverage": {"chat": chat, "repos": repos},
         "now": {
             "in_flight": in_flight,
             "queued": queued,

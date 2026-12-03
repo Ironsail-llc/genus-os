@@ -446,17 +446,43 @@ async def zombie_runner_detector() -> int:
 # ── 5. Stuck workflow runs ──────────────────────────────────────────────
 
 
+def _workflow_timeout_seconds(workflow_id: str, default: int = 900) -> int:
+    """The workflow's own ``timeout_seconds`` from its YAML, or ``default``.
+
+    Per-workflow timeouts live in YAML, not the DB. The daemon registers its
+    ``WorkflowEngine`` in ``workflow_registry``; when no engine is registered
+    (CLI, tests, a worker without workflows) the caller's default stands.
+    """
+    try:
+        from robothor.engine.workflow_registry import get_workflow_engine
+
+        engine = get_workflow_engine()
+        if engine is not None:
+            wf = engine.get_workflow(workflow_id)
+            configured = getattr(wf, "timeout_seconds", None)
+            if configured:
+                return int(configured)
+    except Exception as e:
+        logger.debug(
+            "workflow timeout lookup failed for %s, using %ss: %s", workflow_id, default, e
+        )
+    return default
+
+
 def check_stuck_workflow_runs(
     timeout_seconds: int = 900,
     grace_seconds: int = 600,
 ) -> list[dict[str, Any]]:
-    """workflow_runs still 'running' beyond the workflow timeout + grace.
+    """workflow_runs still 'running' beyond their own timeout + grace.
 
-    Per-workflow timeouts live in YAML (not the DB), so the threshold uses
-    the platform's maximum workflow timeout (900s default) plus a grace
-    period. Anything 'running' past that is an orphan — usually an engine
-    restart mid-run whose CancelledError finalizer could not persist.
-    Alert-only: the daemon reaper owns the state transition.
+    Per-workflow timeouts live in YAML (not the DB), so the threshold is the
+    workflow's configured ``timeout_seconds`` — falling back to the platform
+    default when the workflow is unknown — plus a grace period. A pr-review-run
+    declaring ``timeout_seconds: 3600`` legitimately runs ~30 min; the old
+    global 900s default flagged it as stuck. Anything 'running' past its own
+    budget + grace is an orphan — usually an engine restart mid-run whose
+    CancelledError finalizer could not persist. Alert-only: the daemon reaper
+    owns the state transition.
     """
     from robothor.db.connection import get_connection
 
@@ -470,11 +496,22 @@ def check_stuck_workflow_runs(
             WHERE status = 'running'
               AND started_at < NOW() - make_interval(secs => %s)
             ORDER BY started_at ASC
-            LIMIT 10
             """,
-            (timeout_seconds + grace_seconds,),
+            (grace_seconds,),
         )
-        return [dict(r) for r in cur.fetchall()]
+        rows = [dict(r) for r in cur.fetchall()]
+
+    # Each workflow's budget is applied before the cap: a row limit in SQL
+    # would let older healthy long-budget runs hide an overdue short one.
+    stuck: list[dict[str, Any]] = []
+    for row in rows:
+        age = row.get("age_s")
+        if age is None:
+            continue
+        limit = _workflow_timeout_seconds(row["workflow_id"], timeout_seconds) + grace_seconds
+        if age > limit:
+            stuck.append(row)
+    return stuck[:10]
 
 
 async def stuck_workflow_detector() -> int:
@@ -680,9 +717,18 @@ def check_tool_outage(
         One dict per outage: tool_name, total, failures, failure_rate,
         error_type (dominant), outage_days, last_success_at, severity.
     """
-    from robothor.db.connection import get_connection
+    from robothor.db.connection import get_connection, read_every_tenant_in_transaction
 
     with get_connection() as conn:
+        # Deliberately widened: benchmark runs write to the
+        # benchmark-sandbox tenant, so RLS hides them from a
+        # production-scoped read.  Without this the LEFT JOIN to
+        # agent_runs returns NULL and both benchmark-exclusion
+        # filters silently pass, leaking every sandbox event into
+        # results as a false-positive experiment_status outage.
+        # See robothor/engine/analytics.py::_benchmark_spend for the
+        # same widening on the spend queries.
+        read_every_tenant_in_transaction(conn)
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
             """
