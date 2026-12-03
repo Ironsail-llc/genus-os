@@ -82,6 +82,58 @@ def _audit_held(
     )
 
 
+# PostgreSQL SQLSTATEs for a column or table the code expects but the database
+# does not have: the schema is older than this release.
+_SCHEMA_BEHIND_CODES = frozenset({"42703", "42P01"})
+_SCHEMA_BEHIND_ALERT_ID = "effect-admission-schema-behind"
+_schema_behind_alerted = False
+
+
+def _schema_behind(exc: BaseException) -> str | None:
+    """The missing object's description when ``exc`` (or its cause chain) is an
+    undefined-column/table error, else None. Only the error's first line, which
+    names the object, never the statement or its parameters."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "pgcode", None) in _SCHEMA_BEHIND_CODES:
+            return (str(current).splitlines() or [""])[0].strip()
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def _page_schema_behind(missing: str) -> None:
+    """Page once per process, in the background: the refusal never waits on it."""
+    global _schema_behind_alerted
+    if _schema_behind_alerted:
+        return
+    _schema_behind_alerted = True
+    from robothor.engine.task_registry import get_task_registry
+
+    try:
+        get_task_registry().spawn(_send_schema_alert(missing), name="effect-schema-alert")
+    except Exception:
+        logger.warning("Could not schedule the schema-behind alert", exc_info=True)
+
+
+async def _send_schema_alert(missing: str) -> None:
+    try:
+        from robothor.engine import alerts
+
+        await alerts.alert(
+            "critical",
+            "Database schema behind: every write is refused",
+            "Effect admission cannot reserve writes because the database schema is "
+            f"older than this release ({missing or 'missing column or table'}). "
+            "No write tool is dispatched until an operator runs `genus migrate`.",
+            alert_id=_SCHEMA_BEHIND_ALERT_ID,
+            kind="schema_behind",
+        )
+    except Exception:
+        logger.warning("Schema-behind alert failed", exc_info=True)
+
+
 def _unknown(identifier: Any, message: str) -> dict[str, Any]:
     return {
         "error": message,
@@ -120,7 +172,19 @@ async def invoke(
     except effects.EffectPendingError as exc:
         _audit_held(name, args, ctx, exc)
         return _refused(exc)
-    except Exception:
+    except Exception as exc:
+        missing = _schema_behind(exc)
+        if missing is not None:
+            logger.error("Database schema is behind this release; dispatch refused", exc_info=True)
+            _page_schema_behind(missing)
+            return {
+                "error": (
+                    "Could not record action admission; no action was dispatched. "
+                    "The database schema is behind this release: an operator must "
+                    "run `genus migrate`"
+                ),
+                "retryable": False,
+            }
         logger.warning("Effect admission unavailable; dispatch refused", exc_info=True)
         return {
             "error": "Could not record action admission; no action was dispatched",
