@@ -88,6 +88,14 @@ _EVENTS_TAIL = 30
 _OUTPUT_TAIL = 3000
 _PROMPT_OUTPUT_TAIL = 2500
 _REAP_INTERVAL_S = 3600.0
+#: How a job's ``error`` starts when the model provider refused the round for
+#: usage: a subscription's limit, an empty credit balance, an exhausted quota.
+USAGE_LIMIT_ERROR = "provider usage limit:"
+_USAGE_LIMIT_MAX = 300
+_USAGE_LIMIT_RE = re.compile(
+    r"usage limit|credit balance is too low|exceeded your current quota|insufficient_quota",
+    re.IGNORECASE,
+)
 
 #: Told to every session. The task prompt says what to do; this says how to
 #: behave when nobody is there to ask.
@@ -995,14 +1003,18 @@ class CodingJobManager:
         job.status = status
         job.error = error
         job.finished_at = job.updated_at = _now()
-        if status in (JobStatus.DONE, JobStatus.CANCELLED):
-            # The branch keeps the commits; a failed job keeps its worktree and
-            # its private config directory (the session transcript) so the
-            # operator can see what was left behind — until the reaper's
-            # retention runs out.
-            if job.worktree_path:
-                with contextlib.suppress(Exception):
-                    await wt.remove_worktree(Path(job.repo_path), Path(job.worktree_path))
+        finished_clean = status in (JobStatus.DONE, JobStatus.CANCELLED)
+        # The branch keeps the commits; a failed code job keeps its worktree so
+        # the operator can see what was left behind — until the reaper's
+        # retention runs out. A job that cannot commit (review, readonly) left
+        # nothing there to see, and a checkout of a large repository per failed
+        # review fills the volume.
+        if job.worktree_path and (finished_clean or job.mode != "code"):
+            with contextlib.suppress(Exception):
+                await wt.remove_worktree(Path(job.repo_path), Path(job.worktree_path))
+        if finished_clean:
+            # A failed job of any mode keeps its private config directory (the
+            # session transcript) for the same retention.
             _remove_config_dir(job.id)
         await self._persist(job)
 
@@ -1420,6 +1432,14 @@ class CodingJobManager:
                 job.result["structured_output"] = result.structured_output
             job.updated_at = _now()
             await self._persist(job)
+
+            if result.is_error and _USAGE_LIMIT_RE.search(result.error_summary):
+                # Another round meets the same limit: say what it is and stop.
+                message = " ".join((result.result_text or result.error_summary).split())
+                await self._finish(
+                    job, JobStatus.FAILED, f"{USAGE_LIMIT_ERROR} {message[:_USAGE_LIMIT_MAX]}"
+                )
+                return
 
             if result.is_error and not job.session_id:
                 label = "codex" if backend == "codex" else "claude"
