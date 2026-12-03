@@ -471,6 +471,12 @@ manifest, and records each file in the `schema_migrations_v2` ledger with its
 SHA-256 checksum. A schema created any other way leaves that ledger empty, and a
 later upgrade cannot tell it apart from an empty database.
 
+When the engine connects as a least-privilege role, that role cannot create
+tables, so run `genus migrate` as the account that owns the schema — for example
+`ROBOTHOR_DB_USER=<schema-owner> genus migrate`. The engine checks the ledger
+read-only at startup: if a migration is pending it logs an error naming it and
+raises one critical alert, because writes may be refused until it is applied.
+
 If you are upgrading a database whose schema this migrator did not create — one
 seeded by an SQL file mounted into `docker-entrypoint-initdb.d`, or by a
 pre-ledger upgrade path — it refuses to run rather than replay migrations over
