@@ -199,11 +199,25 @@ def _chained_undefined_column():
 
 
 @pytest.fixture
-def schema_alert(monkeypatch):
-    """A fresh once-per-process flag and a recorded (never delivered) alert."""
+def clock(monkeypatch):
+    """The paging clock, frozen and advanced by hand. Only the module's own
+    view of ``time`` is replaced, never the event loop's."""
+    from robothor.engine.runtime import effect_dispatch
+
+    now = [10_000.0]
+    monkeypatch.setattr(
+        effect_dispatch, "time", SimpleNamespace(monotonic=lambda: now[0]), raising=False
+    )
+    return now
+
+
+@pytest.fixture
+def schema_alert(monkeypatch, clock):
+    """Fresh paging state and a recorded (never delivered) alert."""
     from robothor.engine.runtime import effect_dispatch
 
     monkeypatch.setattr(effect_dispatch, "_schema_behind_alerted", False, raising=False)
+    monkeypatch.setattr(effect_dispatch, "_schema_behind_retry_at", 0.0, raising=False)
     sent = AsyncMock(return_value=True)
     monkeypatch.setattr("robothor.engine.alerts.alert", sent)
     return sent
@@ -307,42 +321,97 @@ def _schema_behind_begin(monkeypatch):
     monkeypatch.setattr(effects, "begin", behind)
 
 
-async def test_undelivered_schema_alert_is_tried_again(gateway, monkeypatch, schema_alert):
+# Inside any "few minutes" backoff, and well past it.
+_INSIDE_BACKOFF = 60.0
+_PAST_BACKOFF = 3600.0
+
+
+async def test_undelivered_schema_alert_is_tried_again(gateway, monkeypatch, schema_alert, clock):
     ctx, writes, call = gateway
     schema_alert.return_value = False
     _schema_behind_begin(monkeypatch)
     await call("create_note")
     await _settle()
+    clock[0] += _PAST_BACKOFF
     await call("create_note", run="later")
     await _settle()
     assert schema_alert.await_count == 2, "an undelivered page silenced the process"
     assert writes == []
 
 
-async def test_raising_schema_alert_is_tried_again(gateway, monkeypatch, schema_alert):
+async def test_raising_schema_alert_is_tried_again(gateway, monkeypatch, schema_alert, clock):
     ctx, writes, call = gateway
     schema_alert.side_effect = RuntimeError("synthetic pager outage")
     _schema_behind_begin(monkeypatch)
     await call("create_note")
     await _settle()
+    clock[0] += _PAST_BACKOFF
     await call("create_note", run="later")
     await _settle()
     assert schema_alert.await_count == 2, "a failed page silenced the process"
     assert writes == []
 
 
-async def test_delivered_schema_alert_is_not_repeated(gateway, monkeypatch, schema_alert):
+async def test_delivered_schema_alert_is_not_repeated(gateway, monkeypatch, schema_alert, clock):
     ctx, writes, call = gateway
     schema_alert.return_value = True
     _schema_behind_begin(monkeypatch)
     for i in range(4):
         await call("create_note", {"body": f"attempt {i}"}, run=f"run-{i}")
         await _settle()
+        clock[0] += _PAST_BACKOFF
     assert schema_alert.await_count == 1
     assert writes == []
 
 
-async def test_unscheduled_schema_alert_is_tried_again(gateway, monkeypatch, schema_alert):
+class _AlertSlot:
+    """Counts every attempt to schedule the schema alert; refuses the first
+    one when asked to, without closing what it refuses."""
+
+    def __init__(self, real, refuse_first):
+        self.real, self.refuse_first, self.attempts, self.refused = real, refuse_first, 0, []
+
+    def spawn(self, coro, *, name=None):
+        if name == "effect-schema-alert":
+            self.attempts += 1
+            if self.refuse_first and self.attempts == 1:
+                self.refused.append(coro)
+                raise RuntimeError("synthetic scheduling failure")
+        return self.real.spawn(coro, name=name)
+
+    async def drain(self, timeout=10.0):
+        await self.real.drain(timeout=timeout)
+
+
+@pytest.mark.parametrize("failure", ["undelivered", "raising", "unscheduled"])
+async def test_failed_schema_alert_backs_off_before_trying_again(
+    gateway, monkeypatch, schema_alert, clock, failure
+):
+    from robothor.engine import task_registry
+
+    ctx, writes, call = gateway
+    slot = _AlertSlot(task_registry.get_task_registry(), refuse_first=failure == "unscheduled")
+    monkeypatch.setattr(task_registry, "get_task_registry", lambda: slot)
+    if failure == "undelivered":
+        schema_alert.return_value = False
+    elif failure == "raising":
+        schema_alert.side_effect = [RuntimeError("synthetic pager outage"), True]
+    _schema_behind_begin(monkeypatch)
+    await call("create_note")
+    await _settle()
+    for i in range(6):
+        clock[0] += _INSIDE_BACKOFF / 6
+        await call("create_note", {"body": f"attempt {i}"}, run=f"inside-{i}")
+        await _settle()
+    assert slot.attempts == 1, "a failed page was retried on every refused write"
+    clock[0] += _PAST_BACKOFF
+    await call("create_note", run="after-backoff")
+    await _settle()
+    assert slot.attempts == 2, "the backoff never let the page be tried again"
+    assert writes == []
+
+
+async def test_unscheduled_schema_alert_is_tried_again(gateway, monkeypatch, schema_alert, clock):
     import gc
     import warnings
 
@@ -367,6 +436,7 @@ async def test_unscheduled_schema_alert_is_tried_again(gateway, monkeypatch, sch
         warnings.simplefilter("always")
         first = await call("create_note")
         assert "genus migrate" in first["error"] and first["retryable"] is False
+        clock[0] += _PAST_BACKOFF
         await call("create_note", run="later")
         await real.drain(timeout=5)
         refused.clear()
