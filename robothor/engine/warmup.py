@@ -942,8 +942,14 @@ _pool_lock = threading.Lock()
 #: next one fan out. Below it, the queries are fast enough that a thread
 #: hand-off per section costs more than overlapping them saves.
 FAN_OUT_MIN_SECTION_SECONDS = 0.03
-#: Each agent's slowest section in its previous warmup, in seconds.
+#: Once fanned out, every this-many-th warmup runs in place to measure again.
+#: A fanned-out section's time includes waiting on the sections beside it, so
+#: only an in-place warmup can say whether in place is fast again.
+FAN_OUT_RECHECK_EVERY = 10
+#: Each agent's slowest section in its last in-place warmup, in seconds.
 _slowest_section_by_agent: dict[str, float] = {}
+#: Each agent's fanned-out warmups since its last in-place one.
+_fanned_out_runs_by_agent: dict[str, int] = {}
 
 
 def _get_section_pool() -> ThreadPoolExecutor:
@@ -999,26 +1005,41 @@ def _run_interactive_sections(
 ) -> list[str]:
     """Run the builders, timing each, and join their sections in builder order.
 
-    They fan out to the section pool only when ``fan_out_key``'s previous
+    They fan out to the section pool only when ``fan_out_key``'s last in-place
     warmup had a section slower than ``FAN_OUT_MIN_SECTION_SECONDS``: on a fast
     database a thread hand-off costs more than the queries it overlaps (QA
     measured the fanned-out preamble at roughly twice the in-place one), so a
     fast instance stays in place and keeps only the statement savings.
+
+    A slow fanned-out timing is not remembered: fanned out, a section's time
+    includes waiting on its siblings and would keep the agent fanned out for
+    good. A fast one is, since in place could only be faster. So a fanned-out
+    agent runs in place every ``FAN_OUT_RECHECK_EVERY``-th warmup to measure
+    again, and stays there once its sections are fast.
     """
     sections: list[str] = []
     timings: dict[str, float] = {}
     with _pool_lock:
-        previous_slowest = _slowest_section_by_agent.get(fan_out_key, 0.0)
-    if previous_slowest > FAN_OUT_MIN_SECTION_SECONDS:
+        fan_out = _slowest_section_by_agent.get(fan_out_key, 0.0) > FAN_OUT_MIN_SECTION_SECONDS
+        if fan_out:
+            runs = _fanned_out_runs_by_agent.get(fan_out_key, 0) + 1
+            fan_out = runs < FAN_OUT_RECHECK_EVERY
+            _fanned_out_runs_by_agent[fan_out_key] = runs if fan_out else 0
+    if fan_out:
         sections = _fan_out(builders, timings)
+        # Fanned out a section can only be slower than in place, so a fast run
+        # here already shows in place is fast; a slow one shows nothing.
+        if timings and max(timings.values()) <= FAN_OUT_MIN_SECTION_SECONDS:
+            with _pool_lock:
+                _slowest_section_by_agent[fan_out_key] = max(timings.values())
+                _fanned_out_runs_by_agent[fan_out_key] = 0
     else:
         for name, fn in builders:
             parts, timings[name] = _timed(fn)
             sections.extend(parts)
-
-    if timings:
-        with _pool_lock:
-            _slowest_section_by_agent[fan_out_key] = max(timings.values())
+        if timings:
+            with _pool_lock:
+                _slowest_section_by_agent[fan_out_key] = max(timings.values())
     if section_timings is not None:
         section_timings.update(timings)
     return sections

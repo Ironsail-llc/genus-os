@@ -99,6 +99,10 @@ class FakeDB:
         self._gated = threading.local()
         self.in_flight = 0
         self.max_in_flight = 0
+        #: When set, statements run one at a time, as work contending for one
+        #: core does: a section run alongside others waits for theirs first.
+        self.one_at_a_time = False
+        self._serial = threading.Lock()
 
     def charge(self, sql: str) -> None:
         # The deferred read-accounting write runs off the critical path on its
@@ -118,7 +122,11 @@ class FakeDB:
             ):
                 self._gated.done = True
                 gate.wait()
-            time.sleep(self.delay)
+            if self.one_at_a_time:
+                with self._serial:
+                    time.sleep(self.delay)
+            else:
+                time.sleep(self.delay)
         finally:
             if counted:
                 with self._lock:
@@ -208,11 +216,13 @@ class _Cursor:
 def _forget_fan_out() -> None:
     """Drop what the warmup remembers about each agent's previous sections."""
     getattr(warmup, "_slowest_section_by_agent", {}).clear()
+    getattr(warmup, "_fanned_out_runs_by_agent", {}).clear()
 
 
 def _remember_slow_sections() -> None:
     """Make the next warmup of ``main`` fan out, as after a slow previous one."""
     warmup._slowest_section_by_agent[f"{TENANT}:main"] = 1.0
+    getattr(warmup, "_fanned_out_runs_by_agent", {}).pop(f"{TENANT}:main", None)
 
 
 @pytest.fixture
@@ -597,6 +607,41 @@ class TestFanOutOnlyWhenItPays:
             f"\nfanned out in {fanned_s * 1000:.0f}ms, "
             f"slowest section {max(timings.values()) * 1000:.0f}ms"
         )
+
+    def test_a_slow_warmup_then_fast_ones_returns_to_in_place(self, db: FakeDB) -> None:
+        """Fanning out is not a one-way door.
+
+        Fanned out, a section's time includes waiting on the sections beside
+        it, so a fanned-out warmup cannot say whether in place would now be
+        fast. Here the database turns fast after one slow warmup, but the
+        statements contend, as they do for one core: measured fanned out, the
+        slowest section stays over the threshold and the agent never comes
+        back. It must come back.
+        """
+        threads = _hook_thread_recorder(db)
+        caller = threading.current_thread().name
+        _build(fan_out=False)  # slow, in place: learned
+        _build()
+        assert threads[-1] != caller  # fanned out
+
+        db.delay = 0.005
+        db.one_at_a_time = True
+        for _ in range(20):
+            _build()
+        assert threads[-5:] == [caller] * 5, threads[-5:]
+
+    def test_a_fast_fanned_out_warmup_returns_at_once(self, db: FakeDB) -> None:
+        """A fanned-out section can only be slower than in place, so a fast
+        fanned-out warmup already shows in place is fast: the next one runs
+        there, without waiting for the periodic recheck."""
+        threads = _hook_thread_recorder(db)
+        caller = threading.current_thread().name
+        _build(fan_out=False)  # slow, in place: learned
+        db.delay = 0.001
+        _build()
+        assert threads[-1] != caller  # fanned out, and fast
+        _build()
+        assert threads[-1] == caller
 
     def test_the_fanned_out_hooks_still_see_the_warmup_kind(self, db: FakeDB) -> None:
         seen: list[str | None] = []
