@@ -117,8 +117,9 @@ def get_advertised_toolset() -> frozenset[str] | None:
 
 
 # ── Search hits promoted into a deferred run's toolset ─────────────────
-# A mutable set the runner publishes on a deferred run. `tool_search` adds its
-# top hits; the runner reads it before every model call and advertises their
+# A mutable set the runner publishes on a deferred run, and None on every
+# other run, so an inline sub-agent never inherits its parent's. `tool_search`
+# adds its top hits; the runner reads it before every model call and advertises their
 # real schemas from then on, so the model calls the tool directly instead of
 # through `tool_call`'s property-less `arguments` object. The set is shared,
 # not copied, by the child contexts tool handlers run in, which is the whole
@@ -126,8 +127,8 @@ def get_advertised_toolset() -> frozenset[str] | None:
 _promoted_var: ContextVar[set[str] | None] = ContextVar("_promoted_var", default=None)
 
 
-def set_promotion_sink(sink: set[str]) -> Token[set[str] | None]:
-    """Publish the set this run's promoted tool names collect in."""
+def set_promotion_sink(sink: set[str] | None) -> Token[set[str] | None]:
+    """Publish the set this run's promoted tool names collect in (None: none)."""
     return _promoted_var.set(sink)
 
 

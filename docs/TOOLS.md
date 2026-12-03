@@ -54,7 +54,7 @@ The three meta-tools:
 
 | Tool | What it does |
 |---|---|
-| `tool_search(query)` | Ranks the agent's reachable tools against a free-text query. Returns names and descriptions, and the top hit's `parameters` when it is not already advertised and its score leads the second hit's by a quarter, On a closer race the hits come back without a schema and the hint says to `tool_describe` the one that fits. Its top three hits that are not advertised yet join the run's toolset with their real schemas from the next model call on (listed as `promoted`), so the model calls them directly. |
+| `tool_search(query)` | Ranks the agent's reachable tools against a free-text query. Returns names and descriptions, and the top hit's `parameters` when it is not already advertised and its score leads the second hit's by a quarter. On a closer race the hits come back without a schema and the hint says to `tool_describe` the one that fits. Its top three hits that are not advertised yet join the run's toolset with their real schemas from the next model call on (listed as `promoted`), so the model calls them directly. |
 | `tool_describe(name)` | The full parameter schema for one tool. |
 | `tool_call(name, arguments)` | Runs a tool that is not in the advertised set. |
 
@@ -66,7 +66,9 @@ toolset; the runner checks the allow-set again before adding a schema, and
 stops adding once the run is wrapping up. `tool_call` stays as the fallback,
 `tool_describe` is unchanged, and a promoted tool the agent calls counts
 toward its recent tools like any other direct call. A run that never searches
-is shown exactly its core.
+is shown exactly its core. Only a deferred run promotes: a sub-agent that is
+not deferred promotes nothing of its own and does not see its deferred parent's
+promoted tools.
 
 **`tool_search` and `tool_describe` are reads.** They are in `READONLY_TOOLS`,
 so they make no effect reservation and work when the effect store is
