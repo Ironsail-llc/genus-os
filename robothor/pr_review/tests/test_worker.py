@@ -378,3 +378,77 @@ async def test_a_refused_start_reviews_nothing():
     assert reviews.prepared == []
     assert result["outcomes"][0]["status"] == "not_started"
     assert "bad transition" in result["outcomes"][0]["error"]
+
+
+# ── a review that fails is said out loud ──────────────────────────────
+# 2026-12-03: every review failed for twelve hours ("No space left on
+# device") while the tool call logged outcome=ok and nothing else.
+
+
+async def test_each_failed_review_is_logged_as_a_warning(caplog):
+    queue = FakeQueue([review_task(f"t{n}", n) for n in range(1, 4)])
+    reviews = Reviews()
+    reviews.prepare_result[1] = {"error": "checkout failed: No space left on device"}
+    reviews.finalize_result[2] = {"status": "failed", "error": "review job failed: x", "digest": ""}
+    with caplog.at_level("WARNING", logger="robothor.pr_review.worker"):
+        result = await _work(queue, reviews)
+    lines = [r.getMessage() for r in caplog.records]
+    assert any(f"{REPO}#1" in m and "No space left on device" in m for m in lines)
+    assert any(f"{REPO}#2" in m and "review job failed: x" in m for m in lines)
+    assert not any(f"{REPO}#3" in m for m in lines)  # posted: nothing to warn about
+    assert result["failed"] == 2
+
+
+async def test_a_run_where_every_review_failed_raises_one_alert():
+    queue = FakeQueue([review_task("t1", 1), review_task("t2", 2)])
+    reviews = Reviews()
+    reviews.prepare_result[1] = {"error": "checkout failed: No space left on device"}
+    reviews.prepare_result[2] = {"error": "checkout failed: No space left on device"}
+    raised: list[tuple[str, str]] = []
+
+    async def alert(title: str, body: str) -> None:
+        raised.append((title, body))
+
+    await _work(queue, reviews, alert=alert)
+    assert len(raised) == 1
+    title, body = raised[0]
+    assert "2" in title
+    assert "No space left on device" in body and f"{REPO}#1" in body and f"{REPO}#2" in body
+
+
+async def test_a_run_that_posted_a_review_raises_no_alert():
+    queue = FakeQueue([review_task("t1", 1), review_task("t2", 2)])
+    reviews = Reviews()
+    reviews.prepare_result[1] = {"error": "checkout failed: boom"}
+    raised: list[tuple[str, str]] = []
+
+    async def alert(title: str, body: str) -> None:
+        raised.append((title, body))
+
+    await _work(queue, reviews, alert=alert)
+    assert raised == []
+
+
+async def test_skipped_and_idle_runs_raise_no_alert():
+    reviews = Reviews()
+    reviews.prepare_result[1] = {"skip": True, "reason": "pull request is closed"}
+    raised: list[tuple[str, str]] = []
+
+    async def alert(title: str, body: str) -> None:
+        raised.append((title, body))
+
+    await _work(FakeQueue([review_task("t1", 1)]), reviews, alert=alert)
+    await _work(FakeQueue([]), Reviews(), alert=alert)
+    assert raised == []
+
+
+async def test_an_alert_that_fails_never_fails_the_run():
+    queue = FakeQueue([review_task("t1", 1)])
+    reviews = Reviews()
+    reviews.prepare_result[1] = {"error": "checkout failed: boom"}
+
+    async def alert(title: str, body: str) -> None:
+        raise RuntimeError("telegram down")
+
+    result = await _work(queue, reviews, alert=alert)
+    assert result["processed"] == 1 and result["failed"] == 1
