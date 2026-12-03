@@ -52,8 +52,12 @@ def _chat_response(content: str = "hi") -> httpx.Response:
     )
 
 
+#: A vector as wide as the ``vector(1024)`` columns; the client rejects any other width.
+_VECTOR = [0.1] * 1024
+
+
 def _embed_response(vector: list[float] | None = None) -> httpx.Response:
-    return httpx.Response(200, json={"embeddings": [vector or [0.1, 0.2, 0.3]]})
+    return httpx.Response(200, json={"embeddings": [vector or _VECTOR]})
 
 
 class TestChatRetry:
@@ -130,7 +134,7 @@ class TestEmbedRetry:
 
         result = await get_embedding_async("some text")
 
-        assert result == [0.1, 0.2, 0.3]
+        assert result == _VECTOR
         assert calls["n"] == 3
         assert len(sleeps) == 2
         # Total sleep time must stay comfortably within the ~2 minute budget.
@@ -210,7 +214,7 @@ class TestEmbedRetry:
 
         result = await get_embedding_async("some text")
 
-        assert result == [0.1, 0.2, 0.3]
+        assert result == _VECTOR
         assert calls["n"] == 2
 
     async def test_chat_retries_remote_protocol_error(self, monkeypatch):
@@ -262,7 +266,7 @@ class TestEmbedRetry:
 
         result = await get_embedding_async("some text")
 
-        assert result == [0.1, 0.2, 0.3]
+        assert result == _VECTOR
         assert len(sleeps) == 2
         for s in sleeps:
             # Backoff fallback: finite, positive, within the per-sleep cap
@@ -362,3 +366,37 @@ class TestNumCtxClamp:
         monkeypatch.setenv("ROBOTHOR_OLLAMA_NUM_CTX", "0")
         payload = await self._chat_payload()
         assert "num_ctx" not in payload["options"]
+
+
+class TestQueryInstruction:
+    """The Qwen3-Embedding family expects ``Instruct: <task>\\nQuery:<text>`` on
+    QUERIES only; documents are embedded bare, so stored vectors stay valid."""
+
+    async def _sent_inputs(self, call) -> list[str]:
+        sent: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            import json
+
+            sent.append(json.loads(request.content)["input"])
+            return _embed_response()
+
+        _install_transport(handler)
+        await call()
+        return sent
+
+    async def test_query_embedding_carries_the_instruction(self, monkeypatch):
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_MODEL", "qwen3-embedding:0.6b")
+        (sent,) = await self._sent_inputs(lambda: ollama.get_query_embedding_async("tea?"))
+        assert sent.startswith("Instruct: ")
+        assert sent.endswith("\nQuery:tea?")
+
+    async def test_document_embedding_is_unchanged(self, monkeypatch):
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_MODEL", "qwen3-embedding:0.6b")
+        (sent,) = await self._sent_inputs(lambda: get_embedding_async("Alice prefers tea"))
+        assert sent == "Alice prefers tea"
+
+    async def test_model_without_a_query_format_gets_the_bare_query(self, monkeypatch):
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_MODEL", "some-other-embedder:latest")
+        (sent,) = await self._sent_inputs(lambda: ollama.get_query_embedding_async("tea?"))
+        assert sent == "tea?"
