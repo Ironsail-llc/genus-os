@@ -1,3 +1,9 @@
+## [1.148.0](https://github.com/Ironsail-llc/genus-os/compare/v1.147.0...v1.148.0) (2026-12-03)
+
+### Features
+
+* **engine:** crm affiliations, org-wide pr review and fixes (GEN-1116) ([#980](https://github.com/Ironsail-llc/genus-os/issues/980)) ([15cd864](https://github.com/Ironsail-llc/genus-os/commit/15cd86450aa94807a36d76922608659dd8466f7a)), closes [#674](https://github.com/Ironsail-llc/genus-os/issues/674) [#697](https://github.com/Ironsail-llc/genus-os/issues/697) [#724](https://github.com/Ironsail-llc/genus-os/issues/724) [#725](https://github.com/Ironsail-llc/genus-os/issues/725) [#780](https://github.com/Ironsail-llc/genus-os/issues/780) [#858](https://github.com/Ironsail-llc/genus-os/issues/858) [#864](https://github.com/Ironsail-llc/genus-os/issues/864) [#865](https://github.com/Ironsail-llc/genus-os/issues/865) [#878](https://github.com/Ironsail-llc/genus-os/issues/878) [#884](https://github.com/Ironsail-llc/genus-os/issues/884) [#890](https://github.com/Ironsail-llc/genus-os/issues/890) [#908](https://github.com/Ironsail-llc/genus-os/issues/908) [#909](https://github.com/Ironsail-llc/genus-os/issues/909) [#954](https://github.com/Ironsail-llc/genus-os/issues/954) [#955](https://github.com/Ironsail-llc/genus-os/issues/955) [#964](https://github.com/Ironsail-llc/genus-os/issues/964) [#968](https://github.com/Ironsail-llc/genus-os/issues/968) [#969](https://github.com/Ironsail-llc/genus-os/issues/969) [#970](https://github.com/Ironsail-llc/genus-os/issues/970)
+
 ## [1.147.0](https://github.com/Ironsail-llc/genus-os/compare/v1.146.0...v1.147.0) (2026-12-02)
 
 ### Features
