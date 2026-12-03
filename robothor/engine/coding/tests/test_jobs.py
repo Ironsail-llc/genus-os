@@ -728,3 +728,74 @@ async def test_a_refusal_names_the_setting_that_set_the_root(
         check_repo_path(str(git_repo))
     assert "ROBOTHOR_CODING_REPO_ROOTS" in str(err.value)
     assert "ROBOTHOR_CODING_WORKSPACE" in str(err.value)
+
+
+# ── a job that cannot commit leaves nothing behind when it fails ──────
+
+_NO_VERIFY = Acceptance(verify_command=None, require_commit=False)
+
+
+def _broken() -> ClaudeResult:
+    return _result(is_error=True, subtype="error", result_text="it broke", exit_code=1)
+
+
+@pytest.mark.parametrize("mode", ["review", "readonly"])
+async def test_a_failed_job_that_cannot_commit_removes_its_worktree(git_repo, coding_env, mode):
+    """A review reads; it has nothing to salvage. Ninety-seven kept worktrees
+    of failed reviews once filled a workspace volume and stopped every review."""
+    mgr = _manager(FakeRunner(result=_broken))
+    job = await _start(mgr, git_repo, mode=mode, acceptance=_NO_VERIFY, max_rounds=2)
+    tree = Path(job.worktree_path)
+    assert tree.is_dir()
+    job = await mgr.wait(job.id, TENANT, timeout_s=20)
+    assert job.status == JobStatus.FAILED
+    assert not tree.exists()
+
+
+async def test_a_failed_code_job_keeps_its_worktree_for_the_operator(git_repo, coding_env):
+    mgr = _manager(FakeRunner(_nothing, _nothing))
+    job = await mgr.wait((await _start(mgr, git_repo, max_rounds=2)).id, TENANT, timeout_s=20)
+    assert job.status == JobStatus.FAILED
+    assert Path(job.worktree_path).is_dir()
+
+
+# ── a provider's usage limit is not something another round fixes ─────
+
+_CODEX_LIMIT = (
+    "You’ve hit your usage limit. Visit https://example.com/settings/usage to purchase "
+    "more credits or try again at Dec 9th, 2026 4:46 AM."
+)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        _CODEX_LIMIT,
+        "Claude usage limit reached. Your limit will reset at 5pm.",
+        "Credit balance is too low",
+        "You exceeded your current quota, please check your plan and billing details.",
+    ],
+)
+async def test_a_provider_usage_limit_ends_the_job_at_once_and_is_named(
+    git_repo, coding_env, message
+):
+    limited = lambda: _result(  # noqa: E731
+        is_error=True, subtype="error", result_text=message, total_cost_usd=0.0, exit_code=1
+    )
+    runner = FakeRunner(result=limited)
+    mgr = _manager(runner)
+    job = await _start(mgr, git_repo, mode="review", acceptance=_NO_VERIFY, max_rounds=2)
+    job = await mgr.wait(job.id, TENANT, timeout_s=20)
+    assert job.status == JobStatus.FAILED
+    assert len(runner.calls) == 1
+    assert job.error.startswith("provider usage limit: ")
+    assert message[:60] in job.error
+
+
+async def test_an_ordinary_error_still_gets_its_second_round(git_repo, coding_env):
+    runner = FakeRunner(result=_broken)
+    mgr = _manager(runner)
+    job = await _start(mgr, git_repo, mode="review", acceptance=_NO_VERIFY, max_rounds=2)
+    job = await mgr.wait(job.id, TENANT, timeout_s=20)
+    assert len(runner.calls) == 2
+    assert "acceptance not met" in job.error

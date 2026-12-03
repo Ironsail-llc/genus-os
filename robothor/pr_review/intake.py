@@ -9,7 +9,10 @@ anywhere in here; every decision is a rule.
    (``watch_repos``), plus every pull request requesting the bot login's
    review, in any repository the token can read: someone asking for the
    review is the invitation, and the configured list only names what is
-   watched proactively. A requested pull request the token cannot read is
+   watched proactively. With ``watch_repos`` off, a pull request someone asked
+   for once (a review request, a Chat link, the operator) is still followed:
+   its later pushes are re-reviewed without asking again, and one nobody
+   asked about is never reviewed. A requested pull request the token cannot read is
    logged and listed under ``unreadable`` in the summary, never dropped
    silently. A
    pull request whose head differs from the head we last reviewed (and from the
@@ -96,7 +99,7 @@ from robothor.pr_review.classify import (
 from robothor.pr_review.context import pending_replies
 from robothor.pr_review.depth import Depth, DepthPolicy
 from robothor.pr_review.posting import decide_review
-from robothor.pr_review.store import ACTIVE_STATUSES, PrReviewRow
+from robothor.pr_review.store import ACTIVE_STATUSES, ASKED_SOURCES, PrReviewRow
 from robothor.pr_review.tasks import ReviewTaskSpec
 
 if TYPE_CHECKING:
@@ -662,6 +665,8 @@ class Intake:
                     continue
                 requested_keys.add((canonical.lower(), number))
                 candidates[(canonical.lower(), number)] = (canonical, "review_request", found)
+        if not self.cfg.watch_repos:
+            await self._add_followed(candidates)
 
         for key, (repo, source, pr) in candidates.items():
             number = key[1]
@@ -693,6 +698,8 @@ class Intake:
                 if row.error == OPERATOR_SKIP_NOTE:
                     continue  # the operator stopped reviews of this pull request
                 row.status = "pending"
+            if asked and row.source not in ASKED_SOURCES:
+                row.source = "review_request"  # found by the watch, now asked for
             row.head_sha = head
             row.title = str(pr.get("title") or row.title)
             row.author = str((pr.get("user") or {}).get("login") or row.author)
@@ -749,6 +756,52 @@ class Intake:
         is reviewed by its creation time)."""
         if self._predates(pr, since) and await self.store.get(self.tenant_id, repo, number) is None:
             await self._baseline(repo, number, pr, queued=False)
+
+    async def _add_followed(
+        self, candidates: dict[tuple[str, int], tuple[str, str, dict[str, Any] | None]]
+    ) -> None:
+        """With watching off, keep up with the pull requests someone asked for.
+
+        GitHub drops a review request once the review is posted, and a Chat
+        link is read once, so neither brings the next push back. Each asked
+        row's repository is listed once; a pull request no longer open is
+        simply not in the list.
+        """
+        assert self.github is not None
+        by_repo: dict[str, list[PrReviewRow]] = {}
+        for row in await self.store.list_followed(self.tenant_id):
+            by_repo.setdefault(row.repo, []).append(row)
+        for repo, rows in by_repo.items():
+            try:
+                listed = await self.github.list_open_prs(repo)
+            except Exception as exc:  # noqa: BLE001 - one repo must not stop the others
+                self._error(f"github list {repo}", exc)
+                continue
+            open_prs = {int(pr["number"]): pr for pr in listed if pr.get("number")}
+            for row in rows:
+                found = open_prs.get(row.number)
+                if found is not None:
+                    candidates.setdefault((repo.lower(), row.number), (repo, row.source, found))
+                elif not row.pending_trigger and row.status not in ACTIVE_STATUSES:
+                    await self._retire_if_closed(row)
+
+    async def _retire_if_closed(self, row: PrReviewRow) -> None:
+        """Close a followed row whose pull request is merged or closed, so its
+        repository stops being listed on every run. The listing is capped, so
+        a pull request it left out is looked up before it is believed gone. A
+        row with a trigger or a review in flight is left to the dispatch,
+        which says so in its Chat thread."""
+        assert self.github is not None
+        try:
+            pr = await self.github.get_pr(row.repo, row.number)
+        except Exception as exc:  # noqa: BLE001 - the next run looks again
+            self._error(f"github get {row.key}", exc)
+            return
+        if pr is not None and str(pr.get("state") or "open") == "open":
+            return
+        row.status = "closed"
+        await self.store.save(row)
+        self.summary["closed"] += 1
 
     async def _poll_replies(self) -> None:
         """Re-review a pull request whose author answered one of our findings
