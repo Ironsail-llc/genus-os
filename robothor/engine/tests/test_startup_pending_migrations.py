@@ -71,6 +71,21 @@ def _no_pending_list_leaks(monkeypatch):
     monkeypatch.setattr(daemon, "_ledger_missing_at_startup", False, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def cooldown_dir(tmp_path, monkeypatch):
+    """Every test keeps its cooldown stamps in its own directory: a stamp left
+    in the real state dir would suppress a later run's page, or a real one."""
+    from robothor.settings import reset_settings
+
+    state = tmp_path / "alert-cooldown"
+    monkeypatch.setenv("ROBOTHOR_ALERT_STATE_DIR", str(state))
+    monkeypatch.setenv("ROBOTHOR_ALERT_FALLBACK_STATE_DIR", str(tmp_path / "fallback"))
+    monkeypatch.setenv("ROBOTHOR_ALERT_COOLDOWN_SECONDS", "3600")
+    reset_settings()
+    yield state
+    reset_settings()
+
+
 @pytest.fixture
 def least_privilege_ledger(monkeypatch):
     """A database one migration behind, reachable only by SELECT."""
@@ -233,3 +248,99 @@ def test_a_probe_failure_still_does_not_page(monkeypatch, mock_alert) -> None:
     asyncio.run(daemon._alert_pending_migrations())
 
     mock_alert.assert_not_called()
+
+
+# ── the cooldown survives a restart ─────────────────────────────────────────
+
+
+def _start(pending: list[str] | None = None) -> None:
+    """One engine start's alert step, as a fresh process would run it."""
+    asyncio.run(daemon._alert_pending_migrations(pending))
+
+
+def _age_stamps(state_dir, seconds: float) -> None:
+    import os
+    import time
+
+    then = time.time() - seconds
+    for stamp in state_dir.iterdir():
+        os.utime(stamp, (then, then))
+
+
+def test_a_restart_inside_the_cooldown_does_not_page_again(mock_alert, caplog) -> None:
+    _start(["120_agent_writes"])
+    with caplog.at_level(logging.INFO, logger=daemon.logger.name):
+        _start(["120_agent_writes"])
+
+    assert mock_alert.await_count == 1
+    assert any(
+        "db-migrations-pending" in r.getMessage() and r.levelno == logging.INFO
+        for r in caplog.records
+    )
+
+
+def test_a_crash_loop_on_a_behind_database_pages_once(least_privilege_ledger, mock_alert):
+    for _ in range(3):
+        daemon._log_pending_migrations()
+        _start()
+    assert mock_alert.await_count == 1
+
+
+def test_a_restart_after_the_cooldown_pages_again(mock_alert, cooldown_dir) -> None:
+    _start(["120_agent_writes"])
+    _age_stamps(cooldown_dir, 3601)
+    _start(["120_agent_writes"])
+    assert mock_alert.await_count == 2
+
+
+def test_a_different_pending_set_pages_inside_the_cooldown(mock_alert) -> None:
+    _start(["120_agent_writes"])
+    _start(["120_agent_writes", "121_more"])
+    assert mock_alert.await_count == 2
+
+
+@pytest.mark.parametrize("outcome", [False, RuntimeError("telegram down")])
+def test_an_undelivered_page_is_not_stamped(monkeypatch, outcome) -> None:
+    first = (
+        AsyncMock(side_effect=outcome)
+        if isinstance(outcome, Exception)
+        else AsyncMock(return_value=outcome)
+    )
+    monkeypatch.setattr("robothor.engine.alerts.alert", first)
+    _start(["120_agent_writes"])
+
+    second = AsyncMock(return_value=True)
+    monkeypatch.setattr("robothor.engine.alerts.alert", second)
+    _start(["120_agent_writes"])
+    second.assert_awaited_once()
+
+
+def test_an_unusable_state_dir_fails_open(monkeypatch, tmp_path, mock_alert) -> None:
+    """A duplicate page is better than silence: a cooldown that cannot be read
+    or written never suppresses, and never raises into startup."""
+    from robothor.settings import reset_settings
+
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("")
+    monkeypatch.setenv("ROBOTHOR_ALERT_STATE_DIR", str(blocker / "cooldown"))
+    monkeypatch.setenv("ROBOTHOR_ALERT_FALLBACK_STATE_DIR", str(blocker / "fallback"))
+    reset_settings()
+
+    _start(["120_agent_writes"])
+    _start(["120_agent_writes"])
+    assert mock_alert.await_count == 2
+
+
+def test_the_ledger_missing_page_is_held_across_restarts_too(
+    uninitialised_ledger, mock_alert, cooldown_dir
+) -> None:
+    for _ in range(2):
+        daemon._log_pending_migrations()
+        _start()
+    assert mock_alert.await_count == 1
+    assert mock_alert.call_args.kwargs["alert_id"] == "db-migration-ledger-missing"
+
+    _age_stamps(cooldown_dir, 3601)
+    daemon._log_pending_migrations()
+    _start()
+    assert mock_alert.await_count == 2
