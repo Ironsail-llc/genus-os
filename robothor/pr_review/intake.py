@@ -782,6 +782,26 @@ class Intake:
                 found = open_prs.get(row.number)
                 if found is not None:
                     candidates.setdefault((repo.lower(), row.number), (repo, row.source, found))
+                elif not row.pending_trigger and row.status not in ACTIVE_STATUSES:
+                    await self._retire_if_closed(row)
+
+    async def _retire_if_closed(self, row: PrReviewRow) -> None:
+        """Close a followed row whose pull request is merged or closed, so its
+        repository stops being listed on every run. The listing is capped, so
+        a pull request it left out is looked up before it is believed gone. A
+        row with a trigger or a review in flight is left to the dispatch,
+        which says so in its Chat thread."""
+        assert self.github is not None
+        try:
+            pr = await self.github.get_pr(row.repo, row.number)
+        except Exception as exc:  # noqa: BLE001 - the next run looks again
+            self._error(f"github get {row.key}", exc)
+            return
+        if pr is not None and str(pr.get("state") or "open") == "open":
+            return
+        row.status = "closed"
+        await self.store.save(row)
+        self.summary["closed"] += 1
 
     async def _poll_replies(self) -> None:
         """Re-review a pull request whose author answered one of our findings

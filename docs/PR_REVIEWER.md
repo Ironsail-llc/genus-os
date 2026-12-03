@@ -44,7 +44,7 @@ result, never dropped silently.
 pull request nobody asked about is never reviewed, however long it stays open.
 One that was asked for (any of the three ways above) is followed from then on:
 each new push is re-reviewed without asking again, until it is merged or
-closed, or the operator stops it with `pr_review_intake(pr=..., action="skip")`.
+closed (its row is then retired, and its repository is no longer listed), or the operator stops it with `pr_review_intake(pr=..., action="skip")`.
 GitHub drops a review request once the review is posted, which is why the
 request alone cannot bring the next push back. Choose `true` only when every
 pull request in the listed repositories should be reviewed the moment it is
