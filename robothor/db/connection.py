@@ -399,7 +399,11 @@ connection already checked out.
     ``accounts.accounts_for_email`` (``genus tenant move-account``), which by
     definition reads one tenant and writes another. One is the operator-only
     workload move, ``tenancy.move_workload.move_workload`` (``genus tenant
-    move-workload``), for the same reason. From
+    move-workload``), for the same reason. One is the tool-outage detector,
+    ``detectors.check_tool_outage``: ``agent_tool_events`` has no tenant
+    column, and it reads ``agent_runs`` only to drop benchmark-sandbox runs,
+    so a production-bound read would miss exactly the rows it must exclude.
+    From
     2026-09-13 every graded task run executes as the ``benchmark-sandbox``
     tenant, so a query bound to the owning tenant cannot see the fleet's own
     benchmark traffic at all — ``/costs`` reported ``benchmark_cost_usd =
