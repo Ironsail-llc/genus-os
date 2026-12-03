@@ -47,12 +47,15 @@ class TestGithubToolSchemas:
     def test_github_tools_in_set(self):
         from robothor.engine.tools import GITHUB_API_TOOLS
 
-        # Five metrics tools plus the three pull-request read tools (diff,
-        # files, compare). The review-posting tools are a separate, opt-in set.
-        assert len(GITHUB_API_TOOLS) == 8
+        # Five metrics tools, three pull-request read tools (diff, files,
+        # compare), plus code search and file read. The review-posting tools
+        # are a separate, opt-in set.
+        assert len(GITHUB_API_TOOLS) == 10
         assert "github_list_prs" in GITHUB_API_TOOLS
         assert "github_review_stats" in GITHUB_API_TOOLS
         assert "github_pr_diff" in GITHUB_API_TOOLS
+        assert "github_search_code" in GITHUB_API_TOOLS
+        assert "github_read_file" in GITHUB_API_TOOLS
         assert "github_create_review" not in GITHUB_API_TOOLS
 
 
