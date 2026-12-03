@@ -572,6 +572,41 @@ def test_an_owner_patch_file_that_cannot_be_read_does_not_abort_a_patcher_instal
     assert any("omega-owner" in w for w in report.warnings)
 
 
+def _re_appender() -> dict:
+    """One plugin, two patch files on the agent: the first appends a new tool,
+    the second one the owner already ships."""
+    spec = _patcher("alpha-patcher", ["card_lookup"])
+    spec["manifest"] += f"  - agent: {AGENT}\n    file: patches/second.patch.yaml\n"
+    spec["files"]["alpha_patcher/patches/second.patch.yaml"] = (
+        "install:\n  append:\n    tools_allowed:\n      - list_tasks\n"
+    )
+    return spec
+
+
+
+def test_sync_check_reports_a_list_a_patch_sets_outright_in_another_order(fleet, capsys) -> None:
+    """A patch that sets a whole list decides its order (a fallback list is
+    tried first to last), so the check compares that list's order exactly."""
+    spec = _patcher("alpha-patcher", [])
+    spec["files"]["alpha_patcher/patches/agent.patch.yaml"] = (
+        "install:\n  set:\n    model:\n      fallbacks:\n        - model-b\n        - model-a\n"
+    )
+    _owner_installed(fleet, "omega-owner")
+    fleet.put(spec)
+    assert fleet.sync_all() == 0, capsys.readouterr().err
+    path = fleet.ws / AGENT_YAML
+    data = yaml.safe_load(path.read_text())
+    assert data["model"]["fallbacks"] == ["model-b", "model-a"]
+    data["model"]["fallbacks"] = ["model-a", "model-b"]
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+    capsys.readouterr()
+    assert fleet.check() == 1, capsys.readouterr().out
+    assert fleet.sync_all() == 0, capsys.readouterr().err
+    assert yaml.safe_load(path.read_text())["model"]["fallbacks"] == ["model-b", "model-a"]
+    capsys.readouterr()
+    assert fleet.check() == 0, capsys.readouterr().out
+
+
 def test_sync_check_on_a_fresh_workspace_writes_nothing(fleet, capsys) -> None:
     fleet.put(_owner("omega-owner"))
     fleet.put(_patcher("alpha-patcher", ["card_lookup"]))
@@ -580,3 +615,35 @@ def test_sync_check_on_a_fresh_workspace_writes_nothing(fleet, capsys) -> None:
     assert sorted(p.relative_to(fleet.ws) for p in fleet.ws.rglob("*")) == before
     assert not (fleet.ws / ".robothor").exists()
 
+
+def _operator_edits_the_agent(fleet: Fleet) -> None:
+    path = fleet.ws / AGENT_YAML
+    data = yaml.safe_load(path.read_text())
+    data["description"] = "Edited by the operator"
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+
+
+@pytest.mark.parametrize(
+    "owner_state",
+    [
+        pytest.param(lambda fleet: fleet.disable("omega-owner"), id="owner-disabled"),
+        pytest.param(_operator_edits_the_agent, id="agent-edited"),
+    ],
+)
+def test_sync_check_reports_a_reorder_when_the_owner_will_not_re_render(
+    fleet, capsys, owner_state
+) -> None:
+    """Nothing re-renders a disabled owner's agent, or one the operator edited,
+    so the order apply's own steps leave is what a sync writes: the check
+    compares that order exactly."""
+    _owner_installed(fleet, "omega-owner")
+    fleet.put(_re_appender())
+    assert fleet.sync_all() == 0, capsys.readouterr().err
+    assert fleet.tools() == [*BASE, "card_lookup"]
+    owner_state(fleet)
+    capsys.readouterr()
+    assert fleet.check() == 1, capsys.readouterr().out
+    assert fleet.sync_all() == 0, capsys.readouterr().err
+    assert fleet.tools() == ["create_note", "card_lookup", "list_tasks"]
+    capsys.readouterr()
+    assert fleet.check() == 0, capsys.readouterr().out
