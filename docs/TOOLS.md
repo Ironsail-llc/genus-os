@@ -322,6 +322,36 @@ An uncertain write is settled by:
 - **Time**, for a tool nothing can read back: 24 hours after the call the sweep
   releases it as expired (an audit entry, not a finding).
 
+`git_push` checks its own outcome instead of trusting the exit code. It reads
+`HEAD` once, pushes that commit to `origin`'s `refs/heads/<branch>` (so a commit
+made in the checkout meanwhile is neither sent nor checked by mistake), then
+reads the branch back from every push URL of `origin` (`git remote get-url
+--push --all origin`, which can be a fork rather than the fetch URL):
+
+| What the check finds | Result |
+|---|---|
+| The branch is at the pushed commit everywhere | `pushed: true, verified: true`, with the pushed `sha`; with `set_upstream` (the default) tracking is set to `origin/<branch>` and `upstream_set` says whether that worked |
+| The branch is absent | `pushed: false, verified: false`, "the push did not land" |
+| The branch is at another commit | `pushed: false, verified: false`, with `local_head` and `remote_head`: the push did not land, or the branch moved since |
+| A readback fails or times out | `pushed: false, verified: false, outcome_unknown: true`: the write is held uncertain, like any write whose outcome is unknown |
+
+A detached `HEAD` is refused before anything is sent. The readbacks share one
+20s budget, and their errors never carry a URL's credentials. An uncertain
+`git_push` is held like any other: until it is settled, later `git_push` calls
+from the same principal and other writes in the same request are refused.
+Outside a goal, settle it with `genus effects resolve` once you have checked
+the remote, or let the 24-hour expiry release it. A push made under a goal is
+settled by the goal's reconciliation control instead
+([Runtime recovery](features/runtime-recovery.md)); neither the command nor
+the expiry touches it.
+
+A `git_push` result is never replayed: every call in a request pushes and
+checks again, because each one pushes whatever `HEAD` is at that moment. The
+push gets what the tool's deadline leaves after its other steps (at most 70s;
+110s in all under the default 120s deadline), so a slow push returns an error
+instead of being cancelled mid-flight. A deadline too short to push and verify
+refuses before sending anything and names `tool_timeout_seconds`.
+
 ## The catalogue
 
 ### Cases: `list_tasks` with `overdue` and `unowned`

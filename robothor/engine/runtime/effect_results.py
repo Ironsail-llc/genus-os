@@ -43,9 +43,10 @@ def record(
         return bool(cur.rowcount == 1)
 
 
-def cacheable(result: Any) -> bool:
+def cacheable(result: Any, tool_name: str | None = None) -> bool:
     return (
-        isinstance(result, dict)
+        tool_name not in effects.NEVER_REPLAYED_TOOLS
+        and isinstance(result, dict)
         and not result.get("error")
         and result.get("success") is not False
         and result.get("ok") is not False
