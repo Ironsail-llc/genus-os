@@ -163,7 +163,8 @@ async def test_rereview_from_someone_else_is_ignored(env):
     env["chat"].post(f"review {URL}")
     await _run(env)
     await _finish(env)
-    env["github"].add(make_pr(7, SHA2))
+    # No new push: a push to a pull request someone asked for is re-reviewed on
+    # its own, and this is about what the message does.
     env["chat"].post("ptal", reply=True, sender="users/bob", time="2026-10-05T10:05:00.000000Z")
     summary = await _run(env)
     assert summary["tasks_created"] == 0
@@ -175,7 +176,8 @@ async def test_an_ambiguous_reply_is_asked_in_its_thread_and_files_no_task(env):
     env["chat"].post(f"review {URL}")
     await _run(env)
     await _finish(env)
-    env["github"].add(make_pr(7, SHA2))
+    # No new push: a push to a pull request someone asked for is re-reviewed on
+    # its own, and this is about what the message does.
     env["chat"].post("not fixed yet", reply=True, time="2026-10-05T10:05:00.000000Z")
     summary = await _run(env)
     assert summary["tasks_created"] == 0 and len(env["tasks"].created) == 1
@@ -192,7 +194,8 @@ async def test_an_ambiguous_repost_is_asked_in_its_new_thread(env):
     env["chat"].post(f"review {URL}")
     await _run(env)
     await _finish(env)
-    env["github"].add(make_pr(7, SHA2))
+    # No new push: a push to a pull request someone asked for is re-reviewed on
+    # its own, and this is about what the message does.
     env["chat"].post(
         f"will push later {URL}", thread="spaces/AAAA/threads/t9", time="2026-10-05T10:05:00Z"
     )
@@ -209,7 +212,8 @@ async def test_acknowledgement_reply_triggers_nothing(env):
     env["chat"].post(f"review {URL}")
     await _run(env)
     await _finish(env)
-    env["github"].add(make_pr(7, SHA2))
+    # No new push: a push to a pull request someone asked for is re-reviewed on
+    # its own, and this is about what the message does.
     env["chat"].post("thanks!", reply=True, time="2026-10-05T10:05:00.000000Z")
     summary = await _run(env)
     assert summary["tasks_created"] == 0
@@ -721,7 +725,10 @@ async def test_a_reply_naming_one_pr_of_a_multi_pr_thread_rereviews_only_that_on
     await _thread_of_two(env)
     env["chat"].post("8 is ready for re-review", reply=True, time="2026-10-05T10:05:00.000000Z")
     await _run(env)
-    assert [t["spec"].row.number for t in env["tasks"].created[2:]] == [8]
+    # Both were pushed to, so both are reviewed again; the reply is why #8 is
+    # a requested re-review and #7 only a new head.
+    triggers = {t["spec"].row.number: t["spec"].trigger for t in env["tasks"].created[2:]}
+    assert triggers == {7: "new_head", 8: "rereview"}
 
 
 async def _thread_of_five(env):
@@ -774,7 +781,8 @@ async def test_review_status_lines_in_the_thread_trigger_nothing(env, text):
     env["chat"].post(f"review {URL}")
     await _run(env)
     await _finish(env)
-    env["github"].add(make_pr(7, SHA2))
+    # No new push: a push to a pull request someone asked for is re-reviewed on
+    # its own, and this is about what the message does.
     env["chat"].post(text, reply=True, time="2026-10-05T10:05:00.000000Z")
     summary = await _run(env)
     assert summary["tasks_created"] == 0 and summary["triggers"] == 0

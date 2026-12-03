@@ -9,7 +9,10 @@ anywhere in here; every decision is a rule.
    (``watch_repos``), plus every pull request requesting the bot login's
    review, in any repository the token can read: someone asking for the
    review is the invitation, and the configured list only names what is
-   watched proactively. A requested pull request the token cannot read is
+   watched proactively. With ``watch_repos`` off, a pull request someone asked
+   for once (a review request, a Chat link, the operator) is still followed:
+   its later pushes are re-reviewed without asking again, and one nobody
+   asked about is never reviewed. A requested pull request the token cannot read is
    logged and listed under ``unreadable`` in the summary, never dropped
    silently. A
    pull request whose head differs from the head we last reviewed (and from the
@@ -66,7 +69,7 @@ from robothor.pr_review.classify import (
 from robothor.pr_review.context import pending_replies
 from robothor.pr_review.depth import Depth, DepthPolicy
 from robothor.pr_review.posting import decide_review
-from robothor.pr_review.store import ACTIVE_STATUSES, PrReviewRow
+from robothor.pr_review.store import ACTIVE_STATUSES, ASKED_SOURCES, PrReviewRow
 from robothor.pr_review.tasks import ReviewTaskSpec
 
 if TYPE_CHECKING:
@@ -431,6 +434,7 @@ class Intake:
     async def _poll_github(self) -> None:
         assert self.github is not None
         candidates: dict[tuple[str, int], tuple[str, str, dict[str, Any] | None]] = {}
+        asked: set[tuple[str, int]] = set()
         if self.cfg.watch_repos:
             for repo in self.cfg.repos:
                 try:
@@ -451,6 +455,7 @@ class Intake:
             # Asking the bot for its review is the invitation, in any
             # repository: the configured list is only what is watched.
             for repo, number in requested:
+                asked.add((repo.lower(), number))
                 if (repo.lower(), number) in candidates:
                     continue
                 try:
@@ -461,9 +466,12 @@ class Intake:
                 if found is None:
                     self._unreadable(repo, number)
                     continue
+                asked.add((canonical.lower(), number))
                 candidates[(canonical.lower(), number)] = (canonical, "review_request", found)
+        if not self.cfg.watch_repos:
+            await self._add_followed(candidates)
 
-        for (_key, number), (repo, source, pr) in candidates.items():
+        for (key, number), (repo, source, pr) in candidates.items():
             if not pr or pr.get("draft") or str(pr.get("state") or "open") != "open":
                 continue
             head = str((pr.get("head") or {}).get("sha") or "")
@@ -477,6 +485,8 @@ class Intake:
                 if row.error == OPERATOR_SKIP_NOTE:
                     continue  # the operator stopped reviews of this pull request
                 row.status = "pending"
+            if (key, number) in asked and row.source not in ASKED_SOURCES:
+                row.source = "review_request"  # found by the watch, now asked for
             row.head_sha = head
             row.title = str(pr.get("title") or row.title)
             row.author = str((pr.get("user") or {}).get("login") or row.author)
@@ -486,6 +496,32 @@ class Intake:
                 if _raise_trigger(row, trigger, self.now):
                     self.summary["triggers"] += 1
             await self.store.save(row)
+
+    async def _add_followed(
+        self, candidates: dict[tuple[str, int], tuple[str, str, dict[str, Any] | None]]
+    ) -> None:
+        """With watching off, keep up with the pull requests someone asked for.
+
+        GitHub drops a review request once the review is posted, and a Chat
+        link is read once, so neither brings the next push back. Each asked
+        row's repository is listed once; a pull request no longer open is
+        simply not in the list.
+        """
+        assert self.github is not None
+        by_repo: dict[str, list[PrReviewRow]] = {}
+        for row in await self.store.list_followed(self.tenant_id):
+            by_repo.setdefault(row.repo, []).append(row)
+        for repo, rows in by_repo.items():
+            try:
+                listed = await self.github.list_open_prs(repo)
+            except Exception as exc:  # noqa: BLE001 - one repo must not stop the others
+                self._error(f"github list {repo}", exc)
+                continue
+            open_prs = {int(pr["number"]): pr for pr in listed if pr.get("number")}
+            for row in rows:
+                found = open_prs.get(row.number)
+                if found is not None:
+                    candidates.setdefault((repo.lower(), row.number), (repo, row.source, found))
 
     async def _poll_replies(self) -> None:
         """Re-review a pull request whose author answered one of our findings
