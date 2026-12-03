@@ -28,6 +28,11 @@ a loop, and after ``stalled_s`` its task is handed back the same way.
 refuses to resolve keeps its outcome, with ``error`` saying so (the review is
 never posted twice: finalize returns ``already_posted``).
 
+**Failures.** Every review that failed is logged as a warning with its
+reason. A run in which reviews were tried, none was posted and every one
+failed calls ``alert`` once: the reviewer is down (a full volume, a provider's
+usage limit, a lost token), and a run that reports "ok" must not hide it.
+
 **Digest.** A non-empty ``digest`` from finalize (a posted review with the
 Telegram digest on, or a review the operator asked for) goes to ``notify`` as
 it arrives.
@@ -54,6 +59,8 @@ if TYPE_CHECKING:
     Wait = Callable[[str, float], Awaitable[str]]
     Finalize = Callable[[str, int, str], Awaitable[dict[str, Any]]]
     Notify = Callable[[str], Awaitable[None]]
+    #: ``(title, body)``: the reviewer is down and the operator should know.
+    Alert = Callable[[str, str], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +81,11 @@ STALLED_SECONDS = 300.0
 _WAIT_CHUNK = 300.0
 _RUNNING_JOB = frozenset({"queued", "running"})
 _ERROR_MAX = 300
+#: Outcomes in which no review was posted because something broke. A skip, a
+#: stale head or a review still running is not a failure.
+FAILED_OUTCOMES = frozenset({"prepare_failed", "failed", "finalize_failed", "error"})
+#: Failed reviews an alert lists by name; the rest are counted.
+_ALERT_LISTED = 5
 _LINE_RE = re.compile(r"^(repo|number):\s*(\S+)\s*$", re.MULTILINE)
 
 
@@ -237,6 +249,7 @@ async def work(
     wait: Wait,
     finalize: Finalize,
     notify: Notify | None = None,
+    alert: Alert | None = None,
     take_for_s: float = TAKE_FOR_SECONDS,
     deadline_s: float = DEADLINE_SECONDS,
     poll_s: float = POLL_SECONDS,
@@ -283,15 +296,36 @@ async def work(
             pending.cancel()
     if outcomes and cfg.status_file:
         await _write_status(Path(cfg.status_file), outcomes)
+    failed = [o for o in outcomes if o.status in FAILED_OUTCOMES]
+    for o in failed:
+        logger.warning(
+            "pr_review_work %s: %s: %s", o.pr or o.task_id, o.status, o.resolution or o.error
+        )
+    posted = sum(1 for o in outcomes if o.status == "posted")
+    if alert is not None and failed and not posted and len(failed) == len(outcomes):
+        try:
+            await alert(*_down_alert(failed))
+        except Exception as exc:  # noqa: BLE001 - the warnings above still say it
+            logger.warning("pr_review_work: alert not raised: %s", exc)
     return {
         "processed": len(outcomes),
-        "posted": sum(1 for o in outcomes if o.status == "posted"),
+        "posted": posted,
+        "failed": len(failed),
         "unfinished": sum(1 for o in outcomes if o.status in ("unfinished", "error")),
         "task_errors": [f"{o.task_id}: {o.error}" for o in outcomes if o.error],
         "outcomes": [asdict(o) for o in outcomes],
         "digest": run.digest,
         "elapsed_s": round(clock() - started, 1),
     }
+
+
+def _down_alert(failed: list[Outcome]) -> tuple[str, str]:
+    """``(title, body)`` for a run in which every review failed."""
+    title = f"PR reviews failing: {len(failed)} of {len(failed)} failed, none posted"
+    lines = [f"- {o.pr or o.task_id}: {o.resolution or o.error}" for o in failed[:_ALERT_LISTED]]
+    if len(failed) > _ALERT_LISTED:
+        lines.append(f"- and {len(failed) - _ALERT_LISTED} more")
+    return title, "\n".join(lines)
 
 
 async def _write_status(path: Path, outcomes: list[Outcome]) -> None:

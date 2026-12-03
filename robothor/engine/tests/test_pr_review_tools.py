@@ -450,3 +450,24 @@ async def test_status_rejects_a_bad_window():
     with patch("robothor.pr_review.config.load_config", return_value=ReviewerConfig(repos=(REPO,))):
         result = await pr_review._status({"since_hours": "lots"}, _CTX)
     assert "since_hours" in result["error"]
+
+
+async def test_the_reviewer_down_alert_pages_once_per_tenant(monkeypatch):
+    """A critical alert under one stable id per tenant: the alert cooldown is
+    what keeps a two-minute cron from paging on every tick."""
+    from robothor.engine import alerts
+    from robothor.engine.tools.handlers import pr_review as handler
+
+    sent: list[tuple[tuple, dict]] = []
+
+    async def fake_alert(*args, **kwargs):
+        sent.append((args, kwargs))
+        return True
+
+    monkeypatch.setattr(alerts, "alert", fake_alert)
+    raise_alert = handler._down_alert("test-tenant")
+    await raise_alert("PR reviews failing: 2 of 2 failed, none posted", "- acme/widgets#1: boom")
+    await raise_alert("PR reviews failing: 3 of 3 failed, none posted", "- acme/widgets#2: boom")
+    assert [a[0] for a, _ in sent] == ["critical", "critical"]
+    assert {k["alert_id"] for _, k in sent} == {"pr_review_down:test-tenant"}
+    assert sent[0][1]["kind"] == "pr_review_down" and sent[0][1]["tenant_id"] == "test-tenant"

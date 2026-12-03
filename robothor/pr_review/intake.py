@@ -471,7 +471,7 @@ class Intake:
         if not self.cfg.watch_repos:
             await self._add_followed(candidates)
 
-        for (key, number), (repo, source, pr) in candidates.items():
+        for (repo_key, number), (repo, source, pr) in candidates.items():
             if not pr or pr.get("draft") or str(pr.get("state") or "open") != "open":
                 continue
             head = str((pr.get("head") or {}).get("sha") or "")
@@ -485,7 +485,7 @@ class Intake:
                 if row.error == OPERATOR_SKIP_NOTE:
                     continue  # the operator stopped reviews of this pull request
                 row.status = "pending"
-            if (key, number) in asked and row.source not in ASKED_SOURCES:
+            if (repo_key, number) in asked and row.source not in ASKED_SOURCES:
                 row.source = "review_request"  # found by the watch, now asked for
             row.head_sha = head
             row.title = str(pr.get("title") or row.title)
