@@ -476,8 +476,10 @@ tables, so run `genus migrate` as the account that owns the schema — for examp
 `ROBOTHOR_DB_USER=<schema-owner> genus migrate`. The engine checks the ledger
 read-only at startup. If a migration is pending, the ledger was never
 initialised, or the ledger holds a verdict `genus migrate` cannot fix (DRIFT,
-MISSING, AHEAD, an unadopted baseline), it logs an error and raises one
-critical alert, because writes may be refused until it is fixed. For the last
+MISSING, an unadopted baseline, or AHEAD beside a pending migration), it logs
+an error and raises one critical alert, because writes may be refused until it
+is fixed. A ledger that is only AHEAD, the state a rollback leaves, logs a
+warning and does not page. For the last
 two, the alert sends you to `genus doctor --only db.migrations`, which the
 least-privilege role can run (`genus migrate --status` needs the schema owner).
 Restarts inside `ROBOTHOR_ALERT_COOLDOWN_SECONDS` do not page again for the
