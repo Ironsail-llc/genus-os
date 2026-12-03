@@ -170,6 +170,136 @@ async def test_unavailable_journal_refuses_dispatch(gateway, monkeypatch):
     assert "no action was dispatched" in result["error"] and writes == []
 
 
+class _SyntheticDatabaseError(Exception):
+    """Stands in for a driver error: carries a PostgreSQL SQLSTATE as ``pgcode``."""
+
+    def __init__(self, pgcode, message):
+        super().__init__(message)
+        self.pgcode = pgcode
+
+
+def _undefined_column():
+    return _SyntheticDatabaseError(
+        "42703", 'column "synthetic_column" does not exist\nLINE 1: SELECT synthetic_column'
+    )
+
+
+def _undefined_table():
+    return _SyntheticDatabaseError("42P01", 'relation "synthetic_table" does not exist')
+
+
+def _chained_undefined_column():
+    try:
+        raise _undefined_column()
+    except _SyntheticDatabaseError as inner:
+        try:
+            raise RuntimeError("synthetic wrapper") from inner
+        except RuntimeError as outer:
+            return outer
+
+
+@pytest.fixture
+def schema_alert(monkeypatch):
+    """A fresh once-per-process flag and a recorded (never delivered) alert."""
+    from robothor.engine.runtime import effect_dispatch
+
+    monkeypatch.setattr(effect_dispatch, "_schema_behind_alerted", False, raising=False)
+    sent = AsyncMock(return_value=True)
+    monkeypatch.setattr("robothor.engine.alerts.alert", sent)
+    return sent
+
+
+async def _settle():
+    from robothor.engine.task_registry import get_task_registry
+
+    await get_task_registry().drain(timeout=5)
+
+
+@pytest.mark.parametrize("error", [_undefined_column, _undefined_table, _chained_undefined_column])
+async def test_schema_behind_refusal_names_the_migration(gateway, monkeypatch, schema_alert, error):
+    ctx, writes, call = gateway
+
+    def behind(*args, **kwargs):
+        raise error()
+
+    monkeypatch.setattr(effects, "begin", behind)
+    result = await call("create_note")
+    assert "no action was dispatched" in result["error"]
+    assert "genus migrate" in result["error"]
+    assert "schema" in result["error"].lower()
+    assert result["retryable"] is False
+    assert writes == []
+
+
+async def test_schema_behind_pages_once_per_process(gateway, monkeypatch, schema_alert):
+    ctx, writes, call = gateway
+
+    def behind(*args, **kwargs):
+        raise _undefined_column()
+
+    monkeypatch.setattr(effects, "begin", behind)
+    for i in range(5):
+        result = await call("create_note", {"body": f"attempt {i}"})
+        assert "genus migrate" in result["error"]
+    await _settle()
+    assert schema_alert.await_count == 1
+    level = schema_alert.await_args.args[0]
+    assert level == "critical"
+    assert schema_alert.await_args.kwargs["alert_id"] == "effect-admission-schema-behind"
+    assert writes == []
+
+
+async def test_other_admission_failure_keeps_its_text_and_does_not_page(
+    gateway, monkeypatch, schema_alert
+):
+    ctx, writes, call = gateway
+
+    def unavailable(*args, **kwargs):
+        raise OSError("synthetic database outage")
+
+    monkeypatch.setattr(effects, "begin", unavailable)
+    result = await call("create_note")
+    await _settle()
+    assert result == {
+        "error": "Could not record action admission; no action was dispatched",
+        "retryable": False,
+    }
+    assert schema_alert.await_count == 0
+    assert writes == []
+
+
+async def test_failing_alert_never_breaks_the_refusal(gateway, monkeypatch, schema_alert):
+    ctx, writes, call = gateway
+    schema_alert.side_effect = RuntimeError("synthetic pager outage")
+
+    def behind(*args, **kwargs):
+        raise _undefined_column()
+
+    monkeypatch.setattr(effects, "begin", behind)
+    result = await call("create_note")
+    await _settle()
+    assert "genus migrate" in result["error"] and result["retryable"] is False
+    assert schema_alert.await_count == 1
+    assert writes == []
+
+
+async def test_schema_alert_carries_no_tool_arguments(gateway, monkeypatch, schema_alert):
+    ctx, writes, call = gateway
+    secret = "synthetic-private-note-body-7731"
+
+    def behind(*args, **kwargs):
+        raise _undefined_column()
+
+    monkeypatch.setattr(effects, "begin", behind)
+    await call("create_note", {"body": secret})
+    await _settle()
+    assert schema_alert.await_count == 1
+    sent = schema_alert.await_args
+    text = " ".join(str(part) for part in (*sent.args, *sent.kwargs.values()))
+    assert secret not in text
+    assert "synthetic_column" in text, "the alert should name the missing object"
+
+
 async def test_adapter_mutation_uses_the_same_journal(gateway, monkeypatch):
     ctx, writes, call = gateway
     remote = AsyncMock(side_effect=TimeoutError("synthetic adapter response lost"))
