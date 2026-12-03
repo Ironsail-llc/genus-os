@@ -342,6 +342,40 @@ async def test_delivered_schema_alert_is_not_repeated(gateway, monkeypatch, sche
     assert writes == []
 
 
+async def test_unscheduled_schema_alert_is_tried_again(gateway, monkeypatch, schema_alert):
+    import gc
+    import warnings
+
+    from robothor.engine import task_registry
+
+    ctx, writes, call = gateway
+    real = task_registry.get_task_registry()
+    refused = []
+
+    class _NoAlertSlot:
+        """Admits every task but the schema alert; never closes what it refuses."""
+
+        def spawn(self, coro, *, name=None):
+            if name == "effect-schema-alert" and not refused:
+                refused.append(coro)
+                raise RuntimeError("synthetic scheduling failure")
+            return real.spawn(coro, name=name)
+
+    monkeypatch.setattr(task_registry, "get_task_registry", lambda: _NoAlertSlot())
+    _schema_behind_begin(monkeypatch)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        first = await call("create_note")
+        assert "genus migrate" in first["error"] and first["retryable"] is False
+        await call("create_note", run="later")
+        await real.drain(timeout=5)
+        refused.clear()
+        gc.collect()
+    assert schema_alert.await_count == 1, "a page that never got scheduled silenced the process"
+    assert not [w for w in caught if "never awaited" in str(w.message)]
+    assert writes == []
+
+
 async def test_in_flight_schema_alert_is_not_doubled(gateway, monkeypatch, schema_alert):
     ctx, writes, call = gateway
     release = asyncio.Event()
