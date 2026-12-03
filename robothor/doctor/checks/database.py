@@ -163,7 +163,8 @@ async def _migrations(ctx: DoctorContext) -> Result:
         return fail(
             f"{len(broken)} migration(s) the ledger and this checkout disagree about: "
             + ", ".join(broken[:5])
-            + " — this cannot be repaired by applying migrations; see 'genus migrate --status'"
+            + " — this cannot be repaired by applying migrations; see 'genus migrate --status', "
+            "run as the account that owns the schema"
         )
     if ahead and pending:
         # The migrator refuses this ledger (robothor/db/migrate.py), so neither

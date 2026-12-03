@@ -910,8 +910,10 @@ class LedgerVerdict:
     amount of applying fixes; ``ahead`` is a later release's rows, which the
     migrator refuses beside a pending one of this release's; and an unadopted
     baseline is refused by ``apply()`` until it is adopted. ``conflicts`` is
-    every one of those: a ledger with any of them is not fixed by running
-    ``genus migrate``.
+    what makes a ledger one ``genus migrate`` cannot fix: every broken row, an
+    unadopted baseline, and AHEAD rows ONLY beside a pending migration. AHEAD
+    alone is what a supported rollback leaves -- the release starts with a
+    warning (see the module header) -- so it is not a conflict.
     """
 
     pending: list[str]
@@ -923,7 +925,7 @@ class LedgerVerdict:
     def conflicts(self) -> list[str]:
         return [
             *self.broken,
-            *(f"{mid} ({AHEAD_STATUS})" for mid in self.ahead),
+            *(f"{mid} ({AHEAD_STATUS})" for mid in (self.ahead if self.pending else [])),
             *(f"{mid} ({BASELINE_UNADOPTED_STATUS})" for mid in self.baseline_unadopted),
         ]
 

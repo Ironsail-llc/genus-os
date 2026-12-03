@@ -1434,6 +1434,13 @@ def _log_pending_migrations() -> list[str]:
             len(_pending_at_startup),
             _name_pending(_pending_at_startup),
         )
+    elif verdict.ahead:
+        # A rollback: the migrator's own wording, at its level. Not a page.
+        logger.warning(
+            "Schema is ahead of this release: %s applied but not shipped here. Starting "
+            "anyway; roll forward to clear this.",
+            _name_pending(verdict.ahead),
+        )
     return list(_pending_at_startup)
 
 
