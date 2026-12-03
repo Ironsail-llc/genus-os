@@ -163,7 +163,8 @@ async def test_rereview_from_someone_else_is_ignored(env):
     env["chat"].post(f"review {URL}")
     await _run(env)
     await _finish(env)
-    env["github"].add(make_pr(7, SHA2))
+    # No new push: a push to a pull request someone asked for is re-reviewed on
+    # its own, and this is about what the message does.
     env["chat"].post("ptal", reply=True, sender="users/bob", time="2026-10-05T10:05:00.000000Z")
     summary = await _run(env)
     assert summary["tasks_created"] == 0
@@ -175,7 +176,8 @@ async def test_an_ambiguous_reply_is_asked_in_its_thread_and_files_no_task(env):
     env["chat"].post(f"review {URL}")
     await _run(env)
     await _finish(env)
-    env["github"].add(make_pr(7, SHA2))
+    # No new push: a push to a pull request someone asked for is re-reviewed on
+    # its own, and this is about what the message does.
     env["chat"].post("not fixed yet", reply=True, time="2026-10-05T10:05:00.000000Z")
     summary = await _run(env)
     assert summary["tasks_created"] == 0 and len(env["tasks"].created) == 1
@@ -192,7 +194,8 @@ async def test_an_ambiguous_repost_is_asked_in_its_new_thread(env):
     env["chat"].post(f"review {URL}")
     await _run(env)
     await _finish(env)
-    env["github"].add(make_pr(7, SHA2))
+    # No new push: a push to a pull request someone asked for is re-reviewed on
+    # its own, and this is about what the message does.
     env["chat"].post(
         f"will push later {URL}", thread="spaces/AAAA/threads/t9", time="2026-10-05T10:05:00Z"
     )
@@ -209,7 +212,8 @@ async def test_acknowledgement_reply_triggers_nothing(env):
     env["chat"].post(f"review {URL}")
     await _run(env)
     await _finish(env)
-    env["github"].add(make_pr(7, SHA2))
+    # No new push: a push to a pull request someone asked for is re-reviewed on
+    # its own, and this is about what the message does.
     env["chat"].post("thanks!", reply=True, time="2026-10-05T10:05:00.000000Z")
     summary = await _run(env)
     assert summary["tasks_created"] == 0
@@ -721,7 +725,10 @@ async def test_a_reply_naming_one_pr_of_a_multi_pr_thread_rereviews_only_that_on
     await _thread_of_two(env)
     env["chat"].post("8 is ready for re-review", reply=True, time="2026-10-05T10:05:00.000000Z")
     await _run(env)
-    assert [t["spec"].row.number for t in env["tasks"].created[2:]] == [8]
+    # Both were pushed to, so both are reviewed again; the reply is why #8 is
+    # a requested re-review and #7 only a new head.
+    triggers = {t["spec"].row.number: t["spec"].trigger for t in env["tasks"].created[2:]}
+    assert triggers == {7: "new_head", 8: "rereview"}
 
 
 async def _thread_of_five(env):
@@ -774,7 +781,8 @@ async def test_review_status_lines_in_the_thread_trigger_nothing(env, text):
     env["chat"].post(f"review {URL}")
     await _run(env)
     await _finish(env)
-    env["github"].add(make_pr(7, SHA2))
+    # No new push: a push to a pull request someone asked for is re-reviewed on
+    # its own, and this is about what the message does.
     env["chat"].post(text, reply=True, time="2026-10-05T10:05:00.000000Z")
     summary = await _run(env)
     assert summary["tasks_created"] == 0 and summary["triggers"] == 0
@@ -1015,3 +1023,175 @@ async def test_requested_at_is_set_when_a_trigger_is_raised_and_kept_on_later_to
     # A stronger request on a row already waiting keeps the original time.
     assert _raise_trigger(row, "rereview", NOW + timedelta(minutes=5))
     assert row.requested_at == NOW
+
+
+# ── Watching off: a pull request is followed once someone asked ──────
+
+_ASKED = {"bot_login": "review-bot", "chat_space": ""}
+
+
+async def test_with_watching_off_an_unasked_pull_request_is_not_reviewed(env):
+    env["github"].add(make_pr(7, SHA1))
+    summary = await _run(env, _cfg(**_ASKED))
+    assert summary["tasks_created"] == 0
+    assert await env["store"].get(TENANT, REPO, 7) is None
+
+
+async def test_a_requested_pull_request_is_rereviewed_on_a_new_push(env):
+    """GitHub drops the review request once the review is posted, so the
+    request alone cannot bring the next push back: the row is followed."""
+    env["github"].add(make_pr(7, SHA1))
+    env["github"].requested = [(REPO, 7)]
+    assert (await _run(env, _cfg(**_ASKED)))["tasks_created"] == 1
+    await _finish(env)
+    env["github"].requested = []
+    assert (await _run(env, _cfg(**_ASKED)))["tasks_created"] == 0  # same head
+    env["github"].add(make_pr(7, SHA2))
+    assert (await _run(env, _cfg(**_ASKED)))["tasks_created"] == 1
+    assert (await _run(env, _cfg(**_ASKED)))["tasks_created"] == 0  # task open for SHA2
+    assert [t["spec"].head_sha for t in env["tasks"].created] == [SHA1, SHA2]
+    assert env["tasks"].created[1]["spec"].trigger == "new_head"
+
+
+async def test_a_pull_request_posted_in_chat_is_rereviewed_on_a_new_push(env):
+    env["github"].add(make_pr(7, SHA1))
+    env["chat"].post(f"please review {URL}")
+    assert (await _run(env))["tasks_created"] == 1
+    await _finish(env)
+    env["github"].add(make_pr(7, SHA2))
+    later = NOW + timedelta(minutes=4)
+    assert (await _run(env, now=later))["tasks_created"] == 1
+    assert env["tasks"].created[1]["spec"].head_sha == SHA2
+
+
+async def test_an_operator_requested_pull_request_is_rereviewed_on_a_new_push(env):
+    env["github"].add(make_pr(7, SHA1))
+    cfg = _cfg(**_ASKED)
+    assert (await _intake(env, cfg).request(f"{REPO}#7"))["requested"]["status"] == "queued"
+    await _finish(env)
+    env["github"].add(make_pr(7, SHA2))
+    assert (await _run(env, cfg))["tasks_created"] == 1
+
+
+async def test_a_pull_request_found_by_watching_is_not_followed_until_asked(env):
+    env["github"].add(make_pr(7, SHA1))
+    assert (await _run(env, _cfg(watch_repos=True, **_ASKED)))["tasks_created"] == 1
+    await _finish(env)
+    env["github"].add(make_pr(7, SHA2))
+    assert (await _run(env, _cfg(**_ASKED)))["tasks_created"] == 0  # watching is off now
+    env["github"].requested = [(REPO, 7)]
+    assert (await _run(env, _cfg(**_ASKED)))["tasks_created"] == 1
+    assert (await env["store"].get(TENANT, REPO, 7)).source == "review_request"
+    await _finish(env, sha=SHA2)
+    env["github"].requested = []
+    env["github"].add(make_pr(7, "3" * 40))
+    assert (await _run(env, _cfg(**_ASKED)))["tasks_created"] == 1
+
+
+async def test_a_request_while_watching_marks_the_pull_request_as_asked(env):
+    env["github"].add(make_pr(7, SHA1))
+    env["github"].requested = [(REPO, 7)]
+    await _run(env, _cfg(watch_repos=True, **_ASKED))
+    assert (await env["store"].get(TENANT, REPO, 7)).source == "review_request"
+
+
+async def test_a_followed_pull_request_the_operator_stopped_stays_stopped(env):
+    env["github"].add(make_pr(7, SHA1))
+    env["github"].requested = [(REPO, 7)]
+    cfg = _cfg(**_ASKED)
+    await _run(env, cfg)
+    await _finish(env)
+    env["github"].requested = []
+    await _intake(env, cfg).skip(f"{REPO}#7")
+    env["github"].add(make_pr(7, SHA2))
+    assert (await _run(env, cfg))["tasks_created"] == 0
+    assert (await env["store"].get(TENANT, REPO, 7)).status == "closed"
+
+
+async def test_a_followed_pull_request_that_closed_is_left_alone(env):
+    env["github"].add(make_pr(7, SHA1))
+    env["github"].requested = [(REPO, 7)]
+    cfg = _cfg(**_ASKED)
+    await _run(env, cfg)
+    await _finish(env)
+    env["github"].requested = []
+    env["github"].add(make_pr(7, SHA2, state="closed"))
+    summary = await _run(env, cfg)
+    assert summary["tasks_created"] == 0 and summary["errors"] == []
+
+
+async def test_one_failing_repo_does_not_stop_the_other_followed_ones(env):
+    env["github"].add(make_pr(7, SHA1))
+    env["github"].add(make_pr(5, SHA1, repo="other/gadgets"), repo="other/gadgets")
+    env["github"].requested = [(REPO, 7), ("other/gadgets", 5)]
+    cfg = _cfg(**_ASKED)
+    assert (await _run(env, cfg))["tasks_created"] == 2
+    await _finish(env)
+    row = await env["store"].get(TENANT, "other/gadgets", 5)
+    row.status, row.last_reviewed_sha = "approved", SHA1
+    await env["store"].save(row)
+    env["github"].requested = []
+    env["github"].add(make_pr(7, SHA2))
+    env["github"].add(make_pr(5, SHA2, repo="other/gadgets"), repo="other/gadgets")
+    env["github"].fail_list = {REPO}
+    summary = await _run(env, cfg)
+    assert summary["tasks_created"] == 1
+    assert any(REPO in e for e in summary["errors"])
+    assert env["tasks"].created[-1]["spec"].row.repo == "other/gadgets"
+
+
+async def test_pg_store_list_followed_is_the_open_rows_someone_asked_for(monkeypatch):
+    from robothor.pr_review.store import PgStore
+
+    seen = []
+    store = PgStore()
+    monkeypatch.setattr(
+        store, "_select", lambda tenant, where, params, *order: seen.append((where, params)) or []
+    )
+    assert await store.list_followed(TENANT) == []
+    where, params = seen[0]
+    assert "status <> 'closed'" in where and "chat_thread <> ''" in where
+    assert set(params[0]) == {"review_request", "chat", "operator"}
+
+
+async def test_a_followed_pull_request_that_merged_is_retired_and_its_repo_no_longer_listed(env):
+    """Asked, approved, merged at that head: the row must not keep its
+    repository on the every-tick listing for ever."""
+    env["github"].add(make_pr(7, SHA1))
+    env["github"].requested = [(REPO, 7)]
+    cfg = _cfg(**_ASKED)
+    await _run(env, cfg)
+    await _finish(env, status="approved")
+    env["github"].requested = []
+    env["github"].add(make_pr(7, SHA1, state="closed"))
+    listed: list[str] = []
+    real = env["github"].list_open_prs
+
+    async def counting(repo):
+        listed.append(repo)
+        return await real(repo)
+
+    env["github"].list_open_prs = counting
+    await _run(env, cfg)
+    assert (await env["store"].get(TENANT, REPO, 7)).status == "closed"
+    assert listed == [REPO]
+    await _run(env, cfg)
+    assert listed == [REPO]  # nothing followed there any more
+
+
+async def test_a_followed_pull_request_missing_from_a_capped_listing_is_kept(env):
+    """The listing is capped; a pull request it left out but that is still
+    open is not retired."""
+    env["github"].add(make_pr(7, SHA1))
+    env["github"].requested = [(REPO, 7)]
+    cfg = _cfg(**_ASKED)
+    await _run(env, cfg)
+    await _finish(env, status="approved")
+    env["github"].requested = []
+
+    async def empty(repo):
+        return []
+
+    env["github"].list_open_prs = empty
+    await _run(env, cfg)
+    assert (await env["store"].get(TENANT, REPO, 7)).status == "approved"

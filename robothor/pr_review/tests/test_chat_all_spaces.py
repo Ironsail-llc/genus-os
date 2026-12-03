@@ -290,7 +290,9 @@ async def test_a_discovered_space_never_moves_a_thread_from_another_space(env):
     assert row.chat_space == LISTED and row.chat_thread == f"{LISTED}/threads/t1"
     assert len(env["chat"].replies) == replies
     assert (msg["name"], EYES) not in env["chat"].reactions
-    assert len(env["tasks"].created) == created
+    # The push is re-reviewed on its own (the pull request was asked for in the
+    # listed space); the message from the discovered space requested nothing.
+    assert [t["spec"].trigger for t in env["tasks"].created[created:]] == ["new_head"]
     assert await env["store"].message_seen(TENANT, msg["name"])
 
 
