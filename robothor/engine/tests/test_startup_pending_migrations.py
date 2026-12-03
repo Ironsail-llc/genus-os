@@ -36,13 +36,14 @@ class _Migration:
 
 
 class _Cursor:
-    def __init__(self, applied: list[tuple]) -> None:
+    def __init__(self, applied: list[tuple], initialised: bool = True) -> None:
         self._applied = applied
+        self._initialised = initialised
         self._result: list[Any] = []
 
     def execute(self, sql: str, _params: Any = None) -> None:
         if "to_regclass" in sql:
-            self._result = [("schema_migrations_v2",)]
+            self._result = [("schema_migrations_v2",) if self._initialised else (None,)]
         else:
             self._result = list(self._applied)
 
@@ -54,11 +55,12 @@ class _Cursor:
 
 
 class _SelectOnlyConnection:
-    def __init__(self, applied: list[tuple]) -> None:
+    def __init__(self, applied: list[tuple], *, initialised: bool = True) -> None:
         self._applied = applied
+        self._initialised = initialised
 
     def cursor(self) -> _Cursor:
-        return _Cursor(self._applied)
+        return _Cursor(self._applied, self._initialised)
 
 
 @pytest.fixture(autouse=True)
@@ -66,6 +68,7 @@ def _no_pending_list_leaks(monkeypatch):
     """The startup check keeps its finding for the alert; restore it after
     each test so no later test's ``main`` inherits a pending list and pages."""
     monkeypatch.setattr(daemon, "_pending_at_startup", [])
+    monkeypatch.setattr(daemon, "_ledger_missing_at_startup", False, raising=False)
 
 
 @pytest.fixture
@@ -78,6 +81,25 @@ def least_privilege_ledger(monkeypatch):
     @contextlib.contextmanager
     def _get_connection(*_a: Any, **_k: Any):
         yield _SelectOnlyConnection([("001", "1", "001.sql", "crm", "c" * 64, None)])
+
+    monkeypatch.setattr("robothor.db.migrate.status", _denied)
+    monkeypatch.setattr(
+        "robothor.db.migrate._discover",
+        lambda *_a, **_k: [_Migration("001"), _Migration("120_agent_writes")],
+    )
+    monkeypatch.setattr("robothor.db.migrate.get_connection", _get_connection)
+
+
+@pytest.fixture
+def uninitialised_ledger(monkeypatch):
+    """No ledger table at all, reachable only by SELECT: nothing was ever recorded."""
+
+    def _denied(*_a: Any, **_k: Any) -> Any:
+        raise DeniedError("permission denied for schema public")
+
+    @contextlib.contextmanager
+    def _get_connection(*_a: Any, **_k: Any):
+        yield _SelectOnlyConnection([], initialised=False)
 
     monkeypatch.setattr("robothor.db.migrate.status", _denied)
     monkeypatch.setattr(
@@ -166,3 +188,48 @@ def test_an_alert_that_raises_never_breaks_startup(monkeypatch) -> None:
         "robothor.engine.alerts.alert", AsyncMock(side_effect=RuntimeError("telegram down"))
     )
     asyncio.run(daemon._alert_pending_migrations(["120_agent_writes"]))
+
+
+def test_an_uninitialised_ledger_is_an_error_for_a_least_privilege_role(
+    uninitialised_ledger, caplog
+) -> None:
+    """A privileged role would see every migration pending and page; the
+    least-privilege role must reach the same severity, not a WARNING."""
+    with caplog.at_level(logging.DEBUG, logger=daemon.logger.name):
+        daemon._log_pending_migrations()
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    message = errors[0].getMessage()
+    assert "never been initialised" in message
+    assert "genus migrate" in message
+    assert "genus migrate --adopt-baseline" in message
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def test_an_uninitialised_ledger_pages_once_and_says_what_is_true(
+    uninitialised_ledger, mock_alert
+) -> None:
+    daemon._log_pending_migrations()
+    asyncio.run(daemon._alert_pending_migrations())
+
+    mock_alert.assert_awaited_once()
+    args, kwargs = mock_alert.call_args
+    assert args[0] == "critical"
+    assert kwargs["alert_id"] == "db-migration-ledger-missing"
+    body = " ".join(str(a) for a in args[1:])
+    assert "never been initialised" in body
+    assert "--adopt-baseline" in body
+    assert "pending on this database" not in body
+    assert "120_agent_writes" not in body
+
+
+def test_a_probe_failure_still_does_not_page(monkeypatch, mock_alert) -> None:
+    def _raise(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("connection reset")
+
+    monkeypatch.setattr("robothor.db.migrate.status_with_fallback", _raise)
+    daemon._log_pending_migrations()
+    asyncio.run(daemon._alert_pending_migrations())
+
+    mock_alert.assert_not_called()
