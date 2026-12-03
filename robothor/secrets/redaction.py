@@ -1017,6 +1017,8 @@ _COMMIT_LABEL = re.compile(
 _DIGEST_LABEL = re.compile(r"\b(?:sha256|digest)" + _WITHIN_THREE_WORDS, re.IGNORECASE)
 _HEX40 = re.compile(r"^[0-9a-fA-F]{40}$")
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+#: Where a sentence or line ends: a label before it does not name the run after.
+_SENTENCE_END = re.compile(r"[.!?;](?=\s)|\n")
 
 
 def _is_a_reference(run: str, before: str) -> bool:
@@ -1024,10 +1026,11 @@ def _is_a_reference(run: str, before: str) -> bool:
     commit after a commit label or git verb, or a 64-hex digest after
     ``sha256``/``digest``. A bare hex run is also the shape of ``openssl rand
     -hex``, a webhook signing secret or a legacy token, so with no label it is
-    not kept. (A short 7-12 character SHA never reaches the opaque run.)"""
+    not kept. A label only counts in the run's own sentence. (A short 7-12
+    character SHA never reaches the opaque run.)"""
     if _UUID.match(run) or _TELEGRAM_FILE_ID.match(run):
         return True
-    before = before[-80:]
+    before = _SENTENCE_END.split(before[-80:])[-1]
     if _ID_LABEL.search(before):
         return True
     if _HEX40.match(run) and _COMMIT_LABEL.search(before):

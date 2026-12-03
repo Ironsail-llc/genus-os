@@ -105,7 +105,9 @@ stores a value only when that text carries it as a whole, credential-sized
 token beside the name of the key it is for, and deletes or lists only when that
 text asks. So an instruction injected into something the agent read, a file or
 a quote can make it store, remove or list only what the person typed. A pasted
-value is redacted even when the hand-over is refused or the store fails, and
+value is redacted even when the hand-over is refused or the store fails (an
+e-mail address is never a credential, so it is left alone; a URL is still
+redacted, since a webhook URL is a secret), and
 run checkpoints are redacted when written and when read back. Once stored, the
 exact value is redacted from history, stored chat messages, the run's task text
 and logs, shape or no shape, and the live tool stream never carries a

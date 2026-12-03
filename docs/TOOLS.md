@@ -2187,8 +2187,10 @@ characters (a bare hex key has no other shape). What the person pointed at is
 kept: a UUID, a Telegram file id, any run labelled file_id, message_id, trace
 or run_id just before it, a 40-hex commit after commit, sha or a git verb
 (revert, cherry-pick, checkout, bisect, rebase, show, diff), and a 64-hex
-digest after sha256 or digest. A bare hex run with no label is also the shape
-of a generated secret, so it goes. Tool results keep their hashes.
+digest after sha256 or digest. The label must be in the run's own sentence: a
+`.`, `;`, `!` or `?` before a space, or a newline, between them means it names
+something else. A bare hex run with no label is also the shape of a generated
+secret, so it goes. Tool results keep their hashes.
 
 **Every tool result is redacted too.** A tool that returns normally can still
 carry a credential: `exec` printing a CLI credentials file, a provider error
