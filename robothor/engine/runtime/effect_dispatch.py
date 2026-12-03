@@ -118,10 +118,14 @@ def _page_schema_behind(missing: str) -> None:
 
 
 async def _send_schema_alert(missing: str) -> None:
+    """An undelivered page re-arms the flag so a later refusal tries again;
+    repeats of a delivered one are held back by the alert_id cooldown."""
+    global _schema_behind_alerted
+    delivered = False
     try:
         from robothor.engine import alerts
 
-        await alerts.alert(
+        delivered = await alerts.alert(
             "critical",
             "Database schema behind: every write is refused",
             "Effect admission cannot reserve writes because the database schema is "
@@ -132,6 +136,8 @@ async def _send_schema_alert(missing: str) -> None:
         )
     except Exception:
         logger.warning("Schema-behind alert failed", exc_info=True)
+    if not delivered:
+        _schema_behind_alerted = False
 
 
 def _unknown(identifier: Any, message: str) -> dict[str, Any]:
