@@ -5,7 +5,9 @@ Supports two transports:
 * **stdio** — subprocess communicating via JSON-RPC 2.0 over stdin/stdout
   with Content-Length framing per the MCP specification.
 * **HTTP** — JSON-RPC 2.0 POST to an ``/_mcp`` endpoint with Bearer token
-  auth and MCP-Session-Id tracking.
+  auth and MCP-Session-Id tracking. The bearer token is either a static
+  header or minted per OAuth 2.0 client_credentials (``auth`` on the config,
+  see ``oauth_client_credentials.py``).
 
 Business adapters (see ``adapters.py``) use this module to talk to external
 MCP servers so their tools are available as first-class agent tools.
@@ -19,6 +21,15 @@ import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any
+
+import httpx
+
+from robothor.engine.oauth_client_credentials import (
+    OAuthClientCredentials,
+    OAuthClientCredentialsTokenSource,
+    OAuthTokenError,
+    trusts_env_proxies,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +67,9 @@ class McpServerConfig:
     # HTTP transport
     url: str = ""
     headers: dict[str, str] = field(default_factory=dict)
+    # Optional OAuth client_credentials grant (http only). The minted token is
+    # sent as ``Authorization: Bearer`` and overrides a static one in headers.
+    auth: OAuthClientCredentials | None = None
     # Common
     timeout_seconds: int = 30
     # "legacy" (default, today's 2024-11-05 handshake+session behavior) or
@@ -258,19 +272,59 @@ class McpClientSession:
         return await self._send_request("resources/read", {"uri": uri})
 
 
+class McpAuthError(RuntimeError):
+    """An http MCP server's OAuth token could not be minted or was refused.
+
+    Raised rather than returned so discovery never caches it as "no tools".
+    The message never carries the client secret or a token.
+    """
+
+
+class McpHttpStatusError(RuntimeError):
+    """An OAuth http MCP server answered outside 2xx; the body is not kept.
+
+    *session_expired* is the client's own reading of the status (a 404 to a
+    request that carried a session id), never anything the server's JSON
+    said, so no response body can make a tool call run again.
+    """
+
+    def __init__(
+        self, message: str, *, session_expired: bool = False, session_id: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.session_expired = session_expired
+        #: The engine-granted session id the failed request carried, if any.
+        self.session_id = session_id
+
+
 class McpHttpSession:
     """Manages a single HTTP-based MCP server connection.
 
-    Supports Bearer token auth, MCP-Session-Id tracking, and auto-recovery
-    on session expiration.
+    Supports Bearer token auth (static or OAuth client_credentials),
+    MCP-Session-Id tracking, and auto-recovery on session expiration.
+
+    *transport* is the httpx transport seam, for tests; it serves both the MCP
+    endpoint and the token endpoint.
     """
 
-    def __init__(self, config: McpServerConfig) -> None:
+    def __init__(
+        self,
+        config: McpServerConfig,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self.config = config
         self._session_id: str | None = None
         self._initialized = False
         self._request_id: int = 0
+        self._transport = transport
+        self._token_source = (
+            OAuthClientCredentialsTokenSource(config.auth, transport=transport)
+            if config.auth is not None
+            else None
+        )
         self._epoch = 0
+        self._handshake_lock = asyncio.Lock()
         # One client per endpoint, so requests
         # share its connection pool instead of paying a TCP and TLS handshake
         # each. Closed by stop().
@@ -281,8 +335,6 @@ class McpHttpSession:
         return self._request_id
 
     async def _send(self, message: dict[str, Any]) -> dict[str, Any]:
-        import httpx
-
         headers = {
             "Content-Type": "application/json",
             **self.config.headers,
@@ -291,12 +343,47 @@ class McpHttpSession:
             # RC pattern: the version rides a header on every request instead
             # of a negotiated (and now-eliminated) initialize handshake.
             headers["MCP-Protocol-Version"] = PROTOCOL_STATELESS
-        elif self._session_id:
-            headers["Mcp-Session-Id"] = self._session_id
+        # The engine-granted session id this request carries, captured now: by
+        # the time the response arrives another caller may have renewed it.
+        granted = None if self.config.stateless else self._session_id
+        if granted:
+            headers["Mcp-Session-Id"] = granted
 
-        if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=float(self.config.timeout_seconds))
-        r = await self._client.post(self.config.url, headers=headers, json=message)
+        try:
+            r, token = await self._post(headers, message)
+            if r.status_code == 401 and self._token_source is not None:
+                # One recovery: the server may have revoked or rotated the
+                # token before its expiry. A second 401 is a real refusal.
+                logger.info(
+                    "MCP server '%s' answered 401; re-minting the token once", self.config.name
+                )
+                self._token_source.forget(token)
+                r, token = await self._post(headers, message)
+                if r.status_code == 401:
+                    self._token_source.forget(token)
+        except OAuthTokenError as exc:
+            logger.warning("MCP server '%s': %s", self.config.name, exc)
+            raise McpAuthError(
+                f"MCP server '{self.config.name}' authentication failed: {exc}"
+            ) from None
+
+        if self._token_source is not None and not 200 <= r.status_code < 300:
+            # Status only: a server may echo the presented bearer in its body.
+            # A refusal raises, so discovery does not cache it as "no tools".
+            status_only = f"MCP server '{self.config.name}' answered HTTP {r.status_code}"
+            if r.status_code in (401, 403):
+                raise McpAuthError(status_only)
+            # Raised, not returned: the expiry signal is carried on the
+            # exception, so neither a body nor the adapter's name decides it.
+            # A 404 to a request that carried a session id means that session
+            # is gone (MCP streamable HTTP).
+            # Only a session this client was granted can expire: never a
+            # stateless adapter, nor a session header configured in `headers:`.
+            raise McpHttpStatusError(
+                status_only,
+                session_expired=r.status_code == 404 and granted is not None,
+                session_id=granted,
+            )
 
         if not self.config.stateless and (sid := r.headers.get("Mcp-Session-Id")):
             self._session_id = sid
@@ -309,6 +396,31 @@ class McpHttpSession:
             return json.loads(text)  # type: ignore[no-any-return]
         except (json.JSONDecodeError, ValueError):
             return {"error": f"Unexpected response ({r.status_code}): {text[:200]}"}
+
+    async def _post(
+        self, headers: dict[str, str], message: dict[str, Any]
+    ) -> tuple[httpx.Response, str | None]:
+        """POST *message*; the response and the minted token it carried, if any."""
+        request_headers = dict(headers)
+        token: str | None = None
+        if self._token_source is not None:
+            # Drop a static Authorization of any case, so the minted bearer is
+            # the only one sent.
+            for key in [k for k in request_headers if k.lower() == "authorization"]:
+                del request_headers[key]
+            token = await self._token_source.token()
+            request_headers["Authorization"] = f"Bearer {token}"
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=float(self.config.timeout_seconds),
+                transport=self._transport,
+                # A plaintext OAuth URL (loopback only) never goes via a proxy.
+                trust_env=self._token_source is None or trusts_env_proxies(self.config.url),
+            )
+        response: httpx.Response = await self._client.post(
+            self.config.url, headers=request_headers, json=message
+        )
+        return response, token
 
     async def start(self) -> None:
         """No-op for HTTP — connection is stateless per-request."""
@@ -323,7 +435,18 @@ class McpHttpSession:
             await client.aclose()
 
     async def initialize(self) -> dict[str, Any]:
-        """Send the MCP initialize handshake."""
+        """Send the MCP initialize handshake.
+
+        A handshake that fails drops any session id it was granted, so the
+        next attempt starts a new session instead of presenting a rejected one.
+        """
+        try:
+            return await self._initialize()
+        except (McpAuthError, McpHttpStatusError):
+            self._session_id = None
+            raise
+
+    async def _initialize(self) -> dict[str, Any]:
         result: dict[str, Any] = await self._send(
             {
                 "jsonrpc": "2.0",
@@ -345,8 +468,13 @@ class McpHttpSession:
         # handshake at all — never gate on it.
         if self.config.stateless:
             return
-        if not self._initialized:
-            await self.initialize()
+        if self._initialized:
+            return
+        # One handshake at a time on a pooled session, re-checked under the
+        # lock, so one caller's failure cannot undo another's session.
+        async with self._handshake_lock:
+            if not self._initialized:
+                await self.initialize()
 
     async def list_tools(self) -> list[dict[str, Any]]:
         """List tools available on this MCP server."""
@@ -356,22 +484,42 @@ class McpHttpSession:
         return tools or []
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        """Call a tool, with auto-recovery on session expiration."""
+        """Call a tool, with auto-recovery on session expiration.
+
+        An OAuth failure is an error result here, at the tool-call boundary;
+        discovery (``list_tools``) lets it raise so it is never cached.
+        """
+        try:
+            return await self._call_tool(name, arguments)
+        except (McpAuthError, McpHttpStatusError) as exc:
+            return {"error": str(exc)}
+
+    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         await self._ensure_initialized()
-        result = await self._send(
-            {
-                "jsonrpc": "2.0",
-                "id": self._next_id(),
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments or {}},
-            }
-        )
+        expired = renewed = False
+        try:
+            result = await self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": self._next_id(),
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments or {}},
+                }
+            )
+        except McpHttpStatusError as exc:
+            if not exc.session_expired or self.config.stateless:
+                raise
+            expired, result = True, {}
+            # Another caller may already have renewed the session this request
+            # carried; then retry on the renewal instead of discarding it.
+            renewed = self._session_id != exc.session_id
         # Auto-recover from expired MCP sessions — stateless servers have no
         # session to expire, so any error there is just a plain error.
-        if not self.config.stateless and self._is_session_error(result):
-            self._session_id = None
-            self._initialized = False
-            self._epoch += 1
+        if not self.config.stateless and (expired or self._is_session_error(result)):
+            if not (expired and renewed):
+                self._session_id = None
+                self._initialized = False
+                self._epoch += 1
             await self._ensure_initialized()
             result = await self._send(
                 {
@@ -397,6 +545,8 @@ class McpHttpSession:
 
     async def read_resource(self, uri: str) -> Any:
         """Read a resource from this MCP server."""
+        # An OAuth failure raises, so the caller reports it as a failed read
+        # rather than as a result that happens to contain an error.
         await self._ensure_initialized()
         return await self._send(
             {
@@ -626,6 +776,7 @@ def register_adapter(adapter: Any) -> None:
                 name=adapter.name,
                 url=adapter.url,
                 headers=dict(adapter.headers),
+                auth=getattr(adapter, "auth", None),
                 timeout_seconds=adapter.timeout_seconds,
                 protocol=protocol,
             )

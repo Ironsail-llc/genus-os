@@ -19,7 +19,9 @@ the JSON-RPC 2.0 server is hand-rolled (protocol `2024-11-05`).
 
 > **When to use a bridge vs. a native MCP adapter:** if the service already
 > exposes an MCP endpoint, point a `transport: http` adapter straight at it (see
-> `robothor/engine/adapters.py`). Only use this bridge when the service is
+> `robothor/engine/adapters.py`, and
+> [OAuth client_credentials](#native-mcp-servers-that-take-oauth-client_credentials)
+> when it mints tokens instead of issuing a static one). Only use this bridge when the service is
 > REST-only. Tip: probe `/.well-known/mcp` and `/mcp` before assuming MCP exists
 > — a scope named `mcp:...` on an API token does **not** imply an MCP server.
 
@@ -199,6 +201,95 @@ ctime changes, or a `${...}` value it names changes, and re-hashes a pinned
 binary only when its inode, size, mtime or ctime changes. Edits and rotated
 secrets still reach the next run. A plugin reload makes every adapter be
 judged again.
+
+## Native MCP servers that take OAuth client_credentials
+
+Some native MCP servers do not issue a long-lived bearer token. Instead the
+operator registers a client with the service and receives a `client_id` and
+`client_secret`, and the client mints short-lived access tokens at the
+service's token endpoint (OAuth 2.0 `client_credentials`, RFC 6749 §4.4). An
+`http` adapter does that itself when it carries an `auth:` block:
+
+```yaml
+# ~/.config/robothor/adapters/example-platform.yaml
+name: example-platform
+transport: http
+url: "https://platform.example.com/_mcp"
+auth:
+  type: oauth_client_credentials
+  token_url: "https://platform.example.com/oauth/token"
+  client_id: "${EXAMPLE_PLATFORM_CLIENT_ID}"
+  client_secret: "${EXAMPLE_PLATFORM_CLIENT_SECRET}"
+  scope: "platform:read platform:write"   # optional; omit if the server needs none
+headers:                                  # optional; static headers still apply
+  X-Request-Source: "genus-os"
+protocol: "2026-07-28"                    # if the server is stateless; default legacy
+agents: ["main"]
+timeout_seconds: 30
+tools_allowed:
+  - search_actions
+  - describe_action
+  - call_action
+read_only:
+  - search_actions
+  - describe_action
+```
+
+How it behaves:
+
+- **`${VAR}` placeholders resolve from the engine's environment**, exactly as
+  in `headers:`. Keep the client id and secret in SOPS, never in the YAML.
+- **Before every request** the engine sends `Authorization: Bearer <token>`.
+  The token is minted with `grant_type=client_credentials` (secret in the form
+  body) and cached until 60 seconds before its `expires_in` (half its lifetime
+  for a token that lives two minutes or less, and five minutes when the server
+  sends no `expires_in`); a burst of calls makes one token request. It replaces
+  any static `Authorization` in `headers:`, whatever its case, and every other
+  static header is still sent.
+- **A 401 from the MCP server** drops the token that request carried (not one
+  another request has minted since), mints a new one and retries the request
+  **once**.
+- **Errors are reported by HTTP status only.** Any response from the MCP
+  server outside 2xx (a redirect included; redirects are never followed)
+  reaches the agent as `answered HTTP <status>`, never with the server's body,
+  which may echo the token. A 404 to a request that carried an
+  `Mcp-Session-Id` the engine was granted still counts as an expired session:
+  the engine opens a new one and retries the call once (a handshake that fails
+  drops the session id it was given; handshakes run one at a time, and a call
+  whose session another call already renewed retries on the renewal). No
+  other status is retried, and a stateless adapter never retries. A refusal from the token endpoint
+  carries the HTTP status and the OAuth `error` code only when it is one RFC
+  6749 defines (`invalid_client`, `invalid_scope` and the like), never
+  `error_description`, since servers echo the rejected credential there.
+- **A failure never hides the adapter's tools.** A failed mint, or any
+  response outside 2xx (after the 401 retry), fails tool discovery instead of
+  looking like a server with no tools, so nothing is cached and the next run
+  tries again. A tool call gets the same failure as an error result, and
+  `mcp_read_resource` reports it as a failed read (a top-level `error`), so a
+  workflow step that depends on it does not run.
+- **Neither the secret nor a token is ever logged.** The engine log names the
+  adapter and the client id only.
+- **Exportable.** `genus agent export --include-adapters` keeps `type` and
+  `scope` and replaces `token_url`, `client_id` and `client_secret` with
+  `${NAME}` references listed in `requires.secrets`; the receiving instance
+  registers its own client.
+
+Refused at load, with the reason in the engine log (same as an unknown
+`transport:` — an auth block the engine cannot honour must not load as an
+unauthenticated adapter):
+
+- an `auth.type` other than `oauth_client_credentials`, an `auth:` that is
+  not a mapping, or an `auth:` key left empty;
+- `auth:` on a `stdio` adapter (it applies to `http` only; a stdio server takes
+  its credentials through `env:`);
+- a missing `token_url`, `client_id` or `client_secret`, including one whose
+  `${VAR}` is unset in the environment;
+- a `token_url` or adapter `url` that is not `https://`. Plain `http://` is
+  allowed only to a loopback host (`localhost`, `127.0.0.0/8`, `::1`), for a
+  sidecar or a local development server: the secret rides the token request
+  and the token rides every MCP request, so neither may cross a network in
+  the clear. A plaintext loopback request always connects directly, ignoring
+  `HTTP_PROXY` and `ALL_PROXY`; `https` requests honour them as usual.
 
 ## Verify
 

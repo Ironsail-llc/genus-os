@@ -83,6 +83,11 @@ _ENV_SHAPED = re.compile(r"[A-Z][A-Z0-9_]{0,127}")
 #: would turn ``transport: http`` into a variable the far side has to set.
 _ADAPTER_SECRET_SECTIONS = ("headers", "env")
 
+#: Fields of an adapter's OAuth ``auth:`` block that always belong to the
+#: receiving instance: its own client registration, and the token endpoint
+#: that issued it. ``type`` and ``scope`` are settings and are carried as is.
+_ADAPTER_AUTH_FIELDS = ("token_url", "client_id", "client_secret")
+
 
 class ExportError(Exception):
     """A refusal, with the findings that caused it.
@@ -228,7 +233,7 @@ def _looks_like_a_credential(key: str, value: str) -> bool:
 def _collapse_adapter(name: str, data: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
     """A copy of *data* with credential values replaced by ``${NAME}`` references.
 
-    Three rules, widened after a hostile review exported an adapter carrying a
+    Four rules, widened after a hostile review exported an adapter carrying a
     password in its ``url``, a GitHub token in its ``command`` and an opaque
     session id in a header — while declaring ``requires.secrets: []``.
 
@@ -241,6 +246,8 @@ def _collapse_adapter(name: str, data: dict[str, Any]) -> tuple[dict[str, Any], 
       credential shape, or it reads as an issued identifier. ``MODE: live``
       survives, because turning every setting into a required variable would
       make the bundle unusable rather than safe.
+    * **Under ``auth:``**, ``token_url``, ``client_id`` and ``client_secret``
+      are always parameterised: the far side registers its own client.
     * **``command:`` is never rewritten.** Rewriting an argv element would
       break the command, so a credential there is left where it is — and the
       export gate then refuses the whole bundle, naming the file and line. That
@@ -266,6 +273,18 @@ def _collapse_adapter(name: str, data: dict[str, Any]) -> tuple[dict[str, Any], 
         if key in _ADAPTER_SECRET_SECTIONS and isinstance(value, dict):
             collapsed[key] = {
                 inner: parameterise(name, str(inner), raw, always=key == "headers")
+                for inner, raw in value.items()
+            }
+            continue
+        if key == "auth" and isinstance(value, dict):
+            collapsed[key] = {
+                inner: (
+                    # A scalar of any type: an unquoted numeric client_id is a
+                    # string at runtime, and must not ship as the source's own.
+                    parameterise(name, str(inner), str(raw), always=True)
+                    if inner in _ADAPTER_AUTH_FIELDS and isinstance(raw, str | int | float)
+                    else raw
+                )
                 for inner, raw in value.items()
             }
             continue
