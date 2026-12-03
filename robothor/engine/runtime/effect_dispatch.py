@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -86,7 +87,14 @@ def _audit_held(
 # does not have: the schema is older than this release.
 _SCHEMA_BEHIND_CODES = frozenset({"42703", "42P01"})
 _SCHEMA_BEHIND_ALERT_ID = "effect-admission-schema-behind"
+# After a page that reached no one, wait this long before trying again. An
+# undelivered alert records no cooldown, so retrying on every refused write
+# would make one full pager attempt (and one fallback row) per write.
+_SCHEMA_ALERT_RETRY_SECONDS = 300.0
+# True while a page is in flight or once one was delivered: never page again.
 _schema_behind_alerted = False
+# Monotonic time before which a failed page is not retried.
+_schema_behind_retry_at = 0.0
 
 
 def _schema_behind(exc: BaseException) -> str | None:
@@ -106,7 +114,7 @@ def _schema_behind(exc: BaseException) -> str | None:
 def _page_schema_behind(missing: str) -> None:
     """Page once per process, in the background: the refusal never waits on it."""
     global _schema_behind_alerted
-    if _schema_behind_alerted:
+    if _schema_behind_alerted or time.monotonic() < _schema_behind_retry_at:
         return
     _schema_behind_alerted = True
     from robothor.engine.task_registry import get_task_registry
@@ -116,14 +124,20 @@ def _page_schema_behind(missing: str) -> None:
         get_task_registry().spawn(send, name="effect-schema-alert")
     except Exception:
         send.close()  # never started; closing an already-closed coroutine is a no-op
-        _schema_behind_alerted = False
+        _rearm_after_failed_page()
         logger.warning("Could not schedule the schema-behind alert", exc_info=True)
 
 
+def _rearm_after_failed_page() -> None:
+    """A later refusal may page again, once the retry backoff has passed."""
+    global _schema_behind_alerted, _schema_behind_retry_at
+    _schema_behind_alerted = False
+    _schema_behind_retry_at = time.monotonic() + _SCHEMA_ALERT_RETRY_SECONDS
+
+
 async def _send_schema_alert(missing: str) -> None:
-    """An undelivered page re-arms the flag so a later refusal tries again;
-    repeats of a delivered one are held back by the alert_id cooldown."""
-    global _schema_behind_alerted
+    """An undelivered page re-arms paging after a backoff; a delivered one is
+    never repeated by this process."""
     delivered = False
     try:
         from robothor.engine import alerts
@@ -140,7 +154,7 @@ async def _send_schema_alert(missing: str) -> None:
     except Exception:
         logger.warning("Schema-behind alert failed", exc_info=True)
     if not delivered:
-        _schema_behind_alerted = False
+        _rearm_after_failed_page()
 
 
 def _unknown(identifier: Any, message: str) -> dict[str, Any]:
