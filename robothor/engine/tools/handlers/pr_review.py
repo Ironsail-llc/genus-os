@@ -142,6 +142,25 @@ def _telegram_notify() -> Any:
     return notify
 
 
+def _down_alert(tenant_id: str) -> Any:
+    """Page the operator when a run's reviews all failed. One stable id per
+    tenant, so the alert cooldown keeps a two-minute cron from repeating it."""
+
+    async def raise_alert(title: str, body: str) -> None:
+        from robothor.engine.alerts import alert
+
+        await alert(
+            "critical",
+            title,
+            body,
+            alert_id=f"pr_review_down:{tenant_id}",
+            kind="pr_review_down",
+            tenant_id=tenant_id,
+        )
+
+    return raise_alert
+
+
 def _job_state(tenant_id: str) -> Any:
     """``job_id -> (status, finished_at)`` for the intake's orphaned-review check."""
 
@@ -434,6 +453,7 @@ async def _work(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             wait=wait,
             finalize=finalize,
             notify=_telegram_notify(),
+            alert=_down_alert(ctx.tenant_id),
         )
     finally:
         _WORKING.discard(ctx.tenant_id)

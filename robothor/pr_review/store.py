@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ACTIVE_STATUSES",
+    "ASKED_SOURCES",
     "FINAL_STATUSES",
     "FINDINGS_OPEN_STATUSES",
     "MemoryStore",
@@ -51,6 +52,9 @@ ACTIVE_STATUSES: frozenset[str] = frozenset({"queued", "reviewing", "posting"})
 FINAL_STATUSES: frozenset[str] = frozenset({"approved", "changes_requested", "commented"})
 #: A posted review that left findings open: its threads may get answers.
 FINDINGS_OPEN_STATUSES: frozenset[str] = frozenset({"changes_requested", "commented"})
+#: ``source`` of a row someone asked for: a GitHub review request, a link in a
+#: review space, the operator. ``github`` is a row the watch found on its own.
+ASKED_SOURCES: frozenset[str] = frozenset({"review_request", "chat", "operator"})
 
 
 def _now() -> datetime:
@@ -147,6 +151,7 @@ class PrReviewStore(Protocol):
     async def list_active(self, tenant_id: str) -> list[PrReviewRow]: ...
     async def list_failed(self, tenant_id: str) -> list[PrReviewRow]: ...
     async def list_with_findings(self, tenant_id: str) -> list[PrReviewRow]: ...
+    async def list_followed(self, tenant_id: str) -> list[PrReviewRow]: ...
     async def list_all(self, tenant_id: str) -> list[PrReviewRow]: ...
     async def list_messages(self, tenant_id: str, since: datetime) -> list[dict[str, Any]]: ...
     async def message_seen(self, tenant_id: str, name: str) -> bool: ...
@@ -243,6 +248,13 @@ class MemoryStore:
 
     async def list_with_findings(self, tenant_id: str) -> list[PrReviewRow]:
         return [r for r in self._all(tenant_id) if r.status in FINDINGS_OPEN_STATUSES]
+
+    async def list_followed(self, tenant_id: str) -> list[PrReviewRow]:
+        return [
+            r
+            for r in self._all(tenant_id)
+            if r.status != "closed" and (r.source in ASKED_SOURCES or r.chat_thread)
+        ]
 
     async def list_all(self, tenant_id: str) -> list[PrReviewRow]:
         return self._all(tenant_id)
@@ -526,6 +538,14 @@ class PgStore:
     async def list_with_findings(self, tenant_id: str) -> list[PrReviewRow]:
         return await asyncio.to_thread(
             self._select, tenant_id, "status IN ('changes_requested', 'commented')", ()
+        )
+
+    async def list_followed(self, tenant_id: str) -> list[PrReviewRow]:
+        return await asyncio.to_thread(
+            self._select,
+            tenant_id,
+            "status <> 'closed' AND (source = ANY(%s) OR chat_thread <> '')",
+            (sorted(ASKED_SOURCES),),
         )
 
     async def list_all(self, tenant_id: str) -> list[PrReviewRow]:

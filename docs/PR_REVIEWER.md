@@ -38,7 +38,17 @@ any time  pr_review_status (read-only) → in flight, queue order, latency, aler
 repositories watched proactively (`ROBOTHOR_PR_REVIEW_WATCH_REPOS`) and their
 ticket prefixes. A requested pull request the token cannot read (404, no
 access) is logged as a warning and listed under `unreadable` in the intake
-result, never dropped silently. A row and its clone directory use the
+result, never dropped silently.
+
+**Asked once, then followed.** With `ROBOTHOR_PR_REVIEW_WATCH_REPOS` off, a
+pull request nobody asked about is never reviewed, however long it stays open.
+One that was asked for (any of the three ways above) is followed from then on:
+each new push is re-reviewed without asking again, until it is merged or
+closed (its row is then retired, and its repository is no longer listed), or the operator stops it with `pr_review_intake(pr=..., action="skip")`.
+GitHub drops a review request once the review is posted, which is why the
+request alone cannot bring the next push back. Choose `true` only when every
+pull request in the listed repositories should be reviewed the moment it is
+opened: on a busy organisation that is hundreds of reviews a day. A row and its clone directory use the
 repository's casing as configured, or GitHub's own (`base.repo.full_name`)
 for one not listed — never how someone typed it.
 
@@ -353,7 +363,7 @@ never left running.
    | Setting | What to set |
    |---|---|
    | `ROBOTHOR_PR_REVIEW_REPOS` | `owner/repo,owner/other` — the repositories it watches and their ticket prefixes (`owner/repo:PREFIX`); requested reviews are done in any repository the token can read |
-   | `ROBOTHOR_PR_REVIEW_WATCH_REPOS` | `false` (default) reviews only pull requests posted in Chat or requesting the bot; `true` reviews every open pull request in the repos |
+   | `ROBOTHOR_PR_REVIEW_WATCH_REPOS` | `false` (default) reviews a pull request once someone asked (posted in Chat, requesting the bot, or the operator), then re-reviews its later pushes; `true` reviews every open pull request in the repos |
    | `ROBOTHOR_PR_REVIEW_WATCH_ORGS` | GitHub organisation logins (comma-separated) whose every non-archived repository the token can read is watched; pull requests already open at the first search are baselined (see [Watching whole organisations](#how-it-works)); empty (default) watches none |
    | `ROBOTHOR_PR_REVIEW_EXCLUDE_REPOS` | `owner/repo` (comma-separated, any case) never watched through an organisation and not accepted by the Chat owner rule |
    | `ROBOTHOR_PR_REVIEW_CHAT_SPACE` | `spaces/…` to watch and announce in — comma-separated for several review channels, each watched the same way, every answer going back to the space the PR was posted in; empty, with `_CHAT_ALL_SPACES` off, for GitHub only |
@@ -652,6 +662,15 @@ coding jobs in flight:
 - **paired** — only with [paired reviewers](#paired-reviewers) configured:
   how this reviewer compares with each peer. See
   [Comparing a pair](#comparing-a-pair).
+
+**When reviews fail.** Each review that fails is logged as a warning with its
+reason (`pr_review_work <repo>#<n>: <status>: <reason>`). A run in which
+reviews were tried, none was posted and every one failed raises one critical
+alert, `pr_review_down`, listing the reasons: a full workspace volume, a model
+provider's usage limit, a lost token. It carries one id per tenant, so the
+alert cooldown keeps the cron from repeating it. A review job that fails
+removes its worktree, and a job the provider refused for usage ends at once
+with `provider usage limit: <the provider's message>`.
 
 Main opts into it: the operator can ask "how are reviews going?", "where is
 #123?" or "give me the week's review report" (`since_hours=168`), and main can
