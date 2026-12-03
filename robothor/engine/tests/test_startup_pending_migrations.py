@@ -1,0 +1,161 @@
+"""The engine says so, loudly, when it starts on a database behind its code.
+
+An instance ran for days against a database several migrations behind, every
+agent write refused, and nobody was told. The startup check asked
+``migrate.status()``, which needs CREATE on the schema; the engine's
+least-privilege role has none, so the probe raised and the warning was
+swallowed at DEBUG. It could never fire on a correctly configured instance.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+
+from robothor.engine import daemon
+
+
+class DeniedError(RuntimeError):
+    """What psycopg2 raises when the role may not CREATE TABLE."""
+
+    pgcode = "42501"
+
+
+class _Migration:
+    def __init__(self, mid: str) -> None:
+        self.migration_id = mid
+        self.version = "1"
+        self.filename = f"{mid}.sql"
+        self.source = "crm"
+        self.checksum = "c" * 64
+
+
+class _Cursor:
+    def __init__(self, applied: list[tuple]) -> None:
+        self._applied = applied
+        self._result: list[Any] = []
+
+    def execute(self, sql: str, _params: Any = None) -> None:
+        if "to_regclass" in sql:
+            self._result = [("schema_migrations_v2",)]
+        else:
+            self._result = list(self._applied)
+
+    def fetchone(self) -> Any:
+        return self._result[0]
+
+    def fetchall(self) -> list[Any]:
+        return list(self._result)
+
+
+class _SelectOnlyConnection:
+    def __init__(self, applied: list[tuple]) -> None:
+        self._applied = applied
+
+    def cursor(self) -> _Cursor:
+        return _Cursor(self._applied)
+
+
+@pytest.fixture
+def least_privilege_ledger(monkeypatch):
+    """A database one migration behind, reachable only by SELECT."""
+
+    def _denied(*_a: Any, **_k: Any) -> Any:
+        raise DeniedError("permission denied for schema public")
+
+    @contextlib.contextmanager
+    def _get_connection(*_a: Any, **_k: Any):
+        yield _SelectOnlyConnection([("001", "1", "001.sql", "crm", "c" * 64, None)])
+
+    monkeypatch.setattr("robothor.db.migrate.status", _denied)
+    monkeypatch.setattr(
+        "robothor.db.migrate._discover",
+        lambda *_a, **_k: [_Migration("001"), _Migration("120_agent_writes")],
+    )
+    monkeypatch.setattr("robothor.db.migrate.get_connection", _get_connection)
+
+
+@pytest.fixture
+def mock_alert(monkeypatch) -> AsyncMock:
+    fake = AsyncMock(return_value=True)
+    monkeypatch.setattr("robothor.engine.alerts.alert", fake)
+    return fake
+
+
+def test_pending_migrations_are_an_error_even_for_a_least_privilege_role(
+    least_privilege_ledger, caplog
+) -> None:
+    with caplog.at_level(logging.DEBUG, logger=daemon.logger.name):
+        daemon._log_pending_migrations()
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    message = errors[0].getMessage()
+    assert "120_agent_writes" in message
+    assert "genus migrate" in message
+    assert "degrade to the older shape" not in message
+
+
+def test_nothing_pending_logs_no_error_and_raises_no_alert(monkeypatch, caplog, mock_alert):
+    monkeypatch.setattr(
+        "robothor.db.migrate.status_with_fallback",
+        lambda *_a, **_k: [{"migration_id": "001", "status": "applied"}],
+    )
+    with caplog.at_level(logging.DEBUG, logger=daemon.logger.name):
+        daemon._log_pending_migrations()
+    asyncio.run(daemon._alert_pending_migrations())
+
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    mock_alert.assert_not_called()
+
+
+def test_a_probe_that_fails_for_another_reason_is_a_warning_with_the_reason(
+    monkeypatch, caplog
+) -> None:
+    def _raise(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("ledger unreadable: connection reset")
+
+    monkeypatch.setattr("robothor.db.migrate.status_with_fallback", _raise)
+    with caplog.at_level(logging.DEBUG, logger=daemon.logger.name):
+        daemon._log_pending_migrations()  # must not raise
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "RuntimeError" in warnings[0].getMessage()
+    assert "connection reset" in warnings[0].getMessage()
+
+
+def test_the_startup_check_hands_its_pending_list_to_the_alert(
+    least_privilege_ledger, mock_alert
+) -> None:
+    daemon._log_pending_migrations()
+    asyncio.run(daemon._alert_pending_migrations())
+
+    mock_alert.assert_awaited_once()
+    args, kwargs = mock_alert.call_args
+    assert "120_agent_writes" in " ".join(str(a) for a in args)
+
+
+def test_the_alert_pages_once_at_critical_with_a_stable_id(mock_alert) -> None:
+    asyncio.run(daemon._alert_pending_migrations(["120_agent_writes"]))
+
+    mock_alert.assert_awaited_once()
+    args, kwargs = mock_alert.call_args
+    assert args[0] == "critical"
+    assert kwargs["alert_id"] == "db-migrations-pending"
+    assert kwargs.get("kind")
+    body = " ".join(str(a) for a in args[1:])
+    assert "120_agent_writes" in body
+    assert "genus migrate" in body
+
+
+def test_an_alert_that_raises_never_breaks_startup(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "robothor.engine.alerts.alert", AsyncMock(side_effect=RuntimeError("telegram down"))
+    )
+    asyncio.run(daemon._alert_pending_migrations(["120_agent_writes"]))
