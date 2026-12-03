@@ -603,3 +603,49 @@ def test_a_world_writable_primary_is_not_trusted_either(tmp_path, monkeypatch, m
 
     assert not _stamps_under(primary)
     assert _stamps_under(runtime / "engine-alert-cooldown")
+
+
+# ── a rollback is not an incident ───────────────────────────────────────────
+
+
+def test_a_schema_only_ahead_of_this_release_is_a_warning_not_a_page(
+    monkeypatch, caplog, mock_alert
+) -> None:
+    """AHEAD alone is what a supported rollback leaves: the migrator starts
+    with a warning, `genus migrate --status` succeeds, and the doctor says
+    the release runs. Paging "writes may be refused" there would be false."""
+    _ledger_rows(
+        monkeypatch,
+        [
+            {"migration_id": "001", "status": "applied"},
+            {"migration_id": "999_newer_feature", "status": "AHEAD"},
+        ],
+    )
+    with caplog.at_level(logging.DEBUG, logger=daemon.logger.name):
+        daemon._log_pending_migrations()
+    _start()
+
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "999_newer_feature" in warnings[0] and "roll forward" in warnings[0]
+    mock_alert.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"migration_id": "998_gone", "status": "MISSING"},
+        {"migration_id": "001_baseline", "status": "baseline-unadopted"},
+    ],
+)
+def test_other_conflicts_alone_still_page(monkeypatch, caplog, mock_alert, row) -> None:
+    _ledger_rows(monkeypatch, [{"migration_id": "002", "status": "applied"}, row])
+    with caplog.at_level(logging.DEBUG, logger=daemon.logger.name):
+        daemon._log_pending_migrations()
+    _start()
+
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1 and row["migration_id"] in errors[0]
+    mock_alert.assert_awaited_once()
+    assert mock_alert.call_args.kwargs["alert_id"] == "db-migration-ledger-conflict"
