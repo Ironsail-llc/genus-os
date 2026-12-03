@@ -474,10 +474,14 @@ later upgrade cannot tell it apart from an empty database.
 When the engine connects as a least-privilege role, that role cannot create
 tables, so run `genus migrate` as the account that owns the schema — for example
 `ROBOTHOR_DB_USER=<schema-owner> genus migrate`. The engine checks the ledger
-read-only at startup: if a migration is pending, or the ledger was never
-initialised, it logs an error and raises one critical alert, because writes may
-be refused until it is fixed. Restarts inside `ROBOTHOR_ALERT_COOLDOWN_SECONDS`
-do not page again for the same pending set. The stamp lives in
+read-only at startup. If a migration is pending, the ledger was never
+initialised, or the ledger holds a verdict `genus migrate` cannot fix (DRIFT,
+MISSING, AHEAD, an unadopted baseline), it logs an error and raises one
+critical alert, because writes may be refused until it is fixed. For the last
+two, the alert sends you to `genus doctor --only db.migrations`, which the
+least-privilege role can run (`genus migrate --status` needs the schema owner).
+Restarts inside `ROBOTHOR_ALERT_COOLDOWN_SECONDS` do not page again for the
+same condition. The stamp lives in
 `ROBOTHOR_ALERT_STATE_DIR` when the engine can write it. The root-run pager
 usually creates that directory as root, and then the stamp goes to
 `ROBOTHOR_ALERT_FALLBACK_STATE_DIR` if set, otherwise to `engine-alert-cooldown`
