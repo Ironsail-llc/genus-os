@@ -583,7 +583,6 @@ def _re_appender() -> dict:
     return spec
 
 
-
 def test_sync_check_reports_a_list_a_patch_sets_outright_in_another_order(fleet, capsys) -> None:
     """A patch that sets a whole list decides its order (a fallback list is
     tried first to last), so the check compares that list's order exactly."""

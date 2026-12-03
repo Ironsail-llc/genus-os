@@ -55,7 +55,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -69,6 +69,9 @@ from robothor.templates.safety import (
     validate_identifier,
     workspace_path,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -1969,7 +1972,10 @@ def _owner_of(instance: Path, agent_id: str) -> str | None:
         record = InstanceConfig.load(instance).installed_agents.get(agent_id)
     except (ValueError, OSError, yaml.YAMLError):
         return None
-    return _plugin_source(record)
+    source = record.get("source") if isinstance(record, dict) else None
+    if isinstance(source, str) and source.startswith("plugin:"):
+        return canonical(source.split(":", 1)[1])
+    return None
 
 
 def _reconcile_owners(
@@ -2421,6 +2427,10 @@ def missing_patches(
         for n, d in found.items()
         if lockfile.refusal_for(d, lock) != lockfile.DISABLED_REASON
     }
+    reordered = {
+        agent.agent_id: (owner, _appended_keys(foreign))
+        for owner, agent, _, foreign in _rerendered(root, instance, ledger, found, eligible)
+    }
     missing: list[MissingPatch] = []
     for name, dist in sorted(found.items()):
         name = canonical(name)
@@ -2432,64 +2442,53 @@ def missing_patches(
         missing.extend(
             MissingPatch(name, agent_id)
             for agent_id in _would_patch(
-                root, declared.patches, ledger.get(name), _shipped_by_others(instance, name, found)
+                root,
+                declared.patches,
+                ledger.get(name),
+                {a: keys for a, (owner, keys) in reordered.items() if owner != name},
             )
         )
     missing.extend(_out_of_order(root, instance, ledger, found, eligible))
     return list(dict.fromkeys(missing))
 
 
-def _shipped_by_others(instance: Path, dist: str, found: dict[str, Any]) -> set[str]:
-    """Agents another installed plugin ships (their owner re-renders them)."""
-    installed = {canonical(n) for n in found}
+def _appended_keys(foreign: list[Foreign]) -> set[str]:
+    """The list keys *foreign* patches append to: the lists whose order
+    :func:`_out_of_order` checks against the owner's re-render."""
     return {
-        agent_id
-        for agent_id, record in _registered_agents(instance).items()
-        if (owner := _plugin_source(record)) and owner != dist and owner in installed
+        key
+        for _, raw, _ in foreign
+        for key in (raw.get("append") if isinstance(raw, dict) else None) or {}
     }
 
 
-def _registered_agents(instance: Path) -> dict[str, Any]:
-    """``installed.yaml``'s agents, read without creating anything (unlike
-    ``InstanceConfig.load``): empty when the instance directory is absent or
-    the registry cannot be read."""
-    from robothor.templates.instance import InstanceConfig
-
-    if not instance.is_dir():
-        return {}
-    try:
-        return InstanceConfig(instance.resolve(strict=True)).installed_agents
-    except (ValueError, OSError, yaml.YAMLError):
-        return {}
-
-
-def _plugin_source(record: Any) -> str | None:
-    """The plugin an install-registry record says ships the agent, if any."""
-    source = record.get("source") if isinstance(record, dict) else None
-    if isinstance(source, str) and source.startswith("plugin:"):
-        return canonical(source.split(":", 1)[1])
-    return None
-
-
-def _unordered(value: Any) -> Any:
-    """*value* with every list's order dropped, for comparing contents."""
-    if isinstance(value, dict):
-        return {k: _unordered(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return sorted((_unordered(v) for v in value), key=repr)
-    return value
+def _ignore_order_at(data: Any, keys: set[str]) -> None:
+    """Sort the lists at *keys* in *data* in place, to compare their contents."""
+    for key in keys:
+        try:
+            found = _list_at(data, key, create=False) if isinstance(data, dict) else None
+        except AssetError:
+            continue
+        if found is not None:
+            found.sort(key=repr)
 
 
 def _would_patch(
-    root: Path, patches: tuple[Any, ...], previous: Any, shipped: set[str] | None = None
+    root: Path,
+    patches: tuple[Any, ...],
+    previous: Any,
+    reordered: dict[str, set[str]] | None = None,
 ) -> list[str]:
     """The agents apply's patch steps would change (or refuse), found by
     running exactly those steps -- the same sections, in the same order --
     on scratch copies of the agents.
 
-    On an agent another plugin ships (*shipped*), the owner's re-render
-    after those steps decides list order (and :func:`_out_of_order` checks
-    it), so there the lists are compared by their contents."""
+    *reordered* maps an agent another plugin ships, and that a sync
+    re-renders, to the appended lists whose order the re-render decides
+    after those steps (and :func:`_out_of_order` checks): only those lists
+    are compared by their contents. Every other list -- one a patch sets
+    outright, or any list on an agent nothing re-renders -- is compared in
+    order, as a sync would write it."""
     found = previous.get("patches") if isinstance(previous, dict) else None
     before = {p.get("agent"): p for p in found or [] if isinstance(p, dict)}
     copies: dict[str, Path] = {}
@@ -2522,8 +2521,9 @@ def _would_patch(
             original = root / "docs" / "agents" / f"{agent_id}.yaml"
             after = yaml.safe_load(copied.read_text(encoding="utf-8"))
             before = yaml.safe_load(original.read_text(encoding="utf-8"))
-            if agent_id in (shipped or set()):
-                after, before = _unordered(after), _unordered(before)
+            unordered = (reordered or {}).get(agent_id, set())
+            _ignore_order_at(after, unordered)
+            _ignore_order_at(before, unordered)
             if after != before:
                 changed.append(agent_id)
     return changed + failed
@@ -2538,10 +2538,40 @@ def _out_of_order(
 ) -> list[MissingPatch]:
     """Patches whose lists on a plugin-shipped agent are not in the order
     the owner's re-render gives (its render, then every patch in name
-    order) -- what a sync would rewrite. An agent the operator edited is
-    left out: sync keeps it as it is."""
+    order) -- what a sync would rewrite."""
     by_name = {canonical(n): d for n, d in found.items()}
     out: list[MissingPatch] = []
+    for owner, agent, current, foreign in _rerendered(root, instance, ledger, found, eligible):
+        version = str(getattr(by_name[owner], "version", "") or "")
+        expected = _with_foreign_patches(
+            _render(agent, owner, version, root, instance).manifest, foreign
+        )
+        for dist, raw, _ in foreign:
+            for key in (raw.get("append") if isinstance(raw, dict) else None) or {}:
+                try:
+                    differs = _list_at(current, key, create=False) != _list_at(
+                        expected, key, create=False
+                    )
+                except AssetError:
+                    differs = True
+                if differs and MissingPatch(dist, agent.agent_id) not in out:
+                    out.append(MissingPatch(dist, agent.agent_id))
+    return out
+
+
+def _rerendered(
+    root: Path,
+    instance: Path,
+    ledger: dict[str, Any],
+    found: dict[str, Any],
+    eligible: set[str],
+) -> Iterator[tuple[str, AgentDecl, dict[str, Any], list[Foreign]]]:
+    """Each plugin-shipped agent with other plugins' patches on it that a
+    sync re-renders, so the re-render decides its patched lists' order:
+    ``(owner, agent, manifest on disk, foreign patches)``. Left out: an
+    owner that is disabled, not installed or never synced, and an agent the
+    operator edited -- sync keeps that one as it is."""
+    by_name = {canonical(n): d for n, d in found.items()}
     for owner, entry in sorted(ledger.items()):
         if owner not in eligible or owner not in by_name or not isinstance(entry, dict):
             continue
@@ -2559,21 +2589,7 @@ def _out_of_order(
                 target, written.get("manifest"), patched
             ):
                 continue
-            version = str(getattr(by_name[owner], "version", "") or "")
-            expected = _with_foreign_patches(
-                _render(agent, owner, version, root, instance).manifest, foreign
-            )
-            for dist, raw, _ in foreign:
-                for key in (raw.get("append") if isinstance(raw, dict) else None) or {}:
-                    try:
-                        differs = _list_at(current, key, create=False) != _list_at(
-                            expected, key, create=False
-                        )
-                    except AssetError:
-                        differs = True
-                    if differs and MissingPatch(dist, agent.agent_id) not in out:
-                        out.append(MissingPatch(dist, agent.agent_id))
-    return out
+            yield owner, agent, current, foreign
 
 
 @dataclass
