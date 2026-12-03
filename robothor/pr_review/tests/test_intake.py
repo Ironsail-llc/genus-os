@@ -1152,3 +1152,46 @@ async def test_pg_store_list_followed_is_the_open_rows_someone_asked_for(monkeyp
     where, params = seen[0]
     assert "status <> 'closed'" in where and "chat_thread <> ''" in where
     assert set(params[0]) == {"review_request", "chat", "operator"}
+
+
+async def test_a_followed_pull_request_that_merged_is_retired_and_its_repo_no_longer_listed(env):
+    """Asked, approved, merged at that head: the row must not keep its
+    repository on the every-tick listing for ever."""
+    env["github"].add(make_pr(7, SHA1))
+    env["github"].requested = [(REPO, 7)]
+    cfg = _cfg(**_ASKED)
+    await _run(env, cfg)
+    await _finish(env, status="approved")
+    env["github"].requested = []
+    env["github"].add(make_pr(7, SHA1, state="closed"))
+    listed: list[str] = []
+    real = env["github"].list_open_prs
+
+    async def counting(repo):
+        listed.append(repo)
+        return await real(repo)
+
+    env["github"].list_open_prs = counting
+    await _run(env, cfg)
+    assert (await env["store"].get(TENANT, REPO, 7)).status == "closed"
+    assert listed == [REPO]
+    await _run(env, cfg)
+    assert listed == [REPO]  # nothing followed there any more
+
+
+async def test_a_followed_pull_request_missing_from_a_capped_listing_is_kept(env):
+    """The listing is capped; a pull request it left out but that is still
+    open is not retired."""
+    env["github"].add(make_pr(7, SHA1))
+    env["github"].requested = [(REPO, 7)]
+    cfg = _cfg(**_ASKED)
+    await _run(env, cfg)
+    await _finish(env, status="approved")
+    env["github"].requested = []
+
+    async def empty(repo):
+        return []
+
+    env["github"].list_open_prs = empty
+    await _run(env, cfg)
+    assert (await env["store"].get(TENANT, REPO, 7)).status == "approved"
