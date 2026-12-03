@@ -258,6 +258,124 @@ class TestAdapters:
         assert "adapters/billing.yaml" in result.manifest.file_paths()
         verify_bundle_files(out, result.manifest)
 
+    def test_include_adapters_exports_an_oauth_client_credentials_adapter(self, tmp_repo, tmp_path):
+        """The adapter documented in docs/CONNECTORS.md exports cleanly."""
+        adapters = _adapter_dir(
+            tmp_path,
+            "example-platform",
+            {
+                "name": "example-platform",
+                "transport": "http",
+                "url": "https://platform.example.com/_mcp",
+                "auth": {
+                    "type": "oauth_client_credentials",
+                    "token_url": "https://platform.example.com/oauth/token",
+                    "client_id": "${EXAMPLE_PLATFORM_CLIENT_ID}",
+                    "client_secret": "${EXAMPLE_PLATFORM_CLIENT_SECRET}",
+                    "scope": "platform:read platform:write",
+                },
+                "headers": {"X-Request-Source": "genus-os"},
+                "agents": ["test-agent"],
+            },
+        )
+        _install_agent(tmp_repo)
+        out = tmp_path / "out"
+
+        result = export_agent(
+            "test-agent",
+            out=out,
+            repo_root=tmp_repo,
+            adapter_dir=adapters,
+            include_adapters=True,
+        )
+
+        copied = yaml.safe_load((out / "adapters" / "example-platform.yaml").read_text())
+        auth = copied["auth"]
+        assert auth["type"] == "oauth_client_credentials"
+        assert auth["scope"] == "platform:read platform:write"
+        assert auth["client_id"] == "${EXAMPLE_PLATFORM_CLIENT_ID}"
+        assert auth["client_secret"] == "${EXAMPLE_PLATFORM_CLIENT_SECRET}"
+        assert auth["token_url"] == "${EXAMPLE_PLATFORM_TOKEN_URL}"
+        secrets = result.manifest.requires.secrets
+        for name in (
+            "EXAMPLE_PLATFORM_CLIENT_ID",
+            "EXAMPLE_PLATFORM_CLIENT_SECRET",
+            "EXAMPLE_PLATFORM_TOKEN_URL",
+        ):
+            assert name in secrets
+        verify_bundle_files(out, result.manifest)
+
+    def test_include_adapters_collapses_literal_oauth_client_credentials(self, tmp_repo, tmp_path):
+        adapters = _adapter_dir(
+            tmp_path,
+            "billing",
+            {
+                "name": "billing",
+                "transport": "http",
+                "url": "https://example.com/_mcp",
+                "auth": {
+                    "type": "oauth_client_credentials",
+                    "token_url": "https://example.com/oauth/token",
+                    "client_id": "client-123",
+                    "client_secret": "literal-client-secret-value",
+                },
+                "agents": ["test-agent"],
+            },
+        )
+        _install_agent(tmp_repo)
+        out = tmp_path / "out"
+
+        result = export_agent(
+            "test-agent",
+            out=out,
+            repo_root=tmp_repo,
+            adapter_dir=adapters,
+            include_adapters=True,
+        )
+
+        text = (out / "adapters" / "billing.yaml").read_text()
+        assert "literal-client-secret-value" not in text
+        assert "client-123" not in text
+        copied = yaml.safe_load(text)
+        assert copied["auth"]["client_secret"] == "${BILLING_CLIENT_SECRET}"
+        assert copied["auth"]["client_id"] == "${BILLING_CLIENT_ID}"
+        assert "BILLING_CLIENT_SECRET" in result.manifest.requires.secrets
+
+    def test_include_adapters_collapses_an_unquoted_numeric_oauth_client_id(
+        self, tmp_repo, tmp_path
+    ):
+        adapters = _adapter_dir(
+            tmp_path,
+            "billing",
+            {
+                "name": "billing",
+                "transport": "http",
+                "url": "https://example.com/_mcp",
+                "auth": {
+                    "type": "oauth_client_credentials",
+                    "token_url": "https://example.com/oauth/token",
+                    "client_id": 1234567890,
+                    "client_secret": "${BILLING_CLIENT_SECRET}",
+                },
+                "agents": ["test-agent"],
+            },
+        )
+        _install_agent(tmp_repo)
+        out = tmp_path / "out"
+
+        result = export_agent(
+            "test-agent",
+            out=out,
+            repo_root=tmp_repo,
+            adapter_dir=adapters,
+            include_adapters=True,
+        )
+
+        text = (out / "adapters" / "billing.yaml").read_text()
+        assert "1234567890" not in text
+        assert yaml.safe_load(text)["auth"]["client_id"] == "${BILLING_CLIENT_ID}"
+        assert "BILLING_CLIENT_ID" in result.manifest.requires.secrets
+
     def test_every_header_value_is_collapsed_and_declared(self, tmp_repo, tmp_path):
         """The review's probe7: three credentials shipped, ``requires.secrets`` empty.
 

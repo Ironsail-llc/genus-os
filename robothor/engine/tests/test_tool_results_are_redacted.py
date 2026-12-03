@@ -144,8 +144,11 @@ class TestTheEffectsRow:
         with patch.object(effect_results.effects, "get_connection", return_value=conn):
             effect_results.record(context, "e1", "run-1", _credentials_file())
         stored = cursor.execute.call_args.args[1][0]
-        leaked = _leaks(getattr(stored, "adapted", stored))
-        assert not leaked
+        resolution = getattr(stored, "adapted", stored)
+        # Check the stored response itself, not some other bound parameter.
+        assert resolution["source"] == "tool_response"
+        assert "stdout" in resolution["result"]
+        assert not _leaks(resolution)
 
 
 class TestTheCheckpoint:

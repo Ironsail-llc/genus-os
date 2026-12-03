@@ -117,8 +117,9 @@ def get_advertised_toolset() -> frozenset[str] | None:
 
 
 # ── Search hits promoted into a deferred run's toolset ─────────────────
-# A mutable set the runner publishes on a deferred run. `tool_search` adds its
-# top hits; the runner reads it before every model call and advertises their
+# A mutable set the runner publishes on a deferred run, and None on every
+# other run, so an inline sub-agent never inherits its parent's. `tool_search`
+# adds its top hits; the runner reads it before every model call and advertises their
 # real schemas from then on, so the model calls the tool directly instead of
 # through `tool_call`'s property-less `arguments` object. The set is shared,
 # not copied, by the child contexts tool handlers run in, which is the whole
@@ -126,8 +127,8 @@ def get_advertised_toolset() -> frozenset[str] | None:
 _promoted_var: ContextVar[set[str] | None] = ContextVar("_promoted_var", default=None)
 
 
-def set_promotion_sink(sink: set[str]) -> Token[set[str] | None]:
-    """Publish the set this run's promoted tool names collect in."""
+def set_promotion_sink(sink: set[str] | None) -> Token[set[str] | None]:
+    """Publish the set this run's promoted tool names collect in (None: none)."""
     return _promoted_var.set(sink)
 
 
@@ -775,6 +776,11 @@ async def _runtime_denial(
     return None
 
 
+#: Native writes whose handler re-checks the admission fingerprint
+#: (``task_recovery.task_options`` / ``note_recovery.note_options``).
+_FINGERPRINT_CHECKED_WRITES = frozenset({"create_task", "create_note"})
+
+
 async def _execute_tool(
     name: str,
     args: dict[str, Any],
@@ -827,6 +833,25 @@ async def _execute_tool(
         trigger_type=trigger_type,
         person_driven=person_driven,
     )
+    # ── Native task/note ids in their final form, before admission fingerprints them ──
+    # The CRM handler's id guard strips and clears blank optional ids in place,
+    # and these two handlers recompute the admission fingerprint to prove the
+    # write is the authorised one. Normalising here first keeps the two equal.
+    # Only these writes, and only when the native handler owns the call: every
+    # other write keeps the caller's fingerprint (so a retry still finds an
+    # effect recorded before this ran), and an adapter-owned tool receives the
+    # arguments exactly as sent, matching its own schema. The route is decided
+    # once, here: an adapter registered while admission awaits the database
+    # must not receive arguments already rewritten for the native handler.
+    native_only = False
+    if name in _FINGERPRINT_CHECKED_WRITES:
+        from robothor.crm.tool_ids import normalize_id_arguments
+        from robothor.engine.tools import get_registry
+
+        if not get_registry().get_adapter_route(name):
+            normalize_id_arguments(name, args)
+            native_only = True
+
     # ── A `tenant` argument: may this call act in that tenant? ──
     # Decided against the run's OWN context, before anything is reserved or
     # run. The swap itself happens around the handler (cross_tenant.run_handler).
@@ -846,7 +871,12 @@ async def _execute_tool(
 
     from robothor.engine.runtime.effect_dispatch import invoke
 
-    return await invoke(name, args, ctx, lambda: _dispatch_admitted(name, args, ctx, crossing))
+    return await invoke(
+        name,
+        args,
+        ctx,
+        lambda: _dispatch_admitted(name, args, ctx, crossing, native_only=native_only),
+    )
 
 
 async def _dispatch_admitted(
@@ -854,12 +884,15 @@ async def _dispatch_admitted(
     args: dict[str, Any],
     ctx: ToolContext,
     crossing: Any = None,
+    *,
+    native_only: bool = False,
 ) -> dict[str, Any]:
     agent_id, run_id, tenant_id = ctx.agent_id, ctx.run_id, ctx.tenant_id
     user_id, workspace, is_benchmark = ctx.user_id, ctx.workspace, ctx.is_benchmark
     from robothor.engine.tools import get_registry
 
-    route = get_registry().get_adapter_route(name)
+    # `native_only`: _execute_tool already chose the native handler for this call.
+    route = None if native_only else get_registry().get_adapter_route(name)
     if route:
         from robothor.engine.mcp_client import get_mcp_client_pool
 

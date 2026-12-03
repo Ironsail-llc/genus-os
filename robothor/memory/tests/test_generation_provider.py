@@ -497,6 +497,38 @@ async def test_400_stays_fail_fast(monkeypatch, caplog):
     assert any(generation.FALLBACK_MARKER in r.getMessage() for r in caplog.records)
 
 
+@pytest.mark.parametrize("status", [500, 502, 504])
+async def test_transient_5xx_then_success_retries_without_fallback(monkeypatch, status):
+    """A gateway blip on the provider is transient, like 503: retry, don't fall back."""
+    _remote_env(monkeypatch)
+    sleeps = _fake_sleep(monkeypatch)
+    local = AsyncMock(return_value="local result")
+    remote = AsyncMock(side_effect=[_status_error(status), "remote result"])
+    monkeypatch.setattr(generation.ollama, "generate", local)
+    monkeypatch.setattr(generation, "_openrouter_chat", remote)
+
+    assert await generation.generate(prompt="x") == "remote result"
+    local.assert_not_awaited()
+    assert remote.await_count == 2
+    assert len(sleeps) == 1
+    assert generation.remote_fallback_count == 0
+
+
+async def test_501_stays_fail_fast(monkeypatch):
+    """A 5xx outside the retryable set is deterministic: no retry, straight to fallback."""
+    _remote_env(monkeypatch)
+    sleeps = _fake_sleep(monkeypatch)
+    local = AsyncMock(return_value="local result")
+    remote = AsyncMock(side_effect=_status_error(501))
+    monkeypatch.setattr(generation.ollama, "generate", local)
+    monkeypatch.setattr(generation, "_openrouter_chat", remote)
+
+    assert await generation.generate(prompt="x") == "local result"
+    remote.assert_awaited_once()
+    assert sleeps == []
+    assert generation.remote_fallback_count == 1
+
+
 async def test_timeout_retried_once_then_fallback(monkeypatch, caplog):
     _remote_env(monkeypatch)
     sleeps = _fake_sleep(monkeypatch)

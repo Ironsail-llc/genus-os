@@ -12,6 +12,14 @@ const BASE_URL = "/";
 /** The dashboard is a view you navigate to now, not the landing screen. */
 const DASHBOARD_URL = "/?v=dashboard";
 
+/**
+ * The visible header title. Until the streamed server render is swapped in, a
+ * hidden copy of the shell, titled "Chat", sits beside the live one.
+ */
+function headerTitle(page: Page) {
+  return page.locator('[data-testid="header-title"]').filter({ visible: true });
+}
+
 /** Open the AI canvas from Home and wait for the generated view to render. */
 async function openAiCanvas(page: Page) {
   await page.locator('[data-testid="dashboard-generate-ai"]').click();
@@ -258,7 +266,7 @@ test.describe("Navigation", () => {
     await page.goto(BASE_URL, { waitUntil: "networkidle" });
 
     // Landing on "/" gives the chat view, not the dashboard.
-    await expect(page.locator('[data-testid="header-title"]')).toHaveText("Chat");
+    await expect(headerTitle(page)).toHaveText("Chat");
     await expect(page.locator('[data-testid="nav-chat"]')).toHaveAttribute("aria-current", "page");
     await expect(page.locator('[data-testid="chat-panel"]')).toBeVisible({ timeout: 10000 });
     await expect(page.locator('[data-testid="default-dashboard"]')).not.toBeVisible();
@@ -277,7 +285,7 @@ test.describe("Navigation", () => {
     // The dashboard is reachable by URL...
     await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
     await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
-    await expect(page.locator('[data-testid="header-title"]')).toHaveText("Dashboard");
+    await expect(headerTitle(page)).toHaveText("Dashboard");
     await expect(page.locator('[data-testid="nav-dashboard"]')).toHaveAttribute("aria-current", "page");
   });
 
@@ -290,7 +298,7 @@ test.describe("Navigation", () => {
     expect(new URL(page.url()).search).toBe("?v=dashboard");
 
     await page.goBack();
-    await expect(page.locator('[data-testid="header-title"]')).toHaveText("Chat");
+    await expect(headerTitle(page)).toHaveText("Chat");
     await expect(page.locator('[data-testid="default-dashboard"]')).not.toBeVisible();
   });
 });

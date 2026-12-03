@@ -42,6 +42,61 @@ result, never dropped silently. A row and its clone directory use the
 repository's casing as configured, or GitHub's own (`base.repo.full_name`)
 for one not listed — never how someone typed it.
 
+**Watching whole organisations.** `ROBOTHOR_PR_REVIEW_WATCH_ORGS` names
+GitHub organisations whose every non-archived repository is watched, so a new
+repository is reviewed from its first pull request with no configuration
+change. It is a selection of its own, independent of
+`ROBOTHOR_PR_REVIEW_WATCH_REPOS`. The token only sees the repositories its
+account can read: a repository it cannot read is not watched, and starts
+being watched once access is granted. Each run makes one GitHub search per
+organisation (a GraphQL query of about one point per page of 100 open pull
+requests, at most 10 pages, which is all GitHub serves; an organisation with
+more than 1,000 open pull requests is watched through its 1,000 most recently
+updated). A listed repository in a watched organisation is covered
+by that search and keeps its configured casing and ticket prefix.
+`ROBOTHOR_PR_REVIEW_EXCLUDE_REPOS` keeps a repository out of organisation
+watching and out of the Chat owner rule; a repository in
+`ROBOTHOR_PR_REVIEW_REPOS`, a pull request already tracked and a review
+request are unaffected by it.
+
+Watching an organisation does not review its backlog. The first time an
+organisation's search succeeds, every pull request already open in it is
+**baselined**: recorded, and not reviewed. A baselined pull request is
+reviewed as soon as someone pushes to it, requests the bot's review on it, or
+links it in a review Chat space. Every pull request opened from then on (from
+ten minutes before that first search) is reviewed on the next run. A pull
+request that shows up later but was opened earlier — a repository
+transferred into the organisation, unarchived, or newly readable by the
+token — is baselined the same way. A draft is reviewed once it is marked
+ready, whenever it was opened. A pull request that already requests the
+bot's review is never baselined. A failed search baselines nothing and the
+organisation counts as first seen again on the next search that succeeds;
+the other organisations, the listed repositories and Chat still run, and a
+listed repository of the failing organisation is listed by itself for that
+run. With `ROBOTHOR_PR_REVIEW_WATCH_REPOS` on, a listed repository was watched
+before its organisation was, so its pull requests are reviewed as before and
+never baselined. The ticket rule (`ROBOTHOR_PR_REVIEW_REQUIRE_TICKET`) applies
+to a repository watched through its organisation as it does to a listed one.
+`pr_review_status` shows each organisation under `coverage.repos`.
+
+**Which Chat spaces it reads.** The spaces in
+`ROBOTHOR_PR_REVIEW_CHAT_SPACE`, and with `ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES`
+also every named space the reviewer's Google account is a member of, so adding
+the account to a space is all it takes. Direct messages and group chats are
+never read, and `ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES` keeps a space out of
+discovery (a space listed explicitly is still read). The account's spaces are
+listed at most every 10 minutes and the list is cached; if listing fails the
+cached list is used and the failure is in the intake's `errors`. A space the
+account has just joined, or rejoined, or that was just taken off the exclude
+list, is read back `ROBOTHOR_PR_REVIEW_CHAT_LOOKBACK_MINUTES` on its first
+poll. Listed spaces
+keep their cursors and are always polled first; discovered spaces share a
+90-second budget per run (at least one is always polled), and any left over
+(`chat_spaces_deferred` in the result) are polled first on the next run. A pull request already answered in
+one space's thread stays there: a link to it posted in a discovered space is
+recorded and otherwise ignored, while one posted in a listed space moves the
+conversation, as before.
+
 **Intake is deterministic.** `pr_review_intake` never calls a model. A
 top-level Chat message linking a pull request claims it with a reaction and
 queues an initial review when the link is to a listed repository, another
@@ -240,7 +295,8 @@ description or commit messages (trailers included), using the repository's
 prefix from `owner/repo:PREFIX` entries in `ROBOTHOR_PR_REVIEW_REPOS` or
 `_TICKET_PREFIXES` (bare `PREFIX` entries apply to every other repository).
 With `ROBOTHOR_PR_REVIEW_REQUIRE_TICKET` on, the blocking `[no-ticket]`
-finding applies to listed repositories and to any with an `owner/repo:PREFIX`
+finding applies to listed repositories, to the repositories of a watched
+organisation (unless excluded) and to any with an `owner/repo:PREFIX`
 entry of its own; a repository reviewed only because someone asked, with no
 prefix of its own, is not blocked for a missing ticket (a key matching the
 bare prefixes is still linked).
@@ -298,8 +354,12 @@ never left running.
    |---|---|
    | `ROBOTHOR_PR_REVIEW_REPOS` | `owner/repo,owner/other` — the repositories it watches and their ticket prefixes (`owner/repo:PREFIX`); requested reviews are done in any repository the token can read |
    | `ROBOTHOR_PR_REVIEW_WATCH_REPOS` | `false` (default) reviews only pull requests posted in Chat or requesting the bot; `true` reviews every open pull request in the repos |
-   | `ROBOTHOR_PR_REVIEW_CHAT_SPACE` | `spaces/…` to watch and announce in — comma-separated for several review channels, each watched the same way, every answer going back to the space the PR was posted in; empty for GitHub only |
-   | `ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS` | the `users/…` the gws CLI posts as, so its own messages are never requests |
+   | `ROBOTHOR_PR_REVIEW_WATCH_ORGS` | GitHub organisation logins (comma-separated) whose every non-archived repository the token can read is watched; pull requests already open at the first search are baselined (see [Watching whole organisations](#how-it-works)); empty (default) watches none |
+   | `ROBOTHOR_PR_REVIEW_EXCLUDE_REPOS` | `owner/repo` (comma-separated, any case) never watched through an organisation and not accepted by the Chat owner rule |
+   | `ROBOTHOR_PR_REVIEW_CHAT_SPACE` | `spaces/…` to watch and announce in — comma-separated for several review channels, each watched the same way, every answer going back to the space the PR was posted in; empty, with `_CHAT_ALL_SPACES` off, for GitHub only |
+   | `ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES` | `true` also watches every named space the gws account is a member of (not direct messages or group chats); `false` (default) watches only the listed spaces |
+   | `ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES` | `spaces/…` (comma-separated) the all-spaces setting never watches; a space in `_CHAT_SPACE` is still watched |
+   | `ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS` | the `users/…` the gws CLI posts as, so its own messages are never requests. Required with `_CHAT_ALL_SPACES`: every space the account is in is read |
    | `ROBOTHOR_PR_REVIEW_BOT_LOGIN` | GitHub login whose requested reviews it picks up — requests naming that login directly (`user-review-requested:`); a review requested from a team the login belongs to is ignored |
    | `ROBOTHOR_PR_REVIEW_PEER_LOGINS` | logins of other automated reviewers paired with this one: they are kept out of the prompt and their replies queue nothing (see [Paired reviewers](#paired-reviewers)) |
    | `ROBOTHOR_PR_REVIEW_REQUIRE_TICKET` / `_TICKET_PREFIXES` | the optional ticket rule; prefixes as `owner/repo:PREFIX` or bare `PREFIX` |
@@ -346,9 +406,14 @@ requests. Each one runs under its own GitHub account and names the other in
   author and head commit, and threads are resolved by the review that opened
   them, so neither touches the other's.
 
-Give only one of the pair a Chat space (`ROBOTHOR_PR_REVIEW_CHAT_SPACE`): a
-link is claimed and announced once. The other picks its pull requests up from
-`ROBOTHOR_PR_REVIEW_WATCH_REPOS` or from a review requested of its login.
+**Chat spaces.** A space both reviewers read — listed for both, or one both
+accounts are members of with `ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES` — gets a claim
+and a result from each, which is the point of a blind pair. Put each
+reviewer's Chat user in the other's `ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS`
+(beside its own), so neither treats the other's messages as requests. To have
+a link claimed and announced only once, give only one of the pair the space;
+the other picks its pull requests up from `ROBOTHOR_PR_REVIEW_WATCH_REPOS` or
+from a review requested of its login.
 
 ### Comparing a pair
 
@@ -417,6 +482,11 @@ On the Helm chart the steps above still apply, with these differences:
   (engine container only) on nodes that support user namespaces, and check
   with `genus doctor --category claude_code` from the engine pod.
 - **Egress** to the Git host and the model provider, on 443.
+- **Whole organisations.** Set `ROBOTHOR_PR_REVIEW_WATCH_ORGS` in the
+  reviewer's `env` instead of keeping `ROBOTHOR_PR_REVIEW_REPOS` in step with
+  every new repository. The `GITHUB_TOKEN` account must be able to read the
+  repositories (an organisation member, or a fine-grained token granted all
+  of them).
 
 The chart README's "Claude Code jobs" section
 ([deployment](deployment.md#claude-code-jobs-pr-reviewer)) has every value.
@@ -564,6 +634,20 @@ coding jobs in flight:
   to 20 per call): one that is merged or closed is left out and its row
   closed, so it is never checked again; one that could not be checked is
   listed with `verified: false` and raises no alert;
+- **coverage.chat** — which Chat spaces are watched: `mode` (`listed` or
+  `all`), when the account's spaces were last listed (`discovered_at`), the
+  `excluded` spaces, and each watched space's `name`, `display_name`,
+  `origin` (`listed` or `discovered`) and `last_message_at` (how far its
+  cursor has read), plus `deferred_from`, the discovered space the last run
+  ran out of time before, if any. With all spaces on, a space list not refreshed for 30
+  minutes is an alert: newly joined spaces are not being picked up;
+- **coverage.repos** — which repositories are watched: the `listed`
+  repositories, whether they are watched (`watch_repos`), the `excluded`
+  ones, and per watched organisation its `org`, `since` (when its watch
+  started), `polled_at` (its last successful search), the `repos` that search
+  found open pull requests in, `open_prs`, and how many pull requests are
+  `baselined` there and still waiting. An organisation not searched for 30
+  minutes, or never, is an alert;
 - **`pr=`** — one pull request's state, links and review history;
 - **paired** — only with [paired reviewers](#paired-reviewers) configured:
   how this reviewer compares with each peer. See
