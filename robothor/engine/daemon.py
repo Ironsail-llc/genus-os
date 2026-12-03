@@ -1398,8 +1398,9 @@ async def _alert_pending_migrations(pending: list[str] | None = None) -> None:
 
     A log line is read by whoever goes looking; an engine whose writes are
     being refused needs someone to be told. ``pending`` defaults to what
-    ``_log_pending_migrations`` found at startup. The stable ``alert_id`` lets
-    the alert cooldown fold restarts into one page. Never raises.
+    ``_log_pending_migrations`` found at startup. The cooldown is per process,
+    so each start pages once while migrations stay pending; the stable
+    ``alert_id`` names the condition in the alert log. Never raises.
     """
     pending = _pending_at_startup if pending is None else pending
     if not pending:
