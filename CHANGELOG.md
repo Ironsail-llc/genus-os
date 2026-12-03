@@ -1,3 +1,9 @@
+## [1.147.0](https://github.com/Ironsail-llc/genus-os/compare/v1.146.0...v1.147.0) (2026-12-02)
+
+### Features
+
+* **memory:** memory and knowledge graph system (GEN-859) ([#959](https://github.com/Ironsail-llc/genus-os/issues/959)) ([d41941d](https://github.com/Ironsail-llc/genus-os/commit/d41941d1e2530b260d3aa29611dbbf1ae346974d))
+
 ## [1.146.0](https://github.com/Ironsail-llc/genus-os/compare/v1.145.0...v1.146.0) (2026-12-02)
 
 ### Features
