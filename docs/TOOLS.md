@@ -2166,9 +2166,33 @@ stream or a checkpoint: every value the vault has been handed, every credential
 shape the redactor knows, and a `NAME=value` assignment only when the value
 itself looks like a credential (16 characters or more, mixing at least two of
 lower case, upper case and digits, and not a reference such as `$TOKEN` or
-`${API_KEY}`). An unquoted identifier, dotted name, call or number is code and
-is left alone, so `api_key = settings.api_key` reaches the agent as written and
-a file it reads and writes back comes back byte for byte. A call through
+`${API_KEY}`). A JSON member whose key names a credential (`"api_key"`,
+`"access_token"`, `"password"`, camelCase `"apiKey"` or `"accessToken"`, with
+the same names as `NAME=value`) follows the same rule, including with escaped
+quotes inside a string (`\"api_key\": \"…\"`, one level deep). A value with
+escapes of its own (a quote, a backslash, `\u00e9`, `\/`) goes whole, and is
+replaced inside the quotes, so the document still parses. Length and character
+classes are judged on the decoded value, so `"d\u00e9monstration"` is a word,
+and a kept value that holds a serialized document still loses that document's
+credential members. The
+`"client_secret"` and `"refresh_token"` of an OAuth credentials file go
+whatever their value. Kept: a key about a credential (`"max_tokens"`,
+`"token_type"`, `"token_count"`, `"sortKey"`, `"sshPublicKey"`), a key that says where one lives
+or how much is left (`"token_uri"`, `"token_endpoint"`, `"secret_arn"`,
+`"secret_version"`, `"*_url"`, `"*_budget"`), a page, sync, next or
+continuation token, an empty
+string, a non-string value, and a value that is a whole reference (`${API_KEY}`,
+`$(gh auth token)`, `~/.ssh/id_ed25519`). Logs and error text, which go
+through the same redactor, lose every other non-empty value under such a key.
+A tool turn in a checkpoint, the chat history or a trajectory export keeps
+the stricter log rule for `NAME=value` (`PASSWORD=hunter2x` goes even though
+the live result kept it), while its JSON members are judged as in the live
+result, so a resumed agent reads the same `{"password": "test"}` it read
+before. In the live result, an unquoted identifier, dotted name, call or
+number is code and is left alone, so `api_key = settings.api_key` reaches the
+agent as written and a file it reads and writes back comes back byte for byte;
+a stored copy applies the strict rule to code too, so there it reads
+`api_key=<redacted>`. A call through
 `tool_call` is treated as the tool it reaches. The only exception is a tool on
 `SECRET_RESULT_TOOLS` (in `robothor/engine/session.py`), whose result the agent
 must read: it reaches the agent unchanged and is still masked wherever it is

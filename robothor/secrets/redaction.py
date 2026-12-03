@@ -162,9 +162,21 @@ _UNAMBIGUOUS_WORD = r"(?:SECRET|SECRETS|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CR
 #: is the one that mattered most: a public key is not a secret, and a rule that
 #: ate only its first token left half of it visible — redaction that neither
 #: protects nor informs.
-_KEY_IS_A_NOUN = (
-    r"(?:SORT|PRIMARY|FOREIGN|PARTITION|SHARD|ROW|GROUP|CACHE|IDEMPOTENCY|PUBLIC|COMPOSITE|NATURAL)"
+_KEY_NOUNS = (
+    "SORT",
+    "PRIMARY",
+    "FOREIGN",
+    "PARTITION",
+    "SHARD",
+    "ROW",
+    "GROUP",
+    "CACHE",
+    "IDEMPOTENCY",
+    "PUBLIC",
+    "COMPOSITE",
+    "NATURAL",
 )
+_KEY_IS_A_NOUN = "(?:" + "|".join(_KEY_NOUNS) + ")"
 
 #: Trailing words that turn a credential name into a name ABOUT credentials.
 #: ``ROBOTHOR_KEY_POOL_SIZE`` is a count, not a key; ``*_TOKEN_PATH`` is a
@@ -260,6 +272,12 @@ def _redact_assignment(match: re.Match[str]) -> str:
     if body and _VALUE_IS_A_REFERENCE.match(body):
         # A pointer to the credential, not the credential.
         return match.group(0)
+    if body == PLACEHOLDER or (
+        body == PLACEHOLDER[:-1] and match.string.startswith(PLACEHOLDER[-1], match.end())
+    ):
+        # Already redacted. The value class stops before ``>``, so the second
+        # pass of a checkpoint restore read ``<redacted`` and left ``>>``.
+        return match.group(0)
     if quote:
         return f"{name}={quote}{PLACEHOLDER}{quote}"
     return f"{name}={PLACEHOLDER}"
@@ -333,18 +351,124 @@ _SHAPES = (
 
 _CREDENTIAL_SHAPED = re.compile("|".join(_SHAPES), re.IGNORECASE)
 
-#: The JSON members of an OAuth credentials file whose value is a credential
-#: with no shape of its own (an older client secret is a bare opaque run).
-#: The value is replaced inside its quotes, so the document still parses.
+#: A JSON member whose KEY names a credential (``"api_key"``, ``"access_token"``,
+#: ``"password"``, ``"apiKey"``, an OAuth file's ``"client_secret"`` and
+#: ``"refresh_token"``) and whose value is a non-empty string. Such a value often
+#: has no shape of its own (an older client secret is a bare opaque run), so the
+#: key is all there is. The names are the ``NAME=value`` classes plus camelCase
+#: ``…Token`` / ``…Key``, matched as the WHOLE key, so ``"max_tokens"``,
+#: ``"token_type"`` and ``"sortKey"`` keep their values.
+#:
+#: Two encoding depths: the file as printed, and the same file inside a string
+#: of a larger JSON document (``\"api_key\": \"…\"``), such as a serialized tool
+#: result. At each depth the value is read token by token, escapes included
+#: (``\"``, ``\\``, ``é``, ``\/``), up to its own closing quote, so a
+#: password with a quote or a backslash in it goes whole. The value is replaced
+#: inside its quotes, so the document still parses. A third depth is not read.
+_JSON_DEPTH_1 = r'[^"\\\n]|\\[^\n]'
+_JSON_DEPTH_2 = r'[^"\\\n]|\\\\(?:\\["\\]|[^"\\\n])|\\[^"\\\n]'
+#: The noun check sits right before ``Key``, as the snake form's does before
+#: ``_KEY``: ``sshPublicKey`` is a public key whatever qualifies it. The noun
+#: must be a whole camelCase word, either capitalized (``userRowKey``) or the
+#: first word of the key (``rowKey``, after its opening quote), so
+#: ``escrowKey`` is not a ``rowKey``.
+_CAMEL_KEY_IS_NOT_A_NOUN = "".join(
+    rf'(?<!"{noun.lower()})(?<!{noun.capitalize()})' for noun in _KEY_NOUNS
+)
+_CAMEL_CREDENTIAL_NAME = rf"(?-i:[a-z][a-zA-Z0-9]{{0,40}}(?:Token|{_CAMEL_KEY_IS_NOT_A_NOUN}Key))"
+#: Names that end like a credential but say where one lives or how much of it
+#: is left: a URL, an ARN, a version, a budget, a cursor through results.
+_JSON_NAME_IS_ABOUT = "".join(
+    rf"(?<!{word})"
+    for word in (
+        "[-_]budget",
+        "[-_]uri",
+        "[-_]url",
+        "[-_]endpoint",
+        "[-_]arn",
+        "[-_]version",
+        "pagetoken",
+        "page[-_]token",
+        "synctoken",
+        "sync[-_]token",
+        "nexttoken",
+        "next[-_]token",
+        "continuationtoken",
+        "continuation[-_]token",
+    )
+)
 _JSON_CREDENTIAL = re.compile(
-    r'(?P<head>"(?:refresh_token|client_secret)"\s*:\s*")[^"\\\n]{1,4096}(?=")',
+    r'(?P<head>(?P<esc>\\)?"'
+    # Cheap rejection first: most keys name no credential at all.
+    r"(?=[\w-]{0,400}?(?:TOKEN|KEY|SECRET|PASS|CREDENTIAL))"
+    rf"(?P<name>(?:{_KEY_NAME}|{_TOKEN_NAME}|{_UNAMBIGUOUS_NAME}|{_CAMEL_CREDENTIAL_NAME})"
+    rf"{_ROTATION_SUFFIX})"
+    rf"{_JSON_NAME_IS_ABOUT}"
+    r'(?(esc)\\)"\s*:\s*(?(esc)\\)")'
+    rf"(?P<value>(?:(?(esc)(?:{_JSON_DEPTH_2})|(?:{_JSON_DEPTH_1}))){{1,4096}})"
+    r'(?=(?(esc)\\)")',
     re.IGNORECASE,
 )
 
+#: The OAuth credentials-file fields: always a credential, whatever the value.
+_OAUTH_FILE_FIELDS = frozenset({"refresh_token", "client_secret"})
 
-def _redact_shapes(text: str) -> str:
+#: A JSON value that is a reference as a WHOLE: ``${API_KEY}``, ``$API_KEY``,
+#: ``$(gh auth token)``, ``%API_KEY%``, or a path with at least two segments
+#: (``~/.ssh/id_ed25519``). Stricter than :data:`_VALUE_IS_A_REFERENCE`, which
+#: looks only at the first character: a generated password may start with
+#: ``.``, ``~`` or ``/``.
+_JSON_REFERENCE = re.compile(
+    r"""^(?:
+        \$\{[A-Za-z_][A-Za-z0-9_]*(?::?[-=?+][^}]*)?\}
+        | \$[A-Za-z_][A-Za-z0-9_]*
+        | \$\([^()]*\)
+        | %[A-Za-z_][A-Za-z0-9_]*%
+        | (?:~|\.{1,2})?/[\w.@+-]+(?:/[\w.@+-]*)+
+    )$""",
+    re.VERBOSE,
+)
+
+
+def _decoded_json_value(value: str, *, depth: int) -> str:
+    """A member's value as the file meant it: ``d\\u00e9mo`` is ``démo``.
+
+    The checks below count characters and character classes, and an escape
+    adds digits and length that the value does not have. Undecodable text is
+    judged as it stands.
+    """
+    try:
+        for _ in range(depth):
+            value = json.loads(f'"{value}"')
+    except ValueError:
+        return value
+    return value
+
+
+def _redact_json_members(text: str, *, result: bool) -> str:
+    return _JSON_CREDENTIAL.sub(lambda m: _redact_json_member(m, result=result), text)
+
+
+def _redact_json_member(match: re.Match[str], *, result: bool) -> str:
+    value = match.group("value")
+    if match.group("name").lower() not in _OAUTH_FILE_FIELDS:
+        decoded = _decoded_json_value(value, depth=2 if match.group("esc") else 1)
+        # ``"ssh_key": "~/.ssh/id_ed25519"`` points at the credential, and a
+        # tool result is data the agent may write back: the same rule as the
+        # ``NAME=value`` pass over results.
+        if _JSON_REFERENCE.match(decoded) or (
+            result
+            and not _value_looks_like_a_credential(decoded, quoted=True, reference=_JSON_REFERENCE)
+        ):
+            # Kept, but the value may itself hold a serialized document whose
+            # members the outer match swallowed: ``"credentials": "{\\"client_secret\\"…"``.
+            return match.group("head") + _redact_json_members(value, result=result)
+    return match.group("head") + PLACEHOLDER
+
+
+def _redact_shapes(text: str, *, result: bool = False) -> str:
     """The JSON-member pass, then every credential shape."""
-    members = _JSON_CREDENTIAL.sub(lambda m: m.group("head") + PLACEHOLDER, text)
+    members = _redact_json_members(text, result=result)
     return _CREDENTIAL_SHAPED.sub(PLACEHOLDER, members)
 
 
@@ -453,6 +577,24 @@ def redact(text: str) -> str:
         return _redact_shapes(named)
     except Exception:  # noqa: BLE001 - pragma: no cover - a regex that cannot fail
         # If this ever somehow raises, printing nothing beats printing a token.
+        return PLACEHOLDER
+
+
+def _redact_stored_tool_text(text: str) -> str:
+    """:func:`redact` for a tool turn in a STORED copy (checkpoint, history, export).
+
+    The strict ``NAME=value`` pass of :func:`redact`: a stored copy outlives
+    the turn, so ``PASSWORD=hunter2x`` goes even though the live result kept
+    it. JSON members get the tool-result judgement, so a file the agent read
+    (``{"password": "test"}``) reads the same after a resume.
+    """
+    if not text:
+        return text
+    try:
+        known = _redact_known(text) if _known_snapshot else text
+        named = _ASSIGNMENT.sub(_redact_assignment, cut_private_input(known))
+        return _redact_shapes(named, result=True)
+    except Exception:  # noqa: BLE001 - pragma: no cover - a regex that cannot fail
         return PLACEHOLDER
 
 
@@ -604,9 +746,12 @@ def redact_message(message: Any) -> Any:
     if not isinstance(message, dict):
         return message
     cleaned = redact_assistant_turn(message)
+    # A tool turn keeps the strict ``NAME=value`` rule, but its JSON members
+    # are judged as a tool result's, so a resumed agent reads the same file.
+    scrub = _redact_stored_tool_text if cleaned.get("role") == "tool" else redact
     content = cleaned.get("content")
     if isinstance(content, str) and content:
-        scrubbed = redact(content)
+        scrubbed = scrub(content)
         if scrubbed != content:
             cleaned = {**cleaned, "content": scrubbed}
     elif isinstance(content, list):
@@ -616,7 +761,7 @@ def redact_message(message: Any) -> Any:
         # and `session.py` already builds this shape for the current turn and
         # the attachments work will put it in a history.
         parts = [
-            {**part, "text": redact(part["text"])}
+            {**part, "text": scrub(part["text"])}
             if isinstance(part, dict) and isinstance(part.get("text"), str)
             else part
             for part in content
@@ -775,14 +920,16 @@ def _is_code(body: str) -> bool:
     return bool(_VALUE_IS_CODE.match(body))
 
 
-def _value_looks_like_a_credential(body: str, *, quoted: bool) -> bool:
+def _value_looks_like_a_credential(
+    body: str, *, quoted: bool, reference: re.Pattern[str] = _VALUE_IS_A_REFERENCE
+) -> bool:
     """Whether an assignment's value is itself credential-like.
 
     At least 16 characters, not a reference, not code (unquoted only), and
     mixing at least two of lower case, upper case and digits. A placeholder
     like ``change-me-in-production`` is one class plus hyphens, and stays.
     """
-    if len(body) < 16 or _VALUE_IS_A_REFERENCE.match(body):
+    if len(body) < 16 or reference.match(body):
         return False
     if not quoted and _is_code(body):
         return False
@@ -812,7 +959,7 @@ def redact_result_text(text: str) -> str:
     try:
         known = _redact_known(text) if _known_snapshot else text
         named = _ASSIGNMENT.sub(_redact_result_assignment, cut_private_input(known))
-        return _redact_shapes(named)
+        return _redact_shapes(named, result=True)
     except Exception:  # noqa: BLE001 - pragma: no cover - a regex that cannot fail
         return PLACEHOLDER
 
