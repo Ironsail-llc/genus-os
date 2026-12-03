@@ -7,9 +7,9 @@ crash-looping under ``Restart=always`` pages every few seconds.
 
 This keeps "paged at T" on disk under the same convention the unit-failure
 sender (``scripts/send_failure_alert.sh``) uses: ``ROBOTHOR_ALERT_STATE_DIR``
-(tmpfs by default, so it clears on reboot), ``ROBOTHOR_ALERT_FALLBACK_STATE_DIR``
-or a 0700 per-uid directory when the engine's user cannot write it, and ``ROBOTHOR_ALERT_COOLDOWN_SECONDS``. Wall
-clock (file mtime), not monotonic time, because the reader is a later process.
+(tmpfs by default, so it clears on reboot), a fallback when the engine's user
+cannot write it (see :func:`fallback_candidates`), and
+``ROBOTHOR_ALERT_COOLDOWN_SECONDS``. Wall clock (file mtime), not monotonic time, because the reader is a later process.
 
 Fails open everywhere: a stamp that cannot be read or written never suppresses
 a page and never raises. A duplicate page is better than silence. Blocking file
@@ -23,6 +23,7 @@ import hashlib
 import logging
 import os
 import re
+import tempfile
 import time
 from pathlib import Path
 
@@ -37,6 +38,28 @@ def _trusted(directory: Path) -> bool:
     )
 
 
+def fallback_candidates(primary: Path, configured: str) -> list[Path]:
+    """Where the engine keeps its stamps when it cannot write ``primary``, in order.
+
+    The unit-failure pager runs as root and creates ``primary`` ``root:root
+    0755``, so the engine's service user usually lands here. A configured
+    ``ROBOTHOR_ALERT_FALLBACK_STATE_DIR`` is the only candidate when set.
+    Otherwise the first is a sibling of ``primary`` in the runtime directory
+    the engine may write (``/run/robothor`` on the systemd install, preserved
+    across restarts), and only then the temp dir: the engine unit has
+    ``PrivateTmp=yes``, which systemd discards on every restart, so a stamp
+    there cannot hold a page across a crash loop. In a container the temp dir
+    survives a container restart, so it stays the last resort. (The shell
+    pager also tries ``$XDG_RUNTIME_DIR``; a service has no login session.)
+    """
+    if configured:
+        return [Path(configured)]
+    return [
+        primary.parent / "engine-alert-cooldown",
+        Path(tempfile.gettempdir()) / f"robothor-alert-cooldown-{os.getuid()}",
+    ]
+
+
 def _state_dir() -> Path | None:
     from robothor.settings import get_settings
 
@@ -46,15 +69,12 @@ def _state_dir() -> Path | None:
         primary.mkdir(parents=True, exist_ok=True)
     if primary.is_dir() and os.access(primary, os.W_OK):
         return primary
-    # The unit-failure sender also tries $XDG_RUNTIME_DIR first; a service has
-    # no login session, and configuration is read through settings, so the
-    # engine goes from the configured fallback straight to the per-uid dir.
-    if ops.alert_fallback_state_dir:
-        fallback = Path(ops.alert_fallback_state_dir)
-    else:
-        fallback = Path(f"/tmp/robothor-alert-cooldown-{os.getuid()}")  # noqa: S108 - per-uid, 0700, ownership checked
-    fallback.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return fallback if _trusted(fallback) else None
+    for candidate in fallback_candidates(primary, ops.alert_fallback_state_dir):
+        with contextlib.suppress(OSError):
+            candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if _trusted(candidate) and os.access(candidate, os.W_OK):
+            return candidate
+    return None
 
 
 def _stamp(alert_id: str, condition: str) -> Path | None:
