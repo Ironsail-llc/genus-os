@@ -111,9 +111,12 @@ def _page_schema_behind(missing: str) -> None:
     _schema_behind_alerted = True
     from robothor.engine.task_registry import get_task_registry
 
+    send = _send_schema_alert(missing)
     try:
-        get_task_registry().spawn(_send_schema_alert(missing), name="effect-schema-alert")
+        get_task_registry().spawn(send, name="effect-schema-alert")
     except Exception:
+        send.close()  # never started; closing an already-closed coroutine is a no-op
+        _schema_behind_alerted = False
         logger.warning("Could not schedule the schema-behind alert", exc_info=True)
 
 
