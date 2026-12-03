@@ -1416,10 +1416,16 @@ async def _alert_pending_migrations(pending: list[str] | None = None) -> None:
     A log line is read by whoever goes looking; an engine whose writes are
     being refused needs someone to be told. ``pending`` defaults to what
     ``_log_pending_migrations`` found at startup, including a ledger that was
-    never initialised, which pages under its own id. The cooldown is per
-    process, so each start pages once while the condition holds; the stable
-    ``alert_id`` names the condition in the alert log. Never raises.
+    never initialised, which pages under its own id. Never raises.
+
+    The page is held across restarts: ``alert()``'s own cooldown is in memory
+    and this runs once per start, so a crash-looping engine would page every
+    few seconds. ``alert_stamps`` keeps "delivered at T" on disk, keyed on the
+    alert id and the pending set, so a different set pages at once and the
+    same one pages again after ``ROBOTHOR_ALERT_COOLDOWN_SECONDS``. Only a
+    delivered page is stamped; a stamp that cannot be read means a page.
     """
+    condition = ""
     if pending is None and _ledger_missing_at_startup:
         title, alert_id = "Database migration ledger missing", "db-migration-ledger-missing"
         body = f"{_LEDGER_MISSING} Actions that write may be refused until then."
@@ -1433,10 +1439,17 @@ async def _alert_pending_migrations(pending: list[str] | None = None) -> None:
             "Actions that write may be refused until they are applied.\n\n"
             "Fix: run `genus migrate` as the account that owns the schema."
         )
+        condition = ",".join(sorted(pending))
     try:
+        from robothor.engine.alert_stamps import recently_paged, record_paged
         from robothor.engine.alerts import alert
 
-        await alert("critical", title, body, alert_id=alert_id, kind=alert_id.replace("-", "_"))
+        if await asyncio.to_thread(recently_paged, alert_id, condition):
+            logger.info("%s already paged inside the alert cooldown; not paging again", alert_id)
+            return
+        kind = alert_id.replace("-", "_")
+        if await alert("critical", title, body, alert_id=alert_id, kind=kind):
+            await asyncio.to_thread(record_paged, alert_id, condition)
     except Exception:  # noqa: BLE001 - an alert must never break daemon startup
         logger.exception("could not alert on pending migrations")
 
