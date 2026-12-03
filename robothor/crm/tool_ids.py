@@ -198,6 +198,32 @@ def id_subject(tool: str, arg: str) -> tuple[str, str]:
     return "record", "a list_* tool"
 
 
+def _id_args(tool: str, args: dict[str, Any]) -> list[str]:
+    """The id arguments ``tool`` checks: its required ids, then any id key present."""
+    required = REQUIRED_ID_ARGS.get(tool, ())
+    present = (a for a in args if a in UUID_ID_ARGS or a in INT_ID_ARGS)
+    return list(dict.fromkeys((*required, *present)))
+
+
+def normalize_id_arguments(tool: str, args: dict[str, Any]) -> None:
+    """Put ``args``' id arguments in the form the handler will use, **in place**.
+
+    Surrounding whitespace is stripped, and a blank *optional* id becomes
+    ``None`` — an empty string is how a model spells "not passed", and ``""``
+    is not a uuid. Blank *required* ids are left for :func:`id_argument_error`
+    to refuse. Dispatch runs this before it reserves a write's effect, so the
+    fingerprint taken at admission matches the arguments the handler sees.
+    """
+    required = REQUIRED_ID_ARGS.get(tool, ())
+    for arg in _id_args(tool, args):
+        value = args.get(arg)
+        if not isinstance(value, str):
+            continue
+        value = args[arg] = value.strip()
+        if not value and arg not in required:
+            args[arg] = None
+
+
 def id_argument_error(tool: str, args: dict[str, Any]) -> dict[str, str] | None:
     """The error dict for the first unusable id in ``args``, else ``None``.
 
@@ -206,24 +232,17 @@ def id_argument_error(tool: str, args: dict[str, Any]) -> dict[str, str] | None:
     accepted and reaches SQL in the form Postgres takes — rather than being
     refused with a message quoting a value that looks perfectly valid.
     """
+    normalize_id_arguments(tool, args)
     required = REQUIRED_ID_ARGS.get(tool, ())
-    seen: set[str] = set()
-    for arg in (*required, *(a for a in args if a in UUID_ID_ARGS or a in INT_ID_ARGS)):
-        if arg in seen:
-            continue
-        seen.add(arg)
-
+    for arg in _id_args(tool, args):
         value = args.get(arg)
-        if isinstance(value, str) and value != value.strip():
-            value = args[arg] = value.strip()
-
         subject, finder = id_subject(tool, arg)
         expected = "an integer id" if arg in INT_ID_ARGS else "a UUID"
         route = _ALTERNATIVE_ROUTE.get(tool, "")
 
         if value is None or (isinstance(value, str) and not value):
             if arg not in required:
-                continue  # an optional filter that was simply not passed
+                continue  # not passed, or blank and cleared by normalize_id_arguments
             return {
                 "error": (
                     f"{tool} needs a {subject} id — expected {expected}; "
