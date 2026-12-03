@@ -477,8 +477,13 @@ tables, so run `genus migrate` as the account that owns the schema — for examp
 read-only at startup: if a migration is pending, or the ledger was never
 initialised, it logs an error and raises one critical alert, because writes may
 be refused until it is fixed. Restarts inside `ROBOTHOR_ALERT_COOLDOWN_SECONDS`
-do not page again for the same pending set; the stamp lives in
-`ROBOTHOR_ALERT_STATE_DIR`, as the unit-failure pager's do.
+do not page again for the same pending set. The stamp lives in
+`ROBOTHOR_ALERT_STATE_DIR` when the engine can write it. The root-run pager
+usually creates that directory as root, and then the stamp goes to
+`ROBOTHOR_ALERT_FALLBACK_STATE_DIR` if set, otherwise to `engine-alert-cooldown`
+beside it (under `/run/robothor` on a systemd install, which survives restarts),
+and only as a last resort to the temp dir (`docs/runbooks/PAGING.md` explains
+why).
 
 If you are upgrading a database whose schema this migrator did not create — one
 seeded by an SQL file mounted into `docker-entrypoint-initdb.d`, or by a
