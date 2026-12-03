@@ -117,7 +117,11 @@ async function openDrawer(page: Page) {
   await expect(page.locator('[data-testid="run-detail-task"]')).toContainText("overnight inbox");
   await page.locator('[data-testid="step-io-toggle-1"]').click();
   await expect(page.locator('[data-testid="step-truncated-1"]')).toContainText("4,000");
-  const box = await page.locator('[data-testid="run-detail-drawer"]').boundingBox();
+  const drawer = page.locator('[data-testid="run-detail-drawer"]');
+  // The drawer slides in from the right: measure where it comes to rest, not a
+  // frame of the slide.
+  await drawer.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+  const box = await drawer.boundingBox();
   const width = page.viewportSize()!.width;
   expect(box).not.toBeNull();
   expect(box!.x).toBeGreaterThanOrEqual(-1);

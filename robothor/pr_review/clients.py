@@ -1,11 +1,13 @@
 """The two outside systems the suite talks to, behind small async interfaces.
 
-* :class:`GitHubClient` — pull requests, files, commits, compare, and the
-  review-requested search. HTTP through ``github_api._client`` and the
+* :class:`GitHubClient` — pull requests, files, commits, compare, the
+  review-requested search and the organisation-wide open pull-request
+  search (GraphQL). HTTP through ``github_api._client`` and the
   vault-first token, the same path every GitHub tool uses.
 * :class:`GwsChat` — Google Chat through the ``gws`` CLI wrapper
-  (``robothor.engine.tools.handlers.gws.run_gws``): list a space's messages
-  since a time, react, reply in a thread. No model is involved.
+  (``robothor.engine.tools.handlers.gws.run_gws``): list the spaces the
+  account is a member of, list a space's messages since a time, react, reply
+  in a thread. No model is involved.
 
 Tests replace both with fakes; nothing here is called from a test.
 """
@@ -17,11 +19,31 @@ import json
 from typing import Any, Protocol
 from urllib.parse import quote
 
-__all__ = ["ChatClient", "GitHubClient", "GitHubPort", "GwsChat"]
+__all__ = ["ORG_SEARCH_MAX_PAGES", "ChatClient", "GitHubClient", "GitHubPort", "GwsChat"]
+
+#: Pages of 100 the organisation search follows: GitHub serves a search's
+#: first 1,000 results. Sorted by update time, those are the most recently
+#: active pull requests.
+ORG_SEARCH_MAX_PAGES = 10
+_ORG_SEARCH_QUERY = """
+query($q: String!, $after: String) {
+  search(type: ISSUE, query: $q, first: 100, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on PullRequest {
+        number state isDraft title url createdAt headRefOid
+        author { login }
+        repository { nameWithOwner }
+      }
+    }
+  }
+}
+"""
 
 
 class GitHubPort(Protocol):
     async def list_open_prs(self, repo: str) -> list[dict[str, Any]]: ...
+    async def list_org_open_prs(self, org: str) -> list[dict[str, Any]]: ...
     async def review_requested(self, login: str) -> list[tuple[str, int]]: ...
     async def get_pr(self, repo: str, number: int) -> dict[str, Any] | None: ...
     async def list_files(self, repo: str, number: int) -> list[dict[str, Any]]: ...
@@ -30,6 +52,7 @@ class GitHubPort(Protocol):
 
 
 class ChatClient(Protocol):
+    async def list_spaces(self) -> list[dict[str, Any]]: ...
     async def list_messages(self, space: str, since: str) -> list[dict[str, Any]]: ...
     async def react(self, message: str, emoji: str) -> bool: ...
     async def unreact(self, message: str, emoji: str, self_users: tuple[str, ...] = ()) -> bool: ...
@@ -79,6 +102,36 @@ class GitHubClient:
         return await self._pages(
             f"/repos/{repo}/pulls", {"state": "open", "per_page": 100}, max_pages=3
         )
+
+    async def list_org_open_prs(self, org: str) -> list[dict[str, Any]]:
+        """Every open pull request (drafts included) in the organisation's
+        non-archived repositories the token can read, newest update first,
+        each in the REST shape :meth:`list_open_prs` returns (only the fields
+        the intake reads). Past :data:`ORG_SEARCH_MAX_PAGES` pages the most
+        recently updated are returned: a caller must not read a pull request's
+        absence as closure. Raises on a GraphQL error (GitHub reports a
+        node it will not resolve as one) or a missing result."""
+        query = f"org:{org} is:pr is:open archived:false sort:updated-desc"
+        out: list[dict[str, Any]] = []
+        after: str | None = None
+        async with self._api._client(30.0) as client:
+            for _ in range(ORG_SEARCH_MAX_PAGES):
+                data = await self._api._graphql(
+                    client, self._headers(), _ORG_SEARCH_QUERY, {"q": query, "after": after}
+                )
+                search = data.get("search")
+                if not isinstance(search, dict):
+                    raise GitHubError(f"org search for {org} incomplete: no search result")
+                out.extend(
+                    _rest_pr(node)
+                    for node in search.get("nodes") or []
+                    if isinstance(node, dict) and node.get("number")
+                )
+                page = search.get("pageInfo") or {}
+                after = str(page.get("endCursor") or "") if page.get("hasNextPage") else None
+                if not after:
+                    break
+        return out
 
     async def review_requested(self, login: str) -> list[tuple[str, int]]:
         # user-review-requested: requests naming this login directly.
@@ -162,6 +215,22 @@ class GitHubClient:
         return str(data.get("status") or "")
 
 
+def _rest_pr(node: dict[str, Any]) -> dict[str, Any]:
+    """A GraphQL ``PullRequest`` node in the REST pull-request shape."""
+    repo = str((node.get("repository") or {}).get("nameWithOwner") or "")
+    return {
+        "number": int(node["number"]),
+        "state": str(node.get("state") or "").lower(),
+        "draft": bool(node.get("isDraft")),
+        "title": str(node.get("title") or ""),
+        "user": {"login": str((node.get("author") or {}).get("login") or "")},
+        "head": {"sha": str(node.get("headRefOid") or "")},
+        "html_url": str(node.get("url") or ""),
+        "created_at": str(node.get("createdAt") or ""),
+        "base": {"repo": {"full_name": repo}},
+    }
+
+
 class GwsChat:
     """Google Chat through the gws CLI. Every call is a blocking subprocess, so threaded."""
 
@@ -170,6 +239,28 @@ class GwsChat:
 
         result = await asyncio.to_thread(run_gws, args)
         return result if isinstance(result, dict) else {"output": result}
+
+    async def list_spaces(self) -> list[dict[str, Any]]:
+        """The named spaces (``spaceType`` ``SPACE``) the signed-in account is a
+        member of; never a direct message or a group chat."""
+        spaces: list[dict[str, Any]] = []
+        token = ""
+        for _ in range(20):
+            params: dict[str, Any] = {"pageSize": 1000, "filter": 'spaceType = "SPACE"'}
+            if token:
+                params["pageToken"] = token
+            data = await self._run(["chat", "spaces", "list", "--params", json.dumps(params)])
+            if data.get("error"):
+                raise RuntimeError(f"gws chat spaces list failed: {data['error']}")
+            spaces.extend(
+                s
+                for s in data.get("spaces") or []
+                if isinstance(s, dict) and s.get("name") and s.get("spaceType") == "SPACE"
+            )
+            token = str(data.get("nextPageToken") or "")
+            if not token:
+                break
+        return spaces
 
     async def list_messages(self, space: str, since: str) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []

@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-533 settings in 18 groups.
+537 settings in 18 groups.
 
 ## autonomy
 
@@ -88,14 +88,17 @@ Host paths for the isolated personal browser service and clients.
 | `ROBOTHOR_PR_REVIEW_BLOCKING_EVENT` | str | `REQUEST_CHANGES` | no | no | unreleased | Review event posted when a blocker or major finding remains: REQUEST_CHANGES, or COMMENT for a reviewer that should never block a merge. Never APPROVE. |
 | `ROBOTHOR_PR_REVIEW_BOT_LOGIN` | str | _(empty)_ | no | no | unreleased | GitHub login whose requested reviews are picked up, from any repository the token can read. Empty skips the requested-review source. |
 | `ROBOTHOR_PR_REVIEW_BUDGET_USD` | float | `25.0` | no | no | unreleased | Dollar cap for one review job across its rounds. On a Claude subscription this is the CLI's notional cost, a runaway guard rather than a bill. |
+| `ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES` | bool | `false` | no | no | unreleased | Also watch every Google Chat space (not direct messages or group chats) the signed-in Google account is a member of, so adding the account to a space is all it takes. The list is refreshed every 10 minutes; the spaces in ROBOTHOR_PR_REVIEW_CHAT_SPACE keep their behaviour and are polled first. Set ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS with it. False watches only the listed spaces. |
+| `ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES` | str | _(empty)_ | no | no | unreleased | Comma-separated Chat spaces (spaces/...) that ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES never watches. A space listed in ROBOTHOR_PR_REVIEW_CHAT_SPACE is still watched. |
 | `ROBOTHOR_PR_REVIEW_CHAT_LOOKBACK_MINUTES` | int | `60` | no | no | unreleased | On the first poll of a Chat space, how far back to read. Later polls continue from the stored cursor. |
 | `ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS` | str | _(empty)_ | no | no | unreleased | Comma-separated Chat user resource names (users/...) whose messages are the reviewer's own and are never treated as requests. |
-| `ROBOTHOR_PR_REVIEW_CHAT_SPACE` | str | _(empty)_ | no | no | unreleased | Google Chat space resource names (spaces/..., comma-separated for several) watched for pull-request links and re-review requests; results are announced in the original thread, in the space it was posted in. Empty disables the Chat source. |
+| `ROBOTHOR_PR_REVIEW_CHAT_SPACE` | str | _(empty)_ | no | no | unreleased | Google Chat space resource names (spaces/..., comma-separated for several) watched for pull-request links and re-review requests; results are announced in the original thread, in the space it was posted in. Empty, with ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES off, disables the Chat source. |
 | `ROBOTHOR_PR_REVIEW_CLAIM_REACTION` | str | `👀` | no | no | unreleased | Emoji reacted on a Chat message when its pull request or re-review is queued. Empty reacts with nothing. |
 | `ROBOTHOR_PR_REVIEW_CLONE_ROOT` | str | _(empty)_ | no | no | unreleased | Where pr_review_prepare keeps one clone per reviewed repository. Empty means <workspace>/.genus/pr-review/repos. When ROBOTHOR_CODING_REPO_ROOTS is set it must include this directory. |
 | `ROBOTHOR_PR_REVIEW_DEEP_EFFORT` | str | `xhigh` | no | no | unreleased | Claude Code --effort for a deep review (low, medium, high, xhigh or max). Never lowers ROBOTHOR_PR_REVIEW_EFFORT. |
 | `ROBOTHOR_PR_REVIEW_DEEP_LINES` | int | `1500` | no | no | unreleased | Changed lines (additions plus deletions) from which a review goes deep: ROBOTHOR_PR_REVIEW_DEEP_EFFORT and a full read of the diff before the result. |
 | `ROBOTHOR_PR_REVIEW_EFFORT` | str | `high` | no | no | unreleased | Claude Code --effort for review jobs: low, medium, high, xhigh or max. Empty leaves the CLI's default. |
+| `ROBOTHOR_PR_REVIEW_EXCLUDE_REPOS` | str | _(empty)_ | no | no | unreleased | Comma-separated owner/repo list (any case) never watched through ROBOTHOR_PR_REVIEW_WATCH_ORGS and not accepted by the owner rule for Chat links. Repositories in ROBOTHOR_PR_REVIEW_REPOS, pull requests already tracked and review requests are unaffected. |
 | `ROBOTHOR_PR_REVIEW_GUIDELINES_PATH` | str | _(empty)_ | no | no | unreleased | Instance review-guidelines file (e.g. <workspace>/brain/pr-review-guidelines.md). When set and readable, its content replaces the pr-review skill's generic guidelines in every review prompt; re-read for every review. |
 | `ROBOTHOR_PR_REVIEW_MAX_CONCURRENT` | int | `6` | no | no | unreleased | Review tasks the intake keeps open at once; further pull requests wait and are queued on a later poll. Above ROBOTHOR_PR_REVIEW_WORKERS, so the next review is ready the moment a worker frees. |
 | `ROBOTHOR_PR_REVIEW_MAX_TURNS` | int | `80` | no | no | unreleased | Claude Code turns one review round may take (--max-turns). |
@@ -110,6 +113,7 @@ Host paths for the isolated personal browser service and clients.
 | `ROBOTHOR_PR_REVIEW_STATUS_FILE` | str | _(empty)_ | no | no | unreleased | Markdown file pr_review_work rewrites after each run with what it reviewed. Empty means <workspace>/brain/memory/pr-reviewer-status.md. |
 | `ROBOTHOR_PR_REVIEW_TELEGRAM_DIGEST` | bool | `false` | no | no | unreleased | pr_review_work sends a one-line Telegram digest per posted review (and per failure on a pull request with no Chat thread) to ROBOTHOR_TELEGRAM_CHAT_ID. |
 | `ROBOTHOR_PR_REVIEW_TICKET_PREFIXES` | str | _(empty)_ | no | no | unreleased | Ticket key prefixes the reviewer links pull requests to: owner/repo:PREFIX entries apply to that repository, bare PREFIX entries (e.g. ABC) to every repository without its own, comma-separated. Empty accepts any uppercase KEY-123. |
+| `ROBOTHOR_PR_REVIEW_WATCH_ORGS` | str | _(empty)_ | no | no | unreleased | Comma-separated GitHub organisation logins whose every non-archived repository the token can read is watched, so a new repository is reviewed from its first pull request. Pull requests already open when an organisation is first watched are baselined: reviewed only after a push, a review request or a Chat link. Independent of ROBOTHOR_PR_REVIEW_WATCH_REPOS. Empty watches no organisation. |
 | `ROBOTHOR_PR_REVIEW_WATCH_REPOS` | bool | `false` | no | no | unreleased | Review every open, non-draft pull request in the configured repositories, and re-review when its head moves. False reviews a pull request only once someone asked: it requests the bot login's review, its link is posted in the Chat space, or the operator asks. A pull request that was asked for is then re-reviewed when its head moves, without asking again. |
 | `ROBOTHOR_PR_REVIEW_WORKERS` | int | `3` | no | no | unreleased | Reviews pr_review_work runs at once. Each is a Claude Code job, so ROBOTHOR_CODING_MAX_CONCURRENT must be at least this (one more leaves a slot for other coding work), or the extra reviews wait as queued jobs. |
 

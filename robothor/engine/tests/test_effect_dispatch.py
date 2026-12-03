@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from psycopg2.extras import RealDictCursor
 
 from robothor.engine.runtime import effects
 from robothor.engine.runtime.current import active_context
@@ -100,6 +101,74 @@ async def test_reported_success_survives_replacement_without_claiming_independen
     assert not row["resolution"].get("reference"), "Tool acknowledgement is not independent proof"
     await call(tool, caller=replace(ctx, request_id="separate-authorized-request"))
     assert len(writes) == 2
+
+
+async def test_git_push_success_is_never_replayed_within_a_request(gateway, monkeypatch):
+    """Each git_push pushes whatever HEAD is now, so a cached success is a false claim.
+
+    The agent calls git_push with the same (usually empty) arguments after every
+    commit; replaying the first push's result would report a later commit as
+    pushed when it never left the machine.
+    """
+    ctx, writes, call = gateway
+
+    async def handler(args, tool_context):
+        writes.append(args)
+        return {"pushed": True, "verified": True, "sha": f"sha-{len(writes)}"}
+
+    monkeypatch.setattr(dispatch, "_get_handlers", lambda: {"git_push": handler})
+    first = await call("git_push", {})
+    second = await call("git_push", {})
+    assert len(writes) == 2, "A second push in the request replayed the first push's result"
+    assert first["sha"] == "sha-1"
+    assert second["sha"] == "sha-2"
+    assert not second.get("recovered")
+
+
+async def test_git_push_receipt_recorded_before_upgrade_is_not_replayed(gateway, monkeypatch):
+    """A git_push receipt already in the ledger (recorded by an older release) is not replayed."""
+    from unittest.mock import patch
+
+    from robothor.engine.runtime import effect_results
+
+    ctx, writes, call = gateway
+
+    async def handler(args, tool_context):
+        writes.append(args)
+        return {"pushed": True, "verified": True, "sha": f"sha-{len(writes)}"}
+
+    monkeypatch.setattr(dispatch, "_get_handlers", lambda: {"git_push": handler})
+    # The older release cached every successful result, git_push's included.
+    with patch.object(effect_results, "cacheable", lambda result, tool_name=None: True):
+        await call("git_push", {})
+    second = await call("git_push", {}, run="replacement")
+    assert len(writes) == 2, "A stored git_push receipt was replayed"
+    assert second["sha"] == "sha-2"
+    assert not second.get("recovered")
+
+
+async def test_unverifiable_git_push_is_held_uncertain(gateway, monkeypatch):
+    """A push whose readback failed is an unknown outcome in the ledger, not a finished write."""
+    from unittest.mock import MagicMock, patch
+
+    from robothor.engine.tools.handlers.git import HANDLERS
+
+    ctx, writes, call = gateway
+
+    def git(cmd, *a, **kwargs):
+        if cmd[1] == "symbolic-ref":
+            return MagicMock(stdout="refs/heads/feature/x\n", returncode=0, stderr="")
+        if cmd[1] == "rev-parse":
+            return MagicMock(stdout="a" * 40 + "\n", returncode=0, stderr="")
+        if cmd[1] == "push":
+            return MagicMock(stdout="", returncode=0, stderr="")
+        return MagicMock(stdout="", returncode=128, stderr="fatal: unreachable")
+
+    monkeypatch.setattr(dispatch, "_get_handlers", lambda: {"git_push": HANDLERS["git_push"]})
+    with patch("robothor.engine.tools.handlers.git.subprocess.run", side_effect=git):
+        result = await call("git_push", {})
+    assert result["outcome_unknown"] is True
+    assert effects.read(ctx, result["effect_id"])["state"] == "uncertain"
 
 
 async def test_reported_response_persistence_failure_keeps_replay_fence(gateway, monkeypatch):
@@ -475,3 +544,40 @@ async def test_read_only_utilities_are_never_journalled(gateway, effect_db, monk
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(call(tool, {"pattern": "x", "seconds": 1}), 0.3)
     assert _effect_rows(effect_db, tool) == []
+
+
+class _ParentForeignKeyError(Exception):
+    pgcode = "23503"
+    diag = SimpleNamespace(constraint_name="crm_tasks_parent_task_id_fkey")
+
+
+async def test_missing_parent_rejection_is_stored_as_not_applied(gateway, effect_db, monkeypatch):  # noqa: F811
+    """A refused create_task names its own outcome; the journal must keep it."""
+    from robothor.crm.dal import classify_create_task_error
+
+    ctx, writes, call = gateway
+    parent = "00000000-0000-4000-8000-000000000001"
+
+    async def create_task(args, tool_context):
+        writes.append(args)
+        if args.get("parentTaskId"):
+            return classify_create_task_error(_ParentForeignKeyError(), parent)
+        return {"id": "synthetic-task", "title": args["title"]}
+
+    monkeypatch.setattr(dispatch, "_get_handlers", lambda: {"create_task": create_task})
+    rejected = await call("create_task", {"title": "Child", "parentTaskId": parent})
+    assert rejected["code"] == "invalid_parent_task"
+    assert rejected["outcome_unknown"] is False
+
+    with effect_db() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            "SELECT state,resolution FROM agent_runtime_effects WHERE tenant_id=%s",
+            (ctx.tenant_id,),
+        )
+        (row,) = cur.fetchall()
+    assert row["state"] == "not_applied"
+    assert row["resolution"]["source"] == "tool_response"
+    assert row["resolution"]["result"]["code"] == "invalid_parent_task"
+
+    created = await call("create_task", {"title": "Child"})
+    assert created["id"] == "synthetic-task" and len(writes) == 2

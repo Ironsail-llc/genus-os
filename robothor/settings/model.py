@@ -3709,6 +3709,27 @@ class PrReviewSettings(SettingsGroup):
         restart_required=False,
         since="unreleased",
     )
+    watch_orgs: str = declare(
+        "",
+        "ROBOTHOR_PR_REVIEW_WATCH_ORGS",
+        "Comma-separated GitHub organisation logins whose every non-archived repository "
+        "the token can read is watched, so a new repository is reviewed from its first "
+        "pull request. Pull requests already open when an organisation is first watched "
+        "are baselined: reviewed only after a push, a review request or a Chat link. "
+        "Independent of ROBOTHOR_PR_REVIEW_WATCH_REPOS. Empty watches no organisation.",
+        restart_required=False,
+        since="unreleased",
+    )
+    exclude_repos: str = declare(
+        "",
+        "ROBOTHOR_PR_REVIEW_EXCLUDE_REPOS",
+        "Comma-separated owner/repo list (any case) never watched through "
+        "ROBOTHOR_PR_REVIEW_WATCH_ORGS and not accepted by the owner rule for Chat links. "
+        "Repositories in ROBOTHOR_PR_REVIEW_REPOS, pull requests already tracked and review "
+        "requests are unaffected.",
+        restart_required=False,
+        since="unreleased",
+    )
     bot_login: str = declare(
         "",
         "ROBOTHOR_PR_REVIEW_BOT_LOGIN",
@@ -3732,7 +3753,8 @@ class PrReviewSettings(SettingsGroup):
         "ROBOTHOR_PR_REVIEW_CHAT_SPACE",
         "Google Chat space resource names (spaces/..., comma-separated for several) watched "
         "for pull-request links and re-review requests; results are announced in the "
-        "original thread, in the space it was posted in. Empty disables the Chat source.",
+        "original thread, in the space it was posted in. Empty, with "
+        "ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES off, disables the Chat source.",
         restart_required=False,
         since="unreleased",
     )
@@ -3741,6 +3763,25 @@ class PrReviewSettings(SettingsGroup):
         "ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS",
         "Comma-separated Chat user resource names (users/...) whose messages are the "
         "reviewer's own and are never treated as requests.",
+        restart_required=False,
+        since="unreleased",
+    )
+    chat_all_spaces: bool = declare(
+        False,
+        "ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES",
+        "Also watch every Google Chat space (not direct messages or group chats) the "
+        "signed-in Google account is a member of, so adding the account to a space is all "
+        "it takes. The list is refreshed every 10 minutes; the spaces in "
+        "ROBOTHOR_PR_REVIEW_CHAT_SPACE keep their behaviour and are polled first. Set "
+        "ROBOTHOR_PR_REVIEW_CHAT_SELF_USERS with it. False watches only the listed spaces.",
+        restart_required=False,
+        since="unreleased",
+    )
+    chat_exclude_spaces: str = declare(
+        "",
+        "ROBOTHOR_PR_REVIEW_CHAT_EXCLUDE_SPACES",
+        "Comma-separated Chat spaces (spaces/...) that ROBOTHOR_PR_REVIEW_CHAT_ALL_SPACES "
+        "never watches. A space listed in ROBOTHOR_PR_REVIEW_CHAT_SPACE is still watched.",
         restart_required=False,
         since="unreleased",
     )

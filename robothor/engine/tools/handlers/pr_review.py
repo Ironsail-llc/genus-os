@@ -291,7 +291,10 @@ async def _intake(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             "configured": False,
             "open_tasks": 0,
             "queued_tasks": 0,
-            "note": "set ROBOTHOR_PR_REVIEW_REPOS, _BOT_LOGIN or _CHAT_SPACE to enable",
+            "note": (
+                "set ROBOTHOR_PR_REVIEW_REPOS, _WATCH_ORGS, _BOT_LOGIN, _CHAT_SPACE or "
+                "_CHAT_ALL_SPACES to enable"
+            ),
         }
     poll = args.get("poll", True) is not False
     count_only = args.get("count_only") is True
@@ -307,7 +310,7 @@ async def _intake(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         ctx.tenant_id,
         tasks=_tasks(ctx.tenant_id),
         github=_github(ctx.tenant_id),
-        chat=_chat() if cfg.chat_space else None,
+        chat=_chat() if cfg.chat_enabled else None,
         job_state=_job_state(ctx.tenant_id),
     )
     if action == "skip":
@@ -408,7 +411,7 @@ async def _finalize(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         job=job,
         github=github,
         poster=HandlerPoster(ctx),
-        chat=_chat() if cfg.chat_space else None,
+        chat=_chat() if cfg.chat_enabled else None,
         dismiss=dismiss,
     )
 

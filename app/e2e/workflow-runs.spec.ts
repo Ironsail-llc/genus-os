@@ -166,6 +166,9 @@ test.describe("Workflows › run detail", () => {
     }));
     expect(metrics.docScroll).toBeLessThanOrEqual(metrics.inner);
 
+    // The drawer slides in from the right: measure where it comes to rest, not
+    // a frame of the slide.
+    await drawer.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
     const box = await drawer.boundingBox();
     expect(box).not.toBeNull();
     expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(391);

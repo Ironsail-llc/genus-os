@@ -917,7 +917,7 @@ Each unit gets ONLY the tools it needs. The engine's `build_for_agent()` method 
 |----------|-------|
 | **File I/O** | `exec`, `read_file`, `write_file`, `list_directory` |
 | **Memory** | `search_memory`, `store_memory`, `get_entity`, `memory_block_read`, `memory_block_write`, `append_to_block`, `memory_block_list` |
-| **CRM** | `create_task`, `update_task`, `get_task`, `list_tasks`, `list_my_tasks`, `resolve_task`, `create_note`, `list_notes`, `update_note`, `create_person`, `list_people`, `get_person`, `update_person`, `create_company`, `list_companies` |
+| **CRM** | `create_task`, `update_task`, `get_task`, `list_tasks`, `list_my_tasks`, `resolve_task`, `create_note`, `list_notes`, `update_note`, `create_person`, `list_people`, `get_person`, `update_person`, `create_company`, `list_companies`, `list_company_children`, `set_affiliation`, `list_affiliations`, `find_company_by_identifier`, `find_person_by_identifier`, `get_contact_360` |
 | **Web** | `web_fetch`, `web_search` |
 | **Communication** | `log_interaction`, `list_conversations`, `get_conversation`, `list_messages`, `create_message` |
 | **Vision** | `look`, `who_is_here`, `enroll_face`, `set_vision_mode` |
@@ -1113,8 +1113,10 @@ it reads as an issued identifier (long, unbroken, letters and digits). A plain
 URL with no userinfo is never treated as one — an endpoint is the thing an
 adapter must state in the clear, and versioned paths like `/v1/_mcp` would
 otherwise become a secret the receiver has to invent. Every name introduced this
-way is added to `requires.secrets`, so the far side supplies its own.
-`command:` is **never** rewritten — an argv element cannot be parameterised
+way is added to `requires.secrets`, so the far side supplies its own. An OAuth
+`auth:` block keeps its `type` and `scope`; its `token_url`, `client_id` and
+`client_secret` are always replaced, because the far side registers its own
+client. `command:` is **never** rewritten — an argv element cannot be parameterised
 without breaking the command — so a credential there refuses the export instead.
 
 **Reproducible.** The same agent exports to the same bytes: members are written

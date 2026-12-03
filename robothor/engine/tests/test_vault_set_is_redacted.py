@@ -142,6 +142,9 @@ def _reads_as_a_credential(tool: str, parameter: str) -> bool:
     is guarding what to check cannot fail.
     """
     lowered = parameter.lower()
+    if lowered.endswith("_budget"):
+        # A count of tokens, not a token: ``token_budget`` is a ceiling.
+        return False
     if any(word in lowered for word in ("token", "secret", "password", "api_key", "apikey")):
         return True
     return tool.startswith("vault_") and lowered == "value"
@@ -150,6 +153,11 @@ def _reads_as_a_credential(tool: str, parameter: str) -> bool:
 @pytest.mark.parametrize("parameter", ["value", "token", "api_key", "password", "secret"])
 def test_the_guard_itself_recognises_the_shapes_it_claims_to(parameter):
     assert _reads_as_a_credential("vault_set", parameter)
+
+
+@pytest.mark.parametrize("parameter", ["token_budget", "cost_budget"])
+def test_the_guard_does_not_mistake_a_budget_for_a_credential(parameter):
+    assert not _reads_as_a_credential("create_pursuit_goal", parameter)
 
 
 # ── the other stores a value could reach ─────────────────────────────────────
