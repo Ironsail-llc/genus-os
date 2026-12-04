@@ -869,6 +869,11 @@ async def _execute_tool(
             name, crossing, ctx, await cross_tenant.dry_run(name, crossing, ctx)
         )
 
+    if crossing is not None and crossing.target is None:
+        # Its own tenant: the same action as the call without `tenant`, so it
+        # is reserved under the arguments the handler is given.
+        args, crossing = crossing.args, None
+
     from robothor.engine.runtime.effect_dispatch import invoke
 
     return await invoke(
