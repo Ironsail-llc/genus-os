@@ -1,3 +1,9 @@
+## [1.148.2](https://github.com/Ironsail-llc/genus-os/compare/v1.148.1...v1.148.2) (2026-12-04)
+
+### Bug Fixes
+
+* **engine:** schema alerts, own-tenant writes, review quota (GEN-1118) ([#985](https://github.com/Ironsail-llc/genus-os/issues/985)) ([9a97576](https://github.com/Ironsail-llc/genus-os/commit/9a97576e17742673facab9672c08a9f8df4693f9)), closes [#986](https://github.com/Ironsail-llc/genus-os/issues/986) [#981](https://github.com/Ironsail-llc/genus-os/issues/981) [#982](https://github.com/Ironsail-llc/genus-os/issues/982)
+
 ## [1.148.1](https://github.com/Ironsail-llc/genus-os/compare/v1.148.0...v1.148.1) (2026-12-03)
 
 ### Bug Fixes
