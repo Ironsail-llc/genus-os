@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -82,6 +83,80 @@ def _audit_held(
     )
 
 
+# PostgreSQL SQLSTATEs for a column or table the code expects but the database
+# does not have: the schema is older than this release.
+_SCHEMA_BEHIND_CODES = frozenset({"42703", "42P01"})
+_SCHEMA_BEHIND_ALERT_ID = "effect-admission-schema-behind"
+# After a page that reached no one, wait this long before trying again. An
+# undelivered alert records no cooldown, so retrying on every refused write
+# would make one full pager attempt (and one fallback row) per write.
+_SCHEMA_ALERT_RETRY_SECONDS = 300.0
+# True while a page is in flight or once one was delivered: never page again.
+_schema_behind_alerted = False
+# Monotonic time before which a failed page is not retried.
+_schema_behind_retry_at = 0.0
+
+
+def _schema_behind(exc: BaseException) -> str | None:
+    """The missing object's description when ``exc`` (or its cause chain) is an
+    undefined-column/table error, else None. Only the error's first line, which
+    names the object, never the statement or its parameters."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "pgcode", None) in _SCHEMA_BEHIND_CODES:
+            return (str(current).splitlines() or [""])[0].strip()
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def _page_schema_behind(missing: str) -> None:
+    """Page once per process, in the background: the refusal never waits on it."""
+    global _schema_behind_alerted
+    if _schema_behind_alerted or time.monotonic() < _schema_behind_retry_at:
+        return
+    _schema_behind_alerted = True
+    from robothor.engine.task_registry import get_task_registry
+
+    send = _send_schema_alert(missing)
+    try:
+        get_task_registry().spawn(send, name="effect-schema-alert")
+    except Exception:
+        send.close()  # never started; closing an already-closed coroutine is a no-op
+        _rearm_after_failed_page()
+        logger.warning("Could not schedule the schema-behind alert", exc_info=True)
+
+
+def _rearm_after_failed_page() -> None:
+    """A later refusal may page again, once the retry backoff has passed."""
+    global _schema_behind_alerted, _schema_behind_retry_at
+    _schema_behind_alerted = False
+    _schema_behind_retry_at = time.monotonic() + _SCHEMA_ALERT_RETRY_SECONDS
+
+
+async def _send_schema_alert(missing: str) -> None:
+    """An undelivered page re-arms paging after a backoff; a delivered one is
+    never repeated by this process."""
+    delivered = False
+    try:
+        from robothor.engine import alerts
+
+        delivered = await alerts.alert(
+            "critical",
+            "Database schema behind: every write is refused",
+            "Effect admission cannot reserve writes because the database schema is "
+            f"older than this release ({missing or 'missing column or table'}). "
+            "No write tool is dispatched until an operator runs `genus migrate`.",
+            alert_id=_SCHEMA_BEHIND_ALERT_ID,
+            kind="schema_behind",
+        )
+    except Exception:
+        logger.warning("Schema-behind alert failed", exc_info=True)
+    if not delivered:
+        _rearm_after_failed_page()
+
+
 def _unknown(identifier: Any, message: str) -> dict[str, Any]:
     return {
         "error": message,
@@ -120,7 +195,19 @@ async def invoke(
     except effects.EffectPendingError as exc:
         _audit_held(name, args, ctx, exc)
         return _refused(exc)
-    except Exception:
+    except Exception as exc:
+        missing = _schema_behind(exc)
+        if missing is not None:
+            logger.error("Database schema is behind this release; dispatch refused", exc_info=True)
+            _page_schema_behind(missing)
+            return {
+                "error": (
+                    "Could not record action admission; no action was dispatched. "
+                    "The database schema is behind this release: an operator must "
+                    "run `genus migrate`"
+                ),
+                "retryable": False,
+            }
         logger.warning("Effect admission unavailable; dispatch refused", exc_info=True)
         return {
             "error": "Could not record action admission; no action was dispatched",

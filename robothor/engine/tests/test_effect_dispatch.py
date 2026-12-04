@@ -239,6 +239,304 @@ async def test_unavailable_journal_refuses_dispatch(gateway, monkeypatch):
     assert "no action was dispatched" in result["error"] and writes == []
 
 
+class _SyntheticDatabaseError(Exception):
+    """Stands in for a driver error: carries a PostgreSQL SQLSTATE as ``pgcode``."""
+
+    def __init__(self, pgcode, message):
+        super().__init__(message)
+        self.pgcode = pgcode
+
+
+def _undefined_column():
+    return _SyntheticDatabaseError(
+        "42703", 'column "synthetic_column" does not exist\nLINE 1: SELECT synthetic_column'
+    )
+
+
+def _undefined_table():
+    return _SyntheticDatabaseError("42P01", 'relation "synthetic_table" does not exist')
+
+
+def _chained_undefined_column():
+    try:
+        raise _undefined_column()
+    except _SyntheticDatabaseError as inner:
+        try:
+            raise RuntimeError("synthetic wrapper") from inner
+        except RuntimeError as outer:
+            return outer
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The paging clock, frozen and advanced by hand. Only the module's own
+    view of ``time`` is replaced, never the event loop's."""
+    from robothor.engine.runtime import effect_dispatch
+
+    now = [10_000.0]
+    monkeypatch.setattr(
+        effect_dispatch, "time", SimpleNamespace(monotonic=lambda: now[0]), raising=False
+    )
+    return now
+
+
+@pytest.fixture
+def schema_alert(monkeypatch, clock):
+    """Fresh paging state and a recorded (never delivered) alert."""
+    from robothor.engine.runtime import effect_dispatch
+
+    monkeypatch.setattr(effect_dispatch, "_schema_behind_alerted", False, raising=False)
+    monkeypatch.setattr(effect_dispatch, "_schema_behind_retry_at", 0.0, raising=False)
+    sent = AsyncMock(return_value=True)
+    monkeypatch.setattr("robothor.engine.alerts.alert", sent)
+    return sent
+
+
+async def _settle():
+    from robothor.engine.task_registry import get_task_registry
+
+    await get_task_registry().drain(timeout=5)
+
+
+@pytest.mark.parametrize("error", [_undefined_column, _undefined_table, _chained_undefined_column])
+async def test_schema_behind_refusal_names_the_migration(gateway, monkeypatch, schema_alert, error):
+    ctx, writes, call = gateway
+
+    def behind(*args, **kwargs):
+        raise error()
+
+    monkeypatch.setattr(effects, "begin", behind)
+    result = await call("create_note")
+    assert "no action was dispatched" in result["error"]
+    assert "genus migrate" in result["error"]
+    assert "schema" in result["error"].lower()
+    assert result["retryable"] is False
+    assert writes == []
+
+
+async def test_schema_behind_pages_once_per_process(gateway, monkeypatch, schema_alert):
+    ctx, writes, call = gateway
+
+    def behind(*args, **kwargs):
+        raise _undefined_column()
+
+    monkeypatch.setattr(effects, "begin", behind)
+    for i in range(5):
+        result = await call("create_note", {"body": f"attempt {i}"})
+        assert "genus migrate" in result["error"]
+    await _settle()
+    assert schema_alert.await_count == 1
+    level = schema_alert.await_args.args[0]
+    assert level == "critical"
+    assert schema_alert.await_args.kwargs["alert_id"] == "effect-admission-schema-behind"
+    assert writes == []
+
+
+async def test_other_admission_failure_keeps_its_text_and_does_not_page(
+    gateway, monkeypatch, schema_alert
+):
+    ctx, writes, call = gateway
+
+    def unavailable(*args, **kwargs):
+        raise OSError("synthetic database outage")
+
+    monkeypatch.setattr(effects, "begin", unavailable)
+    result = await call("create_note")
+    await _settle()
+    assert result == {
+        "error": "Could not record action admission; no action was dispatched",
+        "retryable": False,
+    }
+    assert schema_alert.await_count == 0
+    assert writes == []
+
+
+async def test_failing_alert_never_breaks_the_refusal(gateway, monkeypatch, schema_alert):
+    ctx, writes, call = gateway
+    schema_alert.side_effect = RuntimeError("synthetic pager outage")
+
+    def behind(*args, **kwargs):
+        raise _undefined_column()
+
+    monkeypatch.setattr(effects, "begin", behind)
+    result = await call("create_note")
+    await _settle()
+    assert "genus migrate" in result["error"] and result["retryable"] is False
+    assert schema_alert.await_count == 1
+    assert writes == []
+
+
+async def test_schema_alert_carries_no_tool_arguments(gateway, monkeypatch, schema_alert):
+    ctx, writes, call = gateway
+    secret = "synthetic-private-note-body-7731"
+
+    def behind(*args, **kwargs):
+        raise _undefined_column()
+
+    monkeypatch.setattr(effects, "begin", behind)
+    await call("create_note", {"body": secret})
+    await _settle()
+    assert schema_alert.await_count == 1
+    sent = schema_alert.await_args
+    text = " ".join(str(part) for part in (*sent.args, *sent.kwargs.values()))
+    assert secret not in text
+    assert "synthetic_column" in text, "the alert should name the missing object"
+
+
+def _schema_behind_begin(monkeypatch):
+    def behind(*args, **kwargs):
+        raise _undefined_column()
+
+    monkeypatch.setattr(effects, "begin", behind)
+
+
+# Inside any "few minutes" backoff, and well past it.
+_INSIDE_BACKOFF = 60.0
+_PAST_BACKOFF = 3600.0
+
+
+async def test_undelivered_schema_alert_is_tried_again(gateway, monkeypatch, schema_alert, clock):
+    ctx, writes, call = gateway
+    schema_alert.return_value = False
+    _schema_behind_begin(monkeypatch)
+    await call("create_note")
+    await _settle()
+    clock[0] += _PAST_BACKOFF
+    await call("create_note", run="later")
+    await _settle()
+    assert schema_alert.await_count == 2, "an undelivered page silenced the process"
+    assert writes == []
+
+
+async def test_raising_schema_alert_is_tried_again(gateway, monkeypatch, schema_alert, clock):
+    ctx, writes, call = gateway
+    schema_alert.side_effect = RuntimeError("synthetic pager outage")
+    _schema_behind_begin(monkeypatch)
+    await call("create_note")
+    await _settle()
+    clock[0] += _PAST_BACKOFF
+    await call("create_note", run="later")
+    await _settle()
+    assert schema_alert.await_count == 2, "a failed page silenced the process"
+    assert writes == []
+
+
+async def test_delivered_schema_alert_is_not_repeated(gateway, monkeypatch, schema_alert, clock):
+    ctx, writes, call = gateway
+    schema_alert.return_value = True
+    _schema_behind_begin(monkeypatch)
+    for i in range(4):
+        await call("create_note", {"body": f"attempt {i}"}, run=f"run-{i}")
+        await _settle()
+        clock[0] += _PAST_BACKOFF
+    assert schema_alert.await_count == 1
+    assert writes == []
+
+
+class _AlertSlot:
+    """Counts every attempt to schedule the schema alert; refuses the first
+    one when asked to, without closing what it refuses."""
+
+    def __init__(self, real, refuse_first):
+        self.real, self.refuse_first, self.attempts, self.refused = real, refuse_first, 0, []
+
+    def spawn(self, coro, *, name=None):
+        if name == "effect-schema-alert":
+            self.attempts += 1
+            if self.refuse_first and self.attempts == 1:
+                self.refused.append(coro)
+                raise RuntimeError("synthetic scheduling failure")
+        return self.real.spawn(coro, name=name)
+
+    async def drain(self, timeout=10.0):
+        await self.real.drain(timeout=timeout)
+
+
+@pytest.mark.parametrize("failure", ["undelivered", "raising", "unscheduled"])
+async def test_failed_schema_alert_backs_off_before_trying_again(
+    gateway, monkeypatch, schema_alert, clock, failure
+):
+    from robothor.engine import task_registry
+
+    ctx, writes, call = gateway
+    slot = _AlertSlot(task_registry.get_task_registry(), refuse_first=failure == "unscheduled")
+    monkeypatch.setattr(task_registry, "get_task_registry", lambda: slot)
+    if failure == "undelivered":
+        schema_alert.return_value = False
+    elif failure == "raising":
+        schema_alert.side_effect = [RuntimeError("synthetic pager outage"), True]
+    _schema_behind_begin(monkeypatch)
+    await call("create_note")
+    await _settle()
+    for i in range(6):
+        clock[0] += _INSIDE_BACKOFF / 6
+        await call("create_note", {"body": f"attempt {i}"}, run=f"inside-{i}")
+        await _settle()
+    assert slot.attempts == 1, "a failed page was retried on every refused write"
+    clock[0] += _PAST_BACKOFF
+    await call("create_note", run="after-backoff")
+    await _settle()
+    assert slot.attempts == 2, "the backoff never let the page be tried again"
+    assert writes == []
+
+
+async def test_unscheduled_schema_alert_is_tried_again(gateway, monkeypatch, schema_alert, clock):
+    import gc
+    import warnings
+
+    from robothor.engine import task_registry
+
+    ctx, writes, call = gateway
+    real = task_registry.get_task_registry()
+    refused = []
+
+    class _NoAlertSlot:
+        """Admits every task but the schema alert; never closes what it refuses."""
+
+        def spawn(self, coro, *, name=None):
+            if name == "effect-schema-alert" and not refused:
+                refused.append(coro)
+                raise RuntimeError("synthetic scheduling failure")
+            return real.spawn(coro, name=name)
+
+    monkeypatch.setattr(task_registry, "get_task_registry", lambda: _NoAlertSlot())
+    _schema_behind_begin(monkeypatch)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        first = await call("create_note")
+        assert "genus migrate" in first["error"] and first["retryable"] is False
+        clock[0] += _PAST_BACKOFF
+        await call("create_note", run="later")
+        await real.drain(timeout=5)
+        refused.clear()
+        gc.collect()
+    assert schema_alert.await_count == 1, "a page that never got scheduled silenced the process"
+    assert not [w for w in caught if "never awaited" in str(w.message)]
+    assert writes == []
+
+
+async def test_in_flight_schema_alert_is_not_doubled(gateway, monkeypatch, schema_alert):
+    ctx, writes, call = gateway
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_page(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return True
+
+    schema_alert.side_effect = slow_page
+    _schema_behind_begin(monkeypatch)
+    await call("create_note")
+    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.gather(*(call("create_note", run=f"concurrent-{i}") for i in range(5)))
+    assert schema_alert.await_count == 1
+    release.set()
+    await _settle()
+    assert schema_alert.await_count == 1
+    assert writes == []
+
+
 async def test_adapter_mutation_uses_the_same_journal(gateway, monkeypatch):
     ctx, writes, call = gateway
     remote = AsyncMock(side_effect=TimeoutError("synthetic adapter response lost"))
