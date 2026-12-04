@@ -25,6 +25,11 @@ __all__ = ["ORG_SEARCH_MAX_PAGES", "ChatClient", "GitHubClient", "GitHubPort", "
 #: first 1,000 results. Sorted by update time, those are the most recently
 #: active pull requests.
 ORG_SEARCH_MAX_PAGES = 10
+
+#: Pages of 100 read when listing one repository's open pull requests. The
+#: intake looks up every followed pull request this listing leaves out, on
+#: every run, so the cap must sit well above a busy repository's open count.
+REPO_OPEN_MAX_PAGES = 10
 _ORG_SEARCH_QUERY = """
 query($q: String!, $after: String) {
   search(type: ISSUE, query: $q, first: 100, after: $after) {
@@ -100,7 +105,9 @@ class GitHubClient:
 
     async def list_open_prs(self, repo: str) -> list[dict[str, Any]]:
         return await self._pages(
-            f"/repos/{repo}/pulls", {"state": "open", "per_page": 100}, max_pages=3
+            f"/repos/{repo}/pulls",
+            {"state": "open", "per_page": 100},
+            max_pages=REPO_OPEN_MAX_PAGES,
         )
 
     async def list_org_open_prs(self, org: str) -> list[dict[str, Any]]:
