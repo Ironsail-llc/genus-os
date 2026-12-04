@@ -296,6 +296,12 @@ def parse_org_cursor(text: str) -> dict[str, Any] | None:
     }
 
 
+def _full_name(pr: dict[str, Any], fallback: str) -> str:
+    """The pull request's repository in GitHub's own casing, else ``fallback``."""
+    name = str(((pr.get("base") or {}).get("repo") or {}).get("full_name") or "")
+    return name if "/" in name else fallback
+
+
 def is_baselined(row: PrReviewRow) -> bool:
     """A baselined row still waiting: never reviewed, nothing queued."""
     return (
@@ -642,6 +648,9 @@ class Intake:
                     if listed.get("number"):
                         key = (repo.lower(), int(listed["number"]))
                         candidates[key] = (repo, "github", listed)
+        # Listed first: a request for a pull request of a repository this
+        # lists anyway is answered from the listing, not looked up.
+        listed_open = {} if self.cfg.watch_repos else await self._add_followed(candidates)
         requested_keys: set[tuple[str, int]] = set()
         if self.cfg.bot_login:
             try:
@@ -655,6 +664,14 @@ class Intake:
                 requested_keys.add((repo.lower(), number))
                 if (repo.lower(), number) in candidates:
                     continue
+                in_listing = listed_open.get(repo.lower(), {}).get(number)
+                if in_listing is not None:
+                    candidates[(repo.lower(), number)] = (
+                        self.cfg.configured_repo(repo) or _full_name(in_listing, repo),
+                        "review_request",
+                        in_listing,
+                    )
+                    continue
                 try:
                     canonical, found = await self._lookup(repo, number)
                 except Exception as exc:  # noqa: BLE001
@@ -665,9 +682,6 @@ class Intake:
                     continue
                 requested_keys.add((canonical.lower(), number))
                 candidates[(canonical.lower(), number)] = (canonical, "review_request", found)
-        if not self.cfg.watch_repos:
-            await self._add_followed(candidates)
-
         for key, (repo, source, pr) in candidates.items():
             number = key[1]
             if not pr or str(pr.get("state") or "open") != "open":
@@ -759,15 +773,17 @@ class Intake:
 
     async def _add_followed(
         self, candidates: dict[tuple[str, int], tuple[str, str, dict[str, Any] | None]]
-    ) -> None:
+    ) -> dict[str, dict[int, dict[str, Any]]]:
         """With watching off, keep up with the pull requests someone asked for.
 
         GitHub drops a review request once the review is posted, and a Chat
         link is read once, so neither brings the next push back. Each asked
         row's repository is listed once; a pull request no longer open is
-        simply not in the list.
+        simply not in the list. Returns what each listing held, by lower-cased
+        repository, for callers that would otherwise look a pull request up.
         """
         assert self.github is not None
+        listed_open: dict[str, dict[int, dict[str, Any]]] = {}
         by_repo: dict[str, list[PrReviewRow]] = {}
         for row in await self.store.list_followed(self.tenant_id):
             by_repo.setdefault(row.repo, []).append(row)
@@ -778,12 +794,14 @@ class Intake:
                 self._error(f"github list {repo}", exc)
                 continue
             open_prs = {int(pr["number"]): pr for pr in listed if pr.get("number")}
+            listed_open[repo.lower()] = open_prs
             for row in rows:
                 found = open_prs.get(row.number)
                 if found is not None:
                     candidates.setdefault((repo.lower(), row.number), (repo, row.source, found))
                 elif not row.pending_trigger and row.status not in ACTIVE_STATUSES:
                     await self._retire_if_closed(row)
+        return listed_open
 
     async def _retire_if_closed(self, row: PrReviewRow) -> None:
         """Close a followed row whose pull request is merged or closed, so its
