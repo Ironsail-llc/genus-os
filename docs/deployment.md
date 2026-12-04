@@ -471,6 +471,26 @@ manifest, and records each file in the `schema_migrations_v2` ledger with its
 SHA-256 checksum. A schema created any other way leaves that ledger empty, and a
 later upgrade cannot tell it apart from an empty database.
 
+When the engine connects as a least-privilege role, that role cannot create
+tables, so run `genus migrate` as the account that owns the schema — for example
+`ROBOTHOR_DB_USER=<schema-owner> genus migrate`. The engine checks the ledger
+read-only at startup. If a migration is pending, the ledger was never
+initialised, or the ledger holds a verdict `genus migrate` cannot fix (DRIFT,
+MISSING, an unadopted baseline, or AHEAD beside a pending migration), it logs
+an error and raises one critical alert, because writes may be refused until it
+is fixed. A ledger that is only AHEAD, the state a rollback leaves, logs a
+warning and does not page. For the last
+two, the alert sends you to `genus doctor --only db.migrations`, which the
+least-privilege role can run (`genus migrate --status` needs the schema owner).
+Restarts inside `ROBOTHOR_ALERT_COOLDOWN_SECONDS` do not page again for the
+same condition. The stamp lives in
+`ROBOTHOR_ALERT_STATE_DIR` when the engine can write it. The root-run pager
+usually creates that directory as root, and then the stamp goes to
+`ROBOTHOR_ALERT_FALLBACK_STATE_DIR` if set, otherwise to `engine-alert-cooldown`
+beside it (under `/run/robothor` on a systemd install, which survives restarts),
+and only as a last resort to the temp dir (`docs/runbooks/PAGING.md` explains
+why).
+
 If you are upgrading a database whose schema this migrator did not create — one
 seeded by an SQL file mounted into `docker-entrypoint-initdb.d`, or by a
 pre-ledger upgrade path — it refuses to run rather than replay migrations over

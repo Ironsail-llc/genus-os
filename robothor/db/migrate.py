@@ -66,7 +66,8 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
+    from contextlib import AbstractContextManager
 
 from robothor.db.connection import get_connection
 
@@ -827,6 +828,148 @@ def status(
             }
         )
     return rows
+
+
+#: PostgreSQL's SQLSTATE for insufficient_privilege. Matched on the code rather
+#: than the exception class so callers need not import psycopg2.
+INSUFFICIENT_PRIVILEGE = "42501"
+
+
+class LedgerNotInitialisedError(MigrationError):
+    """The ledger table does not exist, so nothing has ever been recorded."""
+
+
+def readonly_status(
+    migrations_dir: Path | None = None,
+    *,
+    connection: Any | None = None,
+) -> list[dict[str, Any]]:
+    """The same verdicts as :func:`status`, using SELECT only.
+
+    ``status()`` creates the ledger table if absent and takes an advisory lock.
+    The recommended deployment runs its services as a role that can do
+    neither, with migrations applied by the schema owner -- so on exactly the
+    correctly configured instance, ``status()`` raises.
+
+    What this path CANNOT do, and why it is a fallback rather than the
+    implementation: it does not reconcile the legacy numeric ledger and does
+    not notice an unadopted baseline. Both need writes. Where ``status()``
+    works it stays the authority.
+    """
+    migrations = _discover(migrations_dir)
+    with _connection(connection) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT to_regclass(%s)", (_HISTORY_TABLE,))
+        found = cursor.fetchone()
+        if not found or found[0] is None:
+            raise LedgerNotInitialisedError(_HISTORY_TABLE)
+        cursor.execute(  # noqa: S608 - the table name is a module constant
+            f"SELECT migration_id, version, filename, source, checksum, applied_at "  # noqa: S608
+            f"FROM {_HISTORY_TABLE}"
+        )
+        applied = {str(row[0]): row for row in cursor.fetchall()}
+
+    rows: list[dict[str, Any]] = []
+    discovered: set[str] = set()
+    for migration in migrations:
+        discovered.add(migration.migration_id)
+        record = applied.get(migration.migration_id)
+        if record is None:
+            rows.append({"migration_id": migration.migration_id, "status": "pending"})
+            continue
+        drifted = (
+            record[1] != migration.version
+            or record[2] != migration.filename
+            or record[3] != migration.source
+            or record[4] != migration.checksum
+        )
+        rows.append(
+            {
+                "migration_id": migration.migration_id,
+                "status": "DRIFT" if drifted else "applied",
+            }
+        )
+    rows.extend(
+        {
+            "migration_id": migration_id,
+            "status": (
+                AHEAD_STATUS if newer_than_manifest(migrations, str(record[1])) else "MISSING"
+            ),
+        }
+        for migration_id, record in applied.items()
+        if migration_id not in discovered
+    )
+    return rows
+
+
+@dataclass(frozen=True)
+class LedgerVerdict:
+    """What a set of status rows means, for anything that reports on them.
+
+    ``broken`` is ``DRIFT``/``MISSING`` (``"<id> (<STATUS>)"``), which no
+    amount of applying fixes; ``ahead`` is a later release's rows, which the
+    migrator refuses beside a pending one of this release's; and an unadopted
+    baseline is refused by ``apply()`` until it is adopted. ``conflicts`` is
+    what makes a ledger one ``genus migrate`` cannot fix: every broken row, an
+    unadopted baseline, and AHEAD rows ONLY beside a pending migration. AHEAD
+    alone is what a supported rollback leaves -- the release starts with a
+    warning (see the module header) -- so it is not a conflict.
+    """
+
+    pending: list[str]
+    broken: list[str]
+    ahead: list[str]
+    baseline_unadopted: list[str]
+
+    @property
+    def conflicts(self) -> list[str]:
+        return [
+            *self.broken,
+            *(f"{mid} ({AHEAD_STATUS})" for mid in (self.ahead if self.pending else [])),
+            *(f"{mid} ({BASELINE_UNADOPTED_STATUS})" for mid in self.baseline_unadopted),
+        ]
+
+
+def classify(rows: list[dict[str, Any]]) -> LedgerVerdict:
+    """Sort status rows into the verdicts callers act on."""
+
+    def _ids(*statuses: str) -> list[str]:
+        return [str(row["migration_id"]) for row in rows if row.get("status") in statuses]
+
+    return LedgerVerdict(
+        pending=_ids("pending"),
+        broken=[
+            f"{row['migration_id']} ({row['status']})"
+            for row in rows
+            if row.get("status") in {"DRIFT", "MISSING"}
+        ],
+        ahead=_ids(AHEAD_STATUS),
+        baseline_unadopted=_ids(BASELINE_UNADOPTED_STATUS),
+    )
+
+
+def status_with_fallback(
+    migrations_dir: Path | None = None,
+    *,
+    connection: Any | None = None,
+    readonly_connection: Callable[[], AbstractContextManager[Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Ledger status through :func:`status` where the role may, by SELECT where not.
+
+    A role's privileges decide HOW the question is asked, never WHETHER it is
+    answered: only SQLSTATE 42501 falls back; any other error propagates.
+    ``readonly_connection`` is a connection factory for the fallback (the
+    doctor passes its own); without one the fallback uses ``connection``.
+    """
+    try:
+        return status(migrations_dir, connection=connection)
+    except Exception as exc:
+        if getattr(exc, "pgcode", "") != INSUFFICIENT_PRIVILEGE:
+            raise
+    if readonly_connection is None:
+        return readonly_status(migrations_dir, connection=connection)
+    with readonly_connection() as conn:
+        return readonly_status(migrations_dir, connection=conn)
 
 
 def apply(

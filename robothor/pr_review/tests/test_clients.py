@@ -241,3 +241,20 @@ async def test_org_search_skips_an_empty_node(monkeypatch):
     monkeypatch.setattr(client._api, "_client", holed)
     prs = await client.list_org_open_prs("acme")
     assert [pr["number"] for pr in prs] == [1]
+
+
+async def test_open_listing_covers_a_repository_with_hundreds_of_open_prs(monkeypatch):
+    """The intake reads a followed pull request's absence from this listing as
+    "look it up": one extra call per missing row on every run. A listing that
+    stops at 300 leaves every older open pull request of a busy repository
+    missing forever, and those lookups exhaust the hourly quota."""
+    client = GitHubClient(token="test-token")
+    open_prs = [{"number": n} for n in range(1, 454)]
+
+    async def fake_paginate(http, url, headers, params, max_pages=5):
+        assert params["state"] == "open"
+        return open_prs[: max_pages * int(params["per_page"])]
+
+    monkeypatch.setattr(client._api, "_paginate", fake_paginate)
+    listed = await client.list_open_prs("acme/widgets")
+    assert len(listed) == 453

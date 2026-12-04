@@ -100,3 +100,28 @@ def test_existing_task_receipt_is_scoped_immutable_and_read_back(effect_db, case
         assert result["id"] == existing and result["deduplicated"] and result["recovered"]
         assert result["body"] == "Stored body" and result["status"] == "TODO"
         assert result["verification_scope"] == "stored_task_snapshot"
+
+
+def test_an_identity_mismatch_names_itself_as_not_applied():
+    """Raised before any write, so the refusal can say nothing was applied."""
+    from robothor.engine.runtime import note_recovery
+
+    record = {"tool_name": "create_task", "tenant_id": "test-tenant", "run_id": "worker"}
+    record["fingerprint"] = effects.fingerprint("create_task", {"title": "Once"})
+    tool_context = SimpleNamespace(tenant_id="test-tenant", run_id="worker")
+    token = effects.active_effect.set(record)
+    try:
+        for options, args in (
+            (task_recovery.task_options, {"title": "Different"}),
+            (note_recovery.note_options, {"title": "Once"}),
+        ):
+            with pytest.raises(effects.EffectIdentityError) as raised:
+                options(tool_context, args)
+            assert raised.value.refusal() == {
+                "error": str(raised.value),
+                "applied": False,
+                "outcome_unknown": False,
+                "retryable": False,
+            }
+    finally:
+        effects.active_effect.reset(token)

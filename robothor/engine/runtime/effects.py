@@ -81,6 +81,24 @@ active_effect: ContextVar[dict[str, Any] | None] = ContextVar("active_effect", d
 RESOLVE_COMMAND = "genus effects resolve"
 
 
+class EffectIdentityError(ValueError):
+    """A native handler was handed arguments its admitted effect does not cover.
+
+    Raised BEFORE the handler writes anything, so the refusal can state that
+    nothing was applied: the effect settles as not applied instead of being
+    left with an unknown outcome that fences the rest of the run.
+    """
+
+    def refusal(self) -> dict[str, Any]:
+        """The tool result for this refusal."""
+        return {
+            "error": str(self),
+            "applied": False,
+            "outcome_unknown": False,
+            "retryable": False,
+        }
+
+
 class EffectPendingError(ValueError):
     """A write refused BEFORE dispatch because an earlier one is unresolved.
 

@@ -330,6 +330,19 @@ one nobody can find when they go looking for why a page did not arrive.
 Root's path is untouched: root can write `/run/robothor/alert-cooldown`, so
 none of this fires.
 
+The engine keeps its own startup pages (pending migrations, a missing migration
+ledger) in the same state dir and falls back by a different order. Its unit has
+`PrivateTmp=yes`, and systemd discards that private `/tmp` on every restart, so a
+stamp there could not hold a page across a crash loop. The engine therefore uses
+`ROBOTHOR_ALERT_FALLBACK_STATE_DIR` if set, otherwise `engine-alert-cooldown`
+beside the state dir (`/run/robothor`, which the engine may write and which
+survives restarts), and only then the temp dir. A fallback must be a real
+directory the engine owns with no group or other write bit; an existing
+directory's mode is checked, not assumed. The shared state dir is used only
+when the engine can write it and no group or other user can. Anything else
+disables dedup and pages, so a stamp planted by another user cannot suppress a
+page.
+
 **A test that can reach the pager must pin the cooldown dirs as well as the
 spool** — see the end of the spool section below.
 

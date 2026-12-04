@@ -1262,6 +1262,10 @@ def _install_plugin_reload_signal() -> bool:
     ran only in a live daemon, and a NameError in these three lines would
     have surfaced as the engine failing to start — the suite was green with
     exactly that bug present.
+
+    ``main`` calls this before anything that pages: a page can wait on every
+    channel's timeout, and until the handler is in place a reload (SIGHUP)
+    terminates the engine.
     """
     with contextlib.suppress(Exception):  # not every platform has SIGHUP
         asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, _handle_plugin_reload_signal)
@@ -1344,36 +1348,164 @@ async def _start_channels(runner: Any, config: Any, tasks: list[asyncio.Task[Any
     return slack_bot
 
 
-def _log_pending_migrations() -> None:
+#: What the startup check found, for ``_alert_pending_migrations``, so the
+#: ledger is read once per start rather than twice.
+_pending_at_startup: list[str] = []
+#: Ledger verdicts ``genus migrate`` cannot fix (``"<id> (<STATUS>)"``).
+_conflicts_at_startup: list[str] = []
+#: The startup check found no ledger table at all: nothing was ever recorded.
+_ledger_missing_at_startup = False
+
+#: The read-only check the engine's own least-privilege role can run;
+#: ``genus migrate --status`` calls the privileged ``status()`` and cannot.
+_DOCTOR = "`genus doctor --only db.migrations`"
+
+# Not "--adopt-baseline if restored from a snapshot": without a side-ledger
+# that adopts only the first migration and executes the rest over live data.
+_LEDGER_MISSING = (
+    "The migration ledger has never been initialised, so no migration is recorded "
+    "as applied. On an empty database, run `genus migrate` as the account that owns "
+    "the schema. On a database that already holds data, first establish the last "
+    "migration it applied, as the deployment guide describes (PostgreSQL: "
+    "`--adopt-baseline` / `--adopt-through`), and check with " + _DOCTOR + "."
+)
+
+
+def _name_pending(pending: list[str]) -> str:
+    return ", ".join(pending[:10]) + ("" if len(pending) <= 10 else f" (+{len(pending) - 10} more)")
+
+
+def _conflict_text(conflicts: list[str], pending: list[str]) -> str:
+    beside = f", beside {len(pending)} pending ({_name_pending(pending)})" if pending else ""
+    return (
+        f"The migration ledger and this release disagree: {_name_pending(conflicts)}{beside}. "
+        f"`genus migrate` alone will not fix this; run {_DOCTOR} for the recovery steps."
+    )
+
+
+def _log_pending_migrations() -> list[str]:
     """Name the migrations this database has not taken. Never raises.
 
-    The engine runs fine against a database one migration behind, right up to
-    the point where a writer names a column that is not there — and the failure
-    is quiet: ``flush_new_steps_sync`` catches the ``ProgrammingError``, logs
-    per step, and advances its counter, so runs keep completing while the run
-    viewer fills with nothing. ``tracking`` now degrades to the older insert
-    rather than losing the trail, but degrading silently is how a migration
-    stays unapplied for a month. One line at startup, naming what is pending,
-    is what turns that into something an operator can act on.
+    An instance ran for days against a database five migrations behind: every
+    agent write was refused, and nobody was told. This check existed and could
+    not fire -- ``migrate.status()`` creates its ledger table and takes an
+    advisory lock, the engine's least-privilege role may do neither, and the
+    refusal was swallowed at DEBUG. ``status_with_fallback`` reads the ledger by
+    SELECT for that role. ERROR, naming what it found: pending migrations; a
+    ledger table that does not exist (the doctor's most serious migration
+    finding); and verdicts ``genus migrate`` refuses or cannot repair (DRIFT,
+    MISSING, an unadopted baseline, or AHEAD beside a pending migration --
+    ``migrate.classify``, as the doctor reads them), which send the operator to
+    the doctor instead. AHEAD alone, the state a rollback leaves, is a WARNING.
+    A probe that fails for any other reason is a WARNING with a redacted reason.
 
-    Deliberately not a refusal to start: an instance that will not boot because
-    of an additive column is a worse failure than the one it is reporting.
+    Deliberately not a refusal to start: an instance that will not boot is a
+    worse failure than the one it is reporting. The page is
+    ``_alert_pending_migrations``; this returns (and keeps) the pending list.
     """
+    global _pending_at_startup, _conflicts_at_startup, _ledger_missing_at_startup
+    _pending_at_startup, _conflicts_at_startup = [], []
+    _ledger_missing_at_startup = False
     try:
-        from robothor.db.migrate import status
+        from robothor.db.migrate import LedgerNotInitialisedError, classify, status_with_fallback
 
-        pending = [row["migration_id"] for row in status() if row.get("status") == "pending"]
+        try:
+            verdict = classify(status_with_fallback())
+        except LedgerNotInitialisedError:
+            _ledger_missing_at_startup = True
+            logger.error("%s Until then, actions that write may be refused.", _LEDGER_MISSING)
+            return []
     except Exception as exc:  # noqa: BLE001 - a status probe must not stop the engine
-        logger.debug("migration status unavailable at startup: %s", type(exc).__name__)
-        return
-    if pending:
+        from robothor.engine.log_fields import short_reason
+
         logger.warning(
-            "%d migration(s) pending on this database: %s. Run `genus migrate` "
-            "(or `genus doctor --only db.migrations --fix`). Until then, features "
-            "that write new columns degrade to the older shape.",
-            len(pending),
-            ", ".join(pending[:10]) + ("" if len(pending) <= 10 else f" (+{len(pending) - 10})"),
+            "Could not read the migration ledger at startup (%s: %s); pending "
+            "migrations cannot be reported. Check with %s.",
+            type(exc).__name__,
+            short_reason(exc),
+            _DOCTOR,
         )
+        return []
+    _pending_at_startup, _conflicts_at_startup = verdict.pending, verdict.conflicts
+    if _conflicts_at_startup:
+        logger.error(
+            "%s Until then, actions that write may be refused.",
+            _conflict_text(_conflicts_at_startup, _pending_at_startup),
+        )
+    elif _pending_at_startup:
+        logger.error(
+            "%d migration(s) pending on this database: %s. Run `genus migrate` as the "
+            "account that owns the schema. Until then, actions that write may be refused.",
+            len(_pending_at_startup),
+            _name_pending(_pending_at_startup),
+        )
+    elif verdict.ahead:
+        # A rollback: the migrator's own wording, at its level. Not a page.
+        logger.warning(
+            "Schema is ahead of this release: %s applied but not shipped here. Starting "
+            "anyway; roll forward to clear this.",
+            _name_pending(verdict.ahead),
+        )
+    return list(_pending_at_startup)
+
+
+def _migration_page(pending: list[str] | None) -> tuple[str, str, str, str] | None:
+    """(title, alert_id, body, condition) for what the startup check found."""
+    if pending is None and _ledger_missing_at_startup:
+        body = f"{_LEDGER_MISSING} Actions that write may be refused until then."
+        return "Database migration ledger missing", "db-migration-ledger-missing", body, ""
+    if pending is None and _conflicts_at_startup:
+        body = f"{_conflict_text(_conflicts_at_startup, _pending_at_startup)} Actions that write may be refused until then."
+        condition = (
+            ",".join(sorted(_conflicts_at_startup)) + "|" + ",".join(sorted(_pending_at_startup))
+        )
+        return "Database migration ledger conflict", "db-migration-ledger-conflict", body, condition
+    pending = _pending_at_startup if pending is None else pending
+    if not pending:
+        return None
+    body = (
+        f"{len(pending)} migration(s) pending on this database: {_name_pending(pending)}. "
+        "Actions that write may be refused until they are applied.\n\n"
+        "Fix: run `genus migrate` as the account that owns the schema."
+    )
+    return "Database migrations pending", "db-migrations-pending", body, ",".join(sorted(pending))
+
+
+async def _alert_pending_migrations(pending: list[str] | None = None) -> None:
+    """Page once when the engine started on a database behind its code.
+
+    A log line is read by whoever goes looking; an engine whose writes are
+    being refused needs someone to be told. ``pending`` defaults to what
+    ``_log_pending_migrations`` found at startup; a ledger that was never
+    initialised, or one ``genus migrate`` cannot fix, pages under its own id
+    and says so instead of listing pending migrations. Never raises.
+
+    The page is held across restarts: ``alert()``'s own cooldown is in memory
+    and this runs once per start, so a crash-looping engine would page every
+    few seconds. ``alert_stamps`` keeps "delivered at T" on disk, keyed on the
+    alert id and the condition (pending set, and conflicts), so a changed
+    condition pages at once and the same one pages again after
+    ``ROBOTHOR_ALERT_COOLDOWN_SECONDS``. Only a delivered page is stamped; a
+    stamp that cannot be read means a page.
+    """
+    page = _migration_page(pending)
+    if page is None:
+        return
+    title, alert_id, body, condition = page
+    try:
+        from robothor.engine.alert_stamps import recently_paged, record_paged
+        from robothor.engine.alerts import alert
+
+        if await asyncio.to_thread(recently_paged, alert_id, condition):
+            logger.info("%s already paged inside the alert cooldown; not paging again", alert_id)
+            return
+        kind = alert_id.replace("-", "_")
+        if await alert("critical", title, body, alert_id=alert_id, kind=kind):
+            await asyncio.to_thread(record_paged, alert_id, condition)
+    except Exception as exc:  # noqa: BLE001 - an alert must never break daemon startup
+        from robothor.engine.log_fields import short_reason
+
+        logger.error("could not page %s: %s: %s", alert_id, type(exc).__name__, short_reason(exc))
 
 
 def _harden_and_state_posture() -> None:
@@ -1788,13 +1920,13 @@ async def main() -> int:
     logger.info("All subsystems started")
     clock.finish()
     _sd_notify("READY=1")
+    _install_plugin_reload_signal()
 
     await _announce_startup(config, scan)
 
-    # Alert delivery self-test (env-gated, best-effort) — see docstring.
+    await _alert_pending_migrations()
     await _maybe_run_alert_selftest()
 
-    _install_plugin_reload_signal()
     # Tell agents that ask what is in their workspace. Opt-in per manifest —
     # an operator's home directory is not a useful listing — but registered
     # unconditionally so the manifest flag is all that is needed.
