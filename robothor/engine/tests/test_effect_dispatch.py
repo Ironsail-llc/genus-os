@@ -581,3 +581,38 @@ async def test_missing_parent_rejection_is_stored_as_not_applied(gateway, effect
 
     created = await call("create_task", {"title": "Child"})
     assert created["id"] == "synthetic-task" and len(writes) == 2
+
+
+async def test_an_identity_refusal_before_the_write_does_not_fence_the_run(
+    gateway,
+    effect_db,  # noqa: F811
+    monkeypatch,
+):
+    """The handler refuses its own dispatch BEFORE writing; nothing was applied,
+    so the effect settles as not applied and the run's next write goes ahead."""
+    from robothor.engine.tools.handlers import crm
+
+    ctx, writes, call = gateway
+    real = crm._create_task
+
+    async def create_task(args, tool_context):
+        if args.get("title") == "Mismatched":
+            # The handler is handed arguments admission did not reserve.
+            return await real({**args, "title": "Rewritten after admission"}, tool_context)
+        writes.append(args)
+        return {"id": "synthetic-task", "title": args["title"]}
+
+    monkeypatch.setattr(dispatch, "_get_handlers", lambda: {"create_task": create_task})
+    refused = await call("create_task", {"title": "Mismatched"})
+    assert "identity does not match" in refused["error"]
+    assert refused["applied"] is False
+    assert refused["outcome_unknown"] is False
+    assert "tool_crashed" not in refused
+
+    with effect_db() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("SELECT state FROM agent_runtime_effects WHERE tenant_id=%s", (ctx.tenant_id,))
+        (row,) = cur.fetchall()
+    assert row["state"] == "not_applied"
+
+    created = await call("create_task", {"title": "Next"})
+    assert created["id"] == "synthetic-task"
