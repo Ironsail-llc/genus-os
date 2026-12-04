@@ -1195,3 +1195,60 @@ async def test_a_followed_pull_request_missing_from_a_capped_listing_is_kept(env
     env["github"].list_open_prs = empty
     await _run(env, cfg)
     assert (await env["store"].get(TENANT, REPO, 7)).status == "approved"
+
+
+async def test_a_still_requested_pull_request_is_not_looked_up_on_every_run(env):
+    """A review request stays on GitHub while a pull request is a draft or
+    waits for its turn. Its repository is listed anyway for the rows being
+    followed, so the request must be answered from that listing: one lookup
+    per open request on every run uses the hourly API quota on its own."""
+    env["github"].add(make_pr(7, SHA1))
+    env["github"].requested = [(REPO, 7)]
+    cfg = _cfg(**_ASKED)
+    await _run(env, cfg)
+    await _finish(env, status="approved")
+    looked_up: list[tuple[str, int]] = []
+    real = env["github"].get_pr
+
+    async def counting(repo, number):
+        looked_up.append((repo, number))
+        return await real(repo, number)
+
+    env["github"].get_pr = counting
+    await _run(env, cfg)
+    await _run(env, cfg)
+    assert looked_up == []
+    assert (await env["store"].get(TENANT, REPO, 7)).status == "approved"
+
+
+async def test_a_new_request_in_a_listed_repository_needs_no_lookup(env):
+    """A second pull request of a repository already listed for a followed
+    row is in that listing too."""
+    env["github"].add(make_pr(7, SHA1))
+    env["github"].requested = [(REPO, 7)]
+    cfg = _cfg(**_ASKED)
+    await _run(env, cfg)
+    await _finish(env, status="approved")
+    env["github"].add(make_pr(8, SHA2))
+    env["github"].requested = [(REPO, 7), (REPO, 8)]
+    looked_up: list[tuple[str, int]] = []
+    real = env["github"].get_pr
+
+    async def counting(repo, number):
+        looked_up.append((repo, number))
+        return await real(repo, number)
+
+    env["github"].get_pr = counting
+    intake = Intake(
+        cfg,
+        env["store"],
+        TENANT,
+        tasks=env["tasks"],
+        github=env["github"],
+        chat=env["chat"],
+        now=NOW,
+    )
+    await intake._poll_github()
+    assert looked_up == []
+    row = await env["store"].get(TENANT, REPO, 8)
+    assert row is not None and row.source == "review_request"
