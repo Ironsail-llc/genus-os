@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from robothor.constants import SANDBOX_DENIAL_PREFIX
 from robothor.crm.tool_ids import id_argument_error
+from robothor.engine.runtime.effects import EffectIdentityError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -329,7 +330,10 @@ async def _create_note(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     from robothor.crm.dal import create_note
     from robothor.engine.runtime.note_recovery import note_options
 
-    options = note_options(ctx, args)
+    try:
+        options = note_options(ctx, args)
+    except EffectIdentityError as exc:
+        return exc.refusal()
 
     note_id = await asyncio.to_thread(
         create_note,
@@ -547,6 +551,10 @@ async def _create_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     # The context override lets the scout beat (running as agent_id='main')
     # file tasks attributed to 'scout' for CRM timeline clarity.
     author = args.get("createdByAgent") or ctx.task_author_override or ctx.agent_id
+    try:
+        options = task_options(ctx, args)
+    except EffectIdentityError as exc:
+        return exc.refusal()
     task_id = await asyncio.to_thread(
         create_task,
         title=args.get("title", ""),
@@ -562,7 +570,7 @@ async def _create_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         parent_task_id=args.get("parentTaskId"),
         requires_human=args.get("requiresHuman", False),
         tenant_id=ctx.tenant_id,
-        **task_options(ctx, args),
+        **options,
     )
     if isinstance(task_id, dict):
         return task_id
