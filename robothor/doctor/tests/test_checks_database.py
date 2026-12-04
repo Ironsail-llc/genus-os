@@ -86,6 +86,15 @@ def test_drift_fails_and_is_explicitly_not_repairable(monkeypatch) -> None:
     assert "037" in result.detail
 
 
+def test_drift_says_who_can_run_the_status_command_it_names(monkeypatch) -> None:
+    """`genus migrate --status` calls the privileged status(); the doctor
+    usually runs as the least-privilege role, so say who must run it."""
+    _status_rows(monkeypatch, [{"migration_id": "037", "status": "DRIFT"}])
+    result = _run("db.migrations", make_ctx())
+    assert "genus migrate --status" in result.detail
+    assert "owns the schema" in result.detail
+
+
 def test_a_ledger_row_this_checkout_does_not_ship_fails(monkeypatch) -> None:
     _status_rows(monkeypatch, [{"migration_id": "999", "status": "MISSING"}])
     result = _run("db.migrations", make_ctx())
