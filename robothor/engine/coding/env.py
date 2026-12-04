@@ -57,11 +57,13 @@ from robothor.secrets import resolve_secret
 __all__ = [
     "AUTH_MODE_ENV",
     "CODEX_HOME_ENV",
+    "agy_host_login_present",
     "host_login_present",
     "codex_login_present",
     "uses_host_login",
     "TOKEN_ENV",
     "auth_mode",
+    "build_agy_env",
     "build_claude_env",
     "build_codex_env",
     "build_git_env",
@@ -194,6 +196,15 @@ def codex_login_present(source: dict[str, str] | None = None) -> bool:
     return (resolve_codex_home(source) / "auth.json").is_file()
 
 
+def agy_host_login_present(source: dict[str, str] | None = None) -> bool:
+    """Whether the service user is authenticated to Antigravity CLI (``agy``) on this host."""
+    src = dict(os.environ) if source is None else source
+    if (src.get("GEMINI_API_KEY") or "").strip():
+        return True
+    home = (src.get("HOME") or "").strip() or str(Path.home())
+    return (Path(home) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").is_file()
+
+
 def _essentials(source: dict[str, str]) -> dict[str, str]:
     kept: dict[str, str] = {}
     for name, value in source.items():
@@ -285,6 +296,34 @@ def build_codex_env(
     # while HOME stays per-job.
     codex_home = resolve_codex_home(None if base is None else {**os.environ, **source})
     env["CODEX_HOME"] = str(codex_home)
+    name, email = git_identity or (_GENERIC_GIT_NAME, _GENERIC_GIT_EMAIL)
+    env["GIT_AUTHOR_NAME"] = env["GIT_COMMITTER_NAME"] = name
+    env["GIT_AUTHOR_EMAIL"] = env["GIT_COMMITTER_EMAIL"] = email
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_EDITOR"] = "true"
+    env["GIT_PAGER"] = "cat"
+    if github_token:
+        env["GH_TOKEN"] = github_token
+    return env
+
+
+def build_agy_env(
+    *,
+    job_id: str,
+    base: dict[str, str] | None = None,
+    github_token: str | None = None,
+    git_identity: tuple[str, str] | None = None,
+) -> dict[str, str]:
+    """The allowlisted environment for one job's ``agy`` subprocess.
+
+    Starts from process essentials only (never inherits engine secrets) and
+    keeps the real ``HOME`` so ``agy`` can read its cached OAuth login under
+    ``~/.gemini/antigravity-cli/``. The ``agy`` terminal sandbox denies
+    ``~/.gemini`` to child shell commands.
+    """
+    source = dict(os.environ) if base is None else dict(base)
+    env = _essentials(source)
+    env["HOME"] = (source.get("HOME") or "").strip() or str(Path.home())
     name, email = git_identity or (_GENERIC_GIT_NAME, _GENERIC_GIT_EMAIL)
     env["GIT_AUTHOR_NAME"] = env["GIT_COMMITTER_NAME"] = name
     env["GIT_AUTHOR_EMAIL"] = env["GIT_COMMITTER_EMAIL"] = email

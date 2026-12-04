@@ -245,6 +245,12 @@ is stripped so Codex never falls back to API billing). Under Codex, rounds are
 bounded by `ROBOTHOR_PR_REVIEW_ROUND_TIMEOUT` and `max_rounds` (`--max-turns`
 and USD budget caps do not apply), review jobs require sandboxing
 (`ROBOTHOR_CODING_SANDBOX=off` is refused), and network egress stays disabled.
+Set `ROBOTHOR_PR_REVIEW_BACKEND=agy` (or name a `gemini-*` model) to run them
+on the Antigravity CLI (`agy`, found on PATH or at `ROBOTHOR_AGY_BIN`) with the
+service user's own `agy` login; `ROBOTHOR_PR_REVIEW_BACKEND` names the review
+backend alone and leaves other coding jobs on `ROBOTHOR_CODING_BACKEND`. Under
+`agy`, the review job's write, network and MCP access is denied through `agy`'s
+permission settings and its terminal sandbox, and no dollar cost is reported.
 The coding job records the model that actually ran, and the review footer names
 it with the effort and the guidelines' hash, e.g. `Automated review ·
 claude-opus-5-5 · effort high · guidelines 42a69406da62`.
@@ -375,7 +381,8 @@ never left running.
    | `ROBOTHOR_PR_REVIEW_REQUIRE_TICKET` / `_TICKET_PREFIXES` | the optional ticket rule; prefixes as `owner/repo:PREFIX` or bare `PREFIX` |
    | `ROBOTHOR_PR_REVIEW_GUIDELINES_PATH` | the team's own review guidelines (see [parity](#parity-with-an-existing-review-bot)) |
    | `ROBOTHOR_PR_REVIEW_MODEL` | `opus` (default) for Claude Code, or a Codex CLI model id when `ROBOTHOR_CODING_BACKEND=codex` (or `codex/<model>`). The model actually used is named in every review footer |
-   | `ROBOTHOR_CODING_BACKEND` | `claude_code` (default) or `codex` (uses `codex exec` with ChatGPT subscription auth in `ROBOTHOR_CODEX_HOME`) |
+   | `ROBOTHOR_CODING_BACKEND` | `claude_code` (default), `codex` (uses `codex exec` with ChatGPT subscription auth in `ROBOTHOR_CODEX_HOME`) or `agy` (the Antigravity CLI) |
+   | `ROBOTHOR_PR_REVIEW_BACKEND` | the review jobs' own backend (`claude_code`, `codex` or `agy`); empty (default) follows the model (`codex/…` → `codex`, `gemini-…` → `agy`), then `ROBOTHOR_CODING_BACKEND` |
    | `ROBOTHOR_PR_REVIEW_WORKERS` | reviews run at once (3) |
    | `ROBOTHOR_PR_REVIEW_MAX_CONCURRENT` | review tasks kept open (6): more than the workers, so the next review is ready the moment one frees |
    | `ROBOTHOR_CODING_MAX_CONCURRENT` | Claude Code jobs per tenant (2 by default): set it to at least the worker count, one more to keep a slot for other coding work (4 for 3 workers) |

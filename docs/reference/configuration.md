@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-537 settings in 18 groups.
+539 settings in 18 groups.
 
 ## autonomy
 
@@ -60,6 +60,7 @@ Host paths for the isolated personal browser service and clients.
 
 | Variable | Type | Default | Restart | Secret | Since | Description |
 | --- | --- | --- | --- | --- | --- | --- |
+| `ROBOTHOR_AGY_BIN` | str | _(empty)_ | no | no | unreleased | The Antigravity CLI (`agy`) binary a job runs when using the `agy` backend. Empty looks for `agy` on PATH, then ~/.local/bin/agy. |
 | `ROBOTHOR_CLAUDE_BIN` | str | _(empty)_ | no | no | unreleased | The Claude Code CLI a coding job runs. Empty looks for `claude` on PATH, then ~/.local/bin/claude (where the native installer puts it). |
 | `ROBOTHOR_CLAUDE_CODE_AUTH` | str | `auto` | no | no | unreleased | How a coding job authenticates. `auto` (the default) uses the CLAUDE_CODE_OAUTH_TOKEN stored by `robothor claude-code login` when there is one, otherwise the Claude Code login the engine's user already has on this host. `token` requires the stored token; `host` always uses the host login. The host login needs ~/.claude writable by the engine unit; personal settings, plugins and MCP servers are excluded either way. |
 | `ROBOTHOR_CLAUDE_CODE_MAX_BUDGET_USD` | float | `5.0` | no | no | unreleased | Default dollar cap for one coding job across all its rounds, when the agent names none. Each round is told only what is left. |
@@ -67,7 +68,7 @@ Host paths for the isolated personal browser service and clients.
 | `ROBOTHOR_CLAUDE_CODE_MODEL` | str | _(empty)_ | no | no | unreleased | Model alias a coding job uses when the agent names none (sonnet, opus, ...). Empty uses the Claude Code CLI's own default. |
 | `ROBOTHOR_CLAUDE_CODE_ROUND_TIMEOUT` | float | `3600.0` | no | no | unreleased | Seconds one Claude Code round may run before its process group is killed. A killed round still counts, and the next one resumes the same session. |
 | `ROBOTHOR_CODING_ALLOWED_DOMAINS` | str | _(empty)_ | no | no | unreleased | Comma-separated domains a code-mode job's sandboxed shell may reach (for example pypi.org,files.pythonhosted.org). Empty means no network at all. review and readonly jobs never have network, whatever this says. |
-| `ROBOTHOR_CODING_BACKEND` | str | `claude_code` | no | no | unreleased | CLI backend for delegated coding and review jobs: `claude_code` (default) or `codex` (the Codex CLI with ChatGPT subscription auth). A model prefixed with `codex/` selects `codex` regardless of this setting. |
+| `ROBOTHOR_CODING_BACKEND` | str | `claude_code` | no | no | unreleased | CLI backend for delegated coding and review jobs: `claude_code` (default; `claude` is accepted), `codex` (the Codex CLI with ChatGPT subscription auth) or `agy` (the Antigravity CLI). A model prefixed with `codex/` selects `codex`, and a `gemini-*` model selects `agy`, regardless of this setting; a job (or ROBOTHOR_PR_REVIEW_BACKEND) that names its backend overrides both. |
 | `ROBOTHOR_CODING_GIT_EMAIL` | str | _(empty)_ | no | no | unreleased | Author email on coding-job commits. Empty uses the target repository's user.email, then a generic placeholder address. |
 | `ROBOTHOR_CODING_GIT_NAME` | str | _(empty)_ | no | no | unreleased | Author name on coding-job commits. Empty uses the target repository's user.name, then a generic agent name. |
 | `ROBOTHOR_CODING_MAX_CONCURRENT` | int | `2` | `robothor-engine` | no | unreleased | Coding jobs one tenant may run at once; more wait as `queued`. |
@@ -85,6 +86,7 @@ Host paths for the isolated personal browser service and clients.
 | --- | --- | --- | --- | --- | --- | --- |
 | `ROBOTHOR_PR_REVIEW_AGENT` | str | `pr-reviewer` | no | no | unreleased | Agent the intake assigns review tasks to. |
 | `ROBOTHOR_PR_REVIEW_APPROVED_REACTION` | str | `👍` | no | no | unreleased | Emoji that replaces the claim reaction on the Chat message when its pull request is approved. Empty leaves the claim reaction in place. |
+| `ROBOTHOR_PR_REVIEW_BACKEND` | str | _(empty)_ | no | no | unreleased | CLI backend for PR review jobs: `claude_code` (or `claude`), `codex`, `agy`, or empty (inherits ROBOTHOR_CODING_BACKEND, or selects `agy` automatically for `gemini-*` models and `codex` for `codex/` ones). |
 | `ROBOTHOR_PR_REVIEW_BLOCKING_EVENT` | str | `REQUEST_CHANGES` | no | no | unreleased | Review event posted when a blocker or major finding remains: REQUEST_CHANGES, or COMMENT for a reviewer that should never block a merge. Never APPROVE. |
 | `ROBOTHOR_PR_REVIEW_BOT_LOGIN` | str | _(empty)_ | no | no | unreleased | GitHub login whose requested reviews are picked up, from any repository the token can read. Empty skips the requested-review source. |
 | `ROBOTHOR_PR_REVIEW_BUDGET_USD` | float | `25.0` | no | no | unreleased | Dollar cap for one review job across its rounds. On a Claude subscription this is the CLI's notional cost, a runaway guard rather than a bill. |
@@ -102,7 +104,7 @@ Host paths for the isolated personal browser service and clients.
 | `ROBOTHOR_PR_REVIEW_GUIDELINES_PATH` | str | _(empty)_ | no | no | unreleased | Instance review-guidelines file (e.g. <workspace>/brain/pr-review-guidelines.md). When set and readable, its content replaces the pr-review skill's generic guidelines in every review prompt; re-read for every review. |
 | `ROBOTHOR_PR_REVIEW_MAX_CONCURRENT` | int | `6` | no | no | unreleased | Review tasks the intake keeps open at once; further pull requests wait and are queued on a later poll. Above ROBOTHOR_PR_REVIEW_WORKERS, so the next review is ready the moment a worker frees. |
 | `ROBOTHOR_PR_REVIEW_MAX_TURNS` | int | `80` | no | no | unreleased | Claude Code turns one review round may take (--max-turns). |
-| `ROBOTHOR_PR_REVIEW_MODEL` | str | `opus` | no | no | unreleased | Model for review jobs. Under the default `claude_code` backend this is a Claude Code alias (default `opus`); under `ROBOTHOR_CODING_BACKEND=codex` (or with a `codex/` prefix) it is a Codex CLI model id. Empty uses the backend's default. The model actually used is named in each review's footer. |
+| `ROBOTHOR_PR_REVIEW_MODEL` | str | `opus` | no | no | unreleased | Model for review jobs. Under the default `claude_code` backend this is a Claude Code alias (default `opus`); under `ROBOTHOR_CODING_BACKEND=codex` (or with a `codex/` prefix) it is a Codex CLI model id, and under the `agy` backend an Antigravity CLI model such as a `gemini-*` slug. Empty uses the backend's default. The model actually used is named in each review's footer. |
 | `ROBOTHOR_PR_REVIEW_PEER_LOGINS` | str | _(empty)_ | no | no | unreleased | GitHub logins (comma-separated) of other automated reviewers paired with this one on the same pull requests. Nothing a peer wrote reaches the review prompt, so each opinion is independent, and a peer's reply on a finding never queues a re-review. Empty means no peer. |
 | `ROBOTHOR_PR_REVIEW_REPOS` | str | _(empty)_ | no | no | unreleased | Comma-separated owner/repo list the pr-reviewer watches (with ROBOTHOR_PR_REVIEW_WATCH_REPOS) and its ticket prefixes. Not a limit on requests: a pull request requesting the bot login's review, asked for by the operator, or linked in the Chat space is reviewed in any repository the token can read (a Chat link counts for these repositories, other repositories of their owners, and pull requests already tracked). An entry may carry its ticket prefix as owner/repo:PREFIX (another review bot's ALLOWED_REPOS format). |
 | `ROBOTHOR_PR_REVIEW_REQUIRE_TICKET` | bool | `false` | no | no | unreleased | A pull request with no ticket key in its title, branch, description or commit messages gets a blocking [no-ticket] finding and is never approved. Applies to the repositories in ROBOTHOR_PR_REVIEW_REPOS and those with their own prefix; one reviewed only on request, with no prefix of its own, is not blocked. |
