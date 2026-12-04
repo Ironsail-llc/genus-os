@@ -127,7 +127,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip wheel
           python -m pip wheel ".[api]" -w "$GITHUB_WORKSPACE/wheelhouse"
-          python -m pip install fastapi uvicorn httpx
+          # Same range as the api extra in pyproject.toml, so the mock model server
+          # does not run a FastAPI the product itself would never resolve.
+          python -m pip install "fastapi>=0.139,<0.142" uvicorn httpx
 
       - name: Start the mock model server
         run: |
@@ -356,7 +358,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip wheel
           python -m pip wheel . -w "$GITHUB_WORKSPACE/wheelhouse"
-          python -m pip install fastapi uvicorn httpx
+          # Same range as the api extra in pyproject.toml, so the mock model server
+          # does not run a FastAPI the product itself would never resolve.
+          python -m pip install "fastapi>=0.139,<0.142" uvicorn httpx
 
       - name: Start the mock model server
         run: |
@@ -635,7 +639,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip wheel
           python -m pip wheel . -w "$GITHUB_WORKSPACE/wheelhouse"
-          python -m pip install fastapi uvicorn httpx
+          # Same range as the api extra in pyproject.toml, so the mock model server
+          # does not run a FastAPI the product itself would never resolve.
+          python -m pip install "fastapi>=0.139,<0.142" uvicorn httpx
 
       - name: Start the mock model server
         run: |
