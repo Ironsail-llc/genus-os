@@ -28,7 +28,9 @@ def note_options(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         or record["run_id"] != ctx.run_id
         or record["fingerprint"] != effects.fingerprint("create_note", args)
     ):
-        raise ValueError("Note effect identity does not match the authorized dispatch")
+        raise effects.EffectIdentityError(
+            "Note effect identity does not match the authorized dispatch"
+        )
     # Host-only opt-in: synthetic or adapter tools with this name are not verifiers.
     record["_native_readback"] = True
     return {"note_id": str(record["id"])}
