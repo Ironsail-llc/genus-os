@@ -1262,6 +1262,10 @@ def _install_plugin_reload_signal() -> bool:
     ran only in a live daemon, and a NameError in these three lines would
     have surfaced as the engine failing to start — the suite was green with
     exactly that bug present.
+
+    ``main`` calls this before anything that pages: a page can wait on every
+    channel's timeout, and until the handler is in place a reload (SIGHUP)
+    terminates the engine.
     """
     with contextlib.suppress(Exception):  # not every platform has SIGHUP
         asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, _handle_plugin_reload_signal)
@@ -1916,9 +1920,6 @@ async def main() -> int:
     logger.info("All subsystems started")
     clock.finish()
     _sd_notify("READY=1")
-
-    # Before anything that pages: a page can wait on every channel's timeout,
-    # and until this handler is in place a reload (SIGHUP) terminates the engine.
     _install_plugin_reload_signal()
 
     await _announce_startup(config, scan)
