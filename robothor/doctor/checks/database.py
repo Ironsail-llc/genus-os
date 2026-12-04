@@ -166,6 +166,18 @@ async def _migrations(ctx: DoctorContext) -> Result:
             + " — this cannot be repaired by applying migrations; see 'genus migrate --status', "
             "run as the account that owns the schema"
         )
+    if verdict.baseline_unadopted:
+        # ``apply()`` refuses this ledger until the baseline is adopted, so a
+        # pending migration beside it is not something ``--fix`` can apply.
+        return fail(
+            f"{len(verdict.baseline_unadopted)} baseline migration(s) the ledger has not "
+            "adopted: "
+            + ", ".join(verdict.baseline_unadopted[:5])
+            + (f", with {len(pending)} more pending" if pending else "")
+            + " — 'genus migrate' alone refuses this ledger; first establish the last "
+            "migration this database applied (docs/deployment.md, --adopt-baseline / "
+            "--adopt-through), run as the account that owns the schema"
+        )
     if ahead and pending:
         # The migrator refuses this ledger (robothor/db/migrate.py), so neither
         # "the release runs" nor a --fix that applies the pending one is true.

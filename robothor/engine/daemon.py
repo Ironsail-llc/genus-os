@@ -1917,12 +1917,15 @@ async def main() -> int:
     clock.finish()
     _sd_notify("READY=1")
 
+    # Before anything that pages: a page can wait on every channel's timeout,
+    # and until this handler is in place a reload (SIGHUP) terminates the engine.
+    _install_plugin_reload_signal()
+
     await _announce_startup(config, scan)
 
     await _alert_pending_migrations()
     await _maybe_run_alert_selftest()
 
-    _install_plugin_reload_signal()
     # Tell agents that ask what is in their workspace. Opt-in per manifest —
     # an operator's home directory is not a useful listing — but registered
     # unconditionally so the manifest flag is all that is needed.
