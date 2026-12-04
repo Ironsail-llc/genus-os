@@ -649,3 +649,15 @@ def test_other_conflicts_alone_still_page(monkeypatch, caplog, mock_alert, row) 
     assert len(errors) == 1 and row["migration_id"] in errors[0]
     mock_alert.assert_awaited_once()
     assert mock_alert.call_args.kwargs["alert_id"] == "db-migration-ledger-conflict"
+
+
+def test_the_reload_handler_is_installed_before_any_startup_page() -> None:
+    """A page can take tens of seconds when its channels are down; until the
+    SIGHUP handler is installed a reload terminates the process."""
+    import inspect
+
+    source = inspect.getsource(daemon.main)
+    installed = source.index("_install_plugin_reload_signal()")
+    assert installed < source.index("await _announce_startup(")
+    assert installed < source.index("await _alert_pending_migrations()")
+    assert installed < source.index("await _maybe_run_alert_selftest()")

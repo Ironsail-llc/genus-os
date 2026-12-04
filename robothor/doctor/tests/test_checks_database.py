@@ -503,3 +503,33 @@ def test_session_settings_is_a_required_database_check() -> None:
     check = _check("db.session_settings")
     assert check.category == "database"
     assert check.severity == "required"
+
+
+def test_an_unadopted_baseline_alone_fails_and_names_adoption(monkeypatch) -> None:
+    _status_rows(
+        monkeypatch,
+        [
+            {"migration_id": "001_init", "status": "baseline-unadopted"},
+            {"migration_id": "002", "status": "applied"},
+        ],
+    )
+    result = _run("db.migrations", make_ctx())
+    assert result.status == "fail"
+    assert result.fixable is False
+    assert "001_init" in result.detail
+    assert "--adopt-baseline" in result.detail
+
+
+def test_an_unadopted_baseline_beside_pending_is_not_offered_as_fixable(monkeypatch) -> None:
+    _status_rows(
+        monkeypatch,
+        [
+            {"migration_id": "001_init", "status": "baseline-unadopted"},
+            {"migration_id": "114", "status": "pending"},
+        ],
+    )
+    result = _run("db.migrations", make_ctx())
+    assert result.status == "fail"
+    assert result.fixable is False
+    assert "--adopt-baseline" in result.detail
+    assert "doctor --fix" not in result.detail
