@@ -189,7 +189,8 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
         # almost nothing while risking truncation.
         #
         # The reason it earns its place is correctness: proactive compaction
-        # fires at min(0.5 x max_input_tokens, 80_000), so a registry number
+        # fires at min(0.5 x max_input_tokens, ROBOTHOR_COMPACTION_TRIGGER_TOKENS),
+        # so a registry number
         # larger than the window the server actually allocated means the engine
         # fills context past the end of it. Must stay above
         # proactive_compaction_threshold + max output; test_local_tier_residency
@@ -218,13 +219,15 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
     # 1,534 tok/s (~105s prefill), gen 30.9 tok/s at depth, KV footprint
     # modest -- qwen4exp puts full attention on only every 4th of its 41
     # layers (full_attention_interval=4, head_count_kv=2, key_length=256).
-    # Compaction trigger is unchanged (min(0.5 x window, 80_000) = 80_000
-    # either way); the extra headroom only lifts the truncation ceiling.
+    # Compaction trigger is min(0.5 x window, ROBOTHOR_COMPACTION_TRIGGER_TOKENS)
+    # = 131_072 since 2026-12-05 (raised 80_000 -> 131_072 in config.yaml), so
+    # runs now compact at half this window instead of 80_000.
     # 1M remains a spec ceiling, not a working number: prefill would be ~11 min.
     #
     # Invariant pinned by test_local_tier_residency: max_input_tokens must stay
     # above proactive_compaction_threshold + max_output. Compaction fires at
-    # min(0.5 x 262_144, 80_000) = 80_000, so max_output must stay under 80_000.
+    # min(0.5 x 262_144, 131_072) = 131_072, so max_output must stay under
+    # 131_072 (it is 32_768).
     "ollama_chat/qwen4:35b-a3b": ModelLimits(
         max_input_tokens=262_144,
         max_output_tokens=32_768,
