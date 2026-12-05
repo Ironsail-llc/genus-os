@@ -90,7 +90,6 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from robothor.llm import ollama
-from robothor.settings.env import process_env_get
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -293,12 +292,35 @@ def strip_think_blocks(text: str) -> str:
     return _THINK_BLOCK_RE.sub("", text).strip()
 
 
+def _settings() -> Any | None:
+    """Resolve Genus settings, degrading to None if config.yaml is malformed.
+
+    Memory generation reads declared settings through :func:`get_settings` so
+    ``genus config set`` / ``config.yaml`` and environment variables both work
+    with standard precedence (env > config.yaml > default). Returning None on
+    validation failure lets memory generation degrade to safe defaults rather
+    than dropping every write over an unrelated bad setting.
+    """
+    try:
+        from robothor.settings import get_settings
+
+        return get_settings()
+    except Exception:  # noqa: BLE001 - memory generation degrades safely on bad config
+        return None
+
+
 def _base_url() -> str:
-    return (process_env_get(BASE_URL_ENV) or "").strip()
+    settings = _settings()
+    if settings is None:
+        return ""
+    return str(settings.providers.memory_generation_base_url or "").strip()
 
 
 def _api_key_env() -> str:
-    return (process_env_get(API_KEY_ENV) or "").strip()
+    settings = _settings()
+    if settings is None:
+        return ""
+    return str(settings.providers.memory_generation_api_key_env or "").strip()
 
 
 def _chat_completions_url(base_url: str) -> str:
@@ -310,16 +332,24 @@ def _chat_completions_url(base_url: str) -> str:
 
 
 def _provider() -> str:
-    raw = (process_env_get(PROVIDER_ENV) or "").strip().lower()
-    if raw:
-        return raw
-    if _base_url():
+    settings = _settings()
+    if settings is None:
+        return "ollama"
+    providers = settings.providers
+    if "memory_generation_provider" in providers.model_fields_set:
+        raw = str(providers.memory_generation_provider or "").strip().lower()
+        if raw:
+            return raw
+    if str(providers.memory_generation_base_url or "").strip():
         return "openai_compat"
-    return "ollama"
+    return str(providers.memory_generation_provider or "ollama").strip().lower() or "ollama"
 
 
 def _raw_remote_model() -> str:
-    return (process_env_get(REMOTE_MODEL_ENV) or "").strip()
+    settings = _settings()
+    if settings is None:
+        return ""
+    return str(settings.providers.memory_generation_remote_model or "").strip()
 
 
 def _remote_model() -> str:
@@ -334,11 +364,15 @@ def _openai_compat_model() -> str:
     Resolution order: ``ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL`` >
     ``ROBOTHOR_GENERATION_MODEL`` > ``ollama.GENERATION_MODEL``.
     """
-    return (
-        _raw_remote_model()
-        or (process_env_get("ROBOTHOR_GENERATION_MODEL") or "").strip()
-        or ollama.GENERATION_MODEL
-    )
+    remote = _raw_remote_model()
+    if remote:
+        return remote
+    settings = _settings()
+    if settings is not None and "generation_model" in settings.ollama.model_fields_set:
+        gen_model = str(settings.ollama.generation_model or "").strip()
+        if gen_model:
+            return gen_model
+    return ollama.GENERATION_MODEL
 
 
 def _litellm_enabled() -> bool:
@@ -383,12 +417,11 @@ def _openai_compat_enabled() -> bool:
     if key_var and _key_pool(key_var) is None:
         if not _missing_key_logged:
             logger.error(
-                "%s: %s=%s but %s is not set — "
+                "%s: %s=openai_compat has a configured credential variable that is not set — "
+                "check ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV; "
                 "memory generation will use local ollama (logged once)",
                 MISSING_KEY_MARKER,
-                API_KEY_ENV,
-                key_var,
-                key_var,
+                PROVIDER_ENV,
             )
             _missing_key_logged = True
         return False
@@ -422,15 +455,15 @@ def _remote_enabled() -> bool:
 def _min_interval_s() -> float:
     """Minimum seconds between remote calls; 0 disables pacing.
 
-    Garbage, non-finite, or negative env values fall back to the default —
+    Garbage, non-finite, or negative values fall back to the default —
     a typo must never disable pacing or wedge the loop.
     """
-    raw = process_env_get(MIN_INTERVAL_ENV, None)
-    if raw is None:
+    settings = _settings()
+    if settings is None:
         return DEFAULT_MIN_INTERVAL_S
     try:
-        value = float(raw.strip())
-    except ValueError:
+        value = float(settings.providers.memory_generation_min_interval_s)
+    except (TypeError, ValueError):
         return DEFAULT_MIN_INTERVAL_S
     if not math.isfinite(value) or value < 0:
         return DEFAULT_MIN_INTERVAL_S
@@ -703,6 +736,8 @@ async def _openai_compat_chat(
         "temperature": temperature,
         "max_tokens": max_tokens + (REMOTE_THINKING_OVERHEAD if think else REMOTE_NOTHINK_MARGIN),
     }
+    if not think:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     response_format, wrapped_array = _build_response_format(
         format, wrap_non_object=True, strict=False
     )
@@ -725,10 +760,15 @@ async def _openai_compat_chat(
     async with httpx.AsyncClient(timeout=REMOTE_TIMEOUT_S) as client:
         resp = await client.post(url, json=payload, headers=headers)
         if api_key is not None and resp.status_code in (401, 402, 403):
-            body = ""
-            with contextlib.suppress(Exception):
-                body = resp.text[:500]
-            _retire_remote_key(api_key, status=resp.status_code, detail=body, var=key_var)
+            from robothor.engine.key_pool import provider_for_var
+
+            # Never retire an engine-shared provider credential (e.g. OPENAI_API_KEY)
+            # on a custom gateway auth failure — only dedicated gateway vars rotate here.
+            if provider_for_var(key_var) is None:
+                body = ""
+                with contextlib.suppress(Exception):
+                    body = resp.text[:500]
+                _retire_remote_key(api_key, status=resp.status_code, detail=body, var=key_var)
         resp.raise_for_status()
         data = resp.json()
 

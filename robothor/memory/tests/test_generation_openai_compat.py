@@ -30,10 +30,14 @@ def _reset_state(monkeypatch: pytest.MonkeyPatch) -> None:
         "ROBOTHOR_MEMORY_GENERATION_BASE_URL",
         "ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV",
         "ROBOTHOR_GENERATION_MODEL",
+        "OPENAI_API_KEY",
+        "OPENAI_API_KEY_2",
         "OPENROUTER_API_KEY",
         "OPENROUTER_API_KEY_2",
         "CUSTOM_GATEWAY_API_KEY",
         "CUSTOM_GATEWAY_API_KEY_2",
+        "MY_GATEWAY_KEY",
+        "MY_GATEWAY_KEY_2",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(generation.MIN_INTERVAL_ENV, "0")
@@ -147,6 +151,7 @@ def test_settings_registry_declares_openai_compat_fields() -> None:
     key_env_info = index["ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV"]
     assert key_env_info["default"] == ""
     assert key_env_info["secret"] is False
+    assert "dedicated" in key_env_info["description"].lower()
 
     provider_desc = index["ROBOTHOR_MEMORY_GENERATION_PROVIDER"]["description"].lower()
     assert "openai_compat" in provider_desc
@@ -188,6 +193,7 @@ async def test_openai_compat_dispatches_to_local_loopback_without_any_api_key(
     ]
     assert post["json"]["temperature"] == 0.2
     assert post["json"]["max_tokens"] == 256 + generation.REMOTE_NOTHINK_MARGIN
+    assert post["json"]["chat_template_kwargs"] == {"enable_thinking": False}
     assert "reasoning" not in post["json"]
     assert generation.remote_fallback_count == 0
 
@@ -208,6 +214,7 @@ async def test_setting_base_url_alone_activates_openai_compat_dispatch(
     assert client.posts[0]["url"] == "http://127.0.0.1:8000/v1/chat/completions"
     assert client.posts[0]["json"]["model"] == "qwen3:32b"
     assert client.posts[0]["json"]["max_tokens"] == 64 + generation.REMOTE_THINKING_OVERHEAD
+    assert "chat_template_kwargs" not in client.posts[0]["json"]
 
 
 @pytest.mark.parametrize(
@@ -343,6 +350,156 @@ async def test_openai_compat_missing_configured_api_key_logs_misconfigured_once(
         if r.levelno == logging.ERROR and generation.MISSING_KEY_MARKER in r.getMessage()
     ]
     assert len(errors) == 1
+    assert "CUSTOM_GATEWAY_API_KEY" not in errors[0].getMessage()
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+async def test_openai_compat_does_not_retire_engine_shared_key_on_gateway_auth_error(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    from robothor.engine.key_pool import shared_pool
+
+    monkeypatch.setenv(generation.PROVIDER_ENV, "openai_compat")
+    monkeypatch.setenv("ROBOTHOR_MEMORY_GENERATION_BASE_URL", "https://tokens.example.com/v1")
+    monkeypatch.setenv("ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV", "OPENAI_API_KEY")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-primary")
+    monkeypatch.setenv("OPENAI_API_KEY_2", "sk-openai-spare")
+    generation._reset_key_pool()
+
+    local = AsyncMock(return_value="local fallback")
+    monkeypatch.setattr(generation.ollama, "generate", local)
+    _install_client(
+        monkeypatch,
+        _FakeResponse(
+            {},
+            status_code=status_code,
+            text="gateway rejected credential",
+            url="https://tokens.example.com/v1/chat/completions",
+        ),
+    )
+
+    out = await generation.generate(prompt="hello", max_tokens=64, think=False)
+
+    assert out == "local fallback"
+    pool = shared_pool("OPENAI_API_KEY")
+    assert pool is not None
+    assert pool.current() == "sk-openai-primary"
+    assert all(slot.available for slot in pool.status())
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+async def test_openai_compat_retires_and_rotates_dedicated_gateway_key(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    from robothor.engine.key_pool import shared_pool
+
+    monkeypatch.setenv(generation.PROVIDER_ENV, "openai_compat")
+    monkeypatch.setenv("ROBOTHOR_MEMORY_GENERATION_BASE_URL", "https://tokens.example.com/v1")
+    monkeypatch.setenv("ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV", "MY_GATEWAY_KEY")
+    monkeypatch.setenv("MY_GATEWAY_KEY", "sk-gw-primary")
+    monkeypatch.setenv("MY_GATEWAY_KEY_2", "sk-gw-spare")
+    generation._reset_key_pool()
+
+    local = AsyncMock(return_value="local fallback")
+    monkeypatch.setattr(generation.ollama, "generate", local)
+    client = _install_client(
+        monkeypatch,
+        _FakeResponse(
+            {},
+            status_code=status_code,
+            text="gateway rejected credential",
+            url="https://tokens.example.com/v1/chat/completions",
+        ),
+        _ok("served by spare"),
+    )
+
+    first = await generation.generate(prompt="first", max_tokens=64, think=False)
+    second = await generation.generate(prompt="second", max_tokens=64, think=False)
+
+    assert first == "local fallback"
+    assert second == "served by spare"
+    pool = shared_pool("MY_GATEWAY_KEY")
+    assert pool is not None
+    assert pool.current() == "sk-gw-spare"
+    assert client.posts[0]["headers"]["Authorization"] == "Bearer sk-gw-primary"
+    assert client.posts[1]["headers"]["Authorization"] == "Bearer sk-gw-spare"
+
+
+async def test_openai_compat_honors_config_yaml_without_env_vars(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.settings import reset_settings
+
+    # Remove MIN_INTERVAL_ENV set by _reset_state so config.yaml is the sole source.
+    monkeypatch.delenv(generation.MIN_INTERVAL_ENV, raising=False)
+    monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("MY_GATEWAY_KEY", "sk-from-yaml-ref")
+    cfg_dir = tmp_path / ".robothor"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.yaml").write_text(
+        "settings:\n"
+        "  ollama:\n"
+        "    generation_model: qwen3-from-yaml\n"
+        "  providers:\n"
+        "    memory_generation_base_url: http://127.0.0.1:9000/v1\n"
+        "    memory_generation_api_key_env: MY_GATEWAY_KEY\n"
+        "    memory_generation_min_interval_s: 0.0\n",
+        encoding="utf-8",
+    )
+    reset_settings()
+    generation._reset_key_pool()
+
+    local = AsyncMock(return_value="local fallback")
+    monkeypatch.setattr(generation.ollama, "generate", local)
+    client = _install_client(monkeypatch, _ok("yaml answer"))
+
+    result = await generation.generate(prompt="hello", max_tokens=64, think=False)
+
+    assert result == "yaml answer"
+    local.assert_not_awaited()
+    assert len(client.posts) == 1
+    assert client.posts[0]["url"] == "http://127.0.0.1:9000/v1/chat/completions"
+    assert client.posts[0]["json"]["model"] == "qwen3-from-yaml"
+    assert client.posts[0]["headers"]["Authorization"] == "Bearer sk-from-yaml-ref"
+    assert generation._min_interval_s() == 0.0
+
+
+def test_config_yaml_provider_remote_model_and_explicit_ollama(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.settings import reset_settings
+
+    monkeypatch.delenv(generation.MIN_INTERVAL_ENV, raising=False)
+    monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(tmp_path))
+    cfg_dir = tmp_path / ".robothor"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cfg = cfg_dir / "config.yaml"
+
+    cfg.write_text(
+        "settings:\n"
+        "  providers:\n"
+        "    memory_generation_provider: openai_compat\n"
+        "    memory_generation_base_url: https://tokens.example.com/v1\n"
+        "    memory_generation_remote_model: Qwen/Qwen3-32B\n"
+        "    memory_generation_min_interval_s: 2.5\n",
+        encoding="utf-8",
+    )
+    reset_settings()
+    assert generation._provider() == "openai_compat"
+    assert generation._base_url() == "https://tokens.example.com/v1"
+    assert generation._openai_compat_model() == "Qwen/Qwen3-32B"
+    assert generation._min_interval_s() == 2.5
+
+    # Explicit ollama in config.yaml overrides base_url just like env var does.
+    cfg.write_text(
+        "settings:\n"
+        "  providers:\n"
+        "    memory_generation_provider: ollama\n"
+        "    memory_generation_base_url: http://127.0.0.1:8000/v1\n",
+        encoding="utf-8",
+    )
+    reset_settings()
+    assert generation._provider() == "ollama"
 
 
 # ─── Parity guarantees ──────────────────────────────────────────────────

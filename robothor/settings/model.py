@@ -641,7 +641,10 @@ class ProviderSettings(SettingsGroup):
         "ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV",
         "Optional environment variable name holding the Bearer credential "
         "for the custom OpenAI-compatible memory generation endpoint, "
-        "resolved through the shared KeyPool. Empty means an unauthenticated "
+        "resolved through the shared KeyPool. Use a dedicated env var "
+        "(for example MEMORY_GATEWAY_API_KEY) rather than an engine-shared "
+        "provider key like OPENAI_API_KEY so auth failures can rotate spares "
+        "without affecting engine providers. Empty means an unauthenticated "
         "endpoint such as a local loopback server.",
         restart_required=False,
         restart_units=(),
