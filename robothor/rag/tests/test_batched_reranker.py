@@ -250,7 +250,8 @@ class TestBatchedRerank:
 
         out = await reranker.rerank("q", _rows(2), top_k=2)
         assert [r["id"] for r in out] == [1, 0]
-        assert out[0]["rerank_score"] == 0.85
+        assert out[0]["rerank_score"] == pytest.approx(1.0 / (1.0 + math.exp(-0.85)))
+        assert out[1]["rerank_score"] == pytest.approx(1.0 / (1.0 + math.exp(-0.20)))
 
     async def test_equal_scores_preserve_fused_order(self, monkeypatch):
         _forbid_local_gate(monkeypatch)
@@ -276,9 +277,92 @@ class TestBatchedRerank:
 
 
 class TestLogitSigmoidCalibration:
-    async def test_raw_logits_are_calibrated_via_sigmoid_and_logged_once(self, monkeypatch, caplog):
+    async def test_llama_rerank_always_applies_sigmoid_even_when_logits_in_unit_interval(
+        self, monkeypatch
+    ):
         _forbid_local_gate(monkeypatch)
         monkeypatch.setenv("ROBOTHOR_RERANKER_URL", "http://127.0.0.1:8002/v1")
+        monkeypatch.setenv("ROBOTHOR_RERANKER_PROTOCOL", "llama_rerank")
+        reset_settings()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"index": 0, "relevance_score": 0.2},
+                        {"index": 1, "relevance_score": 0.8},
+                    ]
+                },
+            )
+
+        reranker._transport = httpx.MockTransport(handler)
+
+        out = await reranker.rerank("q", _rows(2), top_k=2)
+        assert [r["id"] for r in out] == [1, 0]
+        assert out[0]["rerank_score"] == pytest.approx(1.0 / (1.0 + math.exp(-0.8)))
+        assert out[1]["rerank_score"] == pytest.approx(1.0 / (1.0 + math.exp(-0.2)))
+
+    async def test_cohere_v1_passes_unit_scores_through_unchanged(self, monkeypatch):
+        _forbid_local_gate(monkeypatch)
+        monkeypatch.setenv("ROBOTHOR_RERANKER_URL", "http://127.0.0.1:8002/v1")
+        monkeypatch.setenv("ROBOTHOR_RERANKER_PROTOCOL", "cohere_v1")
+        reset_settings()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"index": 0, "relevance_score": 0.2},
+                        {"index": 1, "relevance_score": 0.8},
+                    ]
+                },
+            )
+
+        reranker._transport = httpx.MockTransport(handler)
+
+        out = await reranker.rerank("q", _rows(2), top_k=2)
+        assert [r["id"] for r in out] == [1, 0]
+        assert out[0]["rerank_score"] == 0.8
+        assert out[1]["rerank_score"] == 0.2
+
+    async def test_cohere_v1_clamps_out_of_bounds_scores_and_warns_once(self, monkeypatch, caplog):
+        _forbid_local_gate(monkeypatch)
+        monkeypatch.setenv("ROBOTHOR_RERANKER_URL", "http://127.0.0.1:8002/v1")
+        monkeypatch.setenv("ROBOTHOR_RERANKER_PROTOCOL", "cohere_v1")
+        reset_settings()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"index": 0, "relevance_score": -3.0},
+                        {"index": 1, "relevance_score": 0.4},
+                        {"index": 2, "relevance_score": 4.5},
+                    ]
+                },
+            )
+
+        reranker._transport = httpx.MockTransport(handler)
+
+        with caplog.at_level(logging.WARNING, logger=reranker.logger.name):
+            out1 = await reranker.rerank("q", _rows(3), top_k=3)
+            out2 = await reranker.rerank("q", _rows(3), top_k=3)
+
+        assert [r["id"] for r in out1] == [2, 1, 0]
+        assert [r["rerank_score"] for r in out1] == [1.0, 0.4, 0.0]
+        assert [r["rerank_score"] for r in out2] == [1.0, 0.4, 0.0]
+        assert [r["rerank_relevant"] for r in out1] == ["yes", "no", "no"]
+
+        warn_logs = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warn_logs) == 1
+
+    async def test_llama_rerank_raw_logits_are_calibrated_via_sigmoid(self, monkeypatch):
+        _forbid_local_gate(monkeypatch)
+        monkeypatch.setenv("ROBOTHOR_RERANKER_URL", "http://127.0.0.1:8002/v1")
+        monkeypatch.setenv("ROBOTHOR_RERANKER_PROTOCOL", "llama_rerank")
         reset_settings()
 
         async def handler(request: httpx.Request) -> httpx.Response:
@@ -295,26 +379,21 @@ class TestLogitSigmoidCalibration:
 
         reranker._transport = httpx.MockTransport(handler)
 
-        with caplog.at_level(logging.INFO, logger=reranker.logger.name):
-            out1 = await reranker.rerank("q", _rows(3), top_k=3)
-            out2 = await reranker.rerank("q", _rows(3), top_k=3)
+        out = await reranker.rerank("q", _rows(3), top_k=3)
 
-        assert [r["id"] for r in out1] == [2, 1, 0]
+        assert [r["id"] for r in out] == [2, 1, 0]
         expected_2 = 1.0 / (1.0 + math.exp(-4.5))
         expected_1 = 1.0 / (1.0 + math.exp(-0.2))
         expected_0 = 1.0 / (1.0 + math.exp(3.0))
-        assert out1[0]["rerank_score"] == pytest.approx(expected_2)
-        assert out1[1]["rerank_score"] == pytest.approx(expected_1)
-        assert out1[2]["rerank_score"] == pytest.approx(expected_0)
-        assert [r["rerank_relevant"] for r in out1] == ["yes", "yes", "no"]
-        assert all(0.0 <= r["rerank_score"] <= 1.0 for r in out2)
-
-        sigmoid_logs = [r for r in caplog.records if "sigmoid" in r.getMessage().lower()]
-        assert len(sigmoid_logs) == 1
+        assert out[0]["rerank_score"] == pytest.approx(expected_2)
+        assert out[1]["rerank_score"] == pytest.approx(expected_1)
+        assert out[2]["rerank_score"] == pytest.approx(expected_0)
+        assert [r["rerank_relevant"] for r in out] == ["yes", "yes", "no"]
 
     async def test_extreme_logits_do_not_overflow(self, monkeypatch):
         _forbid_local_gate(monkeypatch)
         monkeypatch.setenv("ROBOTHOR_RERANKER_URL", "http://127.0.0.1:8002/v1")
+        monkeypatch.setenv("ROBOTHOR_RERANKER_PROTOCOL", "llama_rerank")
         reset_settings()
 
         async def handler(request: httpx.Request) -> httpx.Response:

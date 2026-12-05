@@ -37,7 +37,7 @@ _transport: httpx.AsyncBaseTransport | None = None
 #: The last two look normal to the caller, so they are counted and logged.
 _STATS: dict[str, int] = {"scored": 0, "fell_back": 0, "unavailable": 0}
 _warned_unavailable = False
-_warned_logit_calibration = False
+_warned_out_of_bounds_scores = False
 
 
 def rerank_stats() -> dict[str, int]:
@@ -46,11 +46,11 @@ def rerank_stats() -> dict[str, int]:
 
 
 def reset_rerank_stats() -> None:
-    global _warned_unavailable, _warned_logit_calibration  # noqa: PLW0603
+    global _warned_unavailable, _warned_out_of_bounds_scores  # noqa: PLW0603
     for k in _STATS:
         _STATS[k] = 0
     _warned_unavailable = False
-    _warned_logit_calibration = False
+    _warned_out_of_bounds_scores = False
 
 
 RERANKER_MODEL = os.environ.get("ROBOTHOR_RERANKER_MODEL", "dengcao/Qwen3-Reranker-0.6B:F16")
@@ -188,20 +188,31 @@ def _sigmoid(x: float) -> float:
     return z / (1.0 + z)
 
 
-def _calibrate_scores(raw_scores: list[float]) -> list[float]:
-    """Validate scores and apply logistic sigmoid once if the backend emits raw logits."""
-    global _warned_logit_calibration  # noqa: PLW0603
+def _calibrate_scores(raw_scores: list[float], protocol: str) -> list[float]:
+    """Deterministically calibrate reranker scores into ``[0.0, 1.0]`` by protocol.
+
+    - ``llama_rerank``: always applies logistic sigmoid to every score, even when
+      all logits happen to fall inside ``[0.0, 1.0]``, keeping calibration consistent
+      across queries.
+    - ``cohere_v1``: treats scores as probabilities in ``[0.0, 1.0]``; clamps out-of-bounds
+      values with a one-time warning rather than flipping dynamically to sigmoid per query.
+    """
+    global _warned_out_of_bounds_scores  # noqa: PLW0603
     for score in raw_scores:
         if not math.isfinite(score):
             raise ValueError(f"reranker returned non-finite score: {score!r}")
-    if any(score < 0.0 or score > 1.0 for score in raw_scores):
-        if not _warned_logit_calibration:
-            _warned_logit_calibration = True
-            logger.info(
-                "reranker backend returned raw logits outside [0.0, 1.0]; "
-                "applying logistic sigmoid calibration"
-            )
+    if protocol == "llama_rerank":
         return [_sigmoid(score) for score in raw_scores]
+    if any(score < 0.0 or score > 1.0 for score in raw_scores):
+        if not _warned_out_of_bounds_scores:
+            _warned_out_of_bounds_scores = True
+            logger.warning(
+                "reranker protocol %r returned score(s) outside [0.0, 1.0]; clamping to "
+                "[0.0, 1.0] (set ROBOTHOR_RERANKER_PROTOCOL=llama_rerank if the backend "
+                "emits raw logits)",
+                protocol,
+            )
+        return [min(1.0, max(0.0, score)) for score in raw_scores]
     return raw_scores
 
 
@@ -209,6 +220,8 @@ async def _rerank_batched(
     query: str,
     results: list[dict[str, Any]],
     top_k: int,
+    *,
+    protocol: str = "cohere_v1",
 ) -> list[dict[str, Any]]:
     """Score all head candidates in one batched POST to ``/v1/rerank`` (ungated)."""
     endpoint = _normalize_rerank_endpoint(_reranker_url())
@@ -249,7 +262,7 @@ async def _rerank_batched(
         indices.append(idx)
         raw_scores.append(float(raw_val))
 
-    calibrated = _calibrate_scores(raw_scores)
+    calibrated = _calibrate_scores(raw_scores, protocol=protocol)
     score_by_index = dict(zip(indices, calibrated, strict=True))
 
     # Build in original fused index order so Python's stable sort preserves
@@ -498,7 +511,7 @@ async def rerank(
 
     t0 = time.time()
     if protocol in _BATCHED_PROTOCOLS:
-        final = await _rerank_batched(query, results, top_k=top_k)
+        final = await _rerank_batched(query, results, top_k=top_k, protocol=protocol)
     else:
         # Queueing ten deep behind a two-slot server just moves the wait; size the
         # batch to what the device actually serves.

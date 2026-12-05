@@ -110,10 +110,18 @@ class VectorSpaceMismatchError(httpx.HTTPError):
     def __init__(self, primary_space: str, fallback_space: str) -> None:
         self.primary_space = primary_space
         self.fallback_space = fallback_space
-        super().__init__(
-            f"embedding fallback vector_space_id {fallback_space!r} does not match "
-            f"primary vector_space_id {primary_space!r}; refusing failover"
-        )
+        if not primary_space or not fallback_space:
+            msg = (
+                f"embedding failover requires both ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID "
+                f"({primary_space!r}) and ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID "
+                f"({fallback_space!r}) to be set and equal; refusing failover"
+            )
+        else:
+            msg = (
+                f"embedding fallback vector_space_id {fallback_space!r} does not match "
+                f"primary vector_space_id {primary_space!r}; refusing failover"
+            )
+        super().__init__(msg)
 
 
 def _vector_width_problem(vector: Any) -> int | None:
@@ -177,7 +185,7 @@ def _embedding_settings() -> tuple[str, str, str, str]:
 
 
 def _embedding_api_key() -> str:
-    """Resolve the embedding endpoint Bearer token (vault-first, then settings)."""
+    """Resolve the primary embedding endpoint Bearer token (vault-first, then settings)."""
     try:
         from robothor.secrets import get_secret
 
@@ -194,8 +202,28 @@ def _embedding_api_key() -> str:
         return ""
 
 
-def _embedding_auth_headers() -> dict[str, str]:
-    api_key = _embedding_api_key()
+def _embedding_fallback_api_key() -> str:
+    """Resolve the fallback embedding endpoint Bearer token (vault-first, then settings)."""
+    try:
+        from robothor.secrets import get_secret
+
+        token = get_secret("ROBOTHOR_EMBEDDING_FALLBACK_API_KEY")
+        if token:
+            return token
+    except Exception as exc:
+        logger.debug(
+            "ROBOTHOR_EMBEDDING_FALLBACK_API_KEY secret lookup failed (%s)", type(exc).__name__
+        )
+    try:
+        from robothor.settings import get_settings
+
+        return str(get_settings().ollama.embedding_fallback_api_key or "").strip()
+    except Exception:
+        return ""
+
+
+def _embedding_auth_headers(*, fallback: bool = False) -> dict[str, str]:
+    api_key = _embedding_fallback_api_key() if fallback else _embedding_api_key()
     if api_key:
         return {"Authorization": f"Bearer {api_key}"}
     return {}
@@ -211,16 +239,24 @@ def _normalize_embeddings_endpoint(base_url: str) -> str:
     return f"{cleaned}/embeddings"
 
 
-def _assert_fallback_vector_space_compatible(primary_space: str, fallback_space: str) -> None:
-    """Refuse failover when declared vector spaces do not match."""
-    if (primary_space or fallback_space) and primary_space != fallback_space:
+def _assert_fallback_vector_space_compatible(
+    primary_space: str,
+    fallback_space: str,
+    *,
+    cause: Exception | None = None,
+) -> None:
+    """Refuse failover unless both endpoints declare the exact same non-empty vector space."""
+    if not primary_space or not fallback_space or primary_space != fallback_space:
         logger.warning(
-            "Refusing embedding failover: primary vector_space_id=%r does not match "
-            "fallback vector_space_id=%r",
+            "Refusing embedding failover: primary vector_space_id=%r and "
+            "fallback vector_space_id=%r must both be non-empty and identical",
             primary_space,
             fallback_space,
         )
-        raise VectorSpaceMismatchError(primary_space, fallback_space)
+        err = VectorSpaceMismatchError(primary_space, fallback_space)
+        if cause is not None:
+            raise err from cause
+        raise err
 
 
 def _parse_openai_embeddings(body: dict[str, Any]) -> list[list[float]]:
@@ -246,12 +282,12 @@ async def _post_openai_embeddings(
     model_name: str,
     inputs: str | list[str],
     *,
+    headers: dict[str, str],
     timeout: float,
     max_retries: int,
 ) -> list[list[float]]:
     """POST to an OpenAI-compatible ``/v1/embeddings`` endpoint without ``local_gate``."""
     payload: dict[str, Any] = {"model": model_name, "input": inputs}
-    headers = _embedding_auth_headers()
     client = _embedding_client(timeout)
     last_error: Exception | None = None
     for attempt in range(max_retries):
@@ -297,20 +333,21 @@ async def _post_openai_with_failover(
     timeout: float,
     max_retries: int,
 ) -> list[list[float]]:
-    """POST to the primary OpenAI embedding endpoint, failing over only on matching vector space."""
+    """POST to the primary OpenAI embedding endpoint, failing over only on retryable errors and matching vector space."""
     primary_endpoint = _normalize_embeddings_endpoint(primary_url)
     try:
         return await _post_openai_embeddings(
             primary_endpoint,
             model_name,
             inputs,
+            headers=_embedding_auth_headers(fallback=False),
             timeout=timeout,
             max_retries=max_retries,
         )
     except (httpx.HTTPStatusError, *_RETRYABLE_TRANSPORT_ERRORS) as primary_err:
-        if not fallback_url:
+        if not fallback_url or not _is_retryable_embed_error(primary_err):
             raise
-        _assert_fallback_vector_space_compatible(primary_space, fallback_space)
+        _assert_fallback_vector_space_compatible(primary_space, fallback_space, cause=primary_err)
         fallback_endpoint = _normalize_embeddings_endpoint(fallback_url)
         logger.warning(
             "Primary embedding endpoint %s failed (%s); failing over to %s",
@@ -322,6 +359,7 @@ async def _post_openai_with_failover(
             fallback_endpoint,
             model_name,
             inputs,
+            headers=_embedding_auth_headers(fallback=True),
             timeout=timeout,
             max_retries=max_retries,
         )

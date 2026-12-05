@@ -27,6 +27,7 @@ def _seams(monkeypatch):
         "ROBOTHOR_EMBEDDING_API_KEY",
         "ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID",
         "ROBOTHOR_EMBEDDING_FALLBACK_URL",
+        "ROBOTHOR_EMBEDDING_FALLBACK_API_KEY",
         "ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID",
     ):
         monkeypatch.delenv(env_name, raising=False)
@@ -72,12 +73,15 @@ class TestEmbeddingSettingsDeclared:
             "ROBOTHOR_EMBEDDING_API_KEY",
             "ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID",
             "ROBOTHOR_EMBEDDING_FALLBACK_URL",
+            "ROBOTHOR_EMBEDDING_FALLBACK_API_KEY",
             "ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID",
         ):
             assert env_name in idx, f"{env_name} must be declared in robothor/settings/model.py"
 
         assert idx["ROBOTHOR_EMBEDDING_API_KEY"]["secret"] is True
         assert idx["ROBOTHOR_EMBEDDING_API_KEY"]["default"] == ""
+        assert idx["ROBOTHOR_EMBEDDING_FALLBACK_API_KEY"]["secret"] is True
+        assert idx["ROBOTHOR_EMBEDDING_FALLBACK_API_KEY"]["default"] == ""
 
     def test_settings_load_from_env(self, monkeypatch):
         monkeypatch.setenv("ROBOTHOR_EMBEDDING_URL", "https://embeddings.example.com/v1")
@@ -128,7 +132,7 @@ class TestOpenAISingleEmbedding:
         assert len(seen) == 1
         req = seen[0]
         assert str(req.url) == expected_url
-        assert "11434" not in str(req.url)
+        assert req.url.port != 11434
         body = json.loads(req.content)
         assert body == {"model": MODEL, "input": "Alice prefers tea"}
         assert "keep_alive" not in body
@@ -278,7 +282,7 @@ class TestVectorSpaceFailoverSafety:
 
         async def handler(request: httpx.Request) -> httpx.Response:
             urls_hit.append(str(request.url))
-            if "primary.example.com" in str(request.url):
+            if request.url.host == "primary.example.com":
                 return httpx.Response(503, text="primary down")
             return httpx.Response(200, json=_openai_payload(VEC_B))
 
@@ -301,11 +305,11 @@ class TestVectorSpaceFailoverSafety:
         monkeypatch.setenv("ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID", "other-embedder:1024")
         reset_settings()
 
-        urls_hit: list[str] = []
+        hosts_hit: list[str] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
-            urls_hit.append(str(request.url))
-            if "primary.example.com" in str(request.url):
+            hosts_hit.append(request.url.host)
+            if request.url.host == "primary.example.com":
                 return httpx.Response(503, text="primary down")
             return httpx.Response(200, json=_openai_payload(VEC_B))
 
@@ -318,9 +322,11 @@ class TestVectorSpaceFailoverSafety:
             await ollama.get_embedding_async("do not poison pgvector", max_retries=1)
 
         assert isinstance(caught.value, httpx.HTTPError)
+        assert isinstance(caught.value.__cause__, httpx.HTTPStatusError)
+        assert caught.value.__cause__.response.status_code == 503
         assert "qwen3-embedding-0.6b:1024" in str(caught.value)
         assert "other-embedder:1024" in str(caught.value)
-        assert all("fallback.example.com" not in u for u in urls_hit)
+        assert "fallback.example.com" not in hosts_hit
         assert any(r.levelno == logging.WARNING for r in caplog.records)
 
     async def test_failover_refused_when_primary_declares_space_and_fallback_omits_it(
@@ -332,20 +338,120 @@ class TestVectorSpaceFailoverSafety:
         monkeypatch.setenv("ROBOTHOR_EMBEDDING_FALLBACK_URL", "http://fallback.example.com/v1")
         reset_settings()
 
-        urls_hit: list[str] = []
+        hosts_hit: list[str] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
-            urls_hit.append(str(request.url))
-            if "primary.example.com" in str(request.url):
+            hosts_hit.append(request.url.host)
+            if request.url.host == "primary.example.com":
                 return httpx.Response(503, text="primary down")
             return httpx.Response(200, json=_openai_payload(VEC_B))
 
         ollama._transport = httpx.MockTransport(handler)
 
-        with pytest.raises(ollama.VectorSpaceMismatchError):
+        with pytest.raises(ollama.VectorSpaceMismatchError) as caught:
             await ollama.get_embedding_async("fail closed", max_retries=1)
 
-        assert all("fallback.example.com" not in u for u in urls_hit)
+        assert isinstance(caught.value.__cause__, httpx.HTTPStatusError)
+        assert "fallback.example.com" not in hosts_hit
+
+    async def test_failover_refused_when_both_vector_space_ids_empty(self, monkeypatch):
+        _forbid_local_gate(monkeypatch)
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_URL", "http://primary.example.com/v1")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_FALLBACK_URL", "http://fallback.example.com/v1")
+        reset_settings()
+
+        hosts_hit: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            hosts_hit.append(request.url.host)
+            if request.url.host == "primary.example.com":
+                return httpx.Response(503, text="primary down")
+            return httpx.Response(200, json=_openai_payload(VEC_B))
+
+        ollama._transport = httpx.MockTransport(handler)
+
+        with pytest.raises(ollama.VectorSpaceMismatchError) as caught:
+            await ollama.get_embedding_async("fail closed when both empty", max_retries=1)
+
+        assert isinstance(caught.value.__cause__, httpx.HTTPStatusError)
+        assert "fallback.example.com" not in hosts_hit
+
+    async def test_failover_never_leaks_primary_api_key_and_uses_fallback_key(self, monkeypatch):
+        _forbid_local_gate(monkeypatch)
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_URL", "http://primary.example.com/v1")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_API_KEY", "primary-secret-token")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID", "qwen3-embedding-0.6b:1024")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_FALLBACK_URL", "http://fallback.example.com/v1")
+        monkeypatch.setenv(
+            "ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID", "qwen3-embedding-0.6b:1024"
+        )
+        reset_settings()
+
+        seen_auth_by_host: list[tuple[str, str | None]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            seen_auth_by_host.append((request.url.host, request.headers.get("Authorization")))
+            if request.url.host == "primary.example.com":
+                return httpx.Response(503, text="primary down")
+            return httpx.Response(200, json=_openai_payload(VEC_B))
+
+        ollama._transport = httpx.MockTransport(handler)
+
+        # Without ROBOTHOR_EMBEDDING_FALLBACK_API_KEY, fallback must NOT receive primary key
+        result = await ollama.get_embedding_async("no leak", max_retries=1)
+        assert result == VEC_B
+        assert seen_auth_by_host == [
+            ("primary.example.com", "Bearer primary-secret-token"),
+            ("fallback.example.com", None),
+        ]
+
+        # With ROBOTHOR_EMBEDDING_FALLBACK_API_KEY set, fallback receives ONLY its own key
+        seen_auth_by_host.clear()
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_FALLBACK_API_KEY", "fallback-secret-token")
+        reset_settings()
+
+        result2 = await ollama.get_embedding_async("own fallback key", max_retries=1)
+        assert result2 == VEC_B
+        assert seen_auth_by_host == [
+            ("primary.example.com", "Bearer primary-secret-token"),
+            ("fallback.example.com", "Bearer fallback-secret-token"),
+        ]
+
+    @pytest.mark.parametrize("status_code", [400, 401, 404])
+    async def test_non_retryable_primary_4xx_raises_directly_without_failover(
+        self, monkeypatch, status_code: int
+    ):
+        _forbid_local_gate(monkeypatch)
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_URL", "http://primary.example.com/v1")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID", "qwen3-embedding-0.6b:1024")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_FALLBACK_URL", "http://fallback.example.com/v1")
+        # Deliberately omit fallback vector space ID to prove failover is not even attempted
+        reset_settings()
+
+        hosts_hit: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            hosts_hit.append(request.url.host)
+            if request.url.host == "primary.example.com":
+                return httpx.Response(status_code, text="client error")
+            return httpx.Response(200, json=_openai_payload(VEC_B))
+
+        ollama._transport = httpx.MockTransport(handler)
+
+        with pytest.raises(httpx.HTTPStatusError) as caught:
+            await ollama.get_embedding_async("deterministic error", max_retries=2)
+
+        assert caught.value.response.status_code == status_code
+        assert not isinstance(caught.value, ollama.VectorSpaceMismatchError)
+        assert hosts_hit == ["primary.example.com"]
+
+        hosts_hit.clear()
+        with pytest.raises(httpx.HTTPStatusError) as caught_batch:
+            await ollama.get_embeddings_batch_async(["a", "b"])
+
+        assert caught_batch.value.response.status_code == status_code
+        assert not isinstance(caught_batch.value, ollama.VectorSpaceMismatchError)
+        assert hosts_hit == ["primary.example.com"]
 
     async def test_batch_failover_refused_on_vector_space_mismatch(self, monkeypatch):
         _forbid_local_gate(monkeypatch)
@@ -355,18 +461,19 @@ class TestVectorSpaceFailoverSafety:
         monkeypatch.setenv("ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID", "incompatible-model:1024")
         reset_settings()
 
-        urls_hit: list[str] = []
+        hosts_hit: list[str] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
-            urls_hit.append(str(request.url))
+            hosts_hit.append(request.url.host)
             return httpx.Response(503, text="primary down")
 
         ollama._transport = httpx.MockTransport(handler)
 
-        with pytest.raises(ollama.VectorSpaceMismatchError):
+        with pytest.raises(ollama.VectorSpaceMismatchError) as caught:
             await ollama.get_embeddings_batch_async(["a", "b"])
 
-        assert all("fallback.example.com" not in u for u in urls_hit)
+        assert isinstance(caught.value.__cause__, httpx.HTTPStatusError)
+        assert "fallback.example.com" not in hosts_hit
 
     async def test_batch_failover_succeeds_when_vector_space_matches(self, monkeypatch):
         _forbid_local_gate(monkeypatch)
@@ -379,7 +486,7 @@ class TestVectorSpaceFailoverSafety:
         reset_settings()
 
         async def handler(request: httpx.Request) -> httpx.Response:
-            if "primary.example.com" in str(request.url):
+            if request.url.host == "primary.example.com":
                 return httpx.Response(503, text="primary down")
             return httpx.Response(200, json=_openai_payload(VEC_A, VEC_B))
 

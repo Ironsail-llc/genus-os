@@ -553,14 +553,17 @@ class OllamaSettings(SettingsGroup):
         "ROBOTHOR_EMBEDDING_URL",
         "Dedicated OpenAI-compatible /v1/embeddings endpoint base URL "
         "(e.g. http://127.0.0.1:8001/v1 or https://embeddings.example.com/v1). "
-        "When set, embeddings bypass Ollama /api/embed and the local inference gate.",
+        "When set, embeddings bypass Ollama /api/embed and the local inference gate. "
+        "Non-Ollama backends (e.g. vLLM or TEI) typically expect a HuggingFace-style "
+        "model ID in ROBOTHOR_EMBEDDING_MODEL.",
         since="unreleased",
     )
     embedding_api_key: str = declare(
         "",
         "ROBOTHOR_EMBEDDING_API_KEY",
-        "Bearer token for an authenticated OpenAI-compatible /v1/embeddings endpoint. "
-        "Resolved vault-first; empty sends no Authorization header.",
+        "Bearer token for the primary OpenAI-compatible /v1/embeddings endpoint. "
+        "Resolved vault-first; empty sends no Authorization header. Never sent to "
+        "ROBOTHOR_EMBEDDING_FALLBACK_URL.",
         secret=True,
         since="unreleased",
     )
@@ -576,15 +579,26 @@ class OllamaSettings(SettingsGroup):
         "",
         "ROBOTHOR_EMBEDDING_FALLBACK_URL",
         "Optional secondary OpenAI-compatible /v1/embeddings base URL tried when the "
-        "primary endpoint fails. Failover is refused when vector_space_id values do not match.",
+        "primary endpoint fails with a retryable error. Failover is refused unless "
+        "both ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID and "
+        "ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID are non-empty and identical.",
+        since="unreleased",
+    )
+    embedding_fallback_api_key: str = declare(
+        "",
+        "ROBOTHOR_EMBEDDING_FALLBACK_API_KEY",
+        "Bearer token for ROBOTHOR_EMBEDDING_FALLBACK_URL. Resolved vault-first; "
+        "empty sends no Authorization header to the fallback endpoint (the primary "
+        "ROBOTHOR_EMBEDDING_API_KEY is never forwarded).",
+        secret=True,
         since="unreleased",
     )
     embedding_fallback_vector_space_id: str = declare(
         "",
         "ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID",
-        "Vector space identifier declared by ROBOTHOR_EMBEDDING_FALLBACK_URL. Must "
-        "match ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID when set, or failover is refused "
-        "with VectorSpaceMismatchError.",
+        "Vector space identifier declared by ROBOTHOR_EMBEDDING_FALLBACK_URL. Both "
+        "this and ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID must be non-empty and identical "
+        "for failover, otherwise VectorSpaceMismatchError is raised.",
         since="unreleased",
     )
     generation_model: str = declare(
@@ -602,7 +616,9 @@ class OllamaSettings(SettingsGroup):
         "ROBOTHOR_RERANKER_URL",
         "Dedicated batched rerank endpoint base URL (e.g. http://127.0.0.1:8002/v1 "
         "or https://rerank.example.com/v1). When set, reranking scores all head "
-        "candidates in one POST and bypasses Ollama /api/generate and the local gate.",
+        "candidates in one POST and bypasses Ollama /api/generate and the local gate. "
+        "Non-Ollama backends (e.g. vLLM or TEI) typically expect a HuggingFace-style "
+        "model ID in ROBOTHOR_RERANKER_MODEL.",
         since="unreleased",
     )
     reranker_api_key: str = declare(
@@ -617,8 +633,9 @@ class OllamaSettings(SettingsGroup):
         "",
         "ROBOTHOR_RERANKER_PROTOCOL",
         "Reranker wire protocol: empty (auto: cohere_v1 when ROBOTHOR_RERANKER_URL "
-        "is set, else ollama_logprob), cohere_v1, llama_rerank, ollama_logprob, or "
-        "none (explicit passthrough that skips reranking with zero HTTP calls).",
+        "is set, else ollama_logprob), cohere_v1 (probabilities in [0, 1]), "
+        "llama_rerank (raw logits deterministically sigmoid-calibrated), "
+        "ollama_logprob, or none (explicit passthrough with zero HTTP calls).",
         since="unreleased",
     )
     vision_model: str = declare(
