@@ -60,6 +60,7 @@ from robothor.engine.endpoints import (
     is_endpoint_model,
     select_spillover_candidates,
     spillover_enabled,
+    tag_endpoint_response,
 )
 from robothor.engine.key_pool import KeyPool, Retirement, env_var_for_model, keys_from_env
 from robothor.engine.last_resort import last_resort_attempt
@@ -1560,7 +1561,7 @@ async def llm_call(
         try:
             call = codex_acompletion if is_codex_model(model) else litellm.acompletion
             async with asyncio.timeout(timeout), _local_slot(model):
-                resp = await bounded_completion(call, **call_kwargs)
+                resp = tag_endpoint_response(await bounded_completion(call, **call_kwargs), model)
             LLM_CALLS_TOTAL.labels(model=model, status="success").inc()
             LLM_CALL_DURATION.labels(model=model).observe(_time.monotonic() - t0)
             usage = getattr(resp, "usage", None)
@@ -2649,8 +2650,11 @@ class LLMClient:
         model_registry.note_active_model(model)
         async with _local_slot(model):
             try:
-                return note_requested_tier(
-                    await bounded_completion(litellm.acompletion, **kwargs), kwargs
+                return tag_endpoint_response(
+                    note_requested_tier(
+                        await bounded_completion(litellm.acompletion, **kwargs), kwargs
+                    ),
+                    model,
                 )
             except Exception as e:
                 if not is_image_unsupported_error(e):
@@ -2664,11 +2668,14 @@ class LLMClient:
                     "the agent is told to inspect the file programmatically",
                     _sanitize(model),
                 )
-                return note_requested_tier(
-                    await bounded_completion(
-                        litellm.acompletion, **{**kwargs, "messages": stripped}
+                return tag_endpoint_response(
+                    note_requested_tier(
+                        await bounded_completion(
+                            litellm.acompletion, **{**kwargs, "messages": stripped}
+                        ),
+                        kwargs,
                     ),
-                    kwargs,
+                    model,
                 )
 
     # ─── Non-streaming call ──────────────────────────────────────────
@@ -3094,7 +3101,9 @@ class LLMClient:
                     # Final progress tick — we have a complete response to return.
                     if self._active_watchdog:
                         self._active_watchdog.touch(f"stream_complete:{model}")
-                    rebuilt = rebuild_streamed_response(chunks, kwargs)
+                    rebuilt = tag_endpoint_response(
+                        rebuild_streamed_response(chunks, kwargs), model
+                    )
                     merge_streamed_reasoning_details(rebuilt, streamed_reasoning_details)
                     # One meaning for `duration_ms` on both paths: the provider
                     # attempt, never the token-counting prep before it.

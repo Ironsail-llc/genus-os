@@ -11,6 +11,7 @@ where ``<endpoint_id>`` matches an :class:`EndpointSpec` declared via
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import logging
@@ -370,6 +371,24 @@ def endpoint_model_limits() -> dict[str, ModelLimits]:
         for upstream in spec.models:
             out[f"{ENDPOINT_PREFIX}{spec.id}/{upstream}"] = limits
     return out
+
+
+def tag_endpoint_response(response: Any, model: str) -> Any:
+    """Restore the logical ``endpoint/<id>/<model>`` ID on a provider response.
+
+    ``apply_endpoint_kwargs`` rewrites the wire model to ``openai/<upstream>``,
+    so providers return the bare upstream model name on ``response.model``.
+    Restoring the dispatched endpoint ID ensures cost accounting and telemetry
+    look up the endpoint's declared token pricing instead of falling back to $0.
+    """
+    if response is None or not is_endpoint_model(model):
+        return response
+    if isinstance(response, dict):
+        response["model"] = model
+    else:
+        with contextlib.suppress(Exception):
+            response.model = model
+    return response
 
 
 def endpoint_forbids_developer_role(model: str) -> bool:

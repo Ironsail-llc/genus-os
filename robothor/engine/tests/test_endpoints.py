@@ -615,6 +615,106 @@ class TestCommercialEndpointCostAccounting:
         assert cost == pytest.approx(0.027)
         assert cost > 0.0
 
+    async def test_commercial_endpoint_dispatch_tags_response_model_for_cost_accounting(
+        self, monkeypatch
+    ):
+        """Production agent path: response.model is tagged back to endpoint/<id>/<model>."""
+        from types import SimpleNamespace
+
+        from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+        from robothor.engine import key_pool
+        from robothor.engine.llm_client import LLMClient, llm_call
+        from robothor.engine.pooled_completion import acompletion
+
+        endpoints_cfg = [
+            {
+                "id": "paid-gw",
+                "base_url": "https://paid.example.com/v1",
+                "api_key_env": "PAID_GW_KEY",
+                "locality": "commercial",
+                "models": ["qwen4-pro"],
+                "input_cost_per_token": 0.0000015,
+                "output_cost_per_token": 0.000006,
+            }
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        monkeypatch.setenv("PAID_GW_KEY", "sk-paid-gw-test")
+        key_pool.reset_shared_pools()
+
+        model_id = "endpoint/paid-gw/qwen4-pro"
+
+        async def fake_acompletion(**kwargs):
+            # Simulate LiteLLM returning the upstream model name, NOT endpoint/<id>/<model>
+            if kwargs.get("stream"):
+
+                async def _stream():
+                    yield ModelResponseStream(
+                        model="qwen4-pro",
+                        choices=[
+                            StreamingChoices(
+                                delta=Delta(content="streamed paid"),
+                                finish_reason="stop",
+                            )
+                        ],
+                        usage={"prompt_tokens": 10_000, "completion_tokens": 2_000},
+                    )
+
+                return _stream()
+            return SimpleNamespace(
+                model="qwen4-pro",
+                choices=[SimpleNamespace(message=SimpleNamespace(content="paid reply"))],
+                usage=SimpleNamespace(prompt_tokens=10_000, completion_tokens=2_000),
+            )
+
+        try:
+            client = LLMClient()
+            with patch("litellm.acompletion", side_effect=fake_acompletion):
+                resp = await client._call_llm(
+                    [{"role": "user", "content": "hi"}],
+                    [model_id],
+                    [],
+                    broken_models=set(),
+                )
+                assert resp is not None
+                # Exactly what run_llm_calls.py:217 computes:
+                model_used = getattr(resp, "model", "") or model_id
+                assert model_used == model_id
+                cost = client._response_cost(
+                    response=resp,
+                    model_used=model_used,
+                    models=[model_id],
+                    input_tokens=10_000,
+                    output_tokens=2_000,
+                    cache_creation_tokens=0,
+                    cache_read_tokens=0,
+                )
+                assert cost == pytest.approx(0.027)
+
+                stream_resp = await client._call_llm_streaming(
+                    [{"role": "user", "content": "hi"}],
+                    [model_id],
+                    [],
+                    broken_models=set(),
+                )
+                assert stream_resp is not None
+                assert getattr(stream_resp, "model", "") == model_id
+
+                aux_resp = await llm_call(
+                    messages=[{"role": "user", "content": "hi"}],
+                    model=model_id,
+                    max_retries=1,
+                )
+                assert getattr(aux_resp, "model", "") == model_id
+
+                pooled_resp = await acompletion(
+                    model=model_id,
+                    messages=[{"role": "user", "content": "hi"}],
+                )
+                assert getattr(pooled_resp, "model", "") == model_id
+        finally:
+            key_pool.reset_shared_pools()
+
     def test_commercial_endpoint_with_zero_cost_logs_warning(self, monkeypatch, caplog):
         import logging
 

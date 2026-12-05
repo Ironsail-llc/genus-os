@@ -33,7 +33,7 @@ async def acompletion(*, model: str, **kwargs: Any) -> Any:
     """
     import litellm
 
-    from robothor.engine.endpoints import apply_endpoint_kwargs
+    from robothor.engine.endpoints import apply_endpoint_kwargs, tag_endpoint_response
     from robothor.engine.key_pool import api_key_for_model
     from robothor.engine.llm_client import (
         _local_slot,
@@ -60,7 +60,9 @@ async def acompletion(*, model: str, **kwargs: Any) -> Any:
     apply_endpoint_kwargs(orig_model, call_kwargs)
     try:
         async with _local_slot(orig_model):
-            return await bounded_completion(litellm.acompletion, **call_kwargs)
+            return tag_endpoint_response(
+                await bounded_completion(litellm.acompletion, **call_kwargs), orig_model
+            )
     except RequestBudgetError:
         raise
     except Exception as exc:
