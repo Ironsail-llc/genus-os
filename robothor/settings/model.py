@@ -603,6 +603,59 @@ class ProviderSettings(SettingsGroup):
         restart_units=(),
         since="unreleased",
     )
+    memory_generation_provider: str = declare(
+        "ollama",
+        "ROBOTHOR_MEMORY_GENERATION_PROVIDER",
+        "Provider for memory generation (fact extraction, episode summaries, "
+        "insight discovery, consolidation): 'ollama' (local default), "
+        "'openrouter', 'litellm', or 'openai_compat' (custom OpenAI-compatible "
+        "endpoint configured via ROBOTHOR_MEMORY_GENERATION_BASE_URL).",
+        restart_required=False,
+        restart_units=(),
+        since="legacy",
+    )
+    memory_generation_remote_model: str = declare(
+        "",
+        "ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL",
+        "Model identifier sent to the remote or OpenAI-compatible memory "
+        "generation provider. Empty uses the provider default (or "
+        "ROBOTHOR_GENERATION_MODEL for openai_compat).",
+        restart_required=False,
+        restart_units=(),
+        since="legacy",
+    )
+    memory_generation_base_url: str = declare(
+        "",
+        "ROBOTHOR_MEMORY_GENERATION_BASE_URL",
+        "Optional custom OpenAI-compatible base URL for memory generation "
+        "(for example http://127.0.0.1:8000/v1 for local vLLM/SGLang/"
+        "llama-server or https://tokens.example.com/v1 for a self-hosted "
+        "cloud GPU gateway). When set with provider unset or 'openai_compat', "
+        "memory generation dispatches to {base_url}/chat/completions.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    memory_generation_api_key_env: str = declare(
+        "",
+        "ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV",
+        "Optional environment variable name holding the Bearer credential "
+        "for the custom OpenAI-compatible memory generation endpoint, "
+        "resolved through the shared KeyPool. Empty means an unauthenticated "
+        "endpoint such as a local loopback server.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    memory_generation_min_interval_s: float = declare(
+        1.5,
+        "ROBOTHOR_MEMORY_GENERATION_MIN_INTERVAL_S",
+        "Minimum interval in seconds between remote memory generation calls "
+        "to smooth nightly batches under provider rate limits (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="legacy",
+    )
     last_resort_model: str = declare(
         "",
         "ROBOTHOR_LAST_RESORT_MODEL",
