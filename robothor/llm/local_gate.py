@@ -54,20 +54,20 @@ def _threshold(env: str, default: float) -> float:
         return default
 
 
-def _thermal_defaults() -> tuple[float, float]:
-    """THROTTLE_C/RESTORE_C from the one thermal policy, if it can be read.
+def _thermal_defaults() -> tuple[float, float, float]:
+    """THROTTLE_C/RESTORE_C/WARN_C from the one thermal policy, if it can be read.
 
     Imported lazily so ``robothor.llm`` keeps no import-time dependency on the engine.
     """
     try:
         from robothor.engine import thermal_pressure as tp
 
-        return float(tp.THROTTLE_C), float(tp.RESTORE_C)
+        return float(tp.THROTTLE_C), float(tp.RESTORE_C), float(tp.WARN_C)
     except Exception:  # noqa: BLE001 - a gate must not fail to import
-        return 85.0, 75.0
+        return 85.0, 75.0, 90.0
 
 
-_THROTTLE_C, _RESTORE_C = _thermal_defaults()
+_THROTTLE_C, _RESTORE_C, _WARN_C = _thermal_defaults()
 
 #: Background work stops here. Below the shell guard's THROTTLE_C, so routine
 #: cron work yields before the CPU cap engages and long before anything pages.
@@ -84,8 +84,16 @@ RESUME_C = _threshold("ROBOTHOR_LOCAL_PACE_RESUME_C", _RESTORE_C)
 #: How long a caller waits for a slot before being told the device is busy.
 DEFAULT_WAIT_SECONDS = _threshold("ROBOTHOR_LOCAL_GATE_WAIT_SECONDS", 120.0)
 
-#: Critical thermal ceiling at which even interactive/sticky turns spill off-box.
-CRITICAL_HEAT_C = 90.0
+#: Critical thermal ceiling at which even interactive/sticky turns stop or spill.
+#: Shares ``thermal_pressure.WARN_C`` (``ROBOTHOR_THERMAL_WARN_C``) so there is
+#: one policy instead of a second competing constant.
+CRITICAL_HEAT_C = _WARN_C
+
+
+def _critical_resume_c() -> float:
+    """Release point for the critical-heat latch — strictly below CRITICAL_HEAT_C."""
+    return min(PACE_ALL_C, CRITICAL_HEAT_C - 5.0)
+
 
 #: Seconds thermal sensor readings are cached between sysfs polls.
 _THERMAL_CACHE_TTL_S = 5.0
@@ -248,7 +256,7 @@ class LocalInferenceGate:
             return False
         with self._cv:
             if self._critical_paced:
-                if celsius <= PACE_ALL_C:
+                if celsius <= _critical_resume_c():
                     self._critical_paced = False
                     return False
                 return True
@@ -282,12 +290,13 @@ class LocalInferenceGate:
         if lane is Lane.INTERACTIVE:
             with self._cv:
                 if self._critical_paced:
-                    if celsius <= PACE_ALL_C:
+                    resume = _critical_resume_c()
+                    if celsius <= resume:
                         self._critical_paced = False
                         logger.info(
                             "Local gate resuming interactive at %.1fC (<= %.0fC)",
                             celsius,
-                            PACE_ALL_C,
+                            resume,
                         )
                         return False
                     return True
@@ -324,8 +333,11 @@ class LocalInferenceGate:
     def _priority(self, lane: Lane) -> bool:
         """Whether this request is interactive.
 
-        Pacing still reads ``lane`` as passed: a NORMAL request made inside a
-        person's turn may use the reserved slot, but it is not exempt from heat.
+        Interactive turns (``Lane.INTERACTIVE`` or ``_turn_is_interactive()``) get
+        slot priority over background work. Callers passing ``Lane.INTERACTIVE``
+        retain local access up to ``CRITICAL_HEAT_C`` (default 90C, latched until
+        ``min(PACE_ALL_C, CRITICAL_HEAT_C - 5)``); callers passing ``Lane.NORMAL``
+        still yield at ``PACE_ALL_C`` (default 85C).
         """
         return lane is Lane.INTERACTIVE or _turn_is_interactive()
 

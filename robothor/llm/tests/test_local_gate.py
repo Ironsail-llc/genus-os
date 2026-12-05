@@ -114,6 +114,28 @@ class TestItPacesOnTemperature:
         async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.5):
             pass
 
+    async def test_critical_latch_does_not_flap_when_pace_all_exceeds_critical(
+        self, temp, monkeypatch
+    ):
+        """If an operator raises PACE_ALL_C >= CRITICAL_HEAT_C, the latch still holds."""
+        monkeypatch.setattr(lg, "PACE_ALL_C", lg.CRITICAL_HEAT_C + 2.0)
+        gate = lg.LocalInferenceGate(slots=2)
+        temp(lg.CRITICAL_HEAT_C + 1.0)
+        with pytest.raises(lg.LocalCapacityBusyError):
+            async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.1):
+                pass
+        # Must stay latched at 91C and 89C even though PACE_ALL_C is 92C
+        with pytest.raises(lg.LocalCapacityBusyError):
+            async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.1):
+                pass
+        temp(lg.CRITICAL_HEAT_C - 1.0)
+        assert gate.is_critical_heat() is True
+        # Releases only once cooled to CRITICAL_HEAT_C - 5.0
+        temp(lg.CRITICAL_HEAT_C - 5.0)
+        assert gate.is_critical_heat() is False
+        async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.5):
+            pass
+
     async def test_it_admits_again_once_cool(self, temp):
         gate = lg.LocalInferenceGate(slots=2)
         temp(lg.PACE_ALL_C + 2)

@@ -1355,3 +1355,119 @@ class TestBenchInferenceScript:
         assert proc.returncode != 0
         data = json.loads(proc.stdout)
         assert data["aborted_thermal"] is True
+
+
+class TestAutoCloudSafetyAndSpilloverTagging:
+    async def test_auto_detected_cloud_still_reads_thermal_and_paces_local_gate(
+        self, monkeypatch, tmp_path
+    ):
+        """Auto-detected CLOUD must NOT disable thermal pacing on physical hosts."""
+        from robothor.engine import endpoints as ep_mod
+        from robothor.engine import thermal_pressure as tp
+
+        zone = tmp_path / "thermal_zone0"
+        zone.mkdir()
+        (zone / "temp").write_text("86000\n", encoding="utf-8")  # 86.0C
+
+        cloud_only_eps = json.dumps(
+            [
+                {
+                    "id": "cloud-gpu",
+                    "base_url": "https://tokens.example.com/v1",
+                    "api_key_env": "CLOUD_GPU_API_KEY",
+                    "locality": "self_hosted_cloud",
+                    "supports_images": True,
+                    "models": ["Qwen4-35B-A3B"],
+                }
+            ]
+        )
+        monkeypatch.delenv("ROBOTHOR_INFERENCE_PROFILE", raising=False)
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", cloud_only_eps)
+        monkeypatch.setenv("ROBOTHOR_VISION_MODEL", "llama3.2-vision:11b")
+        monkeypatch.setattr(ep_mod, "_fleet_has_ollama", lambda: False)
+        monkeypatch.setattr(tp, "_THERMAL_ROOT", str(tmp_path))
+        reset_endpoints_cache()
+
+        assert ep_mod.inference_profile() is ep_mod.InferenceProfile.CLOUD
+        # Sensors MUST still be read unless ROBOTHOR_INFERENCE_PROFILE=cloud is explicit
+        assert tp.read_max_temperature_c() == pytest.approx(86.0)
+
+        gate = lg.LocalInferenceGate(slots=1)
+        with pytest.raises(lg.LocalCapacityBusyError):
+            async with gate.slot(lane=lg.Lane.NORMAL, timeout=0.1):
+                pass
+
+        # Auto-detected CLOUD must also not hijack explicit Ollama vision to a cloud endpoint
+        assert ep_mod.vision_endpoint_config("llama3.2-vision:11b") is None
+
+    async def test_non_reasoning_spilled_turn_tags_producer_model_for_queue_stickiness(
+        self, monkeypatch
+    ):
+        """_llm_call_and_record tags _model when a turn spills without reasoning, preventing ping-pong."""
+        from robothor.engine.config import EngineConfig
+        from robothor.engine.models import TriggerType
+        from robothor.engine.reasoning_replay import PRODUCER_MODEL_KEY
+        from robothor.engine.runner import AgentRunner
+        from robothor.engine.session import AgentSession
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", _hybrid_endpoints())
+        monkeypatch.setenv("CLOUD_GPU_API_KEY", "sk-cloud-sticky-test")
+        reset_endpoints_cache()
+
+        local_id = "endpoint/local-qwen4/Qwen4-35B-A3B"
+        cloud_id = "endpoint/cloud-qwen4/Qwen4-35B-A3B"
+        models = [local_id, cloud_id]
+
+        # Simulate a non-reasoning response produced by the spilled Tier 2 cloud endpoint
+        spilled_resp = SimpleNamespace(
+            model=cloud_id,
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Step 1 done.",
+                        tool_calls=None,
+                        reasoning_content=None,
+                        reasoning=None,
+                        reasoning_details=None,
+                    )
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+        )
+
+        runner = AgentRunner(EngineConfig())
+        session = AgentSession("test-agent", trigger_type=TriggerType.CRON)
+        session.messages = [{"role": "user", "content": "Run multi-step job"}]
+
+        async def fake_do_llm_call(*_args, **_kwargs):
+            return spilled_resp
+
+        monkeypatch.setattr(runner, "_do_llm_call", fake_do_llm_call)
+        monkeypatch.setattr(session, "record_llm_call", lambda **_kw: None)
+
+        _resp, model_used, _ms, msg_dict = await runner._llm_call_and_record(
+            session=session,
+            models=models,
+            tool_schemas=[],
+            on_content=None,
+            broken_models=set(),
+            temperature=0.3,
+        )
+        assert model_used == cloud_id
+        assert msg_dict.get(PRODUCER_MODEL_KEY) == cloud_id
+        session.messages.append(msg_dict)
+
+        # On turn 1 under pure queue_busy contention (cool box), _resolve_models_for_dispatch
+        # stays sticky on cloud_id instead of bouncing back to the busy local slot.
+        gate = lg.LocalInferenceGate(slots=1)
+        monkeypatch.setattr(lg, "_GATE", gate)
+        monkeypatch.setattr(lg, "_read_temperature_c", lambda: 60.0)
+        gate.acquire_sync(lane=lg.Lane.NORMAL)
+        try:
+            from robothor.engine.llm_client import _resolve_models_for_dispatch
+
+            next_chain = _resolve_models_for_dispatch(models, session.messages)
+            assert next_chain[0] == cloud_id
+        finally:
+            gate.release()

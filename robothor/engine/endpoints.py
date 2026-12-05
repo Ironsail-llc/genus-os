@@ -708,16 +708,17 @@ def vision_endpoint_config(fallback_model: str = "") -> tuple[str, str, str] | N
             key = "not-needed"
         return spec.base_url, upstream, key
 
+    explicit_cloud = _explicit_inference_profile() is InferenceProfile.CLOUD
     explicit_ollama = _has_explicit_ollama_vision_model()
     image_eps: list[EndpointSpec] = []
     for ep in get_endpoints().values():
         if not ep.supports_images:
             continue
         if ep.locality is Locality.LOCAL:
-            if profile is not InferenceProfile.CLOUD and explicit_ollama:
+            if not explicit_cloud and explicit_ollama:
                 continue
             image_eps.append(ep)
-        elif profile is InferenceProfile.CLOUD:
+        elif explicit_cloud:
             image_eps.append(ep)
 
     if not image_eps:
