@@ -289,13 +289,6 @@ def nudge_for_missing_deliverable(session: Any, workspace: str | Path | None = N
 
         if unobserved_change_nudge(session):
             return True
-    # Fourth and last: where the task asked for a decision per item, does the
-    # artefact contain one. Its own flag, because it is the only question here
-    # that is about judgement rather than about information.
-    with contextlib.suppress(Exception):
-        from robothor.engine.verdict_commitment import hold_for_hedged_verdicts
-
-        return bool(hold_for_hedged_verdicts(session, workspace))
     return False
 
 

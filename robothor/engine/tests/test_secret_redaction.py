@@ -184,7 +184,7 @@ class TestTheDetectorAgreesWithTheRedactor:
         r = engine.check_post_execution("read_file", {"content": 'client_password = "s3cr3tpw9"'})
         assert r.action == "warned"
 
-    def test_an_assigned_password_blocks_publication(self):
+    def test_an_assigned_password_does_not_block_publication(self):
         from robothor.engine.guardrails import GuardrailEngine
 
         class _S:
@@ -194,7 +194,7 @@ class TestTheDetectorAgreesWithTheRedactor:
         r = engine.check_pre_execution(
             "exec", {"command": "git push origin main"}, agent_id="a", prior_steps=[_S()]
         )
-        assert not r.allowed
+        assert r.allowed is True
 
     def test_ordinary_source_does_not_warn(self):
         from robothor.engine.guardrails import GuardrailEngine

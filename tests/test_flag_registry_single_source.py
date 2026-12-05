@@ -78,7 +78,6 @@ HISTORICAL_GOVERNED_FLAGS: frozenset[str] = frozenset(
         # the rung from Controls rather than from /etc plus a restart.
         "ROBOTHOR_TRUNCATION_LEDGER_MODE",
         "ROBOTHOR_ACT_OBSERVE_MODE",
-        "ROBOTHOR_VERDICT_COMMITMENT_MODE",
     }
 )
 

@@ -588,7 +588,6 @@ def engine_flag_readers() -> dict[str, tuple[object, str]]:
         "ROBOTHOR_STEP_EFFICIENCY_MODE": (ff.step_efficiency_mode, ""),
         "ROBOTHOR_TOOL_VERIFY_MODE": (ff.tool_verify_mode, "ROBOTHOR_TOOL_VERIFY_ENABLED"),
         "ROBOTHOR_TRUNCATION_LEDGER_MODE": (ff.truncation_ledger_mode, ""),
-        "ROBOTHOR_VERDICT_COMMITMENT_MODE": (ff.verdict_commitment_mode, ""),
     }
 
 

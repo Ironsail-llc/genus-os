@@ -1584,7 +1584,13 @@ class GuardrailEngine:
 
     @staticmethod
     def _first_secret_kind(text: str) -> str | None:
-        """The NAME of the first credential kind found, never the value."""
+        """The NAME of the first format-based credential found, never the value.
+
+        Only high-precision format-based patterns (``NAMED_SENSITIVE_PATTERNS``)
+        hard-block publication. Heuristic ``ASSIGNED_CREDENTIAL_PATTERN``
+        matches are redacted in place with warning telemetry by
+        ``no_sensitive_data`` / ``redact_secrets`` instead of hard-blocking runs.
+        """
         if not text:
             return None
         # The SAME limit the output detector uses. A private, shorter cap here
@@ -1595,9 +1601,6 @@ class GuardrailEngine:
         for name, pattern in NAMED_SENSITIVE_PATTERNS:
             if pattern.search(haystack):
                 return name
-        assigned = _first_assigned_credential(haystack)
-        if assigned:
-            return f"credential assigned to '{assigned}'"
         return None
 
     @classmethod

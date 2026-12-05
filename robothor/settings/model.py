@@ -2371,16 +2371,6 @@ class FlagSettings(SettingsGroup):
         "any rung.",
         governed=True,
     )
-    verdict_commitment_mode: str = declare(
-        "observe",
-        "ROBOTHOR_VERDICT_COMMITMENT_MODE",
-        "One verdict per item where the task asked the agent to classify, "
-        "triage, route or prioritise: 'observe' (default) logs an item filed "
-        "under two verdicts or handed back to the reader, 'enforce' re-asks "
-        "once, 'off' checks nothing. The only ladder here that touches model "
-        "judgement, so it stays on observe until it has been probed.",
-        governed=True,
-    )
     judge_enabled: bool = declare(
         False,
         "ROBOTHOR_JUDGE_ENABLED",
