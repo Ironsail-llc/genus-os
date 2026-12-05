@@ -578,10 +578,25 @@ def select_spillover_candidates(
     if not is_local_candidate(model):
         return candidates
 
+    from robothor.engine.reasoning_replay import same_model
+
     # Already spilled to a non-local model in this conversation: stay sticky
     # on that cloud model rather than bouncing back to a hot/busy local host.
-    if last_model and not is_local_candidate(last_model) and last_model in candidates:
-        return [last_model, *[c for c in candidates if c != last_model]]
+    if last_model and not is_local_candidate(last_model):
+        spilled_match: str | None = None
+        if last_model in candidates:
+            spilled_match = last_model
+        elif not same_model(last_model, model):
+            # Normalized provider IDs (e.g. response.model stripping the
+            # ``openrouter/`` routing prefix or adding a date stamp) match
+            # non-local candidates via same_model(). Skip when last_model is
+            # merely the unprefixed spelling of the local primary.
+            for cand in candidates:
+                if not is_local_candidate(cand) and same_model(last_model, cand):
+                    spilled_match = cand
+                    break
+        if spilled_match is not None:
+            return [spilled_match, *[c for c in candidates if c != spilled_match]]
 
     from robothor.llm.local_gate import Lane, gate
 
@@ -600,8 +615,6 @@ def select_spillover_candidates(
             return candidates
         if active_turn and reason not in ("thermal_pacing", "critical_heat"):
             return candidates
-
-    from robothor.engine.reasoning_replay import same_model
 
     same_self_hosted: list[str] = []
     other_self_hosted: list[str] = []

@@ -1471,3 +1471,42 @@ class TestAutoCloudSafetyAndSpilloverTagging:
             assert next_chain[0] == cloud_id
         finally:
             gate.release()
+
+    def test_normalized_commercial_spillover_sticky_and_unprefixed_ollama_stays_local(
+        self, monkeypatch
+    ):
+        """Normalized commercial response.model stays sticky; unprefixed local model does not."""
+        from robothor.engine.endpoints import select_spillover_candidates
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", _hybrid_endpoints())
+        reset_endpoints_cache()
+
+        gate = lg.LocalInferenceGate(slots=1)
+        monkeypatch.setattr(lg, "_GATE", gate)
+        monkeypatch.setattr(lg, "_read_temperature_c", lambda: 60.0)
+        gate.acquire_sync(lane=lg.Lane.NORMAL)
+        try:
+            # 1) Commercial openrouter/ spillover where response.model stripped openrouter/
+            #    and appended a date stamp stays sticky on openrouter/anthropic/claude-sonnet-4.6.
+            commercial_chain = select_spillover_candidates(
+                "endpoint/local-qwen4/Qwen4-35B-A3B",
+                ["openrouter/anthropic/claude-sonnet-4.6"],
+                lane="normal",
+                active_turn=True,
+                last_model="anthropic/claude-sonnet-4-6-20260301",
+            )
+            assert commercial_chain[0] == "openrouter/anthropic/claude-sonnet-4.6"
+
+            # 2) Local Ollama turn whose response.model omitted the ollama/ prefix MUST NOT
+            #    falsely match a same-weight cloud endpoint as spilled.
+            local_chain = select_spillover_candidates(
+                "ollama/Qwen4-35B-A3B",
+                ["endpoint/cloud-qwen4/Qwen4-35B-A3B"],
+                lane="normal",
+                active_turn=True,
+                last_model="Qwen4-35B-A3B",
+            )
+            assert local_chain[0] == "ollama/Qwen4-35B-A3B"
+        finally:
+            gate.release()
