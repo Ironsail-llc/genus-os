@@ -341,24 +341,39 @@ async def _check_generation_model() -> str:
     return "ok"
 
 
+async def _check_local_endpoints() -> str:
+    """Probe configured local OpenAI-compatible endpoints via ``GET /models``."""
+    from robothor.engine.endpoints import local_endpoints
+
+    eps = local_endpoints()
+    if not eps:
+        return "ok"
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        for spec in eps:
+            resp = await client.get(f"{spec.base_url.rstrip('/')}/models")
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"local endpoint {spec.id} ({spec.base_url}/models) returned {resp.status_code}"
+                )
+    return "ok"
+
+
 @app.get("/ready")
 async def readiness() -> Any:
     """Report whether the database and required generation model are usable."""
     from fastapi.responses import JSONResponse
 
+    from robothor.engine.endpoints import InferenceProfile, inference_profile, local_endpoints
     from robothor.health_contract import readiness_response
 
     checks: dict[str, Any] = {"database": _check_database}
     details: dict[str, Any] = {}
 
-    # Only an instance that actually routes a tier through Ollama needs a
-    # local model to be ready. Gating unconditionally is how the compose stack
-    # became unstartable on a fresh machine: the Ollama container comes up
-    # empty, the wizard pulls into it only AFTER `up`, and bridge and dashboard
-    # both wait on this service being healthy -- so `docker compose up` exited
-    # 1 and nothing else ever started. The readiness contract has no "skipped",
-    # so the reason goes in the body rather than in `checks`.
-    if fleet_uses_ollama():
+    if inference_profile() is InferenceProfile.CLOUD:
+        details["generation_model"] = "skipped: cloud inference profile"
+    elif local_endpoints():
+        checks["generation_model"] = _check_local_endpoints
+    elif fleet_uses_ollama():
         checks["generation_model"] = _check_generation_model
     else:
         details["generation_model"] = (

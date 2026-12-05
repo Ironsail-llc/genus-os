@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-537 settings in 18 groups.
+542 settings in 18 groups.
 
 ## autonomy
 
@@ -258,6 +258,8 @@ Cloud model routing, budgets and the failure controls around them.
 | `ROBOTHOR_DEFERRED_TOOLS_THRESHOLD` | int | `40` | no | no | legacy | Number of tools above which schemas are deferred behind tool search rather than sent in full on every request. |
 | `ROBOTHOR_EAGER_TOOL_COMPRESSION` | bool | `false` | `robothor-engine` | no | legacy | Fleet default for compressing tool results as soon as they land rather than at the next compaction. A manifest setting wins over it. |
 | `ROBOTHOR_HOURLY_COST_CAP_USD` | float | `5.0` | no | no | legacy | Fleet-wide spend per rolling hour that is reported, checked when fleet admission is on. A scheduled run admitted past it carries a budget_stop step (mode observe) and a warning alert is raised; the cap never defers or stops a run. 0 turns the report off. |
+| `ROBOTHOR_INFERENCE_ENDPOINTS` | str | _(empty)_ | no | no | unreleased | Declarative OpenAI-compatible inference endpoint registry as a JSON string or path to a YAML/JSON file. Models are addressed as endpoint/<endpoint_id>/<model_name>. |
+| `ROBOTHOR_INFERENCE_PROFILE` | str | _(empty)_ | no | no | unreleased | Deployment inference topology: 'cloud' (no local GPU/Ollama probes), 'hybrid' (local primary with thermal/queue spillover to cloud), 'local' (air-gapped local only, never spills to cloud), or empty for auto-detection. |
 | `ROBOTHOR_LAST_RESORT_MODEL` | str | _(empty)_ | `robothor-engine` | no | legacy | Model appended to every agent's fallback chain so a run always has somewhere to land when the cloud providers are down. Manifest validation checks each chain ends here. |
 | `ROBOTHOR_MODEL_BREAKER_ALERT_DEDUP` | int | `21600` | `robothor-engine` | no | legacy | Seconds between repeat alerts for the same tripped model. |
 | `ROBOTHOR_MODEL_BREAKER_COOLDOWN` | int | `600` | `robothor-engine` | no | legacy | Seconds an opened model breaker stays open before a trial request. |
@@ -272,6 +274,8 @@ Cloud model routing, budgets and the failure controls around them.
 | `ROBOTHOR_RLM_SUB_MODEL` | str | `openrouter/anthropic/claude-haiku-4.5` | `robothor-engine` | no | legacy | Model the recursive language model tool runs child calls on. |
 | `ROBOTHOR_RUNAWAY_COST_USD` | float | `25.0` | no | no | unreleased | Emergency per-run USD spend circuit-breaker. Stops a single runaway run cleanly with a critical alert once its cost reaches this ceiling (0 disables). |
 | `ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS` | int | `5000000` | `robothor-engine` | no | legacy | Per-run token count (input plus output) at which the runaway guard stops the run: a budget_stop step (mode enforce), budget_exhausted, a critical page, and a plain answer telling the person to narrow or split the request. The engine takes the number from the environment variable. |
+| `ROBOTHOR_THERMAL_CACHE_TTL_S` | float | `5.0` | no | no | unreleased | Seconds the local inference gate caches thermal sensor readings between sysfs polls. Set to 0 to bypass caching. |
+| `ROBOTHOR_VISION_API_KEY` | str | _(unset)_ | no | yes | unreleased | Optional bearer API key for ROBOTHOR_VISION_URL when the vision endpoint requires authentication. |
 | `ROBOTHOR_VISION_BATCH_CONCURRENCY` | int | `4` | no | no | unreleased | Ceiling on the vision calls `analyze_image` keeps in flight at once. An agent may ask for fewer and never for more, so an operator on a single-GPU box can hold it at 1 or 2 without an agent overruling them. Four is what one local VLM serves without queueing into its own timeout; a remote backend takes more, up to the platform's own 16. |
 | `ROBOTHOR_VISION_BATCH_DEADLINE` | float | `600.0` | no | no | unreleased | Seconds one whole `analyze_image` call gets. Images not reached by then come back as errors rather than answers. Without it a backend that hangs for EVERY image would hold a single tool call open for the per-image timeout times 200 divided by the concurrency. |
 | `ROBOTHOR_VISION_BATCH_MAX_CHARS` | int | `3500` | no | no | unreleased | How much of an `analyze_image` result comes back inline. Past it the full per-image table is written to a JSON file under <workspace>/.robothor/analyze_image/ and the result carries the path, the first rows and the totals. The default sits just under the 4000-character cap the step writer truncates a tool result at, so what the agent reads is also what the run record keeps -- and a larger value is clamped back to 3800 for that reason, rather than silently flattening the run's per-image record. 0 or less means the default; there is no way to turn the bound off, because the result it bounds reached 108,000 tokens in one message before it existed. |
@@ -279,6 +283,7 @@ Cloud model routing, budgets and the failure controls around them.
 | `ROBOTHOR_VISION_BATCH_TIMEOUT` | float | `90.0` | no | no | unreleased | Seconds one image gets inside an `analyze_image` batch before it is marked timed out. The batch keeps going -- a slow image fails alone. |
 | `ROBOTHOR_VISION_LOOK_TIMEOUT` | float | `45.0` | no | no | unreleased | Seconds ONE rung of `view_image`'s fallback ladder gets when the agent's own model cannot accept images. It applies to the local VLM and to the remote vision model separately, so two rungs plus overhead must fit inside the agent's `tool_timeout_seconds` (120 by default) -- otherwise a local model that is slow rather than absent burns the whole tool budget and the remote rung is never reached, which is the failure the ladder exists to prevent. Raise it only alongside the agent's tool timeout. The batch tool has its own budget in ROBOTHOR_VISION_BATCH_TIMEOUT, which is amortised over a fan-out and so is longer. |
 | `ROBOTHOR_VISION_REMOTE_MODEL` | str | _(empty)_ | no | no | unreleased | Vision-capable provider model `analyze_image` sends images to, instead of the local Ollama VLM (ROBOTHOR_VISION_MODEL). Set it where there is no local vision model -- a container, a cloud deployment, the benchmark sandbox. The model must be DECLARED `accepts_images=True` in the engine's model registry -- a model the registry declares text-only AND a model it has never heard of are both refused rather than dialled, because a provider answers an image block from an unsupported model with a 404 per image. When a local vision model is configured it answers instead, and the result says so; when it is not, the call refuses and names the model. |
+| `ROBOTHOR_VISION_URL` | str | _(empty)_ | no | no | unreleased | Optional OpenAI-compatible /v1 base URL for multimodal vision calls (vLLM, SGLang, llama-server, or a cloud gateway). When set, vision requests use OpenAI image_url payloads instead of Ollama /api/chat. |
 
 ## engine
 

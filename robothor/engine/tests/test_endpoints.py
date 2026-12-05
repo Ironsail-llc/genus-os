@@ -161,7 +161,7 @@ class TestModelRegistryAndManifestIntegration:
         assert supports_cache_control(model_id) is False
 
     def test_manifest_schema_accepts_configured_endpoint_without_warnings(self, monkeypatch):
-        from robothor.engine.manifest_schema import validate_manifest
+        from robothor.engine.manifest_schema import validate
 
         monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
         manifest = {
@@ -172,7 +172,7 @@ class TestModelRegistryAndManifestIntegration:
                 "fallbacks": ["endpoint/cloud-gpu/Qwen4-35B-A3B"],
             },
         }
-        issues = validate_manifest(manifest)
+        issues = validate(manifest)
         model_warnings = [i for i in issues if i.code == "model_not_registered"]
         assert model_warnings == []
 

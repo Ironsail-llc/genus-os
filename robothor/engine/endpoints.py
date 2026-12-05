@@ -1,0 +1,550 @@
+"""Declarative OpenAI-compatible inference endpoint registry and 3-topology spillover.
+
+Models on custom OpenAI-compatible servers (vLLM, SGLang, llama-server,
+self-hosted cloud GPUs, or token gateways) are addressed as::
+
+    endpoint/<endpoint_id>/<model_name>
+
+where ``<endpoint_id>`` matches an :class:`EndpointSpec` declared via
+``ROBOTHOR_INFERENCE_ENDPOINTS`` (inline JSON or path to a YAML/JSON file).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import threading
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
+
+import yaml
+
+from robothor.settings.env import process_env_get
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from robothor.engine.model_registry import ModelLimits
+
+logger = logging.getLogger(__name__)
+
+ENDPOINT_PREFIX = "endpoint/"
+
+
+class Locality(StrEnum):
+    """Where an inference endpoint runs relative to the engine host."""
+
+    LOCAL = "local"
+    SELF_HOSTED_CLOUD = "self_hosted_cloud"
+    COMMERCIAL = "commercial"
+
+
+class InferenceProfile(StrEnum):
+    """Deployment inference topology."""
+
+    CLOUD = "cloud"
+    HYBRID = "hybrid"
+    LOCAL = "local"
+
+
+class ReasoningDialect(StrEnum):
+    """How a serving engine expects thinking/reasoning knobs on the wire."""
+
+    OPENAI = "openai"
+    QWEN_TEMPLATE = "qwen_template"
+    OLLAMA = "ollama"
+    ANTHROPIC = "anthropic"
+    NONE = "none"
+
+
+@dataclass(frozen=True)
+class EndpointSpec:
+    """Declarative specification for one OpenAI-compatible inference endpoint."""
+
+    id: str
+    base_url: str
+    api_key_env: str = ""
+    locality: Locality = Locality.LOCAL
+    max_concurrent: int = 2
+    models: tuple[str, ...] = ()
+    reasoning_dialect: ReasoningDialect = ReasoningDialect.OPENAI
+    supports_developer_role: bool = True
+    supports_images: bool = False
+    max_input_tokens: int = 131_072
+    max_output_tokens: int = 16_384
+    default_output_tokens: int = 8_192
+    ttft_hint_ms: int = 2000
+    metrics_url: str = ""
+    supports_thinking: bool = False
+
+
+_CACHE_LOCK = threading.RLock()
+_CACHE_KEY: tuple[str, int] | None = None
+_CACHE_VALUE: dict[str, EndpointSpec] = {}
+
+
+def reset_endpoints_cache() -> None:
+    """Clear the parsed endpoint cache (for tests and config reloads)."""
+    global _CACHE_KEY, _CACHE_VALUE  # noqa: PLW0603
+    with _CACHE_LOCK:
+        _CACHE_KEY = None
+        _CACHE_VALUE = {}
+
+
+def _raw_setting(env_name: str, field_name: str) -> str:
+    """Read an endpoint/profile setting: process env first, then GenusSettings."""
+    env_val = process_env_get(env_name, None)
+    if env_val is not None:
+        return env_val.strip()
+    try:
+        from robothor.settings import get_settings
+
+        return str(getattr(get_settings().providers, field_name, "") or "").strip()
+    except Exception:  # noqa: BLE001 - endpoints must never crash on settings load
+        return ""
+
+
+def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | None:
+    ep_id = str(raw.get("id") or fallback_id).strip()
+    base_url = str(raw.get("base_url") or "").strip().rstrip("/")
+    if not ep_id or not base_url:
+        logger.warning("Skipping invalid inference endpoint spec (missing id or base_url)")
+        return None
+    try:
+        locality = Locality(str(raw.get("locality") or Locality.LOCAL).strip().lower())
+    except ValueError:
+        logger.warning(
+            "Endpoint %s has invalid locality %r; defaulting to local", ep_id, raw.get("locality")
+        )
+        locality = Locality.LOCAL
+    try:
+        dialect = ReasoningDialect(
+            str(raw.get("reasoning_dialect") or ReasoningDialect.OPENAI).strip().lower()
+        )
+    except ValueError:
+        logger.warning(
+            "Endpoint %s has invalid reasoning_dialect %r; defaulting to openai",
+            ep_id,
+            raw.get("reasoning_dialect"),
+        )
+        dialect = ReasoningDialect.OPENAI
+    models_raw = raw.get("models") or ()
+    models = (
+        tuple(str(m).strip() for m in models_raw if str(m).strip())
+        if isinstance(models_raw, (list, tuple))
+        else ()
+    )
+    max_concurrent = max(1, int(raw.get("max_concurrent") or 2))
+    max_in = int(raw.get("max_input_tokens") or 131_072)
+    max_out = int(raw.get("max_output_tokens") or 16_384)
+    default_out = min(max_out, int(raw.get("default_output_tokens") or 8_192))
+    supports_thinking_raw = raw.get("supports_thinking")
+    supports_thinking = (
+        bool(supports_thinking_raw)
+        if supports_thinking_raw is not None
+        else dialect in (ReasoningDialect.QWEN_TEMPLATE, ReasoningDialect.ANTHROPIC)
+    )
+    return EndpointSpec(
+        id=ep_id,
+        base_url=base_url,
+        api_key_env=str(raw.get("api_key_env") or "").strip(),
+        locality=locality,
+        max_concurrent=max_concurrent,
+        models=models,
+        reasoning_dialect=dialect,
+        supports_developer_role=bool(raw.get("supports_developer_role", True)),
+        supports_images=bool(raw.get("supports_images", False)),
+        max_input_tokens=max_in,
+        max_output_tokens=max_out,
+        default_output_tokens=default_out,
+        ttft_hint_ms=int(raw.get("ttft_hint_ms") or 2000),
+        metrics_url=str(raw.get("metrics_url") or "").strip(),
+        supports_thinking=supports_thinking,
+    )
+
+
+def _decode_raw_endpoints(data: Any) -> dict[str, EndpointSpec]:
+    specs: dict[str, EndpointSpec] = {}
+    if isinstance(data, dict) and "endpoints" in data:
+        data = data["endpoints"]
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict):
+                spec = _parse_spec(item)
+                if spec is not None:
+                    specs[spec.id] = spec
+    elif isinstance(data, dict):
+        for key, item in data.items():
+            if isinstance(item, dict):
+                spec = _parse_spec(item, fallback_id=str(key))
+                if spec is not None:
+                    specs[spec.id] = spec
+    return specs
+
+
+def _load_endpoints_uncached(raw: str) -> tuple[dict[str, EndpointSpec], int]:
+    if not raw:
+        return {}, 0
+    if raw[0] in "[{":
+        try:
+            return _decode_raw_endpoints(json.loads(raw)), 0
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to parse ROBOTHOR_INFERENCE_ENDPOINTS JSON: %s", exc)
+            return {}, 0
+    path = Path(raw).expanduser()
+    try:
+        stat = path.stat()
+        text = path.read_text(encoding="utf-8")
+        data = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
+        return _decode_raw_endpoints(data), stat.st_mtime_ns
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to load ROBOTHOR_INFERENCE_ENDPOINTS from %s: %s", raw, exc)
+        return {}, 0
+
+
+def get_endpoints() -> dict[str, EndpointSpec]:
+    """Return configured inference endpoints keyed by ``EndpointSpec.id``."""
+    global _CACHE_KEY, _CACHE_VALUE  # noqa: PLW0603
+    raw = _raw_setting("ROBOTHOR_INFERENCE_ENDPOINTS", "inference_endpoints")
+    if not raw:
+        with _CACHE_LOCK:
+            if _CACHE_KEY == ("", 0):
+                return dict(_CACHE_VALUE)
+            _CACHE_KEY = ("", 0)
+            _CACHE_VALUE = {}
+            return {}
+
+    mtime_ns = 0
+    if raw[0] not in "[{":
+        try:
+            mtime_ns = Path(raw).expanduser().stat().st_mtime_ns
+        except OSError:
+            mtime_ns = -1
+
+    with _CACHE_LOCK:
+        if (raw, mtime_ns) == _CACHE_KEY:
+            return dict(_CACHE_VALUE)
+        parsed, loaded_mtime = _load_endpoints_uncached(raw)
+        _CACHE_KEY = (raw, loaded_mtime or mtime_ns)
+        _CACHE_VALUE = parsed
+        return dict(parsed)
+
+
+def local_endpoints() -> list[EndpointSpec]:
+    """All configured endpoints with ``Locality.LOCAL``."""
+    return [spec for spec in get_endpoints().values() if spec.locality is Locality.LOCAL]
+
+
+def is_endpoint_model(model: str) -> bool:
+    """True when ``model`` uses the ``endpoint/<id>/<model_name>`` convention."""
+    if not model or not model.startswith(ENDPOINT_PREFIX):
+        return False
+    rest = model[len(ENDPOINT_PREFIX) :]
+    ep_id, sep, upstream = rest.partition("/")
+    return bool(sep and ep_id and upstream)
+
+
+def resolve_endpoint(model: str) -> tuple[EndpointSpec, str] | None:
+    """Resolve ``endpoint/<id>/<model>`` to ``(EndpointSpec, upstream_model)``."""
+    if not is_endpoint_model(model):
+        return None
+    ep_id, _, upstream = model[len(ENDPOINT_PREFIX) :].partition("/")
+    spec = get_endpoints().get(ep_id)
+    if spec is None:
+        return None
+    return spec, upstream
+
+
+def is_local_endpoint_model(model: str) -> bool:
+    """True when ``model`` resolves to a configured ``Locality.LOCAL`` endpoint."""
+    resolved = resolve_endpoint(model)
+    return resolved is not None and resolved[0].locality is Locality.LOCAL
+
+
+def inference_profile() -> InferenceProfile:
+    """Effective deployment inference profile (cloud, hybrid, or local)."""
+    raw = _raw_setting("ROBOTHOR_INFERENCE_PROFILE", "inference_profile").lower()
+    if raw in (InferenceProfile.CLOUD, InferenceProfile.HYBRID, InferenceProfile.LOCAL):
+        return InferenceProfile(raw)
+    if raw:
+        logger.warning("Unknown ROBOTHOR_INFERENCE_PROFILE=%r; falling back to auto", raw)
+    eps = list(get_endpoints().values())
+    if eps:
+        has_local = any(ep.locality is Locality.LOCAL for ep in eps)
+        has_cloud = any(ep.locality is not Locality.LOCAL for ep in eps)
+        if has_cloud and not has_local:
+            return InferenceProfile.CLOUD
+    return InferenceProfile.HYBRID
+
+
+def endpoint_to_model_limits(spec: EndpointSpec) -> ModelLimits:
+    """Convert an :class:`EndpointSpec` into registry :class:`ModelLimits`."""
+    from robothor.engine.model_registry import ModelLimits
+
+    supports_thinking = spec.supports_thinking or spec.reasoning_dialect in (
+        ReasoningDialect.QWEN_TEMPLATE,
+        ReasoningDialect.ANTHROPIC,
+    )
+    return ModelLimits(
+        max_input_tokens=spec.max_input_tokens,
+        max_output_tokens=spec.max_output_tokens,
+        default_output_tokens=spec.default_output_tokens,
+        input_cost_per_token=0.0,
+        output_cost_per_token=0.0,
+        supports_thinking=supports_thinking,
+        ttft_hint_ms=spec.ttft_hint_ms,
+        supports_cache_control=False,
+        accepts_images=spec.supports_images,
+    )
+
+
+def endpoint_model_limits() -> dict[str, ModelLimits]:
+    """Every ``endpoint/<id>/<model>`` declared in configured endpoint specs."""
+    out: dict[str, ModelLimits] = {}
+    for spec in get_endpoints().values():
+        limits = endpoint_to_model_limits(spec)
+        for upstream in spec.models:
+            out[f"{ENDPOINT_PREFIX}{spec.id}/{upstream}"] = limits
+    return out
+
+
+def endpoint_forbids_developer_role(model: str) -> bool:
+    """True when ``model`` is an endpoint whose chat template rejects ``developer`` role."""
+    resolved = resolve_endpoint(model)
+    return resolved is not None and not resolved[0].supports_developer_role
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _effort_string(*, reduced: bool = False) -> str:
+    if reduced:
+        return "low"
+    try:
+        from robothor.engine.model_registry import current_reasoning_effort
+
+        rung = (current_reasoning_effort() or "medium").strip().lower()
+    except Exception:  # noqa: BLE001
+        rung = "medium"
+    return {"low": "low", "medium": "medium", "high": "high", "max": "high"}.get(rung, "medium")
+
+
+def endpoint_thinking_kwargs(
+    model: str, max_tokens: int, *, reduced: bool = False
+) -> dict[str, Any]:
+    """Dialect-appropriate thinking kwargs for a configured ``endpoint/`` model."""
+    resolved = resolve_endpoint(model)
+    if resolved is None:
+        return {}
+    spec, _upstream = resolved
+    dialect = spec.reasoning_dialect
+    if dialect is ReasoningDialect.NONE:
+        return {}
+    if dialect is ReasoningDialect.QWEN_TEMPLATE:
+        return {"extra_body": {"chat_template_kwargs": {"enable_thinking": not reduced}}}
+    if dialect in (ReasoningDialect.OPENAI, ReasoningDialect.OLLAMA):
+        if not spec.supports_thinking:
+            return {}
+        return {"reasoning_effort": _effort_string(reduced=reduced)}
+    if dialect is ReasoningDialect.ANTHROPIC:
+        if not spec.supports_thinking:
+            return {}
+        from robothor.engine.llm_client import _thinking_kwargs
+
+        return _thinking_kwargs(model, max_tokens, reduced=reduced)
+    return {}
+
+
+def apply_endpoint_kwargs(
+    model: str,
+    kwargs: dict[str, Any],
+    *,
+    max_tokens: int | None = None,
+    reduced: bool = False,
+) -> dict[str, Any]:
+    """Translate ``endpoint/<id>/<model>`` kwargs in-place for strict OpenAI ``/v1`` dispatch."""
+    resolved = resolve_endpoint(model)
+    if resolved is None:
+        return kwargs
+    spec, upstream = resolved
+    kwargs["model"] = f"openai/{upstream}"
+    kwargs["api_base"] = spec.base_url
+    # Strict OpenAI /v1 hygiene: never emit Ollama-specific kwargs.
+    kwargs.pop("num_ctx", None)
+    kwargs.pop("keep_alive", None)
+
+    if (
+        not spec.api_key_env
+        and "api_key" not in kwargs
+        and (spec.locality is Locality.LOCAL or _is_loopback_url(spec.base_url))
+    ):
+        kwargs["api_key"] = "not-needed"
+
+    dialect = spec.reasoning_dialect
+    if dialect is ReasoningDialect.NONE:
+        kwargs.pop("thinking", None)
+        kwargs.pop("reasoning_effort", None)
+    elif dialect is ReasoningDialect.QWEN_TEMPLATE:
+        kwargs.pop("thinking", None)
+        kwargs.pop("reasoning_effort", None)
+        extra_body = dict(kwargs.get("extra_body") or {})
+        tpl = dict(extra_body.get("chat_template_kwargs") or {})
+        tpl["enable_thinking"] = not reduced
+        extra_body["chat_template_kwargs"] = tpl
+        kwargs["extra_body"] = extra_body
+    elif dialect in (ReasoningDialect.OPENAI, ReasoningDialect.OLLAMA):
+        kwargs.pop("thinking", None)
+        if spec.supports_thinking:
+            kwargs["reasoning_effort"] = _effort_string(reduced=reduced)
+        else:
+            kwargs.pop("reasoning_effort", None)
+    elif dialect is ReasoningDialect.ANTHROPIC:
+        kwargs.pop("reasoning_effort", None)
+        if spec.supports_thinking and "thinking" not in kwargs and max_tokens:
+            from robothor.engine.llm_client import _thinking_kwargs
+
+            kwargs.update(_thinking_kwargs(model, max_tokens, reduced=reduced))
+    return kwargs
+
+
+def _is_local_candidate(model: str) -> bool:
+    return model.startswith(("ollama_chat/", "ollama/")) or is_local_endpoint_model(model)
+
+
+def _candidate_locality(model: str) -> Locality:
+    resolved = resolve_endpoint(model)
+    if resolved is not None:
+        return resolved[0].locality
+    if model.startswith(("ollama_chat/", "ollama/")):
+        return Locality.LOCAL
+    return Locality.COMMERCIAL
+
+
+def select_spillover_candidates(
+    model: str,
+    fallback_chain: Sequence[str],
+    *,
+    lane: str = "normal",
+    active_turn: bool = False,
+) -> list[str]:
+    """Order ``[model, *fallback_chain]`` according to profile, thermal load, and lane.
+
+    - ``cloud`` profile: never triggers local thermal/queue spillover.
+    - ``local`` profile: never spills to cloud endpoints; keeps local models only.
+    - ``hybrid`` profile: when targeting a ``LOCAL`` endpoint and ``local_gate`` is
+      hot or busy, reorder to prefer same-model ``SELF_HOSTED_CLOUD``, then other
+      ``SELF_HOSTED_CLOUD``, then ``COMMERCIAL``, keeping local as tail fallback.
+      Active multi-turn loops stay sticky and interactive traffic keeps local priority
+      unless critical thermal (>= 90C) is reached.
+    """
+    candidates: list[str] = []
+    for item in (model, *fallback_chain):
+        if item and item not in candidates:
+            candidates.append(item)
+
+    profile = inference_profile()
+    if profile is InferenceProfile.CLOUD:
+        return candidates
+    if profile is InferenceProfile.LOCAL:
+        return [m for m in candidates if _is_local_candidate(m)]
+
+    # Hybrid profile: spillover applies only when targeting a LOCAL endpoint/model.
+    if not _is_local_candidate(model):
+        return candidates
+
+    from robothor.llm.local_gate import Lane, gate
+
+    try:
+        gate_lane = Lane(str(lane or "normal").strip().lower())
+    except ValueError:
+        gate_lane = Lane.NORMAL
+
+    local = gate()
+    critical = local.is_critical_heat()
+    if not critical:
+        if active_turn:
+            return candidates
+        if gate_lane is Lane.INTERACTIVE:
+            return candidates
+        hot_or_busy, _reason = local.is_hot_or_busy(gate_lane)
+        if not hot_or_busy:
+            return candidates
+
+    from robothor.engine.reasoning_replay import same_model
+
+    same_self_hosted: list[str] = []
+    other_self_hosted: list[str] = []
+    commercial: list[str] = []
+    local_tail: list[str] = []
+
+    for candidate in candidates:
+        loc = _candidate_locality(candidate)
+        if loc is Locality.SELF_HOSTED_CLOUD:
+            if same_model(model, candidate):
+                same_self_hosted.append(candidate)
+            else:
+                other_self_hosted.append(candidate)
+        elif loc is Locality.LOCAL:
+            local_tail.append(candidate)
+        else:
+            commercial.append(candidate)
+
+    return [*same_self_hosted, *other_self_hosted, *commercial, *local_tail]
+
+
+def vision_endpoint_config(fallback_model: str = "") -> tuple[str, str, str] | None:
+    """Return ``(base_url, model, api_key)`` for OpenAI-compatible vision, or None.
+
+    Checks ``ROBOTHOR_VISION_URL`` first, then configured endpoints with
+    ``supports_images=True`` (preferring ``LOCAL`` over ``SELF_HOSTED_CLOUD``).
+    Credentials always resolve through ``KeyPool`` (or ``"not-needed"`` on loopback).
+    """
+    from robothor.engine.key_pool import shared_pool
+
+    vision_url = _raw_setting("ROBOTHOR_VISION_URL", "vision_url").rstrip("/")
+    if vision_url:
+        pool = shared_pool("ROBOTHOR_VISION_API_KEY")
+        key = str(pool.current()) if pool is not None and pool.current() is not None else ""
+        if not key:
+            key = (process_env_get("ROBOTHOR_VISION_API_KEY", "") or "").strip()
+        if not key and _is_loopback_url(vision_url):
+            key = "not-needed"
+        model = fallback_model
+        resolved = resolve_endpoint(model)
+        if resolved is not None:
+            model = resolved[1]
+        return vision_url, model, key
+
+    # If the configured vision model explicitly names an endpoint/<id>/<model>
+    resolved = resolve_endpoint(fallback_model)
+    if resolved is not None:
+        spec, upstream = resolved
+        pool = shared_pool(spec.api_key_env) if spec.api_key_env else None
+        key = str(pool.current()) if pool is not None and pool.current() is not None else ""
+        if not key and (spec.locality is Locality.LOCAL or _is_loopback_url(spec.base_url)):
+            key = "not-needed"
+        return spec.base_url, upstream, key
+
+    # Otherwise check if any configured endpoint declares supports_images=True
+    image_eps = [ep for ep in get_endpoints().values() if ep.supports_images]
+    if not image_eps:
+        return None
+    image_eps.sort(key=lambda ep: 0 if ep.locality is Locality.LOCAL else 1)
+    chosen = image_eps[0]
+    upstream = chosen.models[0] if chosen.models else fallback_model
+    pool = shared_pool(chosen.api_key_env) if chosen.api_key_env else None
+    key = str(pool.current()) if pool is not None and pool.current() is not None else ""
+    if not key and (chosen.locality is Locality.LOCAL or _is_loopback_url(chosen.base_url)):
+        key = "not-needed"
+    return chosen.base_url, upstream, key

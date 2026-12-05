@@ -82,7 +82,13 @@ LOCAL_CAPACITY_RETRIES = 4
 
 def is_local_model(model: str) -> bool:
     """Is this served on-device, with no credential and no provider account?"""
-    return model.startswith(("ollama_chat/", "ollama/"))
+    if model.startswith(("ollama_chat/", "ollama/")):
+        return True
+    if model.startswith("endpoint/"):
+        from robothor.engine.endpoints import is_local_endpoint_model
+
+        return is_local_endpoint_model(model)
+    return False
 
 
 def uses_ollama_timeout(model: str) -> bool:

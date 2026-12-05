@@ -1,0 +1,179 @@
+# Inference Deployment Topologies
+
+Genus OS uses a unified OpenAI-compatible (`/v1`) inference plane that supports
+commercial APIs, self-hosted cloud GPU clusters, and local inference engines
+(vLLM, SGLang, `llama-server`, and Ollama) through a single declarative endpoint
+registry.
+
+## Endpoint Registry (`ROBOTHOR_INFERENCE_ENDPOINTS`)
+
+Declare custom OpenAI-compatible endpoints via `ROBOTHOR_INFERENCE_ENDPOINTS`
+(either an inline JSON string or a path to a YAML/JSON file) and reference
+models in agent manifests using the `endpoint/<endpoint_id>/<model_name>` prefix.
+
+Example `endpoints.yaml`:
+
+```yaml
+endpoints:
+  - id: local-qwen4
+    base_url: http://127.0.0.1:8000/v1
+    locality: local
+    max_concurrent: 2
+    models:
+      - Qwen4-35B-A3B
+    reasoning_dialect: qwen_template
+    supports_developer_role: false
+    supports_images: true
+    max_input_tokens: 262144
+    max_output_tokens: 32768
+    default_output_tokens: 8192
+    ttft_hint_ms: 1800
+
+  - id: cloud-gpu
+    base_url: https://inference.example.com/v1
+    api_key_env: CLOUD_GPU_API_KEY
+    locality: self_hosted_cloud
+    max_concurrent: 16
+    models:
+      - Qwen4-35B-A3B
+    reasoning_dialect: openai
+    supports_developer_role: true
+    supports_images: true
+    supports_thinking: true
+    max_input_tokens: 262144
+    max_output_tokens: 32768
+    default_output_tokens: 8192
+    ttft_hint_ms: 1200
+```
+
+### Strict OpenAI `/v1` Wire Hygiene
+
+When dispatching `endpoint/<id>/<model>`:
+
+- Requests translate to OpenAI-compatible `POST {base_url}/chat/completions`.
+- Ollama-only kwargs (`num_ctx`, `keep_alive`) are never emitted.
+- Anthropic `cache_control` blocks are omitted while byte-stable system prompt
+  prefixes are preserved (`Current time:` moves out of the system message) so
+  vLLM and SGLang automatic prefix caching hits across runs.
+- `reasoning_dialect` selects the right wire parameter:
+  - `qwen_template` -> `extra_body.chat_template_kwargs.enable_thinking`
+  - `openai` -> `reasoning_effort` (when `supports_thinking: true`)
+  - `ollama` -> `reasoning_effort` (for `ollama_chat/` thinking models)
+  - `none` -> strips all thinking/reasoning parameters
+- Credentials resolve through `KeyPool` via `api_key_env` (supporting `_2`, `_3`
+  spare key rotation), or `"not-needed"` for unauthenticated loopback local servers.
+
+## The Three Topologies (`ROBOTHOR_INFERENCE_PROFILE`)
+
+### 1. Cloud-Only (`ROBOTHOR_INFERENCE_PROFILE=cloud`)
+
+For containerized or Kubernetes deployments with no local GPU:
+
+- Host capability discovery skips `systemctl show ollama.service` and
+  `/sys/class/thermal` sensor probes.
+- Readiness (`/ready`) and `genus doctor` do not require Ollama.
+- Local thermal/queue spillover never runs.
+- Point `ROBOTHOR_INFERENCE_ENDPOINTS` at a self-hosted cloud GPU cluster or
+  optional upstream token gateway (Bifrost or LiteLLM proxy), or use commercial
+  providers directly (`openrouter/*`, `openai/*`, `anthropic/*`).
+
+```bash
+export ROBOTHOR_INFERENCE_PROFILE=cloud
+export ROBOTHOR_INFERENCE_ENDPOINTS=/etc/robothor/endpoints.yaml
+```
+
+### 2. Hybrid (`ROBOTHOR_INFERENCE_PROFILE=hybrid`)
+
+Local GPU primary for low-cost day-to-day execution, paired with a self-hosted
+cloud token gateway and commercial fallback for burst load or thermal pressure:
+
+- Routine `normal` and `background` turns check `local_gate.is_hot_or_busy(lane)`
+  without blocking.
+- When the local host is hot or saturated, spillover reorders the chain to prefer
+  **same-model `self_hosted_cloud` first** (preserving `reasoning_content` replay
+  continuity across the spillover), then other `self_hosted_cloud` endpoints, then
+  `commercial` fallbacks, keeping local as the tail fallback.
+- Active multi-turn loops stay sticky on the local prefix cache unless a hard
+  error or critical thermal threshold (`>= 90C`) occurs.
+- `interactive` turns retain priority local access unless critical thermal
+  (`>= 90C`) is reached.
+
+```bash
+export ROBOTHOR_INFERENCE_PROFILE=hybrid
+export ROBOTHOR_INFERENCE_ENDPOINTS=/etc/robothor/endpoints.yaml
+```
+
+### 3. Local-Only / Air-Gapped (`ROBOTHOR_INFERENCE_PROFILE=local`)
+
+For air-gapped or zero-egress environments:
+
+- Spillover never routes to `self_hosted_cloud` or `commercial` endpoints — non-local
+  models are filtered out of dispatch chains.
+- Local thermal pacing (`local_gate`) throttles background and normal work cleanly
+  without cloud egress.
+- Configure `ROBOTHOR_VISION_URL=http://127.0.0.1:8000/v1` (or mark your local
+  endpoint `supports_images: true`) so camera and `view_image` calls use the local
+  OpenAI-compatible VLM endpoint.
+
+```bash
+export ROBOTHOR_INFERENCE_PROFILE=local
+export ROBOTHOR_INFERENCE_ENDPOINTS=/etc/robothor/endpoints.yaml
+export ROBOTHOR_VISION_URL=http://127.0.0.1:8000/v1
+```
+
+## Serving Engine Recipes
+
+### vLLM (262K Context + Prefix Caching + Qwen Reasoning Parser)
+
+```bash
+vllm serve Qwen/Qwen4-35B-A3B \
+  --host 127.0.0.1 --port 8000 \
+  --max-model-len 262144 \
+  --enable-prefix-caching \
+  --enable-auto-tool-choice \
+  --tool-call-parser hermes \
+  --reasoning-parser qwen3
+```
+
+### SGLang (RadixAttention Prefix Cache)
+
+```bash
+python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen4-35B-A3B \
+  --host 127.0.0.1 --port 8000 \
+  --context-length 262144 \
+  --tool-call-parser qwen25 \
+  --reasoning-parser qwen3
+```
+
+### `llama-server` (`llama.cpp`)
+
+```bash
+llama-server \
+  -m /var/lib/models/qwen4-35b-a3b.gguf \
+  --host 127.0.0.1 --port 8000 \
+  --ctx-size 262144 \
+  --parallel 2 \
+  --jinja
+```
+
+### Optional Upstream Token Gateway (Bifrost / LiteLLM Proxy)
+
+For multi-team cloud GPU sharing, place Bifrost or a LiteLLM proxy in front of
+your cloud GPU pool and declare it as a `self_hosted_cloud` endpoint with
+`api_key_env: TOKEN_GATEWAY_API_KEY`. Genus OS handles spare key rotation via
+`KeyPool` (`TOKEN_GATEWAY_API_KEY`, `TOKEN_GATEWAY_API_KEY_2`, ...).
+
+## Benchmarking and Thermal Validation
+
+Use `scripts/bench_inference.py` to validate throughput, prefix-cache speedup,
+concurrent scaling, and tool-call JSON validity with an automatic thermal abort:
+
+```bash
+python3 scripts/bench_inference.py --dry-run --json
+python3 scripts/bench_inference.py \
+  --base-url http://127.0.0.1:8000/v1 \
+  --model Qwen4-35B-A3B \
+  --max-temp-c 84 \
+  --concurrency 2
+```

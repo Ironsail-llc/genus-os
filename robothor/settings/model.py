@@ -610,6 +610,56 @@ class ProviderSettings(SettingsGroup):
         "somewhere to land when the cloud providers are down. Manifest "
         "validation checks each chain ends here.",
     )
+    inference_profile: str = declare(
+        "",
+        "ROBOTHOR_INFERENCE_PROFILE",
+        "Deployment inference topology: 'cloud' (no local GPU/Ollama probes), "
+        "'hybrid' (local primary with thermal/queue spillover to cloud), "
+        "'local' (air-gapped local only, never spills to cloud), or empty for "
+        "auto-detection.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    inference_endpoints: str = declare(
+        "",
+        "ROBOTHOR_INFERENCE_ENDPOINTS",
+        "Declarative OpenAI-compatible inference endpoint registry as a JSON "
+        "string or path to a YAML/JSON file. Models are addressed as "
+        "endpoint/<endpoint_id>/<model_name>.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    vision_url: str = declare(
+        "",
+        "ROBOTHOR_VISION_URL",
+        "Optional OpenAI-compatible /v1 base URL for multimodal vision calls "
+        "(vLLM, SGLang, llama-server, or a cloud gateway). When set, vision "
+        "requests use OpenAI image_url payloads instead of Ollama /api/chat.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    vision_api_key: str = declare(
+        "",
+        "ROBOTHOR_VISION_API_KEY",
+        "Optional bearer API key for ROBOTHOR_VISION_URL when the vision "
+        "endpoint requires authentication.",
+        secret=True,
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    thermal_cache_ttl_s: float = declare(
+        5.0,
+        "ROBOTHOR_THERMAL_CACHE_TTL_S",
+        "Seconds the local inference gate caches thermal sensor readings "
+        "between sysfs polls. Set to 0 to bypass caching.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
     anthropic_cache_ttl: str = declare(
         "",
         "ROBOTHOR_ANTHROPIC_CACHE_TTL",

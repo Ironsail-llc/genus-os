@@ -174,6 +174,49 @@ class TestSpilloverByTopology:
             "endpoint/local-qwen4/Qwen4-35B-A3B",
         ]
 
+    async def test_llm_client_dispatches_hybrid_spillover_to_cloud_when_local_hot(
+        self, monkeypatch
+    ):
+        from robothor.engine import key_pool
+        from robothor.engine.llm_client import LLMClient
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", _hybrid_endpoints())
+        monkeypatch.setenv("CLOUD_GPU_API_KEY", "sk-spillover-test")
+        key_pool.reset_shared_pools()
+        gate = lg.LocalInferenceGate(slots=1)
+        monkeypatch.setattr(lg, "_GATE", gate)
+        monkeypatch.setattr(lg, "_read_temperature_c", lambda: 87.0)
+
+        dialled: list[dict] = []
+
+        async def fake_acompletion(**kwargs):
+            dialled.append(dict(kwargs))
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Spilled answer."))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+            )
+
+        try:
+            with patch("litellm.acompletion", side_effect=fake_acompletion):
+                resp = await LLMClient()._call_llm(
+                    [{"role": "user", "content": "Hello"}],
+                    [
+                        "endpoint/local-qwen4/Qwen4-35B-A3B",
+                        "endpoint/cloud-qwen4/Qwen4-35B-A3B",
+                    ],
+                    [],
+                    broken_models=set(),
+                )
+        finally:
+            key_pool.reset_shared_pools()
+
+        assert resp is not None
+        assert len(dialled) == 1
+        assert dialled[0]["api_base"] == "https://gpu.example.com/v1"
+        assert dialled[0]["model"] == "openai/Qwen4-35B-A3B"
+        assert dialled[0]["api_key"] == "sk-spillover-test"
+
 
 class TestEventDrivenLocalGateAndThermalCache:
     def test_thermal_reading_is_cached_within_ttl(self, monkeypatch):
@@ -395,7 +438,7 @@ class TestDoctorAndOrchestratorTopologyProbes:
             lambda: ["endpoint/local-qwen4/Qwen4-35B-A3B"],
         )
         res_ep = await doctor_models._local_fallback_ready(ctx)
-        assert res_ep.status == "ok"
+        assert res_ep.status == "pass"
         assert "http://127.0.0.1:8000/v1/models" in fetched_urls
 
 

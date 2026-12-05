@@ -516,9 +516,11 @@ def _check_last_resort_model(issues: list[ManifestIssue]) -> None:
     last_resort = os.environ.get("ROBOTHOR_LAST_RESORT_MODEL", "").strip()
     if not last_resort:
         return
-    from robothor.engine.model_registry import _MODEL_REGISTRY
+    from robothor.engine.endpoints import resolve_endpoint
+    from robothor.engine.model_registry import list_registered_models
 
-    if last_resort not in _MODEL_REGISTRY:
+    registered = list_registered_models()
+    if last_resort not in registered and resolve_endpoint(last_resort) is None:
         _warn(
             issues,
             "model",
@@ -610,8 +612,10 @@ def _check_model_block(issues: list[ManifestIssue], where: str, model: Any) -> N
         return
     # Deferred: this module imports nothing heavy at module level, and the
     # registry pulls in litellm's catalog machinery.
-    from robothor.engine.model_registry import _MODEL_REGISTRY
+    from robothor.engine.endpoints import resolve_endpoint
+    from robothor.engine.model_registry import list_registered_models
 
+    registered = list_registered_models()
     names = [model.get("primary", "")]
     fallbacks = model.get("fallbacks", [])
     if isinstance(fallbacks, list):
@@ -619,7 +623,9 @@ def _check_model_block(issues: list[ManifestIssue], where: str, model: Any) -> N
     for name in names:
         if not isinstance(name, str) or not name or "${" in name:
             continue
-        limits = _MODEL_REGISTRY.get(name)
+        limits = registered.get(name)
+        if limits is None and resolve_endpoint(name) is not None:
+            continue
         if limits is None:
             _warn(
                 issues,

@@ -33,29 +33,39 @@ async def acompletion(*, model: str, **kwargs: Any) -> Any:
     """
     import litellm
 
+    from robothor.engine.endpoints import apply_endpoint_kwargs
     from robothor.engine.key_pool import api_key_for_model
-    from robothor.engine.llm_client import apply_service_tier, drop_unsupported_sampling
+    from robothor.engine.llm_client import (
+        _local_slot,
+        apply_service_tier,
+        drop_unsupported_sampling,
+    )
     from robothor.engine.provider_routing import apply_provider_order
     from robothor.engine.request_budget import RequestBudgetError, bounded_completion
 
+    orig_model = model
     # Auxiliary calls have no LLMClient kwargs builder. Preserve the owning
     # agent's reviewed route before budget quotation and credential admission.
-    apply_provider_order(model, kwargs)
+    apply_provider_order(orig_model, kwargs)
     # Compaction, planning and verification pass a temperature an OpenAI
     # reasoning model rejects; this is their one shared path to the provider.
-    drop_unsupported_sampling(model, kwargs)
+    drop_unsupported_sampling(orig_model, kwargs)
     # The owning run's priority lane covers the calls around its loop too.
-    apply_service_tier(model, kwargs)
-    key = api_key_for_model(model)
+    apply_service_tier(orig_model, kwargs)
+    key = api_key_for_model(orig_model)
     if key and "api_key" not in kwargs:
         kwargs["api_key"] = key
+    call_kwargs = dict(kwargs)
+    call_kwargs["model"] = orig_model
+    apply_endpoint_kwargs(orig_model, call_kwargs)
     try:
-        return await bounded_completion(litellm.acompletion, model=model, **kwargs)
+        async with _local_slot(orig_model):
+            return await bounded_completion(litellm.acompletion, **call_kwargs)
     except RequestBudgetError:
         raise
     except Exception as exc:
         if key:
-            _retire_if_credential_failure(model, key, exc)
+            _retire_if_credential_failure(orig_model, key, exc)
         raise
 
 

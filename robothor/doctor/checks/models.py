@@ -62,6 +62,10 @@ async def _keys(ctx: DoctorContext) -> Result:
     except Exception as exc:  # noqa: BLE001 - a broken pool is a failure, not a crash
         return fail(f"cannot read the credential pool: {type(exc).__name__}")
     if not found:
+        from robothor.engine.endpoints import InferenceProfile, inference_profile, local_endpoints
+
+        if inference_profile() is InferenceProfile.LOCAL and local_endpoints():
+            return ok("local inference profile: using configured local endpoint(s)")
         return fail(
             "no provider credential is configured — set one with "
             "'genus config set OPENROUTER_API_KEY ...' or from the Helm's Providers page"
@@ -272,6 +276,11 @@ async def _ollama(ctx: DoctorContext) -> Result:
     on the commonest install: every Ollama setting on its default, and the fleet
     using it anyway.
     """
+    from robothor.engine.endpoints import InferenceProfile, inference_profile
+
+    if inference_profile() is InferenceProfile.CLOUD:
+        return skip("cloud inference profile — Ollama is not required")
+
     ollama = ctx.settings.ollama
     base = ollama.base_url
     in_use, why = await ctx.run_blocking(_ollama_in_use)
@@ -285,6 +294,30 @@ async def _ollama(ctx: DoctorContext) -> Result:
         return ok(f"{base} answered {response.status}")
     reported = response.error or f"HTTP {response.status}"
     return fail(f"{base} did not answer: {reported} ({why})")
+
+
+def _local_endpoint_models() -> list[str]:
+    """Every ``endpoint/<id>/<model>`` in the fleet's chain pointing at a LOCAL endpoint."""
+    from robothor.engine.endpoints import is_local_endpoint_model
+
+    try:
+        return [model for model in _fleet_models() if is_local_endpoint_model(model)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _openai_model_ids(body: str) -> set[str]:
+    import json
+
+    try:
+        payload = json.loads(body or "{}")
+    except ValueError:
+        return set()
+    return {
+        str(entry.get("id") or "")
+        for entry in (payload.get("data") or [])
+        if isinstance(entry, dict) and entry.get("id")
+    }
 
 
 def _local_models() -> list[str]:
@@ -336,48 +369,85 @@ async def _local_fallback_ready(ctx: DoctorContext) -> Result:
     sends as ``num_ctx``, and the point compaction fires.
     """
     from robothor.engine.context_fit import fit_for
+    from robothor.engine.endpoints import InferenceProfile, inference_profile, resolve_endpoint
+
+    if inference_profile() is InferenceProfile.CLOUD:
+        return skip("cloud inference profile — local fallback is not required")
 
     models = await ctx.run_blocking(_local_models)
-    if not models:
+    ep_models = await ctx.run_blocking(_local_endpoint_models)
+    if not models and not ep_models:
         return skip("this instance has no local fallback in its model chain")
-    base = (ctx.settings.ollama.base_url or "").rstrip("/")
-    if not base:
-        return fail("a local fallback is configured but no Ollama endpoint is")
-
-    response = await ctx.run_blocking(ctx.fetch, f"{base}/api/tags")
-    if not response.ok:
-        return fail(
-            f"the local fallback's server at {base} did not answer "
-            f"({response.error or f'HTTP {response.status}'}). Consequence: when a "
-            "cloud credential is spent this instance has nothing left to answer "
-            "with — runs fail instead of degrading."
-        )
-    windows = _server_windows(response.body)
 
     problems: list[str] = []
     healthy: list[str] = []
-    for model in models:
-        name = model.split("/", 1)[1]
-        carried = _carried_as(name, windows)
-        if carried is None:
-            problems.append(f"{model} is in the chain but not on the server — `ollama pull {name}`")
-            continue
-        fit = fit_for(model)
-        server_window = windows.get(carried) or 0
-        if server_window and fit.window > server_window:
-            problems.append(
-                f"{model}: the engine asks for num_ctx={fit.window:,} and the model holds "
-                f"{server_window:,} — the server trims the conversation and answers with a "
-                "structural error"
-            )
-            continue
-        if fit.threshold + fit.reserved_output > fit.window:
-            problems.append(
-                f"{model}: compaction fires at {fit.threshold:,} tokens and the answer needs "
-                f"{fit.reserved_output:,}, which overflows its {fit.window:,}-token window"
-            )
-            continue
-        healthy.append(f"{model} ({fit.window:,} ctx, compacts at {fit.threshold:,})")
+
+    if ep_models:
+        probed_endpoints: dict[str, set[str] | None] = {}
+        for model in ep_models:
+            resolved = resolve_endpoint(model)
+            if resolved is None:
+                continue
+            spec, upstream = resolved
+            url = f"{spec.base_url.rstrip('/')}/models"
+            if url not in probed_endpoints:
+                resp = await ctx.run_blocking(ctx.fetch, url)
+                if not resp.ok:
+                    probed_endpoints[url] = None
+                    problems.append(
+                        f"{model}: endpoint {url} did not answer ({resp.error or f'HTTP {resp.status}'})"
+                    )
+                    continue
+                probed_endpoints[url] = _openai_model_ids(resp.body)
+            served = probed_endpoints[url]
+            if served is None:
+                continue
+            if served and upstream not in served:
+                problems.append(
+                    f"{model} is not listed by {url} (served: {', '.join(sorted(served))})"
+                )
+                continue
+            fit = fit_for(model)
+            healthy.append(f"{model} ({fit.window:,} ctx via {spec.base_url})")
+
+    if models:
+        base = (ctx.settings.ollama.base_url or "").rstrip("/")
+        if not base:
+            problems.append("a local Ollama fallback is configured but no Ollama endpoint is")
+        else:
+            response = await ctx.run_blocking(ctx.fetch, f"{base}/api/tags")
+            if not response.ok:
+                problems.append(
+                    f"the local fallback's server at {base} did not answer "
+                    f"({response.error or f'HTTP {response.status}'})"
+                )
+            else:
+                windows = _server_windows(response.body)
+                for model in models:
+                    name = model.split("/", 1)[1]
+                    carried = _carried_as(name, windows)
+                    if carried is None:
+                        problems.append(
+                            f"{model} is in the chain but not on the server — `ollama pull {name}`"
+                        )
+                        continue
+                    fit = fit_for(model)
+                    server_window = windows.get(carried) or 0
+                    if server_window and fit.window > server_window:
+                        problems.append(
+                            f"{model}: the engine asks for num_ctx={fit.window:,} and the model holds "
+                            f"{server_window:,} — the server trims the conversation and answers with a "
+                            "structural error"
+                        )
+                        continue
+                    if fit.threshold + fit.reserved_output > fit.window:
+                        problems.append(
+                            f"{model}: compaction fires at {fit.threshold:,} tokens and the answer needs "
+                            f"{fit.reserved_output:,}, which overflows its {fit.window:,}-token window"
+                        )
+                        continue
+                    healthy.append(f"{model} ({fit.window:,} ctx, compacts at {fit.threshold:,})")
+
     if problems:
         return fail(
             f"{'; '.join(problems)}. Consequence: when a cloud credential is "

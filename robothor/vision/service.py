@@ -138,8 +138,15 @@ class VisionService:
         snapshot_retention_days: int | None = None,
     ):
         # Connection URLs
+        from robothor.settings.env import process_env_get
+
         self.rtsp_url = rtsp_url or os.environ.get("RTSP_URL", "rtsp://localhost:8554/webcam")
-        self.ollama_url = ollama_url or os.environ.get("OLLAMA_URL", "http://localhost:11434")
+        self.ollama_url = (
+            ollama_url
+            or process_env_get("ROBOTHOR_OLLAMA_URL")
+            or process_env_get("OLLAMA_URL")
+            or "http://localhost:11434"
+        )
         self.orchestrator_url = orchestrator_url or os.environ.get(
             "ORCHESTRATOR_URL", "http://localhost:9099"
         )
@@ -395,6 +402,43 @@ class VisionService:
         img_b64 = base64.b64encode(buf.tobytes()).decode("utf-8")
 
         model = os.environ.get("ROBOTHOR_VISION_MODEL", "llama3.2-vision:11b")
+
+        from robothor.engine.endpoints import vision_endpoint_config
+
+        ep = vision_endpoint_config(model)
+        if ep is not None:
+            base_url, ep_model, api_key = ep
+            openai_payload: dict[str, Any] = {
+                "model": ep_model or model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You are a vision system. Describe what you see clearly and concisely. Note any people, objects, and notable details.",
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"},
+                            },
+                        ],
+                    },
+                ],
+                "temperature": 0.3,
+                "max_tokens": 1024,
+            }
+            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(
+                    f"{base_url.rstrip('/')}/chat/completions",
+                    json=openai_payload,
+                    headers=headers,
+                )
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"]
+                return str(content)
 
         payload = {
             "model": model,

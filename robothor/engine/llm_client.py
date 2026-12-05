@@ -51,6 +51,13 @@ from robothor.engine.context_fit import (
     is_context_overflow,
     shrink_after_overflow,
 )
+from robothor.engine.endpoints import (
+    apply_endpoint_kwargs,
+    endpoint_forbids_developer_role,
+    endpoint_thinking_kwargs,
+    is_endpoint_model,
+    select_spillover_candidates,
+)
 from robothor.engine.key_pool import KeyPool, Retirement, env_var_for_model, keys_from_env
 from robothor.engine.last_resort import last_resort_attempt
 from robothor.engine.llm_attempts import (
@@ -619,10 +626,14 @@ def thinking_kwargs_for_call(
     """
     from robothor.engine.model_registry import get_model_limits
 
+    if is_endpoint_model(model):
+        return endpoint_thinking_kwargs(model, max_tokens, reduced=reduced)
     if is_openai_reasoning_model(model):
         return {"reasoning_effort": _openai_reasoning_effort(model, reduced=reduced)}
     if not get_model_limits(model).supports_thinking:
         return {}
+    if model.startswith("ollama_chat/"):
+        return {"reasoning_effort": _openai_reasoning_effort(model, reduced=reduced)}
     return _thinking_kwargs(model, max_tokens, reduced=reduced)
 
 
@@ -1515,10 +1526,14 @@ async def llm_call(
         # A copy: the chain walk reuses ``kwargs`` for the next model, which
         # may well want the temperature this one cannot take.
         call_kwargs = apply_service_tier(model, drop_unsupported_sampling(model, dict(kwargs)))
+        apply_endpoint_kwargs(model, call_kwargs)
         t0 = _time.monotonic()
         try:
             call = codex_acompletion if is_codex_model(model) else litellm.acompletion
-            resp = await asyncio.wait_for(bounded_completion(call, **call_kwargs), timeout=timeout)
+            async with _local_slot(model):
+                resp = await asyncio.wait_for(
+                    bounded_completion(call, **call_kwargs), timeout=timeout
+                )
             LLM_CALLS_TOTAL.labels(model=model, status="success").inc()
             LLM_CALL_DURATION.labels(model=model).observe(_time.monotonic() - t0)
             usage = getattr(resp, "usage", None)
@@ -1668,6 +1683,33 @@ def strip_image_blocks(
     return out, changed
 
 
+def _make_stream_emitter(
+    on_stream_event: Callable[[dict[str, Any]], Awaitable[None]] | None,
+) -> Callable[[dict[str, Any]], Awaitable[None]]:
+    """Build a best-effort stream event emitter."""
+
+    async def _emit(event: dict[str, Any]) -> None:
+        if on_stream_event:
+            with contextlib.suppress(Exception):
+                await on_stream_event(event)
+
+    return _emit
+
+
+def _resolve_models_for_dispatch(models: list[str], messages: list[dict[str, Any]]) -> list[str]:
+    """Apply profile-aware thermal/queue spillover ordering before chain walk."""
+    if not models:
+        return models
+    try:
+        from robothor.engine.lanes import current_lane
+
+        lane = str(current_lane())
+    except Exception:  # noqa: BLE001
+        lane = "normal"
+    active_turn = any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
+    return select_spillover_candidates(models[0], models[1:], lane=lane, active_turn=active_turn)
+
+
 def _bind_attempt_key(pool: Any, kwargs: dict[str, Any]) -> str | None:
     """Bind and return the credential this attempt actually uses.
 
@@ -1791,7 +1833,7 @@ class LLMClient:
         signature for call-site compatibility but is no longer read.
         """
         del models  # G2a: cost is keyed to model_used, not the configured primary
-        if is_codex_model(model_used):
+        if is_codex_model(model_used) or is_endpoint_model(model_used):
             return self._calculate_cost(
                 model_used,
                 input_tokens,
@@ -2112,7 +2154,11 @@ class LLMClient:
         # and identity turns, folded next to the user text without a name on
         # them. Behavioural rule 6 then made the agent report its own engine
         # as an attacker. Only the ROLE rewrite stays Anthropic-specific.
-        to_user = LLMClient._is_anthropic_family(model) or is_gemini_route(model)
+        to_user = (
+            LLMClient._is_anthropic_family(model)
+            or is_gemini_route(model)
+            or endpoint_forbids_developer_role(model)
+        )
         marker = ENGINE_CONTEXT_PREFIX.strip()
         normalized: list[dict[str, Any]] = []
         converted = 0
@@ -2331,7 +2377,7 @@ class LLMClient:
         # smaller than the registry believes means the engine fills context
         # past what the server allocated and the server truncates in silence.
         # One number, two consumers. test_local_tier_residency pins it.
-        if is_local_model(model):
+        if model.startswith(("ollama_chat/", "ollama/")):
             from robothor.config import get_config
 
             kwargs["num_ctx"] = limits.max_input_tokens
@@ -2361,9 +2407,10 @@ class LLMClient:
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice(tools)
-        kwargs.update(
-            thinking_kwargs_for_call(model, kwargs["max_tokens"], reduced=thinking_reduced)
-        )
+        if not is_endpoint_model(model):
+            kwargs.update(
+                thinking_kwargs_for_call(model, kwargs["max_tokens"], reduced=thinking_reduced)
+            )
         drop_unsupported_sampling(model, kwargs)
         apply_service_tier(model, kwargs)
         if _is_openai_direct(model):
@@ -2375,6 +2422,9 @@ class LLMClient:
         from robothor.engine.provider_routing import apply_provider_order
 
         apply_provider_order(model, kwargs)
+        apply_endpoint_kwargs(
+            model, kwargs, max_tokens=kwargs["max_tokens"], reduced=thinking_reduced
+        )
         if isinstance(kwargs.get("tool_choice"), dict):
             # This trusted workflow turn must invoke a named tool. Its arguments
             # already have a schema; adding a final-answer JSON format can make
@@ -2638,13 +2688,11 @@ class LLMClient:
         failures — timeouts and 5xx — before the chain advances, so a single
         provider blip no longer burns a model's only attempt.
         """
+        models = _resolve_models_for_dispatch(models, messages)
         input_est = await self._prepare_llm_call(messages, models, broken_models)
         last_error: Exception | None = None
-
         logger.debug(
-            "LLM call with models: %s (broken: %s)",
-            _sanitize(models),
-            _sanitize(broken_models or set()),
+            "LLM call models=%s broken=%s", _sanitize(models), _sanitize(broken_models or set())
         )
         breaker = get_model_breaker()
         _warn_if_chain_outgrows_its_budget(models)
@@ -2888,14 +2936,10 @@ class LLMClient:
         - ``{"type": "usage", "input_tokens": N, "output_tokens": N}``
         - ``{"type": "message_stop"}``
         """
+        models = _resolve_models_for_dispatch(models, messages)
         input_est = await self._prepare_llm_call(messages, models, broken_models)
         last_error: Exception | None = None
-
-        async def _emit(event: dict[str, Any]) -> None:
-            if on_stream_event:
-                with contextlib.suppress(Exception):
-                    await on_stream_event(event)
-
+        _emit = _make_stream_emitter(on_stream_event)
         channel_stream = in_channel_stream_scope()
 
         for model in models:
