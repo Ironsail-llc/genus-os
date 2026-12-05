@@ -98,7 +98,7 @@ def _availability_cache_age_for_tests(seconds: float) -> None:
 
 
 _BATCHED_PROTOCOLS = frozenset({"cohere_v1", "llama_rerank"})
-_VALID_PROTOCOLS = frozenset({"cohere_v1", "llama_rerank", "ollama_logprob", "none"})
+_VALID_PROTOCOLS = frozenset({"cohere_v1", "llama_rerank", "litellm", "ollama_logprob", "none"})
 
 
 def _reranker_url() -> str:
@@ -216,6 +216,80 @@ def _calibrate_scores(raw_scores: list[float], protocol: str) -> list[float]:
     return raw_scores
 
 
+def _is_loopback_host(url: str) -> bool:
+    import ipaddress
+
+    host = (urlsplit(url).hostname or "").strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _litellm_rerank_allowed_by_profile() -> bool:
+    """False when ``ROBOTHOR_INFERENCE_PROFILE=local`` blocks non-local LiteLLM rerank."""
+    try:
+        from robothor.engine.endpoints import InferenceProfile, inference_profile
+
+        if inference_profile() is not InferenceProfile.LOCAL:
+            return True
+    except Exception:
+        return True
+    url = _reranker_url()
+    return bool(url and _is_loopback_host(url))
+
+
+def _score_batched_entries(
+    results: list[dict[str, Any]],
+    entries: list[Any],
+    *,
+    top_k: int,
+    protocol: str,
+) -> list[dict[str, Any]]:
+    indices: list[int] = []
+    raw_scores: list[float] = []
+    seen_indices: set[int] = set()
+    for entry in entries:
+        if isinstance(entry, dict):
+            idx = entry.get("index")
+            raw_val = entry.get("relevance_score")
+            if raw_val is None:
+                raw_val = entry.get("score")
+        else:
+            idx = getattr(entry, "index", None)
+            raw_val = getattr(entry, "relevance_score", None)
+            if raw_val is None:
+                raw_val = getattr(entry, "score", None)
+        if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < len(results)):
+            raise ValueError(f"batched reranker returned invalid index: {idx!r}")
+        if idx in seen_indices:
+            raise ValueError(f"batched reranker returned duplicate index: {idx}")
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            raise ValueError(f"batched reranker returned non-numeric score: {raw_val!r}")
+        seen_indices.add(idx)
+        indices.append(idx)
+        raw_scores.append(float(raw_val))
+
+    calibrated = _calibrate_scores(raw_scores, protocol=protocol)
+    score_by_index = dict(zip(indices, calibrated, strict=True))
+
+    # Build in original fused index order so Python's stable sort preserves
+    # fused order when scores tie.
+    scored: list[dict[str, Any]] = []
+    for idx, row in enumerate(results):
+        if idx not in score_by_index:
+            continue
+        score = score_by_index[idx]
+        r_copy = dict(row)
+        r_copy["rerank_score"] = float(score)
+        r_copy["rerank_relevant"] = "yes" if score >= RELEVANT_SCORE else "no"
+        scored.append(r_copy)
+
+    return sorted(scored, key=lambda x: x["rerank_score"], reverse=True)[:top_k]
+
+
 async def _rerank_batched(
     query: str,
     results: list[dict[str, Any]],
@@ -241,50 +315,50 @@ async def _rerank_batched(
     entries = body.get("results") if isinstance(body, dict) else None
     if not isinstance(entries, list) or not entries:
         raise ValueError("batched reranker returned no results")
+    return _score_batched_entries(results, entries, top_k=top_k, protocol=protocol)
 
-    indices: list[int] = []
-    raw_scores: list[float] = []
-    seen_indices: set[int] = set()
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise ValueError("batched reranker result entry is not an object")
-        idx = entry.get("index")
-        if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < len(results)):
-            raise ValueError(f"batched reranker returned invalid index: {idx!r}")
-        if idx in seen_indices:
-            raise ValueError(f"batched reranker returned duplicate index: {idx}")
-        raw_val = entry.get("relevance_score")
-        if raw_val is None:
-            raw_val = entry.get("score")
-        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
-            raise ValueError(f"batched reranker returned non-numeric score: {raw_val!r}")
-        seen_indices.add(idx)
-        indices.append(idx)
-        raw_scores.append(float(raw_val))
 
-    calibrated = _calibrate_scores(raw_scores, protocol=protocol)
-    score_by_index = dict(zip(indices, calibrated, strict=True))
+async def _rerank_litellm(
+    query: str,
+    results: list[dict[str, Any]],
+    top_k: int,
+) -> list[dict[str, Any]]:
+    """Score all head candidates in one call via ``litellm.arerank`` (Bedrock, Cohere, Jina, etc.)."""
+    import litellm
 
-    # Build in original fused index order so Python's stable sort preserves
-    # fused order when scores tie.
-    scored: list[dict[str, Any]] = []
-    for idx, row in enumerate(results):
-        if idx not in score_by_index:
-            continue
-        score = score_by_index[idx]
-        r_copy = dict(row)
-        r_copy["rerank_score"] = float(score)
-        r_copy["rerank_relevant"] = "yes" if score >= RELEVANT_SCORE else "no"
-        scored.append(r_copy)
-
-    return sorted(scored, key=lambda x: x["rerank_score"], reverse=True)[:top_k]
+    if not _litellm_rerank_allowed_by_profile():
+        raise RuntimeError(
+            "refusing non-local litellm reranker under ROBOTHOR_INFERENCE_PROFILE=local"
+        )
+    documents = [str(r.get("content", ""))[:3000] for r in results]
+    kwargs: dict[str, Any] = {
+        "model": _reranker_model(),
+        "query": query,
+        "documents": documents,
+        "top_n": len(documents),
+    }
+    url = _reranker_url()
+    if url:
+        kwargs["api_base"] = url
+    api_key = _reranker_api_key()
+    if api_key:
+        kwargs["api_key"] = api_key
+    resp = await litellm.arerank(**kwargs)
+    entries = getattr(resp, "results", None)
+    if entries is None and isinstance(resp, dict):
+        entries = resp.get("results")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("litellm reranker returned no results")
+    return _score_batched_entries(results, entries, top_k=top_k, protocol="cohere_v1")
 
 
 async def check_reranker_available() -> bool:
-    """Check if a reranker is available (dedicated URL, passthrough none, or Ollama cached)."""
+    """Check if a reranker is available (dedicated URL, litellm, passthrough none, or Ollama cached)."""
     protocol = _reranker_protocol()
     if protocol == "none":
         return False
+    if protocol == "litellm":
+        return bool(_reranker_model()) and _litellm_rerank_allowed_by_profile()
     if protocol in _BATCHED_PROTOCOLS:
         return bool(_reranker_url())
 
@@ -510,7 +584,9 @@ async def rerank(
         results = results[:max_candidates]
 
     t0 = time.time()
-    if protocol in _BATCHED_PROTOCOLS:
+    if protocol == "litellm":
+        final = await _rerank_litellm(query, results, top_k=top_k)
+    elif protocol in _BATCHED_PROTOCOLS:
         final = await _rerank_batched(query, results, top_k=top_k, protocol=protocol)
     else:
         # Queueing ten deep behind a two-slot server just moves the wait; size the

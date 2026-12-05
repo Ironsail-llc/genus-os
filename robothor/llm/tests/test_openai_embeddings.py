@@ -512,3 +512,104 @@ class TestOllamaDefaultUnchanged:
         result = await ollama.get_embedding_async("legacy ollama path")
         assert result == VEC_A
         assert seen_urls == ["http://ollama.example.com:11434/api/embed"]
+
+
+class TestLitellmUniversalEmbeddings:
+    """ROBOTHOR_EMBEDDING_PROTOCOL=litellm supports Bedrock, Vertex, Cohere, Voyage, etc."""
+
+    async def test_single_and_batch_dispatch_via_litellm_aembedding(self, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        _forbid_local_gate(monkeypatch)
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_PROTOCOL", "litellm")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_MODEL", "bedrock/amazon.titan-embed-text-v2:0")
+        monkeypatch.delenv("ROBOTHOR_EMBEDDING_URL", raising=False)
+        monkeypatch.delenv("ROBOTHOR_EMBEDDING_API_KEY", raising=False)
+        reset_settings()
+
+        calls: list[dict] = []
+
+        async def fake_aembedding(**kwargs):
+            calls.append(dict(kwargs))
+            inp = kwargs["input"]
+            if isinstance(inp, list):
+                return SimpleNamespace(
+                    data=[{"index": 1, "embedding": VEC_B}, {"index": 0, "embedding": VEC_A}]
+                )
+            return SimpleNamespace(data=[{"index": 0, "embedding": VEC_A}])
+
+        with patch("litellm.aembedding", side_effect=fake_aembedding):
+            single = await ollama.get_embedding_async("hello world", max_retries=1)
+            batch = await ollama.get_embeddings_batch_async(["first", "second"])
+
+        assert single == VEC_A
+        assert batch == [VEC_A, VEC_B]
+        assert len(calls) == 2
+        assert calls[0]["model"] == "bedrock/amazon.titan-embed-text-v2:0"
+        assert "api_base" not in calls[0]
+        assert "api_key" not in calls[0]
+        assert calls[1]["input"] == ["first", "second"]
+
+    async def test_litellm_embeddings_failover_enforces_vector_space_id(self, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        _forbid_local_gate(monkeypatch)
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_PROTOCOL", "litellm")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_MODEL", "cohere/embed-v4.0")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_URL", "https://primary.example.com")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_API_KEY", "primary-key")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID", "cohere-v4:1024")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_FALLBACK_URL", "https://fallback.example.com")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_FALLBACK_API_KEY", "fallback-key")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID", "wrong-space:1024")
+        reset_settings()
+
+        async def failing_aembedding(**kwargs):
+            if kwargs.get("api_base") == "https://primary.example.com":
+                raise httpx.ConnectError("primary down")
+            return SimpleNamespace(data=[{"index": 0, "embedding": VEC_B}])
+
+        with patch("litellm.aembedding", side_effect=failing_aembedding):
+            with pytest.raises(ollama.VectorSpaceMismatchError):
+                await ollama.get_embedding_async("mismatch", max_retries=1)
+
+        # Matching vector space allows failover with separate fallback key
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID", "cohere-v4:1024")
+        reset_settings()
+        seen: list[tuple[str | None, str | None]] = []
+
+        async def tracking_aembedding(**kwargs):
+            seen.append((kwargs.get("api_base"), kwargs.get("api_key")))
+            if kwargs.get("api_base") == "https://primary.example.com":
+                raise httpx.ConnectError("primary down")
+            return SimpleNamespace(data=[{"index": 0, "embedding": VEC_B}])
+
+        with patch("litellm.aembedding", side_effect=tracking_aembedding):
+            vec = await ollama.get_embedding_async("matching", max_retries=1)
+        assert vec == VEC_B
+        assert seen == [
+            ("https://primary.example.com", "primary-key"),
+            ("https://fallback.example.com", "fallback-key"),
+        ]
+
+    async def test_litellm_embeddings_blocked_in_local_airgap_profile(self, monkeypatch):
+        from unittest.mock import patch
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_PROTOCOL", "litellm")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_MODEL", "cohere/embed-v4.0")
+        monkeypatch.delenv("ROBOTHOR_EMBEDDING_URL", raising=False)
+        reset_settings()
+
+        called = {"n": 0}
+
+        async def forbid_aembedding(**kwargs):
+            called["n"] += 1
+            raise AssertionError("must not call cloud litellm.aembedding in local profile")
+
+        with patch("litellm.aembedding", side_effect=forbid_aembedding):
+            with pytest.raises(ollama.AirGapEmbeddingError):
+                await ollama.get_embedding_async("secret text", max_retries=1)
+        assert called["n"] == 0

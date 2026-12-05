@@ -124,6 +124,16 @@ class VectorSpaceMismatchError(httpx.HTTPError):
         super().__init__(msg)
 
 
+class AirGapEmbeddingError(httpx.HTTPError):
+    """Refused non-local embedding call under ``ROBOTHOR_INFERENCE_PROFILE=local``."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+        super().__init__(
+            f"refusing non-local embedding model {model!r} under ROBOTHOR_INFERENCE_PROFILE=local"
+        )
+
+
 def _vector_width_problem(vector: Any) -> int | None:
     """The width of an unusable vector, or ``None`` when it is usable."""
     if not isinstance(vector, list):
@@ -166,6 +176,177 @@ def _shared(timeout: float) -> _TimedClient:
 def _embedding_client(timeout: float) -> _TimedClient:
     """Ungated shared client for dedicated OpenAI-compatible embedding endpoints."""
     return _TimedClient(shared_async_client("embeddings", transport=_transport), timeout)
+
+
+_VALID_EMBEDDING_PROTOCOLS = frozenset({"auto", "ollama", "openai", "litellm"})
+
+
+def _embedding_protocol(primary_url: str) -> str:
+    """Resolve effective embedding wire protocol: ``ollama``, ``openai``, or ``litellm``."""
+    raw = "auto"
+    try:
+        from robothor.settings import get_settings
+
+        raw = str(get_settings().ollama.embedding_protocol or "auto").strip().lower()
+    except Exception:
+        raw = "auto"
+    if raw not in _VALID_EMBEDDING_PROTOCOLS:
+        logger.warning("Unknown ROBOTHOR_EMBEDDING_PROTOCOL=%r; falling back to auto", raw)
+        raw = "auto"
+    if raw == "auto":
+        return "openai" if primary_url else "ollama"
+    return raw
+
+
+def _is_loopback_host(url: str) -> bool:
+    import ipaddress
+
+    host = (urlsplit(url).hostname or "").strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _enforce_embedding_airgap(model_name: str, api_base: str) -> None:
+    """Refuse non-local LiteLLM embedding egress when ``ROBOTHOR_INFERENCE_PROFILE=local``."""
+    try:
+        from robothor.engine.endpoints import InferenceProfile, inference_profile
+
+        if inference_profile() is not InferenceProfile.LOCAL:
+            return
+    except Exception:
+        return
+    if model_name.startswith(("ollama/", "ollama_chat/")):
+        return
+    if api_base and _is_loopback_host(api_base):
+        return
+    raise AirGapEmbeddingError(model_name)
+
+
+def _is_retryable_litellm_embed_error(exc: Exception) -> bool:
+    if isinstance(exc, _RETRYABLE_TRANSPORT_ERRORS):
+        return True
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status == 429 or status >= 500
+    name = type(exc).__name__
+    return name in {
+        "RateLimitError",
+        "ServiceUnavailableError",
+        "Timeout",
+        "APITimeoutError",
+        "APIConnectionError",
+        "InternalServerError",
+    }
+
+
+def _extract_litellm_embeddings(resp: Any) -> list[list[float]]:
+    data = getattr(resp, "data", None)
+    if data is None and isinstance(resp, dict):
+        data = resp.get("data")
+    if not isinstance(data, list):
+        return []
+    return _parse_openai_embeddings({"data": data})
+
+
+async def _call_litellm_embeddings(
+    model_name: str,
+    inputs: str | list[str],
+    *,
+    api_base: str,
+    api_key: str,
+    timeout: float,
+    max_retries: int,
+) -> list[list[float]]:
+    """Invoke ``litellm.aembedding`` for any supported provider (Bedrock, Vertex, Cohere, etc.)."""
+    import litellm
+
+    _enforce_embedding_airgap(model_name, api_base)
+    kwargs: dict[str, Any] = {
+        "model": model_name,
+        "input": inputs,
+        "timeout": timeout,
+    }
+    if api_base:
+        kwargs["api_base"] = api_base
+    if api_key:
+        kwargs["api_key"] = api_key
+
+    last_error: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            resp = await litellm.aembedding(**kwargs)
+            return _extract_litellm_embeddings(resp)
+        except Exception as exc:
+            if not _is_retryable_litellm_embed_error(exc):
+                raise
+            last_error = exc
+            if attempt == max_retries - 1:
+                logger.warning(
+                    "LiteLLM embedding attempt %d/%d for %s failed (giving up): %s",
+                    attempt + 1,
+                    max_retries,
+                    model_name,
+                    exc,
+                )
+            else:
+                wait = _embed_backoff_seconds(attempt)
+                logger.warning(
+                    "LiteLLM embedding attempt %d/%d for %s failed: %s (retrying in %.1fs)",
+                    attempt + 1,
+                    max_retries,
+                    model_name,
+                    exc,
+                    wait,
+                )
+                await asyncio.sleep(wait)
+    raise last_error  # type: ignore[misc]
+
+
+async def _call_litellm_with_failover(
+    primary_url: str,
+    primary_space: str,
+    fallback_url: str,
+    fallback_space: str,
+    model_name: str,
+    inputs: str | list[str],
+    *,
+    timeout: float,
+    max_retries: int,
+) -> list[list[float]]:
+    """Call primary LiteLLM embedding provider, failing over only on retryable errors and matching vector space."""
+    try:
+        return await _call_litellm_embeddings(
+            model_name,
+            inputs,
+            api_base=primary_url,
+            api_key=_embedding_api_key(),
+            timeout=timeout,
+            max_retries=max_retries,
+        )
+    except AirGapEmbeddingError:
+        raise
+    except Exception as primary_err:
+        if not fallback_url or not _is_retryable_litellm_embed_error(primary_err):
+            raise
+        _assert_fallback_vector_space_compatible(primary_space, fallback_space, cause=primary_err)
+        logger.warning(
+            "Primary LiteLLM embedding %s failed (%s); failing over to %s",
+            model_name,
+            primary_err,
+            fallback_url,
+        )
+        return await _call_litellm_embeddings(
+            model_name,
+            inputs,
+            api_base=fallback_url,
+            api_key=_embedding_fallback_api_key(),
+            timeout=timeout,
+            max_retries=max_retries,
+        )
 
 
 def _embedding_settings() -> tuple[str, str, str, str]:
@@ -854,7 +1035,20 @@ async def get_embedding_async(
 async def _embed_single_call(text: str, model_name: str, max_retries: int) -> list[float]:
     """One embed request, retried across transport failures; the vector unchecked."""
     primary_url, primary_space, fallback_url, fallback_space = _embedding_settings()
-    if primary_url:
+    protocol = _embedding_protocol(primary_url)
+    if protocol == "litellm":
+        vectors = await _call_litellm_with_failover(
+            primary_url,
+            primary_space,
+            fallback_url,
+            fallback_space,
+            model_name,
+            text,
+            timeout=30.0,
+            max_retries=max_retries,
+        )
+        return vectors[0] if vectors else []
+    if protocol == "openai" and primary_url:
         vectors = await _post_openai_with_failover(
             primary_url,
             primary_space,
@@ -1012,7 +1206,36 @@ async def _embed_batch_call(texts: list[str], model_name: str) -> list[list[floa
     to one call per text (a wrong count, or a failure that outlasted retries).
     """
     primary_url, primary_space, fallback_url, fallback_space = _embedding_settings()
-    if primary_url:
+    protocol = _embedding_protocol(primary_url)
+    if protocol == "litellm":
+        try:
+            litellm_vectors = await _call_litellm_with_failover(
+                primary_url,
+                primary_space,
+                fallback_url,
+                fallback_space,
+                model_name,
+                texts,
+                timeout=180.0,
+                max_retries=EMBED_MAX_ATTEMPTS,
+            )
+        except (VectorSpaceMismatchError, AirGapEmbeddingError):
+            raise
+        except Exception as e:
+            if not _is_retryable_litellm_embed_error(e):
+                raise
+            logger.warning("LiteLLM batch embed failed (%s), falling back to sequential", e)
+            return None
+        if len(litellm_vectors) == len(texts):
+            return litellm_vectors
+        logger.warning(
+            "LiteLLM batch embed returned %d embeddings for %d texts, falling back",
+            len(litellm_vectors),
+            len(texts),
+        )
+        return None
+
+    if protocol == "openai" and primary_url:
         try:
             openai_vectors = await _post_openai_with_failover(
                 primary_url,

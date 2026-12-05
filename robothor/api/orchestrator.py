@@ -362,7 +362,8 @@ def _fleet_local_endpoints() -> list[Any]:
 
 
 async def _check_local_endpoints() -> str:
-    """Probe local OpenAI-compatible endpoints referenced by the fleet chain."""
+    """Probe local inference endpoints referenced by the fleet chain."""
+    from robothor.engine.endpoints import endpoint_probe_path
     from robothor.engine.key_pool import shared_pool
 
     eps = _fleet_local_endpoints()
@@ -370,16 +371,19 @@ async def _check_local_endpoints() -> str:
         return "ok"
     async with httpx.AsyncClient(timeout=5.0) as client:
         for spec in eps:
+            probe_url = endpoint_probe_path(spec)
+            if not probe_url:
+                continue
             headers: dict[str, str] = {}
             if spec.api_key_env:
                 pool = shared_pool(spec.api_key_env)
                 key = pool.current() if pool is not None else None
                 if key is not None:
                     headers["Authorization"] = f"Bearer {key}"
-            resp = await client.get(f"{spec.base_url.rstrip('/')}/models", headers=headers)
+            resp = await client.get(probe_url, headers=headers)
             if resp.status_code != 200:
                 raise RuntimeError(
-                    f"local endpoint {spec.id} ({spec.base_url}/models) returned {resp.status_code}"
+                    f"local endpoint {spec.id} ({probe_url}) returned {resp.status_code}"
                 )
     return "ok"
 

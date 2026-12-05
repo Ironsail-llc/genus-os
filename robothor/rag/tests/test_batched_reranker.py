@@ -447,3 +447,61 @@ class TestBatchedRerankFallback:
 
         assert await reranker.check_reranker_available() is False
         assert http_calls["n"] == 0
+
+
+class TestLitellmUniversalReranker:
+    """ROBOTHOR_RERANKER_PROTOCOL=litellm supports Bedrock, Cohere, Jina, Together, Voyage."""
+
+    async def test_litellm_arerank_scores_in_single_call(self, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        _forbid_local_gate(monkeypatch)
+        monkeypatch.setenv("ROBOTHOR_RERANKER_PROTOCOL", "litellm")
+        monkeypatch.setenv("ROBOTHOR_RERANKER_MODEL", "bedrock/cohere.rerank-v3-5:0")
+        monkeypatch.delenv("ROBOTHOR_RERANKER_URL", raising=False)
+        reset_settings()
+
+        calls: list[dict] = []
+
+        async def fake_arerank(**kwargs):
+            calls.append(dict(kwargs))
+            return SimpleNamespace(
+                results=[
+                    {"index": 2, "relevance_score": 0.94},
+                    {"index": 0, "relevance_score": 0.61},
+                    {"index": 1, "relevance_score": 0.12},
+                ]
+            )
+
+        with patch("litellm.arerank", side_effect=fake_arerank):
+            assert await reranker.check_reranker_available() is True
+            out = await reranker.rerank("q", _rows(3), top_k=2)
+
+        assert len(calls) == 1
+        assert calls[0]["model"] == "bedrock/cohere.rerank-v3-5:0"
+        assert [r["id"] for r in out] == [2, 0]
+        assert out[0]["rerank_score"] == pytest.approx(0.94)
+        assert out[0]["rerank_relevant"] == "yes"
+
+    async def test_litellm_reranker_refused_in_local_airgap_profile(self, monkeypatch):
+        from unittest.mock import patch
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+        monkeypatch.setenv("ROBOTHOR_RERANKER_PROTOCOL", "litellm")
+        monkeypatch.setenv("ROBOTHOR_RERANKER_MODEL", "cohere/rerank-v3.5")
+        monkeypatch.delenv("ROBOTHOR_RERANKER_URL", raising=False)
+        reset_settings()
+
+        called = {"n": 0}
+
+        async def forbid_arerank(**kwargs):
+            called["n"] += 1
+            raise AssertionError("must not call cloud litellm.arerank in local profile")
+
+        with patch("litellm.arerank", side_effect=forbid_arerank):
+            assert await reranker.check_reranker_available() is False
+            out = await reranker.rerank_with_fallback("q", _rows(3), top_k=2)
+
+        assert called["n"] == 0
+        assert [r["id"] for r in out] == [0, 1]

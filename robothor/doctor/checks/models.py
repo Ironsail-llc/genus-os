@@ -374,6 +374,20 @@ def _openai_model_ids(body: str) -> set[str]:
     }
 
 
+def _ollama_model_names(body: str) -> set[str]:
+    import json
+
+    try:
+        payload = json.loads(body or "{}")
+    except ValueError:
+        return set()
+    return {
+        str(entry.get("name") or "")
+        for entry in (payload.get("models") or [])
+        if isinstance(entry, dict) and entry.get("name")
+    }
+
+
 def _local_models() -> list[str]:
     """Every ``ollama_chat/`` model the fleet's own chain names."""
     try:
@@ -443,7 +457,13 @@ async def _local_fallback_ready(ctx: DoctorContext) -> Result:
     sends as ``num_ctx``, and the point compaction fires.
     """
     from robothor.engine.context_fit import fit_for
-    from robothor.engine.endpoints import InferenceProfile, inference_profile, resolve_endpoint
+    from robothor.engine.endpoints import (
+        EndpointProtocol,
+        InferenceProfile,
+        endpoint_probe_path,
+        inference_profile,
+        resolve_endpoint,
+    )
 
     if inference_profile() is InferenceProfile.CLOUD:
         return skip("cloud inference profile — local fallback is not required")
@@ -463,7 +483,10 @@ async def _local_fallback_ready(ctx: DoctorContext) -> Result:
             if resolved is None:
                 continue
             spec, upstream = resolved
-            url = f"{spec.base_url.rstrip('/')}/models"
+            url = endpoint_probe_path(spec)
+            if not url:
+                healthy.append(f"{model} ({spec.protocol})")
+                continue
             if url not in probed_endpoints:
                 headers = _endpoint_auth_headers(spec.api_key_env)
                 resp = await ctx.run_blocking(_fetch_endpoint, ctx, url, headers)
@@ -473,11 +496,22 @@ async def _local_fallback_ready(ctx: DoctorContext) -> Result:
                         f"{model}: endpoint {url} did not answer ({resp.error or f'HTTP {resp.status}'})"
                     )
                     continue
-                probed_endpoints[url] = _openai_model_ids(resp.body)
+                if spec.protocol is EndpointProtocol.OLLAMA:
+                    probed_endpoints[url] = set(_ollama_model_names(resp.body))
+                else:
+                    probed_endpoints[url] = _openai_model_ids(resp.body)
             served = probed_endpoints[url]
             if served is None:
                 continue
-            if served and upstream not in served:
+            if served and (
+                (
+                    spec.protocol is EndpointProtocol.OLLAMA
+                    and not any(
+                        upstream == have or have.startswith(f"{upstream}:") for have in served
+                    )
+                )
+                or (spec.protocol is not EndpointProtocol.OLLAMA and upstream not in served)
+            ):
                 problems.append(
                     f"{model} is not listed by {url} (served: {', '.join(sorted(served))})"
                 )

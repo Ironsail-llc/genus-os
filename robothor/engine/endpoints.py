@@ -1,7 +1,8 @@
-"""Declarative OpenAI-compatible inference endpoint registry and 3-topology spillover.
+"""Declarative multi-protocol inference endpoint registry and 3-topology spillover.
 
-Models on custom OpenAI-compatible servers (vLLM, SGLang, llama-server,
-self-hosted cloud GPUs, or token gateways) are addressed as::
+Models on local servers, self-hosted cloud GPUs, or custom gateways (OpenAI
+``/v1``, Anthropic ``/v1/messages``, native Ollama, Gemini, or any LiteLLM
+provider such as AWS Bedrock or Google Vertex) are addressed as::
 
     endpoint/<endpoint_id>/<model_name>
 
@@ -56,6 +57,16 @@ class InferenceProfile(StrEnum):
     LOCAL = "local"
 
 
+class EndpointProtocol(StrEnum):
+    """Wire protocol spoken by a declared inference endpoint."""
+
+    OPENAI = "openai"
+    ANTHROPIC = "anthropic"
+    OLLAMA = "ollama"
+    GEMINI = "gemini"
+    LITELLM = "litellm"
+
+
 class ReasoningDialect(StrEnum):
     """How a serving engine expects thinking/reasoning knobs on the wire."""
 
@@ -68,10 +79,11 @@ class ReasoningDialect(StrEnum):
 
 @dataclass(frozen=True)
 class EndpointSpec:
-    """Declarative specification for one OpenAI-compatible inference endpoint."""
+    """Declarative specification for one local, self-hosted, or commercial endpoint."""
 
     id: str
-    base_url: str
+    base_url: str = ""
+    protocol: EndpointProtocol = EndpointProtocol.OPENAI
     api_key_env: str = ""
     locality: Locality = Locality.LOCAL
     max_concurrent: int = 2
@@ -134,9 +146,25 @@ def _parse_non_negative_cost(raw: Any, ep_id: str, side: str) -> float:
 
 def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | None:
     ep_id = str(raw.get("id") or fallback_id).strip()
+    if not ep_id:
+        logger.warning("Skipping invalid inference endpoint spec (missing id)")
+        return None
+    try:
+        protocol = EndpointProtocol(
+            str(raw.get("protocol") or EndpointProtocol.OPENAI).strip().lower()
+        )
+    except ValueError:
+        logger.warning(
+            "Endpoint %s has invalid protocol %r; defaulting to openai", ep_id, raw.get("protocol")
+        )
+        protocol = EndpointProtocol.OPENAI
     base_url = str(raw.get("base_url") or "").strip().rstrip("/")
-    if not ep_id or not base_url:
-        logger.warning("Skipping invalid inference endpoint spec (missing id or base_url)")
+    if not base_url and protocol in (EndpointProtocol.OPENAI, EndpointProtocol.OLLAMA):
+        logger.warning(
+            "Skipping invalid inference endpoint spec %s (missing base_url for protocol=%s)",
+            ep_id,
+            protocol,
+        )
         return None
     try:
         locality = Locality(str(raw.get("locality") or Locality.LOCAL).strip().lower())
@@ -145,17 +173,25 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
             "Endpoint %s has invalid locality %r; defaulting to local", ep_id, raw.get("locality")
         )
         locality = Locality.LOCAL
+    default_dialect = (
+        ReasoningDialect.ANTHROPIC
+        if protocol is EndpointProtocol.ANTHROPIC
+        else ReasoningDialect.OLLAMA
+        if protocol is EndpointProtocol.OLLAMA
+        else ReasoningDialect.OPENAI
+    )
     try:
         dialect = ReasoningDialect(
-            str(raw.get("reasoning_dialect") or ReasoningDialect.OPENAI).strip().lower()
+            str(raw.get("reasoning_dialect") or default_dialect).strip().lower()
         )
     except ValueError:
         logger.warning(
-            "Endpoint %s has invalid reasoning_dialect %r; defaulting to openai",
+            "Endpoint %s has invalid reasoning_dialect %r; defaulting to %s",
             ep_id,
             raw.get("reasoning_dialect"),
+            default_dialect,
         )
-        dialect = ReasoningDialect.OPENAI
+        dialect = default_dialect
     models_raw = raw.get("models") or ()
     models = (
         tuple(str(m).strip() for m in models_raw if str(m).strip())
@@ -183,6 +219,7 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
     return EndpointSpec(
         id=ep_id,
         base_url=base_url,
+        protocol=protocol,
         api_key_env=str(raw.get("api_key_env") or "").strip(),
         locality=locality,
         max_concurrent=max_concurrent,
@@ -352,6 +389,18 @@ def spillover_enabled() -> bool:
     return any(ep.locality is Locality.SELF_HOSTED_CLOUD for ep in get_endpoints().values())
 
 
+def endpoint_probe_path(spec: EndpointSpec) -> str | None:
+    """Health/model-list probe URL for ``spec``, or ``None`` if protocol has none."""
+    if not spec.base_url:
+        return None
+    base = spec.base_url.rstrip("/")
+    if spec.protocol is EndpointProtocol.OPENAI:
+        return f"{base}/models"
+    if spec.protocol is EndpointProtocol.OLLAMA:
+        return f"{base}/api/tags"
+    return None
+
+
 def endpoint_to_model_limits(spec: EndpointSpec) -> ModelLimits:
     """Convert an :class:`EndpointSpec` into registry :class:`ModelLimits`."""
     from robothor.engine.model_registry import ModelLimits
@@ -368,7 +417,7 @@ def endpoint_to_model_limits(spec: EndpointSpec) -> ModelLimits:
         output_cost_per_token=spec.output_cost_per_token,
         supports_thinking=supports_thinking,
         ttft_hint_ms=spec.ttft_hint_ms,
-        supports_cache_control=False,
+        supports_cache_control=spec.protocol is EndpointProtocol.ANTHROPIC,
         accepts_images=spec.supports_images,
     )
 
@@ -451,8 +500,23 @@ def endpoint_thinking_kwargs(
             return {}
         from robothor.engine.llm_client import _thinking_kwargs
 
-        return _thinking_kwargs(model, max_tokens, reduced=reduced)
+        block = _thinking_kwargs(model, max_tokens, reduced=reduced)
+        if block.get("thinking") and spec.protocol is EndpointProtocol.ANTHROPIC:
+            block["temperature"] = 1.0
+        return block
     return {}
+
+
+def _wire_model_for_protocol(protocol: EndpointProtocol, upstream: str) -> str:
+    if protocol is EndpointProtocol.OPENAI:
+        return f"openai/{upstream}"
+    if protocol is EndpointProtocol.ANTHROPIC:
+        return f"anthropic/{upstream}"
+    if protocol is EndpointProtocol.OLLAMA:
+        return f"ollama_chat/{upstream}"
+    if protocol is EndpointProtocol.GEMINI:
+        return f"gemini/{upstream}"
+    return upstream
 
 
 def apply_endpoint_kwargs(
@@ -462,22 +526,41 @@ def apply_endpoint_kwargs(
     max_tokens: int | None = None,
     reduced: bool = False,
 ) -> dict[str, Any]:
-    """Translate ``endpoint/<id>/<model>`` kwargs in-place for strict OpenAI ``/v1`` dispatch."""
+    """Translate ``endpoint/<id>/<model>`` kwargs in-place for its declared wire protocol."""
     resolved = resolve_endpoint(model)
     if resolved is None:
         return kwargs
     spec, upstream = resolved
-    kwargs["model"] = f"openai/{upstream}"
-    kwargs["api_base"] = spec.base_url
-    # Strict OpenAI /v1 hygiene: never emit Ollama-specific kwargs.
-    kwargs.pop("num_ctx", None)
-    kwargs.pop("keep_alive", None)
+    wire_model = _wire_model_for_protocol(spec.protocol, upstream)
+    kwargs["model"] = wire_model
+    if spec.base_url:
+        kwargs["api_base"] = spec.base_url
+    else:
+        kwargs.pop("api_base", None)
+
+    is_ollama_wire = spec.protocol is EndpointProtocol.OLLAMA or (
+        spec.protocol is EndpointProtocol.LITELLM
+        and upstream.startswith(("ollama_chat/", "ollama/"))
+    )
+    if is_ollama_wire:
+        kwargs.setdefault("num_ctx", spec.max_input_tokens)
+    else:
+        # Non-Ollama protocols: never emit Ollama-specific residency kwargs.
+        kwargs.pop("num_ctx", None)
+        kwargs.pop("keep_alive", None)
 
     if not spec.api_key_env:
-        # Always pass a sentinel api_key for unauthenticated endpoints regardless
-        # of locality so litellm's openai/ provider NEVER falls back to
-        # os.environ["OPENAI_API_KEY"] and leaks it to an arbitrary base_url.
-        if not kwargs.get("api_key"):
+        # Pass a sentinel api_key when a custom base_url is configured on
+        # OpenAI/Anthropic/Gemini protocols so LiteLLM NEVER falls back to
+        # host OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY and leaks
+        # credentials to an unauthenticated gateway. Leave api_key unset for
+        # Ollama, LiteLLM (e.g. Bedrock IAM / Vertex ADC), and direct provider
+        # URLs without a custom base_url.
+        needs_sentinel = spec.protocol is EndpointProtocol.OPENAI or (
+            spec.protocol in (EndpointProtocol.ANTHROPIC, EndpointProtocol.GEMINI)
+            and bool(spec.base_url)
+        )
+        if needs_sentinel and not kwargs.get("api_key"):
             kwargs["api_key"] = "not-needed"
     elif not kwargs.get("api_key"):
         from robothor.engine.key_pool import shared_pool
@@ -520,7 +603,10 @@ def apply_endpoint_kwargs(
         if spec.supports_thinking and "thinking" not in kwargs and max_tokens:
             from robothor.engine.llm_client import _thinking_kwargs
 
-            kwargs.update(_thinking_kwargs(model, max_tokens, reduced=reduced))
+            block = _thinking_kwargs(model, max_tokens, reduced=reduced)
+            if block.get("thinking") and spec.protocol is EndpointProtocol.ANTHROPIC:
+                block["temperature"] = 1.0
+            kwargs.update(block)
     return kwargs
 
 
@@ -710,6 +796,13 @@ def vision_endpoint_config(fallback_model: str = "") -> tuple[str, str, str] | N
         if resolved is None:
             return None
         spec, upstream = resolved
+        if spec.protocol is not EndpointProtocol.OPENAI or not spec.base_url:
+            logger.debug(
+                "Vision endpoint %s uses protocol=%s (OpenAI /v1 required for vision client)",
+                spec.id,
+                spec.protocol,
+            )
+            return None
         if profile is InferenceProfile.LOCAL and spec.locality is not Locality.LOCAL:
             logger.warning(
                 "Refusing non-local vision endpoint %s in local inference profile", spec.id
@@ -725,7 +818,7 @@ def vision_endpoint_config(fallback_model: str = "") -> tuple[str, str, str] | N
     explicit_ollama = _has_explicit_ollama_vision_model()
     image_eps: list[EndpointSpec] = []
     for ep in get_endpoints().values():
-        if not ep.supports_images:
+        if not ep.supports_images or ep.protocol is not EndpointProtocol.OPENAI or not ep.base_url:
             continue
         if ep.locality is Locality.LOCAL:
             if not explicit_cloud and explicit_ollama:

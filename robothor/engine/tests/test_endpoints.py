@@ -775,3 +775,151 @@ class TestCommercialEndpointCostAccounting:
             "unpriced-commercial" in rec.message and "cost" in rec.message.lower()
             for rec in caplog.records
         )
+
+
+class TestUniversalEndpointProtocols:
+    """EndpointSpec.protocol supports openai, anthropic, ollama, gemini, and litellm."""
+
+    def test_parse_and_dispatch_all_five_protocols(self, monkeypatch):
+        from robothor.engine import key_pool
+        from robothor.engine.endpoints import (
+            EndpointProtocol,
+            endpoint_probe_path,
+            endpoint_to_model_limits,
+        )
+
+        endpoints_cfg = [
+            {
+                "id": "claude-gw",
+                "protocol": "anthropic",
+                "base_url": "https://anthropic-proxy.example.com",
+                "api_key_env": "CLAUDE_GW_KEY",
+                "locality": "self_hosted_cloud",
+                "supports_thinking": True,
+                "models": ["claude-sonnet-4-6"],
+            },
+            {
+                "id": "ollama-native",
+                "protocol": "ollama",
+                "base_url": "http://127.0.0.1:11434",
+                "locality": "local",
+                "supports_thinking": True,
+                "max_input_tokens": 131_072,
+                "models": ["qwen4:35b-a3b"],
+            },
+            {
+                "id": "gemini-direct",
+                "protocol": "gemini",
+                "api_key_env": "MY_GEMINI_KEY",
+                "locality": "commercial",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000004,
+                "models": ["gemini-2.5-pro"],
+            },
+            {
+                "id": "bedrock-cloud",
+                "protocol": "litellm",
+                "locality": "commercial",
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015,
+                "models": ["bedrock/anthropic.claude-sonnet-4-6-v1:0"],
+            },
+            {
+                "id": "anthropic-open-gw",
+                "protocol": "anthropic",
+                "base_url": "https://unauthed-anthropic.example.com",
+                "locality": "self_hosted_cloud",
+                "models": ["claude-sonnet-4-6"],
+            },
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        monkeypatch.setenv("CLAUDE_GW_KEY", "sk-ant-gw-secret")
+        monkeypatch.setenv("MY_GEMINI_KEY", "gem-secret")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "host-ant-must-not-leak")
+        key_pool.reset_shared_pools()
+
+        try:
+            eps = get_endpoints()
+            assert eps["claude-gw"].protocol is EndpointProtocol.ANTHROPIC
+            assert eps["ollama-native"].protocol is EndpointProtocol.OLLAMA
+            assert eps["gemini-direct"].protocol is EndpointProtocol.GEMINI
+            assert eps["bedrock-cloud"].protocol is EndpointProtocol.LITELLM
+
+            # Anthropic protocol enables prompt cache_control and uses anthropic/ prefix + temperature=1.0
+            assert endpoint_to_model_limits(eps["claude-gw"]).supports_cache_control is True
+            assert endpoint_to_model_limits(eps["ollama-native"]).supports_cache_control is False
+            ant_kwargs = apply_endpoint_kwargs(
+                "endpoint/claude-gw/claude-sonnet-4-6",
+                {"model": "endpoint/claude-gw/claude-sonnet-4-6", "num_ctx": 4096},
+                max_tokens=16_384,
+            )
+            assert ant_kwargs["model"] == "anthropic/claude-sonnet-4-6"
+            assert ant_kwargs["api_base"] == "https://anthropic-proxy.example.com"
+            assert ant_kwargs["api_key"] == "sk-ant-gw-secret"
+            assert "num_ctx" not in ant_kwargs
+            assert ant_kwargs["thinking"]["type"] == "enabled"
+            assert ant_kwargs["temperature"] == 1.0
+
+            # Custom anthropic base_url without api_key_env never leaks host ANTHROPIC_API_KEY
+            ant_open_kwargs = apply_endpoint_kwargs(
+                "endpoint/anthropic-open-gw/claude-sonnet-4-6",
+                {"model": "endpoint/anthropic-open-gw/claude-sonnet-4-6"},
+            )
+            assert ant_open_kwargs["api_key"] == "not-needed"
+
+            # Native Ollama protocol preserves num_ctx/keep_alive and routes to ollama_chat/
+            ol_kwargs = apply_endpoint_kwargs(
+                "endpoint/ollama-native/qwen4:35b-a3b",
+                {"model": "endpoint/ollama-native/qwen4:35b-a3b", "keep_alive": "15m"},
+            )
+            assert ol_kwargs["model"] == "ollama_chat/qwen4:35b-a3b"
+            assert ol_kwargs["api_base"] == "http://127.0.0.1:11434"
+            assert ol_kwargs["num_ctx"] == 131_072
+            assert ol_kwargs["keep_alive"] == "15m"
+            assert "api_key" not in ol_kwargs
+            assert ol_kwargs["reasoning_effort"] == "medium"
+
+            # Gemini direct (empty base_url allowed)
+            gem_kwargs = apply_endpoint_kwargs(
+                "endpoint/gemini-direct/gemini-2.5-pro",
+                {"model": "endpoint/gemini-direct/gemini-2.5-pro"},
+            )
+            assert gem_kwargs["model"] == "gemini/gemini-2.5-pro"
+            assert "api_base" not in gem_kwargs
+            assert gem_kwargs["api_key"] == "gem-secret"
+
+            # LiteLLM passthrough (Bedrock IAM: empty base_url & empty api_key_env allowed)
+            bed_kwargs = apply_endpoint_kwargs(
+                "endpoint/bedrock-cloud/bedrock/anthropic.claude-sonnet-4-6-v1:0",
+                {"model": "endpoint/bedrock-cloud/bedrock/anthropic.claude-sonnet-4-6-v1:0"},
+            )
+            assert bed_kwargs["model"] == "bedrock/anthropic.claude-sonnet-4-6-v1:0"
+            assert "api_base" not in bed_kwargs
+            assert "api_key" not in bed_kwargs
+
+            # Health/readiness probe paths match protocol
+            assert endpoint_probe_path(eps["ollama-native"]) == "http://127.0.0.1:11434/api/tags"
+            assert endpoint_probe_path(eps["claude-gw"]) is None
+            assert endpoint_probe_path(eps["bedrock-cloud"]) is None
+        finally:
+            key_pool.reset_shared_pools()
+
+    def test_vision_endpoint_config_skips_non_openai_protocols(self, monkeypatch):
+        from robothor.engine.endpoints import vision_endpoint_config
+
+        endpoints_cfg = [
+            {
+                "id": "claude-vision",
+                "protocol": "anthropic",
+                "base_url": "https://anthropic-proxy.example.com",
+                "locality": "local",
+                "supports_images": True,
+                "models": ["claude-sonnet-4-6"],
+            }
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
+        reset_endpoints_cache()
+
+        assert vision_endpoint_config("endpoint/claude-vision/claude-sonnet-4-6") is None
+        assert vision_endpoint_config("llama3.2-vision:11b") is None

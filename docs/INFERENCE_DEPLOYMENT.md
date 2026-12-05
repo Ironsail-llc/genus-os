@@ -1,15 +1,26 @@
 # Inference Deployment Topologies
 
-Genus OS uses a unified OpenAI-compatible (`/v1`) inference plane that supports
-commercial APIs, self-hosted cloud GPU clusters, and local inference engines
-(vLLM, SGLang, `llama-server`, and Ollama) through a single declarative endpoint
-registry.
+Genus OS uses a unified, protocol-agnostic inference plane that supports every
+major local and cloud backend — OpenAI `/v1` servers (vLLM, SGLang,
+`llama-server`, Ollama `/v1`, LM Studio, MLX, self-hosted GPU clusters),
+Anthropic Messages (`/v1/messages`), native Ollama (`/api/chat`), Google Gemini,
+and any LiteLLM provider (AWS Bedrock, Google Vertex AI, Azure OpenAI,
+OpenRouter, Cohere, Mistral, DeepSeek, etc.) — through a single declarative
+endpoint registry.
 
 ## Endpoint Registry (`ROBOTHOR_INFERENCE_ENDPOINTS`)
 
-Declare custom OpenAI-compatible endpoints via `ROBOTHOR_INFERENCE_ENDPOINTS`
-(either an inline JSON string or a path to a YAML/JSON file) and reference
-models in agent manifests using the `endpoint/<endpoint_id>/<model_name>` prefix.
+Declare custom inference endpoints via `ROBOTHOR_INFERENCE_ENDPOINTS` (either an
+inline JSON string or a path to a YAML/JSON file) and reference models in agent
+manifests using the `endpoint/<endpoint_id>/<model_name>` prefix.
+
+Each endpoint declares a `protocol` (default `openai`):
+
+- `openai`: OpenAI `/v1/chat/completions` (vLLM, SGLang, `llama-server`, Ollama `/v1`, self-hosted cloud GPU gateways, OpenAI-compatible commercial APIs)
+- `anthropic`: Anthropic Messages `/v1/messages` (direct or custom gateway; enables prompt `cache_control` and native thinking blocks)
+- `ollama`: native Ollama `/api/chat` and `/api/tags` (preserves `num_ctx` and `keep_alive`)
+- `gemini`: Google Gemini API (direct or custom gateway)
+- `litellm`: passes `<model_name>` verbatim to LiteLLM (`bedrock/...`, `vertex_ai/...`, `azure/...`, `openrouter/...`, etc. — `base_url` and `api_key_env` are optional for IAM/ADC auth)
 
 Example `endpoints.yaml`:
 
@@ -46,29 +57,55 @@ endpoints:
     ttft_hint_ms: 1200
 ```
 
-### Strict OpenAI `/v1` Wire Hygiene
+### Protocol-Aware Wire Hygiene
 
 When dispatching `endpoint/<id>/<model>`:
 
-- Requests translate to OpenAI-compatible `POST {base_url}/chat/completions`.
-- Ollama-only kwargs (`num_ctx`, `keep_alive`) are never emitted.
-- Anthropic `cache_control` blocks are omitted while byte-stable system prompt
-  prefixes are preserved (`Current time:` moves out of the system message) so
-  vLLM and SGLang automatic prefix caching hits across runs.
+- Requests translate to the declared wire protocol (`openai/<model>`,
+  `anthropic/<model>`, `ollama_chat/<model>`, `gemini/<model>`, or `<model>`
+  verbatim for `litellm`).
+- Ollama-only kwargs (`num_ctx`, `keep_alive`) are emitted only for `ollama`
+  endpoints and stripped for all other protocols.
+- Anthropic `cache_control` breakpoints are enabled for `protocol: anthropic`
+  and omitted for other protocols while preserving byte-stable system prompt
+  prefixes (`Current time:` moves out of the system message) so vLLM and SGLang
+  automatic prefix caching hits across runs.
 - `reasoning_dialect` selects the right wire parameter:
   - `qwen_template` -> `extra_body.chat_template_kwargs.enable_thinking`
   - `openai` -> `reasoning_effort` (when `supports_thinking: true`)
   - `ollama` -> `reasoning_effort` (for `ollama_chat/` thinking models)
+  - `anthropic` -> native `thinking` block (`budget_tokens`) with `temperature: 1.0`
   - `none` -> strips all thinking/reasoning parameters
 - Credentials resolve through `KeyPool` via `api_key_env` (supporting `_2`, `_3`
-  spare key rotation); unauthenticated endpoints always receive `"not-needed"`
-  (never falling back to `OPENAI_API_KEY`), and endpoints with an unset or
-  exhausted `api_key_env` are refused/skipped rather than leaking another
-  provider's key.
+  spare key rotation). When a custom `base_url` is configured without
+  `api_key_env` on `openai`/`anthropic`/`gemini`, a `"not-needed"` sentinel
+  prevents leaking host `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` /
+  `GEMINI_API_KEY` to arbitrary URLs; `ollama` and `litellm` omit `api_key` so
+  loopback Ollama, AWS Bedrock IAM, and Google Vertex ADC work cleanly.
+  Endpoints with an unset or exhausted `api_key_env` are refused/skipped rather
+  than leaking another provider's key.
 - For `locality: commercial` endpoints billed per token, declare
   `input_cost_per_token` and `output_cost_per_token` on the endpoint spec so
   runaway USD breakers, hourly cost caps, and per-agent `max_cost_usd`
   budgets account for spend accurately.
+
+### Auxiliary Planes (Embeddings, Reranking, Memory)
+
+All auxiliary planes are equally protocol-agnostic:
+
+- **Embeddings (`ROBOTHOR_EMBEDDING_PROTOCOL`)**: `auto` (default), `ollama`
+  (`/api/embed`), `openai` (batched `/v1/embeddings` for vLLM, Infinity, TEI,
+  `llama-server`, Ollama `/v1`, or cloud gateways), or `litellm` (AWS Bedrock
+  Titan, Google Vertex/Gemini, Cohere, Voyage, Mistral, Azure, etc.). Failover
+  strictly enforces matching non-empty `ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID` and
+  `ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID`.
+- **Reranking (`ROBOTHOR_RERANKER_PROTOCOL`)**: `cohere_v1` (batched
+  `/v1/rerank` for Cohere, Jina, vLLM, Infinity, TEI), `llama_rerank` (raw
+  logits with deterministic logistic sigmoid), `litellm` (Bedrock Rerank,
+  Cohere, Jina, Together, Voyage), `ollama_logprob`, or `none` (zero HTTP).
+- **Memory Generation (`ROBOTHOR_MEMORY_GENERATION_PROVIDER`)**: `ollama`,
+  `openrouter`, `litellm` (Anthropic, Gemini, Bedrock, Azure, etc.), or
+  `openai_compat` (any local or self-hosted `/v1/chat/completions` server).
 
 ## The Three Topologies (`ROBOTHOR_INFERENCE_PROFILE`)
 

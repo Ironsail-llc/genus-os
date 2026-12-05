@@ -224,7 +224,12 @@ async def reachable_local_model(models: list[str]) -> str | None:
     server that is down is the other half — neither is worth one more 300s
     generation timeout to discover.
     """
-    from robothor.engine.endpoints import InferenceProfile, inference_profile, resolve_endpoint
+    from robothor.engine.endpoints import (
+        EndpointProtocol,
+        InferenceProfile,
+        inference_profile,
+        resolve_endpoint,
+    )
 
     if inference_profile() is InferenceProfile.CLOUD:
         return None
@@ -233,17 +238,27 @@ async def reachable_local_model(models: list[str]) -> str | None:
         return None
 
     ollama_available: set[str] | None = None
-    endpoint_cache: dict[str, set[str]] = {}
+    endpoint_cache: dict[tuple[str, str], set[str]] = {}
 
     for model in candidates:
         resolved = resolve_endpoint(model)
         if resolved is not None:
             spec, upstream = resolved
-            if spec.base_url not in endpoint_cache:
-                endpoint_cache[spec.base_url] = await list_openai_endpoint_models(
-                    spec.base_url, api_key_env=spec.api_key_env
-                )
-            if upstream in endpoint_cache[spec.base_url]:
+            cache_key = (str(spec.protocol), spec.base_url)
+            if cache_key not in endpoint_cache:
+                if spec.protocol is EndpointProtocol.OLLAMA and spec.base_url:
+                    endpoint_cache[cache_key] = await list_local_models(spec.base_url)
+                elif spec.protocol is EndpointProtocol.OPENAI and spec.base_url:
+                    endpoint_cache[cache_key] = await list_openai_endpoint_models(
+                        spec.base_url, api_key_env=spec.api_key_env
+                    )
+                else:
+                    endpoint_cache[cache_key] = set()
+            served = endpoint_cache[cache_key]
+            if spec.protocol is EndpointProtocol.OLLAMA:
+                if any(upstream == have or have.startswith(f"{upstream}:") for have in served):
+                    return model
+            elif upstream in served:
                 return model
             continue
 

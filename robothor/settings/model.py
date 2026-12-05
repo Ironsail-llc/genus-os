@@ -548,6 +548,16 @@ class OllamaSettings(SettingsGroup):
         "ROBOTHOR_EMBEDDING_MODEL",
         "Model used to embed memory and CRM text for vector search.",
     )
+    embedding_protocol: str = declare(
+        "auto",
+        "ROBOTHOR_EMBEDDING_PROTOCOL",
+        "Embedding wire protocol: 'auto' (openai when ROBOTHOR_EMBEDDING_URL is set, "
+        "else ollama), 'ollama' (native /api/embed), 'openai' (OpenAI-compatible "
+        "/v1/embeddings for vLLM, Infinity, TEI, llama-server, or cloud gateways), or "
+        "'litellm' (any LiteLLM embedding provider: Bedrock Titan, Vertex/Gemini, "
+        "Cohere, Voyage, Mistral, Azure, etc.).",
+        since="unreleased",
+    )
     embedding_url: str = declare(
         "",
         "ROBOTHOR_EMBEDDING_URL",
@@ -633,8 +643,9 @@ class OllamaSettings(SettingsGroup):
         "",
         "ROBOTHOR_RERANKER_PROTOCOL",
         "Reranker wire protocol: empty (auto: cohere_v1 when ROBOTHOR_RERANKER_URL "
-        "is set, else ollama_logprob), cohere_v1 (probabilities in [0, 1]), "
-        "llama_rerank (raw logits deterministically sigmoid-calibrated), "
+        "is set, else ollama_logprob), cohere_v1 (batched /v1/rerank with probabilities "
+        "in [0, 1]), llama_rerank (raw logits deterministically sigmoid-calibrated), "
+        "litellm (any LiteLLM reranker: Bedrock Rerank, Cohere, Jina, Together, Voyage), "
         "ollama_logprob, or none (explicit passthrough with zero HTTP calls).",
         since="unreleased",
     )
@@ -760,9 +771,9 @@ class ProviderSettings(SettingsGroup):
     inference_endpoints: str = declare(
         "",
         "ROBOTHOR_INFERENCE_ENDPOINTS",
-        "Declarative OpenAI-compatible inference endpoint registry as a JSON "
-        "string or path to a YAML/JSON file. Models are addressed as "
-        "endpoint/<endpoint_id>/<model_name>.",
+        "Declarative multi-protocol inference endpoint registry (openai, anthropic, "
+        "ollama, gemini, or litellm) as a JSON string or path to a YAML/JSON file. "
+        "Models are addressed as endpoint/<endpoint_id>/<model_name>.",
         restart_required=False,
         restart_units=(),
         since="unreleased",
