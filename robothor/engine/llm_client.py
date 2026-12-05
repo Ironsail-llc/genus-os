@@ -363,7 +363,7 @@ def _skip_model_reason(
         # An endpoint declaring api_key_env must never fall through without a
         # key — litellm's openai/ provider would silently send OPENAI_API_KEY
         # to the endpoint's arbitrary base_url.
-        return f"required endpoint credential {model_var} is not configured", None
+        return "required endpoint credential is not configured", None
     return None, pool
 
 
@@ -1042,10 +1042,8 @@ def _streaming_skip_reason(model: str, pool: KeyPool | None) -> str | None:
         return "circuit breaker open"
     if pool is not None and pool.exhausted():
         return "every configured credential for it is retired"
-    if pool is None and is_endpoint_model(model):
-        model_var = env_var_for_model(model)
-        if model_var is not None:
-            return f"required endpoint credential {model_var} is not configured"
+    if pool is None and is_endpoint_model(model) and env_var_for_model(model) is not None:
+        return "required endpoint credential is not configured"
     return None
 
 
