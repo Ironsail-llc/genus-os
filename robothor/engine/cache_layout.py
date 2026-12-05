@@ -165,6 +165,10 @@ def has_explicit_breakpoints(model: str) -> bool:
     Only a route that already gets the system breakpoint (the catalog's
     ``supports_cache_control``) gets these; the caller checks both.
     """
+    if model.startswith("endpoint/"):
+        from robothor.engine.endpoints import resolve_wire_model
+
+        model = resolve_wire_model(model)
     return model.startswith(("anthropic/", "bedrock/anthropic.", "vertex_ai/claude"))
 
 

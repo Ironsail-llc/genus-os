@@ -35,6 +35,12 @@ KNOWN_DRIFT: dict[str, str] = {
         "if ROBOTHOR_COMPACTION_TRIGGER_TOKENS is ever raised or disabled this "
         "is the first entry that would overflow."
     ),
+    "ollama_chat/qwen4:35b-a3b": (
+        "registry 262,144 vs catalog 1,048,576 — DELIBERATE. Qwen4 35B-A3B's "
+        "native context window is 262,144 tokens; sizing num_ctx to 262,144 "
+        "prevents Ollama from over-allocating a 1M KV cache on local GPUs while "
+        "keeping proactive compaction well inside the window."
+    ),
     "ollama_chat/qwen3.8:27b": (
         "registry 65,536 vs catalog 262,144 — DELIBERATE, and the only entry "
         "here where the registry number is load-bearing rather than advisory. "

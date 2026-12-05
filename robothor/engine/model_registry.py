@@ -202,6 +202,18 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
         supports_thinking=False,
         ttft_hint_ms=9000,  # dense 27B on GB10 — slow, by design for disaster tier
     ),
+    # Local Qwen4 35B-A3B MoE on Ollama — 262K native context, multimodal,
+    # native thinking via reasoning_effort.
+    "ollama_chat/qwen4:35b-a3b": ModelLimits(
+        max_input_tokens=262_144,
+        max_output_tokens=32_768,
+        default_output_tokens=8_192,
+        input_cost_per_token=0.0,
+        output_cost_per_token=0.0,
+        supports_thinking=True,
+        ttft_hint_ms=2000,
+        accepts_images=True,
+    ),
     # Local Qwen3 8B — was pf-watchdog's configured primary; that agent was
     # retired 2026-08-27 and no live manifest requests this model. Pulled 2026-08-24;
     # before that the manifest named a model no local server carried.
@@ -670,6 +682,10 @@ def canonical_model_id(model_id: str) -> str:
         The lowercased id with routing prefix and dated slug removed.
     """
     canonical = (model_id or "").strip().lower()
+    if canonical.startswith("endpoint/"):
+        parts = canonical.split("/", 2)
+        if len(parts) == 3 and parts[2]:
+            canonical = parts[2]
     for prefix in _ROUTE_PREFIXES:
         if canonical.startswith(prefix):
             canonical = canonical[len(prefix) :]
@@ -756,18 +772,56 @@ def _plugin_model_limits() -> dict[str, ModelLimits]:
     return _plugin_models
 
 
+def _endpoint_model_limits() -> dict[str, ModelLimits]:
+    """Model coverage contributed by configured ``ROBOTHOR_INFERENCE_ENDPOINTS``."""
+    try:
+        from robothor.engine.endpoints import endpoint_model_limits
+
+        return endpoint_model_limits()
+    except Exception:  # noqa: BLE001 - endpoints are optional
+        return {}
+
+
+def _resolve_dynamic_endpoint_limits(model_id: str) -> ModelLimits | None:
+    """Resolve limits for any ``endpoint/<known_id>/<model>`` id."""
+    if not model_id.startswith("endpoint/"):
+        return None
+    try:
+        from robothor.engine.endpoints import endpoint_to_model_limits, resolve_endpoint
+
+        resolved = resolve_endpoint(model_id)
+        if resolved is not None:
+            return endpoint_to_model_limits(resolved[0])
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def list_registered_models() -> dict[str, ModelLimits]:
+    """All registered models: curated registry + plugins + configured endpoints."""
+    combined: dict[str, ModelLimits] = dict(_MODEL_REGISTRY)
+    for model_id, limits in _plugin_model_limits().items():
+        combined.setdefault(model_id, limits)
+    for model_id, limits in _endpoint_model_limits().items():
+        combined.setdefault(model_id, limits)
+    return combined
+
+
 def get_model_limits(model_id: str) -> ModelLimits:
     """Look up model limits.
 
     Order: curated ``_MODEL_REGISTRY`` (authoritative — carries Genus-specific
-    facts like codex $0 / cache pins) → litellm's bundled catalog when
-    catalog-backed mode (Rip 17 / G6) is on → conservative fallback. The curated
-    registry always wins so our hand-tuned pricing and thinking flags stand.
+    facts like codex $0 / cache pins) → configured endpoints → plugins →
+    litellm's bundled catalog → conservative fallback.
     """
     for candidate in _registry_candidates(model_id):
         limits = _MODEL_REGISTRY.get(candidate)
         if limits:
             return limits
+
+    ep_limits = _resolve_dynamic_endpoint_limits(model_id)
+    if ep_limits is not None:
+        return ep_limits
 
     # Plugin-contributed coverage. Deliberately AFTER the curated registry —
     # a plugin extends what we know about, it never overrides a pin — and
@@ -830,7 +884,9 @@ def list_models(*, include_deprecated: bool = False) -> list[ModelListing]:
         by model id, so the order is stable across runs.
     """
     rows: list[ModelListing] = []
+    seen: set[str] = set()
     for model_id, limits in _MODEL_REGISTRY.items():
+        seen.add(model_id)
         if limits.status == "deprecated" and not include_deprecated:
             continue
         rows.append(
@@ -839,6 +895,18 @@ def list_models(*, include_deprecated: bool = False) -> list[ModelListing]:
                 status=limits.status,
                 limits=limits,
                 label=model_id if limits.status == "current" else f"{model_id} ({limits.status})",
+            )
+        )
+    for model_id, limits in _endpoint_model_limits().items():
+        if model_id in seen:
+            continue
+        seen.add(model_id)
+        rows.append(
+            ModelListing(
+                model_id=model_id,
+                status="current",
+                limits=limits,
+                label=model_id,
             )
         )
     rows.sort(key=lambda r: (_STATUS_RANK.get(r.status, 2), r.model_id))
@@ -946,6 +1014,9 @@ def _declared_limits(model_id: str) -> ModelLimits | None:
         limits = _MODEL_REGISTRY.get(candidate)
         if limits:
             return limits
+    ep_limits = _resolve_dynamic_endpoint_limits(model_id)
+    if ep_limits is not None:
+        return ep_limits
     plugin_models = _plugin_model_limits()
     for candidate in _registry_candidates(model_id):
         limits = plugin_models.get(candidate)
@@ -995,6 +1066,19 @@ def supports_cache_control(model_id: str) -> bool:
     limits = _MODEL_REGISTRY.get(model_id)
     if limits is not None and limits.supports_cache_control is not None:
         return limits.supports_cache_control
+
+    if model_id.startswith("endpoint/"):
+        from robothor.engine.endpoints import EndpointProtocol, resolve_endpoint
+
+        resolved = resolve_endpoint(model_id)
+        if resolved is None:
+            return False
+        spec, upstream = resolved
+        if spec.protocol is EndpointProtocol.ANTHROPIC:
+            return True
+        if spec.protocol is EndpointProtocol.LITELLM:
+            return supports_cache_control(upstream)
+        return False
 
     if model_id.startswith("openrouter/"):
         return False

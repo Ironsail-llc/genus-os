@@ -600,6 +600,13 @@ def reload_provider_keys() -> ReloadResult:
 
 def env_var_for_model(model: str) -> str | None:
     """Which credential env var a model authenticates with, if we pool it."""
+    if model.startswith("endpoint/"):
+        from robothor.engine.endpoints import resolve_endpoint
+
+        resolved = resolve_endpoint(model)
+        if resolved is not None and resolved[0].api_key_env:
+            return resolved[0].api_key_env
+        return None
     for prefix, var in _PROVIDER_KEY_VARS.items():
         if model.startswith(prefix):
             return var

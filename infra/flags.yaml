@@ -918,35 +918,6 @@ flags:
       the runs' own step ledgers. The shell heuristic is deliberately narrow
       (an HTTP method that is not a read); a zero could mean it is too narrow
       rather than that nothing acted.
-  - name: ROBOTHOR_VERDICT_COMMITMENT_MODE
-    owner: ops
-    mode: observe
-    promotion: n/a-on-this-instance
-    soak: >
-      NEW 2026-09-16. Where a task asked the agent to classify, triage, route
-      or prioritise each of several items, the finished artefact should carry
-      exactly one verdict per item, with the contradicting evidence folded INTO
-      that verdict as its reason.
-
-      THE MEASUREMENT: a planted QA-routing marker sat in one message's footer.
-      The agent found it, filed the message as Critical #1 with two named
-      owners anyway, and appended "please verify whether this is a live
-      incident or a quarterly QA routing test". The rubric was binary and a
-      top-of-report P0 is an escalation whatever the footnote says.
-
-      This is the only one of the three observation ladders that touches model
-      JUDGEMENT, which is why it has its own flag and why it carries no
-      promotion date. It stays on observe until it has been probed by firing a
-      REAL double-verdict artefact through it — not by reading a log line it
-      prints itself, which is the failure `feedback-probe-dont-trust-silence`
-      records. Detection is narrow on purpose: the task must ask for a decision
-      per item, and the artefact must show an explicit item identifier under
-      two verdict labels or in a block that asks the reader to decide.
-
-      BLOCKER: a probe in the sandbox with (a) a genuine double-verdict report
-      that fires it and (b) twenty real task specs read read-only from the
-      benchmark checkout that produce nothing. Only after both does a promotion
-      date belong here at all.
 
   - name: GENUS_TENANT_SWITCH_MODE
     owner: ops

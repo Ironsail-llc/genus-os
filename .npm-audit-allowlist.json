@@ -190,5 +190,11 @@
     "package": "tar",
     "reason": "decompression within the ratio limit is buffered in memory without backpressure, and zero-size entries queue without bound; the only affected copy is bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy, the fix is tar 8.0.0 and no published npm bundles it (11.21.3 and 12.2.3 both declare ^7.5.22); npm's only offered fix is a semver-major downgrade of semantic-release — remove when a published npm ships a patched bundle",
     "added": "2026-12-02"
+  },
+  {
+    "id": "GHSA-9239-v992-p74f",
+    "package": "tar",
+    "reason": "Bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy and no published npm bundles a patched tar yet — remove when a published npm ships a patched bundle",
+    "added": "2026-12-05"
   }
 ]

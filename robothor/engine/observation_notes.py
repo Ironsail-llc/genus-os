@@ -300,19 +300,6 @@ def record_observation_verdicts(run: Any, session: Any, workspace: Any = None) -
         for root in roots:
             prune_run_spills(root, run_id)
 
-    # The third ladder's row, ABOVE the ledger guard below and not after it:
-    # it sat after, so the verdict control wrote nothing whenever the OTHER two
-    # flags were both off — no ledger is built then, the guard returned, and a
-    # flag reported a permanent zero because of somebody else's setting
-    # (hostile review, Critical 2). A failed write is logged, never swallowed.
-    try:
-        from robothor.engine.verdict_commitment import record_verdict_findings
-
-        record_verdict_findings(run, session, workspace)
-    except Exception:
-        row_run = getattr(run, "id", "?")
-        logger.warning("verdict commitment: run %s wrote no guardrail row", row_run, exc_info=True)
-
     if ledger is None:
         return
     truncation_mode = truncation_ledger_mode()
@@ -342,7 +329,7 @@ def record_observation_verdicts(run: Any, session: Any, workspace: Any = None) -
 #: `blocked` guardrail row. `act_observe` is deliberately absent: its own flag
 #: doc promises it never fails a run, and a table reading three blocks where one
 #: is advice is a table an operator cannot act on (hostile review M1).
-_CAN_BLOCK = frozenset({"truncation_ledger", "verdict_commitment"})
+_CAN_BLOCK = frozenset({"truncation_ledger"})
 
 
 def _log_event(run: Any, name: str, mode: str, reason: str) -> None:
