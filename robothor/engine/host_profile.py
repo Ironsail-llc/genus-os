@@ -175,6 +175,15 @@ def _positive_int(raw: str | None) -> int | None:
     return value
 
 
+def _is_cloud_profile() -> bool:
+    try:
+        from robothor.engine.endpoints import InferenceProfile, inference_profile
+
+        return inference_profile() is InferenceProfile.CLOUD
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def detect_inference_slots() -> tuple[int, str]:
     """How many local model requests may be in flight at once.
 
@@ -185,6 +194,9 @@ def detect_inference_slots() -> tuple[int, str]:
     configured = _positive_int(os.environ.get("ROBOTHOR_LOCAL_MAX_CONCURRENT"))
     if configured is not None:
         return configured, CONFIGURED
+
+    if _is_cloud_profile():
+        return DEFAULT_INFERENCE_SLOTS, DEFAULT
 
     from_env = _positive_int(os.environ.get("OLLAMA_NUM_PARALLEL"))
     if from_env is not None:
@@ -204,10 +216,18 @@ def detect_inference_slots() -> tuple[int, str]:
 
 def detect_host_profile() -> HostProfile:
     """Probe the machine. Never raises: a bare host still yields a valid profile."""
-    accelerator, accel_source = detect_accelerator()
-    slots, slots_source = detect_inference_slots()
     total = _total_memory_gb()
     available = _available_memory_gb()
+    if _is_cloud_profile():
+        return HostProfile(
+            accelerator=Reading(None, DEFAULT),
+            total_memory_gb=Reading(total, PROBED if total is not None else DEFAULT),
+            available_memory_gb=Reading(available, PROBED if available is not None else DEFAULT),
+            inference_slots=Reading(None, DEFAULT),
+            thermal_sensors=Reading(False, DEFAULT),
+        )
+    accelerator, accel_source = detect_accelerator()
+    slots, slots_source = detect_inference_slots()
     return HostProfile(
         accelerator=Reading(accelerator, accel_source),
         total_memory_gb=Reading(total, PROBED if total is not None else DEFAULT),

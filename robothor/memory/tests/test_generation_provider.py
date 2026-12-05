@@ -662,14 +662,19 @@ async def test_pacing_zero_disables(monkeypatch):
 
 
 def test_min_interval_env_override_and_defaults(monkeypatch):
+    from robothor.settings import reset_settings
+
     monkeypatch.delenv(generation.MIN_INTERVAL_ENV, raising=False)
+    reset_settings()
     assert generation._min_interval_s() == generation.DEFAULT_MIN_INTERVAL_S
 
     monkeypatch.setenv(generation.MIN_INTERVAL_ENV, "2.5")
+    reset_settings()
     assert generation._min_interval_s() == 2.5
 
     for garbage in ("soon", "nan", "inf", "-1"):
         monkeypatch.setenv(generation.MIN_INTERVAL_ENV, garbage)
+        reset_settings()
         assert generation._min_interval_s() == generation.DEFAULT_MIN_INTERVAL_S
 
 

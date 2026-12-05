@@ -113,6 +113,7 @@ exclude_docs: |
   !/integrations/n8n.md
   !/runbooks/BENCHMARK_SANDBOX.md
   !/runbooks/LOCAL_FALLBACK.md
+  !/INFERENCE_DEPLOYMENT.md
   !/runbooks/INTERACTIVE_REQUEST_PERFORMANCE.md
   !/architecture.md
   !/memory-system.md
@@ -174,6 +175,7 @@ nav:
       - Snapshot and restore: runbooks/SNAPSHOT_RESTORE.md
       - Benchmark sandbox: runbooks/BENCHMARK_SANDBOX.md
       - Local fallback: runbooks/LOCAL_FALLBACK.md
+      - Inference deployment: INFERENCE_DEPLOYMENT.md
       - Interactive request performance: runbooks/INTERACTIVE_REQUEST_PERFORMANCE.md
   - Compliance:
       - Security controls: compliance/SECURITY_CONTROLS.md

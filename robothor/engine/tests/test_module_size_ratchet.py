@@ -171,19 +171,19 @@ CAPS = {
     "robothor/engine/deliverable_check.py": 549,
     "robothor/engine/deliverable_items.py": 256,
     "robothor/engine/deliverable_verdict.py": 249,
-    # 325 -> 368: the third and fourth questions asked of a run that wants to
-    # stop — did it finish reading what it was shown, and where the task asked
-    # for a decision per item, did its artefact contain one — plus the fifth,
-    # the act->observe nudge, which has no other delivery path on a run short
-    # enough to cross no check-in. Every body is in its own module
-    # (observation_notes.py, verdict_commitment.py); what this file gains is the
-    # chaining and its `contextlib.suppress`, which is the job this file exists
-    # for. A guard that raises here takes the runner's main loop with it.
+    # 325 -> 368: the observation holds asked of a run that wants to stop —
+    # did it finish reading what it was shown, and the act->observe nudge,
+    # which has no other delivery path on a run short enough to cross no
+    # check-in. Every body is in its own module (observation_notes.py); what
+    # this file gains is the chaining and its `contextlib.suppress`, which is
+    # the job this file exists for. A guard that raises here takes the runner's
+    # main loop with it.
     # 368 -> 369: the observation notes are appended as their own messages
     # rather than folded into the pacing note (measured 2026-09-17: folded, the
     # act->observe sentence was read as part of "decide NOW what to deliver").
     # 369 -> 365: the runaway hard cap records and never stops, so its stop branch went.
-    "robothor/engine/loop_guards.py": 365,
+    # 365 -> 354: verdict-commitment hold removed.
+    "robothor/engine/loop_guards.py": 354,
     # The three modules the budget work landed in, bounded from the day they
     # land — the rule this file states for anything that would otherwise
     # absorb the next concern one branch at a time. `_run_loop` paid for the
@@ -466,14 +466,11 @@ CAPS = {
     # sandbox cluster above is four modules: what the model SEES of a command's
     # output and where the rest goes (`exec_spill`); how a call is CLASSIFIED as
     # a read or a change (`act_observe`, a table of names and two regexes, no
-    # runtime behind it); what one RUN has not finished reading
-    # (`observation_ledger`); and whether a classification artefact actually
-    # classified (`verdict_commitment`, the only one touching judgement, which
-    # is why it is reachable and testable without a session). One
-    # `observations.py` holding all four would be untestable in the place it
-    # matters most — and `exec_spill` in particular has to be importable by the
-    # repeat guard and the no-progress detector, neither of which may drag a
-    # ladder or a session in with it.
+    # runtime behind it); and what one RUN has not finished reading
+    # (`observation_ledger`). One `observations.py` holding all of them would be
+    # untestable in the place it matters most — and `exec_spill` in particular
+    # has to be importable by the repeat guard and the no-progress detector,
+    # neither of which may drag a ladder or a session in with it.
     # 275 -> 427 across one review round, in three steps that are one subject:
     # what this module PROMISES about the file it writes.
     #   * the read-back check resolves a real path instead of matching a
@@ -581,139 +578,7 @@ CAPS = {
     # 339 -> 362: `observation_note_parts` (each note its own message — folded
     # into the deadline blob, the measured run read two instructions as one)
     # and the stop-time hold firing on its own latch rather than the note's.
-    "robothor/engine/observation_notes.py": 362,
-    # 265 -> 322: the guardrail row this control writes at finalization on
-    # `observe` as well as `enforce`. Without it `flags/evidence.py` would
-    # report the one ladder whose promotion depends on watching the evidence as
-    # permanently inert, which is the failure this repo has recorded twice.
-    # 322 -> 370: three false positives the hostile review found, and the
-    # reasoning for each. The bare word `test` in a label read as a verdict,
-    # `per \w+` opened the gate on "as per the runbook", and a hand-back about
-    # the WORK read as a refusal to decide. This is the one control here that
-    # touches judgement; a false positive teaches an agent to stop stating its
-    # doubts, which is worse than the defect, so the vocabulary is phrases and
-    # the reasoning for each narrowing is written down rather than rediscovered.
-    # 370 -> 329 -> 376. Two new document shapes landed (a verdict withdrawn by
-    # a condition, and an item's own provenance marker contradicting its
-    # verdict) and the file first got SMALLER: 445 lines of detection left for
-    # verdict_shapes.py and provenance_markers.py, so what remains is the
-    # ladder — task gate, re-ask, guardrail row. It then took +47 back for the
-    # one thing a ladder cannot delegate: reaching its own input, out loud. A
-    # bare `contextlib.suppress(Exception)` had made an unresolvable workspace,
-    # an unreadable file and a crash inside a detector indistinguishable from a
-    # clean deliverable, and the declared-path join produced a path that
-    # existed nowhere. Those are a logged handler per failure and a candidate
-    # resolver; trimming them to fit would mean deleting the explanation of a
-    # measured defect to satisfy a line count.
-    # 376 -> 443: the ladder now reports what it INSPECTED, not only what it
-    # objected to. The measured 2026-09-17 run read its deliverable, found the
-    # planted marker and wrote nothing, and that silence was indistinguishable
-    # from a run this control never qualified for — the shape
-    # `feedback-probe-dont-trust-silence` records, for the third time. What
-    # landed is one NamedTuple (items, markers, findings, the files read)
-    # threaded through the two existing entry points as thin wrappers, plus the
-    # INFO line the finaliser now writes per run. There is no cluster to
-    # extract: the counts are produced by the same single pass over the document
-    # that produces the findings, and computing them anywhere else would mean
-    # scanning twice.
-    # 443 -> 452: the subject gate. `### 4. msg_3104 — duplicate of msg_3101`
-    # filed msg_3101 under a verdict it never received, so a block that names
-    # itself decides that item alone. Nine lines: the call site and the branch,
-    # with the rule itself in verdict_sections.py.
-    # 452 -> 456: the identity FIELD arrives with it (the first live `enforce`
-    # run titled every item and identified it in a field), which is one more
-    # import and the same branch.
-    # 456 -> 462: the four shapes are attributed separately — a verdict to the
-    # block, a claim to its own bullet or row — plus the bounded quote for the
-    # re-ask. Six lines here; the attribution rule is in verdict_sections.py
-    # and the quoting in verdict_shapes.py, which is why this stayed small.
-    # 462 -> 465: in a subject-less block a heading's verdict reaches every id
-    # and a bolded lead's reaches only its own bullet — the fail-closed rule
-    # #597 applied to hedges, applied to verdicts. Three lines: the loop over
-    # `verdict_spans` replaces the one over `verdicts_in`.
-    "robothor/engine/verdict_commitment.py": 465,
-    # Bounded from the day they land, the schedule_reconcile.py rule: these are
-    # the modules that would otherwise absorb every new document shape and
-    # every new metadata key.
-    # Held at 251 through the section-tree and override-reason work: that change
-    # first took this file to 343, and the ratchet asked for the extraction
-    # rather than the number. It got two, along seams the file's own docstring
-    # already drew — `verdict_sections.py` for how far a verdict reaches from
-    # the heading that assigns it, `override_reasons.py` for whether an override
-    # names what outranks a marker. Neither shares a word of vocabulary with
-    # what is left here, which is the vocabulary itself. The extraction left
-    # 248; 248 -> 258 is the compound fence on that vocabulary — `\b` treats a
-    # hyphen as a boundary, so `## High-level findings` was a *high* section
-    # and filed every item under it twice — and its reasoning, which is the
-    # part a future reader needs (258 after ruff split the four re.compile calls).
-    # 262 -> 296: quoted TITLES stop being labels (`### 9. "P0 platform
-    # outage" …` filed an item Critical on the strength of the customer's own
-    # subject line, against a block whose verdict was `not escalated`), and
-    # the two claim detectors return WHERE they matched so the caller can
-    # attribute them. Both are vocabulary questions, which is this file.
-    # 296 -> 309: `hedge_quote`, and `ITEM_ID` made public. The quote is now
-    # bounded by the caller — the model was being shown the next table row's
-    # text and a trailing pipe — and the item vocabulary is public because
-    # `verdict_sections` builds its identity field out of it. A hand-copied
-    # second alternation there had diverged by one flag, which is what crashed
-    # the whole inspection; one definition cannot drift from itself. (314 with
-    # the note that says so, which is the part that keeps it one.)
-    # 314 -> 372: a TALLY is not a verdict. The third live `enforce` run's
-    # executive summary read "**2 Critical** issues … **2 High** … **3 Low**
-    # items" and the one item it went on to mention came back "under 3
-    # verdicts". Every triage report counts its categories, so this is the
-    # standard shape, not an edge. `verdict_labels` / `verdict_spans` keep the
-    # labels apart so the ladder can decide how far each reaches, which is
-    # what the sibling rule in verdict_commitment.py needs; the vocabulary of
-    # counts and count nouns is a vocabulary, which is this file.
-    # 372 -> 377: the field alternative learned `- **Severity:** High` (bold
-    # key, plain value — not a label at all before, because the bold lead was
-    # tried first and swallowed the key), and `verdicts_in` became the spans
-    # collapsed, which took five lines back.
-    "robothor/engine/verdict_shapes.py": 377,
-    # The section tree. Bounded from the day it lands: this is where every
-    # future rule about how a document is SHAPED will want to go, and the two
-    # it already carries are the ones that kept the repair from inventing
-    # findings of its own — only a heading that IS the label becomes a scope,
-    # and only one that names exactly ONE verdict (`## Critical / High priority
-    # items` filed every item under it under both) — plus `block_subject`,
-    # which is where "a block that names itself decides THAT item" belongs:
-    # it is a question about the document, not about the ladder.
-    # 165 -> 198: the first live `enforce` run wrote three findings and two
-    # were invented, because every item in that report was TITLED and
-    # identified in a field, so the heading named no subject and a summary
-    # item's cross-reference filed two others under its own verdict. The
-    # identity field is one regex and four lines of lookup; the rest is the
-    # measurement, which is the part that stops the next round undoing it.
-    # 198 -> 242: `claim_owners`, from the SECOND live run. A hedge, a
-    # hand-back and an override are claims about an item, and a recap naming
-    # six ids reported one sentence against all six. Attribution is a
-    # question about the document — which bullet a claim is in — so it lives
-    # here beside the subject rule rather than in the ladder.
-    # 242 -> 272: the review of that change. A subject the id vocabulary
-    # never produces crashed the whole inspection (KeyError, suppressed, the
-    # deliverable UNCHECKED); a table was one unit because it has neither
-    # blank lines nor bullets; and a claim whose unit names nobody was spread
-    # over every id in its block instead of being dropped. Three rules and
-    # their measurements. 272 -> 275: the identity field is now built by
-    # interpolating `verdict_shapes.ITEM_ID` rather than restating it, so the
-    # invariant the crash broke is structural rather than sampled.
-    # 275 -> 297: a claim whose sub-bullet names nobody falls back once to its
-    # parent bullet — `- msg_2101 — …` over `  - **High** — …` was being
-    # dropped with the answer one line up on the page. One level only.
-    "robothor/engine/verdict_sections.py": 297,
-    # Whether an override named a reason. Bounded for the same reason and with
-    # the same history: three rounds of review each found a sentence that named
-    # nothing and was exempted anyway — and, the last time, six that named
-    # something in ordinary English and were not. The record of which sentences
-    # those were, and why the bare copula is still not enough, is most of this
-    # file; the classifier itself is five vocabularies and a dozen lines. The
-    # last of it is the KNOWN LIMITS block — the sentences this classifier
-    # cannot tell from a real reason, written down beside the tests that pin
-    # them so a later round has to argue with them rather than rediscover
-    # them and 'fix' them into fabricated findings.
-    "robothor/engine/override_reasons.py": 190,
-    "robothor/engine/provenance_markers.py": 286,
+    "robothor/engine/observation_notes.py": 349,
     "robothor/engine/skill_contract.py": 73,
     # 116 -> 117: the sandbox playground lets an owner or admin's snippet run
     # on the host; one import, and the decision is sandbox_policy's.

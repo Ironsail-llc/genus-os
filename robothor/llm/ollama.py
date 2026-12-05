@@ -31,6 +31,7 @@ import os
 import random
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -98,6 +99,31 @@ class InvalidEmbeddingError(httpx.HTTPError):
         )
 
 
+class VectorSpaceMismatchError(httpx.HTTPError):
+    """Fallback embedding endpoint uses a different vector space than the primary.
+
+    Subclasses ``httpx.HTTPError`` so callers that degrade cleanly to keyword-only
+    search on an unreachable embedding service degrade the same way here rather
+    than mixing incompatible vectors into pgvector.
+    """
+
+    def __init__(self, primary_space: str, fallback_space: str) -> None:
+        self.primary_space = primary_space
+        self.fallback_space = fallback_space
+        if not primary_space or not fallback_space:
+            msg = (
+                f"embedding failover requires both ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID "
+                f"({primary_space!r}) and ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID "
+                f"({fallback_space!r}) to be set and equal; refusing failover"
+            )
+        else:
+            msg = (
+                f"embedding fallback vector_space_id {fallback_space!r} does not match "
+                f"primary vector_space_id {primary_space!r}; refusing failover"
+            )
+        super().__init__(msg)
+
+
 def _vector_width_problem(vector: Any) -> int | None:
     """The width of an unusable vector, or ``None`` when it is usable."""
     if not isinstance(vector, list):
@@ -135,6 +161,208 @@ class _TimedClient:
 
 def _shared(timeout: float) -> _TimedClient:
     return _TimedClient(shared_async_client("ollama", transport=_transport), timeout)
+
+
+def _embedding_client(timeout: float) -> _TimedClient:
+    """Ungated shared client for dedicated OpenAI-compatible embedding endpoints."""
+    return _TimedClient(shared_async_client("embeddings", transport=_transport), timeout)
+
+
+def _embedding_settings() -> tuple[str, str, str, str]:
+    """Return ``(primary_url, primary_space, fallback_url, fallback_space)``."""
+    try:
+        from robothor.settings import get_settings
+
+        cfg = get_settings().ollama
+        return (
+            str(cfg.embedding_url or "").strip(),
+            str(cfg.embedding_vector_space_id or "").strip(),
+            str(cfg.embedding_fallback_url or "").strip(),
+            str(cfg.embedding_fallback_vector_space_id or "").strip(),
+        )
+    except Exception:
+        return ("", "", "", "")
+
+
+def _embedding_api_key() -> str:
+    """Resolve the primary embedding endpoint Bearer token (vault-first, then settings)."""
+    try:
+        from robothor.secrets import get_secret
+
+        token = get_secret("ROBOTHOR_EMBEDDING_API_KEY")
+        if token:
+            return token
+    except Exception as exc:
+        logger.debug("ROBOTHOR_EMBEDDING_API_KEY secret lookup failed (%s)", type(exc).__name__)
+    try:
+        from robothor.settings import get_settings
+
+        return str(get_settings().ollama.embedding_api_key or "").strip()
+    except Exception:
+        return ""
+
+
+def _embedding_fallback_api_key() -> str:
+    """Resolve the fallback embedding endpoint Bearer token (vault-first, then settings)."""
+    try:
+        from robothor.secrets import get_secret
+
+        token = get_secret("ROBOTHOR_EMBEDDING_FALLBACK_API_KEY")
+        if token:
+            return token
+    except Exception as exc:
+        logger.debug(
+            "ROBOTHOR_EMBEDDING_FALLBACK_API_KEY secret lookup failed (%s)", type(exc).__name__
+        )
+    try:
+        from robothor.settings import get_settings
+
+        return str(get_settings().ollama.embedding_fallback_api_key or "").strip()
+    except Exception:
+        return ""
+
+
+def _embedding_auth_headers(*, fallback: bool = False) -> dict[str, str]:
+    api_key = _embedding_fallback_api_key() if fallback else _embedding_api_key()
+    if api_key:
+        return {"Authorization": f"Bearer {api_key}"}
+    return {}
+
+
+def _normalize_embeddings_endpoint(base_url: str) -> str:
+    """Normalize a base URL to an OpenAI-compatible ``.../embeddings`` endpoint."""
+    cleaned = base_url.strip().rstrip("/")
+    if cleaned.endswith("/embeddings"):
+        return cleaned
+    if not urlsplit(cleaned).path:
+        return f"{cleaned}/v1/embeddings"
+    return f"{cleaned}/embeddings"
+
+
+def _assert_fallback_vector_space_compatible(
+    primary_space: str,
+    fallback_space: str,
+    *,
+    cause: Exception | None = None,
+) -> None:
+    """Refuse failover unless both endpoints declare the exact same non-empty vector space."""
+    if not primary_space or not fallback_space or primary_space != fallback_space:
+        logger.warning(
+            "Refusing embedding failover: primary vector_space_id=%r and "
+            "fallback vector_space_id=%r must both be non-empty and identical",
+            primary_space,
+            fallback_space,
+        )
+        err = VectorSpaceMismatchError(primary_space, fallback_space)
+        if cause is not None:
+            raise err from cause
+        raise err
+
+
+def _parse_openai_embeddings(body: dict[str, Any]) -> list[list[float]]:
+    """Extract embedding vectors ordered by ``index`` from an OpenAI response."""
+    items = body.get("data")
+    if not isinstance(items, list):
+        return []
+    indexed = sorted(
+        enumerate(items),
+        key=lambda pair: pair[1].get("index", pair[0]) if isinstance(pair[1], dict) else pair[0],
+    )
+    vectors: list[list[float]] = []
+    for _, entry in indexed:
+        if isinstance(entry, dict) and isinstance(entry.get("embedding"), list):
+            vectors.append(entry["embedding"])
+        else:
+            vectors.append([])
+    return vectors
+
+
+async def _post_openai_embeddings(
+    endpoint: str,
+    model_name: str,
+    inputs: str | list[str],
+    *,
+    headers: dict[str, str],
+    timeout: float,
+    max_retries: int,
+) -> list[list[float]]:
+    """POST to an OpenAI-compatible ``/v1/embeddings`` endpoint without ``local_gate``."""
+    payload: dict[str, Any] = {"model": model_name, "input": inputs}
+    client = _embedding_client(timeout)
+    last_error: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            resp = await client.post(endpoint, json=payload, headers=headers)
+            resp.raise_for_status()
+            return _parse_openai_embeddings(resp.json())
+        except (httpx.HTTPStatusError, *_RETRYABLE_TRANSPORT_ERRORS) as e:
+            if not _is_retryable_embed_error(e):
+                raise
+            last_error = e
+            is_last = attempt == max_retries - 1
+            if is_last:
+                logger.warning(
+                    "OpenAI embedding attempt %d/%d to %s failed (giving up): %s",
+                    attempt + 1,
+                    max_retries,
+                    endpoint,
+                    e,
+                )
+            else:
+                wait = _embed_backoff_seconds(attempt, e)
+                logger.warning(
+                    "OpenAI embedding attempt %d/%d to %s failed: %s (retrying in %.1fs)",
+                    attempt + 1,
+                    max_retries,
+                    endpoint,
+                    e,
+                    wait,
+                )
+                await asyncio.sleep(wait)
+    raise last_error  # type: ignore[misc]
+
+
+async def _post_openai_with_failover(
+    primary_url: str,
+    primary_space: str,
+    fallback_url: str,
+    fallback_space: str,
+    model_name: str,
+    inputs: str | list[str],
+    *,
+    timeout: float,
+    max_retries: int,
+) -> list[list[float]]:
+    """POST to the primary OpenAI embedding endpoint, failing over only on retryable errors and matching vector space."""
+    primary_endpoint = _normalize_embeddings_endpoint(primary_url)
+    try:
+        return await _post_openai_embeddings(
+            primary_endpoint,
+            model_name,
+            inputs,
+            headers=_embedding_auth_headers(fallback=False),
+            timeout=timeout,
+            max_retries=max_retries,
+        )
+    except (httpx.HTTPStatusError, *_RETRYABLE_TRANSPORT_ERRORS) as primary_err:
+        if not fallback_url or not _is_retryable_embed_error(primary_err):
+            raise
+        _assert_fallback_vector_space_compatible(primary_space, fallback_space, cause=primary_err)
+        fallback_endpoint = _normalize_embeddings_endpoint(fallback_url)
+        logger.warning(
+            "Primary embedding endpoint %s failed (%s); failing over to %s",
+            primary_endpoint,
+            primary_err,
+            fallback_endpoint,
+        )
+        return await _post_openai_embeddings(
+            fallback_endpoint,
+            model_name,
+            inputs,
+            headers=_embedding_auth_headers(fallback=True),
+            timeout=timeout,
+            max_retries=max_retries,
+        )
 
 
 @asynccontextmanager
@@ -625,6 +853,20 @@ async def get_embedding_async(
 
 async def _embed_single_call(text: str, model_name: str, max_retries: int) -> list[float]:
     """One embed request, retried across transport failures; the vector unchecked."""
+    primary_url, primary_space, fallback_url, fallback_space = _embedding_settings()
+    if primary_url:
+        vectors = await _post_openai_with_failover(
+            primary_url,
+            primary_space,
+            fallback_url,
+            fallback_space,
+            model_name,
+            text,
+            timeout=30.0,
+            max_retries=max_retries,
+        )
+        return vectors[0] if vectors else []
+
     payload = {
         "model": model_name,
         "input": text,
@@ -769,6 +1011,38 @@ async def _embed_batch_call(texts: list[str], model_name: str) -> list[list[floa
     Returns the vectors unchecked, or ``None`` when the caller should fall back
     to one call per text (a wrong count, or a failure that outlasted retries).
     """
+    primary_url, primary_space, fallback_url, fallback_space = _embedding_settings()
+    if primary_url:
+        try:
+            openai_vectors = await _post_openai_with_failover(
+                primary_url,
+                primary_space,
+                fallback_url,
+                fallback_space,
+                model_name,
+                texts,
+                timeout=180.0,
+                max_retries=EMBED_MAX_ATTEMPTS,
+            )
+        except VectorSpaceMismatchError:
+            raise
+        except (httpx.HTTPStatusError, *_RETRYABLE_TRANSPORT_ERRORS) as e:
+            if not _is_retryable_embed_error(e):
+                raise
+            logger.warning("OpenAI batch embed failed (%s), falling back to sequential", e)
+            return None
+        except Exception as e:
+            logger.warning("OpenAI batch embed failed (%s), falling back to sequential", e)
+            return None
+        if len(openai_vectors) == len(texts):
+            return openai_vectors
+        logger.warning(
+            "OpenAI batch embed returned %d embeddings for %d texts, falling back",
+            len(openai_vectors),
+            len(texts),
+        )
+        return None
+
     payload = {
         "model": model_name,
         "input": texts,

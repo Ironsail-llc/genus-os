@@ -188,6 +188,34 @@ def bare_model_name(model: str) -> str:
     return model.split("/", 1)[1] if "/" in model else model
 
 
+async def list_openai_endpoint_models(base_url: str, *, api_key_env: str = "") -> set[str]:
+    """Model IDs an OpenAI-compatible ``/v1/models`` endpoint advertises. Empty set on failure."""
+    import httpx
+
+    headers: dict[str, str] = {}
+    if api_key_env:
+        from robothor.engine.key_pool import shared_pool
+
+        pool = shared_pool(api_key_env)
+        key = pool.current() if pool is not None else None
+        if key is None:
+            return set()
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        async with httpx.AsyncClient(timeout=TAGS_TIMEOUT_S) as client:
+            response = await client.get(f"{base_url.rstrip('/')}/models", headers=headers)
+            response.raise_for_status()
+            payload = response.json()
+    except Exception as exc:  # noqa: BLE001 — an unreachable server is an answer
+        logger.warning("local OpenAI endpoint did not list its models (%s)", type(exc).__name__)
+        return set()
+    return {
+        str(entry.get("id", ""))
+        for entry in (payload.get("data") or [])
+        if isinstance(entry, dict) and entry.get("id")
+    }
+
+
 async def reachable_local_model(models: list[str]) -> str | None:
     """The first local model in the chain the server actually carries.
 
@@ -196,16 +224,37 @@ async def reachable_local_model(models: list[str]) -> str | None:
     server that is down is the other half — neither is worth one more 300s
     generation timeout to discover.
     """
+    from robothor.engine.endpoints import InferenceProfile, inference_profile, resolve_endpoint
+
+    if inference_profile() is InferenceProfile.CLOUD:
+        return None
     candidates = [model for model in models if is_local_model(model)]
     if not candidates:
         return None
-    available = await list_local_models(local_base_url())
-    if not available:
-        return None
+
+    ollama_available: set[str] | None = None
+    endpoint_cache: dict[str, set[str]] = {}
+
     for model in candidates:
+        resolved = resolve_endpoint(model)
+        if resolved is not None:
+            spec, upstream = resolved
+            if spec.base_url not in endpoint_cache:
+                endpoint_cache[spec.base_url] = await list_openai_endpoint_models(
+                    spec.base_url, api_key_env=spec.api_key_env
+                )
+            if upstream in endpoint_cache[spec.base_url]:
+                return model
+            continue
+
+        if ollama_available is None:
+            ollama_available = await list_local_models(local_base_url())
+        if not ollama_available:
+            continue
         name = bare_model_name(model)
-        if any(name == have or have.startswith(f"{name}:") for have in available):
+        if any(name == have or have.startswith(f"{name}:") for have in ollama_available):
             return model
+
     logger.warning("the local server carries none of this chain's local models")
     return None
 
@@ -242,11 +291,15 @@ async def last_resort_attempt(client: Any, session: Any, models: list[str]) -> A
     operator can read. Never raises — a failure here is the failure the caller
     is already handling.
     """
+    from robothor.engine.endpoints import InferenceProfile, inference_profile
     from robothor.engine.llm_attempts import attempts_recorded
 
     try:
         from robothor.engine.run_context import in_benchmark_run
 
+        if inference_profile() is InferenceProfile.CLOUD:
+            _local_state.set("absent")
+            return None
         if in_benchmark_run():
             # A graded child is not the operator's chat. The whole point of
             # this attempt is that a person is waiting for a sentence; a

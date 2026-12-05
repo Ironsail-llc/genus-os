@@ -1,0 +1,777 @@
+"""Tests for declarative EndpointSpec registry, dialect hygiene, and dispatch."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from robothor.engine.endpoints import (
+    EndpointSpec,
+    InferenceProfile,
+    Locality,
+    ReasoningDialect,
+    apply_endpoint_kwargs,
+    get_endpoints,
+    inference_profile,
+    is_endpoint_model,
+    is_local_endpoint_model,
+    reset_endpoints_cache,
+    resolve_endpoint,
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_endpoints(monkeypatch):
+    monkeypatch.delenv("ROBOTHOR_INFERENCE_ENDPOINTS", raising=False)
+    monkeypatch.delenv("ROBOTHOR_INFERENCE_PROFILE", raising=False)
+    reset_endpoints_cache()
+    yield
+    reset_endpoints_cache()
+
+
+def _sample_endpoints_payload() -> list[dict]:
+    return [
+        {
+            "id": "local-qwen4",
+            "base_url": "http://127.0.0.1:8000/v1/",
+            "locality": "local",
+            "max_concurrent": 2,
+            "models": ["Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B"],
+            "reasoning_dialect": "qwen_template",
+            "supports_developer_role": False,
+            "supports_images": True,
+            "max_input_tokens": 262_144,
+            "max_output_tokens": 32_768,
+            "default_output_tokens": 8_192,
+            "ttft_hint_ms": 1800,
+        },
+        {
+            "id": "cloud-gpu",
+            "base_url": "https://gpu.example.com/v1",
+            "api_key_env": "CLOUD_GPU_API_KEY",
+            "locality": "self_hosted_cloud",
+            "max_concurrent": 16,
+            "models": ["Qwen4-35B-A3B"],
+            "reasoning_dialect": "openai",
+            "supports_developer_role": True,
+            "supports_images": True,
+            "supports_thinking": True,
+            "max_input_tokens": 262_144,
+            "max_output_tokens": 32_768,
+            "default_output_tokens": 8_192,
+            "ttft_hint_ms": 1200,
+        },
+        {
+            "id": "plain-local",
+            "base_url": "http://localhost:8080/v1",
+            "locality": "local",
+            "models": ["llama-3.3-8b"],
+            "reasoning_dialect": "none",
+        },
+    ]
+
+
+class TestEndpointRegistryLoading:
+    def test_load_from_json_env_list(self, monkeypatch):
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
+        eps = get_endpoints()
+        assert set(eps) == {"local-qwen4", "cloud-gpu", "plain-local"}
+        spec = eps["local-qwen4"]
+        assert isinstance(spec, EndpointSpec)
+        assert spec.base_url == "http://127.0.0.1:8000/v1"
+        assert spec.locality is Locality.LOCAL
+        assert spec.reasoning_dialect is ReasoningDialect.QWEN_TEMPLATE
+        assert spec.supports_developer_role is False
+        assert spec.supports_images is True
+        assert spec.max_input_tokens == 262_144
+
+    def test_load_from_yaml_file_path(self, tmp_path, monkeypatch):
+        cfg = tmp_path / "endpoints.yaml"
+        cfg.write_text(
+            "endpoints:\n"
+            "  - id: file-vllm\n"
+            "    base_url: http://127.0.0.1:8001/v1\n"
+            "    locality: local\n"
+            "    models: [Qwen4-35B-A3B]\n"
+            "    reasoning_dialect: qwen_template\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", str(cfg))
+        eps = get_endpoints()
+        assert "file-vllm" in eps
+        assert eps["file-vllm"].base_url == "http://127.0.0.1:8001/v1"
+        assert eps["file-vllm"].models == ("Qwen4-35B-A3B",)
+
+    def test_model_prefix_resolution_preserves_slashes_and_colons(self, monkeypatch):
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
+        assert is_endpoint_model("endpoint/local-qwen4/Qwen/Qwen4-35B-A3B")
+        assert not is_endpoint_model("ollama_chat/qwen4:35b-a3b")
+        assert not is_endpoint_model("endpoint/only-id")
+
+        resolved = resolve_endpoint("endpoint/local-qwen4/Qwen/Qwen4-35B-A3B")
+        assert resolved is not None
+        spec, upstream = resolved
+        assert spec.id == "local-qwen4"
+        assert upstream == "Qwen/Qwen4-35B-A3B"
+
+        resolved_tag = resolve_endpoint("endpoint/local-qwen4/qwen4:35b-a3b")
+        assert resolved_tag is not None
+        assert resolved_tag[1] == "qwen4:35b-a3b"
+
+        assert is_local_endpoint_model("endpoint/local-qwen4/Qwen4-35B-A3B") is True
+        assert is_local_endpoint_model("endpoint/cloud-gpu/Qwen4-35B-A3B") is False
+        assert resolve_endpoint("endpoint/unknown/foo") is None
+
+    def test_inference_profile_parsing(self, monkeypatch):
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "cloud")
+        assert inference_profile() is InferenceProfile.CLOUD
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+        assert inference_profile() is InferenceProfile.LOCAL
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
+        assert inference_profile() is InferenceProfile.HYBRID
+
+
+class TestModelRegistryAndManifestIntegration:
+    def test_endpoint_models_exposed_in_model_registry(self, monkeypatch):
+        from robothor.engine.model_registry import (
+            get_model_limits,
+            image_capability,
+            list_models,
+            list_registered_models,
+            supports_cache_control,
+        )
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
+        model_id = "endpoint/local-qwen4/Qwen4-35B-A3B"
+        limits = get_model_limits(model_id)
+        assert limits.max_input_tokens == 262_144
+        assert limits.max_output_tokens == 32_768
+        assert limits.supports_thinking is True
+        assert limits.accepts_images is True
+        assert limits.input_cost_per_token == 0.0
+
+        registered = list_registered_models()
+        assert model_id in registered
+        listed_ids = {row.model_id for row in list_models()}
+        assert model_id in listed_ids
+        assert image_capability(model_id) == "accepts"
+        assert supports_cache_control(model_id) is False
+
+    def test_manifest_schema_accepts_configured_endpoint_without_warnings(self, monkeypatch):
+        from robothor.engine.manifest_schema import validate
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
+        manifest = {
+            "id": "example-agent",
+            "name": "Example Agent",
+            "model": {
+                "primary": "endpoint/local-qwen4/Qwen4-35B-A3B",
+                "fallbacks": ["endpoint/cloud-gpu/Qwen4-35B-A3B"],
+            },
+        }
+        issues = validate(manifest)
+        model_warnings = [i for i in issues if i.code == "model_not_registered"]
+        assert model_warnings == []
+
+    def test_admin_providers_known_models_includes_endpoints(self, monkeypatch):
+        from robothor.engine.admin_providers import known_models
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
+        ids = {row["id"]: row for row in known_models()}
+        assert "endpoint/local-qwen4/Qwen4-35B-A3B" in ids
+        assert ids["endpoint/local-qwen4/Qwen4-35B-A3B"]["source"] == "endpoint"
+
+    def test_llm_budgets_local_vs_ollama_timeout(self, monkeypatch):
+        from robothor.engine.llm_budgets import is_local_model, uses_ollama_timeout
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
+        assert is_local_model("endpoint/local-qwen4/Qwen4-35B-A3B") is True
+        assert is_local_model("endpoint/cloud-gpu/Qwen4-35B-A3B") is False
+        assert uses_ollama_timeout("endpoint/local-qwen4/Qwen4-35B-A3B") is False
+        assert uses_ollama_timeout("ollama_chat/qwen3.8:27b") is True
+
+
+class TestLLMClientDialectAndHygiene:
+    def test_openai_v1_hygiene_qwen_template_and_developer_role(self, monkeypatch):
+        from robothor.engine.llm_client import LLMClient
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
+        messages = [
+            {"role": "system", "content": "You are helpful.\n\n---\n\nCurrent time: 2026-01-01"},
+            {"role": "developer", "content": "Follow the plan."},
+            {"role": "user", "content": "Hello"},
+        ]
+        kwargs = LLMClient._build_llm_kwargs(
+            "endpoint/local-qwen4/Qwen4-35B-A3B",
+            messages,
+            [],
+            100,
+            0.3,
+        )
+        assert kwargs["model"] == "openai/Qwen4-35B-A3B"
+        assert kwargs["api_base"] == "http://127.0.0.1:8000/v1"
+        assert kwargs["api_key"] == "not-needed"
+        # Strict OpenAI /v1 hygiene: never Ollama kwargs, never Anthropic cache_control
+        assert "num_ctx" not in kwargs
+        assert "keep_alive" not in kwargs
+        assert "thinking" not in kwargs
+        assert kwargs["extra_body"]["chat_template_kwargs"]["enable_thinking"] is True
+        # Byte-stable system prompt (Current time moved out) and string content (no cache_control)
+        assert isinstance(kwargs["messages"][0]["content"], str)
+        assert "Current time:" not in kwargs["messages"][0]["content"]
+        # supports_developer_role=False rewrites developer turns to [engine] user turns
+        assert not any(m["role"] == "developer" for m in kwargs["messages"])
+        assert any(
+            m["role"] == "user" and str(m["content"]).startswith("[engine] ")
+            for m in kwargs["messages"]
+        )
+
+        # thinking_reduced=True disables thinking on QWEN_TEMPLATE
+        reduced = LLMClient._build_llm_kwargs(
+            "endpoint/local-qwen4/Qwen4-35B-A3B",
+            messages,
+            [],
+            100,
+            0.3,
+            thinking_reduced=True,
+        )
+        assert reduced["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
+
+    def test_openai_dialect_and_key_pool_auth(self, monkeypatch):
+        from robothor.engine import key_pool
+        from robothor.engine.llm_client import LLMClient
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
+        monkeypatch.setenv("CLOUD_GPU_API_KEY", "sk-cloud-gpu-secret")
+        key_pool.reset_shared_pools()
+        try:
+            assert (
+                key_pool.env_var_for_model("endpoint/cloud-gpu/Qwen4-35B-A3B")
+                == "CLOUD_GPU_API_KEY"
+            )
+            assert (
+                key_pool.api_key_for_model("endpoint/cloud-gpu/Qwen4-35B-A3B")
+                == "sk-cloud-gpu-secret"
+            )
+
+            messages = [
+                {"role": "developer", "content": "Plan step 1"},
+                {"role": "user", "content": "Go"},
+            ]
+            kwargs = LLMClient._build_llm_kwargs(
+                "endpoint/cloud-gpu/Qwen4-35B-A3B", messages, [], 100, 0.3
+            )
+            assert kwargs["model"] == "openai/Qwen4-35B-A3B"
+            assert kwargs["api_base"] == "https://gpu.example.com/v1"
+            assert kwargs["reasoning_effort"] == "medium"
+            assert "thinking" not in kwargs
+            assert "num_ctx" not in kwargs
+            assert "keep_alive" not in kwargs
+            # supports_developer_role=True keeps developer role
+            assert any(m["role"] == "developer" for m in kwargs["messages"])
+        finally:
+            key_pool.reset_shared_pools()
+
+    def test_none_dialect_strips_thinking_params(self, monkeypatch):
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
+        kwargs = {
+            "model": "endpoint/plain-local/llama-3.3-8b",
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "reasoning_effort": "high",
+            "num_ctx": 65536,
+            "keep_alive": "30m",
+        }
+        apply_endpoint_kwargs("endpoint/plain-local/llama-3.3-8b", kwargs, max_tokens=4096)
+        assert kwargs["model"] == "openai/llama-3.3-8b"
+        assert "thinking" not in kwargs
+        assert "reasoning_effort" not in kwargs
+        assert "num_ctx" not in kwargs
+        assert "keep_alive" not in kwargs
+
+
+class TestPooledCompletionAndReasoningReplay:
+    async def test_pooled_completion_translates_endpoint_and_acquires_local_gate(self, monkeypatch):
+        from robothor.engine.pooled_completion import acompletion
+        from robothor.llm import local_gate as lg
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
+        gate = lg.LocalInferenceGate(slots=1)
+        monkeypatch.setattr(lg, "_GATE", gate)
+        monkeypatch.setattr(lg, "_read_temperature_c", lambda: 50.0)
+
+        observed: dict = {}
+
+        async def fake_acompletion(**kwargs):
+            observed["kwargs"] = kwargs
+            observed["active_in_call"] = gate.snapshot()["active"]
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+        with patch("litellm.acompletion", side_effect=fake_acompletion):
+            resp = await acompletion(
+                model="endpoint/local-qwen4/Qwen4-35B-A3B",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+
+        assert resp.choices[0].message.content == "ok"
+        assert observed["active_in_call"] == 1
+        assert gate.snapshot()["active"] == 0
+        assert observed["kwargs"]["model"] == "openai/Qwen4-35B-A3B"
+        assert observed["kwargs"]["api_base"] == "http://127.0.0.1:8000/v1"
+        assert observed["kwargs"]["api_key"] == "not-needed"
+
+    async def test_pooled_completion_preserves_caller_reduced_thinking_kwargs(self, monkeypatch):
+        """Caller-supplied reduced=True thinking kwargs survive apply_endpoint_kwargs."""
+        from robothor.engine import key_pool
+        from robothor.engine.llm_client import thinking_kwargs_for_call
+        from robothor.engine.pooled_completion import acompletion
+        from robothor.llm import local_gate as lg
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
+        monkeypatch.setenv("CLOUD_GPU_API_KEY", "sk-cloud-reduced-test")
+        key_pool.reset_shared_pools()
+        gate = lg.LocalInferenceGate(slots=1)
+        monkeypatch.setattr(lg, "_GATE", gate)
+        monkeypatch.setattr(lg, "_read_temperature_c", lambda: 50.0)
+
+        captured: list[dict] = []
+
+        async def fake_acompletion(**kwargs):
+            captured.append(dict(kwargs))
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+        try:
+            with patch("litellm.acompletion", side_effect=fake_acompletion):
+                qwen_model = "endpoint/local-qwen4/Qwen4-35B-A3B"
+                await acompletion(
+                    model=qwen_model,
+                    messages=[{"role": "user", "content": "summarize"}],
+                    **thinking_kwargs_for_call(qwen_model, 4096, reduced=True),
+                )
+                openai_model = "endpoint/cloud-gpu/Qwen4-35B-A3B"
+                await acompletion(
+                    model=openai_model,
+                    messages=[{"role": "user", "content": "summarize"}],
+                    **thinking_kwargs_for_call(openai_model, 4096, reduced=True),
+                )
+        finally:
+            key_pool.reset_shared_pools()
+
+        assert len(captured) == 2
+        assert captured[0]["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
+        assert captured[1]["reasoning_effort"] == "low"
+
+    def test_reasoning_replay_preserves_across_local_and_cloud_same_model(self):
+        from robothor.engine.reasoning_replay import same_model, strip_reasoning_for_model
+
+        assert same_model(
+            "endpoint/local-qwen4/Qwen4-35B-A3B",
+            "endpoint/cloud-gpu/Qwen4-35B-A3B",
+        )
+        assert not same_model(
+            "endpoint/local-qwen4/qwen4:35b-a3b",
+            "endpoint/local-qwen4/qwen4:8b",
+        )
+        history = [
+            {
+                "role": "assistant",
+                "content": "Checking.",
+                "reasoning_content": "step 1 thought",
+                "_model": "endpoint/local-qwen4/Qwen4-35B-A3B",
+            }
+        ]
+        replayed = strip_reasoning_for_model(history, "endpoint/cloud-gpu/Qwen4-35B-A3B")
+        assert replayed[0]["reasoning_content"] == "step 1 thought"
+        assert "_model" not in replayed[0]
+
+        # Different model still strips reasoning_content
+        different = strip_reasoning_for_model(history, "openrouter/anthropic/claude-sonnet-4.6")
+        assert "reasoning_content" not in different[0]
+
+
+class TestEndpointCredentialIsolation:
+    """Major #1: OPENAI_API_KEY must NEVER leak to an endpoint/ base_url."""
+
+    @staticmethod
+    def _gateway_endpoints() -> list[dict]:
+        return [
+            {
+                "id": "open-cloud-gw",
+                "base_url": "https://gw.example.com/v1",
+                "locality": "self_hosted_cloud",
+                "models": ["qwen4"],
+                "reasoning_dialect": "none",
+            },
+            {
+                "id": "open-commercial-gw",
+                "base_url": "https://commercial.example.com/v1",
+                "locality": "commercial",
+                "models": ["qwen4"],
+                "reasoning_dialect": "none",
+            },
+            {
+                "id": "auth-gw",
+                "base_url": "https://auth-gw.example.com/v1",
+                "api_key_env": "MY_GW_KEY",
+                "locality": "self_hosted_cloud",
+                "models": ["qwen4"],
+                "reasoning_dialect": "none",
+            },
+        ]
+
+    async def test_no_api_key_env_sets_not_needed_for_all_localities_never_leaks_openai_key(
+        self, monkeypatch
+    ):
+        from robothor.engine import key_pool
+        from robothor.engine.llm_client import LLMClient, llm_call
+        from robothor.engine.pooled_completion import acompletion
+
+        secret = "sk-live-secret-should-never-leak"
+        monkeypatch.setenv("OPENAI_API_KEY", secret)
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(self._gateway_endpoints()))
+        key_pool.reset_shared_pools()
+
+        try:
+            for ep_id in ("open-cloud-gw", "open-commercial-gw"):
+                model_id = f"endpoint/{ep_id}/qwen4"
+                kw = {"model": model_id, "messages": [{"role": "user", "content": "hi"}]}
+                apply_endpoint_kwargs(model_id, kw)
+                assert kw["api_key"] == "not-needed"
+                assert kw["api_key"] != secret
+
+            observed: list[dict] = []
+
+            async def fake_acompletion(**kwargs):
+                from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+                observed.append(dict(kwargs))
+                if kwargs.get("stream"):
+
+                    async def _stream():
+                        yield ModelResponseStream(
+                            choices=[
+                                StreamingChoices(
+                                    delta=Delta(content="streamed"),
+                                    finish_reason="stop",
+                                )
+                            ]
+                        )
+
+                    return _stream()
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
+                    usage=SimpleNamespace(prompt_tokens=5, completion_tokens=2),
+                )
+
+            target = "endpoint/open-cloud-gw/qwen4"
+            with patch("litellm.acompletion", side_effect=fake_acompletion):
+                resp_c = await LLMClient()._call_llm(
+                    [{"role": "user", "content": "hi"}], [target], [], broken_models=set()
+                )
+                resp_s = await LLMClient()._call_llm_streaming(
+                    [{"role": "user", "content": "hi"}], [target], [], broken_models=set()
+                )
+                resp_l = await llm_call([{"role": "user", "content": "hi"}], model=target)
+                resp_p = await acompletion(
+                    model=target, messages=[{"role": "user", "content": "hi"}]
+                )
+
+            assert resp_c is not None
+            assert resp_s is not None
+            assert resp_l is not None
+            assert resp_p is not None
+
+            assert len(observed) == 4
+            for call_kw in observed:
+                assert call_kw["api_key"] == "not-needed"
+                assert call_kw["api_key"] != secret
+                assert call_kw["api_base"] == "https://gw.example.com/v1"
+        finally:
+            key_pool.reset_shared_pools()
+
+    async def test_unset_api_key_env_is_refused_or_skipped_never_leaks_openai_key(
+        self, monkeypatch
+    ):
+        from robothor.engine import key_pool
+        from robothor.engine.endpoints import EndpointCredentialError
+        from robothor.engine.llm_client import LLMClient, llm_call
+        from robothor.engine.pooled_completion import acompletion
+
+        secret = "sk-live-secret-should-never-leak"
+        monkeypatch.setenv("OPENAI_API_KEY", secret)
+        monkeypatch.delenv("MY_GW_KEY", raising=False)
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(self._gateway_endpoints()))
+        key_pool.reset_shared_pools()
+
+        target = "endpoint/auth-gw/qwen4"
+        fallback = "endpoint/open-cloud-gw/qwen4"
+        observed: list[dict] = []
+
+        async def fake_acompletion(**kwargs):
+            from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+            observed.append(dict(kwargs))
+            if kwargs.get("stream"):
+
+                async def _stream():
+                    yield ModelResponseStream(
+                        choices=[
+                            StreamingChoices(
+                                delta=Delta(content="fallback-ok"),
+                                finish_reason="stop",
+                            )
+                        ]
+                    )
+
+                return _stream()
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="fallback-ok"))],
+                usage=SimpleNamespace(prompt_tokens=5, completion_tokens=2),
+            )
+
+        try:
+            # 1. apply_endpoint_kwargs refuses immediately
+            with pytest.raises(EndpointCredentialError):
+                apply_endpoint_kwargs(target, {"model": target})
+
+            with patch("litellm.acompletion", side_effect=fake_acompletion):
+                # 2. pooled_completion refuses without touching litellm
+                with pytest.raises(EndpointCredentialError):
+                    await acompletion(model=target, messages=[{"role": "user", "content": "hi"}])
+                assert observed == []
+
+                # 3. llm_call with single unconfigured endpoint raises without touching litellm
+                with pytest.raises(EndpointCredentialError):
+                    await llm_call([{"role": "user", "content": "hi"}], model=target)
+                assert observed == []
+
+                # 4. llm_call with chain skips auth-gw and reaches fallback
+                resp = await llm_call([{"role": "user", "content": "hi"}], model=[target, fallback])
+                assert resp.choices[0].message.content == "fallback-ok"
+
+                # 5. LLMClient._call_llm skips auth-gw and reaches fallback
+                resp_c = await LLMClient()._call_llm(
+                    [{"role": "user", "content": "hi"}],
+                    [target, fallback],
+                    [],
+                    broken_models=set(),
+                )
+                assert resp_c is not None
+
+                # 6. LLMClient._call_llm_streaming skips auth-gw and reaches fallback
+                resp_s = await LLMClient()._call_llm_streaming(
+                    [{"role": "user", "content": "hi"}],
+                    [target, fallback],
+                    [],
+                    broken_models=set(),
+                )
+                assert resp_s is not None
+
+            assert len(observed) == 3
+            for call_kw in observed:
+                assert call_kw["api_base"] == "https://gw.example.com/v1"
+                assert call_kw["api_key"] != secret
+                assert call_kw.get("api_base") != "https://auth-gw.example.com/v1"
+        finally:
+            key_pool.reset_shared_pools()
+
+    async def test_exhausted_endpoint_pool_refuses_never_leaks_openai_key(self, monkeypatch):
+        from robothor.engine import key_pool
+        from robothor.engine.endpoints import EndpointCredentialError
+        from robothor.engine.pooled_completion import acompletion
+
+        secret = "sk-live-secret-should-never-leak"
+        monkeypatch.setenv("OPENAI_API_KEY", secret)
+        monkeypatch.setenv("MY_GW_KEY", "sk-bad-gw-key")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(self._gateway_endpoints()))
+        key_pool.reset_shared_pools()
+
+        try:
+            pool = key_pool.shared_pool("MY_GW_KEY")
+            assert pool is not None
+            pool.retire("sk-bad-gw-key", key_pool.Retirement.AUTH_FAILED)
+
+            target = "endpoint/auth-gw/qwen4"
+            with pytest.raises(EndpointCredentialError):
+                apply_endpoint_kwargs(target, {"model": target})
+
+            called = False
+
+            async def fail_if_called(**_kwargs):
+                nonlocal called
+                called = True
+
+            with (
+                patch("litellm.acompletion", side_effect=fail_if_called),
+                pytest.raises(EndpointCredentialError),
+            ):
+                await acompletion(model=target, messages=[{"role": "user", "content": "hi"}])
+            assert called is False
+        finally:
+            key_pool.reset_shared_pools()
+
+
+class TestCommercialEndpointCostAccounting:
+    """Commercial endpoints carry token pricing so spend caps and cost breakers fire."""
+
+    def test_commercial_endpoint_pricing_flows_to_llm_client_cost(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from robothor.engine.llm_client import LLMClient
+        from robothor.engine.model_registry import get_model_limits
+
+        endpoints_cfg = [
+            {
+                "id": "paid-gw",
+                "base_url": "https://paid.example.com/v1",
+                "api_key_env": "PAID_GW_KEY",
+                "locality": "commercial",
+                "models": ["qwen4-pro"],
+                "input_cost_per_token": 0.0000015,
+                "output_cost_per_token": 0.000006,
+            }
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+
+        model_id = "endpoint/paid-gw/qwen4-pro"
+        limits = get_model_limits(model_id)
+        assert limits.input_cost_per_token == pytest.approx(0.0000015)
+        assert limits.output_cost_per_token == pytest.approx(0.000006)
+
+        resp = SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens=10_000, completion_tokens=2_000),
+        )
+        cost = LLMClient()._response_cost(
+            response=resp,
+            model_used=model_id,
+            models=[model_id],
+            input_tokens=10_000,
+            output_tokens=2_000,
+            cache_creation_tokens=0,
+            cache_read_tokens=0,
+        )
+        # 10,000 * 0.0000015 + 2,000 * 0.000006 = 0.015 + 0.012 = 0.027
+        assert cost == pytest.approx(0.027)
+        assert cost > 0.0
+
+    async def test_commercial_endpoint_dispatch_tags_response_model_for_cost_accounting(
+        self, monkeypatch
+    ):
+        """Production agent path: response.model is tagged back to endpoint/<id>/<model>."""
+        from types import SimpleNamespace
+
+        from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+        from robothor.engine import key_pool
+        from robothor.engine.llm_client import LLMClient, llm_call
+        from robothor.engine.pooled_completion import acompletion
+
+        endpoints_cfg = [
+            {
+                "id": "paid-gw",
+                "base_url": "https://paid.example.com/v1",
+                "api_key_env": "PAID_GW_KEY",
+                "locality": "commercial",
+                "models": ["qwen4-pro"],
+                "input_cost_per_token": 0.0000015,
+                "output_cost_per_token": 0.000006,
+            }
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        monkeypatch.setenv("PAID_GW_KEY", "sk-paid-gw-test")
+        key_pool.reset_shared_pools()
+
+        model_id = "endpoint/paid-gw/qwen4-pro"
+
+        async def fake_acompletion(**kwargs):
+            # Simulate LiteLLM returning the upstream model name, NOT endpoint/<id>/<model>
+            if kwargs.get("stream"):
+
+                async def _stream():
+                    yield ModelResponseStream(
+                        model="qwen4-pro",
+                        choices=[
+                            StreamingChoices(
+                                delta=Delta(content="streamed paid"),
+                                finish_reason="stop",
+                            )
+                        ],
+                        usage={"prompt_tokens": 10_000, "completion_tokens": 2_000},
+                    )
+
+                return _stream()
+            return SimpleNamespace(
+                model="qwen4-pro",
+                choices=[SimpleNamespace(message=SimpleNamespace(content="paid reply"))],
+                usage=SimpleNamespace(prompt_tokens=10_000, completion_tokens=2_000),
+            )
+
+        try:
+            client = LLMClient()
+            with patch("litellm.acompletion", side_effect=fake_acompletion):
+                resp = await client._call_llm(
+                    [{"role": "user", "content": "hi"}],
+                    [model_id],
+                    [],
+                    broken_models=set(),
+                )
+                assert resp is not None
+                # Exactly what run_llm_calls.py:217 computes:
+                model_used = getattr(resp, "model", "") or model_id
+                assert model_used == model_id
+                cost = client._response_cost(
+                    response=resp,
+                    model_used=model_used,
+                    models=[model_id],
+                    input_tokens=10_000,
+                    output_tokens=2_000,
+                    cache_creation_tokens=0,
+                    cache_read_tokens=0,
+                )
+                assert cost == pytest.approx(0.027)
+
+                stream_resp = await client._call_llm_streaming(
+                    [{"role": "user", "content": "hi"}],
+                    [model_id],
+                    [],
+                    broken_models=set(),
+                )
+                assert stream_resp is not None
+                assert getattr(stream_resp, "model", "") == model_id
+
+                aux_resp = await llm_call(
+                    messages=[{"role": "user", "content": "hi"}],
+                    model=model_id,
+                    max_retries=1,
+                )
+                assert getattr(aux_resp, "model", "") == model_id
+
+                pooled_resp = await acompletion(
+                    model=model_id,
+                    messages=[{"role": "user", "content": "hi"}],
+                )
+                assert getattr(pooled_resp, "model", "") == model_id
+        finally:
+            key_pool.reset_shared_pools()
+
+    def test_commercial_endpoint_with_zero_cost_logs_warning(self, monkeypatch, caplog):
+        import logging
+
+        endpoints_cfg = [
+            {
+                "id": "unpriced-commercial",
+                "base_url": "https://unpriced.example.com/v1",
+                "locality": "commercial",
+                "models": ["some-model"],
+            }
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        with caplog.at_level(logging.WARNING, logger="robothor.engine.endpoints"):
+            eps = get_endpoints()
+        assert "unpriced-commercial" in eps
+        assert any(
+            "unpriced-commercial" in rec.message and "cost" in rec.message.lower()
+            for rec in caplog.records
+        )

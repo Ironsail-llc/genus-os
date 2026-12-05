@@ -67,11 +67,11 @@ _VALID_HONESTY_SUITE_MODES = frozenset(("off", "observe", "enforce"))
 StepEfficiencyMode = Literal["off", "observe", "enforce"]
 _VALID_STEP_EFFICIENCY_MODES = frozenset(("off", "observe", "enforce"))
 
-# The three observation controls. Same three rungs, same reason as the two
-# above — none of them blocks an operator-visible action, so none has an
-# "alert" rung — and all three default to `observe`, which on this ladder means
-# "log what enforce would have done and change nothing about the run". See
-# truncation_ledger_mode(), act_observe_mode(), verdict_commitment_mode().
+# The observation controls. Same three rungs, same reason as the two above —
+# none of them blocks an operator-visible action, so none has an "alert" rung —
+# and both default to `observe`, which on this ladder means "log what enforce
+# would have done and change nothing about the run". See
+# truncation_ledger_mode(), act_observe_mode().
 ObservationMode = Literal["off", "observe", "enforce"]
 _VALID_OBSERVATION_MODES = frozenset(("off", "observe", "enforce"))
 
@@ -711,23 +711,6 @@ def act_observe_mode() -> ObservationMode:
     and an agent that has genuinely finished must be able to finish.
     """
     return _observation_mode("ROBOTHOR_ACT_OBSERVE_MODE")
-
-
-def verdict_commitment_mode() -> ObservationMode:
-    """Rollout mode for one-verdict-per-item in a classification deliverable.
-
-    The only one of the three that touches model JUDGEMENT, which is why it has
-    its own flag and why it stays at ``observe`` on the fleet until it has been
-    probed with a real double-verdict artefact rather than a log line it prints
-    itself. Measured case: the agent found a planted QA marker on a message,
-    filed it as Critical #1 with two named owners anyway, and appended "please
-    verify whether this is a live incident". The rubric was binary and a
-    top-of-report P0 is an escalation whatever the footnote says.
-
-    ``observe`` logs the finding; ``enforce`` re-asks once, and only when the
-    task asked the agent to classify, triage, route or prioritise.
-    """
-    return _observation_mode("ROBOTHOR_VERDICT_COMMITMENT_MODE")
 
 
 def do_not_contact_mode() -> DoNotContactMode:

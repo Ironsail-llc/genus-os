@@ -91,9 +91,48 @@ class TestItPacesOnTemperature:
                 pass
 
     async def test_interactive_still_gets_through_when_hot(self, temp):
-        """A person is waiting. Pacing must never lock the operator out."""
+        """A person is waiting. Pacing must never lock the operator out below critical heat."""
         gate = lg.LocalInferenceGate(slots=2)
         temp(lg.PACE_ALL_C + 2)
+        async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.5):
+            pass
+
+    async def test_interactive_is_paced_at_critical_heat_and_resumes_below_throttle(self, temp):
+        """Even interactive turns stop at CRITICAL_HEAT_C (90C) so hardware never hard-cuts."""
+        gate = lg.LocalInferenceGate(slots=2)
+        temp(lg.CRITICAL_HEAT_C + 1.0)
+        with pytest.raises(lg.LocalCapacityBusyError):
+            async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.15):
+                pass
+        # Latched above PACE_ALL_C to prevent 89.9/90.0C oscillation
+        temp(lg.CRITICAL_HEAT_C - 1.0)
+        with pytest.raises(lg.LocalCapacityBusyError):
+            async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.15):
+                pass
+        # Resumes once package cools to PACE_ALL_C or below
+        temp(lg.PACE_ALL_C)
+        async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.5):
+            pass
+
+    async def test_critical_latch_does_not_flap_when_pace_all_exceeds_critical(
+        self, temp, monkeypatch
+    ):
+        """If an operator raises PACE_ALL_C >= CRITICAL_HEAT_C, the latch still holds."""
+        monkeypatch.setattr(lg, "PACE_ALL_C", lg.CRITICAL_HEAT_C + 2.0)
+        gate = lg.LocalInferenceGate(slots=2)
+        temp(lg.CRITICAL_HEAT_C + 1.0)
+        with pytest.raises(lg.LocalCapacityBusyError):
+            async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.1):
+                pass
+        # Must stay latched at 91C and 89C even though PACE_ALL_C is 92C
+        with pytest.raises(lg.LocalCapacityBusyError):
+            async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.1):
+                pass
+        temp(lg.CRITICAL_HEAT_C - 1.0)
+        assert gate.is_critical_heat() is True
+        # Releases only once cooled to CRITICAL_HEAT_C - 5.0
+        temp(lg.CRITICAL_HEAT_C - 5.0)
+        assert gate.is_critical_heat() is False
         async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.5):
             pass
 

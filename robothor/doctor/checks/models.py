@@ -29,6 +29,43 @@ __all__ = ["CHECKS"]
 _PROBE_PROMPT = "ping"
 
 
+def _configured_endpoints() -> list[tuple[str, str, list[str]]]:
+    """Configured custom ``ROBOTHOR_INFERENCE_ENDPOINTS`` ready for dispatch.
+
+    Authenticated endpoints report only ``pool.fingerprint(key)`` (never raw
+    key material) and are omitted when their required ``api_key_env`` has no
+    available key. Under ``InferenceProfile.LOCAL``, non-local endpoints are
+    excluded.
+    """
+    from robothor.engine.endpoints import (
+        InferenceProfile,
+        Locality,
+        get_endpoints,
+        inference_profile,
+    )
+    from robothor.engine.key_pool import shared_pool
+
+    profile = inference_profile()
+    found: list[tuple[str, str, list[str]]] = []
+    for ep in get_endpoints().values():
+        if profile is InferenceProfile.LOCAL and ep.locality is not Locality.LOCAL:
+            continue
+        if ep.api_key_env:
+            pool = shared_pool(ep.api_key_env)
+            key = pool.current() if pool is not None else None
+            if key is not None and pool is not None:
+                found.append(
+                    (
+                        f"endpoint:{ep.id}",
+                        f"Endpoint {ep.id}",
+                        [f"env/active {pool.fingerprint(key)}"],
+                    )
+                )
+        else:
+            found.append((f"endpoint:{ep.id}", f"Endpoint {ep.id}", ["endpoint/unauthenticated"]))
+    return found
+
+
 def _configured() -> list[tuple[str, str, list[str]]]:
     """``(provider id, label, slot descriptions)`` for every configured provider."""
     from robothor.engine import key_pool
@@ -44,6 +81,7 @@ def _configured() -> list[tuple[str, str, list[str]]]:
                     [f"{slot.source}/{slot.state} {slot.fingerprint}" for slot in slots],
                 )
             )
+    found.extend(_configured_endpoints())
     return found
 
 
@@ -135,6 +173,26 @@ def _fleet_model() -> str:
     for spec in key_pool.PROVIDERS:
         if key_pool.resolve_keys(spec.id):
             return spec.default_model
+
+    from robothor.engine.endpoints import (
+        ENDPOINT_PREFIX,
+        InferenceProfile,
+        Locality,
+        get_endpoints,
+        inference_profile,
+    )
+
+    profile = inference_profile()
+    for ep in get_endpoints().values():
+        if profile is InferenceProfile.LOCAL and ep.locality is not Locality.LOCAL:
+            continue
+        if not ep.models:
+            continue
+        if ep.api_key_env:
+            pool = key_pool.shared_pool(ep.api_key_env)
+            if pool is None or pool.current() is None:
+                continue
+        return f"{ENDPOINT_PREFIX}{ep.id}/{ep.models[0]}"
     return ""
 
 
@@ -272,6 +330,11 @@ async def _ollama(ctx: DoctorContext) -> Result:
     on the commonest install: every Ollama setting on its default, and the fleet
     using it anyway.
     """
+    from robothor.engine.endpoints import InferenceProfile, inference_profile
+
+    if inference_profile() is InferenceProfile.CLOUD:
+        return skip("cloud inference profile — Ollama is not required")
+
     ollama = ctx.settings.ollama
     base = ollama.base_url
     in_use, why = await ctx.run_blocking(_ollama_in_use)
@@ -285,6 +348,30 @@ async def _ollama(ctx: DoctorContext) -> Result:
         return ok(f"{base} answered {response.status}")
     reported = response.error or f"HTTP {response.status}"
     return fail(f"{base} did not answer: {reported} ({why})")
+
+
+def _local_endpoint_models() -> list[str]:
+    """Every ``endpoint/<id>/<model>`` in the fleet's chain pointing at a LOCAL endpoint."""
+    from robothor.engine.endpoints import is_local_endpoint_model
+
+    try:
+        return [model for model in _fleet_models() if is_local_endpoint_model(model)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _openai_model_ids(body: str) -> set[str]:
+    import json
+
+    try:
+        payload = json.loads(body or "{}")
+    except ValueError:
+        return set()
+    return {
+        str(entry.get("id") or "")
+        for entry in (payload.get("data") or [])
+        if isinstance(entry, dict) and entry.get("id")
+    }
 
 
 def _local_models() -> list[str]:
@@ -326,6 +413,26 @@ def _carried_as(name: str, windows: dict[str, int]) -> str | None:
     return None
 
 
+def _endpoint_auth_headers(api_key_env: str) -> dict[str, str] | None:
+    """Bearer header for an authenticated local endpoint via ``KeyPool``, or None."""
+    if not api_key_env:
+        return None
+    from robothor.engine.key_pool import shared_pool
+
+    pool = shared_pool(api_key_env)
+    key = pool.current() if pool is not None else None
+    if not key:
+        return None
+    return {"Authorization": f"Bearer {key}"}
+
+
+def _fetch_endpoint(ctx: DoctorContext, url: str, headers: dict[str, str] | None) -> Any:
+    """Invoke ``ctx.fetch`` with optional headers, preserving 1-arg test stub compatibility."""
+    if headers:
+        return ctx.fetch(url, headers=headers)
+    return ctx.fetch(url)
+
+
 async def _local_fallback_ready(ctx: DoctorContext) -> Result:
     """The last fallback can be reached AND can hold a conversation.
 
@@ -336,48 +443,86 @@ async def _local_fallback_ready(ctx: DoctorContext) -> Result:
     sends as ``num_ctx``, and the point compaction fires.
     """
     from robothor.engine.context_fit import fit_for
+    from robothor.engine.endpoints import InferenceProfile, inference_profile, resolve_endpoint
+
+    if inference_profile() is InferenceProfile.CLOUD:
+        return skip("cloud inference profile — local fallback is not required")
 
     models = await ctx.run_blocking(_local_models)
-    if not models:
+    ep_models = await ctx.run_blocking(_local_endpoint_models)
+    if not models and not ep_models:
         return skip("this instance has no local fallback in its model chain")
-    base = (ctx.settings.ollama.base_url or "").rstrip("/")
-    if not base:
-        return fail("a local fallback is configured but no Ollama endpoint is")
-
-    response = await ctx.run_blocking(ctx.fetch, f"{base}/api/tags")
-    if not response.ok:
-        return fail(
-            f"the local fallback's server at {base} did not answer "
-            f"({response.error or f'HTTP {response.status}'}). Consequence: when a "
-            "cloud credential is spent this instance has nothing left to answer "
-            "with — runs fail instead of degrading."
-        )
-    windows = _server_windows(response.body)
 
     problems: list[str] = []
     healthy: list[str] = []
-    for model in models:
-        name = model.split("/", 1)[1]
-        carried = _carried_as(name, windows)
-        if carried is None:
-            problems.append(f"{model} is in the chain but not on the server — `ollama pull {name}`")
-            continue
-        fit = fit_for(model)
-        server_window = windows.get(carried) or 0
-        if server_window and fit.window > server_window:
-            problems.append(
-                f"{model}: the engine asks for num_ctx={fit.window:,} and the model holds "
-                f"{server_window:,} — the server trims the conversation and answers with a "
-                "structural error"
-            )
-            continue
-        if fit.threshold + fit.reserved_output > fit.window:
-            problems.append(
-                f"{model}: compaction fires at {fit.threshold:,} tokens and the answer needs "
-                f"{fit.reserved_output:,}, which overflows its {fit.window:,}-token window"
-            )
-            continue
-        healthy.append(f"{model} ({fit.window:,} ctx, compacts at {fit.threshold:,})")
+
+    if ep_models:
+        probed_endpoints: dict[str, set[str] | None] = {}
+        for model in ep_models:
+            resolved = resolve_endpoint(model)
+            if resolved is None:
+                continue
+            spec, upstream = resolved
+            url = f"{spec.base_url.rstrip('/')}/models"
+            if url not in probed_endpoints:
+                headers = _endpoint_auth_headers(spec.api_key_env)
+                resp = await ctx.run_blocking(_fetch_endpoint, ctx, url, headers)
+                if not resp.ok:
+                    probed_endpoints[url] = None
+                    problems.append(
+                        f"{model}: endpoint {url} did not answer ({resp.error or f'HTTP {resp.status}'})"
+                    )
+                    continue
+                probed_endpoints[url] = _openai_model_ids(resp.body)
+            served = probed_endpoints[url]
+            if served is None:
+                continue
+            if served and upstream not in served:
+                problems.append(
+                    f"{model} is not listed by {url} (served: {', '.join(sorted(served))})"
+                )
+                continue
+            fit = fit_for(model)
+            healthy.append(f"{model} ({fit.window:,} ctx via {spec.base_url})")
+
+    if models:
+        base = (ctx.settings.ollama.base_url or "").rstrip("/")
+        if not base:
+            problems.append("a local Ollama fallback is configured but no Ollama endpoint is")
+        else:
+            response = await ctx.run_blocking(ctx.fetch, f"{base}/api/tags")
+            if not response.ok:
+                problems.append(
+                    f"the local fallback's server at {base} did not answer "
+                    f"({response.error or f'HTTP {response.status}'})"
+                )
+            else:
+                windows = _server_windows(response.body)
+                for model in models:
+                    name = model.split("/", 1)[1]
+                    carried = _carried_as(name, windows)
+                    if carried is None:
+                        problems.append(
+                            f"{model} is in the chain but not on the server — `ollama pull {name}`"
+                        )
+                        continue
+                    fit = fit_for(model)
+                    server_window = windows.get(carried) or 0
+                    if server_window and fit.window > server_window:
+                        problems.append(
+                            f"{model}: the engine asks for num_ctx={fit.window:,} and the model holds "
+                            f"{server_window:,} — the server trims the conversation and answers with a "
+                            "structural error"
+                        )
+                        continue
+                    if fit.threshold + fit.reserved_output > fit.window:
+                        problems.append(
+                            f"{model}: compaction fires at {fit.threshold:,} tokens and the answer needs "
+                            f"{fit.reserved_output:,}, which overflows its {fit.window:,}-token window"
+                        )
+                        continue
+                    healthy.append(f"{model} ({fit.window:,} ctx, compacts at {fit.threshold:,})")
+
     if problems:
         return fail(
             f"{'; '.join(problems)}. Consequence: when a cloud credential is "

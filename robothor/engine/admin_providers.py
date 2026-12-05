@@ -267,6 +267,16 @@ def known_models() -> list[dict[str, Any]]:
         for model_id, limits in plugin_models.items()
         if model_id not in known
     )
+    known.update(plugin_models)
+    try:
+        endpoint_models = model_registry._endpoint_model_limits()
+    except Exception:  # noqa: BLE001 - endpoints never break a model listing
+        endpoint_models = {}
+    models.extend(
+        _model_payload(model_id, limits, "endpoint")
+        for model_id, limits in endpoint_models.items()
+        if model_id not in known
+    )
     return models
 
 

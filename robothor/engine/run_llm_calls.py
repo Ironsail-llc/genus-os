@@ -234,7 +234,7 @@ class LLMCallMixin:
         reasoning = capture_reasoning_fields(assistant_msg)
         if reasoning:
             msg_dict.update(reasoning)
-        if reasoning or has_thinking_blocks(msg_dict):
+        if reasoning or has_thinking_blocks(msg_dict) or (models and model_used != models[0]):
             msg_dict[PRODUCER_MODEL_KEY] = model_used
         if assistant_msg.tool_calls:
             msg_dict["tool_calls"] = [

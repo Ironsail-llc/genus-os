@@ -181,10 +181,61 @@ async def describe_image_bytes(
     """
     import httpx
 
+    from robothor.engine.endpoints import (
+        inference_profile,
+        is_endpoint_model,
+        vision_endpoint_config,
+    )
     from robothor.settings import get_settings
 
     settings = get_settings()
     model = str(settings.ollama.vision_model or "")
+    b64 = base64.b64encode(data).decode("ascii")
+
+    ep = vision_endpoint_config(model)
+    if ep is not None:
+        base_url, ep_model, api_key = ep
+        chosen_model = ep_model or model
+        if not chosen_model:
+            raise RuntimeError("no vision model is configured (ROBOTHOR_VISION_MODEL)")
+        mime = "image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
+        openai_payload: dict[str, Any] = {
+            "model": chosen_model,
+            "messages": [
+                {"role": "system", "content": _VISION_SYSTEM},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt or DEFAULT_VISION_PROMPT},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                    ],
+                },
+            ],
+            "temperature": 0.1,
+            "max_tokens": 1024,
+        }
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(
+                f"{base_url.rstrip('/')}/chat/completions",
+                json=openai_payload,
+                headers=headers,
+            )
+            response.raise_for_status()
+            choices = response.json().get("choices") or []
+            content = str(
+                ((choices[0].get("message") or {}).get("content") if choices else "") or ""
+            ).strip()
+        if not content:
+            raise RuntimeError("the vision model returned nothing")
+        return content
+
+    if is_endpoint_model(model):
+        raise RuntimeError(
+            f"vision model {model!r} is unavailable under inference profile "
+            f"{inference_profile().value!r}"
+        )
+
     if not model:
         raise RuntimeError("no local vision model is configured (ROBOTHOR_VISION_MODEL)")
     payload = {
@@ -194,7 +245,7 @@ async def describe_image_bytes(
             {
                 "role": "user",
                 "content": prompt or DEFAULT_VISION_PROMPT,
-                "images": [base64.b64encode(data).decode("ascii")],
+                "images": [b64],
             },
         ],
         "stream": False,
