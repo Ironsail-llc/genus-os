@@ -202,6 +202,34 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
         supports_thinking=False,
         ttft_hint_ms=9000,  # dense 27B on GB10 — slow, by design for disaster tier
     ),
+    # Local Qwen4 35B-A3B (MoE, 56.4B total / ~3B active), Q4_K_M. Brought up
+    # 2026-12-04 after upgrading Ollama to 0.40.21 on this box: older servers
+    # cannot read the qwen4exp manifest at all ("llama-server binary not found").
+    # Measured here before registering, not assumed: ~55.7 tok/s generation,
+    # native structured tool calls, thinking mode answers correctly, and vision
+    # read "HELLO 42" out of a rendered image exactly. Free to run (no API spend).
+    #
+    # MAX_INPUT is 131_072, NOT the 1_048_576 the model advertises. The engine
+    # sends num_ctx from THIS number, so the two must agree or the server
+    # truncates in silence. 128K covers the heaviest prompt on this box (main:
+    # SOUL + AGENTS + TOOLS + ~187 tool schemas) while keeping the KV cache
+    # small -- qwen4exp puts full attention on only every 4th of its 41 layers
+    # (full_attention_interval=4, head_count_kv=2, key_length=256), so per-token
+    # KV cost is modest and 1M would buy context nothing here can fill.
+    #
+    # Invariant pinned by test_local_tier_residency: max_input_tokens must stay
+    # above proactive_compaction_threshold + max_output. Compaction fires at
+    # min(0.5 x 131_072, 80_000) = 65_536, so max_output must stay under 65_536.
+    "ollama_chat/qwen4:35b-a3b": ModelLimits(
+        max_input_tokens=131_072,
+        max_output_tokens=32_768,
+        default_output_tokens=8_192,
+        input_cost_per_token=0.0,
+        output_cost_per_token=0.0,
+        supports_thinking=True,
+        ttft_hint_ms=2000,  # MoE: ~3B active per token -- fast on GB10
+        accepts_images=True,  # measured 2026-12-04, see note above
+    ),
     # Local Qwen3 8B — was pf-watchdog's configured primary; that agent was
     # retired 2026-08-27 and no live manifest requests this model. Pulled 2026-08-24;
     # before that the manifest named a model no local server carried.

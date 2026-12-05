@@ -623,6 +623,17 @@ def thinking_kwargs_for_call(
         return {"reasoning_effort": _openai_reasoning_effort(model, reduced=reduced)}
     if not get_model_limits(model).supports_thinking:
         return {}
+    if model.startswith("ollama_chat/"):
+        # litellm's ollama route has no `thinking` param to receive the
+        # Anthropic-shaped block below, and it 400s the call before it ever
+        # reaches the server (journal 2026-12-04: qwen4 was the first local
+        # model registered with supports_thinking=True, so the other two
+        # ollama entries never exercised this path). The route DOES take
+        # `reasoning_effort` and maps it onto ollama's own `think` field --
+        # the switch that turns qwen4's reasoning on. Ask in the dialect the
+        # route speaks rather than dropping reasoning entirely. Sits AFTER the
+        # supports_thinking gate so a local model that opts out still gets {}.
+        return {"reasoning_effort": _openai_reasoning_effort(model, reduced=reduced)}
     return _thinking_kwargs(model, max_tokens, reduced=reduced)
 
 
