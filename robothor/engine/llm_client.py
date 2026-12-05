@@ -58,6 +58,7 @@ from robothor.engine.endpoints import (
     endpoint_thinking_kwargs,
     inference_profile,
     is_endpoint_model,
+    is_local_candidate,
     select_spillover_candidates,
     spillover_enabled,
     tag_endpoint_response,
@@ -1536,6 +1537,10 @@ async def llm_call(
         # An empty chain would otherwise fall out of the loop and return
         # None, which every caller here treats as "the model abstained".
         raise ValueError("llm_call: no model to call")
+    if inference_profile() is InferenceProfile.LOCAL:
+        chain = [m for m in chain if is_local_candidate(m)]
+        if not chain:
+            raise RuntimeError("local inference profile blocks non-local model dispatch")
 
     kwargs: dict[str, Any] = {
         "model": chain[0],
@@ -1734,8 +1739,22 @@ def _resolve_models_for_dispatch(models: list[str], messages: list[dict[str, Any
         lane = str(current_lane())
     except Exception:  # noqa: BLE001
         lane = "normal"
-    active_turn = any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
-    return select_spillover_candidates(models[0], models[1:], lane=lane, active_turn=active_turn)
+    active_turn = False
+    last_model: str | None = None
+    for msg in reversed(messages):
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            active_turn = True
+            tag = msg.get("_model")
+            if isinstance(tag, str) and tag.strip():
+                last_model = tag.strip()
+            break
+    return select_spillover_candidates(
+        models[0],
+        models[1:],
+        lane=lane,
+        active_turn=active_turn,
+        last_model=last_model,
+    )
 
 
 def _bind_attempt_key(pool: Any, kwargs: dict[str, Any]) -> str | None:

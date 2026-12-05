@@ -29,6 +29,43 @@ __all__ = ["CHECKS"]
 _PROBE_PROMPT = "ping"
 
 
+def _configured_endpoints() -> list[tuple[str, str, list[str]]]:
+    """Configured custom ``ROBOTHOR_INFERENCE_ENDPOINTS`` ready for dispatch.
+
+    Authenticated endpoints report only ``pool.fingerprint(key)`` (never raw
+    key material) and are omitted when their required ``api_key_env`` has no
+    available key. Under ``InferenceProfile.LOCAL``, non-local endpoints are
+    excluded.
+    """
+    from robothor.engine.endpoints import (
+        InferenceProfile,
+        Locality,
+        get_endpoints,
+        inference_profile,
+    )
+    from robothor.engine.key_pool import shared_pool
+
+    profile = inference_profile()
+    found: list[tuple[str, str, list[str]]] = []
+    for ep in get_endpoints().values():
+        if profile is InferenceProfile.LOCAL and ep.locality is not Locality.LOCAL:
+            continue
+        if ep.api_key_env:
+            pool = shared_pool(ep.api_key_env)
+            key = pool.current() if pool is not None else None
+            if key is not None and pool is not None:
+                found.append(
+                    (
+                        f"endpoint:{ep.id}",
+                        f"Endpoint {ep.id}",
+                        [f"env/active {pool.fingerprint(key)}"],
+                    )
+                )
+        else:
+            found.append((f"endpoint:{ep.id}", f"Endpoint {ep.id}", ["endpoint/unauthenticated"]))
+    return found
+
+
 def _configured() -> list[tuple[str, str, list[str]]]:
     """``(provider id, label, slot descriptions)`` for every configured provider."""
     from robothor.engine import key_pool
@@ -44,6 +81,7 @@ def _configured() -> list[tuple[str, str, list[str]]]:
                     [f"{slot.source}/{slot.state} {slot.fingerprint}" for slot in slots],
                 )
             )
+    found.extend(_configured_endpoints())
     return found
 
 
@@ -62,10 +100,6 @@ async def _keys(ctx: DoctorContext) -> Result:
     except Exception as exc:  # noqa: BLE001 - a broken pool is a failure, not a crash
         return fail(f"cannot read the credential pool: {type(exc).__name__}")
     if not found:
-        from robothor.engine.endpoints import InferenceProfile, inference_profile, local_endpoints
-
-        if inference_profile() is InferenceProfile.LOCAL and local_endpoints():
-            return ok("local inference profile: using configured local endpoint(s)")
         return fail(
             "no provider credential is configured — set one with "
             "'genus config set OPENROUTER_API_KEY ...' or from the Helm's Providers page"
@@ -139,6 +173,26 @@ def _fleet_model() -> str:
     for spec in key_pool.PROVIDERS:
         if key_pool.resolve_keys(spec.id):
             return spec.default_model
+
+    from robothor.engine.endpoints import (
+        ENDPOINT_PREFIX,
+        InferenceProfile,
+        Locality,
+        get_endpoints,
+        inference_profile,
+    )
+
+    profile = inference_profile()
+    for ep in get_endpoints().values():
+        if profile is InferenceProfile.LOCAL and ep.locality is not Locality.LOCAL:
+            continue
+        if not ep.models:
+            continue
+        if ep.api_key_env:
+            pool = key_pool.shared_pool(ep.api_key_env)
+            if pool is None or pool.current() is None:
+                continue
+        return f"{ENDPOINT_PREFIX}{ep.id}/{ep.models[0]}"
     return ""
 
 
@@ -359,6 +413,26 @@ def _carried_as(name: str, windows: dict[str, int]) -> str | None:
     return None
 
 
+def _endpoint_auth_headers(api_key_env: str) -> dict[str, str] | None:
+    """Bearer header for an authenticated local endpoint via ``KeyPool``, or None."""
+    if not api_key_env:
+        return None
+    from robothor.engine.key_pool import shared_pool
+
+    pool = shared_pool(api_key_env)
+    key = pool.current() if pool is not None else None
+    if not key:
+        return None
+    return {"Authorization": f"Bearer {key}"}
+
+
+def _fetch_endpoint(ctx: DoctorContext, url: str, headers: dict[str, str] | None) -> Any:
+    """Invoke ``ctx.fetch`` with optional headers, preserving 1-arg test stub compatibility."""
+    if headers:
+        return ctx.fetch(url, headers=headers)
+    return ctx.fetch(url)
+
+
 async def _local_fallback_ready(ctx: DoctorContext) -> Result:
     """The last fallback can be reached AND can hold a conversation.
 
@@ -391,7 +465,8 @@ async def _local_fallback_ready(ctx: DoctorContext) -> Result:
             spec, upstream = resolved
             url = f"{spec.base_url.rstrip('/')}/models"
             if url not in probed_endpoints:
-                resp = await ctx.run_blocking(ctx.fetch, url)
+                headers = _endpoint_auth_headers(spec.api_key_env)
+                resp = await ctx.run_blocking(_fetch_endpoint, ctx, url, headers)
                 if not resp.ok:
                     probed_endpoints[url] = None
                     problems.append(

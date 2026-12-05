@@ -17,6 +17,7 @@ the guard already owns the genuinely protective actions.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from dataclasses import dataclass
@@ -77,7 +78,15 @@ def read_max_temperature_c() -> float | None:
     None means *unknown*, and callers must treat it as such. A missing sensor
     is not a cool machine -- on a laptop with no readable zones, defaulting to
     "nominal" would run it flat out into a firmware hard-cut.
+
+    Under ``InferenceProfile.CLOUD`` there is no local GPU to protect, so sysfs
+    thermal zones are never probed and cloud concurrency is never derated.
     """
+    with contextlib.suppress(Exception):
+        from robothor.engine.endpoints import InferenceProfile, inference_profile
+
+        if inference_profile() is InferenceProfile.CLOUD:
+            return None
     hottest: float | None = None
     try:
         for zone in Path(_THERMAL_ROOT).glob(_THERMAL_PATTERN):

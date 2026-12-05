@@ -33,7 +33,13 @@ async def acompletion(*, model: str, **kwargs: Any) -> Any:
     """
     import litellm
 
-    from robothor.engine.endpoints import apply_endpoint_kwargs, tag_endpoint_response
+    from robothor.engine.endpoints import (
+        InferenceProfile,
+        apply_endpoint_kwargs,
+        inference_profile,
+        is_local_candidate,
+        tag_endpoint_response,
+    )
     from robothor.engine.key_pool import api_key_for_model
     from robothor.engine.llm_client import (
         _local_slot,
@@ -44,6 +50,8 @@ async def acompletion(*, model: str, **kwargs: Any) -> Any:
     from robothor.engine.request_budget import RequestBudgetError, bounded_completion
 
     orig_model = model
+    if inference_profile() is InferenceProfile.LOCAL and not is_local_candidate(orig_model):
+        raise RuntimeError("local inference profile blocks non-local model dispatch")
     # Auxiliary calls have no LLMClient kwargs builder. Preserve the owning
     # agent's reviewed route before budget quotation and credential admission.
     apply_provider_order(orig_model, kwargs)

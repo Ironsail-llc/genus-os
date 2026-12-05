@@ -104,8 +104,10 @@ cloud token gateway and commercial fallback for burst load or thermal pressure:
   **same-model `self_hosted_cloud` first** (preserving `reasoning_content` replay
   continuity across the spillover), then other `self_hosted_cloud` endpoints, then
   `commercial` fallbacks, keeping local as the tail fallback.
-- Active multi-turn loops stay sticky on the local prefix cache unless a hard
-  error or critical thermal threshold (`>= 90C`) occurs.
+- Active multi-turn loops stay sticky on the local prefix cache under queue
+  contention, and spill cleanly when local is thermally paced or at critical
+  heat (`>= 90C`); once spilled, subsequent turns stay sticky on the spilled
+  cloud endpoint.
 - `interactive` turns retain priority local access unless critical thermal
   (`>= 90C`) is reached.
 
@@ -130,6 +132,7 @@ For air-gapped or zero-egress environments:
 export ROBOTHOR_INFERENCE_PROFILE=local
 export ROBOTHOR_INFERENCE_ENDPOINTS=/etc/robothor/endpoints.yaml
 export ROBOTHOR_VISION_URL=http://127.0.0.1:8000/v1
+export ROBOTHOR_VISION_MODEL=Qwen4-35B-A3B
 ```
 
 ## Serving Engine Recipes

@@ -322,6 +322,47 @@ class TestPooledCompletionAndReasoningReplay:
         assert observed["kwargs"]["api_base"] == "http://127.0.0.1:8000/v1"
         assert observed["kwargs"]["api_key"] == "not-needed"
 
+    async def test_pooled_completion_preserves_caller_reduced_thinking_kwargs(self, monkeypatch):
+        """Caller-supplied reduced=True thinking kwargs survive apply_endpoint_kwargs."""
+        from robothor.engine import key_pool
+        from robothor.engine.llm_client import thinking_kwargs_for_call
+        from robothor.engine.pooled_completion import acompletion
+        from robothor.llm import local_gate as lg
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(_sample_endpoints_payload()))
+        monkeypatch.setenv("CLOUD_GPU_API_KEY", "sk-cloud-reduced-test")
+        key_pool.reset_shared_pools()
+        gate = lg.LocalInferenceGate(slots=1)
+        monkeypatch.setattr(lg, "_GATE", gate)
+        monkeypatch.setattr(lg, "_read_temperature_c", lambda: 50.0)
+
+        captured: list[dict] = []
+
+        async def fake_acompletion(**kwargs):
+            captured.append(dict(kwargs))
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+        try:
+            with patch("litellm.acompletion", side_effect=fake_acompletion):
+                qwen_model = "endpoint/local-qwen4/Qwen4-35B-A3B"
+                await acompletion(
+                    model=qwen_model,
+                    messages=[{"role": "user", "content": "summarize"}],
+                    **thinking_kwargs_for_call(qwen_model, 4096, reduced=True),
+                )
+                openai_model = "endpoint/cloud-gpu/Qwen4-35B-A3B"
+                await acompletion(
+                    model=openai_model,
+                    messages=[{"role": "user", "content": "summarize"}],
+                    **thinking_kwargs_for_call(openai_model, 4096, reduced=True),
+                )
+        finally:
+            key_pool.reset_shared_pools()
+
+        assert len(captured) == 2
+        assert captured[0]["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
+        assert captured[1]["reasoning_effort"] == "low"
+
     def test_reasoning_replay_preserves_across_local_and_cloud_same_model(self):
         from robothor.engine.reasoning_replay import same_model, strip_reasoning_for_model
 

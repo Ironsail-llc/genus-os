@@ -307,6 +307,16 @@ def _explicit_inference_profile() -> InferenceProfile | None:
     return None
 
 
+def _fleet_has_ollama() -> bool:
+    """True when the fleet's model chain routes through local Ollama."""
+    try:
+        from robothor.engine.config import fleet_uses_ollama
+
+        return bool(fleet_uses_ollama())
+    except Exception:  # noqa: BLE001 - auto profile detection must never crash
+        return False
+
+
 def inference_profile() -> InferenceProfile:
     """Effective deployment inference profile (cloud, hybrid, or local)."""
     raw = _raw_setting("ROBOTHOR_INFERENCE_PROFILE", "inference_profile").lower()
@@ -318,7 +328,7 @@ def inference_profile() -> InferenceProfile:
     if eps:
         has_local = any(ep.locality is Locality.LOCAL for ep in eps)
         has_cloud = any(ep.locality is not Locality.LOCAL for ep in eps)
-        if has_cloud and not has_local:
+        if has_cloud and not has_local and not _fleet_has_ollama():
             return InferenceProfile.CLOUD
     return InferenceProfile.HYBRID
 
@@ -331,14 +341,14 @@ def spillover_enabled() -> bool:
     unexpectedly billing commercial APIs on queue saturation. Enabled only when:
 
     - ``ROBOTHOR_INFERENCE_PROFILE`` is explicitly set to ``"hybrid"``, OR
-    - ``ROBOTHOR_INFERENCE_PROFILE`` is unset and at least one
+    - the effective profile is ``HYBRID`` (auto mode) and at least one
       ``Locality.SELF_HOSTED_CLOUD`` endpoint is configured.
     """
-    explicit = _explicit_inference_profile()
-    if explicit is InferenceProfile.HYBRID:
-        return True
-    if explicit in (InferenceProfile.CLOUD, InferenceProfile.LOCAL):
+    profile = inference_profile()
+    if profile in (InferenceProfile.CLOUD, InferenceProfile.LOCAL):
         return False
+    if _explicit_inference_profile() is InferenceProfile.HYBRID:
+        return True
     return any(ep.locality is Locality.SELF_HOSTED_CLOUD for ep in get_endpoints().values())
 
 
@@ -490,13 +500,19 @@ def apply_endpoint_kwargs(
         kwargs.pop("reasoning_effort", None)
         extra_body = dict(kwargs.get("extra_body") or {})
         tpl = dict(extra_body.get("chat_template_kwargs") or {})
-        tpl["enable_thinking"] = not reduced
+        if reduced:
+            tpl["enable_thinking"] = False
+        else:
+            tpl.setdefault("enable_thinking", True)
         extra_body["chat_template_kwargs"] = tpl
         kwargs["extra_body"] = extra_body
     elif dialect in (ReasoningDialect.OPENAI, ReasoningDialect.OLLAMA):
         kwargs.pop("thinking", None)
         if spec.supports_thinking:
-            kwargs["reasoning_effort"] = _effort_string(reduced=reduced)
+            if reduced:
+                kwargs["reasoning_effort"] = "low"
+            else:
+                kwargs.setdefault("reasoning_effort", _effort_string(reduced=False))
         else:
             kwargs.pop("reasoning_effort", None)
     elif dialect is ReasoningDialect.ANTHROPIC:
@@ -508,8 +524,13 @@ def apply_endpoint_kwargs(
     return kwargs
 
 
-def _is_local_candidate(model: str) -> bool:
+def is_local_candidate(model: str) -> bool:
+    """True when ``model`` targets local Ollama or a configured ``Locality.LOCAL`` endpoint."""
     return model.startswith(("ollama_chat/", "ollama/")) or is_local_endpoint_model(model)
+
+
+def _is_local_candidate(model: str) -> bool:
+    return is_local_candidate(model)
 
 
 def _candidate_locality(model: str) -> Locality:
@@ -527,6 +548,7 @@ def select_spillover_candidates(
     *,
     lane: str = "normal",
     active_turn: bool = False,
+    last_model: str | None = None,
 ) -> list[str]:
     """Order ``[model, *fallback_chain]`` according to profile, thermal load, and lane.
 
@@ -535,7 +557,10 @@ def select_spillover_candidates(
     - ``hybrid`` profile: when targeting a ``LOCAL`` endpoint and ``local_gate`` is
       hot or busy, reorder to prefer same-model ``SELF_HOSTED_CLOUD``, then other
       ``SELF_HOSTED_CLOUD``, then ``COMMERCIAL``, keeping local as tail fallback.
-      Active multi-turn loops stay sticky and interactive traffic keeps local priority
+      Active multi-turn loops stay sticky on local only under queue contention
+      (not when thermally paced, because ``_local_slot`` would stall them), and
+      once a turn has spilled to a non-local model in the chain, subsequent turns
+      stay sticky on that spilled model. Interactive traffic keeps local priority
       unless critical thermal (>= 90C) is reached.
     """
     candidates: list[str] = []
@@ -545,13 +570,18 @@ def select_spillover_candidates(
 
     profile = inference_profile()
     if profile is InferenceProfile.LOCAL:
-        return [m for m in candidates if _is_local_candidate(m)]
-    if not spillover_enabled():
+        return [m for m in candidates if is_local_candidate(m)]
+    if profile is InferenceProfile.CLOUD or not spillover_enabled():
         return candidates
 
     # Hybrid spillover: applies only when targeting a LOCAL endpoint/model.
-    if not _is_local_candidate(model):
+    if not is_local_candidate(model):
         return candidates
+
+    # Already spilled to a non-local model in this conversation: stay sticky
+    # on that cloud model rather than bouncing back to a hot/busy local host.
+    if last_model and not is_local_candidate(last_model) and last_model in candidates:
+        return [last_model, *[c for c in candidates if c != last_model]]
 
     from robothor.llm.local_gate import Lane, gate
 
@@ -563,12 +593,12 @@ def select_spillover_candidates(
     local = gate()
     critical = local.is_critical_heat()
     if not critical:
-        if active_turn:
-            return candidates
         if gate_lane is Lane.INTERACTIVE:
             return candidates
-        hot_or_busy, _reason = local.is_hot_or_busy(gate_lane)
+        hot_or_busy, reason = local.is_hot_or_busy(gate_lane)
         if not hot_or_busy:
+            return candidates
+        if active_turn and reason not in ("thermal_pacing", "critical_heat"):
             return candidates
 
     from robothor.engine.reasoning_replay import same_model
@@ -593,22 +623,44 @@ def select_spillover_candidates(
     return [*same_self_hosted, *other_self_hosted, *commercial, *local_tail]
 
 
-def _has_ollama_vision_model(fallback_model: str) -> bool:
-    """True when a non-endpoint Ollama vision model is configured for this call."""
-    if fallback_model and not is_endpoint_model(fallback_model):
+def _vision_model_explicitly_configured() -> bool:
+    """True when ``ROBOTHOR_VISION_MODEL`` / ``ollama.vision_model`` was explicitly set."""
+    if (process_env_get("ROBOTHOR_VISION_MODEL", "") or "").strip():
         return True
+    try:
+        from robothor.settings import get_settings
+
+        return "vision_model" in get_settings().ollama.model_fields_set
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_explicit_ollama_vision_model() -> bool:
+    """True when an explicit non-endpoint Ollama vision model was configured."""
     env_model = (process_env_get("ROBOTHOR_VISION_MODEL", "") or "").strip()
-    return bool(env_model and not is_endpoint_model(env_model))
+    if env_model:
+        return not is_endpoint_model(env_model)
+    with contextlib.suppress(Exception):
+        from robothor.settings import get_settings
+
+        ollama = get_settings().ollama
+        if "vision_model" in ollama.model_fields_set:
+            val = str(ollama.vision_model or "").strip()
+            return bool(val and not is_endpoint_model(val))
+    return False
 
 
 def vision_endpoint_config(fallback_model: str = "") -> tuple[str, str, str] | None:
     """Return ``(base_url, model, api_key)`` for OpenAI-compatible vision, or None.
 
     Checks ``ROBOTHOR_VISION_URL`` first, then an explicit ``endpoint/`` ref in
-    ``fallback_model``, and finally configured ``supports_images=True`` endpoints
-    when no Ollama vision model is configured (or in ``cloud`` profile).
-    Under ``ROBOTHOR_INFERENCE_PROFILE=local``, non-``LOCAL`` endpoints are
-    strictly excluded to guarantee zero cloud image egress.
+    ``fallback_model``, and finally configured ``supports_images=True`` endpoints.
+    A ``Locality.LOCAL`` ``supports_images=True`` endpoint is selected unless
+    ``ROBOTHOR_VISION_MODEL`` was explicitly configured to a non-endpoint Ollama
+    model. Non-local (``SELF_HOSTED_CLOUD`` / ``COMMERCIAL``) endpoints never
+    hijack Ollama outside ``InferenceProfile.CLOUD``. Under
+    ``ROBOTHOR_INFERENCE_PROFILE=local``, non-``LOCAL`` endpoints are strictly
+    excluded to guarantee zero cloud image egress.
     Credentials always resolve through ``KeyPool`` (or ``"not-needed"`` on loopback).
     """
     from robothor.engine.key_pool import shared_pool
@@ -621,12 +673,22 @@ def vision_endpoint_config(fallback_model: str = "") -> tuple[str, str, str] | N
         key = str(pool.current()) if pool is not None and pool.current() is not None else ""
         if not key:
             key = (process_env_get("ROBOTHOR_VISION_API_KEY", "") or "").strip()
-        if not key and _is_loopback_url(vision_url):
-            key = "not-needed"
         model = fallback_model
         resolved = resolve_endpoint(model)
+        matched = next(
+            (ep for ep in get_endpoints().values() if ep.base_url.rstrip("/") == vision_url),
+            None,
+        )
         if resolved is not None:
             model = resolved[1]
+        elif not _vision_model_explicitly_configured() and matched is not None and matched.models:
+            model = matched.models[0]
+        if not key and matched is not None and matched.api_key_env:
+            ep_pool = shared_pool(matched.api_key_env)
+            if ep_pool is not None and ep_pool.current() is not None:
+                key = str(ep_pool.current())
+        if not key and _is_loopback_url(vision_url):
+            key = "not-needed"
         return vision_url, model, key
 
     # If the configured vision model explicitly names an endpoint/<id>/<model>
@@ -646,18 +708,18 @@ def vision_endpoint_config(fallback_model: str = "") -> tuple[str, str, str] | N
             key = "not-needed"
         return spec.base_url, upstream, key
 
-    # Only fall back to the generic "first image-capable endpoint" when no Ollama
-    # vision model is configured (or in cloud profile where Ollama is absent),
-    # so declaring an image-capable endpoint never hijacks a working Ollama VLM.
-    if profile is not InferenceProfile.CLOUD and _has_ollama_vision_model(fallback_model):
-        return None
+    explicit_ollama = _has_explicit_ollama_vision_model()
+    image_eps: list[EndpointSpec] = []
+    for ep in get_endpoints().values():
+        if not ep.supports_images:
+            continue
+        if ep.locality is Locality.LOCAL:
+            if profile is not InferenceProfile.CLOUD and explicit_ollama:
+                continue
+            image_eps.append(ep)
+        elif profile is InferenceProfile.CLOUD:
+            image_eps.append(ep)
 
-    image_eps = [
-        ep
-        for ep in get_endpoints().values()
-        if ep.supports_images
-        and (profile is not InferenceProfile.LOCAL or ep.locality is Locality.LOCAL)
-    ]
     if not image_eps:
         return None
     image_eps.sort(key=lambda ep: 0 if ep.locality is Locality.LOCAL else 1)

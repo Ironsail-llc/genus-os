@@ -124,7 +124,9 @@ class TestSpilloverByTopology:
             "endpoint/local-qwen4/Qwen4-35B-A3B",
         ]
 
-    def test_hybrid_active_turn_stays_sticky_below_critical_and_spills_at_90c(self, monkeypatch):
+    def test_hybrid_active_turn_stays_sticky_on_queue_busy_and_spills_on_thermal_pacing(
+        self, monkeypatch
+    ):
         monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
         monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", _hybrid_endpoints())
         gate = lg.LocalInferenceGate(slots=1)
@@ -134,12 +136,31 @@ class TestSpilloverByTopology:
             "endpoint/cloud-qwen4/Qwen4-35B-A3B",
         ]
 
-        # Moderately hot (86C): active multi-turn stays sticky to preserve prefix cache
+        # Cool (60C) with local slot busy (queue_busy): active multi-turn stays sticky
+        monkeypatch.setattr(lg, "_read_temperature_c", lambda: 60.0)
+        gate.acquire_sync(lane=lg.Lane.NORMAL)
+        try:
+            assert (
+                select_spillover_candidates(chain[0], chain[1:], lane="normal", active_turn=True)
+                == chain
+            )
+            assert select_spillover_candidates(
+                chain[0], chain[1:], lane="normal", active_turn=False
+            ) == [
+                "endpoint/cloud-qwen4/Qwen4-35B-A3B",
+                "endpoint/local-qwen4/Qwen4-35B-A3B",
+            ]
+        finally:
+            gate.release()
+
+        # Thermally paced (86C): active_turn spills because _local_slot would pace normal lane
         monkeypatch.setattr(lg, "_read_temperature_c", lambda: 86.0)
-        assert (
-            select_spillover_candidates(chain[0], chain[1:], lane="normal", active_turn=True)
-            == chain
-        )
+        assert select_spillover_candidates(
+            chain[0], chain[1:], lane="normal", active_turn=True
+        ) == [
+            "endpoint/cloud-qwen4/Qwen4-35B-A3B",
+            "endpoint/local-qwen4/Qwen4-35B-A3B",
+        ]
 
         # Critical heat (>= 90C): spills even during active turn
         monkeypatch.setattr(lg, "_read_temperature_c", lambda: 90.0)
@@ -149,6 +170,158 @@ class TestSpilloverByTopology:
             "endpoint/cloud-qwen4/Qwen4-35B-A3B",
             "endpoint/local-qwen4/Qwen4-35B-A3B",
         ]
+
+    async def test_llm_client_multiturn_spillover_stays_sticky_on_cloud_at_86c(self, monkeypatch):
+        """Turn 0 spills to Tier 2 cloud at 86C; turn 1 with _model stays on cloud without stalling."""
+        from robothor.engine import key_pool
+        from robothor.engine.llm_client import LLMClient
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", _hybrid_endpoints())
+        monkeypatch.setenv("CLOUD_GPU_API_KEY", "sk-spillover-multiturn")
+        key_pool.reset_shared_pools()
+        gate = lg.LocalInferenceGate(slots=1)
+        monkeypatch.setattr(lg, "_GATE", gate)
+        monkeypatch.setattr(lg, "_read_temperature_c", lambda: 86.0)
+        # Tiny gate timeout: bouncing back to hot local would immediately raise 503/stall
+        monkeypatch.setattr(lg, "DEFAULT_WAIT_SECONDS", 0.02)
+
+        chain = [
+            "endpoint/local-qwen4/Qwen4-35B-A3B",
+            "endpoint/cloud-qwen4/Qwen4-35B-A3B",
+        ]
+        dialled: list[dict] = []
+
+        async def fake_acompletion(**kwargs):
+            dialled.append(dict(kwargs))
+            return SimpleNamespace(
+                model="Qwen4-35B-A3B",
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Cloud reply"))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+            )
+
+        try:
+            client = LLMClient()
+            with patch("litellm.acompletion", side_effect=fake_acompletion):
+                # Turn 0: spills to Tier 2 cloud
+                r0 = await client._call_llm(
+                    [{"role": "user", "content": "Turn 0"}],
+                    chain,
+                    [],
+                    broken_models=set(),
+                )
+                assert r0 is not None
+                assert getattr(r0, "model", "") == "endpoint/cloud-qwen4/Qwen4-35B-A3B"
+
+                # Turn 1 at 86C with assistant turn carrying _model: stays on Tier 2 cloud
+                messages_t1 = [
+                    {"role": "user", "content": "Turn 0"},
+                    {
+                        "role": "assistant",
+                        "content": "Cloud reply",
+                        "_model": "endpoint/cloud-qwen4/Qwen4-35B-A3B",
+                    },
+                    {"role": "user", "content": "Turn 1"},
+                ]
+                r1 = await client._call_llm(messages_t1, chain, [], broken_models=set())
+                assert r1 is not None
+
+                # Turn 2 even after local cools to 60C: stays sticky on spilled cloud model
+                monkeypatch.setattr(lg, "_read_temperature_c", lambda: 60.0)
+                r2 = await client._call_llm(messages_t1, chain, [], broken_models=set())
+                assert r2 is not None
+        finally:
+            key_pool.reset_shared_pools()
+
+        assert len(dialled) == 3
+        assert all(d["api_base"] == "https://gpu.example.com/v1" for d in dialled)
+
+    def test_auto_profile_and_spillover_agree_for_ollama_vs_cloud_only_fleet(self, monkeypatch):
+        """Auto mode: Ollama + self_hosted_cloud -> HYBRID+spillover; cloud-only -> CLOUD+no spillover."""
+        from robothor.engine.endpoints import InferenceProfile, inference_profile, spillover_enabled
+
+        cloud_only_eps = json.dumps(
+            [
+                {
+                    "id": "cloud-qwen4",
+                    "base_url": "https://gpu.example.com/v1",
+                    "api_key_env": "CLOUD_GPU_API_KEY",
+                    "locality": "self_hosted_cloud",
+                    "models": ["Qwen4-35B-A3B"],
+                }
+            ]
+        )
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", cloud_only_eps)
+        monkeypatch.delenv("ROBOTHOR_INFERENCE_PROFILE", raising=False)
+        reset_endpoints_cache()
+
+        # (a) Ollama fleet + self_hosted_cloud endpoint -> HYBRID & spillover enabled
+        monkeypatch.setattr("robothor.engine.config.fleet_uses_ollama", lambda: True)
+        assert inference_profile() is InferenceProfile.HYBRID
+        assert spillover_enabled() is True
+
+        # (b) Cloud-only fleet (no Ollama, no local endpoint) + self_hosted_cloud -> CLOUD & no spillover
+        monkeypatch.setattr("robothor.engine.config.fleet_uses_ollama", lambda: False)
+        assert inference_profile() is InferenceProfile.CLOUD
+        assert spillover_enabled() is False
+
+    async def test_local_profile_blocks_non_local_in_pooled_completion_and_llm_call(
+        self, monkeypatch
+    ):
+        """ROBOTHOR_INFERENCE_PROFILE=local enforces zero cloud egress in pooled_completion and llm_call."""
+        from robothor.engine.llm_client import llm_call
+        from robothor.engine.pooled_completion import acompletion
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", _hybrid_endpoints())
+        reset_endpoints_cache()
+        gate = lg.LocalInferenceGate(slots=1)
+        monkeypatch.setattr(lg, "_GATE", gate)
+        monkeypatch.setattr(lg, "_read_temperature_c", lambda: 50.0)
+
+        dialled: list[dict] = []
+
+        async def fake_acompletion(**kwargs):
+            dialled.append(dict(kwargs))
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="local-only"))],
+                usage=SimpleNamespace(prompt_tokens=5, completion_tokens=2),
+            )
+
+        with patch("litellm.acompletion", side_effect=fake_acompletion):
+            with pytest.raises(RuntimeError, match="local"):
+                await acompletion(
+                    model="openrouter/anthropic/claude-sonnet-4.6",
+                    messages=[{"role": "user", "content": "hi"}],
+                )
+            with pytest.raises(RuntimeError, match="local"):
+                await acompletion(
+                    model="endpoint/cloud-qwen4/Qwen4-35B-A3B",
+                    messages=[{"role": "user", "content": "hi"}],
+                )
+            with pytest.raises(RuntimeError, match="local"):
+                await llm_call(
+                    [{"role": "user", "content": "hi"}],
+                    model="openrouter/anthropic/claude-sonnet-4.6",
+                )
+            with pytest.raises(RuntimeError, match="local"):
+                await llm_call(
+                    [{"role": "user", "content": "hi"}],
+                    model=["endpoint/cloud-qwen4/Qwen4-35B-A3B"],
+                )
+            assert dialled == []
+
+            # Mixed chain filters out cloud and dispatches local only
+            resp = await llm_call(
+                [{"role": "user", "content": "hi"}],
+                model=[
+                    "endpoint/cloud-qwen4/Qwen4-35B-A3B",
+                    "endpoint/local-qwen4/Qwen4-35B-A3B",
+                ],
+            )
+            assert resp.choices[0].message.content == "local-only"
+            assert len(dialled) == 1
+            assert dialled[0]["api_base"] == "http://127.0.0.1:8000/v1"
 
     def test_hybrid_interactive_retains_local_priority_unless_critical_heat(self, monkeypatch):
         monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
@@ -378,6 +551,48 @@ class TestHostProfileCloudTopology:
         assert profile.inference_slots == hp.Reading(None, hp.DEFAULT)
         assert profile.thermal_sensors == hp.Reading(False, hp.DEFAULT)
 
+    def test_cloud_profile_skips_sysfs_thermal_reads_and_never_derates_capacity_governor(
+        self, tmp_path, monkeypatch
+    ):
+        """Cloud profile never globs /sys/class/thermal and never derates FleetPool concurrency."""
+        from robothor.engine import capacity_governor as cg
+        from robothor.engine import thermal_pressure as tp
+
+        zone = tmp_path / "thermal_zone0"
+        zone.mkdir()
+        (zone / "temp").write_text("96000\n", encoding="utf-8")  # 96C critical if read!
+        monkeypatch.setattr(tp, "_THERMAL_ROOT", str(tmp_path))
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "cloud")
+
+        orig_glob = Path.glob
+
+        def fail_on_thermal_glob(self, pattern):
+            if str(self) == str(tmp_path):
+                raise AssertionError("thermal_pressure must not glob /sys/class/thermal in cloud")
+            return orig_glob(self, pattern)
+
+        monkeypatch.setattr(Path, "glob", fail_on_thermal_glob)
+
+        assert tp.read_max_temperature_c() is None
+        assert tp.ThermalGovernor().concurrency_for(8) == 8
+
+        fake_pool = MagicMock()
+        monkeypatch.setattr(cg, "_pool", lambda: fake_pool)
+        monkeypatch.setattr(cg, "_current_mode", lambda: "cloud")
+        monkeypatch.setattr(
+            "robothor.engine.mode_policy.policy_for",
+            lambda _mode, cloud_max_concurrent=3: SimpleNamespace(
+                max_concurrent_runs=cloud_max_concurrent,
+                reserved_interactive_slots=1,
+            ),
+        )
+        gov = cg.CapacityGovernor(cloud_max_concurrent=6)
+        state = gov.apply_once()
+        assert state is not None
+        assert state["max_concurrent_runs"] == 6
+        assert state["thermal"] == {"available": False, "engaged": False}
+        fake_pool.set_limits.assert_called_once_with(max_concurrent=6, reserved_slots=1)
+
 
 class TestVisionOpenAICompatAndEnvPrecedence:
     def test_vision_service_honors_robothor_ollama_url_before_ollama_url(self, monkeypatch):
@@ -527,6 +742,37 @@ class TestVisionOpenAICompatAndEnvPrecedence:
         assert explicit[0] == "https://gpu.example.com/v1"
         assert explicit[1] == "Qwen4-35B-A3B"
 
+    def test_local_image_endpoint_selection_respects_explicit_vs_default_vision_model(
+        self, monkeypatch
+    ):
+        from robothor.engine.endpoints import vision_endpoint_config
+        from robothor.settings import reset_settings
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", _hybrid_endpoints())
+        monkeypatch.delenv("ROBOTHOR_VISION_MODEL", raising=False)
+        monkeypatch.delenv("ROBOTHOR_VISION_URL", raising=False)
+        reset_endpoints_cache()
+        reset_settings()
+        try:
+            # (a) Local supports_images=True endpoint IS selected when ROBOTHOR_VISION_MODEL is default
+            selected = vision_endpoint_config("llama3.2-vision:11b")
+            assert selected == ("http://127.0.0.1:8000/v1", "Qwen4-35B-A3B", "not-needed")
+
+            # (b) Explicit ROBOTHOR_VISION_MODEL=llama3.2-vision:11b is NOT hijacked by local endpoint
+            monkeypatch.setenv("ROBOTHOR_VISION_MODEL", "llama3.2-vision:11b")
+            reset_settings()
+            assert vision_endpoint_config("llama3.2-vision:11b") is None
+
+            # (d) ROBOTHOR_VISION_URL matching a configured endpoint resolves its declared model when default
+            monkeypatch.delenv("ROBOTHOR_VISION_MODEL", raising=False)
+            monkeypatch.setenv("ROBOTHOR_VISION_URL", "http://127.0.0.1:8000/v1")
+            reset_settings()
+            by_url = vision_endpoint_config("llama3.2-vision:11b")
+            assert by_url == ("http://127.0.0.1:8000/v1", "Qwen4-35B-A3B", "not-needed")
+        finally:
+            reset_settings()
+
     async def test_local_profile_blocks_explicit_cloud_vision_endpoint_in_callers(
         self, monkeypatch
     ):
@@ -634,6 +880,200 @@ class TestDoctorAndOrchestratorTopologyProbes:
         res_ep = await doctor_models._local_fallback_ready(ctx)
         assert res_ep.status == "pass"
         assert "http://127.0.0.1:8000/v1/models" in fetched_urls
+
+    async def test_doctor_local_fallback_ready_sends_bearer_auth_for_endpoint(self, monkeypatch):
+        """Doctor /v1/models probe sends Authorization: Bearer from KeyPool for auth-gated local endpoints."""
+        from robothor.doctor.checks import models as doctor_models
+        from robothor.doctor.context import DoctorContext, HttpResponse
+        from robothor.engine import key_pool
+
+        auth_local = json.dumps(
+            [
+                {
+                    "id": "auth-local",
+                    "base_url": "http://127.0.0.1:8010/v1",
+                    "api_key_env": "LOCAL_VLLM_API_KEY",
+                    "locality": "local",
+                    "models": ["Qwen4-35B-A3B"],
+                }
+            ]
+        )
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", auth_local)
+        monkeypatch.setenv("LOCAL_VLLM_API_KEY", "sk-doctor-local-secret")
+        key_pool.reset_shared_pools()
+        reset_endpoints_cache()
+        monkeypatch.setattr(
+            doctor_models,
+            "_fleet_models",
+            lambda: ["endpoint/auth-local/Qwen4-35B-A3B"],
+        )
+
+        captured: list[tuple[str, dict | None]] = []
+
+        def fake_http_fetch(url: str, _timeout: float, headers: dict | None = None) -> HttpResponse:
+            captured.append((url, headers))
+            return HttpResponse(
+                status=200,
+                body=json.dumps({"data": [{"id": "Qwen4-35B-A3B"}]}),
+            )
+
+        ctx = DoctorContext(timeout_s=2.0, http_fetch=fake_http_fetch)
+        try:
+            res = await doctor_models._local_fallback_ready(ctx)
+        finally:
+            key_pool.reset_shared_pools()
+
+        assert res.status == "pass", res.detail
+        assert captured == [
+            (
+                "http://127.0.0.1:8010/v1/models",
+                {"Authorization": "Bearer sk-doctor-local-secret"},
+            )
+        ]
+
+    async def test_doctor_provider_keys_and_completion_for_custom_endpoints(self, monkeypatch):
+        """provider.keys and provider.completion support custom ROBOTHOR_INFERENCE_ENDPOINTS."""
+        from robothor.doctor.checks import models as doctor_models
+        from robothor.doctor.context import DoctorContext
+        from robothor.engine import key_pool
+        from robothor.secrets.fingerprint import FINGERPRINT_PREFIX
+
+        monkeypatch.setattr(key_pool, "provider_slots", lambda _pid: [])
+        monkeypatch.setattr(key_pool, "resolve_keys", lambda _pid: [])
+        monkeypatch.setattr(doctor_models, "_spent_pools", lambda: [])
+
+        # 1. Local profile with local endpoint passes provider.keys
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", _hybrid_endpoints())
+        reset_endpoints_cache()
+        res_local = await doctor_models._keys(DoctorContext(timeout_s=2.0))
+        assert res_local.status == "pass", res_local.detail
+        assert "local-qwen4" in res_local.detail
+
+        # 2. Cloud profile with custom endpoint credential passes with fingerprint only (never raw key)
+        cloud_only_eps = json.dumps(
+            [
+                {
+                    "id": "cloud-qwen4",
+                    "base_url": "https://gpu.example.com/v1",
+                    "api_key_env": "CLOUD_GPU_API_KEY",
+                    "locality": "self_hosted_cloud",
+                    "models": ["Qwen4-35B-A3B"],
+                }
+            ]
+        )
+        secret = "sk-custom-cloud-endpoint-secret"
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "cloud")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", cloud_only_eps)
+        monkeypatch.setenv("CLOUD_GPU_API_KEY", secret)
+        key_pool.reset_shared_pools()
+        reset_endpoints_cache()
+
+        try:
+            res_cloud = await doctor_models._keys(DoctorContext(timeout_s=2.0))
+            assert res_cloud.status == "pass", res_cloud.detail
+            assert "cloud-qwen4" in res_cloud.detail
+            assert FINGERPRINT_PREFIX in res_cloud.detail
+            assert secret not in res_cloud.detail
+
+            # provider.completion can also dial the custom endpoint model
+            monkeypatch.setattr(
+                "robothor.engine.config._load_defaults",
+                lambda _manifest_dir: {},
+            )
+            dialled_models: list[str] = []
+
+            async def fake_llm_call(_messages, **kwargs):
+                dialled_models.append(str(kwargs.get("model")))
+                return object()
+
+            monkeypatch.setattr("robothor.engine.llm_client.llm_call", fake_llm_call)
+            res_comp = await doctor_models._completion(DoctorContext(timeout_s=2.0))
+            assert res_comp.status == "pass", res_comp.detail
+            assert dialled_models == ["endpoint/cloud-qwen4/Qwen4-35B-A3B"]
+
+            # 3. Missing required api_key_env fails provider.keys
+            monkeypatch.delenv("CLOUD_GPU_API_KEY", raising=False)
+            key_pool.reset_shared_pools()
+            res_missing = await doctor_models._keys(DoctorContext(timeout_s=2.0))
+            assert res_missing.status == "fail"
+        finally:
+            key_pool.reset_shared_pools()
+
+    async def test_last_resort_local_openai_endpoint_with_bearer_and_cloud_skip(self, monkeypatch):
+        """last_resort probes local OpenAI /v1/models with Bearer auth and skips in cloud profile."""
+        from robothor.engine import key_pool, last_resort
+
+        auth_local = json.dumps(
+            [
+                {
+                    "id": "auth-local",
+                    "base_url": "http://127.0.0.1:8010/v1",
+                    "api_key_env": "LOCAL_VLLM_API_KEY",
+                    "locality": "local",
+                    "models": ["Qwen4-35B-A3B"],
+                }
+            ]
+        )
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", auth_local)
+        monkeypatch.setenv("LOCAL_VLLM_API_KEY", "sk-last-resort-secret")
+        key_pool.reset_shared_pools()
+        reset_endpoints_cache()
+
+        captured: list[tuple[str, dict]] = []
+
+        class FakeResp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"data": [{"id": "Qwen4-35B-A3B"}]}
+
+        async def fake_get(self, url, **kwargs):
+            captured.append((url, dict(kwargs.get("headers") or {})))
+            return FakeResp()
+
+        async def fail_ollama(_url):
+            raise AssertionError("must not probe Ollama /api/tags for OpenAI local endpoint")
+
+        try:
+            monkeypatch.setattr(last_resort, "list_local_models", fail_ollama)
+            with patch.object(httpx.AsyncClient, "get", fake_get):
+                found = await last_resort.reachable_local_model(
+                    ["openrouter/x/y", "endpoint/auth-local/Qwen4-35B-A3B"]
+                )
+            assert found == "endpoint/auth-local/Qwen4-35B-A3B"
+            assert captured == [
+                (
+                    "http://127.0.0.1:8010/v1/models",
+                    {"Authorization": "Bearer sk-last-resort-secret"},
+                )
+            ]
+
+            # Cloud profile skips last_resort_attempt completely without hitting localhost
+            monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "cloud")
+
+            async def fail_any_get(self, url, **_kwargs):
+                raise AssertionError(f"cloud profile must not probe {url}")
+
+            with patch.object(httpx.AsyncClient, "get", fail_any_get):
+                assert (
+                    await last_resort.reachable_local_model(
+                        ["endpoint/auth-local/Qwen4-35B-A3B", "ollama_chat/qwen3.8:27b"]
+                    )
+                    is None
+                )
+                result = await last_resort.last_resort_attempt(
+                    SimpleNamespace(),
+                    SimpleNamespace(messages=[]),
+                    ["endpoint/auth-local/Qwen4-35B-A3B", "ollama_chat/qwen3.8:27b"],
+                )
+                assert result is None
+                assert last_resort.local_state() == "absent"
+        finally:
+            key_pool.reset_shared_pools()
 
     async def test_orchestrator_ready_ignores_unused_local_endpoints(self, monkeypatch):
         """Minor #1: unused local endpoints in endpoints.yaml must not fail /ready."""
