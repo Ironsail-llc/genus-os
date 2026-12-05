@@ -109,7 +109,7 @@ def _thermal_cache_ttl_s() -> float:
 class Lane(StrEnum):
     """Which traffic this is, and therefore how early it yields to heat."""
 
-    INTERACTIVE = "interactive"  # a person is waiting; never paced
+    INTERACTIVE = "interactive"  # a person is waiting; paced only at CRITICAL_HEAT_C
     NORMAL = "normal"
     BACKGROUND = "background"  # cron, sweeps, memory maintenance; yields first
 
@@ -152,6 +152,7 @@ class LocalInferenceGate:
         self._slots = max(1, int(slots))
         self._active = 0
         self._paced = False
+        self._critical_paced = False
         # Interactive requests waiting for a slot.
         self._interactive_waiting = 0
         # Event-driven async waiters across arbitrary event loops: (loop, event).
@@ -241,9 +242,17 @@ class LocalInferenceGate:
         return value
 
     def is_critical_heat(self) -> bool:
-        """Non-blocking check: True when cached temperature >= CRITICAL_HEAT_C (90C)."""
+        """Non-blocking check: True when >= CRITICAL_HEAT_C (90C) or latched above PACE_ALL_C."""
         celsius = self._read_temperature_cached()
-        return celsius is not None and celsius >= CRITICAL_HEAT_C
+        if celsius is None:
+            return False
+        with self._cv:
+            if self._critical_paced:
+                if celsius <= PACE_ALL_C:
+                    self._critical_paced = False
+                    return False
+                return True
+            return celsius >= CRITICAL_HEAT_C
 
     def is_hot_or_busy(self, lane: Lane = Lane.NORMAL) -> tuple[bool, str | None]:
         """Non-blocking spillover hint: ``(should_spill, reason)`` for ``lane``."""
@@ -266,11 +275,31 @@ class LocalInferenceGate:
         return False, None
 
     def _paced_now(self, lane: Lane) -> bool:
-        """Should this lane hold off? Latches until RESUME_C, fails open on no sensor."""
-        if lane is Lane.INTERACTIVE:
-            return False
+        """Should this lane hold off? Latches until cool, fails open on no sensor."""
         celsius = self._read_temperature_cached()
         if celsius is None:
+            return False
+        if lane is Lane.INTERACTIVE:
+            with self._cv:
+                if self._critical_paced:
+                    if celsius <= PACE_ALL_C:
+                        self._critical_paced = False
+                        logger.info(
+                            "Local gate resuming interactive at %.1fC (<= %.0fC)",
+                            celsius,
+                            PACE_ALL_C,
+                        )
+                        return False
+                    return True
+                if celsius >= CRITICAL_HEAT_C:
+                    self._critical_paced = True
+                    logger.warning(
+                        "Local gate pacing interactive at %.1fC (>= %.0fC critical ceiling): "
+                        "holding new local work",
+                        celsius,
+                        CRITICAL_HEAT_C,
+                    )
+                    return True
             return False
         limit = PACE_BACKGROUND_C if lane is Lane.BACKGROUND else PACE_ALL_C
         with self._cv:

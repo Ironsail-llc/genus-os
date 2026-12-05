@@ -834,6 +834,41 @@ class TestLlmCallTimeoutBoundsLocalSlot:
         assert len(dialled) == 2
         assert all(d["api_base"] == "http://127.0.0.1:8000/v1" for d in dialled)
 
+    async def test_interactive_lane_is_paced_at_critical_heat_in_local_profile(self, monkeypatch):
+        """At 91C (>= CRITICAL_HEAT_C), interactive local turns are held back to protect hardware."""
+        from robothor.engine.lanes import Lane as ExecLane
+        from robothor.engine.lanes import in_lane
+        from robothor.engine.llm_client import LLMClient
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", _hybrid_endpoints())
+        reset_endpoints_cache()
+        gate = lg.LocalInferenceGate(slots=1)
+        monkeypatch.setattr(lg, "_GATE", gate)
+        monkeypatch.setattr(lg, "_read_temperature_c", lambda: 91.0)
+        monkeypatch.setattr(lg, "DEFAULT_WAIT_SECONDS", 0.02)
+
+        called = False
+
+        async def fail_if_called(**_kwargs):
+            nonlocal called
+            called = True
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="x"))])
+
+        with (
+            patch("litellm.acompletion", side_effect=fail_if_called),
+            patch("robothor.engine.llm_client._local_capacity_delay", return_value=0.0),
+            in_lane(ExecLane.INTERACTIVE),
+        ):
+            resp = await LLMClient()._call_llm(
+                [{"role": "user", "content": "hi"}],
+                ["endpoint/local-qwen4/Qwen4-35B-A3B"],
+                [],
+                broken_models=set(),
+            )
+        assert resp is None
+        assert called is False
+
 
 class TestBenchInferenceScript:
     def test_dry_run_emits_structured_report(self):

@@ -91,9 +91,26 @@ class TestItPacesOnTemperature:
                 pass
 
     async def test_interactive_still_gets_through_when_hot(self, temp):
-        """A person is waiting. Pacing must never lock the operator out."""
+        """A person is waiting. Pacing must never lock the operator out below critical heat."""
         gate = lg.LocalInferenceGate(slots=2)
         temp(lg.PACE_ALL_C + 2)
+        async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.5):
+            pass
+
+    async def test_interactive_is_paced_at_critical_heat_and_resumes_below_throttle(self, temp):
+        """Even interactive turns stop at CRITICAL_HEAT_C (90C) so hardware never hard-cuts."""
+        gate = lg.LocalInferenceGate(slots=2)
+        temp(lg.CRITICAL_HEAT_C + 1.0)
+        with pytest.raises(lg.LocalCapacityBusyError):
+            async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.15):
+                pass
+        # Latched above PACE_ALL_C to prevent 89.9/90.0C oscillation
+        temp(lg.CRITICAL_HEAT_C - 1.0)
+        with pytest.raises(lg.LocalCapacityBusyError):
+            async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.15):
+                pass
+        # Resumes once package cools to PACE_ALL_C or below
+        temp(lg.PACE_ALL_C)
         async with gate.slot(lane=lg.Lane.INTERACTIVE, timeout=0.5):
             pass
 
