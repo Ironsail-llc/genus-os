@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-537 settings in 18 groups.
+545 settings in 18 groups.
 
 ## autonomy
 
@@ -229,14 +229,22 @@ The local Ollama endpoint and the models served from it.
 
 | Variable | Type | Default | Restart | Secret | Since | Description |
 | --- | --- | --- | --- | --- | --- | --- |
+| `ROBOTHOR_EMBEDDING_API_KEY` | str | _(unset)_ | `robothor-engine` | yes | unreleased | Bearer token for an authenticated OpenAI-compatible /v1/embeddings endpoint. Resolved vault-first; empty sends no Authorization header. |
+| `ROBOTHOR_EMBEDDING_FALLBACK_URL` | str | _(empty)_ | `robothor-engine` | no | unreleased | Optional secondary OpenAI-compatible /v1/embeddings base URL tried when the primary endpoint fails. Failover is refused when vector_space_id values do not match. |
+| `ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID` | str | _(empty)_ | `robothor-engine` | no | unreleased | Vector space identifier declared by ROBOTHOR_EMBEDDING_FALLBACK_URL. Must match ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID when set, or failover is refused with VectorSpaceMismatchError. |
 | `ROBOTHOR_EMBEDDING_MODEL` | str | `qwen3-embedding:0.6b` | `robothor-engine` | no | legacy | Model used to embed memory and CRM text for vector search. |
+| `ROBOTHOR_EMBEDDING_URL` | str | _(empty)_ | `robothor-engine` | no | unreleased | Dedicated OpenAI-compatible /v1/embeddings endpoint base URL (e.g. http://127.0.0.1:8001/v1 or https://embeddings.example.com/v1). When set, embeddings bypass Ollama /api/embed and the local inference gate. |
+| `ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID` | str | _(empty)_ | `robothor-engine` | no | unreleased | Identifier of the active pgvector embedding space (e.g. qwen3-embedding-0.6b:1024). Compared against ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID before failover so vectors from incompatible models are never mixed into the same index. |
 | `ROBOTHOR_FACE_MODEL` | str | `buffalo_l` | `robothor-engine` | no | legacy | InsightFace model pack used for face detection and enrolment. |
 | `ROBOTHOR_GENERATION_MODEL` | str | `qwen3:8b` | `robothor-engine` | no | legacy | Local model used for short generation tasks that never leave the box. |
 | `ROBOTHOR_OLLAMA_HOST` | str | `127.0.0.1` | `robothor-engine` | no | legacy | Ollama host, used only when no full URL is set. |
 | `ROBOTHOR_OLLAMA_NUM_CTX` | int | `0` | no | no | legacy | Per-request context-window clamp sent to Ollama. 0 leaves the model's own default; a non-positive or non-integer value is ignored with a warning. |
 | `ROBOTHOR_OLLAMA_PORT` | int | `11434` | `robothor-engine` | no | legacy | Ollama port, used only when no full URL is set. |
 | `ROBOTHOR_OLLAMA_URL` | str | _(empty)_ | `robothor-engine` | no | legacy | Full base URL of the Ollama server. Canonical form; it supersedes the host/port pair. Empty falls back to host and port. Also read from `OLLAMA_URL`. |
+| `ROBOTHOR_RERANKER_API_KEY` | str | _(unset)_ | `robothor-engine` | yes | unreleased | Bearer token for an authenticated batched /v1/rerank endpoint. Resolved vault-first; empty sends no Authorization header. |
 | `ROBOTHOR_RERANKER_MODEL` | str | `Qwen3-Reranker-0.6B:F16` | `robothor-engine` | no | legacy | Cross-encoder that reorders retrieval hits before they reach a prompt. |
+| `ROBOTHOR_RERANKER_PROTOCOL` | str | _(empty)_ | `robothor-engine` | no | unreleased | Reranker wire protocol: empty (auto: cohere_v1 when ROBOTHOR_RERANKER_URL is set, else ollama_logprob), cohere_v1, llama_rerank, ollama_logprob, or none (explicit passthrough that skips reranking with zero HTTP calls). |
+| `ROBOTHOR_RERANKER_URL` | str | _(empty)_ | `robothor-engine` | no | unreleased | Dedicated batched rerank endpoint base URL (e.g. http://127.0.0.1:8002/v1 or https://rerank.example.com/v1). When set, reranking scores all head candidates in one POST and bypasses Ollama /api/generate and the local gate. |
 | `ROBOTHOR_VISION_MODEL` | str | `llama3.2-vision:11b` | `robothor-engine` | no | legacy | Vision-language model used to describe camera frames and images. |
 | `ROBOTHOR_VLM_MODEL` | str | `llama3.2-vision:11b` | `robothor-engine` | no | legacy | Vision-language model the vision service loads for scene captioning. |
 | `ROBOTHOR_YOLO_MODEL` | str | `yolov8n` | `robothor-engine` | no | legacy | YOLO weights the vision service runs object detection with. |

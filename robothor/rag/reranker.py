@@ -19,10 +19,17 @@ import math
 import os
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
+from robothor.http_clients import shared_async_client
+
 logger = logging.getLogger(__name__)
+
+# Test seam: set to an httpx.MockTransport to intercept batched /v1/rerank
+# requests without touching the network. Left None in production.
+_transport: httpx.AsyncBaseTransport | None = None
 
 #: Reranker outcomes since the process started (or the last reset): a pass
 #: that scored, one that fell back to the fused order because a pair failed,
@@ -30,6 +37,7 @@ logger = logging.getLogger(__name__)
 #: The last two look normal to the caller, so they are counted and logged.
 _STATS: dict[str, int] = {"scored": 0, "fell_back": 0, "unavailable": 0}
 _warned_unavailable = False
+_warned_logit_calibration = False
 
 
 def rerank_stats() -> dict[str, int]:
@@ -38,10 +46,11 @@ def rerank_stats() -> dict[str, int]:
 
 
 def reset_rerank_stats() -> None:
-    global _warned_unavailable  # noqa: PLW0603
+    global _warned_unavailable, _warned_logit_calibration  # noqa: PLW0603
     for k in _STATS:
         _STATS[k] = 0
     _warned_unavailable = False
+    _warned_logit_calibration = False
 
 
 RERANKER_MODEL = os.environ.get("ROBOTHOR_RERANKER_MODEL", "dengcao/Qwen3-Reranker-0.6B:F16")
@@ -88,8 +97,184 @@ def _availability_cache_age_for_tests(seconds: float) -> None:
         _availability_cache["at"] = float(_availability_cache["at"]) - seconds  # type: ignore[arg-type]
 
 
+_BATCHED_PROTOCOLS = frozenset({"cohere_v1", "llama_rerank"})
+_VALID_PROTOCOLS = frozenset({"cohere_v1", "llama_rerank", "ollama_logprob", "none"})
+
+
+def _reranker_url() -> str:
+    """Configured dedicated batched reranker base URL, or empty for Ollama."""
+    try:
+        from robothor.settings import get_settings
+
+        return str(get_settings().ollama.reranker_url or "").strip()
+    except Exception:
+        return ""
+
+
+def _reranker_protocol() -> str:
+    """Effective reranker wire protocol.
+
+    Empty (auto): ``cohere_v1`` when ``ROBOTHOR_RERANKER_URL`` is set, else
+    ``ollama_logprob``. Explicit ``none`` skips reranking with zero HTTP calls.
+    """
+    raw = ""
+    try:
+        from robothor.settings import get_settings
+
+        raw = str(get_settings().ollama.reranker_protocol or "").strip().lower()
+    except Exception:
+        raw = ""
+    if raw in _VALID_PROTOCOLS:
+        return raw
+    if raw:
+        logger.warning("Unknown ROBOTHOR_RERANKER_PROTOCOL=%r; falling back to auto", raw)
+    return "cohere_v1" if _reranker_url() else "ollama_logprob"
+
+
+def _reranker_model() -> str:
+    """Configured reranker model name."""
+    try:
+        from robothor.settings import get_settings
+
+        configured = str(get_settings().ollama.reranker_model or "").strip()
+        if configured:
+            return configured
+    except Exception as exc:
+        logger.debug("reranker_model settings lookup failed (%s)", type(exc).__name__)
+    return RERANKER_MODEL
+
+
+def _reranker_api_key() -> str:
+    """Resolve the reranker Bearer token (vault-first, then settings)."""
+    try:
+        from robothor.secrets import get_secret
+
+        token = get_secret("ROBOTHOR_RERANKER_API_KEY")
+        if token:
+            return token
+    except Exception as exc:
+        logger.debug("ROBOTHOR_RERANKER_API_KEY secret lookup failed (%s)", type(exc).__name__)
+    try:
+        from robothor.settings import get_settings
+
+        return str(get_settings().ollama.reranker_api_key or "").strip()
+    except Exception:
+        return ""
+
+
+def _reranker_auth_headers() -> dict[str, str]:
+    api_key = _reranker_api_key()
+    if api_key:
+        return {"Authorization": f"Bearer {api_key}"}
+    return {}
+
+
+def _normalize_rerank_endpoint(base_url: str) -> str:
+    """Normalize base URL to ``.../rerank`` (preserving explicit ``/rerank`` or ``/v1/rerank``)."""
+    cleaned = base_url.strip().rstrip("/")
+    if cleaned.endswith("/rerank"):
+        return cleaned
+    if not urlsplit(cleaned).path:
+        return f"{cleaned}/v1/rerank"
+    return f"{cleaned}/rerank"
+
+
+def _sigmoid(x: float) -> float:
+    """Numerically stable logistic sigmoid mapping raw logits into ``[0.0, 1.0]``."""
+    if x >= 0.0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
+def _calibrate_scores(raw_scores: list[float]) -> list[float]:
+    """Validate scores and apply logistic sigmoid once if the backend emits raw logits."""
+    global _warned_logit_calibration  # noqa: PLW0603
+    for score in raw_scores:
+        if not math.isfinite(score):
+            raise ValueError(f"reranker returned non-finite score: {score!r}")
+    if any(score < 0.0 or score > 1.0 for score in raw_scores):
+        if not _warned_logit_calibration:
+            _warned_logit_calibration = True
+            logger.info(
+                "reranker backend returned raw logits outside [0.0, 1.0]; "
+                "applying logistic sigmoid calibration"
+            )
+        return [_sigmoid(score) for score in raw_scores]
+    return raw_scores
+
+
+async def _rerank_batched(
+    query: str,
+    results: list[dict[str, Any]],
+    top_k: int,
+) -> list[dict[str, Any]]:
+    """Score all head candidates in one batched POST to ``/v1/rerank`` (ungated)."""
+    endpoint = _normalize_rerank_endpoint(_reranker_url())
+    documents = [str(r.get("content", ""))[:3000] for r in results]
+    payload: dict[str, Any] = {
+        "model": _reranker_model(),
+        "query": query,
+        "documents": documents,
+        "top_n": len(documents),
+    }
+    headers = _reranker_auth_headers()
+    client = shared_async_client("reranker", transport=_transport)
+    resp = await client.post(endpoint, json=payload, headers=headers, timeout=30.0)
+    resp.raise_for_status()
+    body = resp.json()
+
+    entries = body.get("results") if isinstance(body, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("batched reranker returned no results")
+
+    indices: list[int] = []
+    raw_scores: list[float] = []
+    seen_indices: set[int] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("batched reranker result entry is not an object")
+        idx = entry.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < len(results)):
+            raise ValueError(f"batched reranker returned invalid index: {idx!r}")
+        if idx in seen_indices:
+            raise ValueError(f"batched reranker returned duplicate index: {idx}")
+        raw_val = entry.get("relevance_score")
+        if raw_val is None:
+            raw_val = entry.get("score")
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            raise ValueError(f"batched reranker returned non-numeric score: {raw_val!r}")
+        seen_indices.add(idx)
+        indices.append(idx)
+        raw_scores.append(float(raw_val))
+
+    calibrated = _calibrate_scores(raw_scores)
+    score_by_index = dict(zip(indices, calibrated, strict=True))
+
+    # Build in original fused index order so Python's stable sort preserves
+    # fused order when scores tie.
+    scored: list[dict[str, Any]] = []
+    for idx, row in enumerate(results):
+        if idx not in score_by_index:
+            continue
+        score = score_by_index[idx]
+        r_copy = dict(row)
+        r_copy["rerank_score"] = float(score)
+        r_copy["rerank_relevant"] = "yes" if score >= RELEVANT_SCORE else "no"
+        scored.append(r_copy)
+
+    return sorted(scored, key=lambda x: x["rerank_score"], reverse=True)[:top_k]
+
+
 async def check_reranker_available() -> bool:
-    """Check if a reranker model is available in Ollama (cached, 60s TTL)."""
+    """Check if a reranker is available (dedicated URL, passthrough none, or Ollama cached)."""
+    protocol = _reranker_protocol()
+    if protocol == "none":
+        return False
+    if protocol in _BATCHED_PROTOCOLS:
+        return bool(_reranker_url())
+
     cached_at = _availability_cache.get("at")
     if cached_at is not None and (time.time() - float(cached_at)) < _AVAILABILITY_TTL_SECONDS:  # type: ignore[arg-type]
         return bool(_availability_cache.get("value"))
@@ -283,6 +468,12 @@ async def rerank(
     if not results:
         return []
 
+    protocol = _reranker_protocol()
+    if protocol == "none":
+        for r in results[:top_k]:
+            r["rerank_relevant"] = "skipped"
+        return results[:top_k]
+
     global _warned_unavailable  # noqa: PLW0603
     available = await check_reranker_available()
     if not available:
@@ -305,29 +496,32 @@ async def rerank(
     if max_candidates > 0:
         results = results[:max_candidates]
 
-    # Queueing ten deep behind a two-slot server just moves the wait; size the
-    # batch to what the device actually serves.
-    if batch_size is None:
-        from robothor.llm.local_gate import gate as _gate
-
-        batch_size = max(1, _gate().slots)
-
     t0 = time.time()
-    scored: list[dict[str, Any]] = []
+    if protocol in _BATCHED_PROTOCOLS:
+        final = await _rerank_batched(query, results, top_k=top_k)
+    else:
+        # Queueing ten deep behind a two-slot server just moves the wait; size the
+        # batch to what the device actually serves.
+        if batch_size is None:
+            from robothor.llm.local_gate import gate as _gate
 
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        for i in range(0, len(results), batch_size):
-            batch = results[i : i + batch_size]
-            tasks = [rerank_pair(client, query, r.get("content", "")) for r in batch]
-            scores = await asyncio.gather(*tasks)
-            for r, score in zip(batch, scores, strict=True):
-                r_copy = dict(r)
-                r_copy["rerank_score"] = float(score)
-                r_copy["rerank_relevant"] = "yes" if score >= RELEVANT_SCORE else "no"
-                scored.append(r_copy)
+            batch_size = max(1, _gate().slots)
 
-    # sorted() is stable: equal scores keep the fused order.
-    final = sorted(scored, key=lambda x: x["rerank_score"], reverse=True)[:top_k]
+        scored: list[dict[str, Any]] = []
+
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            for i in range(0, len(results), batch_size):
+                batch = results[i : i + batch_size]
+                tasks = [rerank_pair(client, query, r.get("content", "")) for r in batch]
+                scores = await asyncio.gather(*tasks)
+                for r, score in zip(batch, scores, strict=True):
+                    r_copy = dict(r)
+                    r_copy["rerank_score"] = float(score)
+                    r_copy["rerank_relevant"] = "yes" if score >= RELEVANT_SCORE else "no"
+                    scored.append(r_copy)
+
+        # sorted() is stable: equal scores keep the fused order.
+        final = sorted(scored, key=lambda x: x["rerank_score"], reverse=True)[:top_k]
 
     elapsed_ms = round((time.time() - t0) * 1000)
     for r in final:

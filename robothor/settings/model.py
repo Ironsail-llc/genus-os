@@ -548,6 +548,45 @@ class OllamaSettings(SettingsGroup):
         "ROBOTHOR_EMBEDDING_MODEL",
         "Model used to embed memory and CRM text for vector search.",
     )
+    embedding_url: str = declare(
+        "",
+        "ROBOTHOR_EMBEDDING_URL",
+        "Dedicated OpenAI-compatible /v1/embeddings endpoint base URL "
+        "(e.g. http://127.0.0.1:8001/v1 or https://embeddings.example.com/v1). "
+        "When set, embeddings bypass Ollama /api/embed and the local inference gate.",
+        since="unreleased",
+    )
+    embedding_api_key: str = declare(
+        "",
+        "ROBOTHOR_EMBEDDING_API_KEY",
+        "Bearer token for an authenticated OpenAI-compatible /v1/embeddings endpoint. "
+        "Resolved vault-first; empty sends no Authorization header.",
+        secret=True,
+        since="unreleased",
+    )
+    embedding_vector_space_id: str = declare(
+        "",
+        "ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID",
+        "Identifier of the active pgvector embedding space (e.g. qwen3-embedding-0.6b:1024). "
+        "Compared against ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID before failover "
+        "so vectors from incompatible models are never mixed into the same index.",
+        since="unreleased",
+    )
+    embedding_fallback_url: str = declare(
+        "",
+        "ROBOTHOR_EMBEDDING_FALLBACK_URL",
+        "Optional secondary OpenAI-compatible /v1/embeddings base URL tried when the "
+        "primary endpoint fails. Failover is refused when vector_space_id values do not match.",
+        since="unreleased",
+    )
+    embedding_fallback_vector_space_id: str = declare(
+        "",
+        "ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID",
+        "Vector space identifier declared by ROBOTHOR_EMBEDDING_FALLBACK_URL. Must "
+        "match ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID when set, or failover is refused "
+        "with VectorSpaceMismatchError.",
+        since="unreleased",
+    )
     generation_model: str = declare(
         "qwen3:8b",
         "ROBOTHOR_GENERATION_MODEL",
@@ -557,6 +596,30 @@ class OllamaSettings(SettingsGroup):
         "Qwen3-Reranker-0.6B:F16",
         "ROBOTHOR_RERANKER_MODEL",
         "Cross-encoder that reorders retrieval hits before they reach a prompt.",
+    )
+    reranker_url: str = declare(
+        "",
+        "ROBOTHOR_RERANKER_URL",
+        "Dedicated batched rerank endpoint base URL (e.g. http://127.0.0.1:8002/v1 "
+        "or https://rerank.example.com/v1). When set, reranking scores all head "
+        "candidates in one POST and bypasses Ollama /api/generate and the local gate.",
+        since="unreleased",
+    )
+    reranker_api_key: str = declare(
+        "",
+        "ROBOTHOR_RERANKER_API_KEY",
+        "Bearer token for an authenticated batched /v1/rerank endpoint. "
+        "Resolved vault-first; empty sends no Authorization header.",
+        secret=True,
+        since="unreleased",
+    )
+    reranker_protocol: str = declare(
+        "",
+        "ROBOTHOR_RERANKER_PROTOCOL",
+        "Reranker wire protocol: empty (auto: cohere_v1 when ROBOTHOR_RERANKER_URL "
+        "is set, else ollama_logprob), cohere_v1, llama_rerank, ollama_logprob, or "
+        "none (explicit passthrough that skips reranking with zero HTTP calls).",
+        since="unreleased",
     )
     vision_model: str = declare(
         "llama3.2-vision:11b",
