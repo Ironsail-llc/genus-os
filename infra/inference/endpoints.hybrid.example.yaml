@@ -1,0 +1,58 @@
+# Example 3-Tier Hybrid Inference Registry (Local + Self-Hosted Cloud + Commercial)
+#
+# Point Genus OS at this file via:
+#   ROBOTHOR_INFERENCE_PROFILE=hybrid
+#   ROBOTHOR_INFERENCE_ENDPOINTS=/etc/robothor/endpoints.yaml
+#
+# Reference models in agent manifests as:
+#   endpoint/local-qwen4/Qwen4-35B-A3B
+#   endpoint/cloud-qwen4/Qwen4-35B-A3B
+#   endpoint/anthropic-fallback/claude-sonnet-4-6
+
+endpoints:
+  # Tier 1: Local workstation GPU (vLLM, SGLang, llama-server, or Ollama /v1)
+  - id: local-qwen4
+    protocol: openai
+    base_url: http://127.0.0.1:8000/v1
+    locality: local
+    models:
+      - Qwen4-35B-A3B
+    reasoning_dialect: qwen_template
+    supports_developer_role: false
+    supports_images: true
+    max_input_tokens: 262144
+    max_output_tokens: 32768
+    default_output_tokens: 8192
+    ttft_hint_ms: 1500
+
+  # Tier 2: Self-hosted cloud GPU node (same weights -> reasoning_content preserved on spillover)
+  - id: cloud-qwen4
+    protocol: openai
+    base_url: https://tokens.example.com/v1
+    api_key_env: TOKEN_GATEWAY_API_KEY
+    locality: self_hosted_cloud
+    models:
+      - Qwen4-35B-A3B
+    reasoning_dialect: qwen_template
+    supports_developer_role: false
+    supports_images: true
+    max_input_tokens: 262144
+    max_output_tokens: 32768
+    default_output_tokens: 8192
+    ttft_hint_ms: 1200
+
+  # Tier 3: Commercial frontier fallback (Anthropic Messages API with prompt caching)
+  - id: anthropic-fallback
+    protocol: anthropic
+    api_key_env: ANTHROPIC_API_KEY
+    locality: commercial
+    models:
+      - claude-sonnet-4-6
+    supports_thinking: true
+    supports_images: true
+    max_input_tokens: 200000
+    max_output_tokens: 16384
+    default_output_tokens: 8192
+    input_cost_per_token: 0.000003
+    output_cost_per_token: 0.000015
+    ttft_hint_ms: 1800

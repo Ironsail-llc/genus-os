@@ -127,6 +127,17 @@ def validate_engine_auth_configuration() -> None:
     )
 
 
+def _inference_block() -> dict[str, Any]:
+    """Summary of active inference topology, endpoints, and spillover counters."""
+    try:
+        from robothor.engine.endpoints import inference_status_snapshot
+
+        return inference_status_snapshot()
+    except Exception:
+        logger.debug("Inference status snapshot unavailable", exc_info=True)
+        return {}
+
+
 def _execution_lanes_block() -> dict[str, Any]:
     """Lane occupancy for /health. Never raises."""
     try:
@@ -1106,7 +1117,7 @@ def create_health_app(
                 "bot_configured": bool(config.bot_token),
                 "agents": agents,
                 "execution_mode": _execution_mode_block(),
-                # Milliseconds this process took to reach READY=1; null before.
+                "inference": _inference_block(),
                 "startup_ms": startup_ms(),
                 "execution_lanes": _execution_lanes_block(),
             }

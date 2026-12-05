@@ -1,0 +1,65 @@
+# Self-Hosted Cloud Token Server — SGLang (RadixAttention Prefix Cache)
+#
+# Deploy on a cloud GPU node or secondary workstation for multi-agent shared
+# system prompt workloads, then wire into ROBOTHOR_INFERENCE_ENDPOINTS.
+#
+# Required env:
+#   TOKEN_GATEWAY_API_KEY  — Bearer key shared with Genus OS KeyPool
+# Optional env:
+#   SGLANG_MODEL           — HuggingFace model ID (default: Qwen/Qwen4-35B-A3B)
+#   SGLANG_CONTEXT_LEN     — context window (default: 262144)
+#   SGLANG_TP_SIZE         — tensor parallel GPUs (default: 1)
+#   HF_TOKEN               — HuggingFace token for gated models
+
+services:
+  sglang:
+    image: lmsysorg/sglang:v0.4.9-cu126
+    restart: unless-stopped
+    ipc: host
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - SGLANG_API_KEY=${TOKEN_GATEWAY_API_KEY:?set TOKEN_GATEWAY_API_KEY}
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+    command:
+      - "python3"
+      - "-m"
+      - "sglang.launch_server"
+      - "--model-path"
+      - "${SGLANG_MODEL:-Qwen/Qwen4-35B-A3B}"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--api-key"
+      - "${TOKEN_GATEWAY_API_KEY:?set TOKEN_GATEWAY_API_KEY}"
+      - "--context-length"
+      - "${SGLANG_CONTEXT_LEN:-262144}"
+      - "--tp"
+      - "${SGLANG_TP_SIZE:-1}"
+      - "--tool-call-parser"
+      - "${SGLANG_TOOL_PARSER:-qwen25}"
+      - "--reasoning-parser"
+      - "${SGLANG_REASONING_PARSER:-qwen3}"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -sf -H \"Authorization: Bearer $${SGLANG_API_KEY}\" http://127.0.0.1:8000/v1/models >/dev/null",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+volumes:
+  hf_cache:
