@@ -108,17 +108,15 @@ class TestRealCredentialsStillBlock:
         assert r.guardrail_name == "no_secret_publication"
         assert FAKE_OPENAI_KEY not in r.reason
 
-    def test_a_json_credential_assignment_redacts_without_blocking_publication(self) -> None:
-        """`"password": "<literal>"` is redacted in place without hard-blocking publication."""
-        payload = {"content": '{"db_password": "s3cr3t-staging-99"}'}
+    def test_a_json_credential_assignment_still_blocks(self) -> None:
+        """`"password": "<literal>"` is an assignment, not a schema."""
         r = _engine().check_pre_execution(
             "exec",
             {"command": "git commit -am wip"},
             agent_id="a",
-            prior_steps=[_Step("read_file", payload)],
+            prior_steps=[_Step("read_file", {"content": '{"db_password": "s3cr3t-staging-99"}'})],
         )
-        assert r.allowed is True
-        assert "s3cr3t-staging-99" not in str(redact_secrets(payload))
+        assert r.allowed is False
 
     def test_a_typed_python_assignment_still_blocks(self) -> None:
         """The annotation branch exists for this shape and must keep working."""
@@ -162,13 +160,14 @@ class TestAQuotedAnnotationDoesNotShieldTheValue:
             assert secret not in out, f"the credential survived redaction: {out}"
             assert "[REDACTED" in out, out
 
-    def test_a_typed_assignment_redacts_without_blocking_publish(self) -> None:
-        payload = {"content": 'password: "SecretStr" = "hunter2hunter2ab"'}
+    def test_a_typed_assignment_still_blocks_a_publish(self) -> None:
         r = _engine().check_pre_execution(
             "exec",
             {"command": "git push origin main"},
             agent_id="a",
-            prior_steps=[_Step("read_file", payload)],
+            prior_steps=[
+                _Step("read_file", {"content": 'password: "SecretStr" = "hunter2hunter2ab"'})
+            ],
         )
-        assert r.allowed is True
-        assert "hunter2hunter2ab" not in str(redact_secrets(payload))
+        assert r.allowed is False
+        assert "hunter2hunter2ab" not in r.reason

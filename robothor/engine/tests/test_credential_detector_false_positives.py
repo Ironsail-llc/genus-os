@@ -325,28 +325,13 @@ TRUE_POSITIVES: list[tuple[str, object, str]] = [
 _TP_IDS = [label for label, _p, _s in TRUE_POSITIVES]
 
 
-_FORMAT_SECRET_LABELS = frozenset(
-    {
-        "github token in a file",
-        "openai key assigned",
-        "slack bot token",
-        "aws access key",
-        "private key",
-        "a real key below a placeholder",
-        "a real key in a settings class",
-    }
-)
-
-
 class TestRealCredentialsStillWarn:
     @pytest.mark.parametrize(("label", "payload", "secret"), TRUE_POSITIVES, ids=_TP_IDS)
     def test_the_warning_still_fires(self, label: str, payload: object, secret: str) -> None:
         assert _warned("read_file", payload), label
 
     @pytest.mark.parametrize(("label", "payload", "secret"), TRUE_POSITIVES, ids=_TP_IDS)
-    def test_publication_blocks_only_format_secrets(
-        self, label: str, payload: object, secret: str
-    ) -> None:
+    def test_publication_is_still_blocked(self, label: str, payload: object, secret: str) -> None:
         engine = GuardrailEngine(enabled_policies=["no_secret_publication"])
         r = engine.check_pre_execution(
             "exec",
@@ -354,10 +339,7 @@ class TestRealCredentialsStillWarn:
             agent_id="a",
             prior_steps=[_Step("read_file", payload)],
         )
-        if label in _FORMAT_SECRET_LABELS:
-            assert r.allowed is False, label
-        else:
-            assert r.allowed is True, f"{label} should redact without hard-blocking"
+        assert r.allowed is False, label
 
     @pytest.mark.parametrize(("label", "payload", "secret"), TRUE_POSITIVES, ids=_TP_IDS)
     def test_the_value_never_reaches_the_transcript(
