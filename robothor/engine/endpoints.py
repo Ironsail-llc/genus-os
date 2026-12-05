@@ -84,6 +84,8 @@ class EndpointSpec:
     ttft_hint_ms: int = 2000
     metrics_url: str = ""
     supports_thinking: bool = False
+    input_cost_per_token: float = 0.0
+    output_cost_per_token: float = 0.0
 
 
 _CACHE_LOCK = threading.RLock()
@@ -110,6 +112,23 @@ def _raw_setting(env_name: str, field_name: str) -> str:
         return str(getattr(get_settings().providers, field_name, "") or "").strip()
     except Exception:  # noqa: BLE001 - endpoints must never crash on settings load
         return ""
+
+
+def _parse_non_negative_cost(raw: Any, ep_id: str, side: str) -> float:
+    """Parse a per-token USD rate, clamping invalid or negative values to 0.0."""
+    if raw is None or raw == "":
+        return 0.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        logger.warning("Endpoint %s has invalid %s_cost_per_token=%r; using 0.0", ep_id, side, raw)
+        return 0.0
+    if not (value >= 0.0) or value == float("inf"):
+        logger.warning(
+            "Endpoint %s has negative/non-finite %s_cost_per_token=%r; using 0.0", ep_id, side, raw
+        )
+        return 0.0
+    return value
 
 
 def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | None:
@@ -152,6 +171,14 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
         if supports_thinking_raw is not None
         else dialect in (ReasoningDialect.QWEN_TEMPLATE, ReasoningDialect.ANTHROPIC)
     )
+    input_cost = _parse_non_negative_cost(raw.get("input_cost_per_token"), ep_id, "input")
+    output_cost = _parse_non_negative_cost(raw.get("output_cost_per_token"), ep_id, "output")
+    if locality is Locality.COMMERCIAL and input_cost == 0.0 and output_cost == 0.0:
+        logger.warning(
+            "Commercial endpoint %s declares no input_cost_per_token/output_cost_per_token; "
+            "calls will be recorded at $0 unless token pricing is configured",
+            ep_id,
+        )
     return EndpointSpec(
         id=ep_id,
         base_url=base_url,
@@ -168,6 +195,8 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
         ttft_hint_ms=int(raw.get("ttft_hint_ms") or 2000),
         metrics_url=str(raw.get("metrics_url") or "").strip(),
         supports_thinking=supports_thinking,
+        input_cost_per_token=input_cost,
+        output_cost_per_token=output_cost,
     )
 
 
@@ -324,8 +353,8 @@ def endpoint_to_model_limits(spec: EndpointSpec) -> ModelLimits:
         max_input_tokens=spec.max_input_tokens,
         max_output_tokens=spec.max_output_tokens,
         default_output_tokens=spec.default_output_tokens,
-        input_cost_per_token=0.0,
-        output_cost_per_token=0.0,
+        input_cost_per_token=spec.input_cost_per_token,
+        output_cost_per_token=spec.output_cost_per_token,
         supports_thinking=supports_thinking,
         ttft_hint_ms=spec.ttft_hint_ms,
         supports_cache_control=False,

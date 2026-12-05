@@ -532,7 +532,7 @@ class TestEndpointCredentialIsolation:
             for call_kw in observed:
                 assert call_kw["api_base"] == "https://gw.example.com/v1"
                 assert call_kw["api_key"] != secret
-                assert "auth-gw.example.com" not in str(call_kw.get("api_base", ""))
+                assert call_kw.get("api_base") != "https://auth-gw.example.com/v1"
         finally:
             key_pool.reset_shared_pools()
 
@@ -570,3 +570,67 @@ class TestEndpointCredentialIsolation:
             assert called is False
         finally:
             key_pool.reset_shared_pools()
+
+
+class TestCommercialEndpointCostAccounting:
+    """Commercial endpoints carry token pricing so spend caps and cost breakers fire."""
+
+    def test_commercial_endpoint_pricing_flows_to_llm_client_cost(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from robothor.engine.llm_client import LLMClient
+        from robothor.engine.model_registry import get_model_limits
+
+        endpoints_cfg = [
+            {
+                "id": "paid-gw",
+                "base_url": "https://paid.example.com/v1",
+                "api_key_env": "PAID_GW_KEY",
+                "locality": "commercial",
+                "models": ["qwen4-pro"],
+                "input_cost_per_token": 0.0000015,
+                "output_cost_per_token": 0.000006,
+            }
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+
+        model_id = "endpoint/paid-gw/qwen4-pro"
+        limits = get_model_limits(model_id)
+        assert limits.input_cost_per_token == pytest.approx(0.0000015)
+        assert limits.output_cost_per_token == pytest.approx(0.000006)
+
+        resp = SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens=10_000, completion_tokens=2_000),
+        )
+        cost = LLMClient()._response_cost(
+            response=resp,
+            model_used=model_id,
+            models=[model_id],
+            input_tokens=10_000,
+            output_tokens=2_000,
+            cache_creation_tokens=0,
+            cache_read_tokens=0,
+        )
+        # 10,000 * 0.0000015 + 2,000 * 0.000006 = 0.015 + 0.012 = 0.027
+        assert cost == pytest.approx(0.027)
+        assert cost > 0.0
+
+    def test_commercial_endpoint_with_zero_cost_logs_warning(self, monkeypatch, caplog):
+        import logging
+
+        endpoints_cfg = [
+            {
+                "id": "unpriced-commercial",
+                "base_url": "https://unpriced.example.com/v1",
+                "locality": "commercial",
+                "models": ["some-model"],
+            }
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        with caplog.at_level(logging.WARNING, logger="robothor.engine.endpoints"):
+            eps = get_endpoints()
+        assert "unpriced-commercial" in eps
+        assert any(
+            "unpriced-commercial" in rec.message and "cost" in rec.message.lower()
+            for rec in caplog.records
+        )

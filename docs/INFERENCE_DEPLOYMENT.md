@@ -65,6 +65,10 @@ When dispatching `endpoint/<id>/<model>`:
   (never falling back to `OPENAI_API_KEY`), and endpoints with an unset or
   exhausted `api_key_env` are refused/skipped rather than leaking another
   provider's key.
+- For `locality: commercial` endpoints billed per token, declare
+  `input_cost_per_token` and `output_cost_per_token` on the endpoint spec so
+  runaway USD breakers, hourly cost caps, and per-agent `max_cost_usd`
+  budgets account for spend accurately.
 
 ## The Three Topologies (`ROBOTHOR_INFERENCE_PROFILE`)
 
