@@ -147,7 +147,7 @@ async def generate_plan(
 ) -> PlanResult:
     """Generate an execution plan via a separate LLM call.
 
-    Uses JSON mode, a 500-token answer (plus reasoning headroom on a
+    Uses JSON mode, a 2048-token answer (plus reasoning headroom on a
     reasoning model, see ``short_answer_kwargs``), cheap model. Non-fatal — returns
     a default PlanResult on any failure.
     """
@@ -165,7 +165,7 @@ async def generate_plan(
                 model=m,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.1,
-                **short_answer_kwargs(m, 500),
+                **short_answer_kwargs(m, 2048),
                 response_format={"type": "json_object"},
             )
             content = response.choices[0].message.content
@@ -293,7 +293,7 @@ async def replan(
                 model=m,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.1,
-                **short_answer_kwargs(m, 500),
+                **short_answer_kwargs(m, 2048),
                 response_format={"type": "json_object"},
             )
             content = response.choices[0].message.content

@@ -77,6 +77,19 @@ KNOWN_DRIFT: dict[str, str] = {
         "the bare id the provider reports back for openai/gpt-6.2-sol; the "
         "same row, so the same deliberate 272,000 as the entry above."
     ),
+    "ollama_chat/qwen4:35b-a3b": (
+        "registry 160,000 vs catalog 1,048,576 — DELIBERATE, same load-"
+        "bearing class as qwen3.8:27b above. 1,048,576 is the model card's "
+        "advertised maximum (Kiwi's upstream window), not what this host can "
+        "hold. The engine sends num_ctx to Ollama FROM this value and Ollama "
+        "pre-allocates KV cache on model load (NUM_PARALLEL=1 since the "
+        "2026-08-28 thermal revert) on a GB10 shared with every embedding "
+        "model on the box. Measured fit 2026-12-04: 160,000 tokens resident "
+        "and answering. It must stay above proactive_compaction_threshold "
+        "plus max output (104,192) or proactive compaction cannot fire "
+        "inside the window — 131,072 was already only a 26% margin. "
+        "Registry wins; the catalog figure is not attainable here."
+    ),
 }
 
 

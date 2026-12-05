@@ -209,9 +209,12 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
     # native structured tool calls, thinking mode answers correctly, and vision
     # read "HELLO 42" out of a rendered image exactly. Free to run (no API spend).
     #
-    # MAX_INPUT is 131_072, NOT the 1_048_576 the model advertises. The engine
-    # sends num_ctx from THIS number, so the two must agree or the server
-    # truncates in silence. 128K covers the heaviest prompt on this box (main:
+    # MAX_INPUT is 160_000, NOT the 1_048_576 the model advertises. Raised
+    # from 131_072 on 2026-12-05: at 131K the min(0.5 x window, 80_000)
+    # clamp gave a 65_536 trigger, so runs compacted at ~65K while half the
+    # window sat idle -- the engine never used what it asked the server to
+    # allocate. The engine sends num_ctx from THIS number, so the two must
+    # agree or the server truncates in silence. 160K covers the heaviest prompt on this box (main:
     # SOUL + AGENTS + TOOLS + ~187 tool schemas) while keeping the KV cache
     # small -- qwen4exp puts full attention on only every 4th of its 41 layers
     # (full_attention_interval=4, head_count_kv=2, key_length=256), so per-token
@@ -219,9 +222,9 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
     #
     # Invariant pinned by test_local_tier_residency: max_input_tokens must stay
     # above proactive_compaction_threshold + max_output. Compaction fires at
-    # min(0.5 x 131_072, 80_000) = 65_536, so max_output must stay under 65_536.
+    # min(0.5 x 160_000, 80_000) = 80_000, so max_output must stay under 80_000.
     "ollama_chat/qwen4:35b-a3b": ModelLimits(
-        max_input_tokens=131_072,
+        max_input_tokens=160_000,
         max_output_tokens=32_768,
         default_output_tokens=8_192,
         input_cost_per_token=0.0,

@@ -95,5 +95,5 @@ def test_temperature_is_not_forced_to_one_for_a_local_model() -> None:
 
 
 def test_the_context_window_still_reaches_the_route() -> None:
-    """``num_ctx`` is what keeps a 131,072-token window from being truncated."""
-    assert _kwargs(OLLAMA_THINKING)["num_ctx"] == 131_072
+    """``num_ctx`` is what keeps a 160,000-token window from being truncated."""
+    assert _kwargs(OLLAMA_THINKING)["num_ctx"] == 160_000
