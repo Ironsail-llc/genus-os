@@ -35,6 +35,10 @@ logger = logging.getLogger(__name__)
 ENDPOINT_PREFIX = "endpoint/"
 
 
+class EndpointCredentialError(RuntimeError):
+    """Raised when an ``endpoint/`` requires ``api_key_env`` with no available key."""
+
+
 class Locality(StrEnum):
     """Where an inference endpoint runs relative to the engine host."""
 
@@ -265,6 +269,14 @@ def is_local_endpoint_model(model: str) -> bool:
     return resolved is not None and resolved[0].locality is Locality.LOCAL
 
 
+def _explicit_inference_profile() -> InferenceProfile | None:
+    """Explicit ``ROBOTHOR_INFERENCE_PROFILE`` value, or ``None`` when unset/invalid."""
+    raw = _raw_setting("ROBOTHOR_INFERENCE_PROFILE", "inference_profile").lower()
+    if raw in (InferenceProfile.CLOUD, InferenceProfile.HYBRID, InferenceProfile.LOCAL):
+        return InferenceProfile(raw)
+    return None
+
+
 def inference_profile() -> InferenceProfile:
     """Effective deployment inference profile (cloud, hybrid, or local)."""
     raw = _raw_setting("ROBOTHOR_INFERENCE_PROFILE", "inference_profile").lower()
@@ -279,6 +291,25 @@ def inference_profile() -> InferenceProfile:
         if has_cloud and not has_local:
             return InferenceProfile.CLOUD
     return InferenceProfile.HYBRID
+
+
+def spillover_enabled() -> bool:
+    """True when hybrid thermal/queue spillover reordering is opted in.
+
+    Spillover is strictly opt-in so unconfigured installs with an Ollama primary
+    and commercial fallback keep their wait-on-local-slot behaviour instead of
+    unexpectedly billing commercial APIs on queue saturation. Enabled only when:
+
+    - ``ROBOTHOR_INFERENCE_PROFILE`` is explicitly set to ``"hybrid"``, OR
+    - ``ROBOTHOR_INFERENCE_PROFILE`` is unset and at least one
+      ``Locality.SELF_HOSTED_CLOUD`` endpoint is configured.
+    """
+    explicit = _explicit_inference_profile()
+    if explicit is InferenceProfile.HYBRID:
+        return True
+    if explicit in (InferenceProfile.CLOUD, InferenceProfile.LOCAL):
+        return False
+    return any(ep.locality is Locality.SELF_HOSTED_CLOUD for ep in get_endpoints().values())
 
 
 def endpoint_to_model_limits(spec: EndpointSpec) -> ModelLimits:
@@ -384,12 +415,23 @@ def apply_endpoint_kwargs(
     kwargs.pop("num_ctx", None)
     kwargs.pop("keep_alive", None)
 
-    if (
-        not spec.api_key_env
-        and "api_key" not in kwargs
-        and (spec.locality is Locality.LOCAL or _is_loopback_url(spec.base_url))
-    ):
-        kwargs["api_key"] = "not-needed"
+    if not spec.api_key_env:
+        # Always pass a sentinel api_key for unauthenticated endpoints regardless
+        # of locality so litellm's openai/ provider NEVER falls back to
+        # os.environ["OPENAI_API_KEY"] and leaks it to an arbitrary base_url.
+        if not kwargs.get("api_key"):
+            kwargs["api_key"] = "not-needed"
+    elif not kwargs.get("api_key"):
+        from robothor.engine.key_pool import shared_pool
+
+        pool = shared_pool(spec.api_key_env)
+        key = pool.current() if pool is not None else None
+        if key is None:
+            raise EndpointCredentialError(
+                f"Endpoint {spec.id!r} requires credential {spec.api_key_env!r}, "
+                "which is not configured or has no available keys"
+            )
+        kwargs["api_key"] = key
 
     dialect = spec.reasoning_dialect
     if dialect is ReasoningDialect.NONE:
@@ -454,12 +496,12 @@ def select_spillover_candidates(
             candidates.append(item)
 
     profile = inference_profile()
-    if profile is InferenceProfile.CLOUD:
-        return candidates
     if profile is InferenceProfile.LOCAL:
         return [m for m in candidates if _is_local_candidate(m)]
+    if not spillover_enabled():
+        return candidates
 
-    # Hybrid profile: spillover applies only when targeting a LOCAL endpoint/model.
+    # Hybrid spillover: applies only when targeting a LOCAL endpoint/model.
     if not _is_local_candidate(model):
         return candidates
 
@@ -503,14 +545,27 @@ def select_spillover_candidates(
     return [*same_self_hosted, *other_self_hosted, *commercial, *local_tail]
 
 
+def _has_ollama_vision_model(fallback_model: str) -> bool:
+    """True when a non-endpoint Ollama vision model is configured for this call."""
+    if fallback_model and not is_endpoint_model(fallback_model):
+        return True
+    env_model = (process_env_get("ROBOTHOR_VISION_MODEL", "") or "").strip()
+    return bool(env_model and not is_endpoint_model(env_model))
+
+
 def vision_endpoint_config(fallback_model: str = "") -> tuple[str, str, str] | None:
     """Return ``(base_url, model, api_key)`` for OpenAI-compatible vision, or None.
 
-    Checks ``ROBOTHOR_VISION_URL`` first, then configured endpoints with
-    ``supports_images=True`` (preferring ``LOCAL`` over ``SELF_HOSTED_CLOUD``).
+    Checks ``ROBOTHOR_VISION_URL`` first, then an explicit ``endpoint/`` ref in
+    ``fallback_model``, and finally configured ``supports_images=True`` endpoints
+    when no Ollama vision model is configured (or in ``cloud`` profile).
+    Under ``ROBOTHOR_INFERENCE_PROFILE=local``, non-``LOCAL`` endpoints are
+    strictly excluded to guarantee zero cloud image egress.
     Credentials always resolve through ``KeyPool`` (or ``"not-needed"`` on loopback).
     """
     from robothor.engine.key_pool import shared_pool
+
+    profile = inference_profile()
 
     vision_url = _raw_setting("ROBOTHOR_VISION_URL", "vision_url").rstrip("/")
     if vision_url:
@@ -527,17 +582,34 @@ def vision_endpoint_config(fallback_model: str = "") -> tuple[str, str, str] | N
         return vision_url, model, key
 
     # If the configured vision model explicitly names an endpoint/<id>/<model>
-    resolved = resolve_endpoint(fallback_model)
-    if resolved is not None:
+    if is_endpoint_model(fallback_model):
+        resolved = resolve_endpoint(fallback_model)
+        if resolved is None:
+            return None
         spec, upstream = resolved
+        if profile is InferenceProfile.LOCAL and spec.locality is not Locality.LOCAL:
+            logger.warning(
+                "Refusing non-local vision endpoint %s in local inference profile", spec.id
+            )
+            return None
         pool = shared_pool(spec.api_key_env) if spec.api_key_env else None
         key = str(pool.current()) if pool is not None and pool.current() is not None else ""
-        if not key and (spec.locality is Locality.LOCAL or _is_loopback_url(spec.base_url)):
+        if not key and not spec.api_key_env:
             key = "not-needed"
         return spec.base_url, upstream, key
 
-    # Otherwise check if any configured endpoint declares supports_images=True
-    image_eps = [ep for ep in get_endpoints().values() if ep.supports_images]
+    # Only fall back to the generic "first image-capable endpoint" when no Ollama
+    # vision model is configured (or in cloud profile where Ollama is absent),
+    # so declaring an image-capable endpoint never hijacks a working Ollama VLM.
+    if profile is not InferenceProfile.CLOUD and _has_ollama_vision_model(fallback_model):
+        return None
+
+    image_eps = [
+        ep
+        for ep in get_endpoints().values()
+        if ep.supports_images
+        and (profile is not InferenceProfile.LOCAL or ep.locality is Locality.LOCAL)
+    ]
     if not image_eps:
         return None
     image_eps.sort(key=lambda ep: 0 if ep.locality is Locality.LOCAL else 1)
@@ -545,6 +617,6 @@ def vision_endpoint_config(fallback_model: str = "") -> tuple[str, str, str] | N
     upstream = chosen.models[0] if chosen.models else fallback_model
     pool = shared_pool(chosen.api_key_env) if chosen.api_key_env else None
     key = str(pool.current()) if pool is not None and pool.current() is not None else ""
-    if not key and (chosen.locality is Locality.LOCAL or _is_loopback_url(chosen.base_url)):
+    if not key and not chosen.api_key_env:
         key = "not-needed"
     return chosen.base_url, upstream, key

@@ -53,7 +53,7 @@ async def acompletion(*, model: str, **kwargs: Any) -> Any:
     # The owning run's priority lane covers the calls around its loop too.
     apply_service_tier(orig_model, kwargs)
     key = api_key_for_model(orig_model)
-    if key and "api_key" not in kwargs:
+    if key and not kwargs.get("api_key"):
         kwargs["api_key"] = key
     call_kwargs = dict(kwargs)
     call_kwargs["model"] = orig_model

@@ -403,7 +403,11 @@ class VisionService:
 
         model = os.environ.get("ROBOTHOR_VISION_MODEL", "llama3.2-vision:11b")
 
-        from robothor.engine.endpoints import vision_endpoint_config
+        from robothor.engine.endpoints import (
+            inference_profile,
+            is_endpoint_model,
+            vision_endpoint_config,
+        )
 
         ep = vision_endpoint_config(model)
         if ep is not None:
@@ -439,6 +443,12 @@ class VisionService:
                 resp.raise_for_status()
                 content = resp.json()["choices"][0]["message"]["content"]
                 return str(content)
+
+        if is_endpoint_model(model):
+            raise RuntimeError(
+                f"Vision model {model!r} is unavailable under inference profile "
+                f"{inference_profile().value!r}"
+            )
 
         payload = {
             "model": model,

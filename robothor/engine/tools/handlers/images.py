@@ -181,7 +181,11 @@ async def describe_image_bytes(
     """
     import httpx
 
-    from robothor.engine.endpoints import vision_endpoint_config
+    from robothor.engine.endpoints import (
+        inference_profile,
+        is_endpoint_model,
+        vision_endpoint_config,
+    )
     from robothor.settings import get_settings
 
     settings = get_settings()
@@ -225,6 +229,12 @@ async def describe_image_bytes(
         if not content:
             raise RuntimeError("the vision model returned nothing")
         return content
+
+    if is_endpoint_model(model):
+        raise RuntimeError(
+            f"vision model {model!r} is unavailable under inference profile "
+            f"{inference_profile().value!r}"
+        )
 
     if not model:
         raise RuntimeError("no local vision model is configured (ROBOTHOR_VISION_MODEL)")

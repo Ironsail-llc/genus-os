@@ -61,7 +61,10 @@ When dispatching `endpoint/<id>/<model>`:
   - `ollama` -> `reasoning_effort` (for `ollama_chat/` thinking models)
   - `none` -> strips all thinking/reasoning parameters
 - Credentials resolve through `KeyPool` via `api_key_env` (supporting `_2`, `_3`
-  spare key rotation), or `"not-needed"` for unauthenticated loopback local servers.
+  spare key rotation); unauthenticated endpoints always receive `"not-needed"`
+  (never falling back to `OPENAI_API_KEY`), and endpoints with an unset or
+  exhausted `api_key_env` are refused/skipped rather than leaking another
+  provider's key.
 
 ## The Three Topologies (`ROBOTHOR_INFERENCE_PROFILE`)
 
@@ -87,6 +90,10 @@ export ROBOTHOR_INFERENCE_ENDPOINTS=/etc/robothor/endpoints.yaml
 Local GPU primary for low-cost day-to-day execution, paired with a self-hosted
 cloud token gateway and commercial fallback for burst load or thermal pressure:
 
+- Hybrid spillover is strictly opt-in: it activates only when
+  `ROBOTHOR_INFERENCE_PROFILE=hybrid` is explicitly set or at least one
+  `self_hosted_cloud` endpoint is configured. Unconfigured installs keep
+  existing wait-on-local-slot behavior.
 - Routine `normal` and `background` turns check `local_gate.is_hot_or_busy(lane)`
   without blocking.
 - When the local host is hot or saturated, spillover reorders the chain to prefer
@@ -108,7 +115,7 @@ export ROBOTHOR_INFERENCE_ENDPOINTS=/etc/robothor/endpoints.yaml
 For air-gapped or zero-egress environments:
 
 - Spillover never routes to `self_hosted_cloud` or `commercial` endpoints — non-local
-  models are filtered out of dispatch chains.
+  models are filtered out of dispatch chains and vision endpoint resolution.
 - Local thermal pacing (`local_gate`) throttles background and normal work cleanly
   without cloud egress.
 - Configure `ROBOTHOR_VISION_URL=http://127.0.0.1:8000/v1` (or mark your local

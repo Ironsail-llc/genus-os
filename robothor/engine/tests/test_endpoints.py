@@ -348,3 +348,225 @@ class TestPooledCompletionAndReasoningReplay:
         # Different model still strips reasoning_content
         different = strip_reasoning_for_model(history, "openrouter/anthropic/claude-sonnet-4.6")
         assert "reasoning_content" not in different[0]
+
+
+class TestEndpointCredentialIsolation:
+    """Major #1: OPENAI_API_KEY must NEVER leak to an endpoint/ base_url."""
+
+    @staticmethod
+    def _gateway_endpoints() -> list[dict]:
+        return [
+            {
+                "id": "open-cloud-gw",
+                "base_url": "https://gw.example.com/v1",
+                "locality": "self_hosted_cloud",
+                "models": ["qwen4"],
+                "reasoning_dialect": "none",
+            },
+            {
+                "id": "open-commercial-gw",
+                "base_url": "https://commercial.example.com/v1",
+                "locality": "commercial",
+                "models": ["qwen4"],
+                "reasoning_dialect": "none",
+            },
+            {
+                "id": "auth-gw",
+                "base_url": "https://auth-gw.example.com/v1",
+                "api_key_env": "MY_GW_KEY",
+                "locality": "self_hosted_cloud",
+                "models": ["qwen4"],
+                "reasoning_dialect": "none",
+            },
+        ]
+
+    async def test_no_api_key_env_sets_not_needed_for_all_localities_never_leaks_openai_key(
+        self, monkeypatch
+    ):
+        from robothor.engine import key_pool
+        from robothor.engine.llm_client import LLMClient, llm_call
+        from robothor.engine.pooled_completion import acompletion
+
+        secret = "sk-live-secret-should-never-leak"
+        monkeypatch.setenv("OPENAI_API_KEY", secret)
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(self._gateway_endpoints()))
+        key_pool.reset_shared_pools()
+
+        try:
+            for ep_id in ("open-cloud-gw", "open-commercial-gw"):
+                model_id = f"endpoint/{ep_id}/qwen4"
+                kw = {"model": model_id, "messages": [{"role": "user", "content": "hi"}]}
+                apply_endpoint_kwargs(model_id, kw)
+                assert kw["api_key"] == "not-needed"
+                assert kw["api_key"] != secret
+
+            observed: list[dict] = []
+
+            async def fake_acompletion(**kwargs):
+                from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+                observed.append(dict(kwargs))
+                if kwargs.get("stream"):
+
+                    async def _stream():
+                        yield ModelResponseStream(
+                            choices=[
+                                StreamingChoices(
+                                    delta=Delta(content="streamed"),
+                                    finish_reason="stop",
+                                )
+                            ]
+                        )
+
+                    return _stream()
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
+                    usage=SimpleNamespace(prompt_tokens=5, completion_tokens=2),
+                )
+
+            target = "endpoint/open-cloud-gw/qwen4"
+            with patch("litellm.acompletion", side_effect=fake_acompletion):
+                resp_c = await LLMClient()._call_llm(
+                    [{"role": "user", "content": "hi"}], [target], [], broken_models=set()
+                )
+                resp_s = await LLMClient()._call_llm_streaming(
+                    [{"role": "user", "content": "hi"}], [target], [], broken_models=set()
+                )
+                resp_l = await llm_call([{"role": "user", "content": "hi"}], model=target)
+                resp_p = await acompletion(
+                    model=target, messages=[{"role": "user", "content": "hi"}]
+                )
+
+            assert resp_c is not None
+            assert resp_s is not None
+            assert resp_l is not None
+            assert resp_p is not None
+
+            assert len(observed) == 4
+            for call_kw in observed:
+                assert call_kw["api_key"] == "not-needed"
+                assert call_kw["api_key"] != secret
+                assert call_kw["api_base"] == "https://gw.example.com/v1"
+        finally:
+            key_pool.reset_shared_pools()
+
+    async def test_unset_api_key_env_is_refused_or_skipped_never_leaks_openai_key(
+        self, monkeypatch
+    ):
+        from robothor.engine import key_pool
+        from robothor.engine.endpoints import EndpointCredentialError
+        from robothor.engine.llm_client import LLMClient, llm_call
+        from robothor.engine.pooled_completion import acompletion
+
+        secret = "sk-live-secret-should-never-leak"
+        monkeypatch.setenv("OPENAI_API_KEY", secret)
+        monkeypatch.delenv("MY_GW_KEY", raising=False)
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(self._gateway_endpoints()))
+        key_pool.reset_shared_pools()
+
+        target = "endpoint/auth-gw/qwen4"
+        fallback = "endpoint/open-cloud-gw/qwen4"
+        observed: list[dict] = []
+
+        async def fake_acompletion(**kwargs):
+            from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+            observed.append(dict(kwargs))
+            if kwargs.get("stream"):
+
+                async def _stream():
+                    yield ModelResponseStream(
+                        choices=[
+                            StreamingChoices(
+                                delta=Delta(content="fallback-ok"),
+                                finish_reason="stop",
+                            )
+                        ]
+                    )
+
+                return _stream()
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="fallback-ok"))],
+                usage=SimpleNamespace(prompt_tokens=5, completion_tokens=2),
+            )
+
+        try:
+            # 1. apply_endpoint_kwargs refuses immediately
+            with pytest.raises(EndpointCredentialError):
+                apply_endpoint_kwargs(target, {"model": target})
+
+            with patch("litellm.acompletion", side_effect=fake_acompletion):
+                # 2. pooled_completion refuses without touching litellm
+                with pytest.raises(EndpointCredentialError):
+                    await acompletion(model=target, messages=[{"role": "user", "content": "hi"}])
+                assert observed == []
+
+                # 3. llm_call with single unconfigured endpoint raises without touching litellm
+                with pytest.raises(EndpointCredentialError):
+                    await llm_call([{"role": "user", "content": "hi"}], model=target)
+                assert observed == []
+
+                # 4. llm_call with chain skips auth-gw and reaches fallback
+                resp = await llm_call([{"role": "user", "content": "hi"}], model=[target, fallback])
+                assert resp.choices[0].message.content == "fallback-ok"
+
+                # 5. LLMClient._call_llm skips auth-gw and reaches fallback
+                resp_c = await LLMClient()._call_llm(
+                    [{"role": "user", "content": "hi"}],
+                    [target, fallback],
+                    [],
+                    broken_models=set(),
+                )
+                assert resp_c is not None
+
+                # 6. LLMClient._call_llm_streaming skips auth-gw and reaches fallback
+                resp_s = await LLMClient()._call_llm_streaming(
+                    [{"role": "user", "content": "hi"}],
+                    [target, fallback],
+                    [],
+                    broken_models=set(),
+                )
+                assert resp_s is not None
+
+            assert len(observed) == 3
+            for call_kw in observed:
+                assert call_kw["api_base"] == "https://gw.example.com/v1"
+                assert call_kw["api_key"] != secret
+                assert "auth-gw.example.com" not in str(call_kw.get("api_base", ""))
+        finally:
+            key_pool.reset_shared_pools()
+
+    async def test_exhausted_endpoint_pool_refuses_never_leaks_openai_key(self, monkeypatch):
+        from robothor.engine import key_pool
+        from robothor.engine.endpoints import EndpointCredentialError
+        from robothor.engine.pooled_completion import acompletion
+
+        secret = "sk-live-secret-should-never-leak"
+        monkeypatch.setenv("OPENAI_API_KEY", secret)
+        monkeypatch.setenv("MY_GW_KEY", "sk-bad-gw-key")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(self._gateway_endpoints()))
+        key_pool.reset_shared_pools()
+
+        try:
+            pool = key_pool.shared_pool("MY_GW_KEY")
+            assert pool is not None
+            pool.retire("sk-bad-gw-key", key_pool.Retirement.AUTH_FAILED)
+
+            target = "endpoint/auth-gw/qwen4"
+            with pytest.raises(EndpointCredentialError):
+                apply_endpoint_kwargs(target, {"model": target})
+
+            called = False
+
+            async def fail_if_called(**_kwargs):
+                nonlocal called
+                called = True
+
+            with (
+                patch("litellm.acompletion", side_effect=fail_if_called),
+                pytest.raises(EndpointCredentialError),
+            ):
+                await acompletion(model=target, messages=[{"role": "user", "content": "hi"}])
+            assert called is False
+        finally:
+            key_pool.reset_shared_pools()

@@ -52,11 +52,14 @@ from robothor.engine.context_fit import (
     shrink_after_overflow,
 )
 from robothor.engine.endpoints import (
+    InferenceProfile,
     apply_endpoint_kwargs,
     endpoint_forbids_developer_role,
     endpoint_thinking_kwargs,
+    inference_profile,
     is_endpoint_model,
     select_spillover_candidates,
+    spillover_enabled,
 )
 from robothor.engine.key_pool import KeyPool, Retirement, env_var_for_model, keys_from_env
 from robothor.engine.last_resort import last_resort_attempt
@@ -355,6 +358,11 @@ def _skip_model_reason(
         if model_var is not None:
             dead_credentials.add(model_var)
         return "every configured credential for it is retired", pool
+    if pool is None and model_var is not None and is_endpoint_model(model):
+        # An endpoint declaring api_key_env must never fall through without a
+        # key — litellm's openai/ provider would silently send OPENAI_API_KEY
+        # to the endpoint's arbitrary base_url.
+        return f"required endpoint credential {model_var} is not configured", None
     return None, pool
 
 
@@ -373,6 +381,23 @@ async def _releasing_stream(stream: Any, cm: Any) -> Any:
         await cm.__aexit__(None, None, None)
 
 
+def _resolve_gate_lane(lane: Any = None) -> Any:
+    """Resolve the ``local_gate.Lane`` from an explicit override or current execution lane."""
+    from robothor.llm.local_gate import Lane
+
+    if lane is not None:
+        return lane
+    with contextlib.suppress(Exception):
+        from robothor.engine.lanes import current_lane
+
+        raw = current_lane()
+        if raw is not None:
+            key = str(raw).strip().lower()
+            if key in (Lane.INTERACTIVE, Lane.NORMAL, Lane.BACKGROUND):
+                return Lane(key)
+    return Lane.NORMAL
+
+
 async def _gated_acompletion(model: str, kwargs: dict[str, Any]) -> Any:
     """``litellm.acompletion``, holding a local slot for the whole stream.
 
@@ -387,9 +412,9 @@ async def _gated_acompletion(model: str, kwargs: dict[str, Any]) -> Any:
     if not is_local_model(model):
         return await bounded_completion(litellm.acompletion, **kwargs)
 
-    from robothor.llm.local_gate import Lane, gate
+    from robothor.llm.local_gate import gate
 
-    cm = gate().slot(lane=Lane.NORMAL)
+    cm = gate().slot(lane=_resolve_gate_lane())
     await cm.__aenter__()
     try:
         stream = await bounded_completion(litellm.acompletion, **kwargs)
@@ -413,9 +438,9 @@ async def _local_slot(model: str, lane: Any = None) -> AsyncIterator[None]:
     if not is_local_model(model):
         yield
         return
-    from robothor.llm.local_gate import Lane, gate
+    from robothor.llm.local_gate import gate
 
-    async with gate().slot(lane=lane or Lane.NORMAL):
+    async with gate().slot(lane=_resolve_gate_lane(lane)):
         yield
 
 
@@ -1016,6 +1041,10 @@ def _streaming_skip_reason(model: str, pool: KeyPool | None) -> str | None:
         return "circuit breaker open"
     if pool is not None and pool.exhausted():
         return "every configured credential for it is retired"
+    if pool is None and is_endpoint_model(model):
+        model_var = env_var_for_model(model)
+        if model_var is not None:
+            return f"required endpoint credential {model_var} is not configured"
     return None
 
 
@@ -1530,10 +1559,8 @@ async def llm_call(
         t0 = _time.monotonic()
         try:
             call = codex_acompletion if is_codex_model(model) else litellm.acompletion
-            async with _local_slot(model):
-                resp = await asyncio.wait_for(
-                    bounded_completion(call, **call_kwargs), timeout=timeout
-                )
+            async with asyncio.timeout(timeout), _local_slot(model):
+                resp = await bounded_completion(call, **call_kwargs)
             LLM_CALLS_TOTAL.labels(model=model, status="success").inc()
             LLM_CALL_DURATION.labels(model=model).observe(_time.monotonic() - t0)
             usage = getattr(resp, "usage", None)
@@ -1699,6 +1726,8 @@ def _make_stream_emitter(
 def _resolve_models_for_dispatch(models: list[str], messages: list[dict[str, Any]]) -> list[str]:
     """Apply profile-aware thermal/queue spillover ordering before chain walk."""
     if not models:
+        return models
+    if inference_profile() is not InferenceProfile.LOCAL and not spillover_enabled():
         return models
     try:
         from robothor.engine.lanes import current_lane
