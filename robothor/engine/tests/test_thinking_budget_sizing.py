@@ -61,15 +61,23 @@ def _kwargs(model: str, *, temperature: float = 0.3) -> dict:
 
 
 def _thinking_models() -> list[str]:
-    """Models that take a ``thinking`` block. An OpenAI reasoning model takes
-    ``reasoning_effort`` instead; test_openai_reasoning_params pins its rungs."""
-    from robothor.engine.llm_client import is_openai_reasoning_model
+    """Models that take a ``thinking`` block.
+
+    Selected by asking the builder, not by reading the registry flag: an OpenAI
+    reasoning model takes ``reasoning_effort`` instead, and since 2026-12-04 so
+    does every ``ollama_chat/`` model (litellm's ollama route has no ``thinking``
+    param and 400s the block -- see the branch in ``thinking_kwargs_for_call``).
+    test_openai_reasoning_params pins the OpenAI rungs; test_ollama_reasoning_dialect
+    pins the ollama one. Filtering on the flag alone would parametrise this file
+    over models that never emit the block these tests dereference.
+    """
+    from robothor.engine.llm_client import thinking_kwargs_for_call
     from robothor.engine.model_registry import _MODEL_REGISTRY
 
     return [
         m
-        for m, limits in _MODEL_REGISTRY.items()
-        if limits.supports_thinking and not is_openai_reasoning_model(m)
+        for m in _MODEL_REGISTRY
+        if "thinking" in thinking_kwargs_for_call(m, 8_192)
     ]
 
 
