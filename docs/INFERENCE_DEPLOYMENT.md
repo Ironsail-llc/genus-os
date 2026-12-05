@@ -29,7 +29,6 @@ endpoints:
   - id: local-qwen4
     base_url: http://127.0.0.1:8000/v1
     locality: local
-    max_concurrent: 2
     models:
       - Qwen4-35B-A3B
     reasoning_dialect: qwen_template
@@ -44,7 +43,6 @@ endpoints:
     base_url: https://inference.example.com/v1
     api_key_env: CLOUD_GPU_API_KEY
     locality: self_hosted_cloud
-    max_concurrent: 16
     models:
       - Qwen4-35B-A3B
     reasoning_dialect: openai
@@ -78,12 +76,13 @@ When dispatching `endpoint/<id>/<model>`:
   - `none` -> strips all thinking/reasoning parameters
 - Credentials resolve through `KeyPool` via `api_key_env` (supporting `_2`, `_3`
   spare key rotation). When a custom `base_url` is configured without
-  `api_key_env` on `openai`/`anthropic`/`gemini`, a `"not-needed"` sentinel
-  prevents leaking host `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` /
-  `GEMINI_API_KEY` to arbitrary URLs; `ollama` and `litellm` omit `api_key` so
-  loopback Ollama, AWS Bedrock IAM, and Google Vertex ADC work cleanly.
+  `api_key_env` on `openai`/`anthropic`/`gemini` — or on `litellm` for a keyed
+  provider prefix — a `"not-needed"` sentinel prevents leaking host provider
+  env keys to arbitrary URLs; `ollama` and keyless IAM/ADC `litellm` prefixes
+  (`bedrock/`, `vertex_ai/`) omit `api_key`.
   Endpoints with an unset or exhausted `api_key_env` are refused/skipped rather
   than leaking another provider's key.
+- Local concurrency is enforced by `local_gate` (`ROBOTHOR_LOCAL_MAX_CONCURRENT`).
 - For `locality: commercial` endpoints billed per token, declare
   `input_cost_per_token` and `output_cost_per_token` on the endpoint spec so
   runaway USD breakers, hourly cost caps, and per-agent `max_cost_usd`
@@ -158,7 +157,10 @@ export ROBOTHOR_INFERENCE_ENDPOINTS=/etc/robothor/endpoints.yaml
 For air-gapped or zero-egress environments:
 
 - Spillover never routes to `self_hosted_cloud` or `commercial` endpoints — non-local
-  models are filtered out of dispatch chains and vision endpoint resolution.
+  models are filtered out of dispatch chains, vision endpoint resolution
+  (including `ROBOTHOR_VISION_URL`), embeddings (`/v1/embeddings` and `litellm`),
+  reranking (`/v1/rerank` and `litellm`), and memory generation (`openai_compat`
+  and `openrouter`). Loopback and private RFC1918/LAN hosts remain allowed.
 - Local thermal pacing (`local_gate`) throttles background and normal work cleanly
   without cloud egress.
 - Configure `ROBOTHOR_VISION_URL=http://127.0.0.1:8000/v1` (or mark your local

@@ -613,3 +613,31 @@ class TestLitellmUniversalEmbeddings:
             with pytest.raises(ollama.AirGapEmbeddingError):
                 await ollama.get_embedding_async("secret text", max_retries=1)
         assert called["n"] == 0
+
+    async def test_openai_embeddings_airgap_enforced_and_lan_allowed(self, monkeypatch):
+        _forbid_local_gate(monkeypatch)
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_URL", "https://embeddings.example.com/v1")
+        reset_settings()
+
+        seen_hosts: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            seen_hosts.append(request.url.host)
+            return httpx.Response(200, json=_openai_payload(VEC_A))
+
+        ollama._transport = httpx.MockTransport(handler)
+
+        # External cloud URL refused with zero HTTP calls
+        with pytest.raises(ollama.AirGapEmbeddingError):
+            await ollama.get_embedding_async("secret single", max_retries=1)
+        with pytest.raises(ollama.AirGapEmbeddingError):
+            await ollama.get_embeddings_batch_async(["secret a", "secret b"])
+        assert seen_hosts == []
+
+        # Private RFC1918 LAN URL allowed in local air-gapped cluster
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_URL", "http://10.0.0.25:8001/v1")
+        reset_settings()
+        vec = await ollama.get_embedding_async("lan ok", max_retries=1)
+        assert vec == VEC_A
+        assert seen_hosts == ["10.0.0.25"]

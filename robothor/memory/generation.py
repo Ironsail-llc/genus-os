@@ -729,6 +729,13 @@ async def _openai_compat_chat(
     think: bool = True,
 ) -> str:
     """One OpenAI-compatible chat-completions call (local server or self-hosted gateway)."""
+    from robothor.engine.endpoints import local_profile_allows_url
+
+    base_url = _base_url()
+    if not local_profile_allows_url(base_url):
+        raise RuntimeError(
+            "Refusing non-local memory generation endpoint under ROBOTHOR_INFERENCE_PROFILE=local"
+        )
     model = _openai_compat_model()
     payload: dict[str, Any] = {
         "model": model,
@@ -799,6 +806,12 @@ async def _openrouter_chat(
     reasoning. Either way the caller's own ``max_tokens`` is what the answer
     is measured against — the margin is reasoning room, not a bigger answer.
     """
+    from robothor.engine.endpoints import local_profile_allows_url
+
+    if not local_profile_allows_url(OPENROUTER_API_URL):
+        raise RuntimeError(
+            "Refusing remote OpenRouter memory generation under ROBOTHOR_INFERENCE_PROFILE=local"
+        )
     payload: dict[str, Any] = {
         "model": _remote_model(),
         "messages": messages,

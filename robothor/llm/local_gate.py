@@ -250,7 +250,7 @@ class LocalInferenceGate:
         return value
 
     def is_critical_heat(self) -> bool:
-        """Non-blocking check: True when >= CRITICAL_HEAT_C (90C) or latched above PACE_ALL_C."""
+        """Non-blocking check: True when >= CRITICAL_HEAT_C (90C) or latched above resume."""
         celsius = self._read_temperature_cached()
         if celsius is None:
             return False
@@ -260,7 +260,10 @@ class LocalInferenceGate:
                     self._critical_paced = False
                     return False
                 return True
-            return celsius >= CRITICAL_HEAT_C
+            if celsius >= CRITICAL_HEAT_C:
+                self._critical_paced = True
+                return True
+            return False
 
     def is_hot_or_busy(self, lane: Lane = Lane.NORMAL) -> tuple[bool, str | None]:
         """Non-blocking spillover hint: ``(should_spill, reason)`` for ``lane``."""
@@ -276,6 +279,7 @@ class LocalInferenceGate:
                     return True, "thermal_pacing"
                 self._paced = False
             elif celsius is not None and celsius >= limit:
+                self._paced = True
                 return True, "thermal_pacing"
             effective_limit = self._slots - 1 if self._slots >= 2 else self._slots
             if self._interactive_waiting > 0 or self._active >= effective_limit:

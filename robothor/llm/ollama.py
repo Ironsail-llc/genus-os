@@ -198,30 +198,22 @@ def _embedding_protocol(primary_url: str) -> str:
     return raw
 
 
-def _is_loopback_host(url: str) -> bool:
-    import ipaddress
-
-    host = (urlsplit(url).hostname or "").strip().lower()
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def _enforce_embedding_airgap(model_name: str, api_base: str) -> None:
-    """Refuse non-local LiteLLM embedding egress when ``ROBOTHOR_INFERENCE_PROFILE=local``."""
+    """Refuse non-local embedding egress when ``ROBOTHOR_INFERENCE_PROFILE=local``."""
     try:
-        from robothor.engine.endpoints import InferenceProfile, inference_profile
+        from robothor.engine.endpoints import (
+            InferenceProfile,
+            inference_profile,
+            local_profile_allows_url,
+        )
 
         if inference_profile() is not InferenceProfile.LOCAL:
             return
     except Exception:
         return
-    if model_name.startswith(("ollama/", "ollama_chat/")):
+    if not api_base and model_name.startswith(("ollama/", "ollama_chat/")):
         return
-    if api_base and _is_loopback_host(api_base):
+    if api_base and local_profile_allows_url(api_base):
         return
     raise AirGapEmbeddingError(model_name)
 
@@ -468,6 +460,7 @@ async def _post_openai_embeddings(
     max_retries: int,
 ) -> list[list[float]]:
     """POST to an OpenAI-compatible ``/v1/embeddings`` endpoint without ``local_gate``."""
+    _enforce_embedding_airgap(model_name, endpoint)
     payload: dict[str, Any] = {"model": model_name, "input": inputs}
     client = _embedding_client(timeout)
     last_error: Exception | None = None
@@ -1247,7 +1240,7 @@ async def _embed_batch_call(texts: list[str], model_name: str) -> list[list[floa
                 timeout=180.0,
                 max_retries=EMBED_MAX_ATTEMPTS,
             )
-        except VectorSpaceMismatchError:
+        except (VectorSpaceMismatchError, AirGapEmbeddingError):
             raise
         except (httpx.HTTPStatusError, *_RETRYABLE_TRANSPORT_ERRORS) as e:
             if not _is_retryable_embed_error(e):

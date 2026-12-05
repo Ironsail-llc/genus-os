@@ -505,3 +505,39 @@ class TestLitellmUniversalReranker:
 
         assert called["n"] == 0
         assert [r["id"] for r in out] == [0, 1]
+
+    async def test_batched_rerank_cohere_airgap_enforced_and_lan_allowed(self, monkeypatch):
+        _forbid_local_gate(monkeypatch)
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+        monkeypatch.setenv("ROBOTHOR_RERANKER_PROTOCOL", "cohere_v1")
+        monkeypatch.setenv("ROBOTHOR_RERANKER_URL", "https://rerank.example.com/v1")
+        reset_settings()
+
+        seen_hosts: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            seen_hosts.append(request.url.host)
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"index": 1, "relevance_score": 0.9},
+                        {"index": 0, "relevance_score": 0.2},
+                    ]
+                },
+            )
+
+        reranker._transport = httpx.MockTransport(handler)
+
+        assert await reranker.check_reranker_available() is False
+        out = await reranker.rerank_with_fallback("q", _rows(2), top_k=2)
+        assert seen_hosts == []
+        assert [r["id"] for r in out] == [0, 1]
+
+        # Private LAN reranker host allowed under local profile
+        monkeypatch.setenv("ROBOTHOR_RERANKER_URL", "http://10.0.0.25:8002/v1")
+        reset_settings()
+        assert await reranker.check_reranker_available() is True
+        out_lan = await reranker.rerank("q", _rows(2), top_k=2)
+        assert seen_hosts == ["10.0.0.25"]
+        assert [r["id"] for r in out_lan] == [1, 0]

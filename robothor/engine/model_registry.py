@@ -1068,6 +1068,16 @@ def supports_cache_control(model_id: str) -> bool:
         return limits.supports_cache_control
 
     if model_id.startswith("endpoint/"):
+        from robothor.engine.endpoints import EndpointProtocol, resolve_endpoint
+
+        resolved = resolve_endpoint(model_id)
+        if resolved is None:
+            return False
+        spec, upstream = resolved
+        if spec.protocol is EndpointProtocol.ANTHROPIC:
+            return True
+        if spec.protocol is EndpointProtocol.LITELLM:
+            return supports_cache_control(upstream)
         return False
 
     if model_id.startswith("openrouter/"):

@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import pytest
+
 from robothor.engine.llm_client import LLMClient, thinking_kwargs_for_call
 from robothor.engine.model_registry import (
     get_model_limits,
     image_capability,
     set_reasoning_effort,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_reasoning_effort():
+    set_reasoning_effort("medium")
+    yield
+    set_reasoning_effort("medium")
 
 
 def test_qwen4_ollama_is_registered_with_262k_and_multimodal():

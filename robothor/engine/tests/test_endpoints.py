@@ -923,3 +923,342 @@ class TestUniversalEndpointProtocols:
 
         assert vision_endpoint_config("endpoint/claude-vision/claude-sonnet-4-6") is None
         assert vision_endpoint_config("llama3.2-vision:11b") is None
+
+    def test_omitted_locality_inferred_safely_never_defaults_cloud_to_local(self, monkeypatch):
+        from robothor.engine.endpoints import (
+            Locality,
+            is_local_candidate,
+            select_spillover_candidates,
+        )
+
+        endpoints_cfg = [
+            {
+                "id": "claude-no-loc",
+                "protocol": "anthropic",
+                "models": ["claude-sonnet-4-6"],
+            },
+            {
+                "id": "bedrock-no-loc",
+                "protocol": "litellm",
+                "models": ["bedrock/anthropic.claude-sonnet-4-6-v1:0"],
+            },
+            {
+                "id": "remote-vllm-no-loc",
+                "base_url": "https://gpu.example.com/v1",
+                "models": ["qwen4"],
+            },
+            {
+                "id": "lan-vllm-no-loc",
+                "base_url": "http://192.168.1.50:8000/v1",
+                "models": ["qwen4"],
+            },
+            {
+                "id": "loopback-vllm-no-loc",
+                "base_url": "http://127.0.0.1:8000/v1",
+                "models": ["qwen4"],
+            },
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+        reset_endpoints_cache()
+
+        eps = get_endpoints()
+        assert eps["claude-no-loc"].locality is Locality.COMMERCIAL
+        assert eps["bedrock-no-loc"].locality is Locality.COMMERCIAL
+        assert eps["remote-vllm-no-loc"].locality is Locality.SELF_HOSTED_CLOUD
+        assert eps["lan-vllm-no-loc"].locality is Locality.LOCAL
+        assert eps["loopback-vllm-no-loc"].locality is Locality.LOCAL
+
+        assert not is_local_candidate("endpoint/claude-no-loc/claude-sonnet-4-6")
+        assert not is_local_candidate(
+            "endpoint/bedrock-no-loc/bedrock/anthropic.claude-sonnet-4-6-v1:0"
+        )
+        assert not is_local_candidate("endpoint/remote-vllm-no-loc/qwen4")
+        assert is_local_candidate("endpoint/lan-vllm-no-loc/qwen4")
+        assert is_local_candidate("endpoint/loopback-vllm-no-loc/qwen4")
+
+        # Under local profile, cloud specs with omitted locality are filtered out
+        filtered = select_spillover_candidates(
+            "endpoint/loopback-vllm-no-loc/qwen4",
+            [
+                "endpoint/claude-no-loc/claude-sonnet-4-6",
+                "endpoint/remote-vllm-no-loc/qwen4",
+                "endpoint/lan-vllm-no-loc/qwen4",
+            ],
+        )
+        assert filtered == [
+            "endpoint/loopback-vllm-no-loc/qwen4",
+            "endpoint/lan-vllm-no-loc/qwen4",
+        ]
+
+    def test_litellm_custom_base_url_prevents_keyed_provider_leak(self, monkeypatch):
+        endpoints_cfg = [
+            {
+                "id": "litellm-custom-keyed",
+                "protocol": "litellm",
+                "base_url": "https://gw.example.com/v1",
+                "locality": "self_hosted_cloud",
+                "models": ["openai/foo", "openrouter/bar"],
+            },
+            {
+                "id": "litellm-custom-bedrock",
+                "protocol": "litellm",
+                "base_url": "https://bedrock-vpc.example.com",
+                "locality": "self_hosted_cloud",
+                "models": ["bedrock/anthropic.claude-sonnet-4-6-v1:0"],
+            },
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-must-never-leak")
+        reset_endpoints_cache()
+
+        keyed_kwargs = apply_endpoint_kwargs(
+            "endpoint/litellm-custom-keyed/openai/foo",
+            {"model": "endpoint/litellm-custom-keyed/openai/foo"},
+        )
+        assert keyed_kwargs["api_key"] == "not-needed"
+
+        iam_kwargs = apply_endpoint_kwargs(
+            "endpoint/litellm-custom-bedrock/bedrock/anthropic.claude-sonnet-4-6-v1:0",
+            {"model": "endpoint/litellm-custom-bedrock/bedrock/anthropic.claude-sonnet-4-6-v1:0"},
+        )
+        assert "api_key" not in iam_kwargs
+
+    def test_malformed_numeric_field_warns_without_discarding_registry(self, monkeypatch):
+        endpoints_cfg = [
+            {
+                "id": "typo-ep",
+                "base_url": "http://127.0.0.1:8000/v1",
+                "max_input_tokens": "16k",
+                "ttft_hint_ms": "fast",
+                "models": ["qwen4"],
+            },
+            {
+                "id": "healthy-ep",
+                "base_url": "http://127.0.0.1:8001/v1",
+                "models": ["qwen4"],
+            },
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        reset_endpoints_cache()
+
+        eps = get_endpoints()
+        assert "typo-ep" in eps
+        assert "healthy-ep" in eps
+        assert eps["typo-ep"].max_input_tokens == 131_072
+        assert eps["typo-ep"].ttft_hint_ms == 2000
+
+    def test_vision_url_airgap_enforced_and_lan_allowed(self, monkeypatch):
+        from robothor.engine.endpoints import vision_endpoint_config
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+        monkeypatch.setenv("ROBOTHOR_VISION_URL", "https://vision.example.com/v1")
+        reset_endpoints_cache()
+        assert vision_endpoint_config("qwen4") is None
+
+        monkeypatch.setenv("ROBOTHOR_VISION_URL", "http://192.168.1.50:8000/v1")
+        reset_endpoints_cache()
+        cfg = vision_endpoint_config("qwen4")
+        assert cfg is not None
+        assert cfg[0] == "http://192.168.1.50:8000/v1"
+
+    def test_spillover_stickiness_returns_to_local_when_cool_and_idle(self, monkeypatch):
+        from robothor.engine.endpoints import select_spillover_candidates
+        from robothor.llm import local_gate as lg
+
+        endpoints_cfg = [
+            {
+                "id": "local-qwen4",
+                "base_url": "http://127.0.0.1:8000/v1",
+                "locality": "local",
+                "models": ["Qwen4-35B-A3B"],
+            },
+            {
+                "id": "cloud-qwen4",
+                "base_url": "https://tokens.example.com/v1",
+                "locality": "self_hosted_cloud",
+                "models": ["Qwen4-35B-A3B"],
+            },
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        reset_endpoints_cache()
+
+        gate = lg.LocalInferenceGate(slots=1)
+        monkeypatch.setattr(lg, "_GATE", gate)
+        monkeypatch.setattr(lg, "_read_temperature_c", lambda: 60.0)
+
+        # Cool and idle: even if an earlier turn fell back to commercial/cloud,
+        # the next turn returns to local instead of staying permanently locked to cloud.
+        chain = select_spillover_candidates(
+            "endpoint/local-qwen4/Qwen4-35B-A3B",
+            ["endpoint/cloud-qwen4/Qwen4-35B-A3B", "openrouter/anthropic/claude-sonnet-4.6"],
+            lane="normal",
+            active_turn=True,
+            last_model="openrouter/anthropic/claude-sonnet-4.6",
+        )
+        assert chain[0] == "endpoint/local-qwen4/Qwen4-35B-A3B"
+
+        # Interactive lane below critical heat also returns to local even when queue is busy
+        gate.acquire_sync(lane=lg.Lane.NORMAL)
+        try:
+            interactive_chain = select_spillover_candidates(
+                "endpoint/local-qwen4/Qwen4-35B-A3B",
+                ["endpoint/cloud-qwen4/Qwen4-35B-A3B"],
+                lane="interactive",
+                active_turn=True,
+                last_model="endpoint/cloud-qwen4/Qwen4-35B-A3B",
+            )
+            assert interactive_chain[0] == "endpoint/local-qwen4/Qwen4-35B-A3B"
+        finally:
+            gate.release()
+
+    def test_anthropic_and_bedrock_endpoints_attach_cache_control_breakpoints(self, monkeypatch):
+        from robothor.engine.llm_client import LLMClient
+        from robothor.engine.model_registry import supports_cache_control
+
+        endpoints_cfg = [
+            {
+                "id": "claude-gw",
+                "protocol": "anthropic",
+                "base_url": "https://anthropic-proxy.example.com",
+                "locality": "self_hosted_cloud",
+                "models": ["claude-sonnet-4-6"],
+            },
+            {
+                "id": "bedrock-claude",
+                "protocol": "litellm",
+                "locality": "commercial",
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015,
+                "models": ["bedrock/anthropic.claude-sonnet-4-6-v1:0"],
+            },
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        reset_endpoints_cache()
+
+        messages = [
+            {"role": "system", "content": "You are an assistant."},
+            {"role": "user", "content": "Turn 1"},
+            {"role": "assistant", "content": "Reply 1"},
+            {"role": "user", "content": "Turn 2"},
+        ]
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "ping", "description": "Ping", "parameters": {}},
+            }
+        ]
+
+        for model_id in (
+            "endpoint/claude-gw/claude-sonnet-4-6",
+            "endpoint/bedrock-claude/bedrock/anthropic.claude-sonnet-4-6-v1:0",
+        ):
+            assert supports_cache_control(model_id) is True
+            kwargs = LLMClient._build_llm_kwargs(model_id, messages, tools, 500, 0.3)
+            sys_content = kwargs["messages"][0]["content"]
+            assert isinstance(sys_content, list)
+            assert "cache_control" in sys_content[0]
+            assert "cache_control" in kwargs["tools"][-1]
+
+    def test_gemini_and_custom_anthropic_endpoints_rewrite_developer_to_user(self, monkeypatch):
+        from robothor.engine.llm_client import LLMClient
+
+        endpoints_cfg = [
+            {
+                "id": "gemini-direct",
+                "protocol": "gemini",
+                "locality": "commercial",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000004,
+                "models": ["gemini-2.5-pro"],
+            },
+            {
+                "id": "ant-alias",
+                "protocol": "anthropic",
+                "base_url": "https://ant-gw.example.com",
+                "locality": "self_hosted_cloud",
+                "models": ["my-custom-alias"],
+            },
+            {
+                "id": "vertex-gem",
+                "protocol": "litellm",
+                "locality": "commercial",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000004,
+                "models": ["vertex_ai/gemini-2.5-pro"],
+            },
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        reset_endpoints_cache()
+
+        messages = [
+            {"role": "system", "content": "System prompt"},
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Working"},
+            {"role": "developer", "content": "Verification note"},
+        ]
+
+        for model_id in (
+            "endpoint/gemini-direct/gemini-2.5-pro",
+            "endpoint/ant-alias/my-custom-alias",
+            "endpoint/vertex-gem/vertex_ai/gemini-2.5-pro",
+        ):
+            kwargs = LLMClient._build_llm_kwargs(model_id, messages, [], 200, 0.3)
+            roles = [m["role"] for m in kwargs["messages"]]
+            assert "developer" not in roles
+            assert roles[-1] == "user"
+
+    def test_hybrid_spillover_engages_critical_heat_latch_without_slot_entry(self, monkeypatch):
+        from robothor.engine.endpoints import select_spillover_candidates
+        from robothor.llm import local_gate as lg
+
+        endpoints_cfg = [
+            {
+                "id": "local-qwen4",
+                "base_url": "http://127.0.0.1:8000/v1",
+                "locality": "local",
+                "models": ["Qwen4-35B-A3B"],
+            },
+            {
+                "id": "cloud-qwen4",
+                "base_url": "https://tokens.example.com/v1",
+                "locality": "self_hosted_cloud",
+                "models": ["Qwen4-35B-A3B"],
+            },
+        ]
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+        reset_endpoints_cache()
+
+        temp = {"c": 91.0}
+        gate = lg.LocalInferenceGate(slots=1)
+        monkeypatch.setattr(lg, "_GATE", gate)
+        monkeypatch.setattr(lg, "_read_temperature_c", lambda: temp["c"])
+        monkeypatch.setattr(lg, "_THERMAL_CACHE_TTL_S", 0.0)
+
+        # Trip at 91C purely via select_spillover_candidates() (no gate.slot() entered)
+        c91 = select_spillover_candidates(
+            "endpoint/local-qwen4/Qwen4-35B-A3B",
+            ["endpoint/cloud-qwen4/Qwen4-35B-A3B"],
+            lane="interactive",
+        )
+        assert c91[0] == "endpoint/cloud-qwen4/Qwen4-35B-A3B"
+
+        # Brief drop to 89C stays latched on cloud instead of oscillating
+        temp["c"] = 89.0
+        c89 = select_spillover_candidates(
+            "endpoint/local-qwen4/Qwen4-35B-A3B",
+            ["endpoint/cloud-qwen4/Qwen4-35B-A3B"],
+            lane="interactive",
+        )
+        assert c89[0] == "endpoint/cloud-qwen4/Qwen4-35B-A3B"
+
+        # Cooling to 85C releases the critical latch and returns interactive to local
+        temp["c"] = 85.0
+        c85 = select_spillover_candidates(
+            "endpoint/local-qwen4/Qwen4-35B-A3B",
+            ["endpoint/cloud-qwen4/Qwen4-35B-A3B"],
+            lane="interactive",
+        )
+        assert c85[0] == "endpoint/local-qwen4/Qwen4-35B-A3B"

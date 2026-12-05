@@ -86,7 +86,6 @@ class EndpointSpec:
     protocol: EndpointProtocol = EndpointProtocol.OPENAI
     api_key_env: str = ""
     locality: Locality = Locality.LOCAL
-    max_concurrent: int = 2
     models: tuple[str, ...] = ()
     reasoning_dialect: ReasoningDialect = ReasoningDialect.OPENAI
     supports_developer_role: bool = True
@@ -95,7 +94,6 @@ class EndpointSpec:
     max_output_tokens: int = 16_384
     default_output_tokens: int = 8_192
     ttft_hint_ms: int = 2000
-    metrics_url: str = ""
     supports_thinking: bool = False
     input_cost_per_token: float = 0.0
     output_cost_per_token: float = 0.0
@@ -144,6 +142,67 @@ def _parse_non_negative_cost(raw: Any, ep_id: str, side: str) -> float:
     return value
 
 
+def is_local_network_url(url: str) -> bool:
+    """True for loopback (localhost/127.0.0.1/::1) and private/link-local LAN hosts."""
+    host = (urlparse(url).hostname or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".local"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        return addr.is_loopback or addr.is_private or addr.is_link_local
+    except ValueError:
+        return False
+
+
+def local_profile_allows_url(url: str) -> bool:
+    """True unless ``ROBOTHOR_INFERENCE_PROFILE=local`` and ``url`` leaves local/LAN network."""
+    if inference_profile() is not InferenceProfile.LOCAL:
+        return True
+    if not url:
+        return False
+    return is_local_network_url(url)
+
+
+def _parse_positive_int(raw: Any, default: int, ep_id: str, field: str) -> int:
+    """Parse a positive integer field, warning and falling back to ``default`` on bad input."""
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        logger.warning("Endpoint %s has invalid %s=%r; using %d", ep_id, field, raw, default)
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        logger.warning("Endpoint %s has invalid %s=%r; using %d", ep_id, field, raw, default)
+        return default
+    if value < 1:
+        logger.warning("Endpoint %s has non-positive %s=%r; using %d", ep_id, field, raw, default)
+        return default
+    return value
+
+
+def _infer_locality(
+    protocol: EndpointProtocol,
+    base_url: str,
+    input_cost: float,
+    output_cost: float,
+) -> Locality:
+    """Infer endpoint locality safely when omitted so cloud endpoints never become LOCAL."""
+    if base_url and is_local_network_url(base_url):
+        return Locality.LOCAL
+    if not base_url and protocol in (
+        EndpointProtocol.ANTHROPIC,
+        EndpointProtocol.GEMINI,
+        EndpointProtocol.LITELLM,
+    ):
+        return Locality.COMMERCIAL
+    if input_cost > 0.0 or output_cost > 0.0:
+        return Locality.COMMERCIAL
+    return Locality.SELF_HOSTED_CLOUD
+
+
 def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | None:
     ep_id = str(raw.get("id") or fallback_id).strip()
     if not ep_id:
@@ -166,13 +225,22 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
             protocol,
         )
         return None
-    try:
-        locality = Locality(str(raw.get("locality") or Locality.LOCAL).strip().lower())
-    except ValueError:
-        logger.warning(
-            "Endpoint %s has invalid locality %r; defaulting to local", ep_id, raw.get("locality")
-        )
-        locality = Locality.LOCAL
+    input_cost = _parse_non_negative_cost(raw.get("input_cost_per_token"), ep_id, "input")
+    output_cost = _parse_non_negative_cost(raw.get("output_cost_per_token"), ep_id, "output")
+    raw_locality = raw.get("locality")
+    if raw_locality is None or str(raw_locality).strip() == "":
+        locality = _infer_locality(protocol, base_url, input_cost, output_cost)
+    else:
+        try:
+            locality = Locality(str(raw_locality).strip().lower())
+        except ValueError:
+            locality = _infer_locality(protocol, base_url, input_cost, output_cost)
+            logger.warning(
+                "Endpoint %s has invalid locality %r; inferred %s",
+                ep_id,
+                raw_locality,
+                locality,
+            )
     default_dialect = (
         ReasoningDialect.ANTHROPIC
         if protocol is EndpointProtocol.ANTHROPIC
@@ -198,18 +266,26 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
         if isinstance(models_raw, (list, tuple))
         else ()
     )
-    max_concurrent = max(1, int(raw.get("max_concurrent") or 2))
-    max_in = int(raw.get("max_input_tokens") or 131_072)
-    max_out = int(raw.get("max_output_tokens") or 16_384)
-    default_out = min(max_out, int(raw.get("default_output_tokens") or 8_192))
+    max_in = _parse_positive_int(raw.get("max_input_tokens"), 131_072, ep_id, "max_input_tokens")
+    max_out = _parse_positive_int(raw.get("max_output_tokens"), 16_384, ep_id, "max_output_tokens")
+    default_out = min(
+        max_out,
+        _parse_positive_int(
+            raw.get("default_output_tokens"), 8_192, ep_id, "default_output_tokens"
+        ),
+    )
+    ttft_hint_ms = _parse_positive_int(raw.get("ttft_hint_ms"), 2000, ep_id, "ttft_hint_ms")
     supports_thinking_raw = raw.get("supports_thinking")
     supports_thinking = (
         bool(supports_thinking_raw)
         if supports_thinking_raw is not None
         else dialect in (ReasoningDialect.QWEN_TEMPLATE, ReasoningDialect.ANTHROPIC)
     )
-    input_cost = _parse_non_negative_cost(raw.get("input_cost_per_token"), ep_id, "input")
-    output_cost = _parse_non_negative_cost(raw.get("output_cost_per_token"), ep_id, "output")
+    default_dev_role = protocol not in (EndpointProtocol.ANTHROPIC, EndpointProtocol.GEMINI)
+    supports_dev_role_raw = raw.get("supports_developer_role")
+    supports_developer_role = (
+        bool(supports_dev_role_raw) if supports_dev_role_raw is not None else default_dev_role
+    )
     if locality is Locality.COMMERCIAL and input_cost == 0.0 and output_cost == 0.0:
         logger.warning(
             "Commercial endpoint %s declares no input_cost_per_token/output_cost_per_token; "
@@ -222,16 +298,14 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
         protocol=protocol,
         api_key_env=str(raw.get("api_key_env") or "").strip(),
         locality=locality,
-        max_concurrent=max_concurrent,
         models=models,
         reasoning_dialect=dialect,
-        supports_developer_role=bool(raw.get("supports_developer_role", True)),
+        supports_developer_role=supports_developer_role,
         supports_images=bool(raw.get("supports_images", False)),
         max_input_tokens=max_in,
         max_output_tokens=max_out,
         default_output_tokens=default_out,
-        ttft_hint_ms=int(raw.get("ttft_hint_ms") or 2000),
-        metrics_url=str(raw.get("metrics_url") or "").strip(),
+        ttft_hint_ms=ttft_hint_ms,
         supports_thinking=supports_thinking,
         input_cost_per_token=input_cost,
         output_cost_per_token=output_cost,
@@ -450,10 +524,31 @@ def tag_endpoint_response(response: Any, model: str) -> Any:
     return response
 
 
-def endpoint_forbids_developer_role(model: str) -> bool:
-    """True when ``model`` is an endpoint whose chat template rejects ``developer`` role."""
+def resolve_wire_model(model: str) -> str:
+    """Translate ``endpoint/<id>/<upstream>`` to its LiteLLM wire model, or return ``model``."""
     resolved = resolve_endpoint(model)
-    return resolved is not None and not resolved[0].supports_developer_role
+    if resolved is None:
+        return model
+    spec, upstream = resolved
+    return _wire_model_for_protocol(spec.protocol, upstream)
+
+
+def endpoint_forbids_developer_role(model: str) -> bool:
+    """True when ``model`` is an endpoint whose wire protocol/template rejects ``developer``."""
+    resolved = resolve_endpoint(model)
+    if resolved is None:
+        return False
+    spec, upstream = resolved
+    if not spec.supports_developer_role:
+        return True
+    if spec.protocol is EndpointProtocol.LITELLM:
+        lowered = upstream.lower()
+        return (
+            lowered.startswith(("gemini/", "vertex_ai/gemini", "anthropic/", "vertex_ai/claude"))
+            or "anthropic" in lowered
+            or "claude" in lowered
+        )
+    return False
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -507,6 +602,9 @@ def endpoint_thinking_kwargs(
     return {}
 
 
+_KEYLESS_LITELLM_PREFIXES = ("bedrock/", "vertex_ai/", "ollama/", "ollama_chat/")
+
+
 def _wire_model_for_protocol(protocol: EndpointProtocol, upstream: str) -> str:
     if protocol is EndpointProtocol.OPENAI:
         return f"openai/{upstream}"
@@ -550,15 +648,24 @@ def apply_endpoint_kwargs(
         kwargs.pop("keep_alive", None)
 
     if not spec.api_key_env:
-        # Pass a sentinel api_key when a custom base_url is configured on
-        # OpenAI/Anthropic/Gemini protocols so LiteLLM NEVER falls back to
-        # host OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY and leaks
-        # credentials to an unauthenticated gateway. Leave api_key unset for
-        # Ollama, LiteLLM (e.g. Bedrock IAM / Vertex ADC), and direct provider
-        # URLs without a custom base_url.
-        needs_sentinel = spec.protocol is EndpointProtocol.OPENAI or (
-            spec.protocol in (EndpointProtocol.ANTHROPIC, EndpointProtocol.GEMINI)
+        # Pass a sentinel api_key when a custom base_url is configured on keyed
+        # protocols (including litellm routes targeting keyed providers like
+        # openai/ or openrouter/) so LiteLLM NEVER falls back to host env keys
+        # and leaks them to an arbitrary base_url. Omit api_key for native
+        # Ollama, IAM/ADC providers (bedrock/, vertex_ai/), and direct URLs
+        # without a custom base_url.
+        litellm_keyed_custom_base = (
+            spec.protocol is EndpointProtocol.LITELLM
             and bool(spec.base_url)
+            and not upstream.lower().startswith(_KEYLESS_LITELLM_PREFIXES)
+        )
+        needs_sentinel = (
+            spec.protocol is EndpointProtocol.OPENAI
+            or (
+                spec.protocol in (EndpointProtocol.ANTHROPIC, EndpointProtocol.GEMINI)
+                and bool(spec.base_url)
+            )
+            or litellm_keyed_custom_base
         )
         if needs_sentinel and not kwargs.get("api_key"):
             kwargs["api_key"] = "not-needed"
@@ -665,10 +772,23 @@ def select_spillover_candidates(
         return candidates
 
     from robothor.engine.reasoning_replay import same_model
+    from robothor.llm.local_gate import Lane, gate
+
+    try:
+        gate_lane = Lane(str(lane or "normal").strip().lower())
+    except ValueError:
+        gate_lane = Lane.NORMAL
+
+    local = gate()
+    critical = local.is_critical_heat()
+    hot_or_busy, reason = (True, "critical_heat") if critical else local.is_hot_or_busy(gate_lane)
 
     # Already spilled to a non-local model in this conversation: stay sticky
-    # on that cloud model rather than bouncing back to a hot/busy local host.
-    if last_model and not is_local_candidate(last_model):
+    # while local is STILL hot or busy so multi-turn loops do not ping-pong.
+    # Once local recovers (cool & idle) — or for interactive turns below
+    # critical heat — return to local instead of locking onto cloud/commercial.
+    sticky_allowed = critical if gate_lane is Lane.INTERACTIVE else hot_or_busy
+    if sticky_allowed and last_model and not is_local_candidate(last_model):
         spilled_match: str | None = None
         if last_model in candidates:
             spilled_match = last_model
@@ -684,19 +804,9 @@ def select_spillover_candidates(
         if spilled_match is not None:
             return [spilled_match, *[c for c in candidates if c != spilled_match]]
 
-    from robothor.llm.local_gate import Lane, gate
-
-    try:
-        gate_lane = Lane(str(lane or "normal").strip().lower())
-    except ValueError:
-        gate_lane = Lane.NORMAL
-
-    local = gate()
-    critical = local.is_critical_heat()
     if not critical:
         if gate_lane is Lane.INTERACTIVE:
             return candidates
-        hot_or_busy, reason = local.is_hot_or_busy(gate_lane)
         if not hot_or_busy:
             return candidates
         if active_turn and reason not in ("thermal_pacing", "critical_heat"):
@@ -768,6 +878,9 @@ def vision_endpoint_config(fallback_model: str = "") -> tuple[str, str, str] | N
 
     vision_url = _raw_setting("ROBOTHOR_VISION_URL", "vision_url").rstrip("/")
     if vision_url:
+        if not local_profile_allows_url(vision_url):
+            logger.warning("Refusing non-local ROBOTHOR_VISION_URL in local inference profile")
+            return None
         pool = shared_pool("ROBOTHOR_VISION_API_KEY")
         key = str(pool.current()) if pool is not None and pool.current() is not None else ""
         if not key:

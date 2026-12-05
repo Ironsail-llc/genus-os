@@ -216,29 +216,14 @@ def _calibrate_scores(raw_scores: list[float], protocol: str) -> list[float]:
     return raw_scores
 
 
-def _is_loopback_host(url: str) -> bool:
-    import ipaddress
-
-    host = (urlsplit(url).hostname or "").strip().lower()
-    if host == "localhost":
-        return True
+def _reranker_url_allowed_by_profile(url: str) -> bool:
+    """False when ``ROBOTHOR_INFERENCE_PROFILE=local`` blocks a non-local/non-LAN reranker."""
     try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+        from robothor.engine.endpoints import local_profile_allows_url
 
-
-def _litellm_rerank_allowed_by_profile() -> bool:
-    """False when ``ROBOTHOR_INFERENCE_PROFILE=local`` blocks non-local LiteLLM rerank."""
-    try:
-        from robothor.engine.endpoints import InferenceProfile, inference_profile
-
-        if inference_profile() is not InferenceProfile.LOCAL:
-            return True
+        return local_profile_allows_url(url)
     except Exception:
         return True
-    url = _reranker_url()
-    return bool(url and _is_loopback_host(url))
 
 
 def _score_batched_entries(
@@ -299,6 +284,10 @@ async def _rerank_batched(
 ) -> list[dict[str, Any]]:
     """Score all head candidates in one batched POST to ``/v1/rerank`` (ungated)."""
     endpoint = _normalize_rerank_endpoint(_reranker_url())
+    if not _reranker_url_allowed_by_profile(endpoint):
+        raise RuntimeError(
+            "refusing non-local batched reranker under ROBOTHOR_INFERENCE_PROFILE=local"
+        )
     documents = [str(r.get("content", ""))[:3000] for r in results]
     payload: dict[str, Any] = {
         "model": _reranker_model(),
@@ -326,7 +315,7 @@ async def _rerank_litellm(
     """Score all head candidates in one call via ``litellm.arerank`` (Bedrock, Cohere, Jina, etc.)."""
     import litellm
 
-    if not _litellm_rerank_allowed_by_profile():
+    if not _reranker_url_allowed_by_profile(_reranker_url()):
         raise RuntimeError(
             "refusing non-local litellm reranker under ROBOTHOR_INFERENCE_PROFILE=local"
         )
@@ -358,9 +347,10 @@ async def check_reranker_available() -> bool:
     if protocol == "none":
         return False
     if protocol == "litellm":
-        return bool(_reranker_model()) and _litellm_rerank_allowed_by_profile()
+        return bool(_reranker_model()) and _reranker_url_allowed_by_profile(_reranker_url())
     if protocol in _BATCHED_PROTOCOLS:
-        return bool(_reranker_url())
+        url = _reranker_url()
+        return bool(url) and _reranker_url_allowed_by_profile(url)
 
     cached_at = _availability_cache.get("at")
     if cached_at is not None and (time.time() - float(cached_at)) < _AVAILABILITY_TTL_SECONDS:  # type: ignore[arg-type]

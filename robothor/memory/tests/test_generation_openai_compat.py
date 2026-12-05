@@ -736,3 +736,39 @@ async def test_openrouter_provider_stays_backward_compatible(
     assert client.posts[0]["url"] == generation.OPENROUTER_API_URL
     assert client.posts[0]["headers"]["Authorization"] == "Bearer sk-openrouter"
     assert client.posts[0]["json"]["reasoning"] == {"enabled": False}
+
+
+async def test_local_profile_blocks_remote_openai_compat_and_openrouter_but_allows_lan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from robothor.settings import reset_settings
+
+    monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+    monkeypatch.setenv(generation.PROVIDER_ENV, "openai_compat")
+    monkeypatch.setenv("ROBOTHOR_MEMORY_GENERATION_BASE_URL", "https://tokens.example.com/v1")
+    reset_settings()
+    local = AsyncMock(return_value="local ollama fallback")
+    monkeypatch.setattr(generation.ollama, "chat", local)
+    client = _install_client(monkeypatch, _ok("must not be called"))
+
+    out = await generation.chat(messages=[{"role": "user", "content": "secret"}], max_tokens=64)
+    assert out == "local ollama fallback"
+    assert client.posts == []
+
+    # OpenRouter also blocked under local profile
+    monkeypatch.setenv(generation.PROVIDER_ENV, "openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-openrouter")
+    reset_settings()
+    generation._reset_key_pool()
+    out_or = await generation.chat(messages=[{"role": "user", "content": "secret"}], max_tokens=64)
+    assert out_or == "local ollama fallback"
+    assert client.posts == []
+
+    # Private RFC1918 LAN server allowed under local profile
+    monkeypatch.setenv(generation.PROVIDER_ENV, "openai_compat")
+    monkeypatch.setenv("ROBOTHOR_MEMORY_GENERATION_BASE_URL", "http://10.0.0.25:8000/v1")
+    reset_settings()
+    out_lan = await generation.chat(messages=[{"role": "user", "content": "lan ok"}], max_tokens=64)
+    assert out_lan == "must not be called"
+    assert len(client.posts) == 1
+    assert client.posts[0]["url"] == "http://10.0.0.25:8000/v1/chat/completions"

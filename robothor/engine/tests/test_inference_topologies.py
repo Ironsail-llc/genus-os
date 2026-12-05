@@ -226,7 +226,8 @@ class TestSpilloverByTopology:
                 r1 = await client._call_llm(messages_t1, chain, [], broken_models=set())
                 assert r1 is not None
 
-                # Turn 2 even after local cools to 60C: stays sticky on spilled cloud model
+                # Turn 2 after local cools to 60C and is idle: returns cleanly to local
+                # instead of locking the conversation onto cloud/commercial indefinitely.
                 monkeypatch.setattr(lg, "_read_temperature_c", lambda: 60.0)
                 r2 = await client._call_llm(messages_t1, chain, [], broken_models=set())
                 assert r2 is not None
@@ -234,7 +235,9 @@ class TestSpilloverByTopology:
             key_pool.reset_shared_pools()
 
         assert len(dialled) == 3
-        assert all(d["api_base"] == "https://gpu.example.com/v1" for d in dialled)
+        assert dialled[0]["api_base"] == "https://gpu.example.com/v1"
+        assert dialled[1]["api_base"] == "https://gpu.example.com/v1"
+        assert dialled[2]["api_base"] == "http://127.0.0.1:8000/v1"
 
     def test_auto_profile_and_spillover_agree_for_ollama_vs_cloud_only_fleet(self, monkeypatch):
         """Auto mode: Ollama + self_hosted_cloud -> HYBRID+spillover; cloud-only -> CLOUD+no spillover."""
