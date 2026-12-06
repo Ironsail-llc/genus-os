@@ -864,7 +864,8 @@ class TestUndeliverablePageIsSpooled:
         run_send(tmp_path, base_env(tmp_path, **FAKE_TOKEN_ENV))
         text = spooled(tmp_path)[0].read_text()
         assert text.startswith("🔴 robothor-sample.service FAILED on ")
-        assert "no consequence mapped" in text, "the consequence line must be spooled too"
+        assert "no consequence mapped" not in text
+        assert "stopped with an error" in text, "the consequence line must be spooled too"
 
     def test_a_missing_token_still_spools(self, tmp_path: Path):
         """The boot window that has no secrets is exactly the window whose
