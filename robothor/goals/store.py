@@ -48,6 +48,10 @@ HISTORY_RETENTION_DAYS = 180
 # below: a goal it blocks leaves the ready set, so the loop always terminates.
 MAX_CEILING_SWEEP = 50
 
+# How many consecutive unexpected worker crashes (expired leases reclaimed by
+# reconcile()) a single goal can suffer before the circuit breaker blocks it.
+MAX_CONSECUTIVE_CRASH_RECOVERIES = 5
+
 
 @contextmanager
 def transaction() -> Iterator[Any]:
@@ -450,8 +454,18 @@ def reconcile(cur: Any, tenant: str) -> None:
         if has_unresolved_effects(cur, tenant, g["id"]):
             g["recovery_required"] = True
         g["version"] += 1
+        crash_blocked_reason = ""
         if g["status"] not in INACTIVE:
-            g.update(status="queued", ready_at=now_iso())
+            crashes = g.get("consecutive_crash_recoveries", 0) + 1
+            g["consecutive_crash_recoveries"] = crashes
+            if crashes >= MAX_CONSECUTIVE_CRASH_RECOVERIES:
+                crash_blocked_reason = (
+                    f"Blocked after {MAX_CONSECUTIVE_CRASH_RECOVERIES} consecutive unexpected "
+                    f"worker crashes; inspect logs and resume when ready"
+                )
+                g.update(status="blocked", blocker=crash_blocked_reason)
+            else:
+                g.update(status="queued", ready_at=now_iso())
         save(cur, tenant, g)
         cur.execute(
             "UPDATE pursuit_goals SET lease_id=NULL,lease_until=NULL WHERE tenant_id=%s AND id=%s",
@@ -463,6 +477,14 @@ def reconcile(cur: Any, tenant: str) -> None:
             (tenant, row["lease_id"]),
         )
         journal(cur, tenant, g, "recovered", "engine", {"attempt": str(row["lease_id"])})
+        if crash_blocked_reason:
+            notify(cur, tenant, g, "blocked", crash_blocked_reason)
+            _wake_parent(
+                cur,
+                tenant,
+                g,
+                f"Reassess blocked child {g['id']}: {crash_blocked_reason}",
+            )
     # Waiting goals first: with none, there is nobody an event could wake, so
     # the 500-row read below is pure cost — and this runs on every claim, about
     # once a second. Anything pending is then retired in one statement instead
@@ -659,6 +681,8 @@ def finish(
 
             if has_unresolved_effects(cur, tenant, goal_id):
                 g["recovery_required"] = True
+        else:
+            g["consecutive_crash_recoveries"] = 0
         if checkpoint:
             g["last_output"] = checkpoint[-20000:]
         if g["status"] == "running":

@@ -16,6 +16,7 @@ interface Goal {
   evidence: Evidence[]; wait: { reason: string; event_type?: string; task_id?: string } | null;
   assessment: { status: string; note: string; at: string } | null;
   recovery_required?: boolean;
+  action_evidence?: { pending: number; confirmed: number };
   children?: Goal[];
   tasks?: { id: string; title: string; status: string }[];
   runs?: { id: string; run_id: string | null; status: string; tokens: number; cost_usd?: number }[];
@@ -183,7 +184,7 @@ export function GoalsView({ visible }: { visible: boolean }) {
           <label>Monetary budget (USD) <input type="number" min="0.01" step="0.01" placeholder="Unlimited" value={costBudget} onChange={e => setCostBudget(e.target.value)} className="w-32 border rounded p-2 bg-background" /></label>
           <label>Max runs <input type="number" min="1" placeholder="Unlimited" value={maxAttempts} onChange={e => setMaxAttempts(e.target.value)} className="w-24 border rounded p-2 bg-background" /></label>
           <label>Deadline (days) <input type="number" min="1" placeholder="Unlimited" value={deadlineDays} onChange={e => setDeadlineDays(e.target.value)} className="w-24 border rounded p-2 bg-background" /></label>
-          <label><input type="checkbox" checked={humanReview} onChange={e => setHumanReview(e.target.checked)} /> Review completion myself</label>
+          <label><input type="checkbox" checked={humanReview} onChange={e => setHumanReview(e.target.checked)} /> Require human review before completion</label>
           <button disabled={busy} type="submit" className="border rounded px-3 py-2">Set goal</button>
         </div>
       </form>
@@ -193,7 +194,7 @@ export function GoalsView({ visible }: { visible: boolean }) {
           {loaded && goals.length === 0 && <p>No goals yet.</p>}
           {goals.map(goal => <button key={goal.id} onClick={() => void select(goal.id)} className="block w-full border rounded p-3 text-left" disabled={busy}>
             <span className="font-medium">{goal.objective}</span>
-            {goal.recovery_required && <span className="ml-2 inline-block rounded border border-amber-500/60 bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">Recovery needed</span>}
+            {goal.recovery_required && <span className="ml-2 inline-block rounded border border-amber-500/60 bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">Recovery needed{goal.action_evidence && goal.action_evidence.pending > 0 ? ` (${goal.action_evidence.pending} pending)` : ""}</span>}
             <span className="block text-sm text-muted-foreground">{goal.kind === "short" ? "Short-term" : "Long-term"} · {goal.mode} · {goal.status}</span>
             {goal.blocker && <span className="block">{goal.blocker}</span>}
             {goal.status === "waiting" && <span className="block text-sm">{goal.wait?.reason} · Next review {new Date(goal.ready_at).toLocaleString()}</span>}
@@ -204,6 +205,7 @@ export function GoalsView({ visible }: { visible: boolean }) {
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="font-semibold">{selected.objective}</h2>
             {selected.recovery_required && <span className="inline-block rounded border border-amber-500/60 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">Recovery needed</span>}
+            {selected.action_evidence && selected.action_evidence.pending > 0 && <span className="inline-block rounded border border-amber-500/40 bg-amber-500/5 px-2 py-0.5 text-xs text-amber-700 dark:text-amber-300">{selected.action_evidence.pending} pending external {selected.action_evidence.pending === 1 ? "action" : "actions"} awaiting audit readback</span>}
           </div>
           <p>{selected.status} · Budget: {selected.cost_budget_usd != null ? `$${selected.cost_budget_usd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "Unlimited"} · ${selected.cost_usd.toFixed(4)} spent · {selected.tokens_used.toLocaleString()} tokens · run {selected.attempts}{selected.max_attempts ? ` / ${selected.max_attempts}` : ""}{selected.deadline_at ? ` · deadline ${new Date(selected.deadline_at).toLocaleDateString()}` : ""}</p>
           {selected.parent_goal_id && <button className="underline" onClick={() => void select(selected.parent_goal_id!)}>Open parent goal</button>}
@@ -223,7 +225,7 @@ export function GoalsView({ visible }: { visible: boolean }) {
           <div className="flex flex-wrap gap-2">
             <button disabled={busy} className="border rounded px-2 py-1" onClick={() => void select(selected.id)}>Refresh details</button>
             {!["complete", "canceled"].includes(selected.status) && <>
-              {selected.recovery_required && <button disabled={busy} className="border rounded px-2 py-1" onClick={() => void change("reconciled")}>Reconcile &amp; resume</button>}
+              {selected.recovery_required && <button disabled={busy} className="border rounded px-2 py-1" onClick={() => void change("reconciled")}>Mark reconciled</button>}
               <button disabled={busy} className="border rounded px-2 py-1" onClick={() => void change("pause")}>Pause</button>
               {["paused", "blocked", "waiting"].includes(selected.status) && <button disabled={busy} className="border rounded px-2 py-1" onClick={() => void change("resume")}>{selected.status === "blocked" ? "Resume / Unblock" : "Resume"}</button>}
               {selected.status === "review" && <button disabled={busy} className="border rounded px-2 py-1" onClick={() => void change("approve")}>Approve completion</button>}

@@ -868,6 +868,14 @@ fi
 # from transient cloud-storage blips on the very next tick. Hold the first
 # failure and page only when consecutive failures persist without a recovery.
 min_consecutive_for() {
+    # One-shot emergencies must page immediately and can never be suppressed by
+    # a global ROBOTHOR_ALERT_MIN_CONSECUTIVE override.
+    case "$1" in
+        thermal-critical|thermal-warn|boot-loop|offsite-backup)
+            printf '1'
+            return 0
+            ;;
+    esac
     if [[ -n "${ROBOTHOR_ALERT_MIN_CONSECUTIVE:-}" && "${ROBOTHOR_ALERT_MIN_CONSECUTIVE}" =~ ^[1-9][0-9]*$ ]]; then
         printf '%s' "$ROBOTHOR_ALERT_MIN_CONSECUTIVE"
         return 0

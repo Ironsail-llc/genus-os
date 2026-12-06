@@ -239,9 +239,22 @@ def _notify_operator(model: str, message: str) -> None:
 
 
 def notify_chain_exhausted(models: list[str], reason: str) -> None:
-    """Page critical when the ENTIRE model chain is unavailable (no fallback left)."""
+    """Page critical when the ENTIRE model chain is unavailable (no fallback left).
+
+    Deduped per sorted model chain using ``ALERT_DEDUP_SECONDS`` (default 6h)
+    so a sustained provider outage pages once instead of flooding Telegram.
+    """
     if _in_pytest():
         logger.info("model chain exhausted alert suppressed under pytest: %s", models)
+        return
+    chain_key = "chain:" + ",".join(sorted(models))
+    now = time.time()
+    if not _should_alert(chain_key, now):
+        logger.info(
+            "model chain exhausted re-alert for %s suppressed (last alert < %ds ago)",
+            models,
+            ALERT_DEDUP_SECONDS,
+        )
         return
     try:
         from robothor.constants import DEFAULT_TENANT
@@ -267,6 +280,8 @@ def notify_chain_exhausted(models: list[str], reason: str) -> None:
         delivered = _post_telegram(f"🚨 <b>{title}</b>\n{body}")
         if not notif_id and not delivered:
             logger.error("model chain exhaustion alert was not delivered anywhere")
+        else:
+            _mark_alerted(chain_key, now)
     except Exception as exc:  # noqa: BLE001 — an alert must never break a run
         logger.error("model breaker could not page chain exhaustion: %s", exc)
 

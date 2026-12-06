@@ -483,8 +483,8 @@ class WorkflowEngine:
         self.config: EngineConfig = config
         self.runner: AgentRunner = runner
         self._workflows: dict[str, WorkflowDef] = {}
-        self._consecutive_failures: dict[str, int] = {}
-        self._last_failure_page_at: dict[str, float] = {}
+        self._consecutive_failures: dict[tuple[str, str], int] = {}
+        self._last_failure_page_at: dict[tuple[str, str], float] = {}
 
     @property
     def _rate_slots(self) -> dict[str, float]:
@@ -806,7 +806,11 @@ class WorkflowEngine:
             # transient single-run glitches log as warnings while repeated
             # failures escalate to a plain-English critical page.
             if run.status == RunStatus.COMPLETED:
-                self._record_run_success(run.workflow_id)
+                self._record_run_success(
+                    run.workflow_id,
+                    tenant_id=run.tenant_id,
+                    trigger_type=run.trigger_type,
+                )
             elif run.trigger_type == "cron" and run.status in (
                 RunStatus.FAILED,
                 RunStatus.TIMEOUT,
@@ -1029,9 +1033,18 @@ class WorkflowEngine:
                 wf.timeout_seconds,
             )
 
-    def _record_run_success(self, workflow_id: str) -> None:
-        """Reset the consecutive failure counter for ``workflow_id`` after a clean run."""
-        self._consecutive_failures.pop(workflow_id, None)
+    def _record_run_success(
+        self,
+        workflow_id: str,
+        *,
+        tenant_id: str | None = None,
+        trigger_type: str = "cron",
+    ) -> None:
+        """Reset the consecutive failure counter after a clean scheduled (cron) run."""
+        if trigger_type != "cron":
+            return
+        tid = tenant_id if tenant_id is not None else self.config.tenant_id
+        self._consecutive_failures.pop((tid, workflow_id), None)
 
     def _notify_run_failure(self, run: WorkflowRun) -> None:
         """Record a failed/timed-out cron workflow run and escalate only on streaks.
@@ -1043,8 +1056,9 @@ class WorkflowEngine:
         ``WORKFLOW_FAILURE_PAGE_COOLDOWN_SECONDS`` (6h).
         """
         error = run.error_message or f"status={run.status.value}"
-        streak = self._consecutive_failures.get(run.workflow_id, 0) + 1
-        self._consecutive_failures[run.workflow_id] = streak
+        key = (run.tenant_id, run.workflow_id)
+        streak = self._consecutive_failures.get(key, 0) + 1
+        self._consecutive_failures[key] = streak
 
         logger.warning(
             "Workflow '%s' finished %s (%d/%d consecutive failures before paging): %s",
@@ -1057,9 +1071,9 @@ class WorkflowEngine:
 
         if streak >= WORKFLOW_FAILURE_PAGE_THRESHOLD:
             now = time.monotonic()
-            last_paged = self._last_failure_page_at.get(run.workflow_id)
+            last_paged = self._last_failure_page_at.get(key)
             if last_paged is None or (now - last_paged) >= WORKFLOW_FAILURE_PAGE_COOLDOWN_SECONDS:
-                self._last_failure_page_at[run.workflow_id] = now
+                self._last_failure_page_at[key] = now
                 plain_body = (
                     f"The scheduled workflow '{run.workflow_id}' has failed {streak} times "
                     f"in a row (latest status: {run.status.value}).\n\n"
@@ -1735,7 +1749,11 @@ class WorkflowEngine:
             run.status.value,
         )
         if run.status == RunStatus.COMPLETED:
-            self._record_run_success(run.workflow_id)
+            self._record_run_success(
+                run.workflow_id,
+                tenant_id=run.tenant_id,
+                trigger_type=run.trigger_type,
+            )
         elif run.trigger_type == "cron" and run.status in (RunStatus.FAILED, RunStatus.TIMEOUT):
             self._notify_run_failure(run)
         return run

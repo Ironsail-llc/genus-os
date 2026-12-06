@@ -881,6 +881,30 @@ class TestConsecutiveFailureGating:
         assert second.returncode == 0
         assert curl_call_count(log) == 0, "a recovery between blips must reset the streak"
 
+    @pytest.mark.parametrize(
+        "key",
+        ["thermal-critical", "thermal-warn", "boot-loop", "offsite-backup"],
+    )
+    def test_emergency_keys_ignore_min_consecutive_override(self, tmp_path: Path, key: str):
+        """One-shot emergencies must page immediately even if ROBOTHOR_ALERT_MIN_CONSECUTIVE > 1."""
+        log = fake_curl(tmp_path)
+        env = {**self.ENV, "ROBOTHOR_ALERT_MIN_CONSECUTIVE": "3"}
+        result = run_send(tmp_path, key, env, body=f"Emergency event for {key}")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert curl_call_count(log) == 1, (
+            f"{key} must never be held by ROBOTHOR_ALERT_MIN_CONSECUTIVE"
+        )
+
+    def test_non_emergency_unit_respects_min_consecutive_override(self, tmp_path: Path):
+        log = fake_curl(tmp_path)
+        env = {**self.ENV, "ROBOTHOR_ALERT_MIN_CONSECUTIVE": "2"}
+        first = run_send(tmp_path, "robothor-engine.service", env)
+        assert first.returncode == 0
+        assert curl_call_count(log) == 0
+        second = run_send(tmp_path, "robothor-engine.service", env)
+        assert second.returncode == 0
+        assert curl_call_count(log) == 1
+
 
 class TestTwoArgCallersUseStableDedupKeys:
     """thermal-guard, boot-guard, and backup-offsite must pass a stable dedup key

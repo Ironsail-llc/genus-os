@@ -196,6 +196,7 @@ def new_goal(spec: CreateGoal, actor: str) -> dict[str, Any]:
         "blocker": "",
         "blocker_count": 0,
         "failures": 0,
+        "consecutive_crash_recoveries": 0,
         "tokens_used": 0,
         "cost_usd": 0.0,
         "attempts": 0,
@@ -229,7 +230,15 @@ def requires_review(g: dict[str, Any]) -> bool:
 def transition(
     goal: dict[str, Any], change: GoalUpdate, *, operator: bool = False
 ) -> dict[str, Any]:
-    """Apply a versioned command. Evidence assesses criteria; prose alone never completes."""
+    """Apply a versioned command.
+
+    Evidence assesses criteria; prose alone never completes. By default
+    ``independent_evidence_required`` and ``human_review`` are ``False``, so
+    goals with satisfied criteria auto-complete (or continue for ongoing
+    goals). Setting ``human_review=True`` or
+    ``independent_evidence_required=True`` opts into operator review before
+    completion.
+    """
     g = deepcopy(goal)
     if change.version != g["version"]:
         raise ValueError("stale goal version; reload before updating")
@@ -372,6 +381,7 @@ def transition(
             blocker_count=0,
             failures=0,
             no_progress_runs=0,
+            consecutive_crash_recoveries=0,
         )
     elif action == "steer":
         g.update(checkpoint=change.note, next_action=change.next_action or change.note)
@@ -391,7 +401,10 @@ def transition(
         if g["status"] == "review":
             g["status"] = "paused"
     elif action == "reconciled":
-        g.update(recovery_required=False, checkpoint=change.note)
+        if operator:
+            g["recovery_required"] = False
+        else:
+            g.update(recovery_required=False, checkpoint=change.note)
     if action in {"steer", "revise"}:
         g["steer_version"] = g["version"] + 1
     if action in {"pause", "cancel", "resume"}:

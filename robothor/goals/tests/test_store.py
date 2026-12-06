@@ -670,3 +670,79 @@ def test_control_reads_without_for_update_row_lock(db, monkeypatch):
     loaded = store.control(db, g["id"])
     assert loaded["id"] == g["id"]
     assert queries and all("FOR UPDATE" not in q.upper() for q in queries), queries
+
+
+def test_five_consecutive_expired_leases_block_poison_goal_and_wake_parent(db):
+    parent = create(db, kind="long")
+    child = create(db, parent_goal_id=parent["id"])
+    change(db, parent, "wait", note="Waiting for child")
+
+    # Four consecutive expired leases reclaim and re-queue the child.
+    for crash_num in range(1, 5):
+        claimed = store.claim(db)
+        assert claimed is not None and claimed[0]["id"] == child["id"]
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE tenant_id=%s AND id=%s",
+                (db, child["id"]),
+            )
+        if crash_num < 4:
+            # Next claim reconciles the expired lease and re-claims the child.
+            continue
+
+    # 4th recovery re-claims child with counter == 4; expire that 5th attempt too.
+    claimed5 = store.claim(db)
+    assert claimed5 is not None and claimed5[0]["id"] == child["id"]
+    assert claimed5[0]["consecutive_crash_recoveries"] == 4
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE tenant_id=%s AND id=%s",
+            (db, child["id"]),
+        )
+
+    # 5th expired lease trips the crash circuit breaker: child blocks and parent wakes.
+    woken = store.claim(db)
+    blocked_child = store.get(db, child["id"])
+    assert blocked_child["status"] == "blocked"
+    assert blocked_child["consecutive_crash_recoveries"] == 5
+    assert "5 consecutive unexpected worker crashes" in blocked_child["blocker"]
+    assert woken is not None and woken[0]["id"] == parent["id"]
+    parent_after = store.get(db, parent["id"])
+    assert any(h["action"] == "child_changed" for h in parent_after["history"])
+
+    # Operator resume clears the crash counter and makes the child runnable again.
+    resumed = change(db, blocked_child, "resume")
+    assert resumed["status"] == "queued"
+    assert resumed["consecutive_crash_recoveries"] == 0
+
+
+def test_graceful_interruption_and_normal_finish_do_not_trip_crash_breaker(db):
+    g = create(db)
+
+    # Three expired leases build a streak of 3...
+    for _ in range(3):
+        claimed = store.claim(db)
+        assert claimed is not None and claimed[0]["id"] == g["id"]
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE tenant_id=%s AND id=%s",
+                (db, g["id"]),
+            )
+
+    # ...then a normal (non-interrupted) finish resets consecutive_crash_recoveries to 0.
+    claimed, attempt = store.claim(db)
+    assert claimed["consecutive_crash_recoveries"] == 3
+    store.finish(db, g["id"], attempt, checkpoint="Made progress", interrupted=False)
+    after_normal = store.get(db, g["id"])
+    assert after_normal["status"] == "queued"
+    assert after_normal["consecutive_crash_recoveries"] == 0
+
+    # Graceful daemon interruptions (interrupted=True in finish) never increment crash counter.
+    for _ in range(6):
+        claimed, attempt = store.claim(db)
+        assert claimed is not None and claimed["id"] == g["id"]
+        store.finish(db, g["id"], attempt, interrupted=True)
+
+    after_graceful = store.get(db, g["id"])
+    assert after_graceful["status"] == "queued"
+    assert after_graceful["consecutive_crash_recoveries"] == 0

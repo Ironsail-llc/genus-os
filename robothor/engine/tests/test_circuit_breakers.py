@@ -269,3 +269,63 @@ class TestClaudeCodePollingAndBudgetOverrides:
             assert stopped is False
         finally:
             reset_settings()
+
+    @pytest.mark.parametrize("trigger_type", ["cron", "worker", "heartbeat", "interactive"])
+    def test_runaway_cost_backstop_halts_paid_runs_with_caps_disabled_but_never_local_zero_cost(
+        self, monkeypatch, trigger_type
+    ):
+        from robothor.engine import runner as runner_mod
+        from robothor.settings import reset_settings
+
+        monkeypatch.delenv("ROBOTHOR_RUNAWAY_COST_USD", raising=False)
+        monkeypatch.setenv("ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS", "0")
+        monkeypatch.setattr(runner_mod, "RUNAWAY_TOKEN_HARD_CAP", 0)
+        reset_settings()
+        try:
+            cfg = AgentConfig(
+                id=f"{trigger_type}-agent",
+                name=f"{trigger_type} agent",
+                safety_cap=0,
+                max_cost_usd=0.0,
+                continuous=False,
+            )
+
+            # Paid model hitting default $25.00 backstop is halted even with safety_cap=0
+            # and ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS=0.
+            paid_session = _session(total_cost_usd=25.0)
+            paid_session.run.model_used = "openrouter/paid/model"
+            paid_session.run.input_tokens = 1_000_000
+            paid_state = GuardState()
+            with patch("robothor.engine.circuit_breakers._spawn_runaway_cost_alert") as mock_alert:
+                stopped = check_iteration_guards(
+                    paid_session,
+                    cfg,
+                    watchdog=None,
+                    wallclock_deadline=None,
+                    wallclock_ceiling=1200,
+                    state=paid_state,
+                )
+            assert stopped is True
+            assert paid_state.runaway_cost_tripped is True
+            assert paid_session.run.budget_exhausted is True
+            mock_alert.assert_called_once()
+
+            # Local $0.00 model run is never stopped by the USD backstop regardless of token count.
+            local_session = _session(total_cost_usd=0.0)
+            local_session.run.model_used = "ollama/local-model"
+            local_session.run.input_tokens = 50_000_000
+            local_session.run.output_tokens = 10_000_000
+            local_state = GuardState()
+            local_stopped = check_iteration_guards(
+                local_session,
+                cfg,
+                watchdog=None,
+                wallclock_deadline=None,
+                wallclock_ceiling=1200,
+                state=local_state,
+            )
+            assert local_stopped is False
+            assert local_state.runaway_cost_tripped is False
+        finally:
+            monkeypatch.delenv("ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS", raising=False)
+            reset_settings()

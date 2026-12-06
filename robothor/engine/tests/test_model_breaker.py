@@ -139,6 +139,70 @@ def test_chain_exhausted_pages_critical(alert_env):
     assert alert_env["notifications"][0]["notification_type"] == "escalation"
 
 
+def test_chain_exhausted_dedups_per_sorted_chain_for_six_hours(alert_env, monkeypatch):
+    """Repeated total-chain failures within 6h page once, regardless of chain order."""
+    clock = {"t": 1_000_000.0}
+    monkeypatch.setattr(model_breaker.time, "time", lambda: clock["t"])
+
+    model_breaker.notify_chain_exhausted(["openrouter/b", "openrouter/a"], "503")
+    clock["t"] += 600.0
+    model_breaker.notify_chain_exhausted(["openrouter/a", "openrouter/b"], "503 again")
+    assert len(alert_env["telegram"]) == 1
+    assert len(alert_env["notifications"]) == 1
+
+    # Different chain pages independently.
+    model_breaker.notify_chain_exhausted(["openrouter/c"], "timeout")
+    assert len(alert_env["telegram"]) == 2
+
+    # After 6h dedup floor, the first chain can page again.
+    clock["t"] += model_breaker.ALERT_DEDUP_SECONDS + 1.0
+    model_breaker.notify_chain_exhausted(["openrouter/a", "openrouter/b"], "still down")
+    assert len(alert_env["telegram"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_llm_client_chain_exhaustion_fires_deduped_critical_alert_non_streaming_and_streaming(
+    alert_env, monkeypatch
+):
+    """Full chain failure in both _call_llm and _call_llm_streaming pages once (deduped)."""
+    from robothor.engine import llm_client
+
+    async def always_fail(**kwargs):
+        raise RuntimeError(f"provider outage for {kwargs.get('model')}")
+
+    monkeypatch.setattr(llm_client.litellm, "acompletion", always_fail)
+    monkeypatch.setattr(llm_client, "TRANSIENT_RETRIES_PER_MODEL", 0)
+    monkeypatch.setattr(llm_client, "_retry_delay", lambda *a, **kw: None)
+
+    client = llm_client.LLMClient()
+    chain = ["openrouter/test/primary", "openrouter/test/fallback"]
+    messages = [{"role": "user", "content": "hello"}]
+
+    # Non-streaming exhaustion fires critical alert once.
+    res1 = await client._call_llm(messages, list(chain), tools=[])
+    assert res1 is None
+    assert len(alert_env["telegram"]) == 1
+    assert len(alert_env["notifications"]) == 1
+    assert alert_env["notifications"][0]["notification_type"] == "escalation"
+    assert "openrouter/test/primary" in alert_env["telegram"][0]
+
+    # Second non-streaming exhaustion on same chain is deduped.
+    res2 = await client._call_llm(messages, list(chain), tools=[])
+    assert res2 is None
+    assert len(alert_env["telegram"]) == 1
+
+    # Streaming exhaustion on a fresh chain fires critical alert once and dedups repeats.
+    stream_chain = ["openrouter/test/stream-a", "openrouter/test/stream-b"]
+    s1 = await client._call_llm_streaming(messages, list(stream_chain), tools=[])
+    assert s1 is None
+    assert len(alert_env["telegram"]) == 2
+    assert "openrouter/test/stream-a" in alert_env["telegram"][1]
+
+    s2 = await client._call_llm_streaming(messages, list(stream_chain), tools=[])
+    assert s2 is None
+    assert len(alert_env["telegram"]) == 2
+
+
 def test_realert_within_dedup_window_is_suppressed(alert_env, monkeypatch):
     clock = {"t": 1_000_000.0}
     monkeypatch.setattr(model_breaker.time, "time", lambda: clock["t"])

@@ -312,11 +312,36 @@ def test_independent_evidence_opt_in_still_requires_review():
     assert update(g, "approve")["status"] == "complete"
 
 
-def test_operator_can_reconcile_paused_or_blocked_goal():
+def test_operator_can_reconcile_paused_or_blocked_goal_without_clobbering_checkpoint():
     for status in ("paused", "blocked"):
         g = goal()
         g["status"] = status
         g["recovery_required"] = True
+        g["checkpoint"] = "Draft written and awaiting send confirmation"
         reconciled = update(g, "reconciled", note="Verified external state")
         assert reconciled["recovery_required"] is False
-        assert reconciled["checkpoint"] == "Verified external state"
+        assert reconciled["checkpoint"] == "Draft written and awaiting send confirmation"
+
+
+def test_agent_reconcile_updates_checkpoint_on_active_goal():
+    g = goal()
+    g["recovery_required"] = True
+    g["checkpoint"] = "Prior checkpoint"
+    reconciled = transition(
+        g,
+        GoalUpdate(action="reconciled", version=g["version"], note="Verified email was sent once"),
+        operator=False,
+    )
+    assert reconciled["recovery_required"] is False
+    assert reconciled["checkpoint"] == "Verified email was sent once"
+
+
+def test_crash_recovery_counter_initializes_zero_and_resets_on_operator_resume():
+    g = goal()
+    assert g["consecutive_crash_recoveries"] == 0
+    g["status"] = "blocked"
+    g["consecutive_crash_recoveries"] = 5
+    g["blocker"] = "Blocked after 5 consecutive unexpected worker crashes"
+    resumed = update(g, "resume")
+    assert resumed["status"] == "queued"
+    assert resumed["consecutive_crash_recoveries"] == 0

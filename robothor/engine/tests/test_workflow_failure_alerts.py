@@ -146,3 +146,66 @@ def test_completed_run_resets_consecutive_failure_streak(monkeypatch):
     # 3rd failure after reset escalates
     engine._notify_run_failure(_failed_run())
     assert len(captured) == 1
+
+
+def test_failure_streaks_and_cooldowns_are_tenant_scoped(monkeypatch):
+    engine = _engine()
+    captured: list[tuple[tuple, dict]] = []
+
+    monkeypatch.setattr(
+        "robothor.engine.alerts.alert",
+        lambda *args, **kwargs: captured.append((args, kwargs)) or None,
+    )
+    monkeypatch.setattr(
+        "robothor.engine.task_registry.get_task_registry",
+        lambda: SimpleNamespace(spawn=lambda coro, name="": None),
+    )
+    monkeypatch.setattr("robothor.crm.dal.send_notification", lambda **kw: "notif-1")
+
+    def run_for(tenant_id: str) -> WorkflowRun:
+        return WorkflowRun(
+            workflow_id="shared-pipeline",
+            tenant_id=tenant_id,
+            trigger_type="cron",
+            status=RunStatus.FAILED,
+            error_message="boom",
+        )
+
+    # 2 failures in tenant-a + 2 failures in tenant-b must NOT combine to 3.
+    engine._notify_run_failure(run_for("tenant-a"))
+    engine._notify_run_failure(run_for("tenant-a"))
+    engine._notify_run_failure(run_for("tenant-b"))
+    engine._notify_run_failure(run_for("tenant-b"))
+    assert captured == []
+
+    # 3rd failure in tenant-a escalates only tenant-a; tenant-b can still escalate independently.
+    engine._notify_run_failure(run_for("tenant-a"))
+    assert len(captured) == 1
+    assert captured[0][1]["tenant_id"] == "tenant-a"
+
+    engine._notify_run_failure(run_for("tenant-b"))
+    assert len(captured) == 2
+    assert captured[1][1]["tenant_id"] == "tenant-b"
+
+
+def test_manual_run_success_does_not_reset_cron_failure_streak(monkeypatch):
+    engine = _engine()
+    captured: list = []
+
+    monkeypatch.setattr(
+        "robothor.engine.alerts.alert",
+        lambda *args, **kwargs: captured.append((args, kwargs)) or None,
+    )
+    monkeypatch.setattr(
+        "robothor.engine.task_registry.get_task_registry",
+        lambda: SimpleNamespace(spawn=lambda coro, name="": None),
+    )
+    monkeypatch.setattr("robothor.crm.dal.send_notification", lambda **kw: "notif-1")
+
+    engine._notify_run_failure(_failed_run())
+    engine._notify_run_failure(_failed_run())
+    # Ad-hoc manual run completes — must NOT wipe the broken cron's failure streak.
+    engine._record_run_success("email-pipeline", tenant_id="default", trigger_type="manual")
+
+    engine._notify_run_failure(_failed_run())
+    assert len(captured) == 1, "manual success must not clear a cron failure streak"

@@ -152,15 +152,40 @@ describe("GoalsView", () => {
     })));
   });
 
-  it("shows a Recovery needed badge and 1-click Reconcile & resume button when recovery_required is true", async () => {
+  it("provides an optional Require human review before completion checkbox defaulted unchecked", async () => {
+    const fetch = vi.fn((_path: string, options?: RequestInit) => options?.method === "POST"
+      ? response({ goal }) : response({ goals: [], enabled: true }));
+    vi.stubGlobal("fetch", fetch);
+    render(<GoalsView visible />);
+
+    const checkbox = screen.getByLabelText("Require human review before completion") as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+
+    fireEvent.change(screen.getByLabelText("Objective"), { target: { value: "Ship feature" } });
+    fireEvent.change(screen.getByLabelText("Success criteria, one per line"), { target: { value: "Tests pass" } });
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Set goal" }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/bridge/api/goals", expect.objectContaining({
+      method: "POST", body: expect.stringContaining('"human_review":true'),
+    })));
+  });
+
+  it("shows a Recovery needed badge, pending external action count, and Mark reconciled button when recovery_required is true", async () => {
     const recoveringGoal = {
       ...goal,
       id: "g-recover",
       status: "queued" as const,
       version: 6,
       recovery_required: true,
+      action_evidence: { pending: 2, confirmed: 1 },
     };
-    const reconciledGoal = { ...recoveringGoal, version: 7, recovery_required: false };
+    const reconciledGoal = {
+      ...recoveringGoal,
+      version: 7,
+      recovery_required: false,
+      action_evidence: { pending: 0, confirmed: 1 },
+    };
     let current = recoveringGoal;
     const fetch = vi.fn((path: string, options?: RequestInit) => {
       if (options?.method === "PATCH") {
@@ -180,15 +205,16 @@ describe("GoalsView", () => {
     fireEvent.click(card);
     const details = await screen.findByRole("region", { name: "Goal details" });
     expect(details).toHaveTextContent("Recovery needed");
+    expect(details).toHaveTextContent(/2 pending/i);
 
-    fireEvent.click(screen.getByRole("button", { name: "Reconcile & resume" }));
+    fireEvent.click(screen.getByRole("button", { name: "Mark reconciled" }));
     await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/bridge/api/goals/g-recover", expect.objectContaining({
       method: "PATCH",
       body: JSON.stringify({ action: "reconciled", version: 6, note: "Reconciled by operator" }),
     })));
   });
 
-  it("hides Recovery needed badge and Reconcile & resume button when recovery_required is false", async () => {
+  it("hides Recovery needed badge and Mark reconciled button when recovery_required is false", async () => {
     const healthyGoal = { ...goal, id: "g-healthy", recovery_required: false };
     const fetch = vi.fn((path: string) =>
       path.endsWith("/g-healthy")
@@ -201,7 +227,7 @@ describe("GoalsView", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Deliver report/ }));
     await screen.findByRole("region", { name: "Goal details" });
     expect(screen.queryByText("Recovery needed")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Reconcile & resume" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mark reconciled" })).not.toBeInTheDocument();
   });
 });
 

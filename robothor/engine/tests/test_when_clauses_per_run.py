@@ -309,7 +309,6 @@ async def test_a_goal_run_recorded_as_cron_is_handed_the_cron_clause(tmp_path):
     controller = GoalController(None, _engine_config(fleet), runtime=SimpleNamespace(run=run))
     goal = {"id": "goal-1", "parent_goal_id": None}
     with (
-        patch.object(GoalController, "run_budget", staticmethod(lambda goal, config: 1000)),
         patch("robothor.goals.store.get", return_value={"objective": "x"}),
         patch("robothor.goals.store.finish"),
     ):
