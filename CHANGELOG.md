@@ -1,3 +1,10 @@
+## [1.149.0](https://github.com/Ironsail-llc/genus-os/compare/v1.148.2...v1.149.0) (2026-12-06)
+
+### Features
+
+* **inference:** self-hosted token kit & observability (GEN-1169) ([#996](https://github.com/Ironsail-llc/genus-os/issues/996)) ([d2bfa2d](https://github.com/Ironsail-llc/genus-os/commit/d2bfa2d7b4f4701721f91aa59d161cd68fc33767))
+* **inference:** unified multi-protocol inference plane (GEN-1161) ([#995](https://github.com/Ironsail-llc/genus-os/issues/995)) ([399d772](https://github.com/Ironsail-llc/genus-os/commit/399d7728ef0a7ebfe20dbdc6f469ab9225c7ddd4)), closes [#990](https://github.com/Ironsail-llc/genus-os/issues/990) [#991](https://github.com/Ironsail-llc/genus-os/issues/991) [#992](https://github.com/Ironsail-llc/genus-os/issues/992) [#993](https://github.com/Ironsail-llc/genus-os/issues/993) [#994](https://github.com/Ironsail-llc/genus-os/issues/994)
+
 ## [1.148.2](https://github.com/Ironsail-llc/genus-os/compare/v1.148.1...v1.148.2) (2026-12-04)
 
 ### Bug Fixes
