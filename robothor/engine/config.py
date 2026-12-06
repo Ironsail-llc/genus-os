@@ -637,7 +637,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
                 hb_model.get("primary", ""), hb_model.get("fallbacks", [])
             ),
             max_iterations=int(raw_heartbeat.get("max_iterations", 15)),
-            safety_cap=int(raw_heartbeat.get("safety_cap", 50)),
+            safety_cap=int(raw_heartbeat.get("safety_cap", 0)),
             timeout_seconds=int(raw_heartbeat.get("timeout_seconds", 0)),
             stall_timeout_seconds=int(raw_heartbeat.get("stall_timeout_seconds", 0)),
             early_stall_timeout_seconds=int(raw_heartbeat.get("early_stall_timeout_seconds", 0)),
@@ -672,7 +672,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
             instruction_file=raw_worker.get("instruction_file", ""),
             session_target=raw_worker.get("session_target", "persistent"),
             max_iterations=int(raw_worker.get("max_iterations", 30)),
-            safety_cap=int(raw_worker.get("safety_cap", 80)),
+            safety_cap=int(raw_worker.get("safety_cap", 0)),
             timeout_seconds=int(raw_worker.get("timeout_seconds", 0)),
             stall_timeout_seconds=int(raw_worker.get("stall_timeout_seconds", 0)),
             early_stall_timeout_seconds=int(raw_worker.get("early_stall_timeout_seconds", 0)),
@@ -764,8 +764,8 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         worker=worker,
         channel_bus=channel_bus_config,
         ambient=_parse_ambient(manifest.get("ambient")),
-        # Safety cap — absolute max iterations (infinite-loop protection only)
-        safety_cap=int(schedule.get("safety_cap", v2.get("safety_cap", 200))),
+        # Safety cap — optional max iterations (0 = disabled unless manifest opts in)
+        safety_cap=int(schedule.get("safety_cap", v2.get("safety_cap", 0))),
         **_spawn_options(v2),
         workspace_inventory=bool(v2.get("workspace_inventory", False)),
         prompt_minimal=bool(v2.get("prompt_minimal", False)),
@@ -818,7 +818,8 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
 
     # ── Continuous mode overrides — raise caps for sustained multi-hour runs ──
     if config.continuous:
-        config.safety_cap = max(config.safety_cap, 2000)
+        if config.safety_cap > 0:
+            config.safety_cap = max(config.safety_cap, 2000)
         config.timeout_seconds = max(config.timeout_seconds, 86400)  # 24h
         config.max_iterations = max(config.max_iterations, 100)
         config.checkpoint_enabled = True

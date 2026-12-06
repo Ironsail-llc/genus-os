@@ -126,7 +126,7 @@ def _watchdog_aborted(session: Any, watchdog: Any) -> bool:
 
 
 def _runaway(session: Any, agent_config: Any, state: GuardState) -> bool:
-    """Token guard: alert at 500K; the 5M cap stops the run (budget_stops.stop_at_runaway_cap)."""
+    """Optional token guard (disabled by default: 0). Fires only when > 0 is explicitly configured."""
     from robothor.engine.runner import (
         RUNAWAY_TOKEN_ALERT,
         RUNAWAY_TOKEN_HARD_CAP,
@@ -134,7 +134,11 @@ def _runaway(session: Any, agent_config: Any, state: GuardState) -> bool:
     )
 
     used = (session.run.input_tokens or 0) + (session.run.output_tokens or 0)
-    if used >= RUNAWAY_TOKEN_HARD_CAP and not state.runaway_cap_observed:
+    if (
+        RUNAWAY_TOKEN_HARD_CAP > 0
+        and used >= RUNAWAY_TOKEN_HARD_CAP
+        and not state.runaway_cap_observed
+    ):
         reason = f"runaway_token_cap_hit ({used}/{RUNAWAY_TOKEN_HARD_CAP})"
         logger.error(
             "Runaway-token hard cap hit, run stopped: agent=%s run=%s tokens=%d",
@@ -147,7 +151,7 @@ def _runaway(session: Any, agent_config: Any, state: GuardState) -> bool:
         budget_stops.stop_at_runaway_cap(session, RUNAWAY_TOKEN_HARD_CAP, used, reason)
         return True
 
-    if not state.runaway_alerted and used >= RUNAWAY_TOKEN_ALERT:
+    if RUNAWAY_TOKEN_ALERT > 0 and not state.runaway_alerted and used >= RUNAWAY_TOKEN_ALERT:
         state.runaway_alerted = True
         logger.warning(
             "Runaway-token alert: agent=%s run=%s tokens=%d",

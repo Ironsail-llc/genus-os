@@ -854,13 +854,12 @@ class ProviderSettings(SettingsGroup):
         since="unreleased",
     )
     runaway_hard_cap_tokens: int = declare(
-        5_000_000,
+        0,
         "ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS",
-        "Per-run token count (input plus output) at which the runaway guard "
-        "stops the run: a budget_stop step (mode enforce), budget_exhausted, a "
-        "critical page, and a plain answer telling the person to narrow or "
-        "split the request. The engine takes the number from the environment "
-        "variable.",
+        "Optional per-run token ceiling (input plus output; 0 disables, disabled "
+        "by default). When set to a positive integer, stops a run that reaches it "
+        "with a budget_stop step (mode enforce), budget_exhausted, and a critical "
+        "alert. The engine takes the number from the environment variable.",
     )
     model_breaker_threshold: int = declare(
         3,

@@ -15,9 +15,9 @@ budget's limit was reached and the run continued, ``enforce`` when a control
 cap, the runaway-token hard cap) acted.
 
 The fleet hourly cost cap observes: a threshold for this record and its alert,
-never a reason to refuse or end a run. The runaway-token hard cap stops the run
-that reaches it -- a run that carried on past it is what it exists to contain.
-See ``docs/BUDGETS_AND_STOPS.md``.
+never a reason to refuse or end a run. The runaway-token hard cap is disabled
+by default (0) and only stops a run when explicitly configured to a positive
+limit. See ``docs/BUDGETS_AND_STOPS.md``.
 
 Everything here is best-effort and never raises: a record that crashes the run
 it describes is worse than no record.

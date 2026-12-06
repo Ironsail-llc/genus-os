@@ -264,12 +264,9 @@ def _int_env_with_fallback(name: str, default: int) -> int:
             default,
         )
         return default
-    if value <= 0:
-        # A zero/negative hard cap would trip `used >= cap` at iteration 0
-        # of every run (instant budget_exhausted, fleet-wide). Never honor
-        # non-positive thresholds.
+    if value < 0:
         logger.warning(
-            "Invalid %s=%r (must be a positive integer); falling back to default %d",
+            "Invalid %s=%r (must be a non-negative integer; 0 disables); falling back to default %d",
             name,
             raw,
             default,
@@ -278,20 +275,17 @@ def _int_env_with_fallback(name: str, default: int) -> int:
     return value
 
 
-# Fleet-wide runaway-token thresholds. Applied to the cumulative
-# session.run.input_tokens + session.run.output_tokens across the run.
-#   - Crossing ALERT fires a (batched — see RUNAWAY_SOFT_ALERT_WINDOW_SECONDS
-#     below) Telegram warning so the operator can decide whether to intervene.
-#   - Reaching HARD_CAP records a budget_stop step (mode observe) and pages
-#     critical, once per run. Neither threshold stops the loop.
-# These are fleet-wide, env-tunable but NOT per-agent-manifest-configurable,
-# so a misconfigured manifest can never silence the report. A main run at
-# Apr 22 16:07 consumed 3.2M input tokens before hitting the 86400s circuit
-# breaker; this guard would have paged at 5M.
-RUNAWAY_TOKEN_ALERT = _int_env_with_fallback("ROBOTHOR_RUNAWAY_ALERT_TOKENS", 500_000)
-RUNAWAY_TOKEN_HARD_CAP = _int_env_with_fallback("ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS", 5_000_000)
+# Fleet-wide runaway-token thresholds (disabled by default: 0).
+# Token counts are observability telemetry, never a default hard cap or alert
+# spam trigger. Operators who explicitly set a positive env value opt back in.
+RUNAWAY_TOKEN_ALERT = _int_env_with_fallback("ROBOTHOR_RUNAWAY_ALERT_TOKENS", 0)
+RUNAWAY_TOKEN_HARD_CAP = _int_env_with_fallback("ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS", 0)
 
-if RUNAWAY_TOKEN_ALERT >= RUNAWAY_TOKEN_HARD_CAP:
+if (
+    RUNAWAY_TOKEN_ALERT > 0
+    and RUNAWAY_TOKEN_HARD_CAP > 0
+    and RUNAWAY_TOKEN_ALERT >= RUNAWAY_TOKEN_HARD_CAP
+):
     # The soft-alert branch
     # becomes unreachable — say so at startup instead of failing silently.
     logger.warning(
@@ -1775,7 +1769,7 @@ class AgentRunner(
 
         # Soft check-in interval (repurposed from old max_iterations hard cap)
         _checkin_interval = max_iterations
-        _safety_cap = getattr(agent_config, "safety_cap", 200)
+        _safety_cap = getattr(agent_config, "safety_cap", 0)
         _iteration = 0
         _pre_iteration_msg_idx = len(session.messages)
         _tool_failures: dict[str, int] = {}  # per-tool failure count for circuit breaker
