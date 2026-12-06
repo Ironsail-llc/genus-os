@@ -1,15 +1,21 @@
-"""Durable per-request accounting for alternative runtime goal attempts.
+"""Durable actual USD spend accounting for goal attempts.
 
-Reservations and attempt totals commit before dispatch. Separate processes share
-one ledger; constructing a new object never grants a fresh spending allowance.
+Enforces lease authority and optional monetary (USD) ceilings across goal
+families without pre-request token reservations.
 """
 
-from typing import Any
+from __future__ import annotations
+
+import asyncio
+import math
+from typing import TYPE_CHECKING, Any
 
 from robothor.db.connection import tenant_scope
-from robothor.engine.runtime.contracts import ExecutionContext
 from robothor.goals import store
-from robothor.goals.model import INACTIVE, token_budget_of
+from robothor.goals.model import INACTIVE, cost_budget_of
+
+if TYPE_CHECKING:
+    from robothor.engine.runtime.contracts import ExecutionContext
 
 
 class DurableAttemptBudget:
@@ -19,7 +25,7 @@ class DurableAttemptBudget:
     def _attempt(self, cur: Any) -> dict[str, Any]:
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("goals:" + self.tenant,))
         cur.execute(
-            """SELECT a.tokens,a.status,g.data,g.lease_id,g.lease_until>now() AS live,s.enabled
+            """SELECT a.tokens,a.cost_usd,a.status,g.data,g.lease_id,g.lease_until>now() AS live,s.enabled
                FROM pursuit_goal_attempts a JOIN pursuit_goals g
                  ON g.tenant_id=a.tenant_id AND g.id=a.goal_id
                JOIN goal_pursuit_settings s ON s.tenant_id=g.tenant_id
@@ -32,9 +38,9 @@ class DurableAttemptBudget:
         return dict(row)
 
     @property
-    def charged(self) -> int:
+    def charged_usd(self) -> float:
         with tenant_scope(self.tenant), store.transaction() as cur:
-            return int(self._attempt(cur)["tokens"])
+            return float(self._attempt(cur)["cost_usd"] or 0.0)
 
     def _authorized_attempt(self, cur: Any) -> dict[str, Any]:
         row = self._attempt(cur)
@@ -61,14 +67,18 @@ class DurableAttemptBudget:
                 raise ValueError("goal requires reconciliation before business actions")
 
     @property
-    def limit(self) -> int:
+    def limit_usd(self) -> float | None:
         with tenant_scope(self.tenant), store.transaction() as cur:
             goal = self._authorized_attempt(cur)["data"]
             family = [goal]
             if goal["parent_goal_id"]:
                 family.append(store.locked(cur, self.tenant, goal["parent_goal_id"]))
-            limits = [token_budget_of(g) - int(g["tokens_used"]) for g in family]
-            return min(limits)
+            limits: list[float] = []
+            for g in family:
+                cap = cost_budget_of(g)
+                if cap is not None:
+                    limits.append(max(0.0, cap - float(g.get("cost_usd", 0.0))))
+            return min(limits) if limits else None
 
     def validate_context(self, context: ExecutionContext) -> None:
         with tenant_scope(self.tenant), store.transaction() as cur:
@@ -78,94 +88,43 @@ class DurableAttemptBudget:
             ):
                 raise ValueError("goal family identity mismatch")
 
-    async def value_async(self, name: str) -> int:
-        import asyncio
-
-        if name not in {"limit", "charged"}:
-            raise ValueError("unsupported budget property")
-        return int(await asyncio.to_thread(getattr, self, name))
-
-    async def reserve_async(self, call_id: str, maximum: int) -> None:
-        import asyncio
-
-        await asyncio.to_thread(self.reserve, call_id, maximum)
-
-    async def settle_async(self, call_id: str, actual: int | None) -> None:
-        import asyncio
-
-        await asyncio.to_thread(self.settle, call_id, actual)
-
-    def reserve(self, call_id: str, maximum: int) -> None:
-        if not call_id or type(maximum) is not int or maximum <= 0:
-            raise ValueError("call identity and positive bound required")
+    def check_admitted(self) -> None:
         with tenant_scope(self.tenant), store.transaction() as cur:
             row = self._authorized_attempt(cur)
             goal = row["data"]
-            cur.execute(
-                """SELECT call_id,actual,reserved FROM pursuit_goal_provider_reservations
-                   WHERE tenant_id=%s AND attempt_id=%s""",
-                (self.tenant, self.attempt),
-            )
-            reservations = cur.fetchall()
-            if any(r["call_id"] == call_id for r in reservations):
-                raise ValueError("provider call already reserved; do not redispatch")
-            # Unlike SharedBudget, which only logs a per-call overrun (the bound
-            # is an estimate), this ledger still treats one as fatal. It is not
-            # wired into production; align the two before wiring it in.
-            if any(r["actual"] is not None and r["actual"] > r["reserved"] for r in reservations):
-                raise ValueError("provider overrun closes further admission")
-            budgets = [goal]
+            attempt_cost = float(row["cost_usd"] or 0.0)
+            family = [goal]
             if goal["parent_goal_id"]:
-                budgets.append(store.locked(cur, self.tenant, goal["parent_goal_id"]))
-            total = row["tokens"] + maximum
-            if any(
-                g["status"] in INACTIVE or g["tokens_used"] + total > token_budget_of(g)
-                for g in budgets
-            ):
-                raise ValueError("goal family budget or authority exhausted")
-            cur.execute(
-                """INSERT INTO pursuit_goal_provider_reservations
-                   (tenant_id,attempt_id,call_id,reserved) VALUES (%s,%s,%s,%s)""",
-                (self.tenant, self.attempt, call_id, maximum),
-            )
-            cur.execute(
-                "UPDATE pursuit_goal_attempts SET tokens=%s WHERE tenant_id=%s AND id=%s",
-                (total, self.tenant, self.attempt),
-            )
+                family.append(store.locked(cur, self.tenant, goal["parent_goal_id"]))
+            for g in family:
+                if g["status"] in INACTIVE:
+                    raise ValueError("goal family authority exhausted")
+                cap = cost_budget_of(g)
+                if cap is not None and float(g.get("cost_usd", 0.0)) + attempt_cost >= cap:
+                    raise ValueError("goal family monetary budget exhausted")
 
-    def settle(self, call_id: str, actual: int | None) -> None:
-        if actual is not None and (type(actual) is not int or actual < 0):
-            raise ValueError("invalid usage")
-        overrun = False
+    def record_cost(self, cost_usd: float | None) -> None:
+        if cost_usd is None:
+            return
+        if isinstance(cost_usd, bool) or not isinstance(cost_usd, (int, float)):
+            raise ValueError("invalid cost_usd")
+        value = float(cost_usd)
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError("invalid cost_usd")
         with tenant_scope(self.tenant), store.transaction() as cur:
             attempt = self._attempt(cur)
-            cur.execute(
-                """SELECT reserved,actual FROM pursuit_goal_provider_reservations
-                   WHERE tenant_id=%s AND attempt_id=%s AND call_id=%s FOR UPDATE""",
-                (self.tenant, self.attempt, call_id),
-            )
-            row = cur.fetchone()
-            if not row:
-                raise ValueError("provider call was not reserved")
-            if actual is None:
-                return
-            if row["actual"] is not None:
-                if row["actual"] != actual:
-                    raise ValueError("conflicting usage event")
-                return
             if attempt["status"] != "running" or str(attempt["lease_id"]) != self.attempt:
                 raise ValueError("closed attempt requires explicit usage reconciliation")
+            if value == 0.0:
+                return
             cur.execute(
-                """UPDATE pursuit_goal_provider_reservations SET actual=%s
-                   WHERE tenant_id=%s AND attempt_id=%s AND call_id=%s""",
-                (actual, self.tenant, self.attempt, call_id),
-            )
-            cur.execute(
-                """UPDATE pursuit_goal_attempts SET tokens=tokens+%s
+                """UPDATE pursuit_goal_attempts SET cost_usd=cost_usd+%s
                    WHERE tenant_id=%s AND id=%s""",
-                (actual - row["reserved"], self.tenant, self.attempt),
+                (value, self.tenant, self.attempt),
             )
-            overrun = actual > row["reserved"]
-        # Commit the actual charge before rejecting the response.
-        if overrun:
-            raise ValueError("provider exceeded reserved bound")
+
+    async def check_admitted_async(self) -> None:
+        await asyncio.to_thread(self.check_admitted)
+
+    async def record_cost_async(self, cost_usd: float | None) -> None:
+        await asyncio.to_thread(self.record_cost, cost_usd)

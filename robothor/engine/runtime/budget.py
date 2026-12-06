@@ -1,63 +1,54 @@
-"""Shared reservations. Unknown provider usage stays charged until reconciliation."""
+"""Actual USD spend tracking shared by all runs in a goal attempt.
+
+No pre-request token reservations and no USD-to-token conversion: only actual
+provider-reported USD spend counts against an optional ``limit_usd`` ceiling.
+When ``limit_usd`` is ``None`` the budget is unlimited; on local ``$0.00``
+models ``spent_usd`` stays ``0.0`` and never trips a monetary cap.
+"""
 
 from __future__ import annotations
 
-import logging
+import math
 import threading
 
-logger = logging.getLogger(__name__)
 
+class MonetaryBudget:
+    """Thread-safe actual USD spend tracker for a goal attempt."""
 
-class SharedBudget:
-    def __init__(self, limit: int):
-        if type(limit) is not int or limit < 0:
-            raise ValueError("nonnegative integer limit required")
-        self.limit = limit
-        self._charges: dict[str, int] = {}
-        self._settled: dict[str, int] = {}
+    def __init__(self, limit_usd: float | None = None) -> None:
+        if limit_usd is not None:
+            if isinstance(limit_usd, bool) or not isinstance(limit_usd, (int, float)):
+                raise ValueError("nonnegative finite limit_usd or None required")
+            if not math.isfinite(limit_usd) or limit_usd < 0:
+                raise ValueError("nonnegative finite limit_usd or None required")
+            limit_usd = float(limit_usd)
+        self.limit_usd: float | None = limit_usd
+        self._spent_usd: float = 0.0
         self._lock = threading.Lock()
 
     @property
-    def charged(self) -> int:
+    def spent_usd(self) -> float:
         with self._lock:
-            return sum(self._charges.values())
+            return self._spent_usd
 
-    def reserve(self, call_id: str, maximum: int) -> None:
-        if not call_id or type(maximum) is not int or maximum < 0:
-            raise ValueError("call identity and nonnegative bound required")
+    @property
+    def exhausted(self) -> bool:
+        if self.limit_usd is None:
+            return False
         with self._lock:
-            if call_id in self._charges:
-                raise ValueError("provider call already reserved; do not redispatch")
-            if sum(self._charges.values()) + maximum > self.limit:
-                raise ValueError("shared budget exhausted")
-            self._charges[call_id] = maximum
+            return self._spent_usd >= self.limit_usd
 
-    def settle(self, call_id: str, actual: int | None) -> None:
+    def check_admitted(self) -> None:
+        if self.exhausted:
+            raise ValueError("monetary budget exhausted")
+
+    def record_cost(self, cost_usd: float | None) -> None:
+        if cost_usd is None:
+            return
+        if isinstance(cost_usd, bool) or not isinstance(cost_usd, (int, float)):
+            return
+        value = float(cost_usd)
+        if not math.isfinite(value) or value <= 0.0:
+            return
         with self._lock:
-            reserved = self._charges[call_id]
-            if actual is None:
-                return
-            if type(actual) is not int or actual < 0:
-                raise ValueError("invalid usage")
-            if call_id in self._settled:
-                if self._settled[call_id] != actual:
-                    raise ValueError("conflicting usage event")
-                return
-            self._settled[call_id] = actual
-            self._charges[call_id] = actual
-            if actual > reserved:
-                # A single call reporting more than its ESTIMATED bound is
-                # tokenizer variance, not a provider contract violation: the
-                # bound is context_fit.estimate_for(), a heuristic, and a real
-                # provider tokenizer can legitimately exceed it. Log the
-                # overrun, but do NOT poison the budget and do NOT raise --
-                # _charges[call_id] already holds the true usage, so the
-                # cumulative check in reserve() remains a correct hard stop.
-                # Latching here (and raising) blocked goals at 1-21% of budget
-                # spent with the misleading "shared budget exhausted" message.
-                logger.info(
-                    "provider call %s used %d tokens against an estimated %d",
-                    call_id,
-                    actual,
-                    reserved,
-                )
+            self._spent_usd += value

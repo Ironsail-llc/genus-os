@@ -21,11 +21,11 @@ from robothor.goals.model import (
     INACTIVE,
     CreateGoal,
     GoalUpdate,
+    cost_budget_of,
     exceeded,
     future,
     new_goal,
     now_iso,
-    token_budget_of,
     transition,
 )
 
@@ -732,14 +732,12 @@ def adopt(tenant: str, task_id: str, actor: str) -> dict[str, Any]:
     return goal
 
 
-def reserve_provider_usage(tenant: str, goal_id: str, attempt: str, tokens: int) -> None:
-    """Durably retain worst-case attempt usage before a provider request can leave.
+def assert_goal_spend_authorized(tenant: str, goal_id: str, attempt: str) -> None:
+    """Verify the goal lease is active and optional USD budgets are not exhausted.
 
-    Written BEFORE the call, not after: a crash between dispatch and response
-    must not lose the charge. Ported from the runtime branch, but using this
-    module's `token_budget_of` rather than a bare `g["token_budget"]` truthiness
-    check -- the branch's form treated an unset budget as unlimited, which is
-    exactly the ceiling `token_budget_of` exists to supply.
+    Token budgets are never enforced and no pre-request token reservation is
+    written. When ``cost_budget_usd`` is set on the goal or its parent, actual
+    accumulated ``cost_usd`` must remain below the cap.
     """
     with transaction() as cur:
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("goals:" + tenant,))
@@ -757,15 +755,9 @@ def reserve_provider_usage(tenant: str, goal_id: str, attempt: str, tokens: int)
         budgets = [goal]
         if goal["parent_goal_id"]:
             budgets.append(locked(cur, tenant, goal["parent_goal_id"]))
-        if any(
-            g["status"] in INACTIVE or g.get("tokens_used", 0) + tokens > token_budget_of(g)
-            for g in budgets
-        ):
-            raise ValueError("goal family budget or authority exhausted")
-        cur.execute(
-            """UPDATE pursuit_goal_attempts SET tokens=GREATEST(tokens,%s)
-                    WHERE tenant_id=%s AND id=%s AND status='running' RETURNING id""",
-            (tokens, tenant, attempt),
-        )
-        if not cur.fetchone():
-            raise ValueError("goal attempt no longer active")
+        for g in budgets:
+            if g["status"] in INACTIVE:
+                raise ValueError("goal family authority exhausted")
+            limit = cost_budget_of(g)
+            if limit is not None and float(g.get("cost_usd", 0.0)) >= limit:
+                raise ValueError("goal family monetary budget exhausted")

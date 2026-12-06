@@ -12,33 +12,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 TERMINAL = {"complete", "canceled"}
 INACTIVE = TERMINAL | {"paused", "blocked", "review"}
 
-# Default ceilings, applied at creation so a caller that asks for none still
-# gets all four. They are sized against the fleet's real constraint — one
-# OpenRouter key with a $100/week cap that a benchmark sweep has already
-# exhausted once — and against what the pursuit prompt actually does: it
-# orders a progress note every run, which resets the no-progress guard, so
-# the no-progress guard is not a ceiling at all.
-#
-#   tokens   1M is roughly two to four dozen coordination runs at this
-#            prompt's size. Enough for a goal to genuinely work a problem,
-#            small enough that one runaway cannot eat a week.
-#   cost     $5 is 5% of the weekly cap. Ten simultaneous runaways still
-#            leave half the week's spend intact. Tokens alone are not a
-#            cost ceiling: model prices differ by two orders of magnitude.
-#   attempts 50 runs bounds the goal that loops while spending almost
-#            nothing per run — the shape the probe actually found.
-#   deadline 30 days is a backstop for the forgotten goal, not a work
-#            limit; a long-term goal legitimately spans weeks, and the
-#            other three ceilings bite long before this one.
-#
-# Every one is overridable per goal at creation, and raisable on resume.
-# None of them means the goal failed: blocking on a ceiling is a request
-# for an operator decision, and says which ceiling it was.
-DEFAULT_TOKEN_BUDGET = 1_000_000
-DEFAULT_COST_BUDGET_USD = 5.0
-DEFAULT_MAX_ATTEMPTS = 50
-DEFAULT_DEADLINE_SECONDS = 30 * 86400
-
 
 def now_iso() -> str:
     return datetime.now(UTC).isoformat()
@@ -48,69 +21,38 @@ def future(seconds: int) -> str:
     return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
 
 
-def deadline_of(goal: dict[str, Any]) -> datetime:
-    """A goal's wall-clock deadline, derived for rows written before it existed."""
+def deadline_of(goal: dict[str, Any]) -> datetime | None:
+    """A goal's optional wall-clock deadline, or ``None`` when unlimited."""
     stamp = goal.get("deadline_at")
     if stamp:
         return datetime.fromisoformat(stamp)
-    created = datetime.fromisoformat(goal["created_at"])
-    return created + timedelta(seconds=DEFAULT_DEADLINE_SECONDS)
+    return None
 
 
-def token_budget_of(goal: dict[str, Any]) -> int:
-    """This goal's token ceiling, defaulted the same way ``exceeded`` does.
-
-    The in-run cap must agree with the between-run one, or a goal written
-    before the ceilings existed would be blocked at the run boundary while
-    running unbounded inside it.
-    """
-    return int(goal.get("token_budget") or DEFAULT_TOKEN_BUDGET)
-
-
-def cost_budget_of(goal: dict[str, Any]) -> float:
-    """This goal's cost ceiling, defaulted the same way ``exceeded`` does."""
-    return float(goal.get("cost_budget_usd") or DEFAULT_COST_BUDGET_USD)
-
-
-def tokens_affordable(goal: dict[str, Any], output_price_per_token: float) -> int | None:
-    """How many more tokens this goal's remaining money can pay for.
-
-    The token ceiling and the cost ceiling are different ceilings, and only
-    the token one was reachable from inside a run: a fresh goal's first run
-    could spend the whole 1,000,000 before anything consulted the $5.00. At
-    $15/M output that is $15 — three times the entire cost ceiling, in one
-    run, with the overshoot only noticed at ``finish``.
-
-    Priced at the OUTPUT rate deliberately. It is the higher of the two, so
-    the answer holds however the run's tokens split between prompt and
-    completion: the cost ceiling cannot be passed inside the run rather than
-    merely being noticed after it. ``None`` means the model is free and puts
-    no ceiling here, leaving the token budget as the only bound.
-    """
-    if output_price_per_token <= 0:
+def cost_budget_of(goal: dict[str, Any]) -> float | None:
+    """This goal's optional monetary spending cap in USD, or ``None`` when unlimited."""
+    raw = goal.get("cost_budget_usd")
+    if raw is None:
         return None
-    remaining = cost_budget_of(goal) - goal.get("cost_usd", 0)
-    return max(0, int(remaining / output_price_per_token))
+    return float(raw)
 
 
 def exceeded(goal: dict[str, Any]) -> str:
-    """The first ceiling this goal has reached, or ``""``.
+    """The first explicit ceiling this goal has reached, or ``""``.
 
-    The defaults are resolved here rather than at the call site so that a goal
-    written by an older build — or by any caller that left a limit unset — is
-    still bounded. ``None`` means "unset, use the default", never "unlimited".
+    Goals are unbounded by default: unset ceilings (``None``) are unlimited.
+    ``token_budget`` is deprecated and never enforced; ``tokens_used`` is
+    read-only usage telemetry.
     """
-    tokens = token_budget_of(goal)
-    if goal.get("tokens_used", 0) >= tokens:
-        return f"token budget exhausted ({goal.get('tokens_used', 0)}/{tokens})"
-    cost = cost_budget_of(goal)
-    if goal.get("cost_usd", 0) >= cost:
-        return f"cost ceiling reached (${goal.get('cost_usd', 0):.2f}/${cost:.2f})"
-    attempts = goal.get("max_attempts") or DEFAULT_MAX_ATTEMPTS
-    if goal.get("attempts", 0) >= attempts:
+    cost_budget = cost_budget_of(goal)
+    if cost_budget is not None and float(goal.get("cost_usd", 0.0)) >= cost_budget:
+        return f"cost ceiling reached (${float(goal.get('cost_usd', 0.0)):.2f}/${cost_budget:.2f})"
+    attempts = goal.get("max_attempts")
+    if attempts is not None and goal.get("attempts", 0) >= attempts:
         return f"attempt ceiling reached ({goal.get('attempts', 0)}/{attempts} runs)"
-    if datetime.now(UTC) >= deadline_of(goal):
-        return f"deadline reached ({deadline_of(goal).isoformat()})"
+    deadline = deadline_of(goal)
+    if deadline is not None and datetime.now(UTC) >= deadline:
+        return f"deadline reached ({deadline.isoformat()})"
     return ""
 
 
@@ -122,13 +64,27 @@ class CreateGoal(BaseModel):
     mode: Literal["finite", "ongoing"] = "finite"
     parent_goal_id: str | None = None
     request_key: str | None = Field(default=None, max_length=200)
-    # Each ceiling defaults to None meaning "apply the platform default", not
-    # "unlimited"; new_goal() resolves them. There is deliberately no way to
-    # ask for an unbounded goal.
-    token_budget: int | None = Field(default=None, gt=0)
-    cost_budget_usd: float | None = Field(default=None, gt=0)
-    max_attempts: int | None = Field(default=None, gt=0)
-    deadline_seconds: int | None = Field(default=None, ge=60)
+    # Optional limits; leaving a field unset (None) means unlimited.
+    # token_budget is accepted for backward compatibility with legacy callers
+    # and is never enforced.
+    token_budget: int | None = Field(
+        default=None, gt=0, description="Deprecated (ignored; token budgets are not enforced)."
+    )
+    cost_budget_usd: float | None = Field(
+        default=None,
+        gt=0,
+        description="Optional monetary spending cap in USD. Omit or pass null for unlimited.",
+    )
+    max_attempts: int | None = Field(
+        default=None,
+        gt=0,
+        description="Optional maximum number of runs. Omit or pass null for unlimited.",
+    )
+    deadline_seconds: int | None = Field(
+        default=None,
+        ge=60,
+        description="Optional wall-clock deadline in seconds from now. Omit or pass null for unlimited.",
+    )
     review_seconds: int = Field(default=86400, ge=60)
     human_review: bool = False
     priority: int = Field(default=0, ge=0, le=10)
@@ -181,12 +137,26 @@ class GoalUpdate(BaseModel):
     event_match: dict[str, str] = Field(default_factory=dict)
     task_id: str | None = None
     assessment: Literal["meeting", "missing", "insufficient"] | None = None
-    # Raised ceilings, accepted on resume: blocking on one is resumable only
-    # by lifting the ceiling that stopped it.
-    token_budget: int | None = Field(default=None, gt=0)
-    cost_budget_usd: float | None = Field(default=None, gt=0)
-    max_attempts: int | None = Field(default=None, gt=0)
-    deadline_seconds: int | None = Field(default=None, ge=60)
+    # Optional ceiling updates on resume. Passing null explicitly clears an
+    # existing ceiling to unlimited. token_budget is deprecated and ignored.
+    token_budget: int | None = Field(
+        default=None, gt=0, description="Deprecated (ignored; token budgets are not enforced)."
+    )
+    cost_budget_usd: float | None = Field(
+        default=None,
+        gt=0,
+        description="Optional monetary spending cap in USD on resume. Pass null to clear to unlimited.",
+    )
+    max_attempts: int | None = Field(
+        default=None,
+        gt=0,
+        description="Optional maximum number of runs on resume. Pass null to clear to unlimited.",
+    )
+    deadline_seconds: int | None = Field(
+        default=None,
+        ge=60,
+        description="Optional wall-clock deadline in seconds on resume. Pass null to clear to unlimited.",
+    )
 
     @field_validator("task_id")
     @classmethod
@@ -202,13 +172,13 @@ class GoalUpdate(BaseModel):
 
 def new_goal(spec: CreateGoal, actor: str) -> dict[str, Any]:
     fields = spec.model_dump()
-    deadline = fields.pop("deadline_seconds") or DEFAULT_DEADLINE_SECONDS
+    deadline = fields.pop("deadline_seconds")
     return {
         **fields,
-        "token_budget": spec.token_budget or DEFAULT_TOKEN_BUDGET,
-        "cost_budget_usd": spec.cost_budget_usd or DEFAULT_COST_BUDGET_USD,
-        "max_attempts": spec.max_attempts or DEFAULT_MAX_ATTEMPTS,
-        "deadline_at": future(deadline),
+        "token_budget": None,
+        "cost_budget_usd": spec.cost_budget_usd,
+        "max_attempts": spec.max_attempts,
+        "deadline_at": future(deadline) if deadline is not None else None,
         "id": str(uuid4()),
         "owner": "main",
         "created_by": actor,
@@ -380,15 +350,16 @@ def transition(
     elif action in {"pause", "cancel"}:
         g["status"] = "paused" if action == "pause" else "canceled"
     elif action == "resume":
-        for ceiling in ("token_budget", "cost_budget_usd", "max_attempts"):
-            raised = getattr(change, ceiling)
-            if raised is not None:
-                g[ceiling] = raised
-        if change.deadline_seconds is not None:
-            g["deadline_at"] = future(change.deadline_seconds)
+        for ceiling in ("cost_budget_usd", "max_attempts"):
+            if ceiling in change.model_fields_set:
+                g[ceiling] = getattr(change, ceiling)
+        if "deadline_seconds" in change.model_fields_set:
+            g["deadline_at"] = (
+                future(change.deadline_seconds) if change.deadline_seconds is not None else None
+            )
         reached = exceeded(g)
         if reached:
-            raise ValueError(f"increase the ceiling that stopped this goal: {reached}")
+            raise ValueError(f"increase or clear the ceiling that stopped this goal: {reached}")
         g.update(
             status="queued",
             ready_at=now_iso(),
