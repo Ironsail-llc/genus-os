@@ -476,7 +476,7 @@ Usage: `genus goals disable`
 
 ### `genus goals create`
 
-Usage: `genus goals create <objective> [--criterion CRITERION] [--kind KIND] [--mode MODE] [--parent-goal-id PARENT_GOAL_ID] [--token-budget TOKEN_BUDGET] [--cost-budget-usd COST_BUDGET_USD] [--max-attempts MAX_ATTEMPTS] [--deadline-seconds DEADLINE_SECONDS] [--review-seconds REVIEW_SECONDS] [--human-review]`
+Usage: `genus goals create <objective> [--criterion CRITERION] [--kind KIND] [--mode MODE] [--parent-goal-id PARENT_GOAL_ID] [--cost-budget-usd COST_BUDGET_USD] [--max-attempts MAX_ATTEMPTS] [--deadline-seconds DEADLINE_SECONDS] [--token-budget TOKEN_BUDGET] [--review-seconds REVIEW_SECONDS] [--human-review]`
 
 | Argument | Required | Description |
 | --- | --- | --- |
@@ -488,10 +488,10 @@ Usage: `genus goals create <objective> [--criterion CRITERION] [--kind KIND] [--
 | `--kind` | `short` \| `long` | `short` |  |
 | `--mode` | `finite` \| `ongoing` | `finite` |  |
 | `--parent-goal-id` | `PARENT_GOAL_ID` | — |  |
-| `--token-budget` | `TOKEN_BUDGET` | — |  |
-| `--cost-budget-usd` | `COST_BUDGET_USD` | — |  |
-| `--max-attempts` | `MAX_ATTEMPTS` | — |  |
-| `--deadline-seconds` | `DEADLINE_SECONDS` | — |  |
+| `--cost-budget-usd` | `COST_BUDGET_USD` | — | Optional monetary spending cap in USD (omit for unlimited) |
+| `--max-attempts` | `MAX_ATTEMPTS` | — | Optional maximum number of runs |
+| `--deadline-seconds` | `DEADLINE_SECONDS` | — | Optional wall-clock deadline in seconds |
+| `--token-budget` | `TOKEN_BUDGET` | — | Deprecated (ignored; token budgets are not enforced) |
 | `--review-seconds` | `REVIEW_SECONDS` | `86400` |  |
 | `--human-review` | — | off |  |
 
@@ -521,7 +521,7 @@ Usage: `genus goals pause <goal_id>`
 
 ### `genus goals resume`
 
-Usage: `genus goals resume <goal_id> [--token-budget TOKEN_BUDGET] [--cost-budget-usd COST_BUDGET_USD] [--max-attempts MAX_ATTEMPTS] [--deadline-seconds DEADLINE_SECONDS]`
+Usage: `genus goals resume <goal_id> [--cost-budget-usd COST_BUDGET_USD] [--max-attempts MAX_ATTEMPTS] [--deadline-seconds DEADLINE_SECONDS] [--token-budget TOKEN_BUDGET] [--clear-cost-budget]`
 
 | Argument | Required | Description |
 | --- | --- | --- |
@@ -529,10 +529,11 @@ Usage: `genus goals resume <goal_id> [--token-budget TOKEN_BUDGET] [--cost-budge
 
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
-| `--token-budget` | `TOKEN_BUDGET` | — |  |
-| `--cost-budget-usd` | `COST_BUDGET_USD` | — |  |
-| `--max-attempts` | `MAX_ATTEMPTS` | — |  |
-| `--deadline-seconds` | `DEADLINE_SECONDS` | — |  |
+| `--cost-budget-usd` | `COST_BUDGET_USD` | — | Optional monetary spending cap in USD (omit for unlimited) |
+| `--max-attempts` | `MAX_ATTEMPTS` | — | Optional maximum number of runs |
+| `--deadline-seconds` | `DEADLINE_SECONDS` | — | Optional wall-clock deadline in seconds |
+| `--token-budget` | `TOKEN_BUDGET` | — | Deprecated (ignored; token budgets are not enforced) |
+| `--clear-cost-budget` | — | off | Clear any monetary USD budget cap (make unlimited) |
 
 ### `genus goals cancel`
 
