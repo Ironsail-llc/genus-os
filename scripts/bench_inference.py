@@ -339,8 +339,13 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         # 6. Optional /v1/embeddings single + 16-text batch benchmark
         embed_url = str(getattr(args, "embed_url", "") or "").strip()
         if embed_url:
+            import os
+
             temp = check_thermal_guard(thermal_root, args.max_temp_c)
             embed_model = str(getattr(args, "embed_model", "") or "qwen3-embedding:0.6b")
+            embed_key_env = str(getattr(args, "embed_api_key_env", "") or "").strip()
+            embed_key = os.environ.get(embed_key_env, "").strip() if embed_key_env else ""
+            embed_headers = {"Authorization": f"Bearer {embed_key}"} if embed_key else {}
             texts = [
                 f"Benchmark memory fact #{i}: hybrid inference routing with thermal pacing."
                 for i in range(16)
@@ -361,13 +366,13 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     else f"{embed_url.rstrip('/')}/embeddings"
                 )
                 r_single = await http_client.post(
-                    ep, json={"model": embed_model, "input": texts[0]}, headers=headers
+                    ep, json={"model": embed_model, "input": texts[0]}, headers=embed_headers
                 )
                 r_single.raise_for_status()
                 single_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 t1 = time.perf_counter()
                 r_batch = await http_client.post(
-                    ep, json={"model": embed_model, "input": texts}, headers=headers
+                    ep, json={"model": embed_model, "input": texts}, headers=embed_headers
                 )
                 r_batch.raise_for_status()
                 batch_ms = round((time.perf_counter() - t1) * 1000.0, 2)
@@ -386,9 +391,14 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         # 7. Optional batched /v1/rerank 16-document benchmark
         rerank_url = str(getattr(args, "rerank_url", "") or "").strip()
         if rerank_url:
+            import os
+
             temp = check_thermal_guard(thermal_root, args.max_temp_c)
-            rerank_model = str(getattr(args, "rerank_model", "") or "Qwen3-Reranker-0.6B:F16")
+            rerank_model = str(getattr(args, "rerank_model", "") or "BAAI/bge-reranker-v2-m3")
             rerank_proto = str(getattr(args, "rerank_protocol", "") or "cohere_v1")
+            rerank_key_env = str(getattr(args, "rerank_api_key_env", "") or "").strip()
+            rerank_key = os.environ.get(rerank_key_env, "").strip() if rerank_key_env else ""
+            rerank_headers = {"Authorization": f"Bearer {rerank_key}"} if rerank_key else {}
             docs = [
                 f"Candidate memory #{i}: discusses inference routing, thermal limits, and token budgets."
                 for i in range(16)
@@ -413,7 +423,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         "documents": docs,
                         "top_n": len(docs),
                     },
-                    headers=headers,
+                    headers=rerank_headers,
                 )
                 r_rr.raise_for_status()
                 rerank_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -488,14 +498,24 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Embedding model ID for --embed-url benchmark",
     )
     parser.add_argument(
+        "--embed-api-key-env",
+        default="",
+        help="Optional env var holding Bearer token for --embed-url (never reuses --api-key-env)",
+    )
+    parser.add_argument(
         "--rerank-url",
         default="",
         help="Optional /v1/rerank base URL to benchmark 16-document batched rerank latency",
     )
     parser.add_argument(
         "--rerank-model",
-        default="Qwen3-Reranker-0.6B:F16",
+        default="BAAI/bge-reranker-v2-m3",
         help="Reranker model ID for --rerank-url benchmark",
+    )
+    parser.add_argument(
+        "--rerank-api-key-env",
+        default="",
+        help="Optional env var holding Bearer token for --rerank-url (never reuses --api-key-env)",
     )
     parser.add_argument(
         "--rerank-protocol",
@@ -553,6 +573,24 @@ def main(argv: list[str] | None = None) -> int:
             f"across {report['concurrent']['streams']} streams"
         )
         print(f"  tool_call:     valid={report['tool_call']['valid']}")
+        if "long_context_prefix_cache" in report:
+            lc = report["long_context_prefix_cache"]
+            print(
+                f"  long_context:  ~{lc['target_tokens']}tok cold={lc['cold_ttft_ms']}ms "
+                f"warm={lc['warm_ttft_ms']}ms ({lc['speedup_ratio']}x)"
+            )
+        if "embeddings" in report:
+            em = report["embeddings"]
+            print(
+                f"  embeddings:    single={em['single_ms']}ms "
+                f"batch({em['batch_size']})={em['batch_ms']}ms dims={em['dims']}"
+            )
+        if "rerank" in report:
+            rr = report["rerank"]
+            print(
+                f"  rerank:        {rr['candidates']} docs in {rr['elapsed_ms']}ms "
+                f"(scored={rr['scored']}, protocol={rr['protocol']})"
+            )
     return 0
 
 

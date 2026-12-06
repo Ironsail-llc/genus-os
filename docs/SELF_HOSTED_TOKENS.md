@@ -69,10 +69,28 @@ export ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID=qwen3-embedding-0.6b:1024
 
 export ROBOTHOR_RERANKER_PROTOCOL=cohere_v1
 export ROBOTHOR_RERANKER_URL=http://127.0.0.1:8002/v1
-export ROBOTHOR_RERANKER_MODEL=Qwen/Qwen3-Reranker-0.6B
+export ROBOTHOR_RERANKER_MODEL=BAAI/bge-reranker-v2-m3
 ```
 
-## 5. Benchmark & Verify Observability
+## 5. Kubernetes / Helm Configuration
+
+For Kubernetes deployments using `helm/genus-os`, declare the inference profile
+and endpoints directly under `engine.inference`:
+
+```yaml
+engine:
+  inference:
+    profile: cloud
+    endpoints:
+      - id: cloud-qwen4
+        protocol: openai
+        base_url: https://tokens.example.com/v1
+        api_key_env: TOKEN_GATEWAY_API_KEY
+        locality: self_hosted_cloud
+        models: [Qwen4-35B-A3B]
+```
+
+## 6. Benchmark & Verify Observability
 
 Run the thermal-guarded benchmark against both your local and self-hosted cloud
 endpoints (including optional long-context prefix caching and auxiliary RAG):
@@ -85,7 +103,9 @@ python scripts/bench_inference.py \
   --concurrency 4 \
   --long-context-tokens 32768 \
   --embed-url http://127.0.0.1:8001/v1 \
+  --embed-model Qwen/Qwen3-Embedding-0.6B \
   --rerank-url http://127.0.0.1:8002/v1 \
+  --rerank-model BAAI/bge-reranker-v2-m3 \
   --json
 ```
 

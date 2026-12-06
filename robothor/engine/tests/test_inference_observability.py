@@ -153,6 +153,25 @@ class TestInferenceTelemetryAndSnapshot:
         assert body["inference"]["profile"] == "cloud"
         assert body["inference"]["spillover_enabled"] is False
 
+    def test_metrics_endpoint_populates_inference_profile_without_health_call(self, monkeypatch):
+        from fastapi.testclient import TestClient
+
+        from robothor.engine.config import EngineConfig
+        from robothor.engine.health import create_health_app
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
+        ep_mod.reset_endpoints_cache()
+
+        cfg = EngineConfig()
+        app = create_health_app(cfg, SimpleNamespace(config=cfg))
+        client = TestClient(app)
+
+        resp = client.get("/metrics")
+        assert resp.status_code == 200
+        assert 'robothor_inference_profile{profile="hybrid"} 1.0' in resp.text
+        assert 'robothor_inference_profile{profile="cloud"} 0.0' in resp.text
+        assert 'robothor_inference_profile{profile="local"} 0.0' in resp.text
+
 
 class TestSelfHostedTokenKitArtifacts:
     @pytest.mark.parametrize(
@@ -185,6 +204,20 @@ class TestSelfHostedTokenKitArtifacts:
         localities = {spec.locality for spec in eps.values()}
         assert ep_mod.Locality.LOCAL in localities
         assert ep_mod.Locality.SELF_HOSTED_CLOUD in localities
+
+        # Pin served-model-name consistency between Compose templates and example endpoints
+        cloud_models = set(eps["cloud-qwen4"].models)
+        assert "Qwen4-35B-A3B" in cloud_models
+        for compose_rel in (
+            "infra/inference/docker-compose.vllm.yml",
+            "infra/inference/docker-compose.sglang.yml",
+        ):
+            parsed = yaml.safe_load((REPO_ROOT / compose_rel).read_text(encoding="utf-8"))
+            svc = next(iter(parsed["services"].values()))
+            cmd = [str(item) for item in svc.get("command", [])]
+            assert "--served-model-name" in cmd, f"{compose_rel} missing --served-model-name"
+            idx = cmd.index("--served-model-name")
+            assert "Qwen4-35B-A3B" in cmd[idx + 1]
 
 
 class TestExtendedBenchInferenceModes:
@@ -221,3 +254,271 @@ class TestExtendedBenchInferenceModes:
         assert data["embeddings"]["dims"] == 1024
         assert data["rerank"]["candidates"] == 16
         assert data["rerank"]["protocol"] == "llama_rerank"
+
+    def test_real_http_bench_modes_never_leak_chat_key_to_aux_origins(self, monkeypatch):
+        import os
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen_chat_auth: list[str | None] = []
+        seen_embed_auth: list[str | None] = []
+        seen_rerank_auth: list[str | None] = []
+
+        class ChatHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length))
+                seen_chat_auth.append(self.headers.get("Authorization"))
+                if body.get("tools"):
+                    resp = {
+                        "id": "chat-1",
+                        "model": body["model"],
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "lookup_status",
+                                                "arguments": json.dumps({"service": "engine"}),
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 12},
+                    }
+                else:
+                    resp = {
+                        "id": "chat-2",
+                        "model": body["model"],
+                        "choices": [
+                            {
+                                "message": {"role": "assistant", "content": "OK"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 16},
+                    }
+                payload = json.dumps(resp).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        class AuxHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length))
+                if self.path.endswith("/embeddings"):
+                    seen_embed_auth.append(self.headers.get("Authorization"))
+                    inp = body["input"]
+                    items = [inp] if isinstance(inp, str) else inp
+                    resp = {
+                        "data": [{"index": i, "embedding": [0.1] * 1024} for i in range(len(items))]
+                    }
+                else:
+                    seen_rerank_auth.append(self.headers.get("Authorization"))
+                    docs = body["documents"]
+                    resp = {
+                        "results": [
+                            {"index": i, "relevance_score": 0.9 - i * 0.01}
+                            for i in range(len(docs))
+                        ]
+                    }
+                payload = json.dumps(resp).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        chat_srv = ThreadingHTTPServer(("127.0.0.1", 0), ChatHandler)
+        aux_srv = ThreadingHTTPServer(("127.0.0.1", 0), AuxHandler)
+        t1 = threading.Thread(target=chat_srv.serve_forever, daemon=True)
+        t2 = threading.Thread(target=aux_srv.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            env = dict(os.environ)
+            env["BENCH_CHAT_SECRET"] = "chat-secret-must-not-leak"
+            env["BENCH_EMBED_SECRET"] = "embed-own-secret"
+            script = REPO_ROOT / "scripts" / "bench_inference.py"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--base-url",
+                    f"http://127.0.0.1:{chat_srv.server_port}/v1",
+                    "--api-key-env",
+                    "BENCH_CHAT_SECRET",
+                    "--model",
+                    "Qwen4-35B-A3B",
+                    "--concurrency",
+                    "2",
+                    "--long-context-tokens",
+                    "1024",
+                    "--embed-url",
+                    f"http://127.0.0.1:{aux_srv.server_port}/v1",
+                    "--embed-api-key-env",
+                    "BENCH_EMBED_SECRET",
+                    "--rerank-url",
+                    f"http://127.0.0.1:{aux_srv.server_port}/v1",
+                    "--thermal-root",
+                    "/nonexistent-thermal-root",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+        finally:
+            chat_srv.shutdown()
+            aux_srv.shutdown()
+            chat_srv.server_close()
+            aux_srv.server_close()
+
+        assert "long_context:" in proc.stdout
+        assert "embeddings:" in proc.stdout
+        assert "rerank:" in proc.stdout
+        assert seen_chat_auth and all(
+            a == "Bearer chat-secret-must-not-leak" for a in seen_chat_auth
+        )
+        assert seen_embed_auth == ["Bearer embed-own-secret", "Bearer embed-own-secret"]
+        assert seen_rerank_auth == [None]
+
+
+class TestSimulatedTier2SpilloverE2E:
+    async def test_real_http_hybrid_spillover_updates_health_and_metrics(self, monkeypatch):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from fastapi.testclient import TestClient
+
+        from robothor.engine import key_pool
+        from robothor.engine.config import EngineConfig
+        from robothor.engine.health import create_health_app
+        from robothor.engine.llm_client import LLMClient
+
+        tier1_hits = {"n": 0}
+        tier2_hits: list[tuple[str | None, str]] = []
+
+        class Tier1Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_POST(self):
+                tier1_hits["n"] += 1
+                self.send_response(500)
+                self.end_headers()
+
+        class Tier2Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length))
+                tier2_hits.append((self.headers.get("Authorization"), body.get("model", "")))
+                payload = json.dumps(
+                    {
+                        "id": "t2-1",
+                        "object": "chat.completion",
+                        "model": body["model"],
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Served by simulated Tier 2 self-hosted cloud.",
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 9, "total_tokens": 21},
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        t1_srv = ThreadingHTTPServer(("127.0.0.1", 0), Tier1Handler)
+        t2_srv = ThreadingHTTPServer(("127.0.0.1", 0), Tier2Handler)
+        threading.Thread(target=t1_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=t2_srv.serve_forever, daemon=True).start()
+
+        try:
+            endpoints_cfg = [
+                {
+                    "id": "local-qwen4",
+                    "base_url": f"http://127.0.0.1:{t1_srv.server_port}/v1",
+                    "locality": "local",
+                    "models": ["Qwen4-35B-A3B"],
+                },
+                {
+                    "id": "cloud-qwen4",
+                    "base_url": f"http://127.0.0.1:{t2_srv.server_port}/v1",
+                    "api_key_env": "SIM_TIER2_TOKEN",
+                    "locality": "self_hosted_cloud",
+                    "models": ["Qwen4-35B-A3B"],
+                },
+            ]
+            monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "hybrid")
+            monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps(endpoints_cfg))
+            monkeypatch.setenv("SIM_TIER2_TOKEN", "sim-tier2-bearer")
+            ep_mod.reset_endpoints_cache()
+            key_pool.reset_shared_pools()
+
+            gate = lg.LocalInferenceGate(slots=1)
+            monkeypatch.setattr(lg, "_GATE", gate)
+            monkeypatch.setattr(lg, "_read_temperature_c", lambda: 86.0)
+
+            client = LLMClient()
+            resp = await client._call_llm(
+                [{"role": "user", "content": "Hello Tier 2"}],
+                [
+                    "endpoint/local-qwen4/Qwen4-35B-A3B",
+                    "endpoint/cloud-qwen4/Qwen4-35B-A3B",
+                ],
+                [],
+                broken_models=set(),
+            )
+            assert resp is not None
+            assert getattr(resp, "model", "") == "endpoint/cloud-qwen4/Qwen4-35B-A3B"
+            assert tier1_hits["n"] == 0
+            assert tier2_hits == [("Bearer sim-tier2-bearer", "Qwen4-35B-A3B")]
+
+            cfg = EngineConfig()
+            app = create_health_app(cfg, SimpleNamespace(config=cfg))
+            monkeypatch.setattr("robothor.engine.tracking.list_schedules", lambda **_kw: [])
+            tc = TestClient(app)
+            health_body = tc.get("/health").json()
+            assert health_body["inference"]["spillover_total"] >= 1
+            assert health_body["inference"]["thermal_latched"] is True
+            metrics_text = tc.get("/metrics").text
+            assert 'robothor_inference_profile{profile="hybrid"} 1.0' in metrics_text
+            assert (
+                'robothor_inference_spillovers_total{reason="thermal_pacing",target_locality="self_hosted_cloud"}'
+                in metrics_text
+            )
+        finally:
+            key_pool.reset_shared_pools()
+            t1_srv.shutdown()
+            t2_srv.shutdown()
+            t1_srv.server_close()
+            t2_srv.server_close()

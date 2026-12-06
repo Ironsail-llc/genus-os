@@ -10,7 +10,7 @@
 #   ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID=qwen3-embedding-0.6b:1024
 #   ROBOTHOR_RERANKER_PROTOCOL=cohere_v1
 #   ROBOTHOR_RERANKER_URL=http://127.0.0.1:8002/v1
-#   ROBOTHOR_RERANKER_MODEL=Qwen/Qwen3-Reranker-0.6B
+#   ROBOTHOR_RERANKER_MODEL=BAAI/bge-reranker-v2-m3
 
 services:
   embeddings:
@@ -29,7 +29,13 @@ services:
     volumes:
       - hf_cache:/app/.cache
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:7997/health >/dev/null"]
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7997/v1/health', timeout=3)",
+        ]
       interval: 30s
       timeout: 5s
       retries: 5
@@ -43,7 +49,7 @@ services:
     command:
       - "v2"
       - "--model-id"
-      - "${RERANKER_HF_MODEL:-Qwen/Qwen3-Reranker-0.6B}"
+      - "${RERANKER_HF_MODEL:-BAAI/bge-reranker-v2-m3}"
       - "--port"
       - "7997"
       - "--url-prefix"
@@ -51,7 +57,13 @@ services:
     volumes:
       - hf_cache:/app/.cache
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:7997/health >/dev/null"]
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7997/v1/health', timeout=3)",
+        ]
       interval: 30s
       timeout: 5s
       retries: 5
