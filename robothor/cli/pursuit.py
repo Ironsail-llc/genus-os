@@ -12,17 +12,33 @@ if TYPE_CHECKING:
 _Parser = TypeVar("_Parser", bound="argparse.ArgumentParser")
 
 
-def _add_ceilings(command: argparse.ArgumentParser) -> None:
-    """The four per-goal ceilings, on both `create` and `resume`.
+def _add_ceilings(command: argparse.ArgumentParser, *, allow_clear: bool = False) -> None:
+    """Optional per-goal ceilings, on both `create` and `resume`.
 
-    Omitting one means the platform default from ``robothor.goals.model``, not
-    "unlimited"; on `resume` it means "leave this ceiling where it is". A goal
-    blocked on a ceiling only restarts once the ceiling that stopped it rises.
+    Goals are unbounded by default: omitting a ceiling on `create` means
+    unlimited; omitting one on `resume` leaves it unchanged. ``--token-budget``
+    is accepted for legacy compatibility and ignored.
     """
-    command.add_argument("--token-budget", type=int)
-    command.add_argument("--cost-budget-usd", type=float)
-    command.add_argument("--max-attempts", type=int)
-    command.add_argument("--deadline-seconds", type=int)
+    command.add_argument(
+        "--cost-budget-usd",
+        type=float,
+        help="Optional monetary spending cap in USD (omit for unlimited)",
+    )
+    command.add_argument("--max-attempts", type=int, help="Optional maximum number of runs")
+    command.add_argument(
+        "--deadline-seconds", type=int, help="Optional wall-clock deadline in seconds"
+    )
+    command.add_argument(
+        "--token-budget",
+        type=int,
+        help="Deprecated (ignored; token budgets are not enforced)",
+    )
+    if allow_clear:
+        command.add_argument(
+            "--clear-cost-budget",
+            action="store_true",
+            help="Clear any monetary USD budget cap (make unlimited)",
+        )
 
 
 def add_parser(subparsers: argparse._SubParsersAction[_Parser]) -> None:
@@ -46,7 +62,17 @@ def add_parser(subparsers: argparse._SubParsersAction[_Parser]) -> None:
         command = commands.add_parser(name)
         command.add_argument("goal_id")
         if name == "resume":
-            _add_ceilings(command)
+            _add_ceilings(command, allow_clear=True)
+    reconcile = commands.add_parser(
+        "reconcile",
+        help="Clear recovery state and settle uncertain effects after operator review",
+    )
+    reconcile.add_argument("goal_id")
+    reconcile.add_argument(
+        "--note",
+        default="Reconciled by operator via CLI",
+        help="Audit note describing what was verified",
+    )
     update = commands.add_parser("update", help="Apply a versioned GoalUpdate JSON object")
     update.add_argument("goal_id")
     update.add_argument("--file", required=True, help="JSON file, or - for stdin")
@@ -97,14 +123,22 @@ def cmd_goals(args: argparse.Namespace) -> int:
                 change = GoalUpdate.model_validate_json(raw)
             else:
                 goal = store.get(tenant, args.goal_id)
-                change = GoalUpdate(
-                    action=command,
-                    version=goal["version"],
-                    token_budget=getattr(args, "token_budget", None),
-                    cost_budget_usd=getattr(args, "cost_budget_usd", None),
-                    max_attempts=getattr(args, "max_attempts", None),
-                    deadline_seconds=getattr(args, "deadline_seconds", None),
-                )
+                action = "reconciled" if command == "reconcile" else command
+                update_kwargs: dict[str, object] = {
+                    "action": action,
+                    "version": goal["version"],
+                }
+                if command == "reconcile":
+                    update_kwargs["note"] = args.note
+                if getattr(args, "clear_cost_budget", False):
+                    update_kwargs["cost_budget_usd"] = None
+                elif getattr(args, "cost_budget_usd", None) is not None:
+                    update_kwargs["cost_budget_usd"] = args.cost_budget_usd
+                if getattr(args, "max_attempts", None) is not None:
+                    update_kwargs["max_attempts"] = args.max_attempts
+                if getattr(args, "deadline_seconds", None) is not None:
+                    update_kwargs["deadline_seconds"] = args.deadline_seconds
+                change = GoalUpdate(**update_kwargs)  # type: ignore[arg-type]
             result = store.update(tenant, args.goal_id, change, actor, operator=True)
         print(json.dumps(result, default=str, indent=2))
         return 0

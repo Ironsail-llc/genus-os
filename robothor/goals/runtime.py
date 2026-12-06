@@ -25,21 +25,19 @@ class Binding:
     tenant: str
     goal_id: str
     attempt: str
-    token_remaining: int | None = None
+    cost_remaining_usd: float | None = None
     run_id: str = ""
     yield_requested: bool = False
     # Set when the coordinator run itself ended because provider admission
-    # refused a request the remaining ceiling could not cover even the input
-    # bound of: nothing was spent, yet the run was stopped by the budget.
+    # refused a request after actual USD spend reached the goal's ceiling.
     admission_refused: bool = False
     runs: dict[str, AgentRun] = field(default_factory=dict)
-    provider_budget: Any = field(default=None, init=False)
+    monetary_budget: Any = field(default=None, init=False)
 
     def __post_init__(self) -> None:
-        if self.token_remaining is not None:
-            from robothor.engine.runtime.budget import SharedBudget
+        from robothor.engine.runtime.budget import MonetaryBudget
 
-            self.provider_budget = SharedBudget(self.token_remaining)
+        self.monetary_budget = MonetaryBudget(self.cost_remaining_usd)
 
 
 binding: ContextVar[Binding | None] = ContextVar("pursuit_goal", default=None)
@@ -62,26 +60,23 @@ def attach_run(run: AgentRun) -> None:
 
 
 def apply_budget(run: AgentRun) -> None:
-    current = binding.get()
-    if current and run.id == current.run_id and current.token_remaining is not None:
-        run.token_budget = (
-            min(run.token_budget, current.token_remaining)
-            if run.token_budget
-            else current.token_remaining
-        )
+    """No-op: goals enforce optional USD budgets, never per-run token caps."""
+    del run
 
 
 def budget_hit() -> bool:
+    """True only when an optional USD ceiling is set and actual spend reached it."""
     current = binding.get()
-    return bool(
-        current
-        and current.token_remaining is not None
-        and max(
-            sum(r.input_tokens + r.output_tokens for r in current.runs.values()),
-            current.provider_budget.charged if current.provider_budget else 0,
-        )
-        >= current.token_remaining
+    remaining = getattr(current, "cost_remaining_usd", None) if current is not None else None
+    if current is None or remaining is None:
+        return False
+    runs = getattr(current, "runs", {}) or {}
+    monetary = getattr(current, "monetary_budget", None)
+    cost_spent = max(
+        sum(float(r.total_cost_usd or 0.0) for r in runs.values()),
+        monetary.spent_usd if monetary is not None else 0.0,
     )
+    return bool(cost_spent >= remaining)
 
 
 def pursuit_yielded(run: AgentRun | None) -> bool:
@@ -97,7 +92,7 @@ def stop_at_budget(session: AgentSession) -> bool:
     if not budget_hit():
         return False
     session.run.budget_exhausted = True
-    session.record_error("Explicit goal token budget exhausted")
+    session.record_error("Goal monetary budget (USD) exhausted")
     return True
 
 

@@ -235,6 +235,30 @@ def _session_over(tokens: int) -> AgentSession:
 
 
 class TestTheRunawayTokenCap:
+    def test_disabled_by_default_never_stops_or_records_on_tokens(
+        self, _no_cap_env, published, monkeypatch
+    ):
+        from robothor.engine import loop_guards
+        from robothor.settings import get_settings, reset_settings
+
+        reset_settings()
+        assert get_settings().providers.runaway_hard_cap_tokens == 0
+        alerts: list[int] = []
+        monkeypatch.setattr(
+            loop_guards, "_spawn_hard_cap_alert", lambda _s, _c, used: alerts.append(used)
+        )
+        monkeypatch.setattr(
+            "robothor.engine.runner._send_soft_runaway_alert", lambda *a, **k: alerts.append(-1)
+        )
+        session = _session_over(50_000_000)
+        cfg = _cron_agent()
+        state = loop_guards.GuardState()
+
+        assert loop_guards._runaway(session, cfg, state) is False
+        assert _budget_steps(session.run.steps) == []
+        assert alerts == []
+        assert session.run.budget_exhausted is not True
+
     def test_the_default_cap_stops_the_run_and_still_alerts(
         self, _no_cap_env, published, monkeypatch
     ):

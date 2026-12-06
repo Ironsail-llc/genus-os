@@ -187,6 +187,15 @@ def test_no_nag_when_nothing_overdue():
     assert msg == ""
 
 
+def test_no_held_observe_flags_have_expired_planned_promotion():
+    """Permanently-held observe flags must not carry expired soak nag dates."""
+    flags = yaml.safe_load(MANIFEST.read_text())["flags"]
+    assert guardrail_watch.overdue_flags(flags, today=dt.date(2099, 1, 1)) == [], (
+        "infra/flags.yaml still carries planned_promotion soak dates on held "
+        "observe flags; use promotion: n/a-on-this-instance instead"
+    )
+
+
 def test_manifest_modes_match_dropin_mirror():
     """For every *_MODE flag present in both the drop-in mirror and the
     manifest, the recorded modes must agree — a flip PR must update both."""

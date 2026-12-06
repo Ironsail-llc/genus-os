@@ -106,31 +106,20 @@ class TestRepoUnitOrdersAfterPostgresAndPages:
         )
         assert "Wants=postgresql.service" in body
 
-    def test_service_pages_on_failure(self) -> None:
-        body = SERVICE.read_text()
-        assert "OnFailure=robothor-alert@%n.service" in body, (
-            "every backup unit pages the operator on failure via "
-            "robothor-alert@%n.service; this drift watchdog did not, so it "
-            "died at boot with nobody told"
+    def test_service_does_not_page_on_failure(self) -> None:
+        directives = [
+            line.strip()
+            for line in SERVICE.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith(("#", ";"))
+        ]
+        assert not any(line.startswith("OnFailure=") for line in directives), (
+            "robothor-guardrail-watch is an advisory report unit and must not "
+            "page Telegram via OnFailure="
         )
 
-    def test_service_loads_the_telegram_secrets(self) -> None:
-        """The nag has to be able to reach the operator under the unit.
-
-        guardrail_watch.send_telegram() reads the bot token and the chat id
-        out of the environment and returns False in silence when either is
-        missing. /etc/robothor/robothor.env carries neither — those
-        credentials live in the tmpfs secrets file that every other
-        unit that talks to Telegram loads — so under the unit the flag-soak
-        nag was inert: it printed into the journal and nowhere else, and only
-        the generic OnFailure page ever reached the operator.
-        """
+    def test_service_runs_guardrail_watch_script(self) -> None:
         body = SERVICE.read_text()
-        assert "EnvironmentFile=-/run/robothor/secrets.env" in body, (
-            "the unit does not load /run/robothor/secrets.env, so the "
-            "flag-soak nag has no Telegram credentials and send_telegram() "
-            "returns False without saying anything"
-        )
+        assert "scripts/guardrail_watch.py" in body
 
     def test_timer_has_a_repo_mirror_and_is_persistent(self) -> None:
         assert TIMER.exists(), "robothor-guardrail-watch.timer has no repo copy"
@@ -162,9 +151,7 @@ class TestDBFreeChecksSurviveADatabaseOutage:
             "check_host_script_drift",
             lambda pairs=None: (calls.append("host_script"), print("SENTINEL-HOST-OK"))[1],
         )
-        monkeypatch.setattr(
-            "robothor.db.connection.get_connection", self._raising_get_connection
-        )
+        monkeypatch.setattr("robothor.db.connection.get_connection", self._raising_get_connection)
 
         exit_code = gw.main()
 
@@ -191,17 +178,14 @@ class TestDBFreeChecksSurviveADatabaseOutage:
         monkeypatch.setattr(
             gw, "check_host_script_drift", lambda pairs=None: print("SENTINEL-HOST-OK")
         )
-        monkeypatch.setattr(
-            "robothor.db.connection.get_connection", self._raising_get_connection
-        )
+        monkeypatch.setattr("robothor.db.connection.get_connection", self._raising_get_connection)
 
         gw.main()
 
         out = capsys.readouterr().out
         assert "SENTINEL-DROPIN-OK" in out and "DATABASE" in out
         assert out.index("SENTINEL-DROPIN-OK") < out.index("DATABASE"), (
-            "the drift results must be printed before the DB-failure notice, "
-            "not swallowed by it"
+            "the drift results must be printed before the DB-failure notice, not swallowed by it"
         )
 
     def test_report_says_clearly_that_it_is_partial(
@@ -210,9 +194,7 @@ class TestDBFreeChecksSurviveADatabaseOutage:
         _stub_sibling_checks(monkeypatch, gw)
         monkeypatch.setattr(gw, "check_dropin_drift", lambda: None)
         monkeypatch.setattr(gw, "check_host_script_drift", lambda pairs=None: None)
-        monkeypatch.setattr(
-            "robothor.db.connection.get_connection", self._raising_get_connection
-        )
+        monkeypatch.setattr("robothor.db.connection.get_connection", self._raising_get_connection)
 
         gw.main()
 
@@ -222,3 +204,112 @@ class TestDBFreeChecksSurviveADatabaseOutage:
             "silent skip vs partial report is the whole point of this fix — "
             "the report must say which one this run is"
         )
+
+
+class TestGuardrailWatchNeverPagesTelegram:
+    """Advisory soak/drift/stale-goal/vacuous-memory findings log to journal only."""
+
+    def test_soak_deadlines_never_send_telegram(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        sent: list[str] = []
+        monkeypatch.setattr(gw, "send_telegram", lambda text: sent.append(text) or True)
+        monkeypatch.setattr(
+            gw,
+            "load_manifest",
+            lambda: [
+                {
+                    "name": "ROBOTHOR_EXAMPLE_MODE",
+                    "mode": "observe",
+                    "planned_promotion": "2020-01-01",
+                    "owner": "ops",
+                }
+            ],
+        )
+
+        gw.check_soak_deadlines()
+
+        out = capsys.readouterr().out
+        assert "FLAG SOAK OVERDUE" in out
+        assert sent == [], f"soak deadline nag must never page Telegram: {sent}"
+
+    def test_stale_goals_never_send_telegram(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import datetime as dt
+
+        sent: list[str] = []
+        monkeypatch.setattr(gw, "send_telegram", lambda text: sent.append(text) or True)
+
+        class _Cur:
+            def execute(self, sql: str, params: object = None) -> None:
+                pass
+
+            def fetchall(self) -> list[tuple[object, ...]]:
+                return [("Old goal", "agent:main", "REVIEW", dt.date(2020, 1, 1))]
+
+        class _Conn:
+            def cursor(self) -> _Cur:
+                return _Cur()
+
+            def __enter__(self) -> _Conn:
+                return self
+
+            def __exit__(self, *a: object) -> bool:
+                return False
+
+        monkeypatch.setattr("robothor.db.connection.get_connection", lambda *_a, **_kw: _Conn())
+
+        gw.check_stale_goals()
+
+        out = capsys.readouterr().out
+        assert "STALE SESSION GOALS" in out
+        assert sent == [], f"stale goals must never page Telegram: {sent}"
+
+    def test_vacuous_memory_scoping_never_sends_telegram(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        sent: list[str] = []
+        monkeypatch.setattr(gw, "send_telegram", lambda text: sent.append(text) or True)
+
+        rows = iter([(2,), (100, 0)])
+
+        class _Cur:
+            def execute(self, sql: str, params: object = None) -> None:
+                pass
+
+            def fetchone(self) -> tuple[int, ...]:
+                return next(rows)
+
+        class _Conn:
+            def cursor(self) -> _Cur:
+                return _Cur()
+
+            def __enter__(self) -> _Conn:
+                return self
+
+            def __exit__(self, *a: object) -> bool:
+                return False
+
+        monkeypatch.setattr("robothor.db.connection.get_connection", lambda *_a, **_kw: _Conn())
+
+        gw.check_memory_scoping_is_not_vacuous()
+
+        out = capsys.readouterr().out
+        assert "MEMORY SCOPING IS VACUOUS" in out
+        assert sent == [], f"vacuous memory scoping must never page Telegram: {sent}"
+
+    def test_main_exits_zero_on_advisory_findings(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _stub_sibling_checks(monkeypatch, gw)
+        monkeypatch.setattr(gw, "check_soak_deadlines", lambda: None)
+        monkeypatch.setattr(gw, "check_dropin_drift", lambda: None)
+        monkeypatch.setattr(gw, "check_host_script_drift", lambda pairs=None: None)
+        monkeypatch.setattr(gw, "_run_db_dependent_checks", lambda slos=None: None)
+        monkeypatch.setattr(gw, "check_flag_truth", lambda **kw: False)
+        monkeypatch.setattr(gw, "check_instance_doctor", lambda script=None: False)
+        monkeypatch.setattr(gw, "check_instance_manifests", lambda **kw: False)
+
+        assert gw.main() == 0
+        capsys.readouterr()

@@ -21,11 +21,11 @@ from robothor.goals.model import (
     INACTIVE,
     CreateGoal,
     GoalUpdate,
+    cost_budget_of,
     exceeded,
     future,
     new_goal,
     now_iso,
-    token_budget_of,
     transition,
 )
 
@@ -47,6 +47,10 @@ HISTORY_RETENTION_DAYS = 180
 # letting the next tick continue. Purely a belt-and-braces bound on the sweep
 # below: a goal it blocks leaves the ready set, so the loop always terminates.
 MAX_CEILING_SWEEP = 50
+
+# How many consecutive unexpected worker crashes (expired leases reclaimed by
+# reconcile()) a single goal can suffer before the circuit breaker blocks it.
+MAX_CONSECUTIVE_CRASH_RECOVERIES = 5
 
 
 @contextmanager
@@ -106,6 +110,31 @@ def locked(cur: Any, tenant: str, goal_id: str) -> dict[str, Any]:
     if not row:
         raise ValueError("goal not found")
     return dict(row["data"])
+
+
+def _wake_parent(cur: Any, tenant: str, child: dict[str, Any], next_action: str) -> None:
+    """Wake an active parent goal when a child changes state or blocks."""
+    parent_id = child.get("parent_goal_id")
+    if not parent_id:
+        return
+    parent = locked(cur, tenant, parent_id)
+    if parent["status"] in INACTIVE:
+        return
+    parent.update(
+        status="queued",
+        ready_at=now_iso(),
+        version=parent["version"] + 1,
+        next_action=next_action,
+    )
+    save(cur, tenant, parent)
+    journal(
+        cur,
+        tenant,
+        parent,
+        "child_changed",
+        "engine",
+        {"child": child["id"], "status": child["status"]},
+    )
 
 
 def enabled(tenant: str) -> bool:
@@ -286,12 +315,14 @@ def update(
                 "DELETE FROM pursuit_goal_tasks WHERE tenant_id=%s AND goal_id=%s AND task_id=%s",
                 (tenant, goal_id, change.task_id),
             )
+        already_finished_task_status: str | None = None
         if change.action == "link_task" or (change.action == "wait" and change.task_id):
             cur.execute(
-                "SELECT id FROM crm_tasks WHERE tenant_id=%s AND id=%s AND deleted_at IS NULL",
+                "SELECT id,status FROM crm_tasks WHERE tenant_id=%s AND id=%s AND deleted_at IS NULL",
                 (tenant, change.task_id),
             )
-            if not cur.fetchone():
+            task_row = cur.fetchone()
+            if not task_row:
                 raise ValueError("task not found in this tenant")
             cur.execute(
                 """INSERT INTO pursuit_goal_tasks(tenant_id,goal_id,task_id) VALUES (%s,%s,%s)
@@ -299,8 +330,34 @@ def update(
                 (tenant, goal_id, change.task_id),
             )
             note_task_linked(tenant)
+            task_status = (task_row.get("status") or "").upper()
+            if change.action == "wait" and task_status in {"DONE", "CANCELED"}:
+                already_finished_task_status = task_status
+                g.update(
+                    kind=before["kind"],
+                    status="queued",
+                    ready_at=now_iso(),
+                    wait=None,
+                    next_action=(
+                        f"Task {change.task_id} is already {task_status}; "
+                        "inspect its result and continue."
+                    ),
+                )
         save(cur, tenant, g)
         journal(cur, tenant, g, change.action, actor, change.model_dump(mode="json"))
+        if already_finished_task_status is not None:
+            journal(
+                cur,
+                tenant,
+                g,
+                "wake",
+                "engine",
+                {
+                    "task_id": change.task_id,
+                    "status": already_finished_task_status,
+                    "reason": "task already finished",
+                },
+            )
         if before["status"] != g["status"] and g["status"] in {"complete", "review", "blocked"}:
             notify(cur, tenant, g, g["status"], change.note)
         if change.action == "assess" and (before.get("assessment") or {}).get("status") != (
@@ -317,19 +374,12 @@ def update(
             "canceled",
             "review",
         }:
-            parent = locked(cur, tenant, g["parent_goal_id"])
-            if parent["status"] not in INACTIVE:
-                parent.update(status="queued", ready_at=now_iso(), version=parent["version"] + 1)
-                parent["next_action"] = f"Reassess child {g['id']}: {g['status']}. {change.note}"
-                save(cur, tenant, parent)
-                journal(
-                    cur,
-                    tenant,
-                    parent,
-                    "child_changed",
-                    "engine",
-                    {"child": g["id"], "status": g["status"]},
-                )
+            _wake_parent(
+                cur,
+                tenant,
+                g,
+                f"Reassess child {g['id']}: {g['status']}. {change.note}",
+            )
         if change.action == "resume":
             cur.execute(
                 "SELECT data FROM pursuit_goals WHERE tenant_id=%s AND data->>'paused_by_parent'=%s FOR UPDATE",
@@ -377,7 +427,10 @@ def ingest_event(tenant: str, event_id: str, event_type: str, payload: dict[str,
 
 
 def reconcile(cur: Any, tenant: str) -> None:
-    # A dead run is not retried blindly: the next turn must inspect the attempt and tool ledger.
+    from robothor.goals.effect_summary import has_unresolved_effects
+
+    # Expired leases return to the queue; only goals with unresolved mutating
+    # effects require explicit operator/agent reconciliation before retrying.
     cur.execute(
         "SELECT data,lease_id FROM pursuit_goals WHERE tenant_id=%s AND lease_until<now() FOR UPDATE",
         (tenant,),
@@ -398,9 +451,21 @@ def reconcile(cur: Any, tenant: str) -> None:
                 parent["cost_usd"] += usage["cost_usd"]
                 parent["version"] += 1
                 save(cur, tenant, parent)
-        g.update(recovery_required=True, version=g["version"] + 1)
+        if has_unresolved_effects(cur, tenant, g["id"]):
+            g["recovery_required"] = True
+        g["version"] += 1
+        crash_blocked_reason = ""
         if g["status"] not in INACTIVE:
-            g.update(status="queued", ready_at=now_iso())
+            crashes = g.get("consecutive_crash_recoveries", 0) + 1
+            g["consecutive_crash_recoveries"] = crashes
+            if crashes >= MAX_CONSECUTIVE_CRASH_RECOVERIES:
+                crash_blocked_reason = (
+                    f"Blocked after {MAX_CONSECUTIVE_CRASH_RECOVERIES} consecutive unexpected "
+                    f"worker crashes; inspect logs and resume when ready"
+                )
+                g.update(status="blocked", blocker=crash_blocked_reason)
+            else:
+                g.update(status="queued", ready_at=now_iso())
         save(cur, tenant, g)
         cur.execute(
             "UPDATE pursuit_goals SET lease_id=NULL,lease_until=NULL WHERE tenant_id=%s AND id=%s",
@@ -412,6 +477,14 @@ def reconcile(cur: Any, tenant: str) -> None:
             (tenant, row["lease_id"]),
         )
         journal(cur, tenant, g, "recovered", "engine", {"attempt": str(row["lease_id"])})
+        if crash_blocked_reason:
+            notify(cur, tenant, g, "blocked", crash_blocked_reason)
+            _wake_parent(
+                cur,
+                tenant,
+                g,
+                f"Reassess blocked child {g['id']}: {crash_blocked_reason}",
+            )
     # Waiting goals first: with none, there is nobody an event could wake, so
     # the 500-row read below is pure cost — and this runs on every claim, about
     # once a second. Anything pending is then retired in one statement instead
@@ -524,6 +597,12 @@ def claim(tenant: str) -> tuple[dict[str, Any], str] | None:
             save(cur, tenant, g)
             journal(cur, tenant, g, "ceiling_reached", "engine", {"ceiling": reached})
             notify(cur, tenant, g, "blocked", reached)
+            _wake_parent(
+                cur,
+                tenant,
+                g,
+                f"Reassess blocked child {g['id']}: {reached}",
+            )
         else:
             return None
         attempt = str(uuid4())
@@ -598,7 +677,12 @@ def finish(
             parent["version"] += 1
             save(cur, tenant, parent)
         if interrupted:
-            g["recovery_required"] = True
+            from robothor.goals.effect_summary import has_unresolved_effects
+
+            if has_unresolved_effects(cur, tenant, goal_id):
+                g["recovery_required"] = True
+        else:
+            g["consecutive_crash_recoveries"] = 0
         if checkpoint:
             g["last_output"] = checkpoint[-20000:]
         if g["status"] == "running":
@@ -608,7 +692,7 @@ def finish(
                 g["ready_at"] = future(min(300, 15 * 2 ** min(g["failures"], 4)))
                 if g["failures"] >= 3:
                     g.update(status="blocked", blocker=error)
-            else:
+            elif not interrupted:
                 g["failures"] = 0
                 g["no_progress_runs"] = (
                     g.get("no_progress_runs", 0) + 1
@@ -627,25 +711,22 @@ def finish(
         g.update(version=g["version"] + 1, updated_at=now_iso())
         if previous_status != "blocked" and g["status"] == "blocked":
             notify(cur, tenant, g, "blocked", g["blocker"])
-            if g["parent_goal_id"]:
-                parent = locked(cur, tenant, g["parent_goal_id"])
-                if parent["status"] not in INACTIVE:
-                    parent.update(
-                        status="queued",
-                        ready_at=now_iso(),
-                        version=parent["version"] + 1,
-                        next_action=f"Reassess blocked child {g['id']}: {g['blocker']}",
-                    )
-                    save(cur, tenant, parent)
+            _wake_parent(
+                cur,
+                tenant,
+                g,
+                f"Reassess blocked child {g['id']}: {g['blocker']}",
+            )
         save(cur, tenant, g)
         cur.execute(
             "UPDATE pursuit_goals SET lease_id=NULL,lease_until=NULL WHERE tenant_id=%s AND id=%s",
             (tenant, goal_id),
         )
+        attempt_status = "failed" if error else "interrupted" if interrupted else "finished"
         cur.execute(
             """UPDATE pursuit_goal_attempts SET status=%s,run_id=%s,tokens=%s,cost_usd=%s,finished_at=now()
                        WHERE tenant_id=%s AND id=%s""",
-            ("failed" if error else "finished", run_id, tokens, cost, tenant, attempt),
+            (attempt_status, run_id, tokens, cost, tenant, attempt),
         )
         journal(
             cur,
@@ -664,8 +745,16 @@ def finish(
 
 
 def control(tenant: str, goal_id: str) -> dict[str, Any]:
+    UUID(goal_id)
     with transaction() as cur:
-        return locked(cur, tenant, goal_id)
+        cur.execute(
+            "SELECT data FROM pursuit_goals WHERE tenant_id=%s AND id=%s",
+            (tenant, goal_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise ValueError("goal not found")
+        return dict(row["data"])
 
 
 def notify(cur: Any, tenant: str, g: dict[str, Any], event: str, detail: str) -> None:
@@ -732,14 +821,12 @@ def adopt(tenant: str, task_id: str, actor: str) -> dict[str, Any]:
     return goal
 
 
-def reserve_provider_usage(tenant: str, goal_id: str, attempt: str, tokens: int) -> None:
-    """Durably retain worst-case attempt usage before a provider request can leave.
+def assert_goal_spend_authorized(tenant: str, goal_id: str, attempt: str) -> None:
+    """Verify the goal lease is active and optional USD budgets are not exhausted.
 
-    Written BEFORE the call, not after: a crash between dispatch and response
-    must not lose the charge. Ported from the runtime branch, but using this
-    module's `token_budget_of` rather than a bare `g["token_budget"]` truthiness
-    check -- the branch's form treated an unset budget as unlimited, which is
-    exactly the ceiling `token_budget_of` exists to supply.
+    Token budgets are never enforced and no pre-request token reservation is
+    written. When ``cost_budget_usd`` is set on the goal or its parent, actual
+    accumulated ``cost_usd`` must remain below the cap.
     """
     with transaction() as cur:
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("goals:" + tenant,))
@@ -757,15 +844,9 @@ def reserve_provider_usage(tenant: str, goal_id: str, attempt: str, tokens: int)
         budgets = [goal]
         if goal["parent_goal_id"]:
             budgets.append(locked(cur, tenant, goal["parent_goal_id"]))
-        if any(
-            g["status"] in INACTIVE or g.get("tokens_used", 0) + tokens > token_budget_of(g)
-            for g in budgets
-        ):
-            raise ValueError("goal family budget or authority exhausted")
-        cur.execute(
-            """UPDATE pursuit_goal_attempts SET tokens=GREATEST(tokens,%s)
-                    WHERE tenant_id=%s AND id=%s AND status='running' RETURNING id""",
-            (tokens, tenant, attempt),
-        )
-        if not cur.fetchone():
-            raise ValueError("goal attempt no longer active")
+        for g in budgets:
+            if g["status"] in INACTIVE:
+                raise ValueError("goal family authority exhausted")
+            limit = cost_budget_of(g)
+            if limit is not None and float(g.get("cost_usd", 0.0)) >= limit:
+                raise ValueError("goal family monetary budget exhausted")

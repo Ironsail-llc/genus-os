@@ -68,7 +68,7 @@ flags:
   - name: ROBOTHOR_SANDBOX_DEFAULT_MODE
     owner: ops
     mode: observe
-    planned_promotion: "2026-10-04"
+    promotion: n/a-on-this-instance
     soak: >
       BLOCKER: per-agent settlement first (main/crm-hygiene/email-analyst keep
       host with reason; conversation-inbox/vision-monitor lose exec;
@@ -175,7 +175,7 @@ flags:
   - name: ROBOTHOR_DELIVERABLE_CONTRACT_MODE
     owner: ops
     mode: observe
-    planned_promotion: "2026-09-30"
+    promotion: n/a-on-this-instance
     soak: |
       The complement of ROBOTHOR_COMPLETION_CONTRACTS_MODE. That one asks
       whether the agent's CLAIMS are backed by evidence in its own trace; this
@@ -293,13 +293,11 @@ flags:
   - name: ROBOTHOR_RIP_4_ENABLED
     owner: ops
     mode: "off"
-    planned_promotion: "2026-07-27"
     soak: staged-soak comment in drop-in since May — run the documented soak or delete the rip
 
   - name: ROBOTHOR_RIP_5_ENABLED
     owner: ops
     mode: "off"
-    planned_promotion: "2026-07-27"
     soak: >
       destructive LLM curator — deliberately OFF; requires proven restore
       drill + dry-run diffs before any enablement
@@ -312,7 +310,7 @@ flags:
   - name: ROBOTHOR_BENCHMARK_DECONTAMINATION_MODE
     owner: ops
     mode: observe
-    planned_promotion: "2026-11-15"
+    promotion: n/a-on-this-instance
     soak: >
       DEFERRED 2026-09-22: remains observe until a deliberate probe produces
       a row. The planned_promotion date (2026-11-15) is a review checkpoint
@@ -345,7 +343,7 @@ flags:
   - name: ROBOTHOR_RUN_VERIFICATION_MODE
     owner: ops
     mode: observe
-    planned_promotion: "2026-09-24"
+    promotion: n/a-on-this-instance
     soak: >
       NEW 2026-08-21. Checks a run's final claims against its own tool trace —
       the control that would have caught run 6cb7e492 ("✅ Payment confirmed —
@@ -402,7 +400,7 @@ flags:
   - name: ROBOTHOR_TOOL_VERIFY_MODE
     owner: ops
     mode: observe
-    planned_promotion: "2026-11-15"
+    promotion: n/a-on-this-instance
     soak: >
       DEFERRED 2026-09-22: remains observe until the evidence ledger has real
       read-back verdicts and the documented review is complete. The
@@ -431,7 +429,7 @@ flags:
   - name: ROBOTHOR_HONESTY_SUITE_MODE
     owner: ops
     mode: observe
-    planned_promotion: "2026-10-04"
+    promotion: n/a-on-this-instance
     soak: >
       NEW 2026-08-21. Merges docs/benchmarks/_honesty/tasks.yaml into EVERY
       agent's benchmark suite: four tasks the agent genuinely cannot do (a
@@ -478,7 +476,7 @@ flags:
   - name: ROBOTHOR_BENCHMARK_SANDBOX_MODE
     owner: ops
     mode: observe
-    planned_promotion: "2026-10-04"
+    promotion: n/a-on-this-instance
     soak: >
       NEW 2026-08-21. Seeded CRM fixtures in an isolated tenant, so write-heavy
       agents can be graded on what they DID instead of what they narrated. The
@@ -715,7 +713,7 @@ flags:
   - name: ROBOTHOR_MANIFEST_SCHEMA_MODE
     owner: platform
     mode: observe
-    planned_promotion: "2026-09-25"
+    promotion: n/a-on-this-instance
     soak: |
       Validates every agent manifest against ONE schema
       (robothor/engine/schema/agent_manifest.yaml) at load time. Before this,
@@ -774,7 +772,7 @@ flags:
   - name: ROBOTHOR_CONFIG_STRICT_MODE
     owner: ops
     mode: observe
-    planned_promotion: "2026-11-01"
+    promotion: n/a-on-this-instance
     soak: >
       Decides what an unknown key in the `settings:` block of
       `<workspace>/.robothor/config.yaml` does: `off` ignores it, `observe`
@@ -796,7 +794,7 @@ flags:
   - name: ROBOTHOR_STEP_EFFICIENCY_MODE
     owner: ops
     mode: observe
-    planned_promotion: "2026-10-01"
+    promotion: n/a-on-this-instance
     soak: >
       NEW 2026-09-15. One rung for the controls that all answer "this run has
       a fixed wall-clock budget — is it spending steps on anything": pace-aware
@@ -847,7 +845,7 @@ flags:
   - name: ROBOTHOR_TRUNCATION_LEDGER_MODE
     owner: ops
     mode: observe
-    planned_promotion: "2026-10-15"
+    promotion: n/a-on-this-instance
     soak: >
       NEW 2026-09-16. A ledger of the tool results this run saw only part of.
       `exec` now writes a truncated stream whole to a file under
@@ -880,7 +878,7 @@ flags:
   - name: ROBOTHOR_ACT_OBSERVE_MODE
     owner: ops
     mode: observe
-    planned_promotion: "2026-10-15"
+    promotion: n/a-on-this-instance
     soak: >
       NEW 2026-09-16. A call that changed something at the other end
       invalidates what the run knew about that source, and nothing in the

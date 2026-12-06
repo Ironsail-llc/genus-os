@@ -121,3 +121,40 @@ def test_the_pool_hook_is_wired_end_to_end(monkeypatch):
     pool.retire("sk-only", Retirement.CREDIT_EXHAUSTED)
 
     assert len(seen) == 1
+
+
+def test_deliver_never_posts_telegram_for_info_or_warning(monkeypatch):
+    """_deliver must respect level: info/warning go to digest/logs, never Telegram sirens."""
+    tg_sent: list[str] = []
+    notifs: list[dict] = []
+    monkeypatch.setattr(
+        "robothor.engine.feature_flags._post_telegram", lambda text: tg_sent.append(text) or True
+    )
+    monkeypatch.setattr(
+        "robothor.crm.dal.send_notification", lambda **kw: notifs.append(kw) or "notif-1"
+    )
+
+    pa._deliver("info", "Execution mode: left LOCAL", "Recovered cleanly.")
+    pa._deliver("warning", "Execution mode: LOCAL", "No action is required.")
+
+    assert tg_sent == [], f"info/warning must never send Telegram sirens: {tg_sent}"
+    assert len(notifs) == 2
+    assert all(n["notification_type"] == "alert_digest" for n in notifs)
+
+
+def test_deliver_posts_telegram_only_for_critical(monkeypatch):
+    tg_sent: list[str] = []
+    notifs: list[dict] = []
+    monkeypatch.setattr(
+        "robothor.engine.feature_flags._post_telegram", lambda text: tg_sent.append(text) or True
+    )
+    monkeypatch.setattr(
+        "robothor.crm.dal.send_notification", lambda **kw: notifs.append(kw) or "notif-1"
+    )
+
+    pa._deliver("critical", "Credential pool exhausted: OPENROUTER_API_KEY", "All keys retired.")
+
+    assert len(tg_sent) == 1
+    assert "OPENROUTER_API_KEY" in tg_sent[0]
+    assert len(notifs) == 1
+    assert notifs[0]["notification_type"] == "escalation"

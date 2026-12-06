@@ -107,7 +107,11 @@ from robothor.engine.llm_budgets import (
     uses_ollama_timeout as uses_ollama_timeout,
 )
 from robothor.engine.metrics import LLM_CALL_DURATION, LLM_CALLS_TOTAL, LLM_TOKENS_TOTAL
-from robothor.engine.model_breaker import _current_run_id_var, get_model_breaker
+from robothor.engine.model_breaker import (
+    _current_run_id_var,
+    get_model_breaker,
+    notify_chain_exhausted,
+)
 from robothor.engine.reasoning_replay import (
     is_reasoning_replay_error,
     merge_streamed_reasoning_details,
@@ -2955,6 +2959,7 @@ class LLMClient:
             _sanitize(broken_models or set()),
             _sanitize(repr(last_error)),
         )
+        await asyncio.to_thread(notify_chain_exhausted, list(models), repr(last_error))
         return None
 
     # ─── Streaming call ──────────────────────────────────────────────
@@ -3184,4 +3189,5 @@ class LLMClient:
 
         # repr(): str(TimeoutError()) is "" — see _call_llm's exhaustion log.
         logger.error("All models failed (streaming). Last error: %s", _sanitize(repr(last_error)))
+        await asyncio.to_thread(notify_chain_exhausted, list(models), repr(last_error))
         return None

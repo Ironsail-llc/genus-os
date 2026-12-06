@@ -249,7 +249,8 @@ class TestFailedDeliveryLogsWarning:
 
 class TestRunawayBurnDetector:
     @pytest.mark.asyncio
-    async def test_fires_for_each_hot_run_once(self) -> None:
+    async def test_token_count_alerting_is_disabled(self) -> None:
+        """Runaway token-count alerting is disabled (no token spam on local/cloud runs)."""
         hot = [
             {
                 "id": "run-1",
@@ -265,12 +266,8 @@ class TestRunawayBurnDetector:
             patch("robothor.engine.detectors.check_runaway_burn", return_value=hot),
             patch("robothor.engine.alerts.alert", new=AsyncMock()) as mock_alert,
         ):
-            assert await detectors.runaway_burn_detector() == 1
-            assert await detectors.runaway_burn_detector() == 0  # deduped
-        assert mock_alert.await_count == 1
-        assert (
-            "650,000" in mock_alert.await_args.args[2] or "run-1" in mock_alert.await_args.args[2]
-        )
+            assert await detectors.runaway_burn_detector() == 0
+        mock_alert.assert_not_awaited()
 
 
 class TestZombieRunnerDetector:
@@ -281,12 +278,13 @@ class TestZombieRunnerDetector:
                 "id": "run-xyz",
                 "agent_id": "buddy",
                 "started_at": "2026-04-23T09:00:00",
-                "age_s": 1200,
+                "age_s": 3600,
                 "last_step_at": None,
             }
         ]
         with (
             patch("robothor.engine.detectors.check_zombie_runners", return_value=zombies),
+            patch("robothor.engine.session_registry.active_run_ids", return_value=[]),
             patch("robothor.engine.alerts.alert", new=AsyncMock()) as mock_alert,
         ):
             assert await detectors.zombie_runner_detector() == 1
@@ -294,6 +292,38 @@ class TestZombieRunnerDetector:
         body = mock_alert.await_args.args[2]
         assert "run-xyz" in body
         assert "buddy" in body
+        assert mock_alert.await_args.kwargs.get("kind") == "zombie_runner"
+        assert mock_alert.await_args.kwargs.get("alert_id") == "zombie:run-xyz"
+
+    @pytest.mark.asyncio
+    async def test_active_in_process_run_is_not_flagged_as_zombie(self) -> None:
+        """A live run actively executing a slow local LLM call is NOT a zombie."""
+        zombies = [
+            {
+                "id": "run-live-local",
+                "agent_id": "buddy",
+                "started_at": "2026-04-23T09:00:00",
+                "age_s": 1200,
+                "last_step_at": None,
+            }
+        ]
+        with (
+            patch("robothor.engine.detectors.check_zombie_runners", return_value=zombies),
+            patch(
+                "robothor.engine.session_registry.active_run_ids", return_value=["run-live-local"]
+            ),
+            patch("robothor.engine.alerts.alert", new=AsyncMock()) as mock_alert,
+        ):
+            assert await detectors.zombie_runner_detector() == 0
+        mock_alert.assert_not_awaited()
+
+    def test_zombie_defaults_accommodate_long_local_model_calls(self) -> None:
+        """Default stale/idle thresholds must not trip on a legitimate 10-minute local call."""
+        import inspect
+
+        sig = inspect.signature(detectors.check_zombie_runners)
+        assert sig.parameters["stale_minutes"].default >= 30
+        assert sig.parameters["step_idle_minutes"].default >= 15
 
 
 # ── Shared scaffolding for the two SQL-exclusion test classes below ──────

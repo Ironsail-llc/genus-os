@@ -233,6 +233,10 @@ def build_warmth_preamble(
     def _unread_alerts() -> str | None:
         if config.id != OPERATOR_INBOX_AGENT_ID:
             return None
+        # Never inject UNREAD ALERTS into interactive chat turns — alerts stay
+        # viewable on demand via tools/dashboard/health without derailing chat.
+        if current_warmup_kind() == "interactive":
+            return None
         text, ids = _build_unread_alerts_section(tenant_id)
         _surfaced_alert_ids.extend(ids)
         return text or None
@@ -1305,12 +1309,8 @@ def build_interactive_preamble(
         Warmup preamble string, or empty string if nothing to inject.
     """
     # No alert digest here, deliberately. An interactive turn is a human
-    # talking; the heartbeat (``build_warmth_preamble``) is the alert reader.
-    # When this preamble carried the digest, a one-word greeting turned into a
-    # six-minute alert-triage run that answered with a report the operator
-    # never asked for (2026-09-12). ``_surfaced_alert_ids`` stays so the
-    # ack-on-surface step below is a no-op rather than a divergence.
-    _surfaced_alert_ids: list[str] = []
+    # talking; alerts remain viewable on-demand via tools/dashboard/health
+    # without hijacking interactive chat turns.
 
     # "Own data + shared" row scoping (Task 5 / final-review Fix 1) — a
     # restricted (non-privileged) identity's FIRST message has no prior tool
@@ -1359,8 +1359,6 @@ def build_interactive_preamble(
     preamble = "\n\n".join(sections)
     if len(preamble) > MAX_WARMTH_CHARS:
         preamble = preamble[:MAX_WARMTH_CHARS] + "\n[warmup truncated]"
-
-    _ack_surfaced_alerts(_surfaced_alert_ids, preamble, tenant_id)
 
     return preamble
 

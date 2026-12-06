@@ -5,7 +5,7 @@ import pytest
 
 from robothor.engine.models import AgentRun, RunStatus
 from robothor.engine.runtime import CurrentRuntime, ExecutionContext, RunRequest
-from robothor.engine.runtime.budget import SharedBudget
+from robothor.engine.runtime.budget import MonetaryBudget
 from robothor.engine.runtime.contracts import StateEnvelope
 from robothor.engine.runtime.current import active_context
 
@@ -97,75 +97,56 @@ async def test_delegated_run_preserves_goal_parent_separately_from_run_parent():
         binding.reset(token)
 
 
-def test_concurrent_reservations_cannot_spend_same_remainder():
-    budget = SharedBudget(100)
+def test_concurrent_monetary_budget_records_actual_spend():
+    budget = MonetaryBudget(10.0)
 
-    def reserve(i):
-        try:
-            budget.reserve(str(i), 60)
-            return True
-        except ValueError:
-            return False
+    def charge(_i):
+        budget.record_cost(0.5)
 
     with ThreadPoolExecutor(max_workers=20) as workers:
-        assert sum(workers.map(reserve, range(20))) == 1
-    assert budget.charged == 60
+        list(workers.map(charge, range(20)))
+    assert budget.spent_usd == pytest.approx(10.0)
+    assert budget.exhausted
+    with pytest.raises(ValueError, match="monetary budget exhausted"):
+        budget.check_admitted()
 
 
-def test_usage_is_idempotent_unknown_stays_charged_and_overruns_are_visible():
-    budget = SharedBudget(100)
-    budget.reserve("one", 60)
-    budget.settle("one", None)
-    assert budget.charged == 60
-    budget.settle("one", 30)
-    budget.settle("one", 30)
-    assert budget.charged == 30
-    with pytest.raises(ValueError, match="redispatch"):
-        budget.reserve("one", 30)
-    budget.reserve("two", 50)
-    # A single call reporting more than the heuristic bound it reserved is
-    # RECORDED, not raised: the bound is
-    # context_fit.estimate_for(), an estimate, not a provider contract. The true
-    # usage still lands in _charges, so the overrun is visible via charged();
-    # the cumulative check in reserve() remains the hard stop.
-    budget.settle("two", 90)
-    assert budget.charged == 120
-    with pytest.raises(ValueError, match="shared budget exhausted"):
-        budget.reserve("three", 1)
-
-
-async def test_goal_provider_attempts_share_reservations_and_unknown_usage_is_retained(monkeypatch):
-    monkeypatch.setattr("robothor.goals.store.reserve_provider_usage", lambda *args: None)
-    import asyncio
-
+async def test_goal_provider_enforces_actual_usd_and_never_clips_or_refuses_multimodal(monkeypatch):
+    monkeypatch.setattr("robothor.goals.store.assert_goal_spend_authorized", lambda *args: None)
     from robothor.engine.request_budget import RequestBudgetError, bounded_completion
     from robothor.goals.runtime import Binding, binding
 
-    current = Binding("tenant", "goal", "attempt", 2000)
+    current = Binding("tenant", "goal", "attempt", cost_remaining_usd=1.0)
     token = binding.set(current)
-    started, finish = asyncio.Event(), asyncio.Event()
+    captured = {}
 
     async def provider(**kwargs):
-        started.set()
-        await finish.wait()
-        return {"usage": {"total_tokens": 100}}
+        captured.update(kwargs)
+        return {"usage": {"total_tokens": 500_000, "cost": 1.0}}
 
     try:
-        first = asyncio.create_task(
-            bounded_completion(
-                provider, messages=[{"role": "user", "content": "Hi"}], max_tokens=1400
-            )
+        await bounded_completion(
+            provider,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Hi"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                    ],
+                }
+            ],
+            tools=[{"type": "web_search_preview"}],
+            max_tokens=16384,
         )
-        await started.wait()
-        with pytest.raises(RequestBudgetError):
+        assert captured["max_tokens"] == 16384
+        assert current.monetary_budget.spent_usd == pytest.approx(1.0)
+        with pytest.raises(RequestBudgetError, match="budget"):
             await bounded_completion(
-                provider, messages=[{"role": "user", "content": "Hi"}], max_tokens=1400
+                provider,
+                messages=[{"role": "user", "content": "Next"}],
+                max_tokens=16384,
             )
-        finish.set()
-        await first
-        assert current.provider_budget.charged == 100
-        await bounded_completion(AsyncMock(return_value={}), messages=[], max_tokens=1000)
-        assert current.provider_budget.charged > 1000
     finally:
         binding.reset(token)
 
@@ -220,55 +201,18 @@ async def test_uncapped_async_goal_ledger_preserves_provider_output_bound():
     from robothor.engine.runtime.provider_budget import goal_completion
 
     ledger = SimpleNamespace(
-        value_async=AsyncMock(return_value=None),
-        reserve_async=AsyncMock(),
-        settle_async=AsyncMock(),
+        check_admitted_async=AsyncMock(),
+        record_cost_async=AsyncMock(),
     )
-    provider = AsyncMock(return_value={"usage": {"total_tokens": 100}})
-    await goal_completion(provider, {"messages": [], "max_tokens": 100}, ledger)
-    assert provider.call_args.kwargs["max_tokens"] == 100
-    ledger.value_async.assert_awaited_once_with("limit")
-    assert ledger.reserve_async.call_args.args[1] > 100
-    assert ledger.settle_async.call_args.args[1] == 100
-
-
-async def test_goal_admission_prices_input_in_tokens_not_bytes():
-    """A payload whose UTF-8 size dwarfs its token count must still be admitted.
-
-    The bound subtracted from the goal's token budget used to be the payload's
-    BYTE count, so a goal with room to spare refused a request it could afford
-    and the pursuit stopped with the budget unspent (2026-09-22).
-    """
-    from types import SimpleNamespace
-
-    from robothor.engine.runtime.provider_budget import goal_completion
-
-    # Prose: ~4 bytes per token, so this is ~11k tokens in ~40k bytes.
-    prose = "the quick brown fox jumps over the lazy dog " * 900
-    ledger = SimpleNamespace(
-        value_async=AsyncMock(side_effect=lambda name: 20_000 if name == "limit" else 0),
-        reserve_async=AsyncMock(),
-        settle_async=AsyncMock(),
-    )
-    provider = AsyncMock(return_value={"usage": {"total_tokens": 100}})
-    await goal_completion(
-        provider, {"messages": [{"role": "user", "content": prose}], "max_tokens": 4096}, ledger
-    )
-    provider.assert_awaited_once()
-    assert provider.call_args.kwargs["max_tokens"] == 4096
+    provider = AsyncMock(return_value={"usage": {"total_tokens": 100, "cost": 0.05}})
+    await goal_completion(provider, {"messages": [], "max_tokens": 8192}, ledger)
+    assert provider.call_args.kwargs["max_tokens"] == 8192
+    ledger.check_admitted_async.assert_awaited_once()
+    ledger.record_cost_async.assert_awaited_once_with(0.05)
 
 
 async def test_goal_lease_refusal_is_an_admission_error_not_a_provider_fault():
-    """A ledger that has stopped authorizing spend must not read as a model fault.
-
-    ``DurableAttemptBudget`` raises a bare ``ValueError`` once the goal lease
-    lapses. The model-fallback loop cannot tell that from a provider fault, so it
-    retries the whole chain and opens a breaker per rung, so one lapsed lease
-    can trip a breaker on every model and escalate "check the provider
-    key/account" for a key that was never the problem. The refusal has to arrive
-    as a ``RequestBudgetError`` -- the run's hard stop, which the loop re-raises
-    without blaming a model -- so no rung is advanced and no provider is called.
-    """
+    """A ledger that has stopped authorizing spend must not read as a model fault."""
     from types import SimpleNamespace
 
     from robothor.engine.request_budget import RequestBudgetError
@@ -276,24 +220,18 @@ async def test_goal_lease_refusal_is_an_admission_error_not_a_provider_fault():
 
     refusal = "goal lease no longer authorizes provider spending"
     ledger = SimpleNamespace(
-        value_async=AsyncMock(side_effect=ValueError(refusal)),
-        reserve_async=AsyncMock(),
-        settle_async=AsyncMock(),
+        check_admitted_async=AsyncMock(side_effect=ValueError(refusal)),
+        record_cost_async=AsyncMock(),
     )
     provider = AsyncMock(return_value={"usage": {"total_tokens": 100}})
     with pytest.raises(RequestBudgetError, match="goal lease no longer authorizes"):
         await goal_completion(provider, {"messages": [], "max_tokens": 100}, ledger)
     provider.assert_not_awaited()
-    ledger.reserve_async.assert_not_awaited()
+    ledger.record_cost_async.assert_not_awaited()
 
 
-async def test_goal_lease_lapsing_after_admission_is_also_an_admission_error():
-    """The lease can lapse between the admission read and the durable reserve.
-
-    ``reserve_provider_usage`` writes under the same lease, so it raises the
-    same bare ``ValueError``; it must translate too, or the refusal leaks to the
-    fallback loop from the later call site instead of the earlier one.
-    """
+async def test_goal_lease_lapsing_at_store_check_is_also_an_admission_error():
+    """Store lease verification translates ValueError into RequestBudgetError."""
     from types import SimpleNamespace
 
     from robothor.engine.request_budget import RequestBudgetError
@@ -301,15 +239,14 @@ async def test_goal_lease_lapsing_after_admission_is_also_an_admission_error():
     from robothor.goals.runtime import binding
 
     ledger = SimpleNamespace(
-        value_async=AsyncMock(side_effect=lambda name: 20_000 if name == "limit" else 0),
-        reserve_async=AsyncMock(),
-        settle_async=AsyncMock(),
+        check_admitted_async=AsyncMock(),
+        record_cost_async=AsyncMock(),
     )
     provider = AsyncMock(return_value={"usage": {"total_tokens": 100}})
     token = binding.set(SimpleNamespace(tenant="tenant", goal_id="goal", attempt="attempt"))
     try:
         with patch(
-            "robothor.goals.store.reserve_provider_usage",
+            "robothor.goals.store.assert_goal_spend_authorized",
             side_effect=ValueError("goal lease no longer authorizes provider spending"),
         ):
             with pytest.raises(RequestBudgetError, match="goal lease no longer authorizes"):

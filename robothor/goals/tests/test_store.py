@@ -14,7 +14,7 @@ import psycopg2
 import pytest
 
 from robothor.goals import compat, store
-from robothor.goals.model import DEFAULT_TOKEN_BUDGET, CreateGoal, GoalUpdate
+from robothor.goals.model import CreateGoal, GoalUpdate
 
 
 @pytest.fixture(scope="module")
@@ -73,6 +73,8 @@ def private_database(tmp_path_factory):
                 "128_goal_pursuit_task_release.sql",
                 "138_goal_provider_reservations.sql",
                 "139_goal_task_family_controls.sql",
+                "141_runtime_effects.sql",
+                "142_goal_effect_lookup.sql",
             ):
                 sql = (migrations / name).read_text()
                 cur.execute(sql)
@@ -208,6 +210,12 @@ def test_expired_lease_requires_reconciliation(db):
     _, attempt = store.claim(db)
     with store.transaction() as cur:
         cur.execute(
+            """INSERT INTO agent_runtime_effects
+               (id,tenant_id,principal_id,request_id,run_id,agent_id,goal_id,tool_name,fingerprint,state)
+               VALUES (%s,%s,'operator','req-exp','run-exp','main',%s,'create_note','fp-exp','uncertain')""",
+            (str(uuid4()), db, g["id"]),
+        )
+        cur.execute(
             "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE tenant_id=%s",
             (db,),
         )
@@ -225,8 +233,7 @@ def test_parent_reassesses_and_pause_cascades(db):
         db, child, "evidence", criterion=0, reference="report:1", satisfied=True, note="Verified"
     )
     child = change(db, child, "complete", note="Delivered")
-    assert child["status"] == "review"
-    change(db, child, "approve")
+    assert child["status"] == "complete"
     assert store.get(db, parent["id"])["status"] == "queued"
     child2 = create(db, parent_goal_id=parent["id"], request_key="second-child")
     parent = store.get(db, parent["id"])
@@ -235,19 +242,17 @@ def test_parent_reassesses_and_pause_cascades(db):
     assert store.get(db, child["id"])["status"] == "complete"
 
 
-def test_budget_blocks_and_ready_goals_rotate(db):
-    first = create(db, token_budget=10)
+def test_monetary_budget_blocks_and_ready_goals_rotate(db):
+    first = create(db, cost_budget_usd=1.0)
     second = create(db)
     g, a = store.claim(db)
     assert g["id"] == first["id"]
-    store.finish(db, g["id"], a, tokens=10)
+    store.finish(db, g["id"], a, tokens=100_000, cost=1.0)
     assert store.get(db, first["id"])["status"] == "blocked"
     assert store.claim(db)[0]["id"] == second["id"]
 
 
-def test_cost_attempt_and_deadline_ceilings_block_at_claim(db):
-    from robothor.goals.model import DEFAULT_MAX_ATTEMPTS
-
+def test_cost_attempt_and_deadline_ceilings_block_at_claim_when_set(db):
     cost = create(db, request_key="cost", cost_budget_usd=0.5)
     g, attempt = store.claim(db)
     store.finish(db, g["id"], attempt, cost=0.5)
@@ -261,9 +266,9 @@ def test_cost_attempt_and_deadline_ceilings_block_at_claim(db):
     assert store.claim(db) is None
     stopped = store.get(db, attempts["id"])
     assert stopped["status"] == "blocked" and "attempt" in stopped["blocker"]
-    assert stopped["attempts"] <= DEFAULT_MAX_ATTEMPTS
+    assert stopped["attempts"] == 2
 
-    overdue = create(db, request_key="deadline")
+    overdue = create(db, request_key="deadline", deadline_seconds=3600)
     with store.transaction() as cur:
         overdue["deadline_at"] = "2000-01-01T00:00:00+00:00"
         store.save(cur, db, overdue)
@@ -299,7 +304,7 @@ def test_an_unknown_tenant_cannot_own_a_goal(db):
 
 
 def test_a_failed_notification_cannot_strand_the_lease(db):
-    first = create(db, request_key="notified")
+    first = create(db, request_key="notified", cost_budget_usd=1.0)
     second = create(db, request_key="next")
     g, attempt = store.claim(db)
     assert g["id"] == first["id"]
@@ -308,7 +313,7 @@ def test_a_failed_notification_cannot_strand_the_lease(db):
             "ALTER TABLE crm_agent_notifications ADD CONSTRAINT refuse CHECK (false) NOT VALID"
         )
     try:
-        store.finish(db, first["id"], attempt, tokens=DEFAULT_TOKEN_BUDGET)
+        store.finish(db, first["id"], attempt, cost=1.0)
     finally:
         with store.transaction() as cur:
             cur.execute("ALTER TABLE crm_agent_notifications DROP CONSTRAINT refuse")
@@ -350,7 +355,7 @@ def test_child_creation_and_legacy_adoption_are_idempotent(db):
 
 
 def test_recovered_usage_is_not_billed_twice(db):
-    g = create(db, token_budget=100)
+    g = create(db, cost_budget_usd=5.0)
     g, attempt = store.claim(db)
     store.heartbeat(db, g["id"], attempt, tokens=30, cost=0.01)
     with store.transaction() as cur:
@@ -360,9 +365,12 @@ def test_recovered_usage_is_not_billed_twice(db):
         )
     recovered, next_attempt = store.claim(db)
     assert recovered["tokens_used"] == 30
+    assert recovered["cost_usd"] == pytest.approx(0.01)
     store.finish(db, g["id"], attempt, tokens=30, cost=0.01)
     store.finish(db, g["id"], next_attempt, tokens=20, cost=0.02)
-    assert store.get(db, g["id"])["tokens_used"] == 50
+    final = store.get(db, g["id"])
+    assert final["tokens_used"] == 50
+    assert final["cost_usd"] == pytest.approx(0.03)
 
 
 def test_parent_pause_resume_restores_child_and_task_dispatch(db):
@@ -414,7 +422,7 @@ def test_a_finished_goal_releases_its_tasks_to_the_inbox(db):
     """
     from robothor.goals.runtime import task_runnable
 
-    goal = create(db, kind="long")
+    goal = create(db, kind="long", human_review=True)
     task_id = link_a_task(db, goal)
     assert task_runnable(task_id, db)
 
@@ -468,14 +476,16 @@ def test_an_operator_can_unlink_a_task_from_a_live_goal(db):
     assert task_runnable(task_id, db)
 
 
-def test_parent_budget_accounts_for_execution_children(db):
-    parent = create(db, kind="long", token_budget=100)
+def test_parent_monetary_budget_accounts_for_execution_children(db):
+    parent = create(db, kind="long", cost_budget_usd=1.0)
     child = create(db, parent_goal_id=parent["id"])
     change(db, parent, "wait", note="Child executing")
     g, attempt = store.claim(db)
     assert g["id"] == child["id"]
-    store.finish(db, g["id"], attempt, tokens=50, cost=0.01)
-    assert store.get(db, parent["id"])["tokens_used"] == 50
+    store.finish(db, g["id"], attempt, tokens=50, cost=0.25)
+    updated_parent = store.get(db, parent["id"])
+    assert updated_parent["tokens_used"] == 50
+    assert updated_parent["cost_usd"] == pytest.approx(0.25)
 
 
 def test_rls_policies_enforce_tenant_scope(db):
@@ -551,3 +561,188 @@ def test_budget_blocker_stays_plain_when_the_goal_itself_bound(db):
     blocked = store.get(db, goal["id"])
     assert blocked["status"] == "blocked"
     assert blocked["blocker"] == "execution budget exhausted"
+
+
+def test_zero_write_interruption_and_expired_lease_do_not_require_recovery(db):
+    """Clean restarts or expired leases with zero unresolved mutating effects do not wedge."""
+    g = create(db)
+    _, attempt = store.claim(db)
+    store.finish(db, g["id"], attempt, interrupted=True)
+    after_finish = store.get(db, g["id"])
+    assert after_finish["recovery_required"] is False
+    assert after_finish["failures"] == 0
+    assert after_finish.get("no_progress_runs", 0) == 0
+
+    _, attempt2 = store.claim(db)
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE tenant_id=%s",
+            (db,),
+        )
+    recovered, attempt3 = store.claim(db)
+    assert recovered["recovery_required"] is False
+    assert attempt2 != attempt3
+    assert store.get(db, g["id"])["runs"][1]["status"] == "interrupted"
+
+
+@pytest.mark.parametrize("effect_state", ["prepared", "dispatching", "uncertain"])
+def test_unresolved_mutating_effect_sets_recovery_required_on_interrupt_and_reconcile(
+    db, effect_state
+):
+    g = create(db)
+    _, attempt = store.claim(db)
+    with store.transaction() as cur:
+        cur.execute(
+            """INSERT INTO agent_runtime_effects
+               (id,tenant_id,principal_id,request_id,run_id,agent_id,goal_id,tool_name,fingerprint,state)
+               VALUES (%s,%s,'operator','req-1','run-1','main',%s,'create_note','fp-1',%s)""",
+            (str(uuid4()), db, g["id"], effect_state),
+        )
+    store.finish(db, g["id"], attempt, interrupted=True)
+    assert store.get(db, g["id"])["recovery_required"] is True
+
+    # Reset flag and verify reconcile() also sets it when lease expires with unresolved effect.
+    with store.transaction() as cur:
+        row = store.locked(cur, db, g["id"])
+        row["recovery_required"] = False
+        store.save(cur, db, row)
+    _, _ = store.claim(db)
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE tenant_id=%s",
+            (db,),
+        )
+    recovered, _ = store.claim(db)
+    assert recovered["recovery_required"] is True
+
+
+@pytest.mark.parametrize("terminal_status", ["DONE", "CANCELED"])
+def test_wait_on_already_finished_task_stays_queued_instead_of_sleeping(db, terminal_status):
+    task_id = str(uuid4())
+    with store.transaction() as cur:
+        cur.execute(
+            "INSERT INTO crm_tasks(id,tenant_id,title,status) VALUES (%s,%s,'Report',%s)",
+            (task_id, db, terminal_status),
+        )
+    g = create(db, kind="long")
+    updated = change(db, g, "wait", note="Waiting for task", task_id=task_id)
+    assert updated["status"] == "queued"
+    assert updated["wait"] is None
+    assert terminal_status in updated["next_action"]
+    claimed = store.claim(db)
+    assert claimed is not None and claimed[0]["id"] == g["id"]
+
+
+def test_claim_ceiling_block_wakes_waiting_parent(db):
+    parent = create(db, kind="long")
+    child = create(db, parent_goal_id=parent["id"], deadline_seconds=3600)
+    change(db, parent, "wait", note="Waiting on child")
+    with store.transaction() as cur:
+        child_row = store.locked(cur, db, child["id"])
+        child_row["deadline_at"] = "2000-01-01T00:00:00+00:00"
+        store.save(cur, db, child_row)
+    claimed = store.claim(db)
+    assert store.get(db, child["id"])["status"] == "blocked"
+    # Parent was woken from waiting and claimed immediately.
+    assert claimed is not None and claimed[0]["id"] == parent["id"]
+    parent_after = store.get(db, parent["id"])
+    assert any(h["action"] == "child_changed" for h in parent_after["history"])
+
+
+def test_control_reads_without_for_update_row_lock(db, monkeypatch):
+    g = create(db)
+    queries: list[str] = []
+    real_tx = store.transaction
+
+    @contextmanager
+    def spy_transaction():
+        with real_tx() as cur:
+            real_execute = cur.execute
+
+            def record(sql, params=None):
+                queries.append(str(sql))
+                return real_execute(sql, params)
+
+            cur.execute = record
+            yield cur
+
+    monkeypatch.setattr(store, "transaction", spy_transaction)
+    loaded = store.control(db, g["id"])
+    assert loaded["id"] == g["id"]
+    assert queries and all("FOR UPDATE" not in q.upper() for q in queries), queries
+
+
+def test_five_consecutive_expired_leases_block_poison_goal_and_wake_parent(db):
+    parent = create(db, kind="long")
+    child = create(db, parent_goal_id=parent["id"])
+    change(db, parent, "wait", note="Waiting for child")
+
+    # Four consecutive expired leases reclaim and re-queue the child.
+    for crash_num in range(1, 5):
+        claimed = store.claim(db)
+        assert claimed is not None and claimed[0]["id"] == child["id"]
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE tenant_id=%s AND id=%s",
+                (db, child["id"]),
+            )
+        if crash_num < 4:
+            # Next claim reconciles the expired lease and re-claims the child.
+            continue
+
+    # 4th recovery re-claims child with counter == 4; expire that 5th attempt too.
+    claimed5 = store.claim(db)
+    assert claimed5 is not None and claimed5[0]["id"] == child["id"]
+    assert claimed5[0]["consecutive_crash_recoveries"] == 4
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE tenant_id=%s AND id=%s",
+            (db, child["id"]),
+        )
+
+    # 5th expired lease trips the crash circuit breaker: child blocks and parent wakes.
+    woken = store.claim(db)
+    blocked_child = store.get(db, child["id"])
+    assert blocked_child["status"] == "blocked"
+    assert blocked_child["consecutive_crash_recoveries"] == 5
+    assert "5 consecutive unexpected worker crashes" in blocked_child["blocker"]
+    assert woken is not None and woken[0]["id"] == parent["id"]
+    parent_after = store.get(db, parent["id"])
+    assert any(h["action"] == "child_changed" for h in parent_after["history"])
+
+    # Operator resume clears the crash counter and makes the child runnable again.
+    resumed = change(db, blocked_child, "resume")
+    assert resumed["status"] == "queued"
+    assert resumed["consecutive_crash_recoveries"] == 0
+
+
+def test_graceful_interruption_and_normal_finish_do_not_trip_crash_breaker(db):
+    g = create(db)
+
+    # Three expired leases build a streak of 3...
+    for _ in range(3):
+        claimed = store.claim(db)
+        assert claimed is not None and claimed[0]["id"] == g["id"]
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE tenant_id=%s AND id=%s",
+                (db, g["id"]),
+            )
+
+    # ...then a normal (non-interrupted) finish resets consecutive_crash_recoveries to 0.
+    claimed, attempt = store.claim(db)
+    assert claimed["consecutive_crash_recoveries"] == 3
+    store.finish(db, g["id"], attempt, checkpoint="Made progress", interrupted=False)
+    after_normal = store.get(db, g["id"])
+    assert after_normal["status"] == "queued"
+    assert after_normal["consecutive_crash_recoveries"] == 0
+
+    # Graceful daemon interruptions (interrupted=True in finish) never increment crash counter.
+    for _ in range(6):
+        claimed, attempt = store.claim(db)
+        assert claimed is not None and claimed["id"] == g["id"]
+        store.finish(db, g["id"], attempt, interrupted=True)
+
+    after_graceful = store.get(db, g["id"])
+    assert after_graceful["status"] == "queued"
+    assert after_graceful["consecutive_crash_recoveries"] == 0

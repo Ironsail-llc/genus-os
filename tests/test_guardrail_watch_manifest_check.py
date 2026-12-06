@@ -103,8 +103,8 @@ def _stub_sibling_checks(monkeypatch, gw):
     monkeypatch.setattr(gw, "send_telegram", lambda text: False)
 
 
-def test_main_exits_nonzero_when_manifests_fail(tmp_path: Path, monkeypatch):
-    """The finding must reach the pager, and OnFailure only fires on rc != 0."""
+def test_main_exits_zero_and_logs_when_manifests_fail(tmp_path: Path, monkeypatch, capsys):
+    """Advisory manifest findings are logged to the report without exiting 1."""
     (tmp_path / "probe-broken.yaml").write_text(BROKEN)
     _stub_sibling_checks(monkeypatch, gw)
     monkeypatch.setattr(gw, "check_soak_deadlines", lambda: None)
@@ -118,4 +118,5 @@ def test_main_exits_nonzero_when_manifests_fail(tmp_path: Path, monkeypatch):
         "check_instance_manifests",
         lambda **kw: real_check(manifest_dir=tmp_path, workspace=REPO_ROOT),
     )
-    assert gw.main() == 1
+    assert gw.main() == 0
+    assert "probe-broken.yaml" in capsys.readouterr().out

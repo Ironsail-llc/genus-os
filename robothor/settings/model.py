@@ -301,6 +301,27 @@ class PathsSettings(SettingsGroup):
         "Directory the SLO watcher keeps its per-check state in, so a breach "
         "is reported once rather than every poll.",
     )
+    slo_unevaluated_threshold: int = declare(
+        2,
+        "ROBOTHOR_SLO_UNEVALUATED_THRESHOLD",
+        "Consecutive UNEVALUATED SLO probe sweeps required before the probe exits "
+        "non-zero and alerts on a blind spot.",
+        restart_required=False,
+    )
+    alert_min_consecutive: int = declare(
+        0,
+        "ROBOTHOR_ALERT_MIN_CONSECUTIVE",
+        "Optional override for consecutive unit failures required before "
+        "send_failure_alert.sh pages (0 uses the per-unit default).",
+        restart_required=False,
+    )
+    alert_consecutive_window_seconds: int = declare(
+        3600,
+        "ROBOTHOR_ALERT_CONSECUTIVE_WINDOW_SECONDS",
+        "Window in seconds during which consecutive unit failures accumulate "
+        "before resetting the streak counter in send_failure_alert.sh.",
+        restart_required=False,
+    )
     liveness_state_dir: str = declare(
         "/run/robothor/fleet-guard",
         "ROBOTHOR_LIVENESS_STATE_DIR",
@@ -854,13 +875,12 @@ class ProviderSettings(SettingsGroup):
         since="unreleased",
     )
     runaway_hard_cap_tokens: int = declare(
-        5_000_000,
+        0,
         "ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS",
-        "Per-run token count (input plus output) at which the runaway guard "
-        "stops the run: a budget_stop step (mode enforce), budget_exhausted, a "
-        "critical page, and a plain answer telling the person to narrow or "
-        "split the request. The engine takes the number from the environment "
-        "variable.",
+        "Optional per-run token ceiling (input plus output; 0 disables, disabled "
+        "by default). When set to a positive integer, stops a run that reaches it "
+        "with a budget_stop step (mode enforce), budget_exhausted, and a critical "
+        "alert. The engine takes the number from the environment variable.",
     )
     model_breaker_threshold: int = declare(
         3,

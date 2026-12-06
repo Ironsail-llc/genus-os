@@ -35,6 +35,10 @@ def test_create_read_pause_resume_and_version_conflict(client):
     )
     assert response.status_code == 200
     g = response.json()["goal"]
+    assert g["cost_budget_usd"] is None
+    assert g["token_budget"] is None
+    assert g["max_attempts"] is None
+    assert g["deadline_at"] is None
     assert client.get("/api/goals").json()["goals"][0]["id"] == g["id"]
     path = f"/api/goals/{g['id']}"
     paused = client.patch(path, json={"action": "pause", "version": g["version"]})
@@ -46,6 +50,30 @@ def test_create_read_pause_resume_and_version_conflict(client):
     assert resumed.json()["goal"]["status"] == "queued"
     assert client.patch("/api/goals/settings", json={"enabled": False}).status_code == 200
     assert client.get("/api/goals").json()["enabled"] is False
+
+
+def test_api_accepts_legacy_token_budget_and_allows_clearing_cost_budget(client):
+    response = client.post(
+        "/api/goals",
+        json={
+            "objective": "Ship feature",
+            "success_criteria": ["Merged"],
+            "token_budget": 100000,
+            "cost_budget_usd": 25.0,
+        },
+    )
+    assert response.status_code == 200
+    g = response.json()["goal"]
+    assert g["token_budget"] is None
+    assert g["cost_budget_usd"] == 25.0
+    path = f"/api/goals/{g['id']}"
+    paused = client.patch(path, json={"action": "pause", "version": g["version"]}).json()["goal"]
+    cleared = client.patch(
+        path,
+        json={"action": "resume", "version": paused["version"], "cost_budget_usd": None},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["goal"]["cost_budget_usd"] is None
 
 
 def test_member_and_invalid_contract_refused(client):

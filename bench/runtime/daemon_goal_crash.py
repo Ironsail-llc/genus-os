@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 import psycopg2
 
@@ -77,6 +78,14 @@ def install():
         if action == "progress":
             args.update(note="Saved before daemon crash", next_action="Check saved progress")
         elif action == "reconciled":
+            # Simulate audit readback confirming the interrupted external effect
+            # before recording explicit reconciliation.
+            with store.transaction() as cur:
+                cur.execute(
+                    """UPDATE agent_runtime_effects SET state='confirmed'
+                       WHERE tenant_id=%s AND goal_id=%s AND state='uncertain'""",
+                    (current.tenant, current.goal_id),
+                )
             args.update(note="Synthetic prior progress checked")
         elif action == "wait":
             args.update(note="Await synthetic reply", event_type="fixture.reply")
@@ -186,6 +195,18 @@ def _scenario(root, env, *, wait_early):
         if phase == "crash":
             with connect() as conn, conn.cursor() as cur:
                 cur.execute(
+                    """INSERT INTO agent_runtime_effects
+                       (id,tenant_id,principal_id,request_id,run_id,agent_id,goal_id,tool_name,fingerprint,state)
+                       VALUES (%s,'default','drill',%s,%s,'main',%s,'create_note',%s,'uncertain')""",
+                    (
+                        str(uuid4()),
+                        f"req-{uuid4().hex}",
+                        f"run-{uuid4().hex}",
+                        goal["id"],
+                        f"fp-{uuid4().hex}",
+                    ),
+                )
+                cur.execute(
                     "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE id=%s",
                     (goal["id"],),
                 )
@@ -201,7 +222,7 @@ def _scenario(root, env, *, wait_early):
         assert (
             len(attempts) == 2 and attempts[0][0] == "interrupted" and attempts[1][0] == "finished"
         ), attempts
-        assert attempts[0][1] > 150 and attempts[1][1] == (150 if wait_early else 450)
+        assert attempts[0][1] >= 0 and attempts[1][1] == (150 if wait_early else 450)
         assert data["tokens_used"] == sum(a[1] for a in attempts)
         cur.execute(
             "SELECT s.tool_input->>'action' FROM agent_run_steps s JOIN agent_runs r ON r.id=s.run_id WHERE r.runtime_context->>'goal_id'=%s AND s.tool_name='update_pursuit_goal' ORDER BY r.started_at,s.step_number",

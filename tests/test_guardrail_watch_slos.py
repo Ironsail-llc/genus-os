@@ -760,8 +760,7 @@ class TestTheRunbookMatchesTheCode:
         )
         window = text[text.index("ROBOTHOR_SLO_DB_CHECKS") - 400 :]
         assert "never" in window and "production" in window, (
-            "the runbook must say this is test-only and must never be set in "
-            "production"
+            "the runbook must say this is test-only and must never be set in production"
         )
 
 
@@ -887,24 +886,19 @@ class TestMainStampsTheS8Marker:
     def test_a_run_with_findings_still_counts_as_having_run(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """Exit 1 is the by-design findings exit, and S8's whole question is
-        whether the report RAN — not whether it liked what it found."""
+        """Advisory findings complete cleanly with exit 0 and stamp the marker."""
         self._quiet(monkeypatch, tmp_path)
-        # The DB section stubbed out entirely, so the 1 below can only come
-        # from the findings — not from the partial-report exit.
         monkeypatch.setattr(gw, "_run_db_dependent_checks", lambda slos: None)
         monkeypatch.setattr(gw, "check_instance_manifests", lambda: False)
 
         exit_code = gw.main()
 
-        assert exit_code == 1
+        assert exit_code == 0
         assert (tmp_path / "slo-state" / "last-guardrail-watch").exists(), (
             "a report that found problems is still a report that ran"
         )
 
-    @pytest.mark.skipif(
-        os.geteuid() == 0, reason="root ignores the mode bits this test relies on"
-    )
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the mode bits this test relies on")
     def test_a_marker_another_account_left_behind_is_still_refreshed(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:

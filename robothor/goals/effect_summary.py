@@ -11,6 +11,19 @@ def installed(cur: Any) -> bool:
     return bool(row and row["present"])
 
 
+def has_unresolved_effects(cur: Any, tenant: str, goal_id: str) -> bool:
+    """True when the goal has at least one unresolved mutating effect row."""
+    if not installed(cur):
+        return False
+    cur.execute(
+        """SELECT 1 FROM agent_runtime_effects
+           WHERE tenant_id=%s AND goal_id=%s AND state IN ('prepared','dispatching','uncertain')
+           LIMIT 1""",
+        (tenant, goal_id),
+    )
+    return cur.fetchone() is not None
+
+
 def summaries(
     cur: Any, tenant: str, goal_ids: list[str], *, exclude_id: Any = None
 ) -> dict[str, dict[str, int]]:
