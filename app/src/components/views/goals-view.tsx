@@ -15,6 +15,7 @@ interface Goal {
   cost_budget_usd: number | null; attempts: number; max_attempts: number | null; deadline_at: string | null;
   evidence: Evidence[]; wait: { reason: string; event_type?: string; task_id?: string } | null;
   assessment: { status: string; note: string; at: string } | null;
+  recovery_required?: boolean;
   children?: Goal[];
   tasks?: { id: string; title: string; status: string }[];
   runs?: { id: string; run_id: string | null; status: string; tokens: number; cost_usd?: number }[];
@@ -127,7 +128,9 @@ export function GoalsView({ visible }: { visible: boolean }) {
     if (!selected) return;
     await perform(async () => {
       const data = await api(`/${selected.id}`, { method: "PATCH", body: JSON.stringify({
-        action, version: selected.version, ...(action === "steer" ? { note: steer } : {}),
+        action, version: selected.version,
+        ...(action === "steer" ? { note: steer } : {}),
+        ...(action === "reconciled" ? { note: "Reconciled by operator" } : {}),
         ...(action === "resume" && clearResumeCost
           ? { cost_budget_usd: null }
           : action === "resume" && resumeCost
@@ -190,6 +193,7 @@ export function GoalsView({ visible }: { visible: boolean }) {
           {loaded && goals.length === 0 && <p>No goals yet.</p>}
           {goals.map(goal => <button key={goal.id} onClick={() => void select(goal.id)} className="block w-full border rounded p-3 text-left" disabled={busy}>
             <span className="font-medium">{goal.objective}</span>
+            {goal.recovery_required && <span className="ml-2 inline-block rounded border border-amber-500/60 bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">Recovery needed</span>}
             <span className="block text-sm text-muted-foreground">{goal.kind === "short" ? "Short-term" : "Long-term"} · {goal.mode} · {goal.status}</span>
             {goal.blocker && <span className="block">{goal.blocker}</span>}
             {goal.status === "waiting" && <span className="block text-sm">{goal.wait?.reason} · Next review {new Date(goal.ready_at).toLocaleString()}</span>}
@@ -197,7 +201,10 @@ export function GoalsView({ visible }: { visible: boolean }) {
           </button>)}
         </div>
         {selected && <section className="border rounded p-4 space-y-3" aria-label="Goal details">
-          <h2 className="font-semibold">{selected.objective}</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="font-semibold">{selected.objective}</h2>
+            {selected.recovery_required && <span className="inline-block rounded border border-amber-500/60 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">Recovery needed</span>}
+          </div>
           <p>{selected.status} · Budget: {selected.cost_budget_usd != null ? `$${selected.cost_budget_usd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "Unlimited"} · ${selected.cost_usd.toFixed(4)} spent · {selected.tokens_used.toLocaleString()} tokens · run {selected.attempts}{selected.max_attempts ? ` / ${selected.max_attempts}` : ""}{selected.deadline_at ? ` · deadline ${new Date(selected.deadline_at).toLocaleDateString()}` : ""}</p>
           {selected.parent_goal_id && <button className="underline" onClick={() => void select(selected.parent_goal_id!)}>Open parent goal</button>}
           <p>{selected.checkpoint}</p><p>{selected.next_action}</p>
@@ -216,6 +223,7 @@ export function GoalsView({ visible }: { visible: boolean }) {
           <div className="flex flex-wrap gap-2">
             <button disabled={busy} className="border rounded px-2 py-1" onClick={() => void select(selected.id)}>Refresh details</button>
             {!["complete", "canceled"].includes(selected.status) && <>
+              {selected.recovery_required && <button disabled={busy} className="border rounded px-2 py-1" onClick={() => void change("reconciled")}>Reconcile &amp; resume</button>}
               <button disabled={busy} className="border rounded px-2 py-1" onClick={() => void change("pause")}>Pause</button>
               {["paused", "blocked", "waiting"].includes(selected.status) && <button disabled={busy} className="border rounded px-2 py-1" onClick={() => void change("resume")}>{selected.status === "blocked" ? "Resume / Unblock" : "Resume"}</button>}
               {selected.status === "review" && <button disabled={busy} className="border rounded px-2 py-1" onClick={() => void change("approve")}>Approve completion</button>}
