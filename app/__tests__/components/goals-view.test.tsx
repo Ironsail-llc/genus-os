@@ -151,6 +151,58 @@ describe("GoalsView", () => {
       body: JSON.stringify({ action: "resume", version: 9, cost_budget_usd: null }),
     })));
   });
+
+  it("shows a Recovery needed badge and 1-click Reconcile & resume button when recovery_required is true", async () => {
+    const recoveringGoal = {
+      ...goal,
+      id: "g-recover",
+      status: "queued" as const,
+      version: 6,
+      recovery_required: true,
+    };
+    const reconciledGoal = { ...recoveringGoal, version: 7, recovery_required: false };
+    let current = recoveringGoal;
+    const fetch = vi.fn((path: string, options?: RequestInit) => {
+      if (options?.method === "PATCH") {
+        current = reconciledGoal;
+        return response({ goal: reconciledGoal });
+      }
+      return path.endsWith("/g-recover")
+        ? response({ goal: current })
+        : response({ goals: [current], enabled: true });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<GoalsView visible />);
+
+    const card = await screen.findByRole("button", { name: /Deliver report/ });
+    expect(card).toHaveTextContent("Recovery needed");
+
+    fireEvent.click(card);
+    const details = await screen.findByRole("region", { name: "Goal details" });
+    expect(details).toHaveTextContent("Recovery needed");
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconcile & resume" }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/bridge/api/goals/g-recover", expect.objectContaining({
+      method: "PATCH",
+      body: JSON.stringify({ action: "reconciled", version: 6, note: "Reconciled by operator" }),
+    })));
+  });
+
+  it("hides Recovery needed badge and Reconcile & resume button when recovery_required is false", async () => {
+    const healthyGoal = { ...goal, id: "g-healthy", recovery_required: false };
+    const fetch = vi.fn((path: string) =>
+      path.endsWith("/g-healthy")
+        ? response({ goal: healthyGoal })
+        : response({ goals: [healthyGoal], enabled: true })
+    );
+    vi.stubGlobal("fetch", fetch);
+    render(<GoalsView visible />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Deliver report/ }));
+    await screen.findByRole("region", { name: "Goal details" });
+    expect(screen.queryByText("Recovery needed")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reconcile & resume" })).not.toBeInTheDocument();
+  });
 });
 
 
