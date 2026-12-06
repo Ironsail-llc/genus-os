@@ -33,6 +33,10 @@ MIN_RUN_INTERVAL_SECONDS = 30
 # a day to read a flag that cannot have changed more than a handful of times.
 DISABLED_POLL_SECONDS = 60
 
+# How often an in-flight coordination run checks for operator steering and
+# renews its 90-second lease.
+HEARTBEAT_INTERVAL_SECONDS = 5
+
 PURSUIT_INSTRUCTIONS = """You are pursuing an explicitly authorized operator goal.
 Use get_pursuit_goal and update_pursuit_goal for this goal. Read the current version
 before updates. Keep working until the criteria are verified; a final response does
@@ -84,38 +88,34 @@ class GoalController:
         return time.monotonic() - self._last_run < MIN_RUN_INTERVAL_SECONDS
 
     async def tick(self) -> None:
-        if self.runtime is None or self._lock.locked() or self._paced():
+        if self.runtime is None or self._lock.locked():
             return
         async with self._lock:
             self._enabled = await asyncio.to_thread(store.enabled, self.config.tenant_id)
             if not self._enabled:
                 return
-            # Drain ready goals, yielding and collecting events between turns,
-            # until the pacing gap is due. One tick is at most one run.
-            while True:
-                if time.monotonic() - self._last_capture >= 60:
-                    from robothor.goals.events import capture
+            if time.monotonic() - self._last_capture >= 60:
+                from robothor.goals.events import capture
 
-                    try:
-                        await asyncio.to_thread(capture, self.config.tenant_id)
-                        await asyncio.to_thread(store.prune, self.config.tenant_id)
-                    except Exception:
-                        logger.warning(
-                            "Goal event capture unavailable; timed reviews remain active",
-                            exc_info=True,
-                        )
-                    self._last_capture = time.monotonic()
-                claimed = await asyncio.to_thread(store.claim, self.config.tenant_id)
-                if not claimed:
-                    return
-                goal, attempt = claimed
                 try:
-                    await self.execute(goal, attempt)
-                finally:
-                    self._last_run = time.monotonic()
-                if self._paced():
-                    return
-                await asyncio.sleep(0)
+                    await asyncio.to_thread(capture, self.config.tenant_id)
+                    await asyncio.to_thread(store.prune, self.config.tenant_id)
+                except Exception:
+                    logger.warning(
+                        "Goal event capture unavailable; timed reviews remain active",
+                        exc_info=True,
+                    )
+                self._last_capture = time.monotonic()
+            if self._paced():
+                return
+            claimed = await asyncio.to_thread(store.claim, self.config.tenant_id)
+            if not claimed:
+                return
+            goal, attempt = claimed
+            try:
+                await self.execute(goal, attempt)
+            finally:
+                self._last_run = time.monotonic()
 
     @staticmethod
     def remaining_cost_usd(goal: dict[str, Any]) -> float | None:
@@ -163,6 +163,7 @@ class GoalController:
         run = None
         error = ""
         work = None
+        cancelled = False
         try:
             if config is None:
                 raise ValueError("main agent configuration unavailable")
@@ -194,7 +195,7 @@ class GoalController:
             )
             seen_steer = goal.get("steer_version", 0)
             while not work.done():
-                done, _ = await asyncio.wait({work}, timeout=1)
+                done, _ = await asyncio.wait({work}, timeout=HEARTBEAT_INTERVAL_SECONDS)
                 if done:
                     break
                 control = await asyncio.to_thread(store.control, tenant, goal["id"])
@@ -218,6 +219,7 @@ class GoalController:
                         current.monetary_budget.spent_usd if current.monetary_budget else 0.0,
                     ),
                 ):
+                    cancelled = True
                     work.cancel()
                     break
             with suppress(asyncio.CancelledError):
@@ -226,11 +228,11 @@ class GoalController:
             if run is not None and str(run.status) in {"failed", "timeout", "skipped"}:
                 error = run.error_message or str(run.status)
         except asyncio.CancelledError:
+            cancelled = True
             if work:
                 work.cancel()
                 with suppress(asyncio.CancelledError):
                     await work
-            error = "execution interrupted; reconcile external actions before retrying"
             raise
         except Exception as exc:
             error = str(exc)
@@ -266,7 +268,7 @@ class GoalController:
                 budget_bound_by=bound_by if hit_goal_ceiling else goal["id"],
                 checkpoint=live_run.output_text or "" if live_run else "",
                 interrupted=run is None,
-                error=error,
+                error="" if cancelled else error,
             )
 
 

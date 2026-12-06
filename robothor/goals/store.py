@@ -108,6 +108,31 @@ def locked(cur: Any, tenant: str, goal_id: str) -> dict[str, Any]:
     return dict(row["data"])
 
 
+def _wake_parent(cur: Any, tenant: str, child: dict[str, Any], next_action: str) -> None:
+    """Wake an active parent goal when a child changes state or blocks."""
+    parent_id = child.get("parent_goal_id")
+    if not parent_id:
+        return
+    parent = locked(cur, tenant, parent_id)
+    if parent["status"] in INACTIVE:
+        return
+    parent.update(
+        status="queued",
+        ready_at=now_iso(),
+        version=parent["version"] + 1,
+        next_action=next_action,
+    )
+    save(cur, tenant, parent)
+    journal(
+        cur,
+        tenant,
+        parent,
+        "child_changed",
+        "engine",
+        {"child": child["id"], "status": child["status"]},
+    )
+
+
 def enabled(tenant: str) -> bool:
     with transaction() as cur:
         # Without migration 126 there is no settings table to read, and the
@@ -286,12 +311,14 @@ def update(
                 "DELETE FROM pursuit_goal_tasks WHERE tenant_id=%s AND goal_id=%s AND task_id=%s",
                 (tenant, goal_id, change.task_id),
             )
+        already_finished_task_status: str | None = None
         if change.action == "link_task" or (change.action == "wait" and change.task_id):
             cur.execute(
-                "SELECT id FROM crm_tasks WHERE tenant_id=%s AND id=%s AND deleted_at IS NULL",
+                "SELECT id,status FROM crm_tasks WHERE tenant_id=%s AND id=%s AND deleted_at IS NULL",
                 (tenant, change.task_id),
             )
-            if not cur.fetchone():
+            task_row = cur.fetchone()
+            if not task_row:
                 raise ValueError("task not found in this tenant")
             cur.execute(
                 """INSERT INTO pursuit_goal_tasks(tenant_id,goal_id,task_id) VALUES (%s,%s,%s)
@@ -299,8 +326,34 @@ def update(
                 (tenant, goal_id, change.task_id),
             )
             note_task_linked(tenant)
+            task_status = (task_row.get("status") or "").upper()
+            if change.action == "wait" and task_status in {"DONE", "CANCELED"}:
+                already_finished_task_status = task_status
+                g.update(
+                    kind=before["kind"],
+                    status="queued",
+                    ready_at=now_iso(),
+                    wait=None,
+                    next_action=(
+                        f"Task {change.task_id} is already {task_status}; "
+                        "inspect its result and continue."
+                    ),
+                )
         save(cur, tenant, g)
         journal(cur, tenant, g, change.action, actor, change.model_dump(mode="json"))
+        if already_finished_task_status is not None:
+            journal(
+                cur,
+                tenant,
+                g,
+                "wake",
+                "engine",
+                {
+                    "task_id": change.task_id,
+                    "status": already_finished_task_status,
+                    "reason": "task already finished",
+                },
+            )
         if before["status"] != g["status"] and g["status"] in {"complete", "review", "blocked"}:
             notify(cur, tenant, g, g["status"], change.note)
         if change.action == "assess" and (before.get("assessment") or {}).get("status") != (
@@ -317,19 +370,12 @@ def update(
             "canceled",
             "review",
         }:
-            parent = locked(cur, tenant, g["parent_goal_id"])
-            if parent["status"] not in INACTIVE:
-                parent.update(status="queued", ready_at=now_iso(), version=parent["version"] + 1)
-                parent["next_action"] = f"Reassess child {g['id']}: {g['status']}. {change.note}"
-                save(cur, tenant, parent)
-                journal(
-                    cur,
-                    tenant,
-                    parent,
-                    "child_changed",
-                    "engine",
-                    {"child": g["id"], "status": g["status"]},
-                )
+            _wake_parent(
+                cur,
+                tenant,
+                g,
+                f"Reassess child {g['id']}: {g['status']}. {change.note}",
+            )
         if change.action == "resume":
             cur.execute(
                 "SELECT data FROM pursuit_goals WHERE tenant_id=%s AND data->>'paused_by_parent'=%s FOR UPDATE",
@@ -377,7 +423,10 @@ def ingest_event(tenant: str, event_id: str, event_type: str, payload: dict[str,
 
 
 def reconcile(cur: Any, tenant: str) -> None:
-    # A dead run is not retried blindly: the next turn must inspect the attempt and tool ledger.
+    from robothor.goals.effect_summary import has_unresolved_effects
+
+    # Expired leases return to the queue; only goals with unresolved mutating
+    # effects require explicit operator/agent reconciliation before retrying.
     cur.execute(
         "SELECT data,lease_id FROM pursuit_goals WHERE tenant_id=%s AND lease_until<now() FOR UPDATE",
         (tenant,),
@@ -398,7 +447,9 @@ def reconcile(cur: Any, tenant: str) -> None:
                 parent["cost_usd"] += usage["cost_usd"]
                 parent["version"] += 1
                 save(cur, tenant, parent)
-        g.update(recovery_required=True, version=g["version"] + 1)
+        if has_unresolved_effects(cur, tenant, g["id"]):
+            g["recovery_required"] = True
+        g["version"] += 1
         if g["status"] not in INACTIVE:
             g.update(status="queued", ready_at=now_iso())
         save(cur, tenant, g)
@@ -524,6 +575,12 @@ def claim(tenant: str) -> tuple[dict[str, Any], str] | None:
             save(cur, tenant, g)
             journal(cur, tenant, g, "ceiling_reached", "engine", {"ceiling": reached})
             notify(cur, tenant, g, "blocked", reached)
+            _wake_parent(
+                cur,
+                tenant,
+                g,
+                f"Reassess blocked child {g['id']}: {reached}",
+            )
         else:
             return None
         attempt = str(uuid4())
@@ -598,7 +655,10 @@ def finish(
             parent["version"] += 1
             save(cur, tenant, parent)
         if interrupted:
-            g["recovery_required"] = True
+            from robothor.goals.effect_summary import has_unresolved_effects
+
+            if has_unresolved_effects(cur, tenant, goal_id):
+                g["recovery_required"] = True
         if checkpoint:
             g["last_output"] = checkpoint[-20000:]
         if g["status"] == "running":
@@ -608,7 +668,7 @@ def finish(
                 g["ready_at"] = future(min(300, 15 * 2 ** min(g["failures"], 4)))
                 if g["failures"] >= 3:
                     g.update(status="blocked", blocker=error)
-            else:
+            elif not interrupted:
                 g["failures"] = 0
                 g["no_progress_runs"] = (
                     g.get("no_progress_runs", 0) + 1
@@ -627,25 +687,22 @@ def finish(
         g.update(version=g["version"] + 1, updated_at=now_iso())
         if previous_status != "blocked" and g["status"] == "blocked":
             notify(cur, tenant, g, "blocked", g["blocker"])
-            if g["parent_goal_id"]:
-                parent = locked(cur, tenant, g["parent_goal_id"])
-                if parent["status"] not in INACTIVE:
-                    parent.update(
-                        status="queued",
-                        ready_at=now_iso(),
-                        version=parent["version"] + 1,
-                        next_action=f"Reassess blocked child {g['id']}: {g['blocker']}",
-                    )
-                    save(cur, tenant, parent)
+            _wake_parent(
+                cur,
+                tenant,
+                g,
+                f"Reassess blocked child {g['id']}: {g['blocker']}",
+            )
         save(cur, tenant, g)
         cur.execute(
             "UPDATE pursuit_goals SET lease_id=NULL,lease_until=NULL WHERE tenant_id=%s AND id=%s",
             (tenant, goal_id),
         )
+        attempt_status = "failed" if error else "interrupted" if interrupted else "finished"
         cur.execute(
             """UPDATE pursuit_goal_attempts SET status=%s,run_id=%s,tokens=%s,cost_usd=%s,finished_at=now()
                        WHERE tenant_id=%s AND id=%s""",
-            ("failed" if error else "finished", run_id, tokens, cost, tenant, attempt),
+            (attempt_status, run_id, tokens, cost, tenant, attempt),
         )
         journal(
             cur,
@@ -664,8 +721,16 @@ def finish(
 
 
 def control(tenant: str, goal_id: str) -> dict[str, Any]:
+    UUID(goal_id)
     with transaction() as cur:
-        return locked(cur, tenant, goal_id)
+        cur.execute(
+            "SELECT data FROM pursuit_goals WHERE tenant_id=%s AND id=%s",
+            (tenant, goal_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise ValueError("goal not found")
+        return dict(row["data"])
 
 
 def notify(cur: Any, tenant: str, g: dict[str, Any], event: str, detail: str) -> None:

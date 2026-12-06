@@ -76,7 +76,7 @@ def budget_hit() -> bool:
         sum(float(r.total_cost_usd or 0.0) for r in runs.values()),
         monetary.spent_usd if monetary is not None else 0.0,
     )
-    return cost_spent >= remaining
+    return bool(cost_spent >= remaining)
 
 
 def pursuit_yielded(run: AgentRun | None) -> bool:

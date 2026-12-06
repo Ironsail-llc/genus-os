@@ -87,6 +87,7 @@ class CreateGoal(BaseModel):
     )
     review_seconds: int = Field(default=86400, ge=60)
     human_review: bool = False
+    independent_evidence_required: bool = False
     priority: int = Field(default=0, ge=0, le=10)
 
     @field_validator("parent_goal_id")
@@ -190,7 +191,7 @@ def new_goal(spec: CreateGoal, actor: str) -> dict[str, Any]:
         "checkpoint": "",
         "next_action": "Start pursuing the objective",
         "evidence": [],
-        "independent_evidence_required": True,
+        "independent_evidence_required": spec.independent_evidence_required,
         "wait": None,
         "blocker": "",
         "blocker_count": 0,
@@ -242,12 +243,16 @@ def transition(
         "steer",
         "pause",
         "revise",
+        "reconciled",
         # Held states are exactly when a linked task is hidden from its
         # agent's inbox, so releasing one has to be reachable from here.
         "unlink_task",
     }:
         raise ValueError("goal is inactive; resume it before recording work")
-    if action in {"resume", "approve", "steer", "revise"} and not operator:
+    if (
+        action in {"resume", "approve", "steer", "revise"}
+        or (action == "reconciled" and g["status"] in {"paused", "review", "blocked"})
+    ) and not operator:
         raise ValueError("this action requires the operator")
     if (
         action in {"progress", "block", "complete", "assess", "steer", "reconciled"}

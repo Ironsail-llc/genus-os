@@ -210,6 +210,12 @@ def test_expired_lease_requires_reconciliation(db):
     _, attempt = store.claim(db)
     with store.transaction() as cur:
         cur.execute(
+            """INSERT INTO agent_runtime_effects
+               (id,tenant_id,principal_id,request_id,run_id,agent_id,goal_id,tool_name,fingerprint,state)
+               VALUES (%s,%s,'operator','req-exp','run-exp','main',%s,'create_note','fp-exp','uncertain')""",
+            (str(uuid4()), db, g["id"]),
+        )
+        cur.execute(
             "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE tenant_id=%s",
             (db,),
         )
@@ -227,8 +233,7 @@ def test_parent_reassesses_and_pause_cascades(db):
         db, child, "evidence", criterion=0, reference="report:1", satisfied=True, note="Verified"
     )
     child = change(db, child, "complete", note="Delivered")
-    assert child["status"] == "review"
-    change(db, child, "approve")
+    assert child["status"] == "complete"
     assert store.get(db, parent["id"])["status"] == "queued"
     child2 = create(db, parent_goal_id=parent["id"], request_key="second-child")
     parent = store.get(db, parent["id"])
@@ -417,7 +422,7 @@ def test_a_finished_goal_releases_its_tasks_to_the_inbox(db):
     """
     from robothor.goals.runtime import task_runnable
 
-    goal = create(db, kind="long")
+    goal = create(db, kind="long", human_review=True)
     task_id = link_a_task(db, goal)
     assert task_runnable(task_id, db)
 

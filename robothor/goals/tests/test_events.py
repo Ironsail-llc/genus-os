@@ -13,6 +13,9 @@ def stream_of(events):
         def xrange(self, key, **kwargs):
             return [] if kwargs["min"] == f"({events[-1][0]}" else events
 
+        def xrevrange(self, key, **kwargs):
+            return [events[-1]] if events else []
+
     return Redis()
 
 

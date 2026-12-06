@@ -15,7 +15,9 @@ from robothor.goals.tests.test_store import db, private_database  # noqa: F401
 @pytest.mark.asyncio
 async def test_actual_controller_continues_then_verifies_completion(db):  # noqa: F811
     g = store.create(
-        db, CreateGoal(objective="Deliver report", success_criteria=["Delivered"]), "operator"
+        db,
+        CreateGoal(objective="Deliver report", success_criteria=["Delivered"], human_review=True),
+        "operator",
     )
     prompts = []
 
@@ -73,10 +75,10 @@ async def test_actual_controller_continues_then_verifies_completion(db):  # noqa
     with (
         patch("robothor.engine.config.load_agent_config_or_broken", return_value=SimpleNamespace()),
         patch("robothor.goals.events.capture"),
-        # Continuation, not pacing, is what this test is about: without the
-        # gap the drain loop is the pre-ceiling one.
+        # Continuation, not pacing, is what this test is about.
         patch("robothor.goals.controller.MIN_RUN_INTERVAL_SECONDS", 0),
     ):
+        await controller.tick()
         await controller.tick()
     result = store.get(db, g["id"])
     assert result["status"] == "review" and result["tokens_used"] == 16
@@ -171,7 +173,8 @@ async def test_missing_progress_stops_after_three_runs(db):  # noqa: F811
         patch("robothor.goals.events.capture"),
         patch("robothor.goals.controller.MIN_RUN_INTERVAL_SECONDS", 0),
     ):
-        await controller.tick()
+        for _ in range(4):
+            await controller.tick()
     assert runner.execute.call_count == 3
     assert store.get(db, g["id"])["status"] == "blocked"
 
@@ -221,7 +224,8 @@ async def test_optional_max_attempts_stops_a_goal_that_records_progress_every_ru
         patch("robothor.goals.events.capture"),
         patch("robothor.goals.controller.MIN_RUN_INTERVAL_SECONDS", 0),
     ):
-        await controller.tick()
+        for _ in range(4):
+            await controller.tick()
     result = store.get(db, g["id"])
     assert result["status"] == "blocked"
     assert "attempt" in result["blocker"], result["blocker"]

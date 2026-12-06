@@ -39,8 +39,7 @@ def test_completion_requires_observed_criteria_not_git():
         note="Verified report receipt",
     )
     g = update(g, "complete", note="Delivered")
-    assert g["status"] == "review"
-    assert update(g, "approve")["status"] == "complete"
+    assert g["status"] == "complete"
 
 
 def test_failed_tests_and_stale_evidence_cannot_complete():
@@ -111,7 +110,7 @@ def test_monetary_budget_can_be_raised_or_cleared_on_resume():
 
 
 def test_ongoing_assessment_needs_fresh_evidence_each_period():
-    g = goal(kind="long", mode="ongoing")
+    g = goal(kind="long", mode="ongoing", human_review=True)
     with pytest.raises(ValueError, match="assessed"):
         update(g, "complete", note="Done")
     g = update(

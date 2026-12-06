@@ -63,6 +63,16 @@ def add_parser(subparsers: argparse._SubParsersAction[_Parser]) -> None:
         command.add_argument("goal_id")
         if name == "resume":
             _add_ceilings(command, allow_clear=True)
+    reconcile = commands.add_parser(
+        "reconcile",
+        help="Clear recovery state and settle uncertain effects after operator review",
+    )
+    reconcile.add_argument("goal_id")
+    reconcile.add_argument(
+        "--note",
+        default="Reconciled by operator via CLI",
+        help="Audit note describing what was verified",
+    )
     update = commands.add_parser("update", help="Apply a versioned GoalUpdate JSON object")
     update.add_argument("goal_id")
     update.add_argument("--file", required=True, help="JSON file, or - for stdin")
@@ -113,10 +123,13 @@ def cmd_goals(args: argparse.Namespace) -> int:
                 change = GoalUpdate.model_validate_json(raw)
             else:
                 goal = store.get(tenant, args.goal_id)
+                action = "reconciled" if command == "reconcile" else command
                 update_kwargs: dict[str, object] = {
-                    "action": command,
+                    "action": action,
                     "version": goal["version"],
                 }
+                if command == "reconcile":
+                    update_kwargs["note"] = args.note
                 if getattr(args, "clear_cost_budget", False):
                     update_kwargs["cost_budget_usd"] = None
                 elif getattr(args, "cost_budget_usd", None) is not None:

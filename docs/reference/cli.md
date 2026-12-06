@@ -456,7 +456,7 @@ Usage: `genus mcp`
 
 Manage durable short- and long-term goal pursuit.
 
-Usage: `genus goals {list,enable,disable,create,adopt,get,pause,resume,cancel,approve,update} [--tenant TENANT]`
+Usage: `genus goals {list,enable,disable,create,adopt,get,pause,resume,cancel,approve,reconcile,update} [--tenant TENANT]`
 
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
@@ -550,6 +550,20 @@ Usage: `genus goals approve <goal_id>`
 | Argument | Required | Description |
 | --- | --- | --- |
 | `goal_id` | yes |  |
+
+### `genus goals reconcile`
+
+Clear recovery state and settle uncertain effects after operator review.
+
+Usage: `genus goals reconcile <goal_id> [--note NOTE]`
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `goal_id` | yes |  |
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--note` | `NOTE` | `Reconciled by operator via CLI` | Audit note describing what was verified |
 
 ### `genus goals update`
 
