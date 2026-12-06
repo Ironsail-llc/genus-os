@@ -14,7 +14,7 @@ import psycopg2
 import pytest
 
 from robothor.goals import compat, store
-from robothor.goals.model import DEFAULT_TOKEN_BUDGET, CreateGoal, GoalUpdate
+from robothor.goals.model import CreateGoal, GoalUpdate
 
 
 @pytest.fixture(scope="module")
@@ -235,19 +235,17 @@ def test_parent_reassesses_and_pause_cascades(db):
     assert store.get(db, child["id"])["status"] == "complete"
 
 
-def test_budget_blocks_and_ready_goals_rotate(db):
-    first = create(db, token_budget=10)
+def test_monetary_budget_blocks_and_ready_goals_rotate(db):
+    first = create(db, cost_budget_usd=1.0)
     second = create(db)
     g, a = store.claim(db)
     assert g["id"] == first["id"]
-    store.finish(db, g["id"], a, tokens=10)
+    store.finish(db, g["id"], a, tokens=100_000, cost=1.0)
     assert store.get(db, first["id"])["status"] == "blocked"
     assert store.claim(db)[0]["id"] == second["id"]
 
 
-def test_cost_attempt_and_deadline_ceilings_block_at_claim(db):
-    from robothor.goals.model import DEFAULT_MAX_ATTEMPTS
-
+def test_cost_attempt_and_deadline_ceilings_block_at_claim_when_set(db):
     cost = create(db, request_key="cost", cost_budget_usd=0.5)
     g, attempt = store.claim(db)
     store.finish(db, g["id"], attempt, cost=0.5)
@@ -261,9 +259,9 @@ def test_cost_attempt_and_deadline_ceilings_block_at_claim(db):
     assert store.claim(db) is None
     stopped = store.get(db, attempts["id"])
     assert stopped["status"] == "blocked" and "attempt" in stopped["blocker"]
-    assert stopped["attempts"] <= DEFAULT_MAX_ATTEMPTS
+    assert stopped["attempts"] == 2
 
-    overdue = create(db, request_key="deadline")
+    overdue = create(db, request_key="deadline", deadline_seconds=3600)
     with store.transaction() as cur:
         overdue["deadline_at"] = "2000-01-01T00:00:00+00:00"
         store.save(cur, db, overdue)
@@ -299,7 +297,7 @@ def test_an_unknown_tenant_cannot_own_a_goal(db):
 
 
 def test_a_failed_notification_cannot_strand_the_lease(db):
-    first = create(db, request_key="notified")
+    first = create(db, request_key="notified", cost_budget_usd=1.0)
     second = create(db, request_key="next")
     g, attempt = store.claim(db)
     assert g["id"] == first["id"]
@@ -308,7 +306,7 @@ def test_a_failed_notification_cannot_strand_the_lease(db):
             "ALTER TABLE crm_agent_notifications ADD CONSTRAINT refuse CHECK (false) NOT VALID"
         )
     try:
-        store.finish(db, first["id"], attempt, tokens=DEFAULT_TOKEN_BUDGET)
+        store.finish(db, first["id"], attempt, cost=1.0)
     finally:
         with store.transaction() as cur:
             cur.execute("ALTER TABLE crm_agent_notifications DROP CONSTRAINT refuse")
@@ -350,7 +348,7 @@ def test_child_creation_and_legacy_adoption_are_idempotent(db):
 
 
 def test_recovered_usage_is_not_billed_twice(db):
-    g = create(db, token_budget=100)
+    g = create(db, cost_budget_usd=5.0)
     g, attempt = store.claim(db)
     store.heartbeat(db, g["id"], attempt, tokens=30, cost=0.01)
     with store.transaction() as cur:
@@ -360,9 +358,12 @@ def test_recovered_usage_is_not_billed_twice(db):
         )
     recovered, next_attempt = store.claim(db)
     assert recovered["tokens_used"] == 30
+    assert recovered["cost_usd"] == pytest.approx(0.01)
     store.finish(db, g["id"], attempt, tokens=30, cost=0.01)
     store.finish(db, g["id"], next_attempt, tokens=20, cost=0.02)
-    assert store.get(db, g["id"])["tokens_used"] == 50
+    final = store.get(db, g["id"])
+    assert final["tokens_used"] == 50
+    assert final["cost_usd"] == pytest.approx(0.03)
 
 
 def test_parent_pause_resume_restores_child_and_task_dispatch(db):
@@ -468,14 +469,16 @@ def test_an_operator_can_unlink_a_task_from_a_live_goal(db):
     assert task_runnable(task_id, db)
 
 
-def test_parent_budget_accounts_for_execution_children(db):
-    parent = create(db, kind="long", token_budget=100)
+def test_parent_monetary_budget_accounts_for_execution_children(db):
+    parent = create(db, kind="long", cost_budget_usd=1.0)
     child = create(db, parent_goal_id=parent["id"])
     change(db, parent, "wait", note="Child executing")
     g, attempt = store.claim(db)
     assert g["id"] == child["id"]
-    store.finish(db, g["id"], attempt, tokens=50, cost=0.01)
-    assert store.get(db, parent["id"])["tokens_used"] == 50
+    store.finish(db, g["id"], attempt, tokens=50, cost=0.25)
+    updated_parent = store.get(db, parent["id"])
+    assert updated_parent["tokens_used"] == 50
+    assert updated_parent["cost_usd"] == pytest.approx(0.25)
 
 
 def test_rls_policies_enforce_tenant_scope(db):

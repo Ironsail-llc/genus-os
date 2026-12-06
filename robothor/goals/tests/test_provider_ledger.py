@@ -1,6 +1,4 @@
-"""Durable request accounting against a disposable PostgreSQL cluster."""
-
-from concurrent.futures import ThreadPoolExecutor
+"""Durable USD spend accounting against a disposable PostgreSQL cluster."""
 
 import pytest
 
@@ -13,81 +11,68 @@ db = test_store.db
 private_database = test_store.private_database
 
 
-def ledger(tenant, *, budget=100):
-    goal = create(tenant, token_budget=budget)
+def ledger(tenant, *, cost_budget_usd=None):
+    goal = create(tenant, cost_budget_usd=cost_budget_usd)
     _, attempt = store.claim(tenant)
     return DurableAttemptBudget(tenant, goal["id"], attempt)
 
 
-def test_separate_workers_and_reconstruction_share_allowance(db):
-    first = ledger(db)
-    second = DurableAttemptBudget(db, first.goal_id, first.attempt)
-
-    def reserve(pair):
-        worker, key = pair
-        try:
-            worker.reserve(key, 70)
-            return key
-        except ValueError as error:
-            assert "budget" in str(error)
-            return None
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(reserve, [(first, "one"), (second, "two")]))
-    admitted = [key for key in results if key]
-    assert len(admitted) == 1
-    restored = DurableAttemptBudget(db, first.goal_id, first.attempt)
-    assert restored.charged == 70
-    with pytest.raises(ValueError, match="already reserved"):
-        restored.reserve(admitted[0], 1)
-    restored.settle(admitted[0], None)
-    assert restored.charged == 70
-    restored.settle(admitted[0], 20)
-    restored.settle(admitted[0], 20)
-    assert restored.charged == 20
-    with pytest.raises(ValueError, match="conflicting"):
-        restored.settle(admitted[0], 19)
-    restored.reserve("next", 80)
-    assert first.charged == 100
-
-
-def test_overrun_is_durable_and_denies_future_spending(db):
+def test_unbounded_ledger_has_no_limit_and_records_actual_usd_spend(db):
     budget = ledger(db)
-    budget.reserve("one", 20)
-    with pytest.raises(ValueError, match="exceeded"):
-        budget.settle("one", 30)
+    assert budget.limit_usd is None
+    budget.check_admitted()
+    budget.record_cost(0.0)
+    budget.record_cost(None)
+    assert budget.charged_usd == pytest.approx(0.0)
+    budget.record_cost(1.25)
     restored = DurableAttemptBudget(db, budget.goal_id, budget.attempt)
-    assert restored.charged == 30
-    with pytest.raises(ValueError, match="overrun"):
-        restored.reserve("two", 1)
+    assert restored.charged_usd == pytest.approx(1.25)
+    restored.check_admitted()
 
 
-def test_expired_worker_reservation_survives_recovery(db):
-    budget = ledger(db)
-    budget.reserve("interrupted", 70)
+def test_monetary_budget_enforces_actual_usd_spend_not_tokens(db):
+    budget = ledger(db, cost_budget_usd=1.0)
+    assert budget.limit_usd == pytest.approx(1.0)
+    budget.check_admitted()
+    # Local $0.00 models never trip a monetary budget.
+    budget.record_cost(0.0)
+    budget.check_admitted()
+    budget.record_cost(0.6)
+    budget.check_admitted()
+    budget.record_cost(0.4)
+    assert budget.charged_usd == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="budget"):
+        budget.check_admitted()
+
+
+def test_expired_worker_lease_blocks_further_admission_and_survives_recovery(db):
+    budget = ledger(db, cost_budget_usd=5.0)
+    budget.record_cost(0.75)
     with store.transaction() as cur:
         cur.execute(
             "UPDATE pursuit_goals SET lease_until=now()-interval '1 second' WHERE tenant_id=%s",
             (db,),
         )
     with pytest.raises(ValueError, match="lease"):
-        budget.reserve("late", 1)
-    store.claim(db)  # existing recovery charges the interrupted attempt to the goal
+        budget.check_admitted()
+    store.claim(db)  # recovery bills the interrupted attempt's cost to the goal
     goal = store.get(db, budget.goal_id)
-    assert goal["tokens_used"] == 70
+    assert goal["cost_usd"] == pytest.approx(0.75)
     with pytest.raises(ValueError, match="reconciliation"):
-        budget.settle("interrupted", 10)
+        budget.record_cost(0.10)
 
 
-def test_parent_budget_and_tenant_authority_apply(db):
-    parent = create(db, token_budget=50, kind="long")
-    child = create(db, parent_goal_id=parent["id"], token_budget=100, priority=10)
+def test_parent_monetary_budget_and_tenant_authority_apply(db):
+    parent = create(db, cost_budget_usd=1.0, kind="long")
+    child = create(db, parent_goal_id=parent["id"], cost_budget_usd=10.0, priority=10)
     claimed, attempt = store.claim(db)
     assert claimed["id"] == child["id"]
     budget = DurableAttemptBudget(db, child["id"], attempt)
-    with pytest.raises(ValueError, match="family budget"):
-        budget.reserve("too-much", 51)
+    assert budget.limit_usd == pytest.approx(1.0)
+    budget.record_cost(1.0)
+    with pytest.raises(ValueError, match="family"):
+        budget.check_admitted()
     other = DurableAttemptBudget("other-tenant", child["id"], attempt)
     with pytest.raises(ValueError, match="not found"):
-        other.reserve("unauthorized", 1)
-    assert budget.charged == 0
+        other.check_admitted()
+    assert budget.charged_usd == pytest.approx(1.0)

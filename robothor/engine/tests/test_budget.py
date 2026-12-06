@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from robothor.engine.models import AgentConfig, AgentRun
-from robothor.engine.runtime.budget import SharedBudget
+from robothor.engine.runtime.budget import MonetaryBudget
 from robothor.engine.session import AgentSession
 
 
@@ -69,58 +69,35 @@ class TestBudgetAgentRun:
         assert run.budget_exhausted is False
 
 
-class TestSharedBudget:
-    """One call's overrun must not poison the whole shared envelope.
+class TestMonetaryBudget:
+    """Actual USD spend tracker with optional cap (None = unlimited)."""
 
-    Goals were blocked with "shared budget exhausted" while >90% of the token
-    budget was unspent. The bound passed to reserve() is a heuristic estimate
-    (context_fit.estimate_for), so a real provider tokenizer can legitimately
-    exceed it; that must be recorded, not latched into a permanent refusal.
-    """
+    def test_unlimited_budget_never_exhausts(self):
+        budget = MonetaryBudget(None)
+        budget.record_cost(5000.0)
+        assert budget.spent_usd == pytest.approx(5000.0)
+        assert not budget.exhausted
+        budget.check_admitted()
 
-    def test_reserve_charges_and_refuses_when_limit_would_be_exceeded(self):
-        budget = SharedBudget(100)
-        budget.reserve("a", 60)
-        assert budget.charged == 60
-        with pytest.raises(ValueError, match="shared budget exhausted"):
-            budget.reserve("b", 50)
-        assert budget.charged == 60
+    def test_zero_cost_local_models_never_exhaust_monetary_budget(self):
+        budget = MonetaryBudget(1.0)
+        for _ in range(100):
+            budget.record_cost(0.0)
+            budget.record_cost(None)
+        assert budget.spent_usd == pytest.approx(0.0)
+        assert not budget.exhausted
+        budget.check_admitted()
 
-    def test_overrun_is_recorded_but_does_not_poison_the_budget(self):
-        budget = SharedBudget(100)
-        budget.reserve("a", 60)
-        budget.settle("a", 70)  # provider reports more than the estimate
-        assert budget.charged == 70
-        budget.reserve("b", 30)  # 70 + 30 == 100, still affordable
-        assert budget.charged == 100
-        with pytest.raises(ValueError, match="shared budget exhausted"):
-            budget.reserve("c", 1)
+    def test_actual_usd_spend_stops_when_limit_reached(self):
+        budget = MonetaryBudget(1.0)
+        budget.check_admitted()
+        budget.record_cost(0.6)
+        budget.check_admitted()
+        budget.record_cost(0.4)
+        assert budget.exhausted
+        with pytest.raises(ValueError, match="monetary budget exhausted"):
+            budget.check_admitted()
 
-    def test_an_overrun_is_logged_with_the_call_and_both_figures(self, caplog):
-        budget = SharedBudget(100)
-        budget.reserve("call-a", 60)
-        with caplog.at_level("INFO", logger="robothor.engine.runtime.budget"):
-            budget.settle("call-a", 70)
-        assert any(
-            "call-a" in r.getMessage() and "60" in r.getMessage() and "70" in r.getMessage()
-            for r in caplog.records
-        ), caplog.text
-
-    def test_genuine_exhaustion_still_stops(self):
-        budget = SharedBudget(100)
-        budget.reserve("a", 100)
-        budget.settle("a", 100)
-        with pytest.raises(ValueError, match="shared budget exhausted"):
-            budget.reserve("b", 1)
-
-    def test_unknown_usage_stays_charged(self):
-        budget = SharedBudget(100)
-        budget.reserve("a", 60)
-        budget.settle("a", None)
-        assert budget.charged == 60
-
-    def test_duplicate_reservation_is_refused(self):
-        budget = SharedBudget(100)
-        budget.reserve("a", 10)
-        with pytest.raises(ValueError, match="already reserved"):
-            budget.reserve("a", 10)
+    def test_negative_limit_is_rejected(self):
+        with pytest.raises(ValueError, match="limit"):
+            MonetaryBudget(-1.0)
