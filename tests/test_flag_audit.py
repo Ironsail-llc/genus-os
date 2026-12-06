@@ -651,6 +651,16 @@ def test_newly_governed_flags_are_operator_settable_and_have_evidence(flag):
     assert "observe" in valid_values_for(flag)
 
 
+def test_benchmark_decontamination_evidence_matches_warning_prefixed_subject():
+    """notify_guardrail_alert writes '[warning] Guardrail would block: ...' via alert_sync."""
+    from robothor.flags.evidence import EVIDENCE_SOURCES
+
+    source = EVIDENCE_SOURCES["ROBOTHOR_BENCHMARK_DECONTAMINATION_MODE"]
+    assert source.table == "crm_agent_notifications"
+    assert "'Guardrail would block: benchmark_decontamination'" in source.where
+    assert "'[warning] Guardrail would block: benchmark_decontamination'" in source.where
+
+
 # --- guardrail_watch wiring -------------------------------------------------
 
 

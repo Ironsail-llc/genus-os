@@ -920,10 +920,13 @@ if (( MIN_CONSECUTIVE > 1 )) && [[ -n "$STREAK_FILE" ]]; then
     fi
     streak=$(( prev_count + 1 ))
     mkdir -p "$STATE_DIR" 2>/dev/null || true
-    printf '%s\n' "$streak" >"$STREAK_FILE" 2>/dev/null || true
-    if (( streak < MIN_CONSECUTIVE )); then
-        echo "send_failure_alert: holding page for ${UNIT} (failure ${streak}/${MIN_CONSECUTIVE}; will page if the next run also fails)"
-        exit 0
+    if printf '%s\n' "$streak" >"$STREAK_FILE" 2>/dev/null; then
+        if (( streak < MIN_CONSECUTIVE )); then
+            echo "send_failure_alert: holding page for ${UNIT} (failure ${streak}/${MIN_CONSECUTIVE}; will page if the next run also fails)"
+            exit 0
+        fi
+    else
+        echo "send_failure_alert: could not persist failure streak to ${STREAK_FILE} — failing open and paging immediately" >&2
     fi
 fi
 

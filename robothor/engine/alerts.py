@@ -211,6 +211,7 @@ async def alert(
             f"{BENCHMARK_SUBJECT_TAG} {title}",
             body,
             metadata,
+            tenant_id=tenant_id,
         )
 
     if _suppressed(alert_id):
@@ -221,9 +222,12 @@ async def alert(
 
     if channel == "telegram":
         if level in _PAGE_LEVELS:
-            return await _page(level, title, body, alert_id)
+            return await _page(level, title, body, alert_id, tenant_id=tenant_id)
         return _record_delivery(
-            alert_id, await _write_notification("alert_digest", level, title, body, metadata)
+            alert_id,
+            await _write_notification(
+                "alert_digest", level, title, body, metadata, tenant_id=tenant_id
+            ),
         )
     elif channel == "webhook":
         return _record_delivery(alert_id, await _send_webhook(level, title, body, metadata))
@@ -409,7 +413,9 @@ def note_benchmark_runaway(agent_id: str, run_id: str, tokens: int, model_used: 
     )
 
 
-async def _page(level: str, title: str, body: str, alert_id: str | None) -> bool:
+async def _page(
+    level: str, title: str, body: str, alert_id: str | None, *, tenant_id: str = ""
+) -> bool:
     """Page the operator: Telegram first, then each configured fallback.
 
     The first channel that proves delivery ends the attempt, and one line says
@@ -451,7 +457,7 @@ async def _page(level: str, title: str, body: str, alert_id: str | None) -> bool
         ", ".join(tried),
     )
     # The page was lost — leave a durable trace the briefing will surface.
-    await _write_notification("alert_fallback", level, title, body, None)
+    await _write_notification("alert_fallback", level, title, body, None, tenant_id=tenant_id)
     return False
 
 
@@ -604,6 +610,8 @@ async def _write_notification(
     title: str,
     body: str,
     metadata: dict[str, Any] | None,
+    *,
+    tenant_id: str = "",
 ) -> bool:
     """Write the alert into ``crm_agent_notifications`` addressed to main.
 
@@ -611,6 +619,7 @@ async def _write_notification(
     a row here reaches the operator on the next cycle without a page.
     """
     try:
+        from robothor.constants import DEFAULT_TENANT
         from robothor.crm.dal import send_notification
 
         notif_id = await asyncio.to_thread(
@@ -621,6 +630,7 @@ async def _write_notification(
             subject=f"[{level}] {title}",
             body=body,
             metadata=metadata,
+            tenant_id=tenant_id or DEFAULT_TENANT,
         )
         if notif_id is None:
             logger.warning(

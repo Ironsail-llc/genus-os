@@ -926,10 +926,13 @@ if (( UNEVALUATED )); then
         [[ "$raw_streak" =~ ^[0-9]+$ ]] && prev_streak="$raw_streak"
     fi
     streak=$(( prev_streak + 1 ))
-    printf '%s\n' "$streak" >"$STREAK_FILE" 2>/dev/null || true
-    if (( streak < UNEVALUATED_THRESHOLD )); then
-        err "at least one SLO could NOT be evaluated (transient ${streak}/${UNEVALUATED_THRESHOLD}) — holding exit 1 until consecutive failure"
-        exit 0
+    if printf '%s\n' "$streak" >"$STREAK_FILE" 2>/dev/null; then
+        if (( streak < UNEVALUATED_THRESHOLD )); then
+            err "at least one SLO could NOT be evaluated (transient ${streak}/${UNEVALUATED_THRESHOLD}) — holding exit 1 until consecutive failure"
+            exit 0
+        fi
+    else
+        err "could not persist unevaluated streak to ${STREAK_FILE} — failing open instead of holding"
     fi
     err "at least one SLO could NOT be evaluated (${streak}/${UNEVALUATED_THRESHOLD} consecutive runs) — failing the unit so its own OnFailure= pages"
     exit 1

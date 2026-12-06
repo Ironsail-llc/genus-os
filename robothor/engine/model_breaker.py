@@ -277,7 +277,7 @@ def notify_chain_exhausted(models: list[str], reason: str) -> None:
             body=body,
             tenant_id=DEFAULT_TENANT,
         )
-        delivered = _post_telegram(f"🚨 <b>{title}</b>\n{body}")
+        delivered = _post_telegram(f"🚨 {title}\n{body}")
         if not notif_id and not delivered:
             logger.error("model chain exhaustion alert was not delivered anywhere")
         else:

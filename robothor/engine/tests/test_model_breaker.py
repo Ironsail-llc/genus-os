@@ -135,6 +135,8 @@ def test_chain_exhausted_pages_critical(alert_env):
 
     assert len(alert_env["telegram"]) == 1
     assert "openrouter/a" in alert_env["telegram"][0]
+    assert "<b>" not in alert_env["telegram"][0]
+    assert "</b>" not in alert_env["telegram"][0]
     assert len(alert_env["notifications"]) == 1
     assert alert_env["notifications"][0]["notification_type"] == "escalation"
 

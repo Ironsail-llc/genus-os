@@ -905,6 +905,24 @@ class TestConsecutiveFailureGating:
         assert second.returncode == 0
         assert curl_call_count(log) == 1
 
+    def test_unwritable_streak_file_fails_open_and_pages_immediately(self, tmp_path: Path):
+        """If the streak file cannot be written (RO fs / ENOSPC), never hold the page."""
+        import hashlib
+
+        log = fake_curl(tmp_path)
+        unit = "robothor-wal-offsite.service"
+        state_dir = tmp_path / "alert-cooldown"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        unit_hash = hashlib.sha256(unit.encode()).hexdigest()[:8]
+        # Pre-create the streak file path as a directory so shell redirection fails even as root.
+        (state_dir / f"{unit}.{unit_hash}.failures").mkdir()
+
+        result = run_send(tmp_path, unit, dict(self.ENV))
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert curl_call_count(log) == 1, (
+            "unwritable streak file must fail open and page immediately instead of holding forever"
+        )
+
 
 class TestTwoArgCallersUseStableDedupKeys:
     """thermal-guard, boot-guard, and backup-offsite must pass a stable dedup key

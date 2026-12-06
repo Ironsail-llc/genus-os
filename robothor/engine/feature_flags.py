@@ -931,7 +931,7 @@ def notify_guardrail_alert(
             "warning",
             f"Guardrail would block: {guardrail_name}",
             body,
-            alert_id=f"guardrail:{guardrail_name}:{agent_id}",
+            alert_id=f"guardrail:{tenant_id or 'default'}:{guardrail_name}:{agent_id}",
             kind="guardrail_alert",
             tenant_id=tenant_id,
         )

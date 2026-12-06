@@ -1067,6 +1067,22 @@ class TestASystemctlThatCannotAnswerIsUnevaluated:
         assert not log.exists()
         assert second.returncode != 0, "persistent unevaluated checks must fail loudly"
 
+    def test_unwritable_streak_file_fails_open_instead_of_holding_forever(self, tmp_path: Path):
+        """If the streak file cannot be written (RO fs / ENOSPC), fail open (exit 1) immediately."""
+        healthy_tree(tmp_path)
+        env = base_env(tmp_path, ROBOTHOR_SLO_SYSTEMCTL_CMD="/bin/false")
+        with_recording_alert(tmp_path, env)
+        # Pre-create the streak path as a directory so shell redirection fails even as root.
+        state_dir = Path(env["ROBOTHOR_SLO_STATE_DIR"])
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "unevaluated-streak").mkdir()
+
+        result = run_probe(env)
+        assert "UNEVALUATED" in result.stdout + result.stderr
+        assert result.returncode != 0, (
+            "unwritable streak file must fail open (exit 1) rather than holding exit 0 forever"
+        )
+
 
 # ── S2 / S6: the database-backed SLOs ────────────────────────────────────────
 
