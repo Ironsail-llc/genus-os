@@ -73,6 +73,8 @@ def private_database(tmp_path_factory):
                 "128_goal_pursuit_task_release.sql",
                 "138_goal_provider_reservations.sql",
                 "139_goal_task_family_controls.sql",
+                "141_runtime_effects.sql",
+                "142_goal_effect_lookup.sql",
             ):
                 sql = (migrations / name).read_text()
                 cur.execute(sql)
@@ -554,3 +556,112 @@ def test_budget_blocker_stays_plain_when_the_goal_itself_bound(db):
     blocked = store.get(db, goal["id"])
     assert blocked["status"] == "blocked"
     assert blocked["blocker"] == "execution budget exhausted"
+
+
+def test_zero_write_interruption_and_expired_lease_do_not_require_recovery(db):
+    """Clean restarts or expired leases with zero unresolved mutating effects do not wedge."""
+    g = create(db)
+    _, attempt = store.claim(db)
+    store.finish(db, g["id"], attempt, interrupted=True)
+    after_finish = store.get(db, g["id"])
+    assert after_finish["recovery_required"] is False
+    assert after_finish["failures"] == 0
+    assert after_finish.get("no_progress_runs", 0) == 0
+
+    _, attempt2 = store.claim(db)
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE tenant_id=%s",
+            (db,),
+        )
+    recovered, attempt3 = store.claim(db)
+    assert recovered["recovery_required"] is False
+    assert attempt2 != attempt3
+    assert store.get(db, g["id"])["runs"][1]["status"] == "interrupted"
+
+
+@pytest.mark.parametrize("effect_state", ["prepared", "dispatching", "uncertain"])
+def test_unresolved_mutating_effect_sets_recovery_required_on_interrupt_and_reconcile(
+    db, effect_state
+):
+    g = create(db)
+    _, attempt = store.claim(db)
+    with store.transaction() as cur:
+        cur.execute(
+            """INSERT INTO agent_runtime_effects
+               (id,tenant_id,principal_id,request_id,run_id,agent_id,goal_id,tool_name,fingerprint,state)
+               VALUES (%s,%s,'operator','req-1','run-1','main',%s,'create_note','fp-1',%s)""",
+            (str(uuid4()), db, g["id"], effect_state),
+        )
+    store.finish(db, g["id"], attempt, interrupted=True)
+    assert store.get(db, g["id"])["recovery_required"] is True
+
+    # Reset flag and verify reconcile() also sets it when lease expires with unresolved effect.
+    with store.transaction() as cur:
+        row = store.locked(cur, db, g["id"])
+        row["recovery_required"] = False
+        store.save(cur, db, row)
+    _, _ = store.claim(db)
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE pursuit_goals SET lease_until=now()-interval '1 minute' WHERE tenant_id=%s",
+            (db,),
+        )
+    recovered, _ = store.claim(db)
+    assert recovered["recovery_required"] is True
+
+
+@pytest.mark.parametrize("terminal_status", ["DONE", "CANCELED"])
+def test_wait_on_already_finished_task_stays_queued_instead_of_sleeping(db, terminal_status):
+    task_id = str(uuid4())
+    with store.transaction() as cur:
+        cur.execute(
+            "INSERT INTO crm_tasks(id,tenant_id,title,status) VALUES (%s,%s,'Report',%s)",
+            (task_id, db, terminal_status),
+        )
+    g = create(db, kind="long")
+    updated = change(db, g, "wait", note="Waiting for task", task_id=task_id)
+    assert updated["status"] == "queued"
+    assert updated["wait"] is None
+    assert terminal_status in updated["next_action"]
+    claimed = store.claim(db)
+    assert claimed is not None and claimed[0]["id"] == g["id"]
+
+
+def test_claim_ceiling_block_wakes_waiting_parent(db):
+    parent = create(db, kind="long")
+    child = create(db, parent_goal_id=parent["id"], deadline_seconds=3600)
+    change(db, parent, "wait", note="Waiting on child")
+    with store.transaction() as cur:
+        child_row = store.locked(cur, db, child["id"])
+        child_row["deadline_at"] = "2000-01-01T00:00:00+00:00"
+        store.save(cur, db, child_row)
+    claimed = store.claim(db)
+    assert store.get(db, child["id"])["status"] == "blocked"
+    # Parent was woken from waiting and claimed immediately.
+    assert claimed is not None and claimed[0]["id"] == parent["id"]
+    parent_after = store.get(db, parent["id"])
+    assert any(h["action"] == "child_changed" for h in parent_after["history"])
+
+
+def test_control_reads_without_for_update_row_lock(db, monkeypatch):
+    g = create(db)
+    queries: list[str] = []
+    real_tx = store.transaction
+
+    @contextmanager
+    def spy_transaction():
+        with real_tx() as cur:
+            real_execute = cur.execute
+
+            def record(sql, params=None):
+                queries.append(str(sql))
+                return real_execute(sql, params)
+
+            cur.execute = record
+            yield cur
+
+    monkeypatch.setattr(store, "transaction", spy_transaction)
+    loaded = store.control(db, g["id"])
+    assert loaded["id"] == g["id"]
+    assert queries and all("FOR UPDATE" not in q.upper() for q in queries), queries

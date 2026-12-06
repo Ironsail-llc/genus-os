@@ -268,3 +268,56 @@ def test_ceilings_are_resume_only_not_silently_ignored(field, value):
         update(g, "progress", note="Working", **{field: value})
     g["status"] = "blocked"
     assert update(g, "resume", **{field: value})["status"] == "queued"
+
+
+def test_default_finite_goal_auto_completes_without_review_deadlock():
+    g = goal()
+    assert g["independent_evidence_required"] is False
+    g = update(
+        g,
+        "evidence",
+        criterion=0,
+        reference="artifact:report",
+        satisfied=True,
+        note="Verified report receipt",
+    )
+    g = update(g, "complete", note="Delivered")
+    assert g["status"] == "complete"
+
+
+def test_default_ongoing_goal_continues_without_review_deadlock():
+    g = goal(kind="long", mode="ongoing")
+    assert g["independent_evidence_required"] is False
+    g = update(
+        g, "evidence", criterion=0, reference="metric:today", satisfied=True, note="Measured"
+    )
+    g = update(g, "assess", assessment="meeting", note="Target met today")
+    assert g["status"] == "waiting"
+    assert g["assessment"]["status"] == "meeting"
+    assert g["evidence"] == []
+
+
+def test_independent_evidence_opt_in_still_requires_review():
+    g = goal(independent_evidence_required=True)
+    assert g["independent_evidence_required"] is True
+    g = update(
+        g,
+        "evidence",
+        criterion=0,
+        reference="artifact:report",
+        satisfied=True,
+        note="Verified report receipt",
+    )
+    g = update(g, "complete", note="Delivered")
+    assert g["status"] == "review"
+    assert update(g, "approve")["status"] == "complete"
+
+
+def test_operator_can_reconcile_paused_or_blocked_goal():
+    for status in ("paused", "blocked"):
+        g = goal()
+        g["status"] = status
+        g["recovery_required"] = True
+        reconciled = update(g, "reconciled", note="Verified external state")
+        assert reconciled["recovery_required"] is False
+        assert reconciled["checkpoint"] == "Verified external state"

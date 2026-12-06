@@ -570,3 +570,110 @@ async def test_goal_completion_blocks_only_after_actual_usd_spend_reaches_ceilin
     assert calls == 1
     assert result["status"] == "blocked"
     assert f"bound by parent goal {parent['id']}" in result["blocker"]
+
+
+@pytest.mark.asyncio
+async def test_graceful_cancel_does_not_increment_failures_or_require_recovery(db):  # noqa: F811
+    """Daemon shutdown / operator cancel leaves failures=0 and recovery_required=False on zero-write run."""
+    import asyncio
+
+    g = store.create(
+        db, CreateGoal(objective="Deliver report", success_criteria=["Delivered"]), "operator"
+    )
+    claimed, attempt = store.claim(db)
+    started = asyncio.Event()
+
+    async def slow_execute(**kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    controller = GoalController(
+        SimpleNamespace(execute=slow_execute), SimpleNamespace(tenant_id=db, manifest_dir="unused")
+    )
+    with patch(
+        "robothor.engine.config.load_agent_config_or_broken", return_value=SimpleNamespace()
+    ):
+        task = asyncio.create_task(controller.execute(claimed, attempt))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    after = store.get(db, g["id"])
+    assert after["status"] == "queued"
+    assert after["failures"] == 0
+    assert after.get("no_progress_runs", 0) == 0
+    assert after["recovery_required"] is False
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_interval_defaults_to_five_seconds_and_is_used(db):  # noqa: F811
+    import asyncio
+
+    import robothor.goals.controller as controller_mod
+
+    assert getattr(controller_mod, "HEARTBEAT_INTERVAL_SECONDS", None) == 5
+
+    store.create(
+        db, CreateGoal(objective="Deliver report", success_criteria=["Delivered"]), "operator"
+    )
+    claimed, attempt = store.claim(db)
+    timeouts: list[float] = []
+    real_wait = asyncio.wait
+
+    async def spy_wait(aws, *, timeout=None, **kwargs):
+        timeouts.append(timeout)
+        return await real_wait(aws, timeout=timeout, **kwargs)
+
+    async def quick_execute(**kwargs):
+        return AgentRun(status=RunStatus.COMPLETED)
+
+    controller = GoalController(
+        SimpleNamespace(execute=quick_execute), SimpleNamespace(tenant_id=db, manifest_dir="unused")
+    )
+    with (
+        patch("robothor.engine.config.load_agent_config_or_broken", return_value=SimpleNamespace()),
+        patch("robothor.goals.controller.asyncio.wait", side_effect=spy_wait),
+    ):
+        await controller.execute(claimed, attempt)
+    assert timeouts == [5]
+
+
+@pytest.mark.asyncio
+async def test_capture_and_prune_still_run_while_paced(db):  # noqa: F811
+    import time
+
+    controller = GoalController(
+        SimpleNamespace(execute=AsyncMock()), SimpleNamespace(tenant_id=db, manifest_dir="unused")
+    )
+    controller._last_run = time.monotonic()  # currently paced
+    controller._last_capture = 0.0  # capture/prune overdue
+    assert controller._paced()
+
+    with (
+        patch("robothor.goals.events.capture") as mock_capture,
+        patch("robothor.goals.store.prune") as mock_prune,
+        patch("robothor.goals.store.claim") as mock_claim,
+    ):
+        await controller.tick()
+
+    mock_capture.assert_called_once_with(db)
+    mock_prune.assert_called_once_with(db)
+    mock_claim.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_tick_runs_at_most_one_goal_even_when_pacing_is_zero(db):  # noqa: F811
+    """Dead while-True loop is removed: one tick claims at most one goal."""
+    store.create(
+        db, CreateGoal(objective="Deliver report", success_criteria=["Delivered"]), "operator"
+    )
+    runner = SimpleNamespace(execute=AsyncMock(return_value=AgentRun(status=RunStatus.COMPLETED)))
+    controller = GoalController(runner, SimpleNamespace(tenant_id=db, manifest_dir="unused"))
+    with (
+        patch("robothor.engine.config.load_agent_config_or_broken", return_value=SimpleNamespace()),
+        patch("robothor.goals.events.capture"),
+        patch("robothor.goals.controller.MIN_RUN_INTERVAL_SECONDS", 0),
+    ):
+        await controller.tick()
+    assert runner.execute.call_count == 1
