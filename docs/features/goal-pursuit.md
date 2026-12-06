@@ -58,6 +58,7 @@ genus goals --tenant example pause GOAL_ID
 genus goals --tenant example create "Prepare the report" --criterion "Report delivered" --cost-budget-usd 25 --max-attempts 20 --deadline-seconds 604800
 genus goals --tenant example resume GOAL_ID --cost-budget-usd 50
 genus goals --tenant example resume GOAL_ID --clear-cost-budget
+genus goals --tenant example reconcile GOAL_ID --note "Verified external state"
 genus goals --tenant example update GOAL_ID --file update.json
 ```
 
@@ -117,17 +118,22 @@ them. Either behaviour would otherwise be permanent â€” nothing expires a link â
 so `update_pursuit_goal` also takes `unlink_task` with a `task_id`, which is
 allowed while a goal is held precisely because that is when it matters.
 
-Goal tool admission checks the lease and lifecycle state. A recovered execution
-must inspect prior tool results and external state and record `reconciled` before
-mutating tools are allowed. CRM tasks created within an execution are linked in
-the same transaction and deduplicated across retries by goal, title, body and
-assignee. Execution children also deduplicate. External actions retain their
-existing idempotency contracts; the recovery gate does not claim exactly-once
-external execution.
+Goal tool admission checks the lease and lifecycle state. When an interrupted
+execution or expired lease leaves unresolved mutating effects in
+`agent_runtime_effects`, `recovery_required` is set so prior tool results and
+external state are inspected and `reconciled` is recorded (by the agent, via
+`genus goals reconcile`, or via **Reconcile & resume** in the Goals view) before
+mutating tools are allowed. Clean restarts, operator pauses, and zero-write runs
+do not wedge goals in recovery or count as agent failures. CRM tasks created
+within an execution are linked in the same transaction and deduplicated across
+retries by goal, title, body and assignee. Execution children also deduplicate.
+External actions retain their existing idempotency contracts; the recovery gate
+does not claim exactly-once external execution.
 
 Leases renew every five seconds and expire after 90 seconds. Usage snapshots are
 saved with lease renewals. A recovered lease bills its saved usage once and
-preserves a reconciliation requirement. Token counts (`tokens_used`) are tracked
+preserves a reconciliation requirement when unresolved effects exist. Token
+counts (`tokens_used`) are tracked
 as read-only usage telemetry across coordinator runs, spawned runs, and execution
 children, never as a cap or blocker. Optional monetary budgets (`cost_budget_usd`)
 enforce actual USD spend across the goal and its execution children; separately
@@ -175,11 +181,14 @@ A finite goal cannot complete with unfinished execution children. Ongoing
 assessments require fresh evidence for each period and have a default daily review.
 
 Task-change wake records commit in the same PostgreSQL transaction as task updates.
-Existing Redis streams are replayed into a durable inbox with transactional
-per-tenant cursors and idempotent event IDs. Only explicitly tenant-scoped events
-can match a watch, and only event types some goal is currently waiting on are
-stored at all; cursors still advance across every stream, so a watch registered
-later starts from now rather than replaying a backlog. Processed events are kept
+Waiting on a task that is already `DONE` or `CANCELED` keeps the goal queued so
+it inspects the result on the next turn instead of sleeping until its fallback
+review. Existing Redis streams are replayed into a durable inbox with
+transactional per-tenant cursors and idempotent event IDs. Tenant-scoped events
+match their tenant, and untagged events belong to the root/default tenant only.
+When no goal is waiting on events, cursors fast-forward via `XREVRANGE count=1`
+instead of scanning idle streams, so a watch registered later starts from now
+rather than replaying a backlog. Processed events are kept
 seven days and goal history 180 days, trimmed on the same once-a-minute timer as
 capture. Event capture runs at most once a minute between coordination
 turns. No new external watcher integrations are installed. Every wait has a timed
