@@ -80,9 +80,15 @@ SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
 fail() {
     log "FAILED: $*"
-    # Page the operator — a backup that quietly stops running is the whole risk.
+    # Page the operator with a stable dedup key and plain-English body — a
+    # backup that quietly stops running is the whole risk.
     if [[ -x "$(dirname "${BASH_SOURCE[0]}")/send_failure_alert.sh" ]]; then
-        "$(dirname "${BASH_SOURCE[0]}")/send_failure_alert.sh" "offsite-backup: $*" || true
+        "$(dirname "${BASH_SOURCE[0]}")/send_failure_alert.sh" \
+            "offsite-backup" \
+            "🔴 Offsite backup failed: $*
+
+Impact: Offsite backup was not refreshed.
+Next step: Inspect ${LOG} and verify rclone connectivity to ${REMOTE:-<unset>}." || true
     fi
     exit 1
 }

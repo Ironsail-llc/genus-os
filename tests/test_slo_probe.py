@@ -705,21 +705,19 @@ class TestTheGuardrailWatchStalenessSlo:
     report whose absence it was supposed to detect. A daily unit that stops
     running produces no report, so nothing said so."""
 
-    def test_a_daily_report_that_has_not_run_in_26h_pages(self, tmp_path: Path):
+    def test_a_daily_report_that_has_not_run_in_26h_logs_without_paging(self, tmp_path: Path):
         healthy_tree(tmp_path)
         env = base_env(tmp_path)
         units = healthy_units()
         units["robothor-guardrail-watch.service"]["ExecMainExitTimestamp"] = systemctl_stamp(30)
         with_units(tmp_path, env, units)
         log = with_recording_alert(tmp_path, env)
-        run_probe(env)
-        assert log.exists(), "a daily report 30h since its last run must page"
-        body = log.read_text()
-        assert "slo:guardrail-watch-stale" in body
-        assert "--- 43200" in body, "S8 carries a 12h cooldown"
+        result = run_probe(env)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not log.exists(), "advisory guardrail-watch staleness must never page Telegram"
+        assert "30h" in (result.stdout + result.stderr)
 
-    def test_an_unexpected_exit_status_pages_even_when_it_is_recent(self, tmp_path: Path):
-        """Status 2 is not a vocabulary the daily report has: it died."""
+    def test_an_unexpected_exit_status_logs_without_paging(self, tmp_path: Path):
         healthy_tree(tmp_path)
         env = base_env(tmp_path)
         units = healthy_units()
@@ -727,20 +725,20 @@ class TestTheGuardrailWatchStalenessSlo:
         units["robothor-guardrail-watch.service"]["ExecMainStatus"] = "2"
         with_units(tmp_path, env, units)
         log = with_recording_alert(tmp_path, env)
-        run_probe(env)
-        assert log.exists() and "slo:guardrail-watch-stale" in log.read_text()
+        result = run_probe(env)
+        assert result.returncode == 0
+        assert not log.exists(), "guardrail-watch-stale must not page Telegram"
 
-    def test_a_unit_that_never_completed_is_a_breach_not_silence(self, tmp_path: Path):
-        """No exit timestamp, no marker, and a box that has been up for a
-        month: the report really has never completed here."""
+    def test_a_unit_that_never_completed_logs_without_paging(self, tmp_path: Path):
         healthy_tree(tmp_path)
         env = base_env(tmp_path)
         units = healthy_units()
         units["robothor-guardrail-watch.service"]["ExecMainExitTimestamp"] = ""
         with_units(tmp_path, env, units)
         log = with_recording_alert(tmp_path, env)
-        run_probe(env)
-        assert log.exists(), "no run has ever completed — that is the breach, not no news"
+        result = run_probe(env)
+        assert result.returncode == 0
+        assert not log.exists(), "guardrail-watch-stale must not page Telegram"
 
     def test_a_healthy_daily_report_is_silent(self, tmp_path: Path):
         healthy_tree(tmp_path)
@@ -798,9 +796,9 @@ class TestS8MeasuresWhetherTheReportRanNotWhetherItFoundNothing:
         assert result.returncode == 0, result.stdout + result.stderr
 
     @pytest.mark.parametrize("result_value", ["timeout", "signal", "core-dump"])
-    def test_a_run_that_did_not_complete_is_a_breach(self, tmp_path: Path, result_value: str):
-        """These are the Results that mean the report stopped mid-way: nothing
-        it carries reached anyone, and no OnFailure= says which half ran."""
+    def test_a_run_that_did_not_complete_is_reported_without_paging(
+        self, tmp_path: Path, result_value: str
+    ):
         healthy_tree(tmp_path)
         env = base_env(tmp_path)
         with_units(
@@ -814,16 +812,13 @@ class TestS8MeasuresWhetherTheReportRanNotWhetherItFoundNothing:
         )
         log = with_recording_alert(tmp_path, env)
 
-        run_probe(env)
+        result = run_probe(env)
+        assert result.returncode == 0
+        assert not log.exists(), "guardrail-watch-stale must not page Telegram"
+        rows = [r for r in run_probe_report(env).stdout.splitlines() if "S8" in r]
+        assert rows and rows[0].endswith("BREACH") and result_value in rows[0]
 
-        assert log.exists(), f"Result={result_value} is a report that never finished"
-        body = log.read_text()
-        assert "slo:guardrail-watch-stale" in body
-        assert result_value in body, "the page must name what systemd actually said"
-
-    def test_a_stale_run_is_a_breach_however_it_exited(self, tmp_path: Path):
-        """Freshness is the measurement. A findings-exit 30h ago is still a
-        report that has not run since yesterday."""
+    def test_a_stale_run_is_reported_in_report_mode_without_paging(self, tmp_path: Path):
         healthy_tree(tmp_path)
         env = base_env(tmp_path)
         with_units(
@@ -837,10 +832,11 @@ class TestS8MeasuresWhetherTheReportRanNotWhetherItFoundNothing:
         )
         log = with_recording_alert(tmp_path, env)
 
-        run_probe(env)
-
-        assert log.exists(), "30h since the last completed run is the breach S8 exists for"
-        assert "slo:guardrail-watch-stale" in log.read_text()
+        result = run_probe(env)
+        assert result.returncode == 0
+        assert not log.exists()
+        rows = [r for r in run_probe_report(env).stdout.splitlines() if "S8" in r]
+        assert rows and rows[0].endswith("BREACH") and "30h" in rows[0]
 
 
 class TestS8SurvivesAReboot:
@@ -902,21 +898,18 @@ class TestS8SurvivesAReboot:
         )
         assert "marker" in result.stdout.lower()
 
-    def test_a_stale_marker_still_breaches(self, tmp_path: Path):
-        """(b) The fallback is a measurement, not an excuse: a marker 30h old
-        is still a daily report that has not run since the day before."""
+    def test_a_stale_marker_still_reports_breach_without_paging(self, tmp_path: Path):
         healthy_tree(tmp_path)
         env = base_env(tmp_path)
         self._forgotten_stamp(tmp_path, env)
         write_guardrail_marker(tmp_path, age_hours=30)
         log = with_recording_alert(tmp_path, env)
 
-        run_probe(env)
-
-        assert log.exists(), "30h since the last completed run is a breach however it was measured"
-        body = log.read_text()
-        assert "slo:guardrail-watch-stale" in body
-        assert "30" in body, "the page must carry the AGE"
+        result = run_probe(env)
+        assert result.returncode == 0
+        assert not log.exists()
+        rows = [r for r in run_probe_report(env).stdout.splitlines() if "S8" in r]
+        assert rows and rows[0].endswith("BREACH") and "30h" in rows[0]
 
     def test_a_box_that_just_booted_is_unevaluated_not_a_breach(self, tmp_path: Path):
         """(c) No timestamp, no marker, up two hours: the 08:30 slot has not
@@ -942,46 +935,33 @@ class TestS8SurvivesAReboot:
             f"version of the false page this branch removes: {output}"
         )
 
-    def test_a_long_uptime_with_no_marker_is_still_a_breach(self, tmp_path: Path):
-        """(d) Up 40 hours, no marker, no timestamp: the daily report really
-        has not completed here, and the boot excuse has expired."""
+    def test_a_long_uptime_with_no_marker_reports_breach_without_paging(self, tmp_path: Path):
         healthy_tree(tmp_path)
         env = base_env(tmp_path)
         self._forgotten_stamp(tmp_path, env)
         env["ROBOTHOR_SLO_UPTIME_FILE"] = str(write_uptime(tmp_path, 40))
         log = with_recording_alert(tmp_path, env)
 
-        run_probe(env)
+        result = run_probe(env)
+        assert result.returncode == 0
+        assert not log.exists()
+        rows = [r for r in run_probe_report(env).stdout.splitlines() if "S8" in r]
+        assert rows and rows[0].endswith("BREACH")
 
-        assert log.exists(), (
-            "40h of uptime with no completed run and no marker is the breach "
-            "S8 exists for — the reboot fallback must not swallow it"
-        )
-        assert "slo:guardrail-watch-stale" in log.read_text()
-
-    def test_an_unreadable_uptime_source_falls_back_to_the_breach(self, tmp_path: Path):
-        """A probe that cannot read /proc/uptime must not invent an excuse.
-        Unknown uptime reads as the old behaviour, which errs towards paging."""
+    def test_an_unreadable_uptime_source_reports_breach_without_paging(self, tmp_path: Path):
         healthy_tree(tmp_path)
         env = base_env(tmp_path)
         self._forgotten_stamp(tmp_path, env)
         env["ROBOTHOR_SLO_UPTIME_FILE"] = str(tmp_path / "no-such-uptime")
         log = with_recording_alert(tmp_path, env)
 
-        run_probe(env)
+        result = run_probe(env)
+        assert result.returncode == 0
+        assert not log.exists()
+        rows = [r for r in run_probe_report(env).stdout.splitlines() if "S8" in r]
+        assert rows and rows[0].endswith("BREACH")
 
-        assert log.exists(), "an unknown uptime must not become a silent pass"
-
-    def test_a_stale_marker_beats_the_uptime_excuse(self, tmp_path: Path):
-        """Order matters, and it is not negotiable: the marker is EVIDENCE,
-        uptime is only an excuse for the ABSENCE of evidence.
-
-        A box rebooted two hours ago whose marker says the last completed run
-        was 30h back has genuinely missed a daily run — the boot is not what
-        stopped it, and the marker proves the report was capable of running on
-        this box. Checking uptime first would turn every reboot into a 26-hour
-        amnesty during which a genuinely dead watchdog pages nobody.
-        """
+    def test_a_stale_marker_beats_the_uptime_excuse_in_report(self, tmp_path: Path):
         healthy_tree(tmp_path)
         env = base_env(tmp_path)
         self._forgotten_stamp(tmp_path, env)
@@ -989,26 +969,13 @@ class TestS8SurvivesAReboot:
         env["ROBOTHOR_SLO_UPTIME_FILE"] = str(write_uptime(tmp_path, 2))
         log = with_recording_alert(tmp_path, env)
 
-        run_probe(env)
-
-        assert log.exists(), (
-            "a fresh boot must not excuse a marker that says the report "
-            "stopped running 30h ago — evidence outranks the excuse"
-        )
-        body = log.read_text()
-        assert "slo:guardrail-watch-stale" in body
-        assert "30" in body, body
+        result = run_probe(env)
+        assert result.returncode == 0
+        assert not log.exists()
+        rows = [r for r in run_probe_report(env).stdout.splitlines() if "S8" in r]
+        assert rows and rows[0].endswith("BREACH") and "30h" in rows[0]
 
     def test_a_future_dated_marker_is_unusable_not_the_freshest_run(self, tmp_path: Path):
-        """A marker dated in the future is evidence of nothing.
-
-        `now - marker` goes negative when the clock jumps forward, when NTP
-        corrects a box that booted with a bad RTC, or when a marker is restored
-        from a box in another zone. Read arithmetically that is "completed -4h
-        ago", i.e. the freshest possible run — a dead watchdog reported as
-        healthier than a healthy one, and permanently, because the condition
-        does not age out. Unusable has to mean unusable.
-        """
         healthy_tree(tmp_path)
         env = base_env(tmp_path)
         self._forgotten_stamp(tmp_path, env)
@@ -1017,14 +984,11 @@ class TestS8SurvivesAReboot:
 
         result = run_probe(env)
 
-        assert log.exists(), "a marker from the future must never read as a fresh run"
-        body = log.read_text()
-        assert "slo:guardrail-watch-stale" in body
-        assert "future" in body.lower(), "the page must say what is wrong with the marker"
-        assert "clock" in body.lower(), "and name the cause the operator has to go fix"
-        assert "-4h" not in result.stdout, (
-            f"a negative age must never be printed as an age: {result.stdout}"
-        )
+        assert result.returncode == 0
+        assert not log.exists(), "guardrail-watch-stale must not page Telegram"
+        assert "-4h" not in result.stdout
+        rows = [r for r in run_probe_report(env).stdout.splitlines() if "S8" in r]
+        assert rows and rows[0].endswith("BREACH") and "FUTURE" in rows[0]
 
     def test_report_mode_shows_the_same_reasoning(self, tmp_path: Path):
         """--report is the daily surface's only view of S8, and it must not be
@@ -1089,18 +1053,20 @@ class TestTheLivenessSlo:
 
 
 class TestASystemctlThatCannotAnswerIsUnevaluated:
-    def test_no_systemctl_is_unevaluated_and_loud(self, tmp_path: Path):
+    def test_no_systemctl_single_blip_exits_zero_consecutive_fails(self, tmp_path: Path):
         healthy_tree(tmp_path)
         env = base_env(tmp_path, ROBOTHOR_SLO_SYSTEMCTL_CMD="/bin/false")
         log = with_recording_alert(tmp_path, env)
-        result = run_probe(env)
-        output = result.stdout + result.stderr
-        assert "UNEVALUATED" in output
-        assert not log.exists(), "an unevaluated SLO is not a breach — it must not page"
-        assert result.returncode != 0, (
-            "S5 and S8 unmeasured is the inert-control state; the unit's "
-            "OnFailure= is the only voice it has"
-        )
+
+        first = run_probe(env)
+        assert "UNEVALUATED" in first.stdout + first.stderr
+        assert not log.exists()
+        assert first.returncode == 0, "a single transient unevaluated check must not fail/page"
+
+        second = run_probe(env)
+        assert "UNEVALUATED" in second.stdout + second.stderr
+        assert not log.exists()
+        assert second.returncode != 0, "persistent unevaluated checks must fail loudly"
 
 
 # ── S2 / S6: the database-backed SLOs ────────────────────────────────────────
@@ -1164,19 +1130,33 @@ class TestAnUnevaluatedSloIsLoud:
     prints UNEVALUATED and pages nothing — so the ONLY way that reaches an
     operator is a non-zero exit firing the unit's own OnFailure=."""
 
-    def test_a_psql_failure_pages_nothing_and_fails_the_unit(self, tmp_path: Path):
+    def test_a_psql_failure_holds_single_blip_and_fails_on_consecutive(self, tmp_path: Path):
         healthy_tree(tmp_path)
         install_fake_psql(tmp_path, exit_code=2)
         env = db_env(tmp_path, ROBOTHOR_SLO_PSQL_CMD=str(tmp_path / "bin" / "psql"))
         log = with_recording_alert(tmp_path, env)
-        result = run_probe(env)
-        output = result.stdout + result.stderr
-        assert "UNEVALUATED" in output, output
-        assert not log.exists(), "an unevaluated SLO is not a breach — it must not page"
-        assert result.returncode != 0, (
-            "a database the probe cannot reach leaves S2 and S6 unmeasured; "
-            "exiting 0 makes the whole DB half of the dead-man inert and silent"
-        )
+
+        first = run_probe(env)
+        assert "UNEVALUATED" in first.stdout + first.stderr
+        assert not log.exists()
+        assert first.returncode == 0, "a single transient psql blip must not exit 1 / page hourly"
+
+        second = run_probe(env)
+        assert "UNEVALUATED" in second.stdout + second.stderr
+        assert not log.exists()
+        assert second.returncode != 0, "consecutive unevaluated checks must fail loudly"
+
+    def test_healthy_run_resets_unevaluated_streak(self, tmp_path: Path):
+        healthy_tree(tmp_path)
+        install_fake_psql(tmp_path, exit_code=2)
+        env = db_env(tmp_path, ROBOTHOR_SLO_PSQL_CMD=str(tmp_path / "bin" / "psql"))
+        with_recording_alert(tmp_path, env)
+
+        assert run_probe(env).returncode == 0  # streak 1/2
+        install_fake_psql(tmp_path, beats=12)
+        assert run_probe(env).returncode == 0  # healthy -> streak resets to 0
+        install_fake_psql(tmp_path, exit_code=2)
+        assert run_probe(env).returncode == 0  # fresh transient blip 1/2 -> still 0
 
     def test_the_disabled_switch_is_not_a_failure(self, tmp_path: Path):
         """ROBOTHOR_SLO_DB_CHECKS=0 is a deliberate operator choice, not an
@@ -1314,6 +1294,8 @@ class TestTheHopTargetsAnOsAccountNeverTheRole:
         env = self._hop_env(tmp_path)
         log = with_recording_alert(tmp_path, env)
 
+        first = run_probe(env)
+        assert first.returncode == 0
         result = run_probe(env)
 
         output = result.stdout + result.stderr
@@ -1326,7 +1308,7 @@ class TestTheHopTargetsAnOsAccountNeverTheRole:
             "confusing error"
         )
         assert not log.exists(), "an unevaluated SLO is not a breach — it must not page"
-        assert result.returncode != 0, "an unmeasurable SLO must fail its own unit"
+        assert result.returncode != 0, "persistent unmeasurable SLO must fail its own unit"
 
     def test_a_hop_that_fails_is_unevaluated_and_names_the_identity(self, tmp_path: Path):
         healthy_tree(tmp_path)
@@ -1341,6 +1323,7 @@ class TestTheHopTargetsAnOsAccountNeverTheRole:
         env = self._hop_env(tmp_path)
         log = with_recording_alert(tmp_path, env)
 
+        assert run_probe(env).returncode == 0
         result = run_probe(env)
 
         output = result.stdout + result.stderr
@@ -1366,6 +1349,7 @@ class TestTheHopTargetsAnOsAccountNeverTheRole:
         )
         log = with_recording_alert(tmp_path, env)
 
+        assert run_probe(env).returncode == 0
         result = run_probe(env)
 
         output = result.stdout + result.stderr

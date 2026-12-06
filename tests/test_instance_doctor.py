@@ -637,15 +637,14 @@ def test_doctor_runs_in_the_db_free_block(monkeypatch, capsys):
     assert out.index("SENTINEL-DOCTOR-RAN") < out.index("DATABASE")
 
 
-def test_doctor_findings_fail_the_watch(monkeypatch):
-    """Findings must reach the operator: rc=1 fires the unit's OnFailure pager.
-    The suppression path is the allow file, not a swallowed exit code."""
+def test_doctor_findings_are_advisory_and_exit_zero(monkeypatch):
+    """Advisory doctor findings are logged cleanly without failing the report unit."""
     _stub_sibling_checks(monkeypatch, gw)
     monkeypatch.setattr(gw, "check_soak_deadlines", lambda: None)
     monkeypatch.setattr(gw, "check_dropin_drift", lambda: None)
     monkeypatch.setattr(gw, "check_host_script_drift", lambda pairs=None: None)
     monkeypatch.setattr(gw, "check_instance_manifests", lambda: True)
-    monkeypatch.setattr(gw, "_run_db_dependent_checks", lambda: None)
+    monkeypatch.setattr(gw, "_run_db_dependent_checks", lambda *args, **kwargs: None)
     monkeypatch.setattr(gw, "check_instance_doctor", lambda script=None: False)
 
-    assert gw.main() == 1
+    assert gw.main() == 0

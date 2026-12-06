@@ -864,7 +864,8 @@ class TestUndeliverablePageIsSpooled:
         run_send(tmp_path, base_env(tmp_path, **FAKE_TOKEN_ENV))
         text = spooled(tmp_path)[0].read_text()
         assert text.startswith("🔴 robothor-sample.service FAILED on ")
-        assert "no consequence mapped" in text, "the consequence line must be spooled too"
+        assert "no consequence mapped" not in text
+        assert "stopped with an error" in text, "the consequence line must be spooled too"
 
     def test_a_missing_token_still_spools(self, tmp_path: Path):
         """The boot window that has no secrets is exactly the window whose
@@ -1842,3 +1843,20 @@ def test_a_hard_kill_still_pages(unit: Path):
         assert "SIGKILL" not in tokens and "SIGABRT" not in tokens, (
             f"{unit.name} treats a hard kill as success: {line}"
         )
+
+
+@pytest.mark.parametrize(
+    "unit_name",
+    [
+        "robothor-guardrail-watch.service",
+        "robothor-bench-rotation.service",
+        "robothor-memory-eval.service",
+    ],
+)
+def test_advisory_and_eval_units_do_not_page_on_failure(unit_name: str):
+    """Advisory/eval report units must never wire OnFailure=robothor-alert@."""
+    text = unit_directives(unit_text(unit_name))
+    offenders = [line for line in text.splitlines() if line.startswith("OnFailure=")]
+    assert not offenders, (
+        f"{unit_name} is an advisory/eval unit and must not page via OnFailure=: {offenders}"
+    )

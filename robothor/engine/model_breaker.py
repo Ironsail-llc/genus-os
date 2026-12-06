@@ -201,45 +201,74 @@ def _record_guardrail_event(message: str) -> None:
 
 
 def _notify_operator(model: str, message: str) -> None:
-    """Deliver the trip to the operator: DB escalation row + Telegram.
+    """Record a single-model breaker trip as a warning digest (never direct Telegram).
 
-    Deliberately NOT via ``notify_guardrail_alert`` — its template says the
-    guardrail "would have BLOCKED this call under enforce", which is false
-    here: the breaker always enforces (open models are skipped outright).
+    A single model tripping its breaker falls back automatically to the rest of
+    the chain, so paging the operator's phone for every single-model trip is
+    noise. Only total chain unavailability (:func:`notify_chain_exhausted`)
+    pages Telegram at critical level.
     """
     if _in_pytest():
         # Test sessions trip the process-global breaker against the shared
         # DB; 92 of the 145 production escalation rows were pytest fixture
-        # models. Never page the operator from a test run.
+        # models. Never alert the operator from a test run.
         logger.info("model breaker alert suppressed under pytest: %s", message)
+        return
+    try:
+        from robothor.engine.alerts import alert_sync
+
+        body = (
+            f"{message}\n\n"
+            f"Requests are automatically falling back to the next configured model. "
+            f"If this is the fleet primary, check the provider key/account."
+        )
+        logger.warning("model breaker trip for %s: %s", model, message)
+        delivered = alert_sync(
+            "warning",
+            f"Model circuit open: {model}",
+            body,
+            kind="model_breaker",
+        )
+        if not delivered:
+            logger.error(
+                "model breaker trip for %s could not be recorded in alert digest",
+                model,
+            )
+    except Exception as exc:  # noqa: BLE001 — an alert must never break a run
+        logger.error("model breaker could not alert the operator: %s", exc)
+
+
+def notify_chain_exhausted(models: list[str], reason: str) -> None:
+    """Page critical when the ENTIRE model chain is unavailable (no fallback left)."""
+    if _in_pytest():
+        logger.info("model chain exhausted alert suppressed under pytest: %s", models)
         return
     try:
         from robothor.constants import DEFAULT_TENANT
         from robothor.crm import dal
         from robothor.engine.feature_flags import _post_telegram
 
+        chain_text = ", ".join(models) if models else "(none)"
+        title = "All LLM models unavailable"
         body = (
-            f"{message}\n\n"
-            f"If this is the fleet primary, check the provider key/account — a "
-            f"dead primary previously went unnoticed for a month."
+            f"Every model in the chain failed or has an open circuit: {chain_text}.\n"
+            f"Last error: {reason}\n\n"
+            f"Impact: agent runs cannot complete until at least one provider recovers.\n"
+            f"Next step: check provider status, credentials, and local inference service."
         )
         notif_id = dal.send_notification(
             from_agent="engine",
             to_agent="main",
             notification_type="escalation",
-            subject=f"Model circuit open: {model}",
+            subject=title,
             body=body,
             tenant_id=DEFAULT_TENANT,
         )
-        delivered = _post_telegram(f"⚠️ {body}")
+        delivered = _post_telegram(f"🚨 <b>{title}</b>\n{body}")
         if not notif_id and not delivered:
-            logger.error(
-                "model breaker trip for %s was not delivered anywhere — "
-                "the operator has not been told",
-                model,
-            )
+            logger.error("model chain exhaustion alert was not delivered anywhere")
     except Exception as exc:  # noqa: BLE001 — an alert must never break a run
-        logger.error("model breaker could not alert the operator: %s", exc)
+        logger.error("model breaker could not page chain exhaustion: %s", exc)
 
 
 def _alert_operator(model: str, reason: str) -> None:

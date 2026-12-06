@@ -115,6 +115,7 @@ def test_alert_message_copy(alert_env):
     model_breaker._alert_operator("openrouter/x/model", "timeout after 120s")
 
     assert len(alert_env["notifications"]) == 1
+    assert alert_env["notifications"][0]["notification_type"] == "alert_digest"
     body = alert_env["notifications"][0]["body"]
     assert (
         f"model openrouter/x/model circuit OPEN "
@@ -124,7 +125,18 @@ def test_alert_message_copy(alert_env):
     assert "timeout after 120s" in body
     # The old borrowed guardrail template lied — the breaker always enforces.
     assert "would have BLOCKED" not in body
+    # Single-model trips fall back automatically and must NEVER page Telegram directly.
+    assert alert_env["telegram"] == []
+
+
+def test_chain_exhausted_pages_critical(alert_env):
+    """Only when the ENTIRE model chain is unavailable should Telegram be paged."""
+    model_breaker.notify_chain_exhausted(["openrouter/a", "openrouter/b"], "all providers 503")
+
     assert len(alert_env["telegram"]) == 1
+    assert "openrouter/a" in alert_env["telegram"][0]
+    assert len(alert_env["notifications"]) == 1
+    assert alert_env["notifications"][0]["notification_type"] == "escalation"
 
 
 def test_realert_within_dedup_window_is_suppressed(alert_env, monkeypatch):

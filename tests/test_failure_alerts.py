@@ -558,7 +558,11 @@ class TestConsequenceLine:
         return page_text(log)
 
     def test_wal_offsite_names_the_pitr_recovery_point(self, tmp_path: Path):
-        text = self.page_for(tmp_path, "robothor-wal-offsite.service")
+        text = self.page_for(
+            tmp_path,
+            "robothor-wal-offsite.service",
+            ROBOTHOR_ALERT_MIN_CONSECUTIVE="1",
+        )
         assert "PITR" in text
         assert "15 min" in text
 
@@ -582,7 +586,8 @@ class TestConsequenceLine:
         must not be misdiagnosed as the robothor agent engine being down."""
         text = self.page_for(tmp_path, "search-engine-reindex.service")
         assert "Agents are DOWN" not in text
-        assert "(no consequence mapped — add one in send_failure_alert.sh)" in text
+        assert "no consequence mapped" not in text
+        assert "stopped with an error" in text
 
     def test_vision_says_presence_and_face_recognition_are_blind(self, tmp_path: Path):
         text = self.page_for(tmp_path, "robothor-vision.service")
@@ -595,9 +600,8 @@ class TestConsequenceLine:
         for unit in ("cloud-provision.service", "agent-supervision.service"):
             text = self.page_for(tmp_path, unit)
             assert "Vision capture is down" not in text, unit
-            assert (
-                "(no consequence mapped — add one in send_failure_alert.sh)" in text
-            ), unit
+            assert "no consequence mapped" not in text, unit
+            assert "stopped with an error" in text, unit
 
     # ── the watchdogs' own OnFailure pages ───────────────────────────────────
     #
@@ -641,32 +645,39 @@ class TestConsequenceLine:
         assert "no consequence mapped" not in text
         assert "secrets" in text.lower()
 
-    def test_the_four_mapped_watchdog_units_exist(self):
-        """A consequence for a unit that does not exist is a comment.
-
-        Each arm is keyed on a real unit's name, so if one is renamed the map
-        goes stale silently — the page would fall back to the maintainer note
-        the four tests above exist to keep off the operator's phone.
-        """
+    def test_the_paging_watchdog_units_exist(self):
+        """Paging watchdogs carry OnFailure=robothor-alert@%n.service; advisory
+        report units like guardrail-watch intentionally do not."""
         unit_dir = REPO_ROOT / "infra" / "systemd"
         for unit in (
             "robothor-backup-volume-guard.service",
             "robothor-slo.service",
             "robothor-restore-drill.service",
-            "robothor-guardrail-watch.service",
         ):
             assert (unit_dir / unit).exists(), f"{unit} has no repo mirror"
             assert "OnFailure=robothor-alert@%n.service" in (unit_dir / unit).read_text(), (
                 f"{unit} does not page on failure, so its consequence arm is dead code"
             )
+        gw_unit = unit_dir / "robothor-guardrail-watch.service"
+        assert gw_unit.exists()
+        gw_directives = [
+            line.strip()
+            for line in gw_unit.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith(("#", ";"))
+        ]
+        assert not any(line.startswith("OnFailure=") for line in gw_directives)
 
-    def test_an_unmapped_unit_says_so_instead_of_inventing_one(self, tmp_path: Path):
-        """A wrong consequence is worse than an absent one — the default has
-        to read as a gap in the map, and as a chore to close it."""
+    def test_fleet_guard_has_plain_english_consequence(self, tmp_path: Path):
+        text = self.page_for(tmp_path, "robothor-fleet-guard.service")
+        assert "no consequence mapped" not in text
+        assert "fleet" in text.lower()
+
+    def test_an_unmapped_unit_uses_plain_english_without_developer_notes(self, tmp_path: Path):
+        """Operator pages must never leak maintainer notes like 'add one in send_failure_alert.sh'."""
         text = self.page_for(tmp_path, "robothor-something-new.service")
-        assert (
-            "(no consequence mapped — add one in send_failure_alert.sh)" in text
-        )
+        assert "no consequence mapped" not in text
+        assert "add one in" not in text
+        assert "stopped with an error" in text
 
     def test_the_consequence_is_the_second_line_of_the_page(self, tmp_path: Path):
         """Telegram truncates the preview; the consequence must be visible
@@ -832,3 +843,69 @@ class TestDeliveryIsAnnounced:
         result = run_send(tmp_path, "robothor-engine.service", dict(self.ENV))
         assert result.returncode != 0
         assert "delivered page for" not in result.stdout + result.stderr
+
+
+class TestConsecutiveFailureGating:
+    """Periodic retryable timers like wal-offsite (every 15m) must not wake
+    the operator on a single transient blip."""
+
+    ENV = {"ROBOTHOR_TELEGRAM_BOT_TOKEN": "tok123", "ROBOTHOR_TELEGRAM_CHAT_ID": "42"}
+
+    def test_wal_offsite_single_transient_failure_is_held(self, tmp_path: Path):
+        log = fake_curl(tmp_path)
+        result = run_send(tmp_path, "robothor-wal-offsite.service", dict(self.ENV))
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert curl_call_count(log) == 0, "1st transient wal-offsite failure must not page"
+        assert "holding page" in (result.stdout + result.stderr).lower()
+
+    def test_wal_offsite_second_consecutive_failure_pages(self, tmp_path: Path):
+        log = fake_curl(tmp_path)
+        first = run_send(tmp_path, "robothor-wal-offsite.service", dict(self.ENV))
+        assert first.returncode == 0
+        assert curl_call_count(log) == 0
+
+        second = run_send(tmp_path, "robothor-wal-offsite.service", dict(self.ENV))
+        assert second.returncode == 0, second.stdout + second.stderr
+        assert curl_call_count(log) == 1, "2nd consecutive wal-offsite failure must page"
+        assert "PITR" in page_text(log)
+
+    def test_wal_offsite_recovery_marker_resets_streak(self, tmp_path: Path):
+        import time as _time
+
+        log = fake_curl(tmp_path)
+        run_send(tmp_path, "robothor-wal-offsite.service", dict(self.ENV))
+        assert curl_call_count(log) == 0
+
+        # Simulate a successful run stamping last-wal-offsite-ok strictly newer than the failure
+        backup_state = tmp_path / "backup-state"
+        backup_state.mkdir(parents=True, exist_ok=True)
+        marker = backup_state / "last-wal-offsite-ok"
+        marker.write_text("2026-12-06T03:15:00+00:00 000000010000000000000001\n")
+        future = _time.time() + 10
+        os.utime(marker, (future, future))
+
+        second = run_send(tmp_path, "robothor-wal-offsite.service", dict(self.ENV))
+        assert second.returncode == 0
+        assert curl_call_count(log) == 0, "a recovery between blips must reset the streak"
+
+
+class TestTwoArgCallersUseStableDedupKeys:
+    """thermal-guard, boot-guard, and backup-offsite must pass a stable dedup key
+    plus a plain-English body (2-arg form), never dynamic strings in $1."""
+
+    def test_thermal_guard_uses_two_arg_stable_keys(self):
+        src = (REPO_ROOT / "scripts" / "thermal-guard.sh").read_text()
+        assert '"thermal-critical"' in src
+        assert '"thermal-warn"' in src
+        assert '"THERMAL-CRITICAL ${max_c}C' not in src
+        assert '"THERMAL-WARN ${max_c}C' not in src
+
+    def test_boot_guard_uses_two_arg_stable_key(self):
+        src = (REPO_ROOT / "scripts" / "boot-guard.sh").read_text()
+        assert '"boot-loop"' in src
+        assert '"BOOT-LOOP $count' not in src
+
+    def test_backup_offsite_uses_two_arg_stable_key(self):
+        src = (REPO_ROOT / "scripts" / "backup-offsite.sh").read_text()
+        assert '"offsite-backup"' in src
+        assert '"offsite-backup: $*"' not in src

@@ -81,7 +81,8 @@ To clear once the cause is fixed:
     sudo systemctl start ollama robothor-engine
 MSG
     "${ROBOTHOR_WORKSPACE:-/opt/robothor}/scripts/send_failure_alert.sh" \
-        "BOOT-LOOP $count boots in ${WINDOW}s — inference inhibited, box left idle" || true
+        "boot-loop" \
+        "🚨 Crash-loop protection triggered: ${count} reboots in ${WINDOW}s. Local inference has been paused so the host stays reachable. Check 'journalctl -b -1 -u robothor-thermal-guard -u robothor-engine', then remove ${INHIBIT} and ${HIST} once resolved." || true
     exit 0
 fi
 
