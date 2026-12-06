@@ -173,12 +173,7 @@ def _runaway(session: Any, agent_config: Any, state: GuardState) -> bool:
 
 
 def _spawn_hard_cap_alert(session: Any, agent_config: Any, used: int) -> None:
-    """Fire-and-forget, through the task registry.
-
-    NOT a bare `create_task`: the loop only weakly references those and can GC
-    one before it runs, losing exactly the alert we can least afford to lose
-    (audit 2026-05-29).
-    """
+    """Fire-and-forget through the task registry (avoids weak-ref GC loss)."""
     try:
         from robothor.engine import alerts
         from robothor.engine.task_registry import get_task_registry

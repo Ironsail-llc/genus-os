@@ -205,13 +205,14 @@ async def alert(
         # channel: no page, no webhook, and a row in a type the operator's
         # heartbeat does not read. Checked before the channel switch so a
         # future channel cannot be added past it.
+        _tn_kw: dict[str, Any] = {"tenant_id": tenant_id} if tenant_id else {}
         return await _write_notification(
             BENCHMARK_DIGEST_TYPE,
             level,
             f"{BENCHMARK_SUBJECT_TAG} {title}",
             body,
             metadata,
-            tenant_id=tenant_id,
+            **_tn_kw,
         )
 
     if _suppressed(alert_id):
@@ -223,11 +224,10 @@ async def alert(
     if channel == "telegram":
         if level in _PAGE_LEVELS:
             return await _page(level, title, body, alert_id, tenant_id=tenant_id)
+        _tn_kw = {"tenant_id": tenant_id} if tenant_id else {}
         return _record_delivery(
             alert_id,
-            await _write_notification(
-                "alert_digest", level, title, body, metadata, tenant_id=tenant_id
-            ),
+            await _write_notification("alert_digest", level, title, body, metadata, **_tn_kw),
         )
     elif channel == "webhook":
         return _record_delivery(alert_id, await _send_webhook(level, title, body, metadata))
@@ -361,7 +361,7 @@ def alert_sync(
         )
         return True
     except RuntimeError:
-        pass
+        logger.debug("No running event loop for sync alert %r; writing synchronously", title)
 
     _log_alert(level, title, kind, alert_id, scope=(tenant_id, trace_id))
     try:
@@ -457,7 +457,8 @@ async def _page(
         ", ".join(tried),
     )
     # The page was lost — leave a durable trace the briefing will surface.
-    await _write_notification("alert_fallback", level, title, body, None, tenant_id=tenant_id)
+    _tn_kw: dict[str, Any] = {"tenant_id": tenant_id} if tenant_id else {}
+    await _write_notification("alert_fallback", level, title, body, None, **_tn_kw)
     return False
 
 

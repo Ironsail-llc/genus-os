@@ -258,7 +258,7 @@ class TestGuardrailWatchNeverPagesTelegram:
             def __exit__(self, *a: object) -> bool:
                 return False
 
-        monkeypatch.setattr("robothor.db.connection.get_connection", lambda: _Conn())
+        monkeypatch.setattr("robothor.db.connection.get_connection", lambda *_a, **_kw: _Conn())
 
         gw.check_stale_goals()
 
@@ -291,7 +291,7 @@ class TestGuardrailWatchNeverPagesTelegram:
             def __exit__(self, *a: object) -> bool:
                 return False
 
-        monkeypatch.setattr("robothor.db.connection.get_connection", lambda: _Conn())
+        monkeypatch.setattr("robothor.db.connection.get_connection", lambda *_a, **_kw: _Conn())
 
         gw.check_memory_scoping_is_not_vacuous()
 
