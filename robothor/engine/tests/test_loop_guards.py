@@ -179,58 +179,79 @@ def test_a_flagged_watchdog_stops_the_run():
     assert session.errors == ["stalled 900s"]
 
 
-# ── Runaway tokens ───────────────────────────────────────────────────
+# ── Runaway tokens (disabled by default; opt-in when > 0) ────────────
 
 
-def test_the_hard_cap_records_and_stops_the_run(monkeypatch):
-    """Set explicitly or not, reaching the cap ends the run, with its reason."""
+def test_runaway_token_guard_is_disabled_by_default(monkeypatch):
+    """By default (cap=0, alert=0) high token counts never stop or alert."""
     from robothor.engine import loop_guards
-    from robothor.engine.runner import RUNAWAY_TOKEN_HARD_CAP
 
-    monkeypatch.setenv("ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS", str(RUNAWAY_TOKEN_HARD_CAP))
+    alerts: list[int] = []
+    monkeypatch.setattr(loop_guards, "_spawn_hard_cap_alert", lambda _s, _c, u: alerts.append(u))
+    monkeypatch.setattr(
+        "robothor.engine.runner._send_soft_runaway_alert", lambda *a, **k: alerts.append(-1)
+    )
+    state = GuardState()
+    session = _session(input_tokens=50_000_000, output_tokens=10_000_000)
+
+    assert _call(session, state=state) is False
+    assert session.run.budget_exhausted is False
+    assert session.errors == []
+    assert state.runaway_alerted is False
+    assert state.runaway_cap_observed is False
+    assert alerts == []
+
+
+def test_the_hard_cap_records_and_stops_when_explicitly_enabled(monkeypatch):
+    """When explicitly opted in (> 0), reaching the cap ends the run with its reason."""
+    from robothor.engine import loop_guards
+
+    monkeypatch.setattr("robothor.engine.runner.RUNAWAY_TOKEN_HARD_CAP", 10_000)
     hits: list[int] = []
     monkeypatch.setattr(
         loop_guards.budget_stops, "runaway_cap_hit", lambda _s, _cap, used, _r: hits.append(used)
     )
     monkeypatch.setattr(loop_guards, "_spawn_hard_cap_alert", lambda *a: None)
-    session = _session(input_tokens=RUNAWAY_TOKEN_HARD_CAP, output_tokens=0)
+    session = _session(input_tokens=10_000, output_tokens=0)
 
     assert _call(session) is True
     assert session.run.budget_exhausted is True
     assert len(session.errors) == 1 and "runaway_token_cap" in session.errors[0]
     assert session.messages[-1]["role"] == "assistant"
-    assert hits == [RUNAWAY_TOKEN_HARD_CAP]
+    assert hits == [10_000]
 
 
-def test_the_cap_counts_input_and_output_together(monkeypatch):
+def test_the_cap_counts_input_and_output_together_when_enabled(monkeypatch):
     from robothor.engine import loop_guards
-    from robothor.engine.runner import RUNAWAY_TOKEN_HARD_CAP
 
+    monkeypatch.setattr("robothor.engine.runner.RUNAWAY_TOKEN_HARD_CAP", 10_000)
     hits: list[int] = []
     monkeypatch.setattr(
         loop_guards.budget_stops, "runaway_cap_hit", lambda _s, _cap, used, _r: hits.append(used)
     )
     monkeypatch.setattr(loop_guards, "_spawn_hard_cap_alert", lambda *a: None)
-    half = RUNAWAY_TOKEN_HARD_CAP // 2 + 1
+    half = 5_001
     assert _call(_session(input_tokens=half, output_tokens=half)) is True
     assert hits == [2 * half]
 
 
-def test_the_soft_alert_fires_once_and_does_not_stop_the_run():
-    from robothor.engine.runner import RUNAWAY_TOKEN_ALERT
+def test_the_soft_alert_fires_once_when_explicitly_enabled(monkeypatch):
+    monkeypatch.setattr("robothor.engine.runner.RUNAWAY_TOKEN_ALERT", 5_000)
+    monkeypatch.setattr("robothor.engine.runner._send_soft_runaway_alert", lambda *a, **k: None)
 
     state = GuardState()
-    session = _session(input_tokens=RUNAWAY_TOKEN_ALERT)
+    session = _session(input_tokens=5_000)
 
     assert _call(session, state=state) is False
     assert state.runaway_alerted is True
 
     # A second pass must not alert again: the loop runs this every iteration.
-    session2 = _session(input_tokens=RUNAWAY_TOKEN_ALERT)
+    session2 = _session(input_tokens=5_000)
     assert _call(session2, state=state) is False
 
 
-def test_below_the_alert_threshold_nothing_happens():
+def test_below_the_alert_threshold_nothing_happens(monkeypatch):
+    monkeypatch.setattr("robothor.engine.runner.RUNAWAY_TOKEN_ALERT", 5_000)
     state = GuardState()
     assert _call(_session(input_tokens=10), state=state) is False
     assert state.runaway_alerted is False
@@ -239,12 +260,12 @@ def test_below_the_alert_threshold_nothing_happens():
 # ── The order itself ─────────────────────────────────────────────────
 
 
-def test_an_interrupt_wins_over_a_runaway_alert():
+def test_an_interrupt_wins_over_a_runaway_alert(monkeypatch):
     """Both are true in the same pass. The operator's halt is the one that
     should describe the run's ending."""
-    from robothor.engine.runner import RUNAWAY_TOKEN_ALERT
+    monkeypatch.setattr("robothor.engine.runner.RUNAWAY_TOKEN_ALERT", 5_000)
 
-    session = _session(interrupt="halt", input_tokens=RUNAWAY_TOKEN_ALERT)
+    session = _session(interrupt="halt", input_tokens=5_000)
 
     assert _call(session) is True
     assert session.interrupted_with

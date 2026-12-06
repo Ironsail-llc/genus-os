@@ -39,19 +39,19 @@ def runner_module(monkeypatch):
 
 
 class TestEnvTunableThresholds:
-    def test_default_alert_threshold_is_500k(self, monkeypatch) -> None:
+    def test_default_alert_threshold_is_disabled(self, monkeypatch) -> None:
         monkeypatch.delenv("ROBOTHOR_RUNAWAY_ALERT_TOKENS", raising=False)
         from robothor.engine import runner
 
         importlib.reload(runner)
-        assert runner.RUNAWAY_TOKEN_ALERT == 500_000
+        assert runner.RUNAWAY_TOKEN_ALERT == 0
 
-    def test_default_hard_cap_is_5m(self, monkeypatch) -> None:
+    def test_default_hard_cap_is_disabled(self, monkeypatch) -> None:
         monkeypatch.delenv("ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS", raising=False)
         from robothor.engine import runner
 
         importlib.reload(runner)
-        assert runner.RUNAWAY_TOKEN_HARD_CAP == 5_000_000
+        assert runner.RUNAWAY_TOKEN_HARD_CAP == 0
 
     def test_env_override_respected_for_alert(self, monkeypatch) -> None:
         monkeypatch.setenv("ROBOTHOR_RUNAWAY_ALERT_TOKENS", "750000")
@@ -75,50 +75,41 @@ class TestEnvTunableThresholds:
             monkeypatch.delenv("ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS", raising=False)
             importlib.reload(runner)
 
-    def test_garbage_env_falls_back_to_default(self, monkeypatch) -> None:
+    def test_garbage_env_falls_back_to_default_zero(self, monkeypatch) -> None:
         monkeypatch.setenv("ROBOTHOR_RUNAWAY_ALERT_TOKENS", "not-a-number")
         from robothor.engine import runner
 
         try:
             importlib.reload(runner)
-            assert runner.RUNAWAY_TOKEN_ALERT == 500_000
+            assert runner.RUNAWAY_TOKEN_ALERT == 0
         finally:
             monkeypatch.delenv("ROBOTHOR_RUNAWAY_ALERT_TOKENS", raising=False)
             importlib.reload(runner)
 
-    def test_zero_hard_cap_falls_back_to_default(self, monkeypatch) -> None:
-        # ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS=0 would make `used >= cap` true at
-        # iteration 0 of EVERY run (budget_exhausted before the first LLM
-        # call) — a single-env-var fleet kill switch. Non-positive values
-        # must fall back to the default, not be honored.
+    def test_zero_hard_cap_is_accepted_as_disabled(self, monkeypatch) -> None:
         monkeypatch.setenv("ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS", "0")
         from robothor.engine import runner
 
         try:
             importlib.reload(runner)
-            assert runner.RUNAWAY_TOKEN_HARD_CAP == 5_000_000
+            assert runner.RUNAWAY_TOKEN_HARD_CAP == 0
         finally:
             monkeypatch.delenv("ROBOTHOR_RUNAWAY_HARD_CAP_TOKENS", raising=False)
             importlib.reload(runner)
 
-    def test_negative_alert_threshold_falls_back_to_default(self, monkeypatch) -> None:
+    def test_negative_alert_threshold_falls_back_to_default_zero(self, monkeypatch) -> None:
         monkeypatch.setenv("ROBOTHOR_RUNAWAY_ALERT_TOKENS", "-1")
         from robothor.engine import runner
 
         try:
             importlib.reload(runner)
-            assert runner.RUNAWAY_TOKEN_ALERT == 500_000
+            assert runner.RUNAWAY_TOKEN_ALERT == 0
         finally:
             monkeypatch.delenv("ROBOTHOR_RUNAWAY_ALERT_TOKENS", raising=False)
             importlib.reload(runner)
 
     @pytest.mark.slow
     def test_garbage_env_survives_fresh_import(self) -> None:
-        # importlib.reload() keeps the old module dict alive, which masked a
-        # real bug: the garbage-fallback path referenced `logger` before it
-        # was defined, so a FRESH import (i.e. the production daemon) died
-        # with NameError on any malformed env value. Pin fresh-import
-        # behavior in a subprocess, where nothing is pre-imported.
         import os
         import subprocess
         import sys
@@ -136,7 +127,7 @@ class TestEnvTunableThresholds:
             timeout=120,
         )
         assert proc.returncode == 0, proc.stderr
-        assert proc.stdout.strip() == "500000"
+        assert proc.stdout.strip() == "0"
 
     def test_soft_at_or_above_hard_cap_warns(self, monkeypatch, caplog) -> None:
         # Misconfiguration where soft >= hard means soft alerts can never
