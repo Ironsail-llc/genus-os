@@ -7,10 +7,10 @@ from robothor.engine.config import manifest_to_agent_config
 
 class TestContinuousOverridesApplied:
     def test_continuous_overrides_applied(self):
-        """Continuous mode should raise safety_cap, timeout, max_iterations, and enable checkpoints."""
+        """Continuous mode raises timeout/max_iterations, enables checkpoints, and keeps safety_cap=0 (disabled)."""
         config = manifest_to_agent_config({"id": "test", "v2": {"continuous": True}})
         assert config.continuous is True
-        assert config.safety_cap >= 2000
+        assert config.safety_cap == 0
         assert config.timeout_seconds >= 86400
         assert config.max_iterations >= 100
         assert config.checkpoint_enabled is True
@@ -18,24 +18,41 @@ class TestContinuousOverridesApplied:
 
 class TestContinuousDefaultsNotOverridden:
     def test_non_continuous_keeps_defaults(self):
-        """A non-continuous agent should keep the standard default values."""
+        """A non-continuous agent has safety_cap=0 (disabled) by default."""
         config = manifest_to_agent_config({"id": "test"})
         assert config.continuous is False
-        assert config.safety_cap == 200
+        assert config.safety_cap == 0
         assert config.timeout_seconds == 600
         assert config.max_iterations == 20
         assert config.checkpoint_enabled is True  # default changed to True for reliability
 
     def test_explicit_false(self):
-        """Explicitly setting continuous=False should behave like default."""
+        """Explicitly setting continuous=False keeps safety_cap=0 (disabled)."""
         config = manifest_to_agent_config({"id": "test", "v2": {"continuous": False}})
         assert config.continuous is False
-        assert config.safety_cap == 200
+        assert config.safety_cap == 0
+
+    def test_heartbeat_and_worker_default_safety_cap_disabled(self):
+        """Heartbeat, worker, and agent dataclasses + manifests default safety_cap to 0."""
+        from robothor.engine.models import AgentConfig, HeartbeatConfig, WorkerConfig
+
+        assert AgentConfig(id="a", name="a").safety_cap == 0
+        assert HeartbeatConfig().safety_cap == 0
+        assert WorkerConfig().safety_cap == 0
+        config = manifest_to_agent_config(
+            {
+                "id": "test",
+                "heartbeat": {"cron": "0 * * * *"},
+                "worker": {"cron": "30 * * * *"},
+            }
+        )
+        assert config.heartbeat is not None and config.heartbeat.safety_cap == 0
+        assert config.worker is not None and config.worker.safety_cap == 0
 
 
 class TestContinuousPreservesHigherValues:
-    def test_higher_safety_cap_preserved(self):
-        """If manifest already sets safety_cap=5000, continuous mode should not lower it."""
+    def test_explicit_positive_safety_cap_preserved_and_floored(self):
+        """Explicit positive safety_cap opts in; continuous mode raises small positive caps to 2000."""
         config = manifest_to_agent_config(
             {
                 "id": "test",
@@ -43,6 +60,14 @@ class TestContinuousPreservesHigherValues:
             }
         )
         assert config.safety_cap == 5000
+
+        small = manifest_to_agent_config(
+            {
+                "id": "test",
+                "v2": {"continuous": True, "safety_cap": 100},
+            }
+        )
+        assert small.safety_cap == 2000
 
     def test_higher_timeout_preserved(self):
         """If manifest already sets timeout > 86400, continuous should not lower it."""
@@ -102,6 +127,6 @@ class TestContinuousConfigParsing:
         assert config.max_cost_usd == 5.0
         assert config.hard_budget is True
         assert config.progress_report_interval == 25
-        # Continuous overrides should still apply
-        assert config.safety_cap >= 2000
+        # Continuous overrides keep safety_cap=0 (disabled) unless explicitly opted in
+        assert config.safety_cap == 0
         assert config.checkpoint_enabled is True

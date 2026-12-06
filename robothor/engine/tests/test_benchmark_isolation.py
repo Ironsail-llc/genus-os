@@ -561,9 +561,9 @@ class TestBenchmarkAlertsDoNotPageTheOperator:
                 side_effect=lambda **kw: written.append(kw) or "n",
             ),
         ):
-            assert await detectors.runaway_burn_detector() == 1
+            assert await detectors.runaway_burn_detector() == 0
 
-        assert [w["notification_type"] for w in written] == ["benchmark_digest"]
+        assert written == []
 
     @pytest.mark.asyncio
     async def test_the_zombie_detector_still_pages_about_a_production_run(self) -> None:

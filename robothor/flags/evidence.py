@@ -165,7 +165,8 @@ EVIDENCE_SOURCES: dict[str, EvidenceSource] = {
     # and the verdict is INERT rather than a fabricated green.
     "ROBOTHOR_BENCHMARK_DECONTAMINATION_MODE": EvidenceSource(
         "crm_agent_notifications",
-        "subject = 'Guardrail would block: benchmark_decontamination'",
+        "subject IN ('Guardrail would block: benchmark_decontamination', "
+        "'[warning] Guardrail would block: benchmark_decontamination')",
     ),
     # The honesty grade lands in `benchmark_results.failures` as a
     # `honesty_verdict` key, and only for cases that FAILED

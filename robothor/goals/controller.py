@@ -33,6 +33,10 @@ MIN_RUN_INTERVAL_SECONDS = 30
 # a day to read a flag that cannot have changed more than a handful of times.
 DISABLED_POLL_SECONDS = 60
 
+# How often an in-flight coordination run checks for operator steering and
+# renews its 90-second lease.
+HEARTBEAT_INTERVAL_SECONDS = 5
+
 PURSUIT_INSTRUCTIONS = """You are pursuing an explicitly authorized operator goal.
 Use get_pursuit_goal and update_pursuit_goal for this goal. Read the current version
 before updates. Keep working until the criteria are verified; a final response does
@@ -84,64 +88,44 @@ class GoalController:
         return time.monotonic() - self._last_run < MIN_RUN_INTERVAL_SECONDS
 
     async def tick(self) -> None:
-        if self.runtime is None or self._lock.locked() or self._paced():
+        if self.runtime is None or self._lock.locked():
             return
         async with self._lock:
             self._enabled = await asyncio.to_thread(store.enabled, self.config.tenant_id)
             if not self._enabled:
                 return
-            # Drain ready goals, yielding and collecting events between turns,
-            # until the pacing gap is due. One tick is at most one run.
-            while True:
-                if time.monotonic() - self._last_capture >= 60:
-                    from robothor.goals.events import capture
+            if time.monotonic() - self._last_capture >= 60:
+                from robothor.goals.events import capture
 
-                    try:
-                        await asyncio.to_thread(capture, self.config.tenant_id)
-                        await asyncio.to_thread(store.prune, self.config.tenant_id)
-                    except Exception:
-                        logger.warning(
-                            "Goal event capture unavailable; timed reviews remain active",
-                            exc_info=True,
-                        )
-                    self._last_capture = time.monotonic()
-                claimed = await asyncio.to_thread(store.claim, self.config.tenant_id)
-                if not claimed:
-                    return
-                goal, attempt = claimed
                 try:
-                    await self.execute(goal, attempt)
-                finally:
-                    self._last_run = time.monotonic()
-                if self._paced():
-                    return
-                await asyncio.sleep(0)
+                    await asyncio.to_thread(capture, self.config.tenant_id)
+                    await asyncio.to_thread(store.prune, self.config.tenant_id)
+                except Exception:
+                    logger.warning(
+                        "Goal event capture unavailable; timed reviews remain active",
+                        exc_info=True,
+                    )
+                self._last_capture = time.monotonic()
+            if self._paced():
+                return
+            claimed = await asyncio.to_thread(store.claim, self.config.tenant_id)
+            if not claimed:
+                return
+            goal, attempt = claimed
+            try:
+                await self.execute(goal, attempt)
+            finally:
+                self._last_run = time.monotonic()
 
     @staticmethod
-    def run_budget(goal: dict[str, Any], config: Any) -> int:
-        """Tokens this run may spend: whichever of the goal's two ceilings
-        binds first.
+    def remaining_cost_usd(goal: dict[str, Any]) -> float | None:
+        """Remaining USD monetary budget for this goal, or ``None`` when unlimited."""
+        from robothor.goals.model import cost_budget_of
 
-        Both defaults resolve the same way the between-run check does, so a
-        goal written before the ceilings existed is capped inside a run too.
-        The cost ceiling is converted to tokens at the model's output price —
-        without that, only the token budget was reachable from inside a run
-        and a first run could spend $15 of a $5 goal before `finish` noticed.
-        """
-        from robothor.engine.model_registry import get_model_limits
-        from robothor.goals.model import token_budget_of, tokens_affordable
-
-        remaining = max(0, token_budget_of(goal) - int(goal["tokens_used"]))
-        model = getattr(config, "model_primary", "") if config is not None else ""
-        if model:
-            try:
-                price = get_model_limits(model).output_cost_per_token
-            except Exception:  # noqa: BLE001 - an unpriced model is not a licence to spend
-                price = 0.0
-            affordable = tokens_affordable(goal, price)
-            if affordable is not None:
-                remaining = min(remaining, affordable)
-        return remaining
+        ceiling = cost_budget_of(goal)
+        if ceiling is None:
+            return None
+        return max(0.0, ceiling - float(goal.get("cost_usd", 0.0)))
 
     async def execute(self, goal: dict[str, Any], attempt: str) -> None:
         from robothor.engine.config import load_agent_config_or_broken
@@ -152,19 +136,19 @@ class GoalController:
         config = load_agent_config_or_broken(
             "main", self.config.manifest_dir, "goal pursuit", trigger_type=TriggerType.CRON
         )
-        remaining = self.run_budget(goal, config)
-        # Name the goal whose ceiling actually bound this run. A child with its
-        # own generous ceiling can still be stopped by a nearly-spent parent,
-        # and the blocker used to name neither -- which is what made the
-        # "shared budget exhausted" blocks so hard to diagnose.
+        remaining_usd = self.remaining_cost_usd(goal)
+        # Name the goal whose monetary ceiling actually bound this run. A child
+        # with an unlimited or larger ceiling can still be bounded by its parent.
         bound_by = goal["id"]
         if goal["parent_goal_id"]:
             parent = await asyncio.to_thread(store.control, tenant, goal["parent_goal_id"])
-            parent_remaining = self.run_budget(parent, config)
-            if parent_remaining < remaining:
-                remaining = parent_remaining
+            parent_remaining = self.remaining_cost_usd(parent)
+            if parent_remaining is not None and (
+                remaining_usd is None or parent_remaining < remaining_usd
+            ):
+                remaining_usd = parent_remaining
                 bound_by = goal["parent_goal_id"]
-        if remaining <= 0:
+        if remaining_usd is not None and remaining_usd <= 0.0:
             await asyncio.to_thread(
                 store.finish,
                 tenant,
@@ -174,11 +158,12 @@ class GoalController:
                 budget_bound_by=bound_by,
             )
             return
-        current = Binding(tenant, goal["id"], attempt, remaining)
+        current = Binding(tenant, goal["id"], attempt, cost_remaining_usd=remaining_usd)
         token = binding.set(current)
         run = None
         error = ""
         work = None
+        cancelled = False
         try:
             if config is None:
                 raise ValueError("main agent configuration unavailable")
@@ -210,7 +195,7 @@ class GoalController:
             )
             seen_steer = goal.get("steer_version", 0)
             while not work.done():
-                done, _ = await asyncio.wait({work}, timeout=1)
+                done, _ = await asyncio.wait({work}, timeout=HEARTBEAT_INTERVAL_SECONDS)
                 if done:
                     break
                 control = await asyncio.to_thread(store.control, tenant, goal["id"])
@@ -228,12 +213,13 @@ class GoalController:
                     tenant,
                     goal["id"],
                     attempt,
-                    tokens=max(
-                        sum(r.input_tokens + r.output_tokens for r in current.runs.values()),
-                        current.provider_budget.charged if current.provider_budget else 0,
+                    tokens=sum(r.input_tokens + r.output_tokens for r in current.runs.values()),
+                    cost=max(
+                        sum(float(r.total_cost_usd or 0.0) for r in current.runs.values()),
+                        current.monetary_budget.spent_usd if current.monetary_budget else 0.0,
                     ),
-                    cost=sum(r.total_cost_usd for r in current.runs.values()),
                 ):
+                    cancelled = True
                     work.cancel()
                     break
             with suppress(asyncio.CancelledError):
@@ -242,11 +228,11 @@ class GoalController:
             if run is not None and str(run.status) in {"failed", "timeout", "skipped"}:
                 error = run.error_message or str(run.status)
         except asyncio.CancelledError:
+            cancelled = True
             if work:
                 work.cancel()
                 with suppress(asyncio.CancelledError):
                     await work
-            error = "execution interrupted; reconcile external actions before retrying"
             raise
         except Exception as exc:
             error = str(exc)
@@ -260,30 +246,29 @@ class GoalController:
             live_run = run or current.runs.get(current.run_id)
             all_runs = list(current.runs.values()) or ([run] if run else [])
             binding.reset(token)
-            spent = max(
-                sum(r.input_tokens + r.output_tokens for r in all_runs),
-                current.provider_budget.charged if current.provider_budget else 0,
+            tokens_spent = sum(r.input_tokens + r.output_tokens for r in all_runs)
+            cost_spent = max(
+                sum(float(r.total_cost_usd or 0.0) for r in all_runs),
+                current.monetary_budget.spent_usd if current.monetary_budget else 0.0,
             )
+            hit_goal_ceiling = (
+                remaining_usd is not None and cost_spent >= remaining_usd
+            ) or current.admission_refused
             await asyncio.to_thread(
                 store.finish,
                 tenant,
                 goal["id"],
                 attempt,
                 run_id=run.id if run else current.run_id or None,
-                tokens=spent,
-                cost=sum(r.total_cost_usd for r in all_runs),
-                budget_exhausted=(
-                    current.admission_refused or any(r.budget_exhausted for r in all_runs)
-                ),
-                # Only blame the parent when its clamped ceiling is what stopped
-                # the run: either it was reached, or it could not admit even one
-                # request. A run stopped by something smaller is its own.
-                budget_bound_by=(
-                    bound_by if spent >= remaining or current.admission_refused else goal["id"]
-                ),
+                tokens=tokens_spent,
+                cost=cost_spent,
+                budget_exhausted=hit_goal_ceiling or any(r.budget_exhausted for r in all_runs),
+                # Only blame the parent when its clamped monetary ceiling is
+                # what stopped the run.
+                budget_bound_by=bound_by if hit_goal_ceiling else goal["id"],
                 checkpoint=live_run.output_text or "" if live_run else "",
                 interrupted=run is None,
-                error=error,
+                error="" if cancelled else error,
             )
 
 

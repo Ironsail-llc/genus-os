@@ -205,12 +205,14 @@ async def alert(
         # channel: no page, no webhook, and a row in a type the operator's
         # heartbeat does not read. Checked before the channel switch so a
         # future channel cannot be added past it.
+        _tn_kw: dict[str, Any] = {"tenant_id": tenant_id} if tenant_id else {}
         return await _write_notification(
             BENCHMARK_DIGEST_TYPE,
             level,
             f"{BENCHMARK_SUBJECT_TAG} {title}",
             body,
             metadata,
+            **_tn_kw,
         )
 
     if _suppressed(alert_id):
@@ -221,9 +223,11 @@ async def alert(
 
     if channel == "telegram":
         if level in _PAGE_LEVELS:
-            return await _page(level, title, body, alert_id)
+            return await _page(level, title, body, alert_id, tenant_id=tenant_id)
+        _tn_kw = {"tenant_id": tenant_id} if tenant_id else {}
         return _record_delivery(
-            alert_id, await _write_notification("alert_digest", level, title, body, metadata)
+            alert_id,
+            await _write_notification("alert_digest", level, title, body, metadata, **_tn_kw),
         )
     elif channel == "webhook":
         return _record_delivery(alert_id, await _send_webhook(level, title, body, metadata))
@@ -241,6 +245,8 @@ async def alert_about_run(
     is_benchmark: bool = False,
     channel: str = "telegram",
     metadata: dict[str, Any] | None = None,
+    alert_id: str | None = None,
+    kind: str | None = None,
 ) -> bool:
     """Alert ABOUT a run, routed by whether that run is benchmark traffic.
 
@@ -268,7 +274,112 @@ async def alert_about_run(
             body,
             metadata,
         )
-    return await alert(level, title, body, channel=channel, metadata=metadata)
+    extra: dict[str, Any] = {}
+    if alert_id is not None:
+        extra["alert_id"] = alert_id
+    if kind is not None:
+        extra["kind"] = kind
+    return await alert(level, title, body, channel=channel, metadata=metadata, **extra)
+
+
+def alert_sync(
+    level: str,
+    title: str,
+    body: str,
+    *,
+    metadata: dict[str, Any] | None = None,
+    alert_id: str | None = None,
+    kind: str | None = None,
+    tenant_id: str = "",
+    trace_id: str = "",
+) -> bool:
+    """Synchronous bridge to :func:`alert` for non-paging levels (``info``/``warning``).
+
+    When called inside a running asyncio event loop, spawns :func:`alert` off-loop
+    via the task registry so callers never block the event loop. Outside an event
+    loop (sync helpers / CLI / unit tests), applies the same benchmark-isolation,
+    cooldown, structured-log, and ``alert_digest`` notification rules synchronously
+    without ``asyncio.run()``.
+    """
+    from robothor.constants import DEFAULT_TENANT
+    from robothor.engine.run_context import in_benchmark_run
+
+    if in_benchmark_run():
+        _log_alert(level, title, kind, alert_id, benchmark=True, scope=(tenant_id, trace_id))
+        try:
+            asyncio.get_running_loop()
+            from robothor.engine.task_registry import get_task_registry
+
+            get_task_registry().spawn(
+                alert(
+                    level,
+                    title,
+                    body,
+                    metadata=metadata,
+                    alert_id=alert_id,
+                    kind=kind,
+                    tenant_id=tenant_id,
+                    trace_id=trace_id,
+                ),
+                name=f"alert-sync:{kind or 'digest'}",
+            )
+            return True
+        except RuntimeError:
+            from robothor.crm import dal
+
+            notif_id = dal.send_notification(
+                from_agent="engine",
+                to_agent="main",
+                notification_type=BENCHMARK_DIGEST_TYPE,
+                subject=f"[{level}] {BENCHMARK_SUBJECT_TAG} {title}",
+                body=body,
+                metadata=metadata,
+                tenant_id=tenant_id or DEFAULT_TENANT,
+            )
+            return bool(notif_id)
+
+    if _suppressed(alert_id):
+        logger.info("Alert %s suppressed: delivered inside its cooldown window", alert_id)
+        return True
+
+    try:
+        asyncio.get_running_loop()
+        from robothor.engine.task_registry import get_task_registry
+
+        get_task_registry().spawn(
+            alert(
+                level,
+                title,
+                body,
+                metadata=metadata,
+                alert_id=alert_id,
+                kind=kind,
+                tenant_id=tenant_id,
+                trace_id=trace_id,
+            ),
+            name=f"alert-sync:{kind or 'digest'}",
+        )
+        return True
+    except RuntimeError:
+        logger.debug("No running event loop for sync alert %r; writing synchronously", title)
+
+    _log_alert(level, title, kind, alert_id, scope=(tenant_id, trace_id))
+    try:
+        from robothor.crm import dal
+
+        notif_id = dal.send_notification(
+            from_agent="engine",
+            to_agent="main",
+            notification_type="alert_digest",
+            subject=f"[{level}] {title}",
+            body=body,
+            metadata=metadata,
+            tenant_id=tenant_id or DEFAULT_TENANT,
+        )
+        return _record_delivery(alert_id, bool(notif_id))
+    except Exception as exc:  # noqa: BLE001 — best-effort alert dispatch
+        logger.warning("Sync alert digest write failed (title=%r): %s", title, exc)
+        return False
 
 
 def note_benchmark_runaway(agent_id: str, run_id: str, tokens: int, model_used: str | None) -> None:
@@ -302,7 +413,9 @@ def note_benchmark_runaway(agent_id: str, run_id: str, tokens: int, model_used: 
     )
 
 
-async def _page(level: str, title: str, body: str, alert_id: str | None) -> bool:
+async def _page(
+    level: str, title: str, body: str, alert_id: str | None, *, tenant_id: str = ""
+) -> bool:
     """Page the operator: Telegram first, then each configured fallback.
 
     The first channel that proves delivery ends the attempt, and one line says
@@ -344,7 +457,8 @@ async def _page(level: str, title: str, body: str, alert_id: str | None) -> bool
         ", ".join(tried),
     )
     # The page was lost — leave a durable trace the briefing will surface.
-    await _write_notification("alert_fallback", level, title, body, None)
+    _tn_kw: dict[str, Any] = {"tenant_id": tenant_id} if tenant_id else {}
+    await _write_notification("alert_fallback", level, title, body, None, **_tn_kw)
     return False
 
 
@@ -497,6 +611,8 @@ async def _write_notification(
     title: str,
     body: str,
     metadata: dict[str, Any] | None,
+    *,
+    tenant_id: str = "",
 ) -> bool:
     """Write the alert into ``crm_agent_notifications`` addressed to main.
 
@@ -504,6 +620,7 @@ async def _write_notification(
     a row here reaches the operator on the next cycle without a page.
     """
     try:
+        from robothor.constants import DEFAULT_TENANT
         from robothor.crm.dal import send_notification
 
         notif_id = await asyncio.to_thread(
@@ -514,6 +631,7 @@ async def _write_notification(
             subject=f"[{level}] {title}",
             body=body,
             metadata=metadata,
+            tenant_id=tenant_id or DEFAULT_TENANT,
         )
         if notif_id is None:
             logger.warning(

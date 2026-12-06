@@ -3,14 +3,12 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from robothor.goals.model import (
-    DEFAULT_COST_BUDGET_USD,
-    DEFAULT_MAX_ATTEMPTS,
-    DEFAULT_TOKEN_BUDGET,
     CreateGoal,
     GoalUpdate,
+    cost_budget_of,
+    deadline_of,
     exceeded,
     new_goal,
-    tokens_affordable,
     transition,
 )
 
@@ -41,8 +39,7 @@ def test_completion_requires_observed_criteria_not_git():
         note="Verified report receipt",
     )
     g = update(g, "complete", note="Delivered")
-    assert g["status"] == "review"
-    assert update(g, "approve")["status"] == "complete"
+    assert g["status"] == "complete"
 
 
 def test_failed_tests_and_stale_evidence_cannot_complete():
@@ -101,16 +98,19 @@ def test_pause_stale_updates_and_operator_resume():
     assert update(g, "resume")["status"] == "queued"
 
 
-def test_budget_requires_renewal():
-    g = goal(token_budget=100)
-    g.update(status="blocked", tokens_used=101)
+def test_monetary_budget_can_be_raised_or_cleared_on_resume():
+    g = goal(cost_budget_usd=5.0)
+    g.update(status="blocked", cost_usd=5.25)
     with pytest.raises(ValueError, match="increase"):
         update(g, "resume")
-    assert update(g, "resume", token_budget=200)["status"] == "queued"
+    raised = update(g, "resume", cost_budget_usd=10.0)
+    assert raised["status"] == "queued" and raised["cost_budget_usd"] == 10.0
+    cleared = update(g, "resume", cost_budget_usd=None)
+    assert cleared["status"] == "queued" and cleared["cost_budget_usd"] is None
 
 
 def test_ongoing_assessment_needs_fresh_evidence_each_period():
-    g = goal(kind="long", mode="ongoing")
+    g = goal(kind="long", mode="ongoing", human_review=True)
     with pytest.raises(ValueError, match="assessed"):
         update(g, "complete", note="Done")
     g = update(
@@ -148,35 +148,86 @@ def test_invalid_contracts(kwargs):
         CreateGoal(**data)
 
 
-def test_every_goal_is_born_with_a_ceiling():
-    """The caller may omit every limit; the goal must still be bounded."""
+def test_goals_are_unbounded_by_default():
+    """Leaving limits unset produces an unbounded goal with no forced ceilings."""
     g = goal()
-    assert g["token_budget"] == DEFAULT_TOKEN_BUDGET
-    assert g["cost_budget_usd"] == DEFAULT_COST_BUDGET_USD
-    assert g["max_attempts"] == DEFAULT_MAX_ATTEMPTS
-    assert datetime.fromisoformat(g["deadline_at"]) > datetime.now(UTC)
+    assert g["token_budget"] is None
+    assert g["cost_budget_usd"] is None
+    assert g["max_attempts"] is None
+    assert g["deadline_at"] is None
+    assert cost_budget_of(g) is None
+    assert deadline_of(g) is None
+    assert not exceeded(g)
+
+    # Arbitrary token counts and attempts do not block an unbounded goal.
+    g["tokens_used"] = 100_000_000
+    g["attempts"] = 10_000
+    g["cost_usd"] = 500.0
+    assert not exceeded(g)
+
+
+def test_legacy_token_budget_rows_never_block_or_require_renewal():
+    """Existing DB JSONB rows with token_budget load cleanly and are never enforced."""
+    g = goal()
+    g["token_budget"] = 100
+    g["tokens_used"] = 50_000_000
+    assert not exceeded(g)
+    g["status"] = "blocked"
+    # Resuming a legacy row does not force supplying any ceiling.
+    resumed = update(g, "resume")
+    assert resumed["status"] == "queued"
+
+
+def test_legacy_create_payload_with_token_budget_is_accepted_but_not_enforced():
+    """Legacy callers sending token_budget are accepted without error, and never capped."""
+    g = goal(token_budget=100)
+    assert g["token_budget"] is None
+    g["tokens_used"] = 10_000
     assert not exceeded(g)
 
 
 @pytest.mark.parametrize(
-    "field,hit,raised",
+    "create_kw,field,hit,raised,cleared",
     [
-        ("tokens_used", DEFAULT_TOKEN_BUDGET, {"token_budget": DEFAULT_TOKEN_BUDGET * 2}),
-        ("cost_usd", DEFAULT_COST_BUDGET_USD, {"cost_budget_usd": DEFAULT_COST_BUDGET_USD * 2}),
-        ("attempts", DEFAULT_MAX_ATTEMPTS, {"max_attempts": DEFAULT_MAX_ATTEMPTS * 2}),
+        (
+            {"cost_budget_usd": 5.0},
+            "cost_usd",
+            5.0,
+            {"cost_budget_usd": 10.0},
+            {"cost_budget_usd": None},
+        ),
+        (
+            {"max_attempts": 10},
+            "attempts",
+            10,
+            {"max_attempts": 20},
+            {"max_attempts": None},
+        ),
     ],
 )
-def test_each_ceiling_blocks_and_only_raising_it_resumes(field, hit, raised):
-    g = goal()
+def test_optional_ceilings_block_only_when_set_and_resume_raises_or_clears(
+    create_kw, field, hit, raised, cleared
+):
+    g = goal(**create_kw)
     g[field] = hit
     assert exceeded(g)
     g["status"] = "blocked"
     with pytest.raises(ValueError, match="increase"):
         update(g, "resume")
     assert update(g, "resume", **raised)["status"] == "queued"
+    unlimited = update(g, "resume", **cleared)
+    assert unlimited["status"] == "queued"
+    assert not exceeded(unlimited)
 
 
-def test_deadline_blocks_and_is_extended_not_ignored():
+def test_local_zero_cost_models_never_trip_monetary_budget():
+    g = goal(cost_budget_usd=5.0)
+    g["tokens_used"] = 50_000_000
+    g["cost_usd"] = 0.0
+    assert not exceeded(g)
+
+
+def test_deadline_blocks_only_when_set_and_can_be_extended_or_cleared():
     g = goal(deadline_seconds=3600)
     assert datetime.fromisoformat(g["deadline_at"]) < datetime.now(UTC) + timedelta(hours=2)
     g["deadline_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
@@ -185,46 +236,27 @@ def test_deadline_blocks_and_is_extended_not_ignored():
     with pytest.raises(ValueError, match="increase"):
         update(g, "resume")
     assert update(g, "resume", deadline_seconds=3600)["status"] == "queued"
+    cleared = update(g, "resume", deadline_seconds=None)
+    assert cleared["status"] == "queued" and cleared["deadline_at"] is None
 
 
-def test_the_token_cap_for_a_run_respects_the_money_left():
-    """Tokens and dollars are not the same ceiling.
-
-    The in-run cap was derived from tokens alone, so a fresh goal's FIRST run
-    could spend the whole 1,000,000 before anything consulted the $5.00. At
-    $15/M output that is $15 — three times the entire cost ceiling.
-    """
-    g = goal()
-    assert g["cost_budget_usd"] == DEFAULT_COST_BUDGET_USD
-    # $15/M output: the money runs out at 333,333 tokens, well inside 1M.
-    assert tokens_affordable(g, 0.000_015) == 333_333
-    # Spend most of it and the next run's cap shrinks with it.
-    g["cost_usd"] = 4.5
-    assert tokens_affordable(g, 0.000_015) == 33_333
-    # A free model prices no ceiling, so the token budget is the only one.
-    assert tokens_affordable(g, 0.0) is None
-    # Never negative.
-    g["cost_usd"] = 99.0
-    assert tokens_affordable(g, 0.000_015) == 0
-
-
-def test_a_goal_stored_before_ceilings_existed_is_still_bounded():
-    """Rows written by the pre-ceiling build carry none of these keys."""
+def test_a_goal_stored_without_ceiling_keys_is_unbounded():
+    """Rows without ceiling keys remain unbounded rather than injecting defaults."""
     legacy = {
         k: v
         for k, v in goal().items()
         if k not in {"token_budget", "cost_budget_usd", "max_attempts", "deadline_at"}
     }
-    legacy["attempts"] = DEFAULT_MAX_ATTEMPTS
-    assert "attempt" in exceeded(legacy)
+    legacy["tokens_used"] = 10_000_000
+    legacy["attempts"] = 500
+    assert not exceeded(legacy)
 
 
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("token_budget", DEFAULT_TOKEN_BUDGET * 2),
-        ("cost_budget_usd", DEFAULT_COST_BUDGET_USD * 2),
-        ("max_attempts", DEFAULT_MAX_ATTEMPTS * 2),
+        ("cost_budget_usd", 10.0),
+        ("max_attempts", 100),
         ("deadline_seconds", 7200),
     ],
 )
@@ -235,3 +267,81 @@ def test_ceilings_are_resume_only_not_silently_ignored(field, value):
         update(g, "progress", note="Working", **{field: value})
     g["status"] = "blocked"
     assert update(g, "resume", **{field: value})["status"] == "queued"
+
+
+def test_default_finite_goal_auto_completes_without_review_deadlock():
+    g = goal()
+    assert g["independent_evidence_required"] is False
+    g = update(
+        g,
+        "evidence",
+        criterion=0,
+        reference="artifact:report",
+        satisfied=True,
+        note="Verified report receipt",
+    )
+    g = update(g, "complete", note="Delivered")
+    assert g["status"] == "complete"
+
+
+def test_default_ongoing_goal_continues_without_review_deadlock():
+    g = goal(kind="long", mode="ongoing")
+    assert g["independent_evidence_required"] is False
+    g = update(
+        g, "evidence", criterion=0, reference="metric:today", satisfied=True, note="Measured"
+    )
+    g = update(g, "assess", assessment="meeting", note="Target met today")
+    assert g["status"] == "waiting"
+    assert g["assessment"]["status"] == "meeting"
+    assert g["evidence"] == []
+
+
+def test_independent_evidence_opt_in_still_requires_review():
+    g = goal(independent_evidence_required=True)
+    assert g["independent_evidence_required"] is True
+    g = update(
+        g,
+        "evidence",
+        criterion=0,
+        reference="artifact:report",
+        satisfied=True,
+        note="Verified report receipt",
+    )
+    g = update(g, "complete", note="Delivered")
+    assert g["status"] == "review"
+    assert update(g, "approve")["status"] == "complete"
+
+
+def test_operator_can_reconcile_paused_or_blocked_goal_without_clobbering_checkpoint():
+    for status in ("paused", "blocked"):
+        g = goal()
+        g["status"] = status
+        g["recovery_required"] = True
+        g["checkpoint"] = "Draft written and awaiting send confirmation"
+        reconciled = update(g, "reconciled", note="Verified external state")
+        assert reconciled["recovery_required"] is False
+        assert reconciled["checkpoint"] == "Draft written and awaiting send confirmation"
+
+
+def test_agent_reconcile_updates_checkpoint_on_active_goal():
+    g = goal()
+    g["recovery_required"] = True
+    g["checkpoint"] = "Prior checkpoint"
+    reconciled = transition(
+        g,
+        GoalUpdate(action="reconciled", version=g["version"], note="Verified email was sent once"),
+        operator=False,
+    )
+    assert reconciled["recovery_required"] is False
+    assert reconciled["checkpoint"] == "Verified email was sent once"
+
+
+def test_crash_recovery_counter_initializes_zero_and_resets_on_operator_resume():
+    g = goal()
+    assert g["consecutive_crash_recoveries"] == 0
+    g["status"] = "blocked"
+    g["consecutive_crash_recoveries"] = 5
+    g["blocker"] = "Blocked after 5 consecutive unexpected worker crashes"
+    resumed = update(g, "resume")
+    assert resumed["status"] == "queued"
+    assert resumed["consecutive_crash_recoveries"] == 0

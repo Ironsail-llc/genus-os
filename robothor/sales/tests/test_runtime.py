@@ -278,6 +278,46 @@ async def test_native_runner_funds_main_and_helper_requests_and_reports_both(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("manifest_cap", "expected_cap"),
+    [(0, 20), (8, 8), (50, 20)],
+)
+async def test_native_runner_preserves_20_iteration_safety_cap_when_manifest_omits_it(
+    monkeypatch, manifest_cap, expected_cap
+):
+    from robothor.engine.models import AgentConfig
+    from robothor.sales.runtime import NativeStageRunner
+
+    config = AgentConfig(
+        id="research-agent",
+        name="Research",
+        tools_allowed=["web_fetch"],
+        max_cost_usd=1,
+        safety_cap=manifest_cap,
+    )
+    seen_configs: list[AgentConfig] = []
+
+    async def execute(**kwargs):
+        seen_configs.append(kwargs["agent_config"])
+        return SimpleNamespace(total_cost_usd=0.0)
+
+    monkeypatch.setattr("robothor.engine.config.load_agent_config", lambda *args, **kw: config)
+    monkeypatch.setattr(
+        "robothor.engine.tools.handlers.spawn.get_runner",
+        lambda: SimpleNamespace(config=SimpleNamespace(manifest_dir="unused"), execute=execute),
+    )
+    await NativeStageRunner().run(
+        agent_id=config.id,
+        tenant_id="test",
+        message="Research",
+        correlation_id="job",
+        max_cost_usd=1,
+    )
+    assert len(seen_configs) == 1
+    assert seen_configs[0].safety_cap == expected_cap
+
+
+@pytest.mark.asyncio
 async def test_status_write_allowlist_requires_active_guardrail(monkeypatch):
     from unittest.mock import AsyncMock
 

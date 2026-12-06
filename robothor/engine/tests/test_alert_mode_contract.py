@@ -51,8 +51,10 @@ class TestAlertNotifiesOperator:
         """alert must actually reach the operator, not just log."""
         import re
 
+        import robothor.engine.alerts as alerts_mod
         from robothor.engine.guardrails import GuardrailEngine
 
+        alerts_mod._delivered_at.clear()
         monkeypatch.delenv("ROBOTHOR_DISABLE_ALL_RIPS", raising=False)
         monkeypatch.setenv("ROBOTHOR_EXEC_ALLOWLIST_STRICT_ENABLED", "1")
         monkeypatch.setenv("ROBOTHOR_EXEC_ALLOWLIST_STRICT_MODE", "alert")
@@ -60,7 +62,7 @@ class TestAlertNotifiesOperator:
         sent: list[dict] = []
         monkeypatch.setattr(
             "robothor.crm.dal.send_notification",
-            lambda **kw: sent.append(kw),
+            lambda **kw: sent.append(kw) or "notif-1",
         )
 
         engine = GuardrailEngine(
@@ -73,7 +75,7 @@ class TestAlertNotifiesOperator:
 
         assert result.allowed is True, "alert must not block (that is enforce)"
         assert len(sent) == 1, "alert mode did not notify the operator"
-        assert sent[0]["notification_type"] == "escalation"  # "alert" is DB-invalid
+        assert sent[0]["notification_type"] == "alert_digest"
         assert "exec_allowlist" in sent[0]["subject"]
 
     def test_observe_mode_does_not_notify(self, monkeypatch):

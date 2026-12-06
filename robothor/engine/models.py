@@ -143,7 +143,7 @@ class HeartbeatConfig:
     instruction_file: str = ""
     session_target: str = "isolated"
     max_iterations: int = 15  # soft check-in interval (not a hard cap)
-    safety_cap: int = 50  # absolute max iterations for heartbeat runs
+    safety_cap: int = 0  # optional max iterations (0 = disabled)
     # Wall-clock kills are off by default. Runs complete when the agent
     # finishes its work. Set a positive value only if you explicitly want
     # a circuit-breaker for this agent (not recommended).
@@ -227,7 +227,7 @@ class WorkerConfig:
     instruction_file: str = ""
     session_target: str = "persistent"
     max_iterations: int = 30
-    safety_cap: int = 80
+    safety_cap: int = 0  # optional max iterations (0 = disabled)
     timeout_seconds: int = 0
     stall_timeout_seconds: int = 0
     early_stall_timeout_seconds: int = 0
@@ -413,7 +413,7 @@ class AgentConfig:
     # LLM parameters
     temperature: float = 0.3
     max_iterations: int = 20  # soft check-in interval (not a hard cap)
-    safety_cap: int = 200  # absolute max iterations (infinite-loop protection only)
+    safety_cap: int = 0  # optional max iterations (0 = disabled unless manifest opts in)
     # Progress-based hang detector, off by default. See HeartbeatConfig
     # for the semantics; stall_timeout fires only when no actual progress
     # (completed LLM response / tool / stream bytes) has occurred for

@@ -41,22 +41,18 @@ def test_every_ladder_consumer_honors_alert():
     )
 
 
-class TestAlertIsActuallyDelivered:
-    """A row in a table nobody reads is not a notification.
+class TestAlertRoutesThroughAlertDigest:
+    """Guardrail alert mode routes through alerts as warning (digest + throttled),
+    never via unthrottled direct Telegram pages."""
 
-    Since `warmup.py` grew an unread-alert reader (see
-    test_alert_digest_reader.py) a `crm_agent_notifications` row does eventually
-    reach the operator — but only on the operator agent's NEXT run. A guardrail
-    breach cannot wait for the next heartbeat, so it must ALSO reach the channel
-    the operator actually watches: the same Telegram path the failure pager and
-    the soak nags already use.
-    """
-
-    def test_alert_reaches_telegram(self, monkeypatch):
+    def test_alert_routes_to_warning_digest_and_never_posts_direct_telegram(self, monkeypatch):
         import robothor.crm.dal as dal
+        import robothor.engine.alerts as alerts_mod
         import robothor.engine.feature_flags as ff
 
-        monkeypatch.setattr(dal, "send_notification", lambda **kw: "id-1")
+        alerts_mod._delivered_at.clear()
+        notifs: list[dict] = []
+        monkeypatch.setattr(dal, "send_notification", lambda **kw: notifs.append(kw) or "id-1")
         monkeypatch.setenv("ROBOTHOR_TELEGRAM_BOT_TOKEN", "tok")
         monkeypatch.setenv("ROBOTHOR_TELEGRAM_CHAT_ID", "42")
 
@@ -66,9 +62,12 @@ class TestAlertIsActuallyDelivered:
         assert ff.notify_guardrail_alert(
             guardrail_name="exec_allowlist", agent_id="auto-agent", reason="chained shell"
         )
-
-        assert posted, (
-            "the alert was written to a table nobody reads and never reached the "
-            "operator's channel — that is a record, not a notification"
+        # Repeat within cooldown is throttled rather than flooding.
+        assert ff.notify_guardrail_alert(
+            guardrail_name="exec_allowlist", agent_id="auto-agent", reason="chained shell"
         )
-        assert "exec_allowlist" in posted[0]
+
+        assert posted == [], "notify_guardrail_alert must not bypass alerts with direct Telegram"
+        assert len(notifs) == 1
+        assert notifs[0]["notification_type"] == "alert_digest"
+        assert "exec_allowlist" in notifs[0]["subject"]

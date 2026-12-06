@@ -52,12 +52,21 @@ def _in_pytest() -> bool:
 
 
 def _deliver(level: str, title: str, body: str) -> None:
-    """Escalation row + Telegram, the path ``model_breaker`` already proves.
+    """Route provider/mode alerts by severity.
 
-    Deliberately synchronous: ``KeyPool.retire`` is sync and is called from
-    inside the dispatch loop, so hopping to the async ``alerts.alert`` would
-    need an event loop that may not be the running one.
+    Only ``level == "critical"`` (true total provider pool exhaustion) pages
+    Telegram with a siren and writes an ``escalation`` row. Informational and
+    warning notices route through ``alerts.alert_sync`` to logs and the
+    ``alert_digest`` table only — never sending Telegram sirens.
     """
+    if level != "critical":
+        from robothor.engine.alerts import alert_sync
+
+        log_fn = logger.warning if level == "warning" else logger.info
+        log_fn("%s: %s", title, body)
+        alert_sync(level, title, body)
+        return
+
     from robothor.constants import DEFAULT_TENANT
     from robothor.crm import dal
     from robothor.engine.feature_flags import _post_telegram

@@ -128,12 +128,10 @@ class TestCheckToolOutage:
 
         assert tool not in rows, "3 calls is noise, not evidence"
 
-    def test_three_day_persistence_escalates_to_critical(
+    def test_three_day_persistence_stays_warning_never_critical(
         self, db_cursor, mock_get_connection
     ) -> None:
         tool = f"t_{uuid.uuid4().hex[:8]}"
-        # Last known-good 8 days ago, nothing but failures since — the shape of
-        # the live acme_search_people outage.
         _seed_tool_events(
             db_cursor,
             tool,
@@ -146,7 +144,7 @@ class TestCheckToolOutage:
         rows = {r["tool_name"]: r for r in detectors.check_tool_outage()}
 
         assert tool in rows
-        assert rows[tool]["severity"] == "critical"
+        assert rows[tool]["severity"] == "warning"
         assert rows[tool]["outage_days"] >= 3
 
     def test_recovered_tool_is_not_flagged(self, db_cursor, mock_get_connection) -> None:
@@ -257,7 +255,9 @@ class TestToolOutageDetector:
         assert "auth" in body
 
     @pytest.mark.asyncio
-    async def test_persistent_outage_pages_critical(self) -> None:
+    async def test_persistent_outage_stays_warning_with_stable_kind_and_alert_id(self) -> None:
+        """Multi-day tool outages stay warning (digest only) with stable kind/alert_id
+        — never embedding day counts like tool_dead_11d that break dedup."""
         flagged = [
             {
                 "tool_name": "acme_search_people",
@@ -276,7 +276,12 @@ class TestToolOutageDetector:
             fired = await detectors.tool_outage_detector()
 
         assert fired == 1
-        assert mock_alert.await_args.args[0] == "critical"
+        level, title, body = mock_alert.await_args.args
+        assert level == "warning"
+        assert "13d" not in title
+        assert mock_alert.await_args.kwargs.get("kind") == "tool_dead"
+        assert mock_alert.await_args.kwargs.get("alert_id") == "tool_dead:acme_search_people"
+        assert "13.2" in body
 
     @pytest.mark.asyncio
     async def test_declared_outage_is_suppressed_with_its_reason(self, monkeypatch, caplog) -> None:
@@ -347,26 +352,27 @@ class TestToolOutageDetector:
         mock_alert.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_escalation_survives_the_warning_dedup(self) -> None:
-        """A warning already sent must not swallow the critical escalation."""
-        warning = [
+    async def test_increasing_day_count_is_deduped_within_24h(self) -> None:
+        """Day 4 -> Day 5 of the same dead tool must NOT bypass the 24h cooldown."""
+        day4 = [
             {
                 "tool_name": "acme_search_people",
                 "total": 18,
                 "failures": 18,
                 "failure_rate": 1.0,
                 "error_type": "auth",
-                "outage_days": 1.0,
+                "outage_days": 4.0,
                 "severity": "warning",
             }
         ]
-        critical = [dict(warning[0], outage_days=3.5, severity="critical")]
+        day5 = [dict(day4[0], outage_days=5.0, severity="critical")]
         with patch("robothor.engine.alerts.alert", new=AsyncMock(return_value=True)) as mock_alert:
-            with patch("robothor.engine.detectors.check_tool_outage", return_value=warning):
+            with patch("robothor.engine.detectors.check_tool_outage", return_value=day4):
                 assert await detectors.tool_outage_detector() == 1
-            with patch("robothor.engine.detectors.check_tool_outage", return_value=critical):
-                assert await detectors.tool_outage_detector() == 1
-        assert [c.args[0] for c in mock_alert.await_args_list] == ["warning", "critical"]
+            with patch("robothor.engine.detectors.check_tool_outage", return_value=day5):
+                assert await detectors.tool_outage_detector() == 0
+        assert mock_alert.await_count == 1
+        assert mock_alert.await_args.args[0] == "warning"
 
     @pytest.mark.asyncio
     async def test_kill_switch_short_circuits(self, monkeypatch) -> None:

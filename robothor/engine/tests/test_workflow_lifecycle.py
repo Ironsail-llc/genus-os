@@ -346,10 +346,39 @@ class TestFailureAlerting:
 
     @pytest.mark.asyncio
     async def test_cron_failure_spawns_critical_alert(self, engine_config) -> None:
-        run, registry, mock_notify, mock_alert = await self._run_failed(engine_config, "cron")
+        # Consecutive-failure gating: first 2 transient failures log warnings and
+        # write notification rows without paging; the 3rd consecutive failure pages.
+        engine = _make_engine(engine_config, [_agent_step()])
+
+        async def _fail(run: WorkflowRun, wf: WorkflowDef) -> None:
+            run.status = RunStatus.FAILED
+            run.error_message = "Step 's1' failed: All models failed to respond"
+
+        engine._execute_steps = _fail  # type: ignore[method-assign]
+
+        registry = _FakeRegistry()
+        mock_alert = AsyncMock(return_value=True)
+        acquire, release = _dedup_patches()
+        with (
+            acquire,
+            release,
+            patch("robothor.engine.task_registry.get_task_registry", return_value=registry),
+            patch("robothor.engine.alerts.alert", new=mock_alert),
+            patch("robothor.crm.dal.send_notification", return_value="notif-1") as mock_notify,
+        ):
+            for _ in range(2):
+                run = await engine.execute("test-wf", "cron")
+                assert run.status == RunStatus.FAILED
+            assert registry.spawned == []
+            mock_alert.assert_not_awaited()
+
+            run = await engine.execute("test-wf", "cron")
+            for coro, _name in registry.spawned:
+                await coro
 
         assert run.status == RunStatus.FAILED
         assert len(registry.spawned) == 1
+        assert mock_notify.call_count == 3
         mock_alert.assert_awaited_once()
         args = mock_alert.await_args.args
         assert args[0] == "critical"
@@ -398,14 +427,15 @@ class TestFailureAlerting:
             patch("robothor.engine.alerts.alert", new=mock_alert),
             patch("robothor.crm.dal.send_notification", return_value="notif-1") as mock_notify,
         ):
-            run = await engine.execute("test-wf", "cron")
+            for _ in range(3):
+                run = await engine.execute("test-wf", "cron")
             for coro, _name in registry.spawned:
                 await coro
 
         assert run.status == RunStatus.TIMEOUT
         assert len(registry.spawned) == 1
         mock_alert.assert_awaited_once()
-        mock_notify.assert_called_once()
+        assert mock_notify.call_count == 3
 
 
 # ── 7. Dangling agent references warned at load time ────────────────────

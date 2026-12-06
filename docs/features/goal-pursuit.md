@@ -55,8 +55,10 @@ genus goals --tenant example create "Keep reports current" --kind long --mode on
 genus goals --tenant example list
 genus goals --tenant example get GOAL_ID
 genus goals --tenant example pause GOAL_ID
-genus goals --tenant example create "Prepare the report" --criterion "Report delivered" --token-budget 200000 --cost-budget-usd 2 --max-attempts 20 --deadline-seconds 604800
-genus goals --tenant example resume GOAL_ID --token-budget 200000
+genus goals --tenant example create "Prepare the report" --criterion "Report delivered" --cost-budget-usd 25 --max-attempts 20 --deadline-seconds 604800
+genus goals --tenant example resume GOAL_ID --cost-budget-usd 50
+genus goals --tenant example resume GOAL_ID --clear-cost-budget
+genus goals --tenant example reconcile GOAL_ID --note "Verified external state"
 genus goals --tenant example update GOAL_ID --file update.json
 ```
 
@@ -70,8 +72,10 @@ API: `GET/POST /api/goals`, `GET/PATCH /api/goals/{id}`,
 `PATCH /api/goals/settings`, and `POST /api/goals/adopt`. These routes require a
 verified owner/admin in the request tenant, and reject service credentials.
 Creation accepts objective, criteria, kind (`short`/`long`), mode
-(`finite`/`ongoing`), optional parent, token budget, human review, review interval,
-priority and idempotency `request_key`. Reusing a request key returns the existing
+(`finite`/`ongoing`), optional parent, optional monetary budget in USD (`cost_budget_usd`),
+optional `max_attempts` and `deadline_seconds`, human review, review interval,
+priority and idempotency `request_key`. Legacy payloads passing `token_budget`
+are accepted for backward compatibility and ignored. Reusing a request key returns the existing
 goal. Automatic child keys include the parent, criteria and ongoing assessment
 period; use an explicit different key for intentionally distinct repeat work.
 
@@ -114,55 +118,58 @@ them. Either behaviour would otherwise be permanent — nothing expires a link �
 so `update_pursuit_goal` also takes `unlink_task` with a `task_id`, which is
 allowed while a goal is held precisely because that is when it matters.
 
-Goal tool admission checks the lease and lifecycle state. A recovered execution
-must inspect prior tool results and external state and record `reconciled` before
-mutating tools are allowed. CRM tasks created within an execution are linked in
-the same transaction and deduplicated across retries by goal, title, body and
-assignee. Execution children also deduplicate. External actions retain their
-existing idempotency contracts; the recovery gate does not claim exactly-once
-external execution.
+Goal tool admission checks the lease and lifecycle state. When an interrupted
+execution or expired lease leaves unresolved mutating effects in
+`agent_runtime_effects`, `recovery_required` is set so prior tool results and
+external state are inspected and `reconciled` is recorded (by the agent, via
+`genus goals reconcile`, or via **Reconcile & resume** in the Goals view) before
+mutating tools are allowed. Clean restarts, operator pauses, and zero-write runs
+do not wedge goals in recovery or count as agent failures. CRM tasks created
+within an execution are linked in the same transaction and deduplicated across
+retries by goal, title, body and assignee. Execution children also deduplicate.
+External actions retain their existing idempotency contracts; the recovery gate
+does not claim exactly-once external execution.
 
 Leases renew every five seconds and expire after 90 seconds. Usage snapshots are
 saved with lease renewals. A recovered lease bills its saved usage once and
-preserves a reconciliation requirement. Token budgets cover coordinator runs,
-spawned runs, and execution children; separately scheduled CRM tasks keep their
-existing task budgets. Token limits are checked at iteration/tool boundaries;
-already in-flight model calls can overshoot. System hard caps also stop pursuit.
+preserves a reconciliation requirement when unresolved effects exist. Token
+counts (`tokens_used`) are tracked
+as read-only usage telemetry across coordinator runs, spawned runs, and execution
+children, never as a cap or blocker. Optional monetary budgets (`cost_budget_usd`)
+enforce actual USD spend across the goal and its execution children; separately
+scheduled CRM tasks keep their existing task controls. Monetary caps are checked
+between requests and at iteration/tool boundaries; an already in-flight model call
+completes before the next request is refused.
 
-### Ceilings
+### Optional ceilings
 
-Every goal is created with four ceilings, whether or not the caller asks for
-them. Leaving one unset means the platform default, never "unlimited":
+Goals are **unbounded by default**: leaving any limit unset (`null`) means
+unlimited rather than applying a forced ceiling.
 
-| Ceiling | Default | Why |
-|---------|---------|-----|
-| Token budget | 1,000,000 tokens | Two to four dozen coordination runs — room to work a problem, not a week's spend. |
-| Cost ceiling | $5.00 | Tokens are not cost: model prices differ by two orders of magnitude. |
-| Maximum runs | 50 | Bounds the goal that loops while spending almost nothing per run. |
-| Deadline | 30 days | A backstop for the forgotten goal, not a work limit. |
+| Limit | Default | Behavior |
+|-------|---------|----------|
+| Monetary budget (`cost_budget_usd`) | `null` (unlimited) | Enforces actual USD spend across the goal and its execution children. Local `$0.00` models never trip a monetary budget. |
+| Maximum runs (`max_attempts`) | `null` (unlimited) | Optional cap on total coordination runs. |
+| Deadline (`deadline_seconds` / `deadline_at`) | `null` (unlimited) | Optional wall-clock deadline. |
 
-Each is overridable per goal at creation (`--token-budget`, `--cost-budget-usd`,
-`--max-attempts`, `--deadline-seconds`, the matching `CreateGoal` fields, and the
-Goals form), and raisable on `resume`. Reaching one blocks the goal with a
-blocker naming the ceiling and the numbers; `resume` refuses until the ceiling
-that stopped it is raised. Blocking on a ceiling is a request for an operator
-decision, never a claim that the goal succeeded or failed.
+Token budgets are no longer enforced. Legacy rows carrying `token_budget` load
+cleanly and never block on token counts. Provider requests pass through without
+pre-request token reservations, USD-to-token conversion, `max_tokens` clipping, or
+refusal of multimodal payloads and provider-side tools.
 
-A run's token allowance is whichever of the two spend ceilings binds first:
-the tokens left, and the tokens the remaining money can pay for at the
-model's **output** price — the higher of its two rates, so the answer holds
-however the run's tokens split between prompt and completion. Without that
-conversion only the token budget was reachable from inside a run, and a fresh
-goal's first run could spend three times its whole cost ceiling before
-`finish` noticed. A model priced at zero puts no ceiling here, leaving the
-token budget as the only bound. What can still overshoot is a single in-flight
-model call, because the caps are checked at iteration and tool boundaries.
+Each optional limit can be set at creation (`--cost-budget-usd`, `--max-attempts`,
+`--deadline-seconds`, the matching `CreateGoal` fields, and the Goals form) and
+raised or cleared to unlimited on `resume` (for example `--clear-cost-budget` or
+`cost_budget_usd: null`). Resuming a goal does not force supplying a ceiling
+unless an explicit limit was reached. Blocking on an explicit limit is a request
+for an operator decision, never a claim that the goal succeeded or failed.
 
 Coordination runs are paced: at most one run every 30 seconds per tenant. A
 single ready goal can no longer hold the controller loop, and a parent cannot
 spin turns while its execution child waits for the lease. The pacing clock
 lives in the controller process, so an engine that is crash-looping restarts
-it each time; the four ceilings still bound the total either way.
+it each time; stuck-loop detection and optional monetary limits still bound
+runaway spend.
 
 Three consecutive repeated blocker reports stop automatic pursuit. Three runs
 without a new progress checkpoint or evidence also block — but note that the
@@ -174,11 +181,14 @@ A finite goal cannot complete with unfinished execution children. Ongoing
 assessments require fresh evidence for each period and have a default daily review.
 
 Task-change wake records commit in the same PostgreSQL transaction as task updates.
-Existing Redis streams are replayed into a durable inbox with transactional
-per-tenant cursors and idempotent event IDs. Only explicitly tenant-scoped events
-can match a watch, and only event types some goal is currently waiting on are
-stored at all; cursors still advance across every stream, so a watch registered
-later starts from now rather than replaying a backlog. Processed events are kept
+Waiting on a task that is already `DONE` or `CANCELED` keeps the goal queued so
+it inspects the result on the next turn instead of sleeping until its fallback
+review. Existing Redis streams are replayed into a durable inbox with
+transactional per-tenant cursors and idempotent event IDs. Tenant-scoped events
+match their tenant, and untagged events belong to the root/default tenant only.
+When no goal is waiting on events, cursors fast-forward via `XREVRANGE count=1`
+instead of scanning idle streams, so a watch registered later starts from now
+rather than replaying a backlog. Processed events are kept
 seven days and goal history 180 days, trimmed on the same once-a-minute timer as
 capture. Event capture runs at most once a minute between coordination
 turns. No new external watcher integrations are installed. Every wait has a timed

@@ -377,8 +377,16 @@ consequence_for() {
             echo "The restore drill did not complete — nothing has proven the backups reconstitute a database, and the RTO number in the runbook is now unmeasured" ;;
         *guardrail-watch*)
             echo "The daily guardrail watch is down — drop-in and host-script drift, flag soak deadlines and instance manifest validity are all unchecked" ;;
+        *fleet-guard*)
+            echo "The fleet watchdog stopped — automated checks on agent services and local resources are paused until it recovers" ;;
+        *thermal-guard*|*thermal-shed*)
+            echo "Thermal protection check failed — hardware temperature monitoring may be degraded" ;;
+        *boot-guard*)
+            echo "Boot crash-loop guard reported an issue — check host stability and inference status" ;;
+        *robothor-app*)
+            echo "The web dashboard is down — the web UI is unavailable until it restarts" ;;
         *)
-            echo "(no consequence mapped — add one in send_failure_alert.sh)" ;;
+            echo "Service ${1} stopped with an error — check its status and logs to confirm whether action is needed" ;;
     esac
 }
 
@@ -855,6 +863,73 @@ if [[ -n "$STAMP_FILE" && -f "$STAMP_FILE" ]]; then
     fi
 fi
 
+# ── Consecutive-failure gating for periodic retryable timer jobs ─────────────
+# Short-interval timer jobs like robothor-wal-offsite (every 15m) auto-recover
+# from transient cloud-storage blips on the very next tick. Hold the first
+# failure and page only when consecutive failures persist without a recovery.
+min_consecutive_for() {
+    # One-shot emergencies must page immediately and can never be suppressed by
+    # a global ROBOTHOR_ALERT_MIN_CONSECUTIVE override.
+    case "$1" in
+        thermal-critical|thermal-warn|boot-loop|offsite-backup)
+            printf '1'
+            return 0
+            ;;
+    esac
+    if [[ -n "${ROBOTHOR_ALERT_MIN_CONSECUTIVE:-}" && "${ROBOTHOR_ALERT_MIN_CONSECUTIVE}" =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s' "$ROBOTHOR_ALERT_MIN_CONSECUTIVE"
+        return 0
+    fi
+    case "$1" in
+        *wal-offsite*) printf '2' ;;
+        *)             printf '1' ;;
+    esac
+}
+
+recovery_marker_for() {
+    case "$1" in
+        *wal-offsite*) printf 'last-wal-offsite-ok' ;;
+        *)             printf '' ;;
+    esac
+}
+
+MIN_CONSECUTIVE="$(min_consecutive_for "$UNIT")"
+CONSECUTIVE_WINDOW="${ROBOTHOR_ALERT_CONSECUTIVE_WINDOW_SECONDS:-3600}"
+STREAK_FILE=""
+if [[ -n "$STATE_DIR" ]]; then
+    STREAK_FILE="${STATE_DIR}/${SANITIZED}.${UNIT_HASH}.failures"
+fi
+
+if (( MIN_CONSECUTIVE > 1 )) && [[ -n "$STREAK_FILE" ]]; then
+    NOW=$(date +%s)
+    prev_count=0
+    if [[ -f "$STREAK_FILE" ]]; then
+        streak_mtime=$(stat -c %Y "$STREAK_FILE" 2>/dev/null || echo 0)
+        raw_count="$(head -n 1 "$STREAK_FILE" 2>/dev/null || true)"
+        [[ "$raw_count" =~ ^[0-9]+$ ]] && prev_count="$raw_count"
+        if (( NOW - streak_mtime > CONSECUTIVE_WINDOW )); then
+            prev_count=0
+        fi
+        rec_marker="$(recovery_marker_for "$UNIT")"
+        if [[ -n "$rec_marker" && -f "${BACKUP_STATE_DIR}/${rec_marker}" ]]; then
+            marker_mtime=$(stat -c %Y "${BACKUP_STATE_DIR}/${rec_marker}" 2>/dev/null || echo 0)
+            if (( marker_mtime > streak_mtime )); then
+                prev_count=0
+            fi
+        fi
+    fi
+    streak=$(( prev_count + 1 ))
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    if printf '%s\n' "$streak" >"$STREAK_FILE" 2>/dev/null; then
+        if (( streak < MIN_CONSECUTIVE )); then
+            echo "send_failure_alert: holding page for ${UNIT} (failure ${streak}/${MIN_CONSECUTIVE}; will page if the next run also fails)"
+            exit 0
+        fi
+    else
+        echo "send_failure_alert: could not persist failure streak to ${STREAK_FILE} — failing open and paging immediately" >&2
+    fi
+fi
+
 # ── Bounded retry loop ────────────────────────────────────────────────────────
 attempt=0
 while (( attempt < MAX_ATTEMPTS )); do
@@ -888,6 +963,9 @@ while (( attempt < MAX_ATTEMPTS )); do
         if [[ -n "$STAMP_FILE" ]]; then
             mkdir -p "$STATE_DIR" 2>/dev/null || true
             touch "$STAMP_FILE" 2>/dev/null || true
+        fi
+        if [[ -n "$STREAK_FILE" ]]; then
+            rm -f "$STREAK_FILE" 2>/dev/null || true
         fi
         # Say so. A successful send printed NOTHING, so a cron log carried no
         # evidence a page had ever gone out — an entirely silent pager and a

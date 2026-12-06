@@ -6,11 +6,12 @@
 # sweep every six nights, so a regression surfaces within a week of being
 # introduced. A LOW SCORE IS A RESULT and exits 0; only a run that could not
 # produce a summary exits non-zero and pages.
+# Evaluation report unit: results and failures are recorded in the journal
+# and benchmark ledger — intentionally no OnFailure= pager.
 [Unit]
 Description=Robothor — nightly WildClawBench category rotation
 After=network-online.target
 Wants=network-online.target
-OnFailure=robothor-alert@%n.service
 
 [Service]
 Type=oneshot

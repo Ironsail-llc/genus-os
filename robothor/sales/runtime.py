@@ -95,7 +95,7 @@ class NativeStageRunner:
             config,
             hard_budget=True,
             max_cost_usd=min(max_cost_usd, config.max_cost_usd or max_cost_usd),
-            safety_cap=min(config.safety_cap, 20),
+            safety_cap=min(config.safety_cap or 20, 20),
             delivery_mode=DeliveryMode.NONE,
             continuous=False,
             auto_task=False,

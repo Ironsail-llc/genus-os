@@ -242,6 +242,7 @@ async def test_native_multiday_parent_child_and_everyday_requests(
     for _ in range(2):
         store.ingest_event(tenant, "same-reply", "fixture.reply", {"customer": "synthetic"})
     await overlap(controller, runner, 3)
+    await controller.tick()
     await get_task_registry().drain(timeout=5)
     result = store.get(tenant, parent["id"])
     assert result["status"] == "complete", result

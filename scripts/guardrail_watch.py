@@ -8,9 +8,9 @@ cron cycle is either 0 (injection_scan, sandbox_default with no host-fs agent)
 or a hand-verified true-positive set (exec_allowlist). RBAC is already enforce.
 
 Flags and their planned promotion dates live in infra/flags.yaml; any flag
-still in observe/alert past its date is nagged here daily (stdout always,
-Telegram when ROBOTHOR_TELEGRAM_BOT_TOKEN/CHAT_ID are configured) so a "48h
-soak" can never silently become a 44-day one again.
+still in observe/alert past its date is reported here daily on stdout/journal
+(and surfaced on demand by `genus doctor`) — advisory findings never page the
+operator's phone.
 """
 
 from __future__ import annotations
@@ -113,8 +113,6 @@ def check_soak_deadlines() -> None:
         print("  OK — no flag is past its planned promotion date")
         return
     print(nag)
-    if send_telegram(nag):
-        print("  (nag sent to Telegram)")
 
 
 def _stderr_tail(text: str, *, lines: int = 3, chars: int = 400) -> str:
@@ -128,19 +126,16 @@ def _stderr_tail(text: str, *, lines: int = 3, chars: int = 400) -> str:
 
 
 def _flag_audit_could_not_run(rc: str, detail: str) -> bool:
-    """Report a DEAD audit as dead, and page with that wording.
+    """Report a DEAD audit as dead in the report (journal only, never Telegram).
 
-    Distinct from drift on purpose. Until 2026-09 every non-zero rc paged
+    Distinct from drift on purpose. Until 2026-09 every non-zero rc reported
     "FLAG LAYERS DISAGREE", so an audit that crashed on an import error, a
-    missing infra/flags.yaml or a drifted evidence schema sent the operator to
-    stare at flags that were fine — and the stderr that said what actually
-    broke was captured and then thrown away, printed nowhere. Still returns
-    False: a watchdog whose probe died must not report health.
+    missing infra/flags.yaml or a drifted evidence schema looked like flag
+    drift while throwing away stderr. Still returns False so callers know the
+    probe failed.
     """
     nag = f"⚠️ flag audit could not run (rc={rc}): {detail}"
     print(f"  FAIL: {nag}")
-    if send_telegram(nag):
-        print("  (nag sent to Telegram)")
     return False
 
 
@@ -206,8 +201,6 @@ def check_flag_truth(*, no_db: bool = False, timeout: int = 180) -> bool:
         "Run scripts/flag_audit.py for the table."
     )
     print(f"  {nag}")
-    if send_telegram(nag):
-        print("  (nag sent to Telegram)")
     return False
 
 
@@ -284,8 +277,6 @@ def check_stale_goals() -> None:
         print(f"  OK — no goal has been idle more than {STALE_GOAL_DAYS} days")
         return
     print(nag)
-    if send_telegram(nag):
-        print("  (nag sent to Telegram)")
 
 
 # The repo mirror directory and its live counterpart. Every *.conf mirrored
@@ -497,7 +488,6 @@ def check_memory_scoping_is_not_vacuous() -> None:
             f"docs/runbooks/IDENTITY_ROLLOUT.md before granting further access."
         )
         print(f"  <-- {msg}")
-        send_telegram(msg)
 
 
 # ── SLOs ─────────────────────────────────────────────────────────────────────
@@ -1193,17 +1183,9 @@ def main() -> int:
 
 
 def _run_all_checks() -> int:
-    # DB-free checks run FIRST and unconditionally. 2026-08-16: this unit's
-    # Persistent=true timer fired at boot before postgres was up. The
-    # DB-dependent section used to run first in this function; get_connection()
-    # raised, and the drift checks below — which need no database at all —
-    # never ran. The drift watchdog was undetectably down: no exception
-    # reached anyone, no report, nothing. A DB outage must never take the
-    # DB-free checks down with it.
+    # DB-free checks run FIRST and unconditionally so a database outage still
+    # yields a partial report with drift, doctor, SLO and manifest findings.
     check_soak_deadlines()
-    # --no-db: the file layers alone answer "which layer governs this flag",
-    # and a DB read here would put the same outage back in the DB-free half.
-    flags_ok = check_flag_truth(no_db=True)
     check_dropin_drift()
     check_host_script_drift()
     doctor_ok = check_instance_doctor()
@@ -1212,34 +1194,39 @@ def _run_all_checks() -> int:
 
     try:
         _run_db_dependent_checks(db_free_slos)
-        # Second pass, with the database. The `feature_flags` pin, its actor
-        # and the evidence columns (rows_7d, last_fired, last_probe) exist
-        # only here — and a DB pin beats every file layer the pass above can
-        # see, so dropping this pass would make an unversioned pin invisible.
-        # 60s, not 180: postgres has just answered the checks above.
-        flags_ok = check_flag_truth(no_db=False, timeout=60) and flags_ok
+        # Single full flag-truth pass (file layers + DB pins + evidence) on
+        # healthy runs — avoids running flag_audit.py twice per invocation.
+        flags_ok = check_flag_truth(no_db=False, timeout=60)
     except Exception as exc:
+        # DB is unavailable: fall back to the DB-free file-layer audit so
+        # layer drift still surfaces in the partial report.
+        check_flag_truth(no_db=True)
         print(
             f"\n=== DATABASE UNAVAILABLE: {exc} ===\n"
             "guardrail-watch: the DB-dependent checks (the database-backed "
             "SLOs, guardrail events, run outcomes, stale goals, memory "
             "scoping) were skipped. The DB-free checks above (flag soak "
             "deadlines, drop-in drift, host-script drift, the database-free "
-            "SLOs, manifest validation) already ran and are valid — this is a "
-            "partial report, "
-            "not a silent skip. Exiting non-zero so systemd marks the run "
-            "failed and OnFailure pages."
+            "SLOs, manifest validation, file-layer flag audit) already ran "
+            "and are valid — this is a partial report, not a silent skip."
         )
         return 1
 
-    if not manifests_ok or not flags_ok or not doctor_ok:
-        # The fleet's manifests are the fleet; a guardrail whose effective mode
-        # is not the one the manifest records is a control nobody is actually
-        # running; and a box that no longer matches its templates is a box
-        # nobody can rebuild. Any of the three must reach the operator; rc=1
-        # fires the unit's OnFailure= pager. The way to silence a KNOWN
-        # instance-only unit is instance-units.allow, not a swallowed exit code.
-        return 1
+    advisory_issues = []
+    if not manifests_ok:
+        advisory_issues.append("manifests")
+    if not flags_ok:
+        advisory_issues.append("flag_truth")
+    if not doctor_ok:
+        advisory_issues.append("instance_doctor")
+    if advisory_issues:
+        # Advisory findings are logged to the journal and surfaced on demand
+        # via `genus doctor` — exit 0 because the report completed cleanly and
+        # advisory checks must not page the operator.
+        print(
+            f"\nguardrail-watch: completed with advisory findings "
+            f"({', '.join(advisory_issues)}) — logged to journal only."
+        )
     return 0
 
 

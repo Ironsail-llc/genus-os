@@ -651,6 +651,16 @@ def test_newly_governed_flags_are_operator_settable_and_have_evidence(flag):
     assert "observe" in valid_values_for(flag)
 
 
+def test_benchmark_decontamination_evidence_matches_warning_prefixed_subject():
+    """notify_guardrail_alert writes '[warning] Guardrail would block: ...' via alert_sync."""
+    from robothor.flags.evidence import EVIDENCE_SOURCES
+
+    source = EVIDENCE_SOURCES["ROBOTHOR_BENCHMARK_DECONTAMINATION_MODE"]
+    assert source.table == "crm_agent_notifications"
+    assert "'Guardrail would block: benchmark_decontamination'" in source.where
+    assert "'[warning] Guardrail would block: benchmark_decontamination'" in source.where
+
+
 # --- guardrail_watch wiring -------------------------------------------------
 
 
@@ -678,26 +688,21 @@ def _stub_sibling_checks(monkeypatch, gw):
     monkeypatch.setattr(gw, "send_telegram", lambda text: False)
 
 
-def test_check_flag_truth_runs_before_the_db_dependent_section(monkeypatch, capsys):
-    """The truth table needs no database to produce its file-layer columns, so
-    it belongs in main()'s DB-free half — the 2026-08-16 lesson: a DB outage
-    must never take a DB-free check down with it.
-    """
+def test_check_flag_truth_still_runs_without_db_when_db_is_unavailable(monkeypatch, capsys):
+    """When postgres is down, main() falls back to the --no-db truth table so
+    file-layer drift still prints in the partial report."""
     gw = _guardrail_watch()
-    order: list[str] = []
+    calls: list[dict] = []
 
     _stub_sibling_checks(monkeypatch, gw)
-    monkeypatch.setattr(gw, "check_soak_deadlines", lambda: order.append("soak"))
-    monkeypatch.setattr(gw, "check_dropin_drift", lambda: order.append("dropin"))
-    monkeypatch.setattr(gw, "check_host_script_drift", lambda: order.append("host"))
-    monkeypatch.setattr(
-        gw, "check_instance_manifests", lambda: (order.append("manifests"), True)[1]
-    )
-    monkeypatch.setattr(gw, "check_flag_truth", lambda **kw: (order.append("flags"), True)[1])
+    monkeypatch.setattr(gw, "check_soak_deadlines", lambda: None)
+    monkeypatch.setattr(gw, "check_dropin_drift", lambda: None)
+    monkeypatch.setattr(gw, "check_host_script_drift", lambda: None)
+    monkeypatch.setattr(gw, "check_instance_manifests", lambda: True)
+    monkeypatch.setattr(gw, "check_flag_truth", lambda **kw: (calls.append(kw), True)[1])
     monkeypatch.setattr(gw, "check_slos", lambda: [])
 
     def _boom(*args, **kwargs) -> None:
-        order.append("db")
         raise RuntimeError("postgres is not up yet")
 
     monkeypatch.setattr(gw, "_run_db_dependent_checks", _boom)
@@ -705,10 +710,10 @@ def test_check_flag_truth_runs_before_the_db_dependent_section(monkeypatch, caps
     rc = gw.main()
     capsys.readouterr()
     assert rc == 1
-    assert order.index("flags") < order.index("db")
+    assert [c.get("no_db") for c in calls] == [True]
 
 
-def test_main_exits_non_zero_when_the_flag_truth_table_drifts(monkeypatch, capsys):
+def test_main_exits_zero_when_the_flag_truth_table_drifts(monkeypatch, capsys):
     gw = _guardrail_watch()
     _stub_sibling_checks(monkeypatch, gw)
     for name in (
@@ -724,7 +729,7 @@ def test_main_exits_non_zero_when_the_flag_truth_table_drifts(monkeypatch, capsy
 
     rc = gw.main()
     capsys.readouterr()
-    assert rc == 1
+    assert rc == 0
 
 
 # --- check_flag_truth: a crashed audit is not a disagreement ----------------
@@ -814,7 +819,7 @@ def test_flag_audit_rc_1_with_a_table_is_real_drift(monkeypatch, capsys):
     assert ok is False
     assert "DISAGREE" in out
     assert "could not run" not in out
-    assert any("DISAGREE" in text for text in sent)
+    assert sent == [], "advisory flag drift must log to stdout only, never page Telegram"
 
 
 def test_flag_audit_rc_1_with_no_table_is_a_crash_not_drift(monkeypatch, capsys):
@@ -878,16 +883,14 @@ def test_check_flag_truth_passes_no_db_and_the_requested_timeout(monkeypatch, ca
     assert calls[1][1]["timeout"] == 60
 
 
-def test_main_audits_the_file_layers_without_the_db_then_again_with_it(monkeypatch, capsys):
-    """The DB-free half must not need postgres (2026-08-16), but the pin,
-    actor and evidence columns exist only with it — so the watch runs both."""
+def test_main_audits_flag_truth_once_with_db_on_normal_run(monkeypatch, capsys):
+    """Eliminate the duplicate check_flag_truth call on a normal run: run the
+    full DB-backed audit once, falling back to --no-db only on DB outage."""
     gw = _guardrail_watch()
     calls: list[dict] = []
-    order: list[str] = []
 
     def fake_truth(**kwargs):
         calls.append(kwargs)
-        order.append("flags")
         return True
 
     _stub_sibling_checks(monkeypatch, gw)
@@ -897,24 +900,21 @@ def test_main_audits_the_file_layers_without_the_db_then_again_with_it(monkeypat
     monkeypatch.setattr(gw, "check_host_script_drift", lambda: None)
     monkeypatch.setattr(gw, "check_instance_manifests", lambda: True)
     monkeypatch.setattr(gw, "check_slos", lambda: [])
-    monkeypatch.setattr(gw, "_run_db_dependent_checks", lambda *args, **kwargs: order.append("db"))
+    monkeypatch.setattr(gw, "_run_db_dependent_checks", lambda *args, **kwargs: None)
 
     rc = gw.main()
     capsys.readouterr()
 
     assert rc == 0
-    assert [c.get("no_db") for c in calls] == [True, False]
-    assert calls[1].get("timeout") == 60
-    assert order == ["flags", "db", "flags"]
+    assert [c.get("no_db") for c in calls] == [False]
+    assert calls[0].get("timeout") == 60
 
 
-def test_main_fails_when_only_the_db_pass_of_the_audit_finds_drift(monkeypatch, capsys):
-    """A feature_flags pin is invisible to the --no-db pass; if the second
-    pass is not allowed to fail the run, an unversioned DB pin never pages."""
+def test_main_exits_zero_when_db_pass_of_the_audit_finds_drift(monkeypatch, capsys):
+    """Advisory flag drift is logged in the report without failing the unit."""
     gw = _guardrail_watch()
-    results = iter([True, False])
     _stub_sibling_checks(monkeypatch, gw)
-    monkeypatch.setattr(gw, "check_flag_truth", lambda **kw: next(results))
+    monkeypatch.setattr(gw, "check_flag_truth", lambda **kw: False)
     monkeypatch.setattr(gw, "check_soak_deadlines", lambda: None)
     monkeypatch.setattr(gw, "check_dropin_drift", lambda: None)
     monkeypatch.setattr(gw, "check_host_script_drift", lambda: None)
@@ -924,7 +924,7 @@ def test_main_fails_when_only_the_db_pass_of_the_audit_finds_drift(monkeypatch, 
 
     rc = gw.main()
     capsys.readouterr()
-    assert rc == 1
+    assert rc == 0
 
 
 # --- a Controls-dashboard flip is not a shadow layer ------------------------
