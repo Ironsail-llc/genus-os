@@ -80,7 +80,9 @@ throttled="$STATE_DIR/thermal-throttled.flag"
 
 if [ "$max_c" -ge "$CRIT_C" ]; then
     echo "CRITICAL: ${max_c}C >= ${CRIT_C}C — initiating CLEAN reboot before the firmware hard-cuts"
-    "${ROBOTHOR_WORKSPACE:-/opt/robothor}/scripts/send_failure_alert.sh" "THERMAL-CRITICAL ${max_c}C — clean reboot now" || true
+    "${ROBOTHOR_WORKSPACE:-/opt/robothor}/scripts/send_failure_alert.sh" \
+        "thermal-critical" \
+        "🚨 Thermal emergency: host reached ${max_c}°C (limit ${CRIT_C}°C). Initiating a clean reboot to protect the database before firmware power-cuts. Check cooling and workload after reboot." || true
     systemctl reboot
 elif [ "$max_c" -ge "$WARN_C" ]; then
     stamp="$STATE_DIR/thermal-warn.stamp"
@@ -88,7 +90,9 @@ elif [ "$max_c" -ge "$WARN_C" ]; then
     last=$(stat -c %Y "$stamp" 2>/dev/null || echo 0)
     if [ $((now - last)) -ge 1800 ]; then
         echo "WARN: ${max_c}C >= ${WARN_C}C — paging operator"
-        "${ROBOTHOR_WORKSPACE:-/opt/robothor}/scripts/send_failure_alert.sh" "THERMAL-WARN ${max_c}C (firmware hard-cuts ~95C)" || true
+        "${ROBOTHOR_WORKSPACE:-/opt/robothor}/scripts/send_failure_alert.sh" \
+            "thermal-warn" \
+            "⚠️ High temperature warning: host reached ${max_c}°C (threshold ${WARN_C}°C; firmware hard-cuts near 95°C). CPU frequency has been throttled to ${THROTTLE_PCT}%. Check cooling/airflow if this persists." || true
         touch "$stamp"
     else
         echo "WARN: ${max_c}C (page suppressed, cooldown)"

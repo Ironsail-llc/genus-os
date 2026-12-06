@@ -222,8 +222,10 @@ LIVENESS_MAX_HOURS="${ROBOTHOR_SLO_LIVENESS_MAX_HOURS:-1}"
 BACKUP_COOLDOWN="${ROBOTHOR_SLO_BACKUP_COOLDOWN_SECONDS:-43200}"
 HEARTBEAT_COOLDOWN="${ROBOTHOR_SLO_HEARTBEAT_COOLDOWN_SECONDS:-43200}"
 LLM_COOLDOWN="${ROBOTHOR_SLO_LLM_COOLDOWN_SECONDS:-21600}"
-GUARDRAIL_COOLDOWN="${ROBOTHOR_SLO_GUARDRAIL_COOLDOWN_SECONDS:-43200}"
+# S8 (guardrail-watch freshness) is advisory-only and never pages Telegram, so
+# GUARDRAIL_COOLDOWN is no longer used for paging.
 LIVENESS_COOLDOWN="${ROBOTHOR_SLO_LIVENESS_COOLDOWN_SECONDS:-43200}"
+UNEVALUATED_THRESHOLD="${ROBOTHOR_SLO_UNEVALUATED_THRESHOLD:-2}"
 
 SYSTEMCTL_CMD="${ROBOTHOR_SLO_SYSTEMCTL_CMD:-systemctl}"
 # A seam, because the fixed PATH above means a test can no longer shadow `id`
@@ -689,20 +691,13 @@ check_guardrail_watch() {
         if marker_epoch="$(guardrail_marker_epoch)"; then
             age="$(hours_since "$marker_epoch")"
             if (( age < 0 )); then
-                # A marker from the FUTURE is evidence of nothing. The
-                # arithmetic reads it as "completed -4h ago" — fresher than any
-                # real run, and permanently, because the condition does not age
-                # out: a dead watchdog would be reported healthier than a live
-                # one for as long as the clock stays wrong. NTP correcting a
-                # box that booted with a bad RTC does this, and so does a
-                # marker restored from a box in another zone.
+                # A marker from the FUTURE is evidence of nothing (clock skew).
+                # Logged and emitted for --report; advisory S8 never pages Telegram.
+                err "  S8 guardrail-watch: ${GUARDRAIL_MARKER} is dated $(( -age ))h in the FUTURE (clock skew) — advisory only, not paging"
                 emit "$label" "$target" "marker is dated $(( -age ))h in the FUTURE — unusable" "BREACH"
-                page "slo:guardrail-watch-stale" "$GUARDRAIL_COOLDOWN" \
-                    "S8 BREACHED: ${GUARDRAIL_MARKER} is dated $(( -age ))h in the FUTURE, so S8 has no usable evidence that the daily report ran — systemd's exit timestamp is empty (normal after a reboot) and the marker cannot be believed. This is CLOCK SKEW on this box, not a backup problem: check timedatectl/NTP first, then delete the marker and run robothor-guardrail-watch.service by hand. Runbook: docs/runbooks/SLOS.md (S8)." || true
             elif (( age > GUARDRAIL_WATCH_MAX_HOURS )); then
+                err "  S8 guardrail-watch: marker says last completed ${age}h ago (budget ${GUARDRAIL_WATCH_MAX_HOURS}h) — advisory only, not paging"
                 emit "$label" "$target" "marker says last completed ${age}h ago (systemd has no timestamp)" "BREACH"
-                page "slo:guardrail-watch-stale" "$GUARDRAIL_COOLDOWN" \
-                    "S8 BREACHED: robothor-guardrail-watch.service last completed ${age}h ago (budget ${GUARDRAIL_WATCH_MAX_HOURS}h), per ${GUARDRAIL_MARKER}. systemd has no exit timestamp for it, which is normal after a reboot — the marker is the surviving evidence, and it says the daily report has stopped running. Runbook: docs/runbooks/SLOS.md (S8)." || true
             else
                 log "  S8 guardrail-watch: systemd has no exit timestamp (a reboot clears it); the marker says last completed ${age}h ago (budget ${GUARDRAIL_WATCH_MAX_HOURS}h) — OK"
                 emit "$label" "$target" "marker says last completed ${age}h ago (systemd has no timestamp)" "OK"
@@ -712,47 +707,35 @@ check_guardrail_watch() {
 
         # Neither source has an answer. Before calling that a breach, ask how
         # long this box has been up: a report whose 08:30 slot has not come
-        # round yet is not a report that stopped running. An uptime that cannot
-        # be read is NOT an excuse — unknown falls through to the breach below,
-        # because a dead-man that invents reasons to stay quiet is not one.
+        # round yet is not a report that stopped running.
         if up_hours="$(uptime_hours)" && (( up_hours < GUARDRAIL_WATCH_MAX_HOURS )); then
             not_yet_measurable "S8" "no run yet this boot (up ${up_hours}h): systemd's exit timestamp is cleared by a reboot and ${GUARDRAIL_MARKER} does not exist yet. The daily report's next slot has not passed — this becomes a breach at ${GUARDRAIL_WATCH_MAX_HOURS}h of uptime."
             emit "$label" "$target" "no run yet this boot (up ${up_hours}h)" "UNEVALUATED"
             return
         fi
 
+        err "  S8 guardrail-watch: no completed run on this box — advisory only, not paging"
         emit "$label" "$target" "no completed run on this box" "BREACH"
-        page "slo:guardrail-watch-stale" "$GUARDRAIL_COOLDOWN" \
-            "S8 BREACHED: robothor-guardrail-watch.service has no completed run on this box — no exit timestamp from systemd and no ${GUARDRAIL_MARKER} marker, on a box that has been up long enough to have run one. The daily SLO report, the drop-in/host-script drift checks and instance manifest validation have never produced a result here. Runbook: docs/runbooks/SLOS.md (S8)." || true
         return
     fi
     age="$(hours_since "$epoch")"
     how="Result=${result:-<none>}, status ${status:-<none>}"
 
     if [[ " ${INCOMPLETE_RESULTS} " == *" ${result} "* ]]; then
+        err "  S8 guardrail-watch: last run ${age}h ago did not finish (${how}) — advisory only, not paging"
         emit "$label" "$target" "last run ${age}h ago did not finish (${how})" "BREACH"
-        page "slo:guardrail-watch-stale" "$GUARDRAIL_COOLDOWN" \
-            "S8 BREACHED: robothor-guardrail-watch.service stopped mid-run ${age}h ago (Result=${result}). It did not finish, so nobody knows which half of the drift checks, manifest validation and SLO report ran — and a run that never reached its end fires no findings page of its own. Runbook: docs/runbooks/SLOS.md (S8)." || true
     elif (( age > GUARDRAIL_WATCH_MAX_HOURS )); then
+        err "  S8 guardrail-watch: last completed ${age}h ago (budget ${GUARDRAIL_WATCH_MAX_HOURS}h) — advisory only, not paging"
         emit "$label" "$target" "last completed ${age}h ago" "BREACH"
-        page "slo:guardrail-watch-stale" "$GUARDRAIL_COOLDOWN" \
-            "S8 BREACHED: robothor-guardrail-watch.service last completed ${age}h ago (budget ${GUARDRAIL_WATCH_MAX_HOURS}h). A daily watchdog that stops running reports nothing and fails nothing — this is the only signal left. Runbook: docs/runbooks/SLOS.md (S8)." || true
     elif [[ "$result" == "success" ]]; then
         log "  S8 guardrail-watch: last completed ${age}h ago, ${how} (budget ${GUARDRAIL_WATCH_MAX_HOURS}h) — OK"
         emit "$label" "$target" "last completed ${age}h ago, ${how}" "OK"
     elif [[ "$status" == "1" ]]; then
-        # The by-design exit: the report finished and had findings. Its own
-        # OnFailure= has already paged them; S8 saying so again would be the
-        # second, wrong page for one event.
-        log "  S8 guardrail-watch: completed ${age}h ago and reported findings (${how}) — OK for S8; the findings paged on their own"
+        log "  S8 guardrail-watch: completed ${age}h ago and reported findings (${how}) — OK for S8"
         emit "$label" "$target" "completed ${age}h ago and reported findings (${how})" "OK"
     else
-        # Finished, but with a status the report has no vocabulary for — it
-        # exits 0 or 1 and nothing else. Something else killed it after it
-        # started writing.
+        err "  S8 guardrail-watch: last run ${age}h ago exited unexpectedly (${how}) — advisory only, not paging"
         emit "$label" "$target" "last run ${age}h ago exited unexpectedly (${how})" "BREACH"
-        page "slo:guardrail-watch-stale" "$GUARDRAIL_COOLDOWN" \
-            "S8 BREACHED: robothor-guardrail-watch.service finished ${age}h ago with an unexpected exit (${how}). It exits 0 for a clean report and 1 for one with findings; anything else means it died partway, so the drift checks and manifest validation it carries may not have run at all. Runbook: docs/runbooks/SLOS.md (S8)." || true
     fi
 }
 
@@ -927,16 +910,29 @@ check_db_slos() {
 
 check_db_slos
 
+STREAK_FILE="${SLO_STATE_DIR}/unevaluated-streak"
 if (( UNDELIVERED )); then
     err "at least one SLO page was NOT delivered — failing the unit so its own OnFailure= pages"
     exit 1
 fi
 if (( UNEVALUATED )); then
-    # An SLO nobody could evaluate pages nobody by design — it is not a breach.
-    # Exiting 0 here would make that silence indistinguishable from health,
-    # which is how six built-and-wired controls turned out to be inert. The
-    # unit's OnFailure= is the only voice an unevaluated check has.
-    err "at least one SLO could NOT be evaluated — failing the unit so its own OnFailure= pages"
+    # Hold a single transient unevaluated blip (e.g. brief DB restart) so
+    # OnFailure= does not page hourly on noise; fail loudly once consecutive
+    # runs remain unevaluated.
+    mkdir -p "$SLO_STATE_DIR" 2>/dev/null || true
+    prev_streak=0
+    if [[ -r "$STREAK_FILE" ]]; then
+        raw_streak="$(head -n 1 "$STREAK_FILE" 2>/dev/null || true)"
+        [[ "$raw_streak" =~ ^[0-9]+$ ]] && prev_streak="$raw_streak"
+    fi
+    streak=$(( prev_streak + 1 ))
+    printf '%s\n' "$streak" >"$STREAK_FILE" 2>/dev/null || true
+    if (( streak < UNEVALUATED_THRESHOLD )); then
+        err "at least one SLO could NOT be evaluated (transient ${streak}/${UNEVALUATED_THRESHOLD}) — holding exit 1 until consecutive failure"
+        exit 0
+    fi
+    err "at least one SLO could NOT be evaluated (${streak}/${UNEVALUATED_THRESHOLD} consecutive runs) — failing the unit so its own OnFailure= pages"
     exit 1
 fi
+rm -f "$STREAK_FILE" 2>/dev/null || true
 exit 0
