@@ -341,30 +341,78 @@ async def _check_generation_model() -> str:
     return "ok"
 
 
+def _fleet_local_endpoints() -> list[Any]:
+    """Configured ``Locality.LOCAL`` endpoints referenced by the fleet model chain."""
+    from robothor.engine.config import fleet_model_chain
+    from robothor.engine.endpoints import Locality, resolve_endpoint
+
+    try:
+        chain = fleet_model_chain()
+    except Exception:  # noqa: BLE001 - unreadable fleet handled by fleet_uses_ollama
+        return []
+    seen: dict[str, Any] = {}
+    for model in chain:
+        resolved = resolve_endpoint(model)
+        if resolved is None:
+            continue
+        spec, _upstream = resolved
+        if spec.locality is Locality.LOCAL and spec.id not in seen:
+            seen[spec.id] = spec
+    return list(seen.values())
+
+
+async def _check_local_endpoints() -> str:
+    """Probe local inference endpoints referenced by the fleet chain."""
+    from robothor.engine.endpoints import endpoint_probe_path
+    from robothor.engine.key_pool import shared_pool
+
+    eps = _fleet_local_endpoints()
+    if not eps:
+        return "ok"
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        for spec in eps:
+            probe_url = endpoint_probe_path(spec)
+            if not probe_url:
+                continue
+            headers: dict[str, str] = {}
+            if spec.api_key_env:
+                pool = shared_pool(spec.api_key_env)
+                key = pool.current() if pool is not None else None
+                if key is not None:
+                    headers["Authorization"] = f"Bearer {key}"
+            resp = await client.get(probe_url, headers=headers)
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"local endpoint {spec.id} ({probe_url}) returned {resp.status_code}"
+                )
+    return "ok"
+
+
 @app.get("/ready")
 async def readiness() -> Any:
     """Report whether the database and required generation model are usable."""
     from fastapi.responses import JSONResponse
 
+    from robothor.engine.endpoints import InferenceProfile, inference_profile
     from robothor.health_contract import readiness_response
 
     checks: dict[str, Any] = {"database": _check_database}
     details: dict[str, Any] = {}
 
-    # Only an instance that actually routes a tier through Ollama needs a
-    # local model to be ready. Gating unconditionally is how the compose stack
-    # became unstartable on a fresh machine: the Ollama container comes up
-    # empty, the wizard pulls into it only AFTER `up`, and bridge and dashboard
-    # both wait on this service being healthy -- so `docker compose up` exited
-    # 1 and nothing else ever started. The readiness contract has no "skipped",
-    # so the reason goes in the body rather than in `checks`.
-    if fleet_uses_ollama():
-        checks["generation_model"] = _check_generation_model
+    if inference_profile() is InferenceProfile.CLOUD:
+        details["generation_model"] = "skipped: cloud inference profile"
     else:
-        details["generation_model"] = (
-            "skipped: no local generation model configured "
-            "(no model in the fleet's chain routes through Ollama)"
-        )
+        has_local_eps = bool(_fleet_local_endpoints())
+        uses_ollama = fleet_uses_ollama()
+        if has_local_eps:
+            checks["local_endpoints"] = _check_local_endpoints
+        if uses_ollama:
+            checks["generation_model"] = _check_generation_model
+        if not has_local_eps and not uses_ollama:
+            details["generation_model"] = (
+                "skipped: no local generation model configured "
+                "(no model in the fleet's chain routes through Ollama or a local endpoint)"
+            )
 
     body, status = await readiness_response("orchestrator", __version__, checks, details)
     return JSONResponse(body, status_code=status)

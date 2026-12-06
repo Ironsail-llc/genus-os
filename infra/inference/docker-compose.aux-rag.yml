@@ -1,0 +1,73 @@
+# Decoupled Auxiliary RAG Sidecars — /v1/embeddings + Batched /v1/rerank
+#
+# Runs embeddings (:8001) and cross-encoder reranking (:8002) independently of
+# the primary chat GPU server so retrieval never queues behind long generations.
+#
+# Pair with:
+#   ROBOTHOR_EMBEDDING_PROTOCOL=openai
+#   ROBOTHOR_EMBEDDING_URL=http://127.0.0.1:8001/v1
+#   ROBOTHOR_EMBEDDING_MODEL=Qwen/Qwen3-Embedding-0.6B
+#   ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID=qwen3-embedding-0.6b:1024
+#   ROBOTHOR_RERANKER_PROTOCOL=cohere_v1
+#   ROBOTHOR_RERANKER_URL=http://127.0.0.1:8002/v1
+#   ROBOTHOR_RERANKER_MODEL=BAAI/bge-reranker-v2-m3
+
+services:
+  embeddings:
+    image: michaelf34/infinity:0.0.76
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8001:7997"
+    command:
+      - "v2"
+      - "--model-id"
+      - "${EMBEDDING_HF_MODEL:-Qwen/Qwen3-Embedding-0.6B}"
+      - "--port"
+      - "7997"
+      - "--url-prefix"
+      - "/v1"
+    volumes:
+      - hf_cache:/app/.cache
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7997/v1/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  reranker:
+    image: michaelf34/infinity:0.0.76
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8002:7997"
+    command:
+      - "v2"
+      - "--model-id"
+      - "${RERANKER_HF_MODEL:-BAAI/bge-reranker-v2-m3}"
+      - "--port"
+      - "7997"
+      - "--url-prefix"
+      - "/v1"
+    volumes:
+      - hf_cache:/app/.cache
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7997/v1/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+volumes:
+  hf_cache:

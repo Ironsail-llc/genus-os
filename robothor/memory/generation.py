@@ -10,10 +10,20 @@ offloaded to a remote provider.
 Configuration (read at call time, not import time):
 
 - ``ROBOTHOR_MEMORY_GENERATION_PROVIDER``: ``ollama`` (default — behavior
-  unchanged) or ``openrouter``.
+  unchanged), ``openrouter``, ``litellm``, or ``openai_compat``.
+- ``ROBOTHOR_MEMORY_GENERATION_BASE_URL``: custom OpenAI-compatible base URL
+  (e.g. ``http://127.0.0.1:8000/v1`` for local vLLM/SGLang/llama-server or
+  ``https://tokens.example.com/v1`` for a self-hosted cloud GPU gateway).
+  When set with ``ROBOTHOR_MEMORY_GENERATION_PROVIDER`` unset or
+  ``openai_compat``, requests dispatch to ``{base_url}/chat/completions``.
+- ``ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV``: optional environment variable
+  name holding the Bearer credential for the custom OpenAI-compatible
+  endpoint, resolved through the shared ``KeyPool`` (empty means an
+  unauthenticated local loopback server).
 - ``ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL``: remote model id, default
-  ``openrouter/xiaomi/mimo-v2.5`` (the litellm-style ``openrouter/`` prefix
-  is accepted and stripped for the raw API call).
+  ``openrouter/xiaomi/mimo-v2.5`` for ``openrouter`` (the litellm-style
+  ``openrouter/`` prefix is accepted and stripped for the raw API call) or
+  ``ROBOTHOR_GENERATION_MODEL`` for ``openai_compat``.
 - ``OPENROUTER_API_KEY``: required when the provider is ``openrouter``.
 
 - ``ROBOTHOR_MEMORY_GENERATION_MIN_INTERVAL_S``: minimum interval between
@@ -69,9 +79,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import json
 import logging
 import math
-import os
 import random
 import re
 import time
@@ -82,7 +92,7 @@ import httpx
 from robothor.llm import ollama
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import Awaitable, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -106,8 +116,8 @@ def _reset_key_pool() -> None:
     reset_shared_pools()
 
 
-def _key_pool() -> Any:
-    """The process-wide pool for this provider, or None if unconfigured.
+def _key_pool(var: str = _REMOTE_KEY_VAR) -> Any:
+    """The process-wide pool for ``var``, or None if unconfigured.
 
     Deliberately the SAME object the engine dispatches through. A private
     pool here meant a key the engine had retired was still live to memory
@@ -116,23 +126,29 @@ def _key_pool() -> Any:
     """
     from robothor.engine.key_pool import shared_pool
 
-    return shared_pool(_REMOTE_KEY_VAR)
+    return shared_pool(var)
 
 
-def _remote_api_key() -> str | None:
-    """The highest-priority credential still in rotation."""
-    pool = _key_pool()
+def _remote_api_key(var: str = _REMOTE_KEY_VAR) -> str | None:
+    """The highest-priority credential still in rotation for ``var``."""
+    pool = _key_pool(var)
     if pool is None:
         return None
     key = pool.current()
     return str(key) if key is not None else None
 
 
-def _retire_remote_key(key: str, *, status: int | None = None, detail: str = "") -> None:
+def _retire_remote_key(
+    key: str,
+    *,
+    status: int | None = None,
+    detail: str = "",
+    var: str = _REMOTE_KEY_VAR,
+) -> None:
     """Take a credential out of rotation, classified the way the engine does."""
     from robothor.engine.key_pool import Retirement
 
-    pool = _key_pool()
+    pool = _key_pool(var)
     if pool is None:
         return
     lowered = (detail or "").lower()
@@ -147,6 +163,8 @@ def _retire_remote_key(key: str, *, status: int | None = None, detail: str = "")
 
 PROVIDER_ENV = "ROBOTHOR_MEMORY_GENERATION_PROVIDER"
 REMOTE_MODEL_ENV = "ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL"
+BASE_URL_ENV = "ROBOTHOR_MEMORY_GENERATION_BASE_URL"
+API_KEY_ENV = "ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV"
 MIN_INTERVAL_ENV = "ROBOTHOR_MEMORY_GENERATION_MIN_INTERVAL_S"
 DEFAULT_REMOTE_MODEL = "openrouter/xiaomi/mimo-v2.6-flash"
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -274,12 +292,64 @@ def strip_think_blocks(text: str) -> str:
     return _THINK_BLOCK_RE.sub("", text).strip()
 
 
+def _settings() -> Any | None:
+    """Resolve Genus settings, degrading to None if config.yaml is malformed.
+
+    Memory generation reads declared settings through :func:`get_settings` so
+    ``genus config set`` / ``config.yaml`` and environment variables both work
+    with standard precedence (env > config.yaml > default). Returning None on
+    validation failure lets memory generation degrade to safe defaults rather
+    than dropping every write over an unrelated bad setting.
+    """
+    try:
+        from robothor.settings import get_settings
+
+        return get_settings()
+    except Exception:  # noqa: BLE001 - memory generation degrades safely on bad config
+        return None
+
+
+def _base_url() -> str:
+    settings = _settings()
+    if settings is None:
+        return ""
+    return str(settings.providers.memory_generation_base_url or "").strip()
+
+
+def _api_key_env() -> str:
+    settings = _settings()
+    if settings is None:
+        return ""
+    return str(settings.providers.memory_generation_api_key_env or "").strip()
+
+
+def _chat_completions_url(base_url: str) -> str:
+    """Normalize an OpenAI-compatible base URL to its ``/chat/completions`` URL."""
+    stripped = base_url.strip().rstrip("/")
+    if stripped.endswith("/chat/completions"):
+        return stripped
+    return f"{stripped}/chat/completions"
+
+
 def _provider() -> str:
-    return os.environ.get(PROVIDER_ENV, "ollama").strip().lower()
+    settings = _settings()
+    if settings is None:
+        return "ollama"
+    providers = settings.providers
+    if "memory_generation_provider" in providers.model_fields_set:
+        raw = str(providers.memory_generation_provider or "").strip().lower()
+        if raw:
+            return raw
+    if str(providers.memory_generation_base_url or "").strip():
+        return "openai_compat"
+    return str(providers.memory_generation_provider or "ollama").strip().lower() or "ollama"
 
 
 def _raw_remote_model() -> str:
-    return os.environ.get(REMOTE_MODEL_ENV, "").strip()
+    settings = _settings()
+    if settings is None:
+        return ""
+    return str(settings.providers.memory_generation_remote_model or "").strip()
 
 
 # Slugs OpenRouter has retired from its catalog. A removed slug answers 404,
@@ -300,6 +370,23 @@ def _remote_model() -> str:
     return RETIRED_MODEL_SUCCESSORS.get(model, model)
 
 
+def _openai_compat_model() -> str:
+    """Model id for the OpenAI-compatible endpoint.
+
+    Resolution order: ``ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL`` >
+    ``ROBOTHOR_GENERATION_MODEL`` > ``ollama.GENERATION_MODEL``.
+    """
+    remote = _raw_remote_model()
+    if remote:
+        return remote
+    settings = _settings()
+    if settings is not None and "generation_model" in settings.ollama.model_fields_set:
+        gen_model = str(settings.ollama.generation_model or "").strip()
+        if gen_model:
+            return gen_model
+    return ollama.GENERATION_MODEL
+
+
 def _litellm_enabled() -> bool:
     """True when LiteLLM pooled completion is selected as the memory provider."""
     return _provider() == "litellm"
@@ -317,7 +404,40 @@ def _litellm_model() -> str:
 
 def _active_remote_model() -> str:
     """Active remote model name for fallback warnings and alerts."""
+    if _provider() == "openai_compat":
+        return _openai_compat_model()
     return _litellm_model() if _litellm_enabled() else _remote_model()
+
+
+def _openai_compat_enabled() -> bool:
+    """True when the OpenAI-compatible endpoint is selected and configured."""
+    global _missing_key_logged
+    if _provider() != "openai_compat":
+        return False
+    if not _base_url():
+        if not _missing_key_logged:
+            logger.error(
+                "%s: %s=openai_compat but %s is not set — "
+                "memory generation will use local ollama (logged once)",
+                MISSING_KEY_MARKER,
+                PROVIDER_ENV,
+                BASE_URL_ENV,
+            )
+            _missing_key_logged = True
+        return False
+    key_var = _api_key_env()
+    if key_var and _key_pool(key_var) is None:
+        if not _missing_key_logged:
+            logger.error(
+                "%s: %s=openai_compat has a configured credential variable that is not set — "
+                "check ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV; "
+                "memory generation will use local ollama (logged once)",
+                MISSING_KEY_MARKER,
+                PROVIDER_ENV,
+            )
+            _missing_key_logged = True
+        return False
+    return True
 
 
 def _remote_enabled() -> bool:
@@ -347,15 +467,15 @@ def _remote_enabled() -> bool:
 def _min_interval_s() -> float:
     """Minimum seconds between remote calls; 0 disables pacing.
 
-    Garbage, non-finite, or negative env values fall back to the default —
+    Garbage, non-finite, or negative values fall back to the default —
     a typo must never disable pacing or wedge the loop.
     """
-    raw = os.environ.get(MIN_INTERVAL_ENV)
-    if raw is None:
+    settings = _settings()
+    if settings is None:
         return DEFAULT_MIN_INTERVAL_S
     try:
-        value = float(raw.strip())
-    except ValueError:
+        value = float(settings.providers.memory_generation_min_interval_s)
+    except (TypeError, ValueError):
         return DEFAULT_MIN_INTERVAL_S
     if not math.isfinite(value) or value < 0:
         return DEFAULT_MIN_INTERVAL_S
@@ -565,6 +685,118 @@ async def _local_leg(call: Awaitable[str], remote_error: Exception | None) -> st
     return result
 
 
+def _build_response_format(
+    format: Any | None,  # noqa: A002 — parity with ollama.chat
+    *,
+    wrap_non_object: bool,
+    strict: bool,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Build an OpenAI ``response_format`` dict and flag wrapped non-object roots."""
+    if isinstance(format, dict):
+        wrapped = False
+        if wrap_non_object and format.get("type") != "object":
+            wire_schema: dict[str, Any] = {
+                "type": "object",
+                "properties": {"items": format},
+                "required": ["items"],
+            }
+            wrapped = True
+        else:
+            wire_schema = format
+        return (
+            {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "memory_generation",
+                    "strict": strict,
+                    "schema": wire_schema,
+                },
+            },
+            wrapped,
+        )
+    if format == "json":
+        return {"type": "json_object"}, False
+    return None, False
+
+
+def _unwrap_array_envelope(text: str) -> str:
+    """Unwrap ``{"items": ...}`` returned for a wrapped non-object JSON schema."""
+    from robothor.engine.json_utils import parse_llm_json
+
+    try:
+        unwrapped = parse_llm_json(text, expect=dict)
+        if isinstance(unwrapped, dict) and "items" in unwrapped:
+            return json.dumps(unwrapped["items"])
+    except Exception as exc:  # noqa: BLE001 — fall through with original content
+        logger.debug("array envelope unwrap skipped: %s", exc)
+    return text
+
+
+async def _openai_compat_chat(
+    messages: list[dict[str, str]],
+    *,
+    temperature: float,
+    max_tokens: int,
+    format: Any | None,  # noqa: A002 — parity with ollama.chat
+    think: bool = True,
+) -> str:
+    """One OpenAI-compatible chat-completions call (local server or self-hosted gateway)."""
+    from robothor.engine.endpoints import local_profile_allows_url
+
+    base_url = _base_url()
+    if not local_profile_allows_url(base_url):
+        raise RuntimeError(
+            "Refusing non-local memory generation endpoint under ROBOTHOR_INFERENCE_PROFILE=local"
+        )
+    model = _openai_compat_model()
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens + (REMOTE_THINKING_OVERHEAD if think else REMOTE_NOTHINK_MARGIN),
+    }
+    if not think:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    response_format, wrapped_array = _build_response_format(
+        format, wrap_non_object=True, strict=False
+    )
+    if response_format is not None:
+        payload["response_format"] = response_format
+
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    key_var = _api_key_env()
+    api_key: str | None = None
+    if key_var:
+        api_key = _remote_api_key(key_var)
+        if api_key is None:
+            raise RuntimeError(
+                f"no {key_var} credential is in rotation — every configured "
+                f"key is retired or none is set"
+            )
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    url = _chat_completions_url(_base_url())
+    async with httpx.AsyncClient(timeout=REMOTE_TIMEOUT_S) as client:
+        resp = await client.post(url, json=payload, headers=headers)
+        if api_key is not None and resp.status_code in (401, 402, 403):
+            from robothor.engine.key_pool import provider_for_var
+
+            # Never retire an engine-shared provider credential (e.g. OPENAI_API_KEY)
+            # on a custom gateway auth failure — only dedicated gateway vars rotate here.
+            if provider_for_var(key_var) is None:
+                body = ""
+                with contextlib.suppress(Exception):
+                    body = resp.text[:500]
+                _retire_remote_key(api_key, status=resp.status_code, detail=body, var=key_var)
+        resp.raise_for_status()
+        data = resp.json()
+
+    text = content_from_response(data, model=model, max_tokens=max_tokens)
+    if wrapped_array:
+        return _unwrap_array_envelope(text)
+    return text
+
+
 async def _openrouter_chat(
     messages: list[dict[str, str]],
     *,
@@ -586,6 +818,12 @@ async def _openrouter_chat(
     reasoning. Either way the caller's own ``max_tokens`` is what the answer
     is measured against — the margin is reasoning room, not a bigger answer.
     """
+    from robothor.engine.endpoints import local_profile_allows_url
+
+    if not local_profile_allows_url(OPENROUTER_API_URL):
+        raise RuntimeError(
+            "Refusing remote OpenRouter memory generation under ROBOTHOR_INFERENCE_PROFILE=local"
+        )
     payload: dict[str, Any] = {
         "model": _remote_model(),
         "messages": messages,
@@ -730,15 +968,8 @@ def content_from_response(data: dict[str, Any], *, model: str, max_tokens: int) 
     return content
 
 
-async def _openrouter_chat_with_retry(
-    messages: list[dict[str, str]],
-    *,
-    temperature: float,
-    max_tokens: int,
-    format: Any | None,  # noqa: A002 — parity with ollama.chat
-    think: bool = True,
-) -> str:
-    """_openrouter_chat with pacing and retry-on-back-pressure.
+async def _retry_http_chat(call: Callable[[], Awaitable[str]]) -> str:
+    """Run an HTTP chat call with pacing and retry-on-back-pressure.
 
     Raises only when remote is truly abandoned, so the caller's loud
     fallback (FALLBACK_MARKER) fires exactly once per abandoned call —
@@ -750,13 +981,7 @@ async def _openrouter_chat_with_retry(
     while True:
         await _pace_remote_call()
         try:
-            return await _openrouter_chat(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                format=format,
-                think=think,
-            )
+            return await call()
         except httpx.HTTPStatusError as e:
             status = e.response.status_code
             if status not in _RETRYABLE_STATUS_CODES:
@@ -791,6 +1016,46 @@ async def _openrouter_chat_with_retry(
         slept_total += wait
 
 
+async def _openai_compat_chat_with_retry(
+    messages: list[dict[str, str]],
+    *,
+    temperature: float,
+    max_tokens: int,
+    format: Any | None,  # noqa: A002 — parity with ollama.chat
+    think: bool = True,
+) -> str:
+    """_openai_compat_chat with pacing and retry-on-back-pressure."""
+    return await _retry_http_chat(
+        lambda: _openai_compat_chat(
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            format=format,
+            think=think,
+        )
+    )
+
+
+async def _openrouter_chat_with_retry(
+    messages: list[dict[str, str]],
+    *,
+    temperature: float,
+    max_tokens: int,
+    format: Any | None,  # noqa: A002 — parity with ollama.chat
+    think: bool = True,
+) -> str:
+    """_openrouter_chat with pacing and retry-on-back-pressure."""
+    return await _retry_http_chat(
+        lambda: _openrouter_chat(
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            format=format,
+            think=think,
+        )
+    )
+
+
 async def _litellm_chat(
     messages: list[dict[str, str]],
     *,
@@ -817,30 +1082,11 @@ async def _litellm_chat(
     if not think and model.startswith("openrouter/"):
         kwargs["extra_body"] = {"reasoning": {"enabled": False}}
 
-    wrapped_array = False
-    if isinstance(format, dict):
-        # OpenAI/Anthropic require an object root for json_schema and reject
-        # non-strict Ollama schemas when strict=True. Wrap non-object roots in
-        # an object envelope and unwrap `items` on return.
-        if format.get("type") != "object":
-            wire_schema: dict[str, Any] = {
-                "type": "object",
-                "properties": {"items": format},
-                "required": ["items"],
-            }
-            wrapped_array = True
-        else:
-            wire_schema = format
-        kwargs["response_format"] = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "memory_generation",
-                "strict": False,
-                "schema": wire_schema,
-            },
-        }
-    elif format == "json":
-        kwargs["response_format"] = {"type": "json_object"}
+    response_format, wrapped_array = _build_response_format(
+        format, wrap_non_object=True, strict=False
+    )
+    if response_format is not None:
+        kwargs["response_format"] = response_format
 
     response = await asyncio.wait_for(pooled_acompletion(**kwargs), timeout=REMOTE_TIMEOUT_S)
     choices = getattr(response, "choices", None) or []
@@ -861,16 +1107,7 @@ async def _litellm_chat(
     }
     text = content_from_response(payload, model=model, max_tokens=max_tokens)
     if wrapped_array:
-        import json as _json
-
-        from robothor.engine.json_utils import parse_llm_json
-
-        try:
-            unwrapped = parse_llm_json(text, expect=dict)
-            if isinstance(unwrapped, dict) and "items" in unwrapped:
-                return _json.dumps(unwrapped["items"])
-        except Exception as exc:  # noqa: BLE001 — fall through with original content
-            logger.debug("litellm array envelope unwrap skipped: %s", exc)
+        return _unwrap_array_envelope(text)
     return text
 
 
@@ -930,6 +1167,17 @@ async def _litellm_chat_with_retry(
         slept_total += wait
 
 
+def _select_remote_chat() -> Callable[..., Awaitable[str]] | None:
+    """Return the active remote retry wrapper, or None to use local Ollama."""
+    if _openai_compat_enabled():
+        return _openai_compat_chat_with_retry
+    if _litellm_enabled():
+        return _litellm_chat_with_retry
+    if _remote_enabled():
+        return _openrouter_chat_with_retry
+    return None
+
+
 async def chat(
     messages: list[dict[str, str]],
     temperature: float = 0.7,
@@ -942,27 +1190,14 @@ async def chat(
 
     ``model`` overrides only apply to the local path (local model names are
     meaningless to the remote provider, whose model comes from
-    ``ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL`` or ``models.tiers.fast``).
+    ``ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL``, ``ROBOTHOR_GENERATION_MODEL``,
+    or ``models.tiers.fast``).
     """
     remote_error: Exception | None = None
-    if _litellm_enabled():
+    remote_chat = _select_remote_chat()
+    if remote_chat is not None:
         try:
-            result = await _litellm_chat_with_retry(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                format=format,
-                think=think,
-            )
-        except Exception as e:
-            remote_error = e
-            await _note_fallback(e)
-        else:
-            _record_remote_success()
-            return result
-    elif _remote_enabled():
-        try:
-            result = await _openrouter_chat_with_retry(
+            result = await remote_chat(
                 messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -999,28 +1234,20 @@ async def generate(
 ) -> str:
     """Prompt-style generation for memory. Same contract as ollama.generate."""
     remote_error: Exception | None = None
-    if _litellm_enabled() or _remote_enabled():
+    remote_chat = _select_remote_chat()
+    if remote_chat is not None:
         messages: list[dict[str, str]] = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
         try:
-            if _litellm_enabled():
-                result = await _litellm_chat_with_retry(
-                    messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    format=format,
-                    think=think,
-                )
-            else:
-                result = await _openrouter_chat_with_retry(
-                    messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    format=format,
-                    think=think,
-                )
+            result = await remote_chat(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                format=format,
+                think=think,
+            )
         except Exception as e:
             remote_error = e
             await _note_fallback(e)

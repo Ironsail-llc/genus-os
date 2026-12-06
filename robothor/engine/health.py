@@ -127,6 +127,33 @@ def validate_engine_auth_configuration() -> None:
     )
 
 
+def _inference_block() -> dict[str, Any]:
+    """Summary of active inference topology, endpoints, and spillover counters."""
+    try:
+        from robothor.engine.endpoints import inference_status_snapshot
+
+        return inference_status_snapshot()
+    except Exception:
+        logger.debug("Inference status snapshot unavailable", exc_info=True)
+        return {}
+
+
+def _render_prometheus_metrics() -> Any:
+    """Refresh on-scrape gauges and return Prometheus text exposition."""
+    from fastapi.responses import PlainTextResponse
+    from prometheus_client import generate_latest
+
+    try:
+        from robothor.engine.endpoints import inference_profile
+        from robothor.engine.metrics import set_inference_profile
+
+        set_inference_profile(str(inference_profile()))
+    except Exception:
+        logger.debug("Inference profile metric refresh skipped", exc_info=True)
+
+    return PlainTextResponse(generate_latest(), media_type="text/plain; version=0.0.4")
+
+
 def _execution_lanes_block() -> dict[str, Any]:
     """Lane occupancy for /health. Never raises."""
     try:
@@ -1070,10 +1097,7 @@ def create_health_app(
     @app.get("/metrics")
     async def metrics() -> Any:
         """Prometheus metrics endpoint."""
-        from fastapi.responses import PlainTextResponse
-        from prometheus_client import generate_latest
-
-        return PlainTextResponse(generate_latest(), media_type="text/plain; version=0.0.4")
+        return _render_prometheus_metrics()
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -1106,6 +1130,7 @@ def create_health_app(
                 "bot_configured": bool(config.bot_token),
                 "agents": agents,
                 "execution_mode": _execution_mode_block(),
+                "inference": _inference_block(),
                 # Milliseconds this process took to reach READY=1; null before.
                 "startup_ms": startup_ms(),
                 "execution_lanes": _execution_lanes_block(),

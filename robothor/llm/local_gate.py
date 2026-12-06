@@ -28,16 +28,17 @@ answering during a cloud outage is worse than one that runs a little warm.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
 import time
 from contextlib import asynccontextmanager
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -53,20 +54,20 @@ def _threshold(env: str, default: float) -> float:
         return default
 
 
-def _thermal_defaults() -> tuple[float, float]:
-    """THROTTLE_C/RESTORE_C from the one thermal policy, if it can be read.
+def _thermal_defaults() -> tuple[float, float, float]:
+    """THROTTLE_C/RESTORE_C/WARN_C from the one thermal policy, if it can be read.
 
     Imported lazily so ``robothor.llm`` keeps no import-time dependency on the engine.
     """
     try:
         from robothor.engine import thermal_pressure as tp
 
-        return float(tp.THROTTLE_C), float(tp.RESTORE_C)
+        return float(tp.THROTTLE_C), float(tp.RESTORE_C), float(tp.WARN_C)
     except Exception:  # noqa: BLE001 - a gate must not fail to import
-        return 85.0, 75.0
+        return 85.0, 75.0, 90.0
 
 
-_THROTTLE_C, _RESTORE_C = _thermal_defaults()
+_THROTTLE_C, _RESTORE_C, _WARN_C = _thermal_defaults()
 
 #: Background work stops here. Below the shell guard's THROTTLE_C, so routine
 #: cron work yields before the CPU cap engages and long before anything pages.
@@ -83,13 +84,40 @@ RESUME_C = _threshold("ROBOTHOR_LOCAL_PACE_RESUME_C", _RESTORE_C)
 #: How long a caller waits for a slot before being told the device is busy.
 DEFAULT_WAIT_SECONDS = _threshold("ROBOTHOR_LOCAL_GATE_WAIT_SECONDS", 120.0)
 
-_POLL_SECONDS = 0.025
+#: Critical thermal ceiling at which even interactive/sticky turns stop or spill.
+#: Shares ``thermal_pressure.WARN_C`` (``ROBOTHOR_THERMAL_WARN_C``) so there is
+#: one policy instead of a second competing constant.
+CRITICAL_HEAT_C = _WARN_C
+
+
+def _critical_resume_c() -> float:
+    """Release point for the critical-heat latch — strictly below CRITICAL_HEAT_C."""
+    return min(PACE_ALL_C, CRITICAL_HEAT_C - 5.0)
+
+
+#: Seconds thermal sensor readings are cached between sysfs polls.
+_THERMAL_CACHE_TTL_S = 5.0
+
+#: Max wait between thermal re-checks while actively paced (event-driven slots wake immediately).
+_THERMAL_RECHECK_SECONDS = 0.25
+
+
+def _thermal_cache_ttl_s() -> float:
+    from robothor.settings.env import process_env_get
+
+    raw = process_env_get("ROBOTHOR_THERMAL_CACHE_TTL_S", None)
+    if raw is None or not raw.strip():
+        return _THERMAL_CACHE_TTL_S
+    try:
+        return max(0.0, float(raw.strip()))
+    except (TypeError, ValueError):
+        return _THERMAL_CACHE_TTL_S
 
 
 class Lane(StrEnum):
     """Which traffic this is, and therefore how early it yields to heat."""
 
-    INTERACTIVE = "interactive"  # a person is waiting; never paced
+    INTERACTIVE = "interactive"  # a person is waiting; paced only at CRITICAL_HEAT_C
     NORMAL = "normal"
     BACKGROUND = "background"  # cron, sweeps, memory maintenance; yields first
 
@@ -132,8 +160,30 @@ class LocalInferenceGate:
         self._slots = max(1, int(slots))
         self._active = 0
         self._paced = False
+        self._critical_paced = False
         # Interactive requests waiting for a slot.
         self._interactive_waiting = 0
+        # Event-driven async waiters across arbitrary event loops: (loop, event).
+        self._async_waiters: set[tuple[Any, Any]] = set()
+        # Cached thermal reading keyed by reader function identity so test
+        # monkeypatches of `_read_temperature_c` invalidate immediately.
+        self._temp_cache_reader: Callable[[], float | None] | None = None
+        self._temp_cache_ts: float = 0.0
+        self._temp_cache_value: float | None = None
+
+    def invalidate_thermal_cache(self) -> None:
+        """Force the next thermal check to re-read the sensor."""
+        with self._cv:
+            self._temp_cache_reader = None
+            self._temp_cache_ts = 0.0
+            self._temp_cache_value = None
+
+    def _notify_waiters_locked(self) -> None:
+        """Wake sync and cross-loop async waiters. Caller must hold ``self._cv``."""
+        self._cv.notify_all()
+        for loop, event in list(self._async_waiters):
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(event.set)
 
     # ── capacity ────────────────────────────────────────────────────────
     @property
@@ -156,7 +206,7 @@ class LocalInferenceGate:
             if new != self._slots:
                 logger.info("Local gate resized %d -> %d slots", self._slots, new)
             self._slots = new
-            self._cv.notify_all()
+            self._notify_waiters_locked()
 
     def _try_take(self, priority: bool) -> bool:
         """Take a slot. ``priority`` is True for an interactive request, which
@@ -178,15 +228,91 @@ class LocalInferenceGate:
         with self._cv:
             if self._active > 0:
                 self._active -= 1
-            self._cv.notify()
+            self._notify_waiters_locked()
 
     # ── heat ────────────────────────────────────────────────────────────
-    def _paced_now(self, lane: Lane) -> bool:
-        """Should this lane hold off? Latches until RESUME_C, fails open on no sensor."""
-        if lane is Lane.INTERACTIVE:
-            return False
-        celsius = _read_temperature_c()
+    def _read_temperature_cached(self) -> float | None:
+        reader = _read_temperature_c
+        ttl = _thermal_cache_ttl_s()
+        now = time.monotonic()
+        with self._cv:
+            if (
+                ttl > 0.0
+                and self._temp_cache_reader is reader
+                and (now - self._temp_cache_ts) < ttl
+            ):
+                return self._temp_cache_value
+        value = reader()
+        with self._cv:
+            self._temp_cache_reader = reader
+            self._temp_cache_ts = now
+            self._temp_cache_value = value
+        return value
+
+    def is_critical_heat(self) -> bool:
+        """Non-blocking check: True when >= CRITICAL_HEAT_C (90C) or latched above resume."""
+        celsius = self._read_temperature_cached()
         if celsius is None:
+            return False
+        with self._cv:
+            if self._critical_paced:
+                if celsius <= _critical_resume_c():
+                    self._critical_paced = False
+                    return False
+                return True
+            if celsius >= CRITICAL_HEAT_C:
+                self._critical_paced = True
+                return True
+            return False
+
+    def is_hot_or_busy(self, lane: Lane = Lane.NORMAL) -> tuple[bool, str | None]:
+        """Non-blocking spillover hint: ``(should_spill, reason)`` for ``lane``."""
+        if self.is_critical_heat():
+            return True, "critical_heat"
+        if lane is Lane.INTERACTIVE:
+            return False, None
+        celsius = self._read_temperature_cached()
+        limit = PACE_BACKGROUND_C if lane is Lane.BACKGROUND else PACE_ALL_C
+        with self._cv:
+            if self._paced:
+                if celsius is None or celsius > RESUME_C:
+                    return True, "thermal_pacing"
+                self._paced = False
+            elif celsius is not None and celsius >= limit:
+                self._paced = True
+                return True, "thermal_pacing"
+            effective_limit = self._slots - 1 if self._slots >= 2 else self._slots
+            if self._interactive_waiting > 0 or self._active >= effective_limit:
+                return True, "queue_busy"
+        return False, None
+
+    def _paced_now(self, lane: Lane) -> bool:
+        """Should this lane hold off? Latches until cool, fails open on no sensor."""
+        celsius = self._read_temperature_cached()
+        if celsius is None:
+            return False
+        if lane is Lane.INTERACTIVE:
+            with self._cv:
+                if self._critical_paced:
+                    resume = _critical_resume_c()
+                    if celsius <= resume:
+                        self._critical_paced = False
+                        logger.info(
+                            "Local gate resuming interactive at %.1fC (<= %.0fC)",
+                            celsius,
+                            resume,
+                        )
+                        return False
+                    return True
+                if celsius >= CRITICAL_HEAT_C:
+                    self._critical_paced = True
+                    logger.warning(
+                        "Local gate pacing interactive at %.1fC (>= %.0fC critical ceiling): "
+                        "holding new local work",
+                        celsius,
+                        CRITICAL_HEAT_C,
+                    )
+                    return True
             return False
         limit = PACE_BACKGROUND_C if lane is Lane.BACKGROUND else PACE_ALL_C
         with self._cv:
@@ -211,8 +337,11 @@ class LocalInferenceGate:
     def _priority(self, lane: Lane) -> bool:
         """Whether this request is interactive.
 
-        Pacing still reads ``lane`` as passed: a NORMAL request made inside a
-        person's turn may use the reserved slot, but it is not exempt from heat.
+        Interactive turns (``Lane.INTERACTIVE`` or ``_turn_is_interactive()``) get
+        slot priority over background work. Callers passing ``Lane.INTERACTIVE``
+        retain local access up to ``CRITICAL_HEAT_C`` (default 90C, latched until
+        ``min(PACE_ALL_C, CRITICAL_HEAT_C - 5)``); callers passing ``Lane.NORMAL``
+        still yield at ``PACE_ALL_C`` (default 85C).
         """
         return lane is Lane.INTERACTIVE or _turn_is_interactive()
 
@@ -221,6 +350,8 @@ class LocalInferenceGate:
         if priority:
             with self._cv:
                 self._interactive_waiting = max(0, self._interactive_waiting + delta)
+                if delta < 0 and self._interactive_waiting == 0:
+                    self._notify_waiters_locked()
 
     def _acquire_blocking(self, lane: Lane, timeout: float | None) -> None:
         deadline = time.monotonic() + (DEFAULT_WAIT_SECONDS if timeout is None else timeout)
@@ -229,13 +360,19 @@ class LocalInferenceGate:
         self._count_interactive_waiter(priority, +1)
         try:
             while True:
-                if self._paced_now(lane):
+                paced = self._paced_now(lane)
+                if paced:
                     reason = "device too hot to start new work"
                 elif self._try_take(priority):
                     return
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise LocalCapacityBusyError(f"local inference gate: {reason}")
-                time.sleep(_POLL_SECONDS)
+                wait_s = min(remaining, _THERMAL_RECHECK_SECONDS) if paced else remaining
+                with self._cv:
+                    if not paced and self._try_take(priority):
+                        return
+                    self._cv.wait(timeout=wait_s)
         finally:
             self._count_interactive_waiter(priority, -1)
 
@@ -245,17 +382,29 @@ class LocalInferenceGate:
         deadline = time.monotonic() + (DEFAULT_WAIT_SECONDS if timeout is None else timeout)
         reason = "no slot"
         priority = self._priority(lane)
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        waiter = (loop, event)
         self._count_interactive_waiter(priority, +1)
+        with self._cv:
+            self._async_waiters.add(waiter)
         try:
             while True:
-                if self._paced_now(lane):
+                event.clear()
+                paced = self._paced_now(lane)
+                if paced:
                     reason = "device too hot to start new work"
                 elif self._try_take(priority):
                     return
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise LocalCapacityBusyError(f"local inference gate: {reason}")
-                await asyncio.sleep(_POLL_SECONDS)
+                wait_s = min(remaining, _THERMAL_RECHECK_SECONDS) if paced else remaining
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(event.wait(), timeout=wait_s)
         finally:
+            with self._cv:
+                self._async_waiters.discard(waiter)
             self._count_interactive_waiter(priority, -1)
 
     def acquire_sync(self, lane: Lane = Lane.NORMAL, timeout: float | None = None) -> None:

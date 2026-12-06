@@ -548,6 +548,69 @@ class OllamaSettings(SettingsGroup):
         "ROBOTHOR_EMBEDDING_MODEL",
         "Model used to embed memory and CRM text for vector search.",
     )
+    embedding_protocol: str = declare(
+        "auto",
+        "ROBOTHOR_EMBEDDING_PROTOCOL",
+        "Embedding wire protocol: 'auto' (openai when ROBOTHOR_EMBEDDING_URL is set, "
+        "else ollama), 'ollama' (native /api/embed), 'openai' (OpenAI-compatible "
+        "/v1/embeddings for vLLM, Infinity, TEI, llama-server, or cloud gateways), or "
+        "'litellm' (any LiteLLM embedding provider: Bedrock Titan, Vertex/Gemini, "
+        "Cohere, Voyage, Mistral, Azure, etc.).",
+        since="unreleased",
+    )
+    embedding_url: str = declare(
+        "",
+        "ROBOTHOR_EMBEDDING_URL",
+        "Dedicated OpenAI-compatible /v1/embeddings endpoint base URL "
+        "(e.g. http://127.0.0.1:8001/v1 or https://embeddings.example.com/v1). "
+        "When set, embeddings bypass Ollama /api/embed and the local inference gate. "
+        "Non-Ollama backends (e.g. vLLM or TEI) typically expect a HuggingFace-style "
+        "model ID in ROBOTHOR_EMBEDDING_MODEL.",
+        since="unreleased",
+    )
+    embedding_api_key: str = declare(
+        "",
+        "ROBOTHOR_EMBEDDING_API_KEY",
+        "Bearer token for the primary OpenAI-compatible /v1/embeddings endpoint. "
+        "Resolved vault-first; empty sends no Authorization header. Never sent to "
+        "ROBOTHOR_EMBEDDING_FALLBACK_URL.",
+        secret=True,
+        since="unreleased",
+    )
+    embedding_vector_space_id: str = declare(
+        "",
+        "ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID",
+        "Identifier of the active pgvector embedding space (e.g. qwen3-embedding-0.6b:1024). "
+        "Compared against ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID before failover "
+        "so vectors from incompatible models are never mixed into the same index.",
+        since="unreleased",
+    )
+    embedding_fallback_url: str = declare(
+        "",
+        "ROBOTHOR_EMBEDDING_FALLBACK_URL",
+        "Optional secondary OpenAI-compatible /v1/embeddings base URL tried when the "
+        "primary endpoint fails with a retryable error. Failover is refused unless "
+        "both ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID and "
+        "ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID are non-empty and identical.",
+        since="unreleased",
+    )
+    embedding_fallback_api_key: str = declare(
+        "",
+        "ROBOTHOR_EMBEDDING_FALLBACK_API_KEY",
+        "Bearer token for ROBOTHOR_EMBEDDING_FALLBACK_URL. Resolved vault-first; "
+        "empty sends no Authorization header to the fallback endpoint (the primary "
+        "ROBOTHOR_EMBEDDING_API_KEY is never forwarded).",
+        secret=True,
+        since="unreleased",
+    )
+    embedding_fallback_vector_space_id: str = declare(
+        "",
+        "ROBOTHOR_EMBEDDING_FALLBACK_VECTOR_SPACE_ID",
+        "Vector space identifier declared by ROBOTHOR_EMBEDDING_FALLBACK_URL. Both "
+        "this and ROBOTHOR_EMBEDDING_VECTOR_SPACE_ID must be non-empty and identical "
+        "for failover, otherwise VectorSpaceMismatchError is raised.",
+        since="unreleased",
+    )
     generation_model: str = declare(
         "qwen3:8b",
         "ROBOTHOR_GENERATION_MODEL",
@@ -557,6 +620,34 @@ class OllamaSettings(SettingsGroup):
         "Qwen3-Reranker-0.6B:F16",
         "ROBOTHOR_RERANKER_MODEL",
         "Cross-encoder that reorders retrieval hits before they reach a prompt.",
+    )
+    reranker_url: str = declare(
+        "",
+        "ROBOTHOR_RERANKER_URL",
+        "Dedicated batched rerank endpoint base URL (e.g. http://127.0.0.1:8002/v1 "
+        "or https://rerank.example.com/v1). When set, reranking scores all head "
+        "candidates in one POST and bypasses Ollama /api/generate and the local gate. "
+        "Non-Ollama backends (e.g. vLLM or TEI) typically expect a HuggingFace-style "
+        "model ID in ROBOTHOR_RERANKER_MODEL.",
+        since="unreleased",
+    )
+    reranker_api_key: str = declare(
+        "",
+        "ROBOTHOR_RERANKER_API_KEY",
+        "Bearer token for an authenticated batched /v1/rerank endpoint. "
+        "Resolved vault-first; empty sends no Authorization header.",
+        secret=True,
+        since="unreleased",
+    )
+    reranker_protocol: str = declare(
+        "",
+        "ROBOTHOR_RERANKER_PROTOCOL",
+        "Reranker wire protocol: empty (auto: cohere_v1 when ROBOTHOR_RERANKER_URL "
+        "is set, else ollama_logprob), cohere_v1 (batched /v1/rerank with probabilities "
+        "in [0, 1]), llama_rerank (raw logits deterministically sigmoid-calibrated), "
+        "litellm (any LiteLLM reranker: Bedrock Rerank, Cohere, Jina, Together, Voyage), "
+        "ollama_logprob, or none (explicit passthrough with zero HTTP calls).",
+        since="unreleased",
     )
     vision_model: str = declare(
         "llama3.2-vision:11b",
@@ -603,12 +694,118 @@ class ProviderSettings(SettingsGroup):
         restart_units=(),
         since="unreleased",
     )
+    memory_generation_provider: str = declare(
+        "ollama",
+        "ROBOTHOR_MEMORY_GENERATION_PROVIDER",
+        "Provider for memory generation (fact extraction, episode summaries, "
+        "insight discovery, consolidation): 'ollama' (local default), "
+        "'openrouter', 'litellm', or 'openai_compat' (custom OpenAI-compatible "
+        "endpoint configured via ROBOTHOR_MEMORY_GENERATION_BASE_URL).",
+        restart_required=False,
+        restart_units=(),
+        since="legacy",
+    )
+    memory_generation_remote_model: str = declare(
+        "",
+        "ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL",
+        "Model identifier sent to the remote or OpenAI-compatible memory "
+        "generation provider. Empty uses the provider default (or "
+        "ROBOTHOR_GENERATION_MODEL for openai_compat).",
+        restart_required=False,
+        restart_units=(),
+        since="legacy",
+    )
+    memory_generation_base_url: str = declare(
+        "",
+        "ROBOTHOR_MEMORY_GENERATION_BASE_URL",
+        "Optional custom OpenAI-compatible base URL for memory generation "
+        "(for example http://127.0.0.1:8000/v1 for local vLLM/SGLang/"
+        "llama-server or https://tokens.example.com/v1 for a self-hosted "
+        "cloud GPU gateway). When set with provider unset or 'openai_compat', "
+        "memory generation dispatches to {base_url}/chat/completions.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    memory_generation_api_key_env: str = declare(
+        "",
+        "ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV",
+        "Optional environment variable name holding the Bearer credential "
+        "for the custom OpenAI-compatible memory generation endpoint, "
+        "resolved through the shared KeyPool. Use a dedicated env var "
+        "(for example MEMORY_GATEWAY_API_KEY) rather than an engine-shared "
+        "provider key like OPENAI_API_KEY so auth failures can rotate spares "
+        "without affecting engine providers. Empty means an unauthenticated "
+        "endpoint such as a local loopback server.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    memory_generation_min_interval_s: float = declare(
+        1.5,
+        "ROBOTHOR_MEMORY_GENERATION_MIN_INTERVAL_S",
+        "Minimum interval in seconds between remote memory generation calls "
+        "to smooth nightly batches under provider rate limits (0 disables).",
+        restart_required=False,
+        restart_units=(),
+        since="legacy",
+    )
     last_resort_model: str = declare(
         "",
         "ROBOTHOR_LAST_RESORT_MODEL",
         "Model appended to every agent's fallback chain so a run always has "
         "somewhere to land when the cloud providers are down. Manifest "
         "validation checks each chain ends here.",
+    )
+    inference_profile: str = declare(
+        "",
+        "ROBOTHOR_INFERENCE_PROFILE",
+        "Deployment inference topology: 'cloud' (no local GPU/Ollama probes), "
+        "'hybrid' (local primary with thermal/queue spillover to cloud), "
+        "'local' (air-gapped local only, never spills to cloud), or empty for "
+        "auto-detection.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    inference_endpoints: str = declare(
+        "",
+        "ROBOTHOR_INFERENCE_ENDPOINTS",
+        "Declarative multi-protocol inference endpoint registry (openai, anthropic, "
+        "ollama, gemini, or litellm) as a JSON string or path to a YAML/JSON file. "
+        "Models are addressed as endpoint/<endpoint_id>/<model_name>.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    vision_url: str = declare(
+        "",
+        "ROBOTHOR_VISION_URL",
+        "Optional OpenAI-compatible /v1 base URL for multimodal vision calls "
+        "(vLLM, SGLang, llama-server, or a cloud gateway). When set, vision "
+        "requests use OpenAI image_url payloads instead of Ollama /api/chat.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    vision_api_key: str = declare(
+        "",
+        "ROBOTHOR_VISION_API_KEY",
+        "Optional bearer API key for ROBOTHOR_VISION_URL when the vision "
+        "endpoint requires authentication.",
+        secret=True,
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
+    thermal_cache_ttl_s: float = declare(
+        5.0,
+        "ROBOTHOR_THERMAL_CACHE_TTL_S",
+        "Seconds the local inference gate caches thermal sensor readings "
+        "between sysfs polls. Set to 0 to bypass caching.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
     )
     anthropic_cache_ttl: str = declare(
         "",
@@ -2369,16 +2566,6 @@ class FlagSettings(SettingsGroup):
         "(default) logs what would have been said, 'enforce' tells the agent "
         "once at a deliverable check-in, 'off' says nothing. Blocks nothing on "
         "any rung.",
-        governed=True,
-    )
-    verdict_commitment_mode: str = declare(
-        "observe",
-        "ROBOTHOR_VERDICT_COMMITMENT_MODE",
-        "One verdict per item where the task asked the agent to classify, "
-        "triage, route or prioritise: 'observe' (default) logs an item filed "
-        "under two verdicts or handed back to the reader, 'enforce' re-asks "
-        "once, 'off' checks nothing. The only ladder here that touches model "
-        "judgement, so it stays on observe until it has been probed.",
         governed=True,
     )
     judge_enabled: bool = declare(

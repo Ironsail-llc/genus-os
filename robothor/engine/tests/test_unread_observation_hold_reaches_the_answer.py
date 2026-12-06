@@ -160,7 +160,6 @@ async def test_the_run_answers_again_after_the_hold(runner, agent_config, tmp_pa
     model gave after being told, not the one it gave before."""
     monkeypatch.setenv("ROBOTHOR_TRUNCATION_LEDGER_MODE", "enforce")
     monkeypatch.setenv("ROBOTHOR_ACT_OBSERVE_MODE", "off")
-    monkeypatch.setenv("ROBOTHOR_VERDICT_COMMITMENT_MODE", "off")
 
     run, prompts = await _drive(
         runner,
@@ -183,7 +182,6 @@ async def test_both_notes_were_in_front_of_the_model(runner, agent_config, tmp_p
     """
     monkeypatch.setenv("ROBOTHOR_TRUNCATION_LEDGER_MODE", "enforce")
     monkeypatch.setenv("ROBOTHOR_ACT_OBSERVE_MODE", "off")
-    monkeypatch.setenv("ROBOTHOR_VERDICT_COMMITMENT_MODE", "off")
 
     _run, prompts = await _drive(runner, agent_config, ["a", "b", "c"], tmp_path)
     notes = "\n".join(_engine_notes(prompts))
@@ -203,7 +201,6 @@ async def test_the_hold_is_bounded_and_the_run_terminates(
     wrong answer."""
     monkeypatch.setenv("ROBOTHOR_TRUNCATION_LEDGER_MODE", "enforce")
     monkeypatch.setenv("ROBOTHOR_ACT_OBSERVE_MODE", "off")
-    monkeypatch.setenv("ROBOTHOR_VERDICT_COMMITMENT_MODE", "off")
 
     run, prompts = await _drive(runner, agent_config, ["a"], tmp_path)
 
@@ -222,7 +219,6 @@ async def test_observe_does_not_hold_and_does_not_change_the_answer(
     the control."""
     monkeypatch.setenv("ROBOTHOR_TRUNCATION_LEDGER_MODE", "observe")
     monkeypatch.setenv("ROBOTHOR_ACT_OBSERVE_MODE", "off")
-    monkeypatch.setenv("ROBOTHOR_VERDICT_COMMITMENT_MODE", "off")
 
     run, prompts = await _drive(runner, agent_config, ["all 12 records processed"], tmp_path)
 
@@ -240,7 +236,6 @@ async def test_a_run_that_reads_the_spill_back_is_never_held(
     the entry clears, and the run stops on its first answer."""
     monkeypatch.setenv("ROBOTHOR_TRUNCATION_LEDGER_MODE", "enforce")
     monkeypatch.setenv("ROBOTHOR_ACT_OBSERVE_MODE", "off")
-    monkeypatch.setenv("ROBOTHOR_VERDICT_COMMITMENT_MODE", "off")
 
     from robothor.engine.exec_spill import shape_exec_result
 
@@ -327,7 +322,6 @@ async def test_act_observe_reaches_a_short_run_at_its_stop(runner, agent_config,
     saw the note under `enforce`."""
     monkeypatch.setenv("ROBOTHOR_TRUNCATION_LEDGER_MODE", "off")
     monkeypatch.setenv("ROBOTHOR_ACT_OBSERVE_MODE", "enforce")
-    monkeypatch.setenv("ROBOTHOR_VERDICT_COMMITMENT_MODE", "off")
 
     run, prompts = await _drive_sends(runner, agent_config, 3, ["all sent", "and I looked again"])
 
@@ -358,7 +352,6 @@ async def test_it_is_said_once_and_the_run_ends(runner, agent_config, monkeypatc
     run, and a second nudge on the same unread source would be nagging."""
     monkeypatch.setenv("ROBOTHOR_TRUNCATION_LEDGER_MODE", "off")
     monkeypatch.setenv("ROBOTHOR_ACT_OBSERVE_MODE", "enforce")
-    monkeypatch.setenv("ROBOTHOR_VERDICT_COMMITMENT_MODE", "off")
 
     _run, prompts = await _drive_sends(runner, agent_config, 3, ["done"])
 
@@ -373,7 +366,6 @@ async def test_a_run_that_read_the_source_again_is_never_nudged(runner, agent_co
     """The behaviour being taught, not just the absence of the note."""
     monkeypatch.setenv("ROBOTHOR_TRUNCATION_LEDGER_MODE", "off")
     monkeypatch.setenv("ROBOTHOR_ACT_OBSERVE_MODE", "enforce")
-    monkeypatch.setenv("ROBOTHOR_VERDICT_COMMITMENT_MODE", "off")
 
     turns = {"n": 0}
     prompts: list[list[dict]] = []
@@ -419,7 +411,6 @@ async def test_a_run_that_read_the_source_again_is_never_nudged(runner, agent_co
 async def test_observe_says_nothing_to_a_short_run(runner, agent_config, monkeypatch):
     monkeypatch.setenv("ROBOTHOR_TRUNCATION_LEDGER_MODE", "off")
     monkeypatch.setenv("ROBOTHOR_ACT_OBSERVE_MODE", "observe")
-    monkeypatch.setenv("ROBOTHOR_VERDICT_COMMITMENT_MODE", "off")
 
     run, prompts = await _drive_sends(runner, agent_config, 3, ["all sent"])
 

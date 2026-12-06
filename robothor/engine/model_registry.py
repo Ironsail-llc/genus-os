@@ -189,8 +189,7 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
         # almost nothing while risking truncation.
         #
         # The reason it earns its place is correctness: proactive compaction
-        # fires at min(0.5 x max_input_tokens, ROBOTHOR_COMPACTION_TRIGGER_TOKENS),
-        # so a registry number
+        # fires at min(0.5 x max_input_tokens, 80_000), so a registry number
         # larger than the window the server actually allocated means the engine
         # fills context past the end of it. Must stay above
         # proactive_compaction_threshold + max output; test_local_tier_residency
@@ -203,31 +202,8 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
         supports_thinking=False,
         ttft_hint_ms=9000,  # dense 27B on GB10 — slow, by design for disaster tier
     ),
-    # Local Qwen4 35B-A3B (MoE, 56.4B total / ~3B active), Q4_K_M. Brought up
-    # 2026-12-04 after upgrading Ollama to 0.40.21 on this box: older servers
-    # cannot read the qwen4exp manifest at all ("llama-server binary not found").
-    # Measured here before registering, not assumed: ~55.7 tok/s generation,
-    # native structured tool calls, thinking mode answers correctly, and vision
-    # read "HELLO 42" out of a rendered image exactly. Free to run (no API spend).
-    #
-    # MAX_INPUT is 262_144, NOT the 1_048_576 the model advertises. Raised
-    # 131_072 -> 160_000 -> 262_144 on 2026-12-05: at 131K the min(0.5 x
-    # window, 80_000) clamp gave a 65_536 trigger, so runs compacted at ~65K
-    # while half the window sat idle. The engine sends num_ctx from THIS
-    # number, so the two must agree or the server truncates in silence.
-    # 262_144 chosen over 160K after measuring prefill at 161K prompt tokens:
-    # 1,534 tok/s (~105s prefill), gen 30.9 tok/s at depth, KV footprint
-    # modest -- qwen4exp puts full attention on only every 4th of its 41
-    # layers (full_attention_interval=4, head_count_kv=2, key_length=256).
-    # Compaction trigger is min(0.5 x window, ROBOTHOR_COMPACTION_TRIGGER_TOKENS)
-    # = 131_072 since 2026-12-05 (raised 80_000 -> 131_072 in config.yaml), so
-    # runs now compact at half this window instead of 80_000.
-    # 1M remains a spec ceiling, not a working number: prefill would be ~11 min.
-    #
-    # Invariant pinned by test_local_tier_residency: max_input_tokens must stay
-    # above proactive_compaction_threshold + max_output. Compaction fires at
-    # min(0.5 x 262_144, 131_072) = 131_072, so max_output must stay under
-    # 131_072 (it is 32_768).
+    # Local Qwen4 35B-A3B MoE on Ollama — 262K native context, multimodal,
+    # native thinking via reasoning_effort.
     "ollama_chat/qwen4:35b-a3b": ModelLimits(
         max_input_tokens=262_144,
         max_output_tokens=32_768,
@@ -235,8 +211,8 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
         input_cost_per_token=0.0,
         output_cost_per_token=0.0,
         supports_thinking=True,
-        ttft_hint_ms=2000,  # MoE: ~3B active per token -- fast on GB10
-        accepts_images=True,  # measured 2026-12-04, see note above
+        ttft_hint_ms=2000,
+        accepts_images=True,
     ),
     # Local Qwen3 8B — was pf-watchdog's configured primary; that agent was
     # retired 2026-08-27 and no live manifest requests this model. Pulled 2026-08-24;
@@ -302,11 +278,6 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
         input_cost_per_token=0.000_000_14,
         output_cost_per_token=0.000_000_28,  # $0.28/M
         ttft_hint_ms=3000,
-        # RETIRED 2026-11-24: the whole v2.5 family 404s on OpenRouter.
-        # Kept RESOLVABLE on purpose (deleting it would fall through to the
-        # 128K fallback and mis-size every stale manifest still naming it).
-        status="deprecated",
-        replaced_by="openrouter/xiaomi/mimo-v2.6-flash",
     ),
     # DeepSeek V4.1 Flash via OpenRouter — registered 2026-09-11.
     # Limits and pricing read from OpenRouter's live model metadata that day
@@ -394,31 +365,6 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
         input_cost_per_token=0.000_000_435,  # $0.435/M
         output_cost_per_token=0.000_000_87,  # $0.87/M
         cache_read_cost_per_token=0.000_000_2,  # $0.20/M
-        ttft_hint_ms=3000,
-        # RETIRED 2026-11-24 with the rest of the v2.5 family.
-        status="deprecated",
-        replaced_by="openrouter/xiaomi/mimo-v2.6-pro",
-    ),
-    # MiMo-V2.6-Flash via OpenRouter — registered 2026-11-24. The v2.5 family
-    # was RETIRED by OpenRouter (every slug 404s); this is the like-for-like
-    # successor the fleet manifests were repointed to. Limits/pricing read
-    # from the live catalog: 1M ctx, $0.14/$0.28 per M — identical to v2.5.
-    "openrouter/xiaomi/mimo-v2.6-flash": ModelLimits(
-        max_input_tokens=1_048_576,
-        max_output_tokens=65_536,
-        default_output_tokens=8_192,
-        input_cost_per_token=0.000_000_14,  # $0.14/M
-        output_cost_per_token=0.000_000_28,  # $0.28/M
-        ttft_hint_ms=3000,
-    ),
-    # MiMo-V2.6-Pro via OpenRouter — registered 2026-11-24; the v2.5-pro
-    # successor. Same 1M ctx, $0.14/$0.28 per M.
-    "openrouter/xiaomi/mimo-v2.6-pro": ModelLimits(
-        max_input_tokens=1_048_576,
-        max_output_tokens=65_536,
-        default_output_tokens=8_192,
-        input_cost_per_token=0.000_000_14,  # $0.14/M
-        output_cost_per_token=0.000_000_28,  # $0.28/M
         ttft_hint_ms=3000,
     ),
     # DeepSeek V4 Pro via OpenRouter — main's primary (2026-04-24)
@@ -736,6 +682,10 @@ def canonical_model_id(model_id: str) -> str:
         The lowercased id with routing prefix and dated slug removed.
     """
     canonical = (model_id or "").strip().lower()
+    if canonical.startswith("endpoint/"):
+        parts = canonical.split("/", 2)
+        if len(parts) == 3 and parts[2]:
+            canonical = parts[2]
     for prefix in _ROUTE_PREFIXES:
         if canonical.startswith(prefix):
             canonical = canonical[len(prefix) :]
@@ -822,18 +772,56 @@ def _plugin_model_limits() -> dict[str, ModelLimits]:
     return _plugin_models
 
 
+def _endpoint_model_limits() -> dict[str, ModelLimits]:
+    """Model coverage contributed by configured ``ROBOTHOR_INFERENCE_ENDPOINTS``."""
+    try:
+        from robothor.engine.endpoints import endpoint_model_limits
+
+        return endpoint_model_limits()
+    except Exception:  # noqa: BLE001 - endpoints are optional
+        return {}
+
+
+def _resolve_dynamic_endpoint_limits(model_id: str) -> ModelLimits | None:
+    """Resolve limits for any ``endpoint/<known_id>/<model>`` id."""
+    if not model_id.startswith("endpoint/"):
+        return None
+    try:
+        from robothor.engine.endpoints import endpoint_to_model_limits, resolve_endpoint
+
+        resolved = resolve_endpoint(model_id)
+        if resolved is not None:
+            return endpoint_to_model_limits(resolved[0])
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def list_registered_models() -> dict[str, ModelLimits]:
+    """All registered models: curated registry + plugins + configured endpoints."""
+    combined: dict[str, ModelLimits] = dict(_MODEL_REGISTRY)
+    for model_id, limits in _plugin_model_limits().items():
+        combined.setdefault(model_id, limits)
+    for model_id, limits in _endpoint_model_limits().items():
+        combined.setdefault(model_id, limits)
+    return combined
+
+
 def get_model_limits(model_id: str) -> ModelLimits:
     """Look up model limits.
 
     Order: curated ``_MODEL_REGISTRY`` (authoritative — carries Genus-specific
-    facts like codex $0 / cache pins) → litellm's bundled catalog when
-    catalog-backed mode (Rip 17 / G6) is on → conservative fallback. The curated
-    registry always wins so our hand-tuned pricing and thinking flags stand.
+    facts like codex $0 / cache pins) → configured endpoints → plugins →
+    litellm's bundled catalog → conservative fallback.
     """
     for candidate in _registry_candidates(model_id):
         limits = _MODEL_REGISTRY.get(candidate)
         if limits:
             return limits
+
+    ep_limits = _resolve_dynamic_endpoint_limits(model_id)
+    if ep_limits is not None:
+        return ep_limits
 
     # Plugin-contributed coverage. Deliberately AFTER the curated registry —
     # a plugin extends what we know about, it never overrides a pin — and
@@ -896,7 +884,9 @@ def list_models(*, include_deprecated: bool = False) -> list[ModelListing]:
         by model id, so the order is stable across runs.
     """
     rows: list[ModelListing] = []
+    seen: set[str] = set()
     for model_id, limits in _MODEL_REGISTRY.items():
+        seen.add(model_id)
         if limits.status == "deprecated" and not include_deprecated:
             continue
         rows.append(
@@ -905,6 +895,18 @@ def list_models(*, include_deprecated: bool = False) -> list[ModelListing]:
                 status=limits.status,
                 limits=limits,
                 label=model_id if limits.status == "current" else f"{model_id} ({limits.status})",
+            )
+        )
+    for model_id, limits in _endpoint_model_limits().items():
+        if model_id in seen:
+            continue
+        seen.add(model_id)
+        rows.append(
+            ModelListing(
+                model_id=model_id,
+                status="current",
+                limits=limits,
+                label=model_id,
             )
         )
     rows.sort(key=lambda r: (_STATUS_RANK.get(r.status, 2), r.model_id))
@@ -1012,6 +1014,9 @@ def _declared_limits(model_id: str) -> ModelLimits | None:
         limits = _MODEL_REGISTRY.get(candidate)
         if limits:
             return limits
+    ep_limits = _resolve_dynamic_endpoint_limits(model_id)
+    if ep_limits is not None:
+        return ep_limits
     plugin_models = _plugin_model_limits()
     for candidate in _registry_candidates(model_id):
         limits = plugin_models.get(candidate)
@@ -1061,6 +1066,19 @@ def supports_cache_control(model_id: str) -> bool:
     limits = _MODEL_REGISTRY.get(model_id)
     if limits is not None and limits.supports_cache_control is not None:
         return limits.supports_cache_control
+
+    if model_id.startswith("endpoint/"):
+        from robothor.engine.endpoints import EndpointProtocol, resolve_endpoint
+
+        resolved = resolve_endpoint(model_id)
+        if resolved is None:
+            return False
+        spec, upstream = resolved
+        if spec.protocol is EndpointProtocol.ANTHROPIC:
+            return True
+        if spec.protocol is EndpointProtocol.LITELLM:
+            return supports_cache_control(upstream)
+        return False
 
     if model_id.startswith("openrouter/"):
         return False

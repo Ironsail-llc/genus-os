@@ -101,7 +101,7 @@ class DoctorContext:
     #: means every agent. A check that does not report per agent ignores it.
     agent: str = ""
     db_factory: Callable[[], Any] | None = None
-    http_fetch: Callable[[str, float], HttpResponse] | None = None
+    http_fetch: Callable[..., HttpResponse] | None = None
     _settings: Any = field(default=None, repr=False)
     #: The run's worker (``runner._Worker``), or None outside a run. Set by
     #: :func:`robothor.doctor.runner.run` so that ``run_blocking`` can tell
@@ -175,12 +175,17 @@ class DoctorContext:
 
         return get_connection()
 
-    def fetch(self, url: str) -> HttpResponse:
+    def fetch(self, url: str, headers: dict[str, str] | None = None) -> HttpResponse:
         """GET ``url`` with this run's timeout. Blocking; call via
         :meth:`run_blocking`."""
         if self.http_fetch is not None:
+            if headers:
+                try:
+                    return self.http_fetch(url, self.timeout_s, headers=headers)
+                except TypeError:
+                    return self.http_fetch(url, self.timeout_s)
             return self.http_fetch(url, self.timeout_s)
-        return _urllib_fetch(url, self.timeout_s)
+        return _urllib_fetch(url, self.timeout_s, headers=headers)
 
     async def run_blocking(self, fn: Callable[..., Any], *args: Any) -> Any:
         """Run ``fn`` without letting it block the loop that is timing us.
@@ -223,7 +228,7 @@ class DoctorContext:
         return await future
 
 
-def _urllib_fetch(url: str, timeout: float) -> HttpResponse:
+def _urllib_fetch(url: str, timeout: float, headers: dict[str, str] | None = None) -> HttpResponse:
     """One GET, with urllib rather than httpx.
 
     stdlib on purpose: the doctor must import and run inside a broken
@@ -236,7 +241,9 @@ def _urllib_fetch(url: str, timeout: float) -> HttpResponse:
     import urllib.request
 
     try:
-        request = urllib.request.Request(url, method="GET")  # noqa: S310 - caller builds the URL
+        request = urllib.request.Request(  # noqa: S310 - caller builds the URL
+            url, headers=dict(headers or {}), method="GET"
+        )
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
             body = response.read(4096).decode("utf-8", "replace")
             return HttpResponse(status=response.status, body=body)

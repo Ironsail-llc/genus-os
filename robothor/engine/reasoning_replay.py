@@ -53,7 +53,7 @@ _VARIANT_SUFFIXES: Final[frozenset[str]] = frozenset(
 )
 
 #: Model ids whose colon segment is a weight tag, never a routing variant.
-_LOCAL_PREFIXES: Final[tuple[str, ...]] = ("ollama_chat/", "ollama/")
+_LOCAL_PREFIXES: Final[tuple[str, ...]] = ("ollama_chat/", "ollama/", "endpoint/")
 
 
 def _normalize_model_id(model: str) -> str:

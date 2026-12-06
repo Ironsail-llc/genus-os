@@ -51,6 +51,18 @@ from robothor.engine.context_fit import (
     is_context_overflow,
     shrink_after_overflow,
 )
+from robothor.engine.endpoints import (
+    InferenceProfile,
+    apply_endpoint_kwargs,
+    endpoint_forbids_developer_role,
+    endpoint_thinking_kwargs,
+    inference_profile,
+    is_endpoint_model,
+    is_local_candidate,
+    select_spillover_candidates,
+    spillover_enabled,
+    tag_endpoint_response,
+)
 from robothor.engine.key_pool import KeyPool, Retirement, env_var_for_model, keys_from_env
 from robothor.engine.last_resort import last_resort_attempt
 from robothor.engine.llm_attempts import (
@@ -348,6 +360,11 @@ def _skip_model_reason(
         if model_var is not None:
             dead_credentials.add(model_var)
         return "every configured credential for it is retired", pool
+    if pool is None and model_var is not None and is_endpoint_model(model):
+        # An endpoint declaring api_key_env must never fall through without a
+        # key — litellm's openai/ provider would silently send OPENAI_API_KEY
+        # to the endpoint's arbitrary base_url.
+        return "required endpoint credential is not configured", None
     return None, pool
 
 
@@ -366,6 +383,23 @@ async def _releasing_stream(stream: Any, cm: Any) -> Any:
         await cm.__aexit__(None, None, None)
 
 
+def _resolve_gate_lane(lane: Any = None) -> Any:
+    """Resolve the ``local_gate.Lane`` from an explicit override or current execution lane."""
+    from robothor.llm.local_gate import Lane
+
+    if lane is not None:
+        return lane
+    with contextlib.suppress(Exception):
+        from robothor.engine.lanes import current_lane
+
+        raw = current_lane()
+        if raw is not None:
+            key = str(raw).strip().lower()
+            if key in (Lane.INTERACTIVE, Lane.NORMAL, Lane.BACKGROUND):
+                return Lane(key)
+    return Lane.NORMAL
+
+
 async def _gated_acompletion(model: str, kwargs: dict[str, Any]) -> Any:
     """``litellm.acompletion``, holding a local slot for the whole stream.
 
@@ -380,9 +414,9 @@ async def _gated_acompletion(model: str, kwargs: dict[str, Any]) -> Any:
     if not is_local_model(model):
         return await bounded_completion(litellm.acompletion, **kwargs)
 
-    from robothor.llm.local_gate import Lane, gate
+    from robothor.llm.local_gate import gate
 
-    cm = gate().slot(lane=Lane.NORMAL)
+    cm = gate().slot(lane=_resolve_gate_lane())
     await cm.__aenter__()
     try:
         stream = await bounded_completion(litellm.acompletion, **kwargs)
@@ -406,9 +440,9 @@ async def _local_slot(model: str, lane: Any = None) -> AsyncIterator[None]:
     if not is_local_model(model):
         yield
         return
-    from robothor.llm.local_gate import Lane, gate
+    from robothor.llm.local_gate import gate
 
-    async with gate().slot(lane=lane or Lane.NORMAL):
+    async with gate().slot(lane=_resolve_gate_lane(lane)):
         yield
 
 
@@ -619,20 +653,13 @@ def thinking_kwargs_for_call(
     """
     from robothor.engine.model_registry import get_model_limits
 
+    if is_endpoint_model(model):
+        return endpoint_thinking_kwargs(model, max_tokens, reduced=reduced)
     if is_openai_reasoning_model(model):
         return {"reasoning_effort": _openai_reasoning_effort(model, reduced=reduced)}
     if not get_model_limits(model).supports_thinking:
         return {}
     if model.startswith("ollama_chat/"):
-        # litellm's ollama route has no `thinking` param to receive the
-        # Anthropic-shaped block below, and it 400s the call before it ever
-        # reaches the server (journal 2026-12-04: qwen4 was the first local
-        # model registered with supports_thinking=True, so the other two
-        # ollama entries never exercised this path). The route DOES take
-        # `reasoning_effort` and maps it onto ollama's own `think` field --
-        # the switch that turns qwen4's reasoning on. Ask in the dialect the
-        # route speaks rather than dropping reasoning entirely. Sits AFTER the
-        # supports_thinking gate so a local model that opts out still gets {}.
         return {"reasoning_effort": _openai_reasoning_effort(model, reduced=reduced)}
     return _thinking_kwargs(model, max_tokens, reduced=reduced)
 
@@ -1016,6 +1043,8 @@ def _streaming_skip_reason(model: str, pool: KeyPool | None) -> str | None:
         return "circuit breaker open"
     if pool is not None and pool.exhausted():
         return "every configured credential for it is retired"
+    if pool is None and is_endpoint_model(model) and env_var_for_model(model) is not None:
+        return "required endpoint credential is not configured"
     return None
 
 
@@ -1508,6 +1537,10 @@ async def llm_call(
         # An empty chain would otherwise fall out of the loop and return
         # None, which every caller here treats as "the model abstained".
         raise ValueError("llm_call: no model to call")
+    if inference_profile() is InferenceProfile.LOCAL:
+        chain = [m for m in chain if is_local_candidate(m)]
+        if not chain:
+            raise RuntimeError("local inference profile blocks non-local model dispatch")
 
     kwargs: dict[str, Any] = {
         "model": chain[0],
@@ -1526,10 +1559,12 @@ async def llm_call(
         # A copy: the chain walk reuses ``kwargs`` for the next model, which
         # may well want the temperature this one cannot take.
         call_kwargs = apply_service_tier(model, drop_unsupported_sampling(model, dict(kwargs)))
+        apply_endpoint_kwargs(model, call_kwargs)
         t0 = _time.monotonic()
         try:
             call = codex_acompletion if is_codex_model(model) else litellm.acompletion
-            resp = await asyncio.wait_for(bounded_completion(call, **call_kwargs), timeout=timeout)
+            async with asyncio.timeout(timeout), _local_slot(model):
+                resp = tag_endpoint_response(await bounded_completion(call, **call_kwargs), model)
             LLM_CALLS_TOTAL.labels(model=model, status="success").inc()
             LLM_CALL_DURATION.labels(model=model).observe(_time.monotonic() - t0)
             usage = getattr(resp, "usage", None)
@@ -1679,6 +1714,49 @@ def strip_image_blocks(
     return out, changed
 
 
+def _make_stream_emitter(
+    on_stream_event: Callable[[dict[str, Any]], Awaitable[None]] | None,
+) -> Callable[[dict[str, Any]], Awaitable[None]]:
+    """Build a best-effort stream event emitter."""
+
+    async def _emit(event: dict[str, Any]) -> None:
+        if on_stream_event:
+            with contextlib.suppress(Exception):
+                await on_stream_event(event)
+
+    return _emit
+
+
+def _resolve_models_for_dispatch(models: list[str], messages: list[dict[str, Any]]) -> list[str]:
+    """Apply profile-aware thermal/queue spillover ordering before chain walk."""
+    if not models:
+        return models
+    if inference_profile() is not InferenceProfile.LOCAL and not spillover_enabled():
+        return models
+    try:
+        from robothor.engine.lanes import current_lane
+
+        lane = str(current_lane())
+    except Exception:  # noqa: BLE001
+        lane = "normal"
+    active_turn = False
+    last_model: str | None = None
+    for msg in reversed(messages):
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            active_turn = True
+            tag = msg.get("_model")
+            if isinstance(tag, str) and tag.strip():
+                last_model = tag.strip()
+            break
+    return select_spillover_candidates(
+        models[0],
+        models[1:],
+        lane=lane,
+        active_turn=active_turn,
+        last_model=last_model,
+    )
+
+
 def _bind_attempt_key(pool: Any, kwargs: dict[str, Any]) -> str | None:
     """Bind and return the credential this attempt actually uses.
 
@@ -1802,7 +1880,7 @@ class LLMClient:
         signature for call-site compatibility but is no longer read.
         """
         del models  # G2a: cost is keyed to model_used, not the configured primary
-        if is_codex_model(model_used):
+        if is_codex_model(model_used) or is_endpoint_model(model_used):
             return self._calculate_cost(
                 model_used,
                 input_tokens,
@@ -2123,7 +2201,11 @@ class LLMClient:
         # and identity turns, folded next to the user text without a name on
         # them. Behavioural rule 6 then made the agent report its own engine
         # as an attacker. Only the ROLE rewrite stays Anthropic-specific.
-        to_user = LLMClient._is_anthropic_family(model) or is_gemini_route(model)
+        to_user = (
+            LLMClient._is_anthropic_family(model)
+            or is_gemini_route(model)
+            or endpoint_forbids_developer_role(model)
+        )
         marker = ENGINE_CONTEXT_PREFIX.strip()
         normalized: list[dict[str, Any]] = []
         converted = 0
@@ -2342,7 +2424,7 @@ class LLMClient:
         # smaller than the registry believes means the engine fills context
         # past what the server allocated and the server truncates in silence.
         # One number, two consumers. test_local_tier_residency pins it.
-        if is_local_model(model):
+        if model.startswith(("ollama_chat/", "ollama/")):
             from robothor.config import get_config
 
             kwargs["num_ctx"] = limits.max_input_tokens
@@ -2372,9 +2454,10 @@ class LLMClient:
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice(tools)
-        kwargs.update(
-            thinking_kwargs_for_call(model, kwargs["max_tokens"], reduced=thinking_reduced)
-        )
+        if not is_endpoint_model(model):
+            kwargs.update(
+                thinking_kwargs_for_call(model, kwargs["max_tokens"], reduced=thinking_reduced)
+            )
         drop_unsupported_sampling(model, kwargs)
         apply_service_tier(model, kwargs)
         if _is_openai_direct(model):
@@ -2386,6 +2469,9 @@ class LLMClient:
         from robothor.engine.provider_routing import apply_provider_order
 
         apply_provider_order(model, kwargs)
+        apply_endpoint_kwargs(
+            model, kwargs, max_tokens=kwargs["max_tokens"], reduced=thinking_reduced
+        )
         if isinstance(kwargs.get("tool_choice"), dict):
             # This trusted workflow turn must invoke a named tool. Its arguments
             # already have a schema; adding a final-answer JSON format can make
@@ -2581,8 +2667,11 @@ class LLMClient:
         model_registry.note_active_model(model)
         async with _local_slot(model):
             try:
-                return note_requested_tier(
-                    await bounded_completion(litellm.acompletion, **kwargs), kwargs
+                return tag_endpoint_response(
+                    note_requested_tier(
+                        await bounded_completion(litellm.acompletion, **kwargs), kwargs
+                    ),
+                    model,
                 )
             except Exception as e:
                 if not is_image_unsupported_error(e):
@@ -2596,11 +2685,14 @@ class LLMClient:
                     "the agent is told to inspect the file programmatically",
                     _sanitize(model),
                 )
-                return note_requested_tier(
-                    await bounded_completion(
-                        litellm.acompletion, **{**kwargs, "messages": stripped}
+                return tag_endpoint_response(
+                    note_requested_tier(
+                        await bounded_completion(
+                            litellm.acompletion, **{**kwargs, "messages": stripped}
+                        ),
+                        kwargs,
                     ),
-                    kwargs,
+                    model,
                 )
 
     # ─── Non-streaming call ──────────────────────────────────────────
@@ -2649,13 +2741,11 @@ class LLMClient:
         failures — timeouts and 5xx — before the chain advances, so a single
         provider blip no longer burns a model's only attempt.
         """
+        models = _resolve_models_for_dispatch(models, messages)
         input_est = await self._prepare_llm_call(messages, models, broken_models)
         last_error: Exception | None = None
-
         logger.debug(
-            "LLM call with models: %s (broken: %s)",
-            _sanitize(models),
-            _sanitize(broken_models or set()),
+            "LLM call models=%s broken=%s", _sanitize(models), _sanitize(broken_models or set())
         )
         breaker = get_model_breaker()
         _warn_if_chain_outgrows_its_budget(models)
@@ -2899,14 +2989,10 @@ class LLMClient:
         - ``{"type": "usage", "input_tokens": N, "output_tokens": N}``
         - ``{"type": "message_stop"}``
         """
+        models = _resolve_models_for_dispatch(models, messages)
         input_est = await self._prepare_llm_call(messages, models, broken_models)
         last_error: Exception | None = None
-
-        async def _emit(event: dict[str, Any]) -> None:
-            if on_stream_event:
-                with contextlib.suppress(Exception):
-                    await on_stream_event(event)
-
+        _emit = _make_stream_emitter(on_stream_event)
         channel_stream = in_channel_stream_scope()
 
         for model in models:
@@ -3032,7 +3118,9 @@ class LLMClient:
                     # Final progress tick — we have a complete response to return.
                     if self._active_watchdog:
                         self._active_watchdog.touch(f"stream_complete:{model}")
-                    rebuilt = rebuild_streamed_response(chunks, kwargs)
+                    rebuilt = tag_endpoint_response(
+                        rebuild_streamed_response(chunks, kwargs), model
+                    )
                     merge_streamed_reasoning_details(rebuilt, streamed_reasoning_details)
                     # One meaning for `duration_ms` on both paths: the provider
                     # attempt, never the token-counting prep before it.

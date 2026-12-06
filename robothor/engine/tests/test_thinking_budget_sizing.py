@@ -61,24 +61,33 @@ def _kwargs(model: str, *, temperature: float = 0.3) -> dict:
 
 
 def _thinking_models() -> list[str]:
-    """Models that take a ``thinking`` block.
-
-    Selected by asking the builder, not by reading the registry flag: an OpenAI
-    reasoning model takes ``reasoning_effort`` instead, and since 2026-12-04 so
-    does every ``ollama_chat/`` model (litellm's ollama route has no ``thinking``
-    param and 400s the block -- see the branch in ``thinking_kwargs_for_call``).
-    test_openai_reasoning_params pins the OpenAI rungs; test_ollama_reasoning_dialect
-    pins the ollama one. Filtering on the flag alone would parametrise this file
-    over models that never emit the block these tests dereference.
-    """
-    from robothor.engine.llm_client import thinking_kwargs_for_call
+    """Models that take a ``thinking`` block. OpenAI and Ollama reasoning models
+    take ``reasoning_effort`` instead; test_openai_reasoning_params and
+    test_ollama_thinking_model_uses_reasoning_effort pin their rungs."""
+    from robothor.engine.llm_client import is_openai_reasoning_model
     from robothor.engine.model_registry import _MODEL_REGISTRY
 
     return [
         m
-        for m in _MODEL_REGISTRY
-        if "thinking" in thinking_kwargs_for_call(m, 8_192)
+        for m, limits in _MODEL_REGISTRY.items()
+        if limits.supports_thinking
+        and not is_openai_reasoning_model(m)
+        and not m.startswith("ollama_chat/")
     ]
+
+
+def test_ollama_thinking_model_uses_reasoning_effort() -> None:
+    """Ollama reasoning models (e.g. Qwen4) take reasoning_effort, not Anthropic thinking."""
+    for effort, expected in (
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("max", "high"),
+    ):
+        set_reasoning_effort(effort)
+        kwargs = _kwargs("ollama_chat/qwen4:35b-a3b")
+        assert kwargs.get("reasoning_effort") == expected
+        assert "thinking" not in kwargs
 
 
 def test_there_are_thinking_models_to_test() -> None:
