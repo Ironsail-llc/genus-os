@@ -72,7 +72,7 @@ def _tool_call(i: int):
     tc = MagicMock()
     tc.id = f"call_{i}"
     tc.function.name = "exec"
-    tc.function.arguments = "{}"
+    tc.function.arguments = f'{{"step": {i}}}'
     return tc
 
 

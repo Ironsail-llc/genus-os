@@ -275,8 +275,7 @@ def test_run_send_sources_only_the_explicit_fake_secrets_file(tmp_path: Path):
     args = log.read_text()
     assert f"{STUB_API_BASE}/bottok123/sendMessage" in args
     assert not _REAL_TOKEN_SHAPE.search(args), (
-        f"curl args must contain only the fake token, found a real-shaped "
-        f"one: {args!r}"
+        f"curl args must contain only the fake token, found a real-shaped one: {args!r}"
     )
 
 
@@ -310,8 +309,7 @@ def test_run_send_default_env_never_touches_the_shared_fallback_dir(tmp_path: Pa
 
     after = set(real_fallback.iterdir()) if real_fallback.exists() else set()
     assert after == before, (
-        "a test run stamped the shared real fallback cooldown dir: "
-        f"{after - before}"
+        f"a test run stamped the shared real fallback cooldown dir: {after - before}"
     )
 
 
@@ -780,8 +778,7 @@ class TestBodyOverride:
             "contradicting the message it was asked to send"
         )
         assert "no consequence mapped" not in text, (
-            "a note addressed to whoever maintains the pager was delivered to "
-            "the operator instead"
+            "a note addressed to whoever maintains the pager was delivered to the operator instead"
         )
 
     @needs_gnu_coreutils
@@ -790,9 +787,7 @@ class TestBodyOverride:
         log = fake_curl(tmp_path)
         run_send(tmp_path, "backup-volume-recovered", dict(self.ENV), body="✅ all good")
         text = page_text(log)
-        host = subprocess.run(
-            ["hostname", "-s"], capture_output=True, text=True
-        ).stdout.strip()
+        host = subprocess.run(["hostname", "-s"], capture_output=True, text=True).stdout.strip()
         assert re.search(
             r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2} on " + re.escape(host) + r"$",
             text.splitlines()[-1],
@@ -802,9 +797,7 @@ class TestBodyOverride:
         """The drain prefixes the STORED text; it must not re-compose a
         headline around a body-override page on the way out."""
         fake_curl_failing(tmp_path)
-        result = run_send(
-            tmp_path, "backup-volume-recovered", dict(self.ENV), body="✅ all good"
-        )
+        result = run_send(tmp_path, "backup-volume-recovered", dict(self.ENV), body="✅ all good")
         assert result.returncode != 0
         spooled = sorted((tmp_path / "alert-spool").glob("*.msg"))
         assert len(spooled) == 1, "nothing was spooled — this test proves nothing"

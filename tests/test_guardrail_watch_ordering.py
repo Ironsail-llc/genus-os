@@ -151,9 +151,7 @@ class TestDBFreeChecksSurviveADatabaseOutage:
             "check_host_script_drift",
             lambda pairs=None: (calls.append("host_script"), print("SENTINEL-HOST-OK"))[1],
         )
-        monkeypatch.setattr(
-            "robothor.db.connection.get_connection", self._raising_get_connection
-        )
+        monkeypatch.setattr("robothor.db.connection.get_connection", self._raising_get_connection)
 
         exit_code = gw.main()
 
@@ -180,17 +178,14 @@ class TestDBFreeChecksSurviveADatabaseOutage:
         monkeypatch.setattr(
             gw, "check_host_script_drift", lambda pairs=None: print("SENTINEL-HOST-OK")
         )
-        monkeypatch.setattr(
-            "robothor.db.connection.get_connection", self._raising_get_connection
-        )
+        monkeypatch.setattr("robothor.db.connection.get_connection", self._raising_get_connection)
 
         gw.main()
 
         out = capsys.readouterr().out
         assert "SENTINEL-DROPIN-OK" in out and "DATABASE" in out
         assert out.index("SENTINEL-DROPIN-OK") < out.index("DATABASE"), (
-            "the drift results must be printed before the DB-failure notice, "
-            "not swallowed by it"
+            "the drift results must be printed before the DB-failure notice, not swallowed by it"
         )
 
     def test_report_says_clearly_that_it_is_partial(
@@ -199,9 +194,7 @@ class TestDBFreeChecksSurviveADatabaseOutage:
         _stub_sibling_checks(monkeypatch, gw)
         monkeypatch.setattr(gw, "check_dropin_drift", lambda: None)
         monkeypatch.setattr(gw, "check_host_script_drift", lambda pairs=None: None)
-        monkeypatch.setattr(
-            "robothor.db.connection.get_connection", self._raising_get_connection
-        )
+        monkeypatch.setattr("robothor.db.connection.get_connection", self._raising_get_connection)
 
         gw.main()
 

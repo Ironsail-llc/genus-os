@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-556 settings in 18 groups.
+559 settings in 18 groups.
 
 ## autonomy
 
@@ -160,6 +160,8 @@ Where the instance keeps its files. Every path defaults under the workspace.
 | `GENUS_SNAPSHOT_STAGING_DIR` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | legacy | Directory `genus snapshot` stages an export in before it is packed. Must already exist; empty uses a temporary directory. |
 | `ROBOTHOR_ADAPTER_DIR` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | legacy | Directory scanned for LoRA/model adapters. Empty means ~/.config/robothor/adapters. |
 | `ROBOTHOR_AGENTS_DIR` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | legacy | Directory the bridge's fleet API lists agent manifests from. Empty means the manifest directory under the workspace. |
+| `ROBOTHOR_ALERT_CONSECUTIVE_WINDOW_SECONDS` | int | `3600` | no | no | legacy | Window in seconds during which consecutive unit failures accumulate before resetting the streak counter in send_failure_alert.sh. |
+| `ROBOTHOR_ALERT_MIN_CONSECUTIVE` | int | `0` | no | no | legacy | Optional override for consecutive unit failures required before send_failure_alert.sh pages (0 uses the per-unit default). |
 | `ROBOTHOR_ALERT_SPOOL_DIR` | str | `/var/lib/robothor/alert-spool` | `robothor-engine`, `robothor-bridge` | no | legacy | Directory alerts are spooled to when delivery fails, so an outage of the notification channel does not lose the alert. |
 | `ROBOTHOR_BACKUP_STATE_DIR` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | legacy | Directory the backup guardrail reads freshness markers from when deciding whether backups have gone stale. |
 | `ROBOTHOR_CAPABILITIES_MANIFEST` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | legacy | Explicit path to the agent capabilities manifest. Empty searches <workspace>/agent_capabilities.json and then the packaged copy. |
@@ -181,6 +183,7 @@ Where the instance keeps its files. Every path defaults under the workspace.
 | `ROBOTHOR_RLM_LOG_DIR` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | legacy | Directory the recursive language model tool writes per-call logs to. Empty means <workspace>/logs/rlm. |
 | `ROBOTHOR_SERVICES_MANIFEST` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | legacy | Explicit path to robothor-services.json, the service/port registry shared by the engine and the dashboard. |
 | `ROBOTHOR_SLO_STATE_DIR` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | legacy | Directory the SLO watcher keeps its per-check state in, so a breach is reported once rather than every poll. |
+| `ROBOTHOR_SLO_UNEVALUATED_THRESHOLD` | int | `2` | no | no | legacy | Consecutive UNEVALUATED SLO probe sweeps required before the probe exits non-zero and alerts on a blind spot. |
 | `ROBOTHOR_TEMPLATE_DIR` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | legacy | Explicit override for the scaffold templates `genus init` copies. Empty falls back to the packaged templates/ directory. |
 | `ROBOTHOR_WAL_ARCHIVE_DIR` | str | `/var/lib/robothor/wal_archive` | `robothor-engine`, `robothor-bridge` | no | legacy | Directory PostgreSQL WAL segments are archived to before the offsite sync picks them up. |
 | `ROBOTHOR_WATCHDOG_TRACE_FILE` | str | _(empty)_ | `robothor-engine`, `robothor-bridge` | no | legacy | When set, the stall watchdog appends a stack trace of the stalled run to this file before it acts. Empty disables tracing. |
