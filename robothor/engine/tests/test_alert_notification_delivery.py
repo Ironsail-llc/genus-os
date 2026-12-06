@@ -43,15 +43,19 @@ VALID_TYPES = {
 
 
 def test_guardrail_alert_uses_a_type_the_database_accepts(monkeypatch):
+    import robothor.engine.alerts as alerts_mod
     import robothor.engine.feature_flags as ff
 
+    alerts_mod._delivered_at.clear()
     sent: list[dict] = []
+    tg_sent: list[str] = []
     monkeypatch.setattr(dal, "send_notification", lambda **kw: sent.append(kw) or "id-1")
-    monkeypatch.setattr(ff, "_post_telegram", lambda text: True)
+    monkeypatch.setattr(ff, "_post_telegram", lambda text: tg_sent.append(text) or True)
 
     assert notify_guardrail_alert(guardrail_name="exec_allowlist", agent_id="a", reason="r")
 
     assert len(sent) == 1
+    assert tg_sent == [], "notify_guardrail_alert must route through warning digest, not Telegram"
     assert sent[0]["notification_type"] in VALID_TYPES, (
         f"notification_type={sent[0]['notification_type']!r} violates the "
         "crm_agent_notifications check constraint — the INSERT is refused and "
@@ -61,8 +65,10 @@ def test_guardrail_alert_uses_a_type_the_database_accepts(monkeypatch):
 
 def test_guardrail_alert_reports_failure_when_delivery_fails(monkeypatch):
     """send_notification returns None on failure — that must not read as success."""
+    import robothor.engine.alerts as alerts_mod
     import robothor.engine.feature_flags as ff
 
+    alerts_mod._delivered_at.clear()
     monkeypatch.setattr(dal, "send_notification", lambda **kw: None)
     # Never let a test reach the operator's real Telegram.
     monkeypatch.setattr(ff, "_post_telegram", lambda text: False)

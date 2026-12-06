@@ -280,6 +280,31 @@ class TestInteractiveTurnCarriesNoAlerts:
         assert not inbox.called, "a chat turn must not even pay for the inbox query"
         assert not ack.called, "a chat turn must not acknowledge alerts it did not show"
 
+    def test_warmth_preamble_under_interactive_kind_never_injects_alerts(
+        self, no_context_hooks, tmp_path: Path
+    ) -> None:
+        """Defense in depth: even build_warmth_preamble skips UNREAD ALERTS when
+        warmup_kind is interactive (chat/telegram/user message)."""
+        from robothor.engine.warmup import set_warmup_kind
+
+        config = AgentConfig(id=OPERATOR_INBOX_AGENT_ID, name="Main")
+        rows = [
+            _digest_row("[warning] Zombie runner"),
+            _digest_row("[critical] Fallback alert", notification_type="alert_fallback"),
+        ]
+        with (
+            patch(TRACKING_PATCH, return_value=None),
+            patch(INBOX_PATCH, side_effect=_inbox(rows)) as inbox,
+            patch(ACK_PATCH, return_value=True) as ack,
+            set_warmup_kind("interactive"),
+        ):
+            result, _ = build_warmth_preamble(config, tmp_path)
+
+        assert ALERT_SECTION_HEADER not in result
+        assert "Zombie runner" not in result
+        assert not inbox.called
+        assert not ack.called
+
 
 class TestHeartbeatWarmupSurfacesAlerts:
     """The heartbeat (cron run of the operator agent) is the other reader."""

@@ -43,6 +43,8 @@ class TestStuckWorkflowDetector:
         assert level == "warning"
         assert "email-pipeline" in body
         assert "wfrun-1" in body
+        assert mock_alert.await_args.kwargs.get("kind") == "stuck_workflow_run"
+        assert mock_alert.await_args.kwargs.get("alert_id") == "workflow-stuck:wfrun-1"
         assert "workflow-stuck:wfrun-1" in detectors._dedup
 
     @pytest.mark.asyncio
@@ -268,8 +270,11 @@ class TestCheckQueries:
         assert [s["id"] for s in stuck] == ["r2"]
 
     def test_check_stuck_workflow_runs_falls_back_to_default(self) -> None:
-        """An unknown workflow keeps the platform default (900s + 600s grace)."""
-        rows = [{"id": "r1", "workflow_id": "unknown-wf", "started_at": None, "age_s": 1600}]
+        """An unknown workflow keeps the calmed platform default (900s + 1200s grace)."""
+        rows = [
+            {"id": "r0", "workflow_id": "unknown-wf", "started_at": None, "age_s": 1600},
+            {"id": "r1", "workflow_id": "unknown-wf", "started_at": None, "age_s": 2200},
+        ]
         with (
             patch("robothor.db.connection.get_connection", return_value=self._conn_returning(rows)),
             patch("robothor.engine.workflow_registry.get_workflow_engine", return_value=None),

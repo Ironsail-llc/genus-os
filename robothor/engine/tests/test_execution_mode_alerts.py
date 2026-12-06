@@ -134,3 +134,26 @@ class TestTheAlertsAreActuallyWired:
                     if isinstance(n, ast.Call)
                 }
                 assert inner & {"alert_mode_entered", "alert_mode_left"}, f"{node.name} is hollow"
+
+
+class TestModeTransitionsNeverSendTelegramSirens:
+    def test_entry_and_exit_never_post_direct_telegram(self, monkeypatch):
+        """Execution mode transitions are informational/warning — never 🚨 Telegram pages."""
+        monkeypatch.setattr(ema, "_in_pytest", lambda: False)
+        tg_sent: list[str] = []
+        notifs: list[dict] = []
+        monkeypatch.setattr(
+            "robothor.engine.feature_flags._post_telegram",
+            lambda text: tg_sent.append(text) or True,
+        )
+        monkeypatch.setattr(
+            "robothor.crm.dal.send_notification",
+            lambda **kw: notifs.append(kw) or "notif-1",
+        )
+
+        ema.alert_mode_entered("local", background_deferred=2)
+        ema.alert_mode_left("local", duration_seconds=600, catch_up_count=2)
+
+        assert tg_sent == [], f"mode transition sent a Telegram siren: {tg_sent}"
+        assert len(notifs) == 2
+        assert all(n["notification_type"] == "alert_digest" for n in notifs)
