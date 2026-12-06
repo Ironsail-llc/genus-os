@@ -1,3 +1,9 @@
+## [1.150.0](https://github.com/Ironsail-llc/genus-os/compare/v1.149.0...v1.150.0) (2026-12-06)
+
+### Features
+
+* **goals:** unbounded goals, usd-only budgets & actionable alerts (GEN-1171) ([#997](https://github.com/Ironsail-llc/genus-os/issues/997)) ([1c867db](https://github.com/Ironsail-llc/genus-os/commit/1c867dba6109535429d4f2e6472dac5549a2cce6))
+
 ## [1.149.0](https://github.com/Ironsail-llc/genus-os/compare/v1.148.2...v1.149.0) (2026-12-06)
 
 ### Features
