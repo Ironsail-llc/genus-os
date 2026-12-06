@@ -54,6 +54,103 @@ describe("GoalsView", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Pause" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("stale goal version");
   });
+
+  it("removes token budget controls and displays optional monetary USD budget with Unlimited default", async () => {
+    const unlimitedGoal = {
+      ...goal,
+      id: "g-unbounded",
+      status: "queued" as const,
+      token_budget: 1000000,
+      tokens_used: 4200,
+      cost_usd: 0.025,
+      cost_budget_usd: null,
+      max_attempts: null,
+      deadline_at: null,
+    };
+    const fetch = vi.fn((path: string, options?: RequestInit) => {
+      if (options?.method === "POST") return response({ goal: unlimitedGoal });
+      return path.endsWith("/g-unbounded")
+        ? response({ goal: unlimitedGoal })
+        : response({ goals: [unlimitedGoal], enabled: true });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<GoalsView visible />);
+
+    expect(screen.queryByLabelText(/Token budget/i)).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Monetary budget \(USD\)/i)).toHaveAttribute("placeholder", "Unlimited");
+
+    fireEvent.click(await screen.findByRole("button", { name: /Deliver report/ }));
+    const details = await screen.findByRole("region", { name: "Goal details" });
+    expect(details).toHaveTextContent("Budget: Unlimited");
+    expect(details).toHaveTextContent("$0.0250 spent");
+    expect(details).toHaveTextContent("4,200 tokens");
+    expect(details).not.toHaveTextContent("/ 1,000,000");
+  });
+
+  it("supports setting a monetary USD budget or clearing it to unlimited on resume", async () => {
+    const blockedGoal = {
+      ...goal,
+      id: "g-blocked",
+      status: "blocked" as const,
+      version: 9,
+      blocker: "cost ceiling reached ($5.00/$5.00)",
+      cost_usd: 5.0,
+      cost_budget_usd: 5.0,
+    };
+    const fetch = vi.fn((path: string, options?: RequestInit) => {
+      if (options?.method === "PATCH") {
+        return response({ goal: { ...blockedGoal, status: "queued", version: 10, cost_budget_usd: null } });
+      }
+      return path.endsWith("/g-blocked")
+        ? response({ goal: blockedGoal })
+        : response({ goals: [blockedGoal], enabled: true });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<GoalsView visible />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Deliver report/ }));
+    await screen.findByRole("region", { name: "Goal details" });
+    expect(screen.queryByLabelText(/token budget/i)).not.toBeInTheDocument();
+
+    // Editing to $5,000 sends cost_budget_usd: 5000
+    fireEvent.change(screen.getByLabelText(/Update monetary budget \(USD\)/i), { target: { value: "5000" } });
+    fireEvent.click(screen.getByRole("button", { name: /Resume/i }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/bridge/api/goals/g-blocked", expect.objectContaining({
+      method: "PATCH",
+      body: JSON.stringify({ action: "resume", version: 9, cost_budget_usd: 5000 }),
+    })));
+  });
+
+  it("allows clearing monetary budget to Unlimited when resuming a blocked goal", async () => {
+    const blockedGoal = {
+      ...goal,
+      id: "g-clear",
+      status: "blocked" as const,
+      version: 9,
+      blocker: "cost ceiling reached ($5.00/$5.00)",
+      cost_usd: 5.0,
+      cost_budget_usd: 5.0,
+    };
+    const fetch = vi.fn((path: string, options?: RequestInit) => {
+      if (options?.method === "PATCH") {
+        return response({ goal: { ...blockedGoal, status: "queued", version: 10, cost_budget_usd: null } });
+      }
+      return path.endsWith("/g-clear")
+        ? response({ goal: blockedGoal })
+        : response({ goals: [blockedGoal], enabled: true });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<GoalsView visible />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Deliver report/ }));
+    await screen.findByRole("region", { name: "Goal details" });
+    fireEvent.click(screen.getByLabelText(/Unlimited \(clear monetary budget\)/i));
+    fireEvent.click(screen.getByRole("button", { name: /Resume/i }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/bridge/api/goals/g-clear", expect.objectContaining({
+      method: "PATCH",
+      body: JSON.stringify({ action: "resume", version: 9, cost_budget_usd: null }),
+    })));
+  });
 });
 
 
