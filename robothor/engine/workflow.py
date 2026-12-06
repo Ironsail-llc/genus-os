@@ -1058,10 +1058,7 @@ class WorkflowEngine:
         if streak >= WORKFLOW_FAILURE_PAGE_THRESHOLD:
             now = time.monotonic()
             last_paged = self._last_failure_page_at.get(run.workflow_id)
-            if (
-                last_paged is None
-                or (now - last_paged) >= WORKFLOW_FAILURE_PAGE_COOLDOWN_SECONDS
-            ):
+            if last_paged is None or (now - last_paged) >= WORKFLOW_FAILURE_PAGE_COOLDOWN_SECONDS:
                 self._last_failure_page_at[run.workflow_id] = now
                 plain_body = (
                     f"The scheduled workflow '{run.workflow_id}' has failed {streak} times "

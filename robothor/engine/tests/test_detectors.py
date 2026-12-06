@@ -309,7 +309,9 @@ class TestZombieRunnerDetector:
         ]
         with (
             patch("robothor.engine.detectors.check_zombie_runners", return_value=zombies),
-            patch("robothor.engine.session_registry.active_run_ids", return_value=["run-live-local"]),
+            patch(
+                "robothor.engine.session_registry.active_run_ids", return_value=["run-live-local"]
+            ),
             patch("robothor.engine.alerts.alert", new=AsyncMock()) as mock_alert,
         ):
             assert await detectors.zombie_runner_detector() == 0

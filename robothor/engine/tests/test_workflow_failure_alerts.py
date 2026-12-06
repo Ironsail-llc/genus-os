@@ -21,7 +21,9 @@ def _engine() -> WorkflowEngine:
     return WorkflowEngine(cfg, MagicMock())  # type: ignore[arg-type]
 
 
-def _failed_run(workflow_id: str = "email-pipeline", error: str = "provider timeout") -> WorkflowRun:
+def _failed_run(
+    workflow_id: str = "email-pipeline", error: str = "provider timeout"
+) -> WorkflowRun:
     return WorkflowRun(
         workflow_id=workflow_id,
         tenant_id="default",
