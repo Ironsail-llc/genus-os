@@ -159,6 +159,20 @@ Renders:
 {{- $_ := set $serviceEnv "ROBOTHOR_HOOKS_PORT" (toString $port) -}}
 {{- $_ := set $serviceEnv "ROBOTHOR_WEBHOOKS_CONFIG" (printf "%s/webhooks.yaml" (include "genus-os.hooksWebhooksDir" $root)) -}}
 {{- end -}}
+{{- if eq $component "engine" -}}
+{{- with ($cv.inference | default dict) -}}
+{{- if .profile -}}
+{{- $prof := toString .profile | lower -}}
+{{- if not (has $prof (list "cloud" "hybrid" "local")) -}}
+{{- fail (printf "engine.inference.profile must be one of cloud, hybrid, local (or empty), got %q" .profile) -}}
+{{- end -}}
+{{- $_ := set $serviceEnv "ROBOTHOR_INFERENCE_PROFILE" $prof -}}
+{{- end -}}
+{{- if and .endpoints (gt (len .endpoints) 0) -}}
+{{- $_ := set $serviceEnv "ROBOTHOR_INFERENCE_ENDPOINTS" (toJson .endpoints) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $componentEnv := mergeOverwrite $serviceEnv ($cv.env | default dict) (.pinnedEnv | default dict) -}}
 {{- if and (eq $component "engine") $ws.configMap.name $ws.persistence.enabled -}}
 {{- fail (printf "%s.configMap.name and %s.persistence.enabled are mutually exclusive" $wsKey $wsKey) -}}

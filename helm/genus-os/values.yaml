@@ -458,6 +458,12 @@ engine:
   # becomes an environment variable. See the chart README.
   googleWorkspace:
     enabled: false
+  # Optional inference topology & declarative multi-protocol endpoints.
+  # Empty profile/endpoints emit nothing (existing behavior unchanged).
+  # Allowed profile values: "", "cloud", "hybrid", "local".
+  inference:
+    profile: ""
+    endpoints: []
   # Claude Code jobs: the claude_code_* tools and the PR reviewer. OFF by
   # default. When enabled the chart points the coding workspace, the repo
   # roots and the PR reviewer's clone root at `<workspace.mountPath>/<dir>`

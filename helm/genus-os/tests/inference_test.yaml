@@ -1,0 +1,53 @@
+suite: engine inference configuration
+templates:
+  - engine/workload.yaml
+release:
+  name: gos
+  namespace: genus
+tests:
+  - it: emits no inference env vars by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ROBOTHOR_INFERENCE_PROFILE
+          any: true
+        documentIndex: 0
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ROBOTHOR_INFERENCE_ENDPOINTS
+          any: true
+        documentIndex: 0
+
+  - it: renders ROBOTHOR_INFERENCE_PROFILE and ROBOTHOR_INFERENCE_ENDPOINTS when configured
+    set:
+      engine.inference.profile: cloud
+      engine.inference.endpoints:
+        - id: cloud-qwen4
+          protocol: openai
+          base_url: https://tokens.example.com/v1
+          api_key_env: TOKEN_GATEWAY_API_KEY
+          locality: self_hosted_cloud
+          models:
+            - Qwen4-35B-A3B
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ROBOTHOR_INFERENCE_PROFILE
+            value: cloud
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ROBOTHOR_INFERENCE_ENDPOINTS
+            value: '[{"api_key_env":"TOKEN_GATEWAY_API_KEY","base_url":"https://tokens.example.com/v1","id":"cloud-qwen4","locality":"self_hosted_cloud","models":["Qwen4-35B-A3B"],"protocol":"openai"}]'
+        documentIndex: 0
+
+  - it: rejects invalid engine.inference.profile values
+    set:
+      engine.inference.profile: bogus
+    asserts:
+      - failedTemplate:
+          errorPattern: "engine.inference.profile must be one of cloud, hybrid, local"

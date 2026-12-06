@@ -103,6 +103,72 @@ _CACHE_LOCK = threading.RLock()
 _CACHE_KEY: tuple[str, int] | None = None
 _CACHE_VALUE: dict[str, EndpointSpec] = {}
 
+_SPILLOVER_LOCK = threading.Lock()
+_SPILLOVER_COUNTS: dict[str, int] = {}
+
+
+def reset_inference_telemetry() -> None:
+    """Clear in-process spillover telemetry counters (for tests)."""
+    with _SPILLOVER_LOCK:
+        _SPILLOVER_COUNTS.clear()
+
+
+def _record_spillover_event(reason: str, target_locality: Locality) -> None:
+    with _SPILLOVER_LOCK:
+        _SPILLOVER_COUNTS[reason] = _SPILLOVER_COUNTS.get(reason, 0) + 1
+    with contextlib.suppress(Exception):
+        from robothor.engine.metrics import record_inference_spillover
+
+        record_inference_spillover(reason, str(target_locality))
+
+
+def inference_status_snapshot() -> dict[str, Any]:
+    """Zero-secret summary of active inference topology, endpoints, and spillover state."""
+    profile = inference_profile()
+    explicit = _explicit_inference_profile()
+    eps = get_endpoints()
+    by_locality: dict[str, int] = {
+        str(Locality.LOCAL): 0,
+        str(Locality.SELF_HOSTED_CLOUD): 0,
+        str(Locality.COMMERCIAL): 0,
+    }
+    by_protocol: dict[str, int] = {}
+    for spec in eps.values():
+        loc_key = str(spec.locality)
+        by_locality[loc_key] = by_locality.get(loc_key, 0) + 1
+        proto_key = str(spec.protocol)
+        by_protocol[proto_key] = by_protocol.get(proto_key, 0) + 1
+
+    with _SPILLOVER_LOCK:
+        spillover_by_reason = dict(_SPILLOVER_COUNTS)
+
+    thermal_latched = False
+    critical_latched = False
+    with contextlib.suppress(Exception):
+        from robothor.llm.local_gate import gate
+
+        local_gate = gate()
+        thermal_latched = bool(getattr(local_gate, "_paced", False))
+        critical_latched = bool(getattr(local_gate, "_critical_paced", False))
+
+    with contextlib.suppress(Exception):
+        from robothor.engine.metrics import set_inference_profile
+
+        set_inference_profile(str(profile))
+
+    return {
+        "profile": str(profile),
+        "explicit_profile": str(explicit) if explicit is not None else None,
+        "spillover_enabled": spillover_enabled(),
+        "endpoints_total": len(eps),
+        "endpoints_by_locality": by_locality,
+        "endpoints_by_protocol": by_protocol,
+        "spillover_total": sum(spillover_by_reason.values()),
+        "spillover_by_reason": spillover_by_reason,
+        "thermal_latched": thermal_latched,
+        "critical_latched": critical_latched,
+    }
+
 
 def reset_endpoints_cache() -> None:
     """Clear the parsed endpoint cache (for tests and config reloads)."""
@@ -230,6 +296,13 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
     raw_locality = raw.get("locality")
     if raw_locality is None or str(raw_locality).strip() == "":
         locality = _infer_locality(protocol, base_url, input_cost, output_cost)
+        if base_url and locality is not Locality.LOCAL:
+            logger.info(
+                "Endpoint %s omitted locality; inferred %s from base_url "
+                "(set locality: local explicitly for plain LAN hostnames)",
+                ep_id,
+                locality,
+            )
     else:
         try:
             locality = Locality(str(raw_locality).strip().lower())
@@ -802,6 +875,7 @@ def select_spillover_candidates(
                     spilled_match = cand
                     break
         if spilled_match is not None:
+            _record_spillover_event("sticky_spillover", _candidate_locality(spilled_match))
             return [spilled_match, *[c for c in candidates if c != spilled_match]]
 
     if not critical:
@@ -829,7 +903,10 @@ def select_spillover_candidates(
         else:
             commercial.append(candidate)
 
-    return [*same_self_hosted, *other_self_hosted, *commercial, *local_tail]
+    ordered = [*same_self_hosted, *other_self_hosted, *commercial, *local_tail]
+    if ordered and ordered[0] != model and not is_local_candidate(ordered[0]):
+        _record_spillover_event(reason or "spillover", _candidate_locality(ordered[0]))
+    return ordered
 
 
 def _vision_model_explicitly_configured() -> bool:

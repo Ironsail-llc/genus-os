@@ -91,6 +91,43 @@ def record_admission_deferral(mode: str | None, priority: str | None) -> None:
         logger.debug("Could not record admission deferral", exc_info=True)
 
 
+# ── Inference Plane & Hybrid Spillover ─────────────────────────────────
+
+INFERENCE_SPILLOVERS_TOTAL = Counter(
+    "robothor_inference_spillovers_total",
+    "Hybrid inference turns reordered away from local due to thermal or queue pressure",
+    ["reason", "target_locality"],
+)
+
+INFERENCE_PROFILE_GAUGE = Gauge(
+    "robothor_inference_profile",
+    "1 for the effective inference profile in force, 0 for others",
+    ["profile"],
+)
+
+_INFERENCE_PROFILES = ("cloud", "hybrid", "local")
+
+
+def set_inference_profile(profile: str) -> None:
+    """Record the effective inference profile gauge. Never raises."""
+    try:
+        for known in _INFERENCE_PROFILES:
+            INFERENCE_PROFILE_GAUGE.labels(profile=known).set(1 if known == profile else 0)
+    except Exception:  # pragma: no cover - metrics are never load-bearing
+        logger.debug("Could not set inference profile gauge", exc_info=True)
+
+
+def record_inference_spillover(reason: str, target_locality: str) -> None:
+    """Count one hybrid spillover event. Never raises."""
+    try:
+        INFERENCE_SPILLOVERS_TOTAL.labels(
+            reason=str(reason or "unknown"),
+            target_locality=str(target_locality or "unknown"),
+        ).inc()
+    except Exception:  # pragma: no cover - metrics are never load-bearing
+        logger.debug("Could not record inference spillover", exc_info=True)
+
+
 # ── LLM Calls ──────────────────────────────────────────────────────────
 
 LLM_CALLS_TOTAL = Counter(

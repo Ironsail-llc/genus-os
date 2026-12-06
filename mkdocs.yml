@@ -114,6 +114,7 @@ exclude_docs: |
   !/runbooks/BENCHMARK_SANDBOX.md
   !/runbooks/LOCAL_FALLBACK.md
   !/INFERENCE_DEPLOYMENT.md
+  !/SELF_HOSTED_TOKENS.md
   !/runbooks/INTERACTIVE_REQUEST_PERFORMANCE.md
   !/architecture.md
   !/memory-system.md
@@ -176,6 +177,7 @@ nav:
       - Benchmark sandbox: runbooks/BENCHMARK_SANDBOX.md
       - Local fallback: runbooks/LOCAL_FALLBACK.md
       - Inference deployment: INFERENCE_DEPLOYMENT.md
+      - Self-hosted cloud tokens: SELF_HOSTED_TOKENS.md
       - Interactive request performance: runbooks/INTERACTIVE_REQUEST_PERFORMANCE.md
   - Compliance:
       - Security controls: compliance/SECURITY_CONTROLS.md
