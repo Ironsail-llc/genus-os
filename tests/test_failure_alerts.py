@@ -641,24 +641,22 @@ class TestConsequenceLine:
         assert "no consequence mapped" not in text
         assert "secrets" in text.lower()
 
-    def test_the_four_mapped_watchdog_units_exist(self):
-        """A consequence for a unit that does not exist is a comment.
-
-        Each arm is keyed on a real unit's name, so if one is renamed the map
-        goes stale silently — the page would fall back to the maintainer note
-        the four tests above exist to keep off the operator's phone.
-        """
+    def test_the_paging_watchdog_units_exist(self):
+        """Paging watchdogs carry OnFailure=robothor-alert@%n.service; advisory
+        report units like guardrail-watch intentionally do not."""
         unit_dir = REPO_ROOT / "infra" / "systemd"
         for unit in (
             "robothor-backup-volume-guard.service",
             "robothor-slo.service",
             "robothor-restore-drill.service",
-            "robothor-guardrail-watch.service",
         ):
             assert (unit_dir / unit).exists(), f"{unit} has no repo mirror"
             assert "OnFailure=robothor-alert@%n.service" in (unit_dir / unit).read_text(), (
                 f"{unit} does not page on failure, so its consequence arm is dead code"
             )
+        gw_unit = unit_dir / "robothor-guardrail-watch.service"
+        assert gw_unit.exists()
+        assert "OnFailure=robothor-alert@%n.service" not in gw_unit.read_text()
 
     def test_an_unmapped_unit_says_so_instead_of_inventing_one(self, tmp_path: Path):
         """A wrong consequence is worse than an absent one — the default has
