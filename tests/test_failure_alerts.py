@@ -656,7 +656,12 @@ class TestConsequenceLine:
             )
         gw_unit = unit_dir / "robothor-guardrail-watch.service"
         assert gw_unit.exists()
-        assert "OnFailure=robothor-alert@%n.service" not in gw_unit.read_text()
+        gw_directives = [
+            line.strip()
+            for line in gw_unit.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith(("#", ";"))
+        ]
+        assert not any(line.startswith("OnFailure=") for line in gw_directives)
 
     def test_an_unmapped_unit_says_so_instead_of_inventing_one(self, tmp_path: Path):
         """A wrong consequence is worse than an absent one — the default has

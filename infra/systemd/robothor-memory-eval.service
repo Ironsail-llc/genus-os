@@ -1,8 +1,9 @@
+# Evaluation report unit: results and failures are recorded in the journal —
+# intentionally no OnFailure= pager.
 [Unit]
 Description=Robothor memory retrieval benchmark (memory-recall-v1)
 Documentation=file:///opt/robothor/docs/benchmarks/memory/BASELINE.md
 After=network-online.target postgresql.service
-OnFailure=robothor-alert@%n.service
 
 [Service]
 Type=oneshot
