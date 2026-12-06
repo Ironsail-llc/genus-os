@@ -330,7 +330,7 @@ class TestCheckQueries:
             {"id": f"h{i}", "workflow_id": "long-wf", "started_at": None, "age_s": 1800}
             for i in range(50)
         ]
-        overdue = {"id": "late", "workflow_id": "short-wf", "started_at": None, "age_s": 1200}
+        overdue = {"id": "late", "workflow_id": "short-wf", "started_at": None, "age_s": 1600}
         rows = [*healthy, overdue]  # oldest first; the overdue run is row 51
 
         class _Cur:

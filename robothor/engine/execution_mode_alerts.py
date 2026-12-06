@@ -39,7 +39,7 @@ def _humanize(seconds: float) -> str:
 
 
 def alert_mode_entered(mode: str, *, background_deferred: int = 0) -> None:
-    """Page once: the fleet is now operating under a different set of rules."""
+    """Record once (warning digest/log, never Telegram siren): mode changed."""
     if _in_pytest() or mode in _PAGED:
         return
     _PAGED.add(mode)

@@ -143,6 +143,9 @@ _DEDUP_TTL_SECONDS = 3600
 # hourly would be a pager storm for a condition that changes on a scale of
 # days, so they dedup for a day instead of an hour.
 _SLOW_DEDUP_TTL_SECONDS = 86400
+# Calmed cooldown for zombie-runner and stuck-workflow signals so legitimate
+# long-running local model runs never alarm repeatedly.
+_STALE_RUN_DEDUP_TTL_SECONDS = 6 * 3600
 _dedup: dict[str, float] = {}
 
 
@@ -341,50 +344,23 @@ def check_runaway_burn(
 
 
 async def runaway_burn_detector() -> int:
-    if not detectors_enabled():
-        return 0
-    fired = 0
-    try:
-        hot_runs = check_runaway_burn()
-    except Exception as e:
-        logger.debug("runaway_burn_detector query failed: %s", e)
-        return 0
-    from robothor.engine.alerts import alert_about_run
-
-    for r in hot_runs:
-        run_id = str(r["id"])
-        fingerprint = f"runaway_oob:{run_id}"
-        if not _should_fire(fingerprint):
-            continue
-        total = (r.get("input_tokens") or 0) + (r.get("output_tokens") or 0)
-        body = (
-            f"agent={r.get('agent_id')} model={r.get('model_used')} "
-            f"tokens={total:,} elapsed={r.get('elapsed_s')}s run_id={run_id}"
-        )
-        if not await alert_about_run(
-            "warning",
-            "Runaway-burn (out-of-band)",
-            body,
-            trigger_detail=r.get("trigger_detail"),
-        ):
-            logger.warning("Alert delivery failed for %s", fingerprint)
-        fired += 1
-    return fired
+    """Disabled — token-count alerting produced noise on legitimate local/cloud runs."""
+    return 0
 
 
 # ── 4. Zombie runner (no step activity) ─────────────────────────────────
 
 
 def check_zombie_runners(
-    stale_minutes: int = 15,
-    step_idle_minutes: int = 5,
+    stale_minutes: int = 45,
+    step_idle_minutes: int = 20,
 ) -> list[dict[str, Any]]:
     """Running rows older than stale_minutes with no recent step activity.
 
-    Zombie means: agent_runs.status='running' for a while but no
-    agent_run_steps rows created in the last step_idle_minutes. Usually a
-    runner crash or a hang in setup before any step was recorded.
-    Alerts early so the operator can look before the 30-min reaper fires.
+    Calmed defaults (45m age, 20m step-idle) avoid false-alarming on
+    legitimate long-running local model calls (which carry up to 600s LLM
+    timeouts). Callers also exclude runs actively tracked in-process via
+    ``session_registry.active_run_ids()``.
     """
     from robothor.db.connection import get_connection
 
@@ -421,12 +397,17 @@ async def zombie_runner_detector() -> int:
     except Exception as e:
         logger.debug("zombie_runner_detector query failed: %s", e)
         return 0
+    from robothor.engine import session_registry
     from robothor.engine.alerts import alert_about_run
 
+    active_ids = set(session_registry.active_run_ids())
     for z in zombies:
         run_id = str(z["id"])
+        if run_id in active_ids:
+            logger.debug("Skipping active in-process run %s in zombie_runner_detector", run_id)
+            continue
         fingerprint = f"zombie:{run_id}"
-        if not _should_fire(fingerprint):
+        if not _should_fire(fingerprint, _STALE_RUN_DEDUP_TTL_SECONDS):
             continue
         body = (
             f"agent={z.get('agent_id')} run_id={run_id} "
@@ -437,6 +418,8 @@ async def zombie_runner_detector() -> int:
             "Zombie runner (no recent steps)",
             body,
             trigger_detail=z.get("trigger_detail"),
+            alert_id=fingerprint,
+            kind="zombie_runner",
         ):
             logger.warning("Alert delivery failed for %s", fingerprint)
         fired += 1
@@ -471,7 +454,7 @@ def _workflow_timeout_seconds(workflow_id: str, default: int = 900) -> int:
 
 def check_stuck_workflow_runs(
     timeout_seconds: int = 900,
-    grace_seconds: int = 600,
+    grace_seconds: int = 1200,
 ) -> list[dict[str, Any]]:
     """workflow_runs still 'running' beyond their own timeout + grace.
 
@@ -529,13 +512,19 @@ async def stuck_workflow_detector() -> int:
     for s in stuck:
         run_id = str(s["id"])
         fingerprint = f"workflow-stuck:{run_id}"
-        if not _should_fire(fingerprint):
+        if not _should_fire(fingerprint, _STALE_RUN_DEDUP_TTL_SECONDS):
             continue
         body = (
             f"workflow={s.get('workflow_id')} run_id={run_id} "
             f"age={s.get('age_s')}s started_at={s.get('started_at')}"
         )
-        await alert_about_run("warning", "Stuck workflow run", body)
+        await alert_about_run(
+            "warning",
+            "Stuck workflow run",
+            body,
+            alert_id=fingerprint,
+            kind="stuck_workflow_run",
+        )
         fired += 1
     return fired
 
@@ -801,7 +790,9 @@ def check_tool_outage(
                 "error_type": r["error_type"] or "unknown",
                 "last_success_at": r["last_success_at"],
                 "outage_days": round(outage_days, 2),
-                "severity": "critical" if outage_days >= critical_days else "warning",
+                # Always warning (digest/dashboard only) — an unused or optional
+                # tool failing over days must never page Telegram critical.
+                "severity": "warning",
             }
         )
     out.sort(key=lambda t: (-t["outage_days"], t["tool_name"]))
@@ -830,10 +821,10 @@ async def tool_outage_detector() -> int:
                 declared[name],
             )
             continue
-        severity = str(t["severity"])
-        # Severity is part of the fingerprint so a warning already sent cannot
-        # swallow the escalation to critical three days later.
-        if not _should_fire(f"tool_outage:{name}:{severity}", _SLOW_DEDUP_TTL_SECONDS):
+        # Stable fingerprint and alert_id (never embedding the day count) with
+        # 24h cooldown, always downgraded to warning (log/digest only).
+        stable_id = f"tool_dead:{name}"
+        if not _should_fire(stable_id, _SLOW_DEDUP_TTL_SECONDS):
             continue
         window_days = _OUTAGE_WINDOW_HOURS // 24
         last_ok = t.get("last_success_at") or "never in the lookback window"
@@ -844,10 +835,14 @@ async def tool_outage_detector() -> int:
             f"out for {t['outage_days']:.1f} days (last success: {last_ok})"
         )
         title = f"Tool outage: {name}"
-        if severity == "critical":
-            title = f"Tool dead {t['outage_days']:.0f}d: {name}"
-        if not await alert_about_run(severity, title, body):
-            logger.warning("Alert delivery failed for tool_outage:%s", name)
+        if not await alert_about_run(
+            "warning",
+            title,
+            body,
+            alert_id=stable_id,
+            kind="tool_dead",
+        ):
+            logger.warning("Alert delivery failed for %s", stable_id)
         fired += 1
     return fired
 

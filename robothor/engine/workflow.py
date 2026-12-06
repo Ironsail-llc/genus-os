@@ -466,6 +466,15 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
     )
 
 
+#: Consecutive failed/timed-out cron runs of the same workflow required before
+#: escalating to a critical Telegram page.
+WORKFLOW_FAILURE_PAGE_THRESHOLD = 3
+
+#: Minimum interval (seconds) between critical Telegram pages for the same
+#: failing workflow.
+WORKFLOW_FAILURE_PAGE_COOLDOWN_SECONDS = 6 * 3600
+
+
 class WorkflowEngine:
     """Executes declarative multi-step workflows."""
 
@@ -474,6 +483,8 @@ class WorkflowEngine:
         self.config: EngineConfig = config
         self.runner: AgentRunner = runner
         self._workflows: dict[str, WorkflowDef] = {}
+        self._consecutive_failures: dict[str, int] = {}
+        self._last_failure_page_at: dict[str, float] = {}
 
     @property
     def _rate_slots(self) -> dict[str, float]:
@@ -791,9 +802,12 @@ class WorkflowEngine:
                 len(run.step_results),
             )
 
-            # Cron pipelines run unattended — a terminal failure must page the
-            # operator and leave a durable notification, not just a log line.
-            if run.trigger_type == "cron" and run.status in (
+            # Cron pipelines run unattended — track consecutive failures so
+            # transient single-run glitches log as warnings while repeated
+            # failures escalate to a plain-English critical page.
+            if run.status == RunStatus.COMPLETED:
+                self._record_run_success(run.workflow_id)
+            elif run.trigger_type == "cron" and run.status in (
                 RunStatus.FAILED,
                 RunStatus.TIMEOUT,
             ):
@@ -1015,38 +1029,74 @@ class WorkflowEngine:
                 wf.timeout_seconds,
             )
 
+    def _record_run_success(self, workflow_id: str) -> None:
+        """Reset the consecutive failure counter for ``workflow_id`` after a clean run."""
+        self._consecutive_failures.pop(workflow_id, None)
+
     def _notify_run_failure(self, run: WorkflowRun) -> None:
-        """Page the operator about a failed/timed-out cron workflow run.
+        """Record a failed/timed-out cron workflow run and escalate only on streaks.
 
-        Two independent, best-effort channels (2026-08-20: a total
-        email-pipeline failure produced zero pages and zero notifications):
-
-        1. ``robothor.engine.alerts.alert('critical', ...)`` spawned via the
-           task registry — the immediate Telegram page.
-        2. A ``crm_agent_notifications`` row so the failure lands in briefings
-           deterministically even if Telegram is down.
+        Single transient failures log as ``warning`` and write the durable
+        ``workflow_failure`` notification row without paging Telegram. Once the
+        same workflow fails ``WORKFLOW_FAILURE_PAGE_THRESHOLD`` times in a row,
+        escalates to a plain-English ``critical`` alert subject to
+        ``WORKFLOW_FAILURE_PAGE_COOLDOWN_SECONDS`` (6h).
         """
         error = run.error_message or f"status={run.status.value}"
+        streak = self._consecutive_failures.get(run.workflow_id, 0) + 1
+        self._consecutive_failures[run.workflow_id] = streak
 
-        try:
-            from robothor.engine.alerts import alert
-            from robothor.engine.task_registry import get_task_registry
+        logger.warning(
+            "Workflow '%s' finished %s (%d/%d consecutive failures before paging): %s",
+            _sanitize(run.workflow_id),
+            run.status.value,
+            streak,
+            WORKFLOW_FAILURE_PAGE_THRESHOLD,
+            _sanitize(error),
+        )
 
-            get_task_registry().spawn(
-                alert(
-                    "critical",
-                    f"Workflow failed: {run.workflow_id}",
-                    error,
-                    tenant_id=getattr(run, "tenant_id", ""),
-                ),
-                name=f"workflow-failure-alert:{run.workflow_id}",
-            )
-        except Exception as e:
-            logger.error(
-                "Failed to spawn workflow failure alert for %s: %s",
-                _sanitize(run.workflow_id),
-                e,
-            )
+        if streak >= WORKFLOW_FAILURE_PAGE_THRESHOLD:
+            now = time.monotonic()
+            last_paged = self._last_failure_page_at.get(run.workflow_id)
+            if (
+                last_paged is None
+                or (now - last_paged) >= WORKFLOW_FAILURE_PAGE_COOLDOWN_SECONDS
+            ):
+                self._last_failure_page_at[run.workflow_id] = now
+                plain_body = (
+                    f"The scheduled workflow '{run.workflow_id}' has failed {streak} times "
+                    f"in a row (latest status: {run.status.value}).\n\n"
+                    f"Last error: {error}\n\n"
+                    f"Impact: automated work handled by '{run.workflow_id}' is not completing.\n"
+                    f"Next step: check recent workflow runs or engine logs for '{run.workflow_id}'."
+                )
+                try:
+                    from robothor.engine.alerts import alert
+                    from robothor.engine.task_registry import get_task_registry
+
+                    get_task_registry().spawn(
+                        alert(
+                            "critical",
+                            f"Workflow failing repeatedly: {run.workflow_id}",
+                            plain_body,
+                            alert_id=f"workflow-failure:{run.workflow_id}",
+                            kind="workflow_failure",
+                            tenant_id=getattr(run, "tenant_id", ""),
+                        ),
+                        name=f"workflow-failure-alert:{run.workflow_id}",
+                    )
+                except Exception as e:
+                    logger.error(
+                        "Failed to spawn workflow failure alert for %s: %s",
+                        _sanitize(run.workflow_id),
+                        e,
+                    )
+            else:
+                logger.warning(
+                    "Workflow '%s' critical failure page suppressed (inside %ds cooldown)",
+                    _sanitize(run.workflow_id),
+                    WORKFLOW_FAILURE_PAGE_COOLDOWN_SECONDS,
+                )
 
         try:
             from robothor.crm import dal
@@ -1687,7 +1737,9 @@ class WorkflowEngine:
             _sanitize(run.workflow_id),
             run.status.value,
         )
-        if run.trigger_type == "cron" and run.status in (RunStatus.FAILED, RunStatus.TIMEOUT):
+        if run.status == RunStatus.COMPLETED:
+            self._record_run_success(run.workflow_id)
+        elif run.trigger_type == "cron" and run.status in (RunStatus.FAILED, RunStatus.TIMEOUT):
             self._notify_run_failure(run)
         return run
 
