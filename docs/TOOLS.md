@@ -382,7 +382,12 @@ not the total. Neither counts a task snoozed until a future follow-up. Use
 `escalates_to`. It creates a CRM task assigned to that agent, tagged
 `escalation` (plus any `tags` given), with `summary` and the `case` object (as
 JSON) in its body, linked to `personId` and `companyId` when given, and returns
-`{id, assigned_to_agent}`. That agent starts when its manifest hooks
+`{id, assigned_to_agent, created}`. Pass `caseKey`, your key for the case (a
+ticket or record key); without it the sorted `tags` name the case. The task is
+tagged `case:<key>`, and while this agent has an open escalation for the key, a
+repeat returns it with `created: false` instead of a second task. An escalation
+whose outcome is unknown (a restart mid-call) holds back later escalations of
+that case only, and is read back by its case key. That agent starts when its manifest hooks
 `crm` / `task.assigned` for itself ([Event Bus](event-bus.md#a-task-assigned-to-an-agent-starts-it)).
 With no `escalates_to` it returns an error and creates nothing. An agent with
 no `tools_allowed` list gets it only when its manifest has `escalates_to`. Use it

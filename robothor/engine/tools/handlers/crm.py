@@ -610,10 +610,14 @@ def _escalation_body(summary: str, case: dict[str, Any], agent_id: str) -> str:
 async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Hand a case to this agent's ``escalates_to`` agent as a task assigned to it.
 
-    The task carries the case in its body and the tag ``escalation``; its
-    ``task.assigned`` event starts the target through its hook.
+    The task carries the case in its body and the tags ``escalation`` and
+    ``case:<key>``; its ``task.assigned`` event starts the target through its
+    hook. The case key is ``caseKey``, else the sorted tags: while this agent
+    has an open escalation for the case, a repeat returns it (``created:
+    false``) instead of a second task.
     """
     from robothor.crm.dal import create_task
+    from robothor.engine.runtime import escalation_recovery
 
     summary = str(args.get("summary") or "").strip()
     case = args.get("case")
@@ -630,14 +634,28 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
             ),
             "retryable": False,
         }
+    key = escalation_recovery.case_key(args)
+    if key:
+        existing = await asyncio.to_thread(
+            escalation_recovery.find, ctx.tenant_id, ctx.agent_id, key, open_only=True
+        )
+        if existing:
+            return {
+                "id": existing["id"],
+                "assigned_to_agent": existing.get("assigned_to_agent"),
+                "created": False,
+            }
     tags = ["escalation"] + [str(t) for t in (args.get("tags") or []) if str(t) != "escalation"]
+    if key:
+        tags.append(escalation_recovery.case_tag(key))
     task_id = await asyncio.to_thread(
         create_task,
         title=f"Escalation: {summary[:120]}",
         body=_escalation_body(summary, case, ctx.agent_id),
         person_id=args.get("personId"),
         company_id=args.get("companyId"),
-        created_by_agent=ctx.task_author_override or ctx.agent_id,
+        # The calling agent, as the read-back and the repeat check look it up.
+        created_by_agent=ctx.agent_id,
         assigned_to_agent=target,
         tags=tags,
         tenant_id=ctx.tenant_id,
@@ -646,7 +664,7 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
         return task_id
     if not task_id:
         return {"error": "Failed to create the escalation task", "retryable": False}
-    return {"id": task_id, "assigned_to_agent": target}
+    return {"id": task_id, "assigned_to_agent": target, "created": True}
 
 
 @_handler("get_task")

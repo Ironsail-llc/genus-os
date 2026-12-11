@@ -2857,7 +2857,8 @@ _ESCALATION_SCHEMAS: dict[str, dict[str, Any]] = {
             "description": (
                 "Hand a case to the agent your manifest names in escalates_to: creates a "
                 "task assigned to that agent, tagged escalation, with the case in its body, "
-                "which starts that agent. Returns the task id. Errors when your manifest "
+                "which starts that agent. Returns the task id; while one is open for the "
+                "same caseKey, returns it (created: false). Errors when your manifest "
                 "has no escalates_to."
             ),
             "parameters": {
@@ -2866,6 +2867,10 @@ _ESCALATION_SCHEMAS: dict[str, dict[str, Any]] = {
                     "summary": {
                         "type": "string",
                         "description": "One line: what the other agent must decide or do",
+                    },
+                    "caseKey": {
+                        "type": "string",
+                        "description": "Your key for the case (ticket or record key)",
                     },
                     "case": {
                         "type": "object",
