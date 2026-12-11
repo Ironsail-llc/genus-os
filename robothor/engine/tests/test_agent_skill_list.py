@@ -1,0 +1,304 @@
+"""An agent's manifest may name the skills it gets.
+
+Skills are one catalogue for the whole instance, narrowed per agent only by
+whether the agent holds the skill tools and by each skill's ``tools_required``.
+A fleet of narrow agents wants each one to see only the procedures that are its
+job. An optional top-level ``skills: [name, ...]`` does that:
+
+* absent: every skill, exactly as before;
+* a list: the catalogue in the system prompt, and what ``list_skills``,
+  ``skill_view`` and ``invoke_skill`` answer for that agent, are those skills
+  (still intersected with the existing filters);
+* an empty list: no skills.
+
+A name no skill on the instance answers to is a manifest check failure, the
+same as a tool the registry does not know.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime as _real_datetime
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
+
+import pytest
+
+from robothor.engine import config as engine_config_module
+from robothor.engine.config import manifest_to_agent_config
+from robothor.engine.manifest_schema import validate
+from robothor.engine.models import AgentConfig
+from robothor.engine.skills import SkillDefinition, build_skill_catalog
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+SKILL_TOOLS = ["invoke_skill", "skill_view", "list_skills", "read_file"]
+
+
+class _Ctx:
+    agent_id = "example-agent"
+    tenant_id = "test-tenant"
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    """A workspace with three bundled skills."""
+    import robothor.engine.skills as skills_mod
+    from robothor.settings import reset_settings
+
+    monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(tmp_path))
+    reset_settings()
+    skills_mod._skills_cache = None
+    skills_mod._meta_cache.clear()
+    skills_mod._state_cache.clear()
+    engine_config_module._prompt_cache.clear()
+    base = tmp_path / "agents" / "skills"
+    for name in ("alpha", "beta", "gamma"):
+        d = base / name
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {name} procedure\n---\n\nDo {name}.\n"
+        )
+    (tmp_path / "brain").mkdir()
+    (tmp_path / "brain" / "example.md").write_text("You are example-agent.")
+    with patch("robothor.engine.skills.platform_skills_dir", return_value=None):
+        yield tmp_path
+    skills_mod._skills_cache = None
+    skills_mod._meta_cache.clear()
+    skills_mod._state_cache.clear()
+    engine_config_module._prompt_cache.clear()
+    reset_settings()
+
+
+def _skill(name: str, tools_required: tuple[str, ...] = ()) -> SkillDefinition:
+    return SkillDefinition(
+        name=name,
+        description=f"{name} procedure",
+        content=f"Do {name}.",
+        path=f"/skills/{name}/SKILL.md",
+        tools_required=tools_required,
+    )
+
+
+def _catalog(**kw: Any) -> str:
+    skills = {n: _skill(n) for n in ("alpha", "beta", "gamma")}
+    skills["mailer"] = _skill("mailer", tools_required=("send_mail",))
+    return build_skill_catalog(skills, granted_tools=frozenset(SKILL_TOOLS), **kw)
+
+
+# ── The manifest field ────────────────────────────────────────────────
+
+
+class TestManifestField:
+    @staticmethod
+    def _manifest(**extra: Any) -> dict[str, Any]:
+        return {
+            "id": "example-agent",
+            "name": "Example",
+            "description": "Handles one kind of inbound event",
+            "version": "2026-12-01",
+            "department": "operations",
+            "model": {"primary": "openrouter/x/y", "fallbacks": ["openrouter/x/z"]},
+            "schedule": {"timezone": "UTC", "max_iterations": 10},
+            "delivery": {"mode": "none"},
+            **extra,
+        }
+
+    def test_absent_means_no_restriction(self):
+        assert manifest_to_agent_config(self._manifest()).skills is None
+
+    def test_a_list_is_read(self):
+        config = manifest_to_agent_config(self._manifest(skills=["alpha", "beta"]))
+        assert config.skills == ("alpha", "beta")
+
+    def test_an_empty_list_is_kept_empty(self):
+        assert manifest_to_agent_config(self._manifest(skills=[])).skills == ()
+
+    def test_the_schema_knows_the_field(self):
+        issues = validate(self._manifest(skills=["alpha"]), strict=True)
+        assert [i for i in issues if i.severity == "error"] == []
+
+    def test_a_string_is_the_wrong_type(self):
+        issues = validate(self._manifest(skills="alpha"))
+        assert any(i.path == "skills" and i.severity == "error" for i in issues)
+
+
+class TestManifestCheck:
+    def test_an_unknown_skill_fails_like_an_unknown_tool(self):
+        from robothor.templates.manifest_checks import check_skills_exist
+
+        result = check_skills_exist({"id": "a", "skills": ["alpha", "nope"]}, {"alpha", "beta"})
+        assert result.status == "FAIL"
+        assert result.faults == ["unknown skill in skills: 'nope'"]
+
+    def test_known_skills_pass(self):
+        from robothor.templates.manifest_checks import check_skills_exist
+
+        result = check_skills_exist({"id": "a", "skills": ["alpha"]}, {"alpha", "beta"})
+        assert result.status == "PASS"
+
+    def test_no_list_passes(self):
+        from robothor.templates.manifest_checks import check_skills_exist
+
+        assert check_skills_exist({"id": "a"}, {"alpha"}).status == "PASS"
+
+    def test_skipped_when_the_catalogue_is_unavailable(self):
+        from robothor.templates.manifest_checks import check_skills_exist
+
+        assert check_skills_exist({"id": "a", "skills": ["x"]}, set()).status == "SKIP"
+
+    def test_validate_agent_runs_it(self, workspace):
+        from robothor.templates.manifest_checks import validate_agent
+
+        manifest = {"id": "a", "skills": ["alpha", "nope"]}
+        results = validate_agent(manifest, {"a": manifest}, set(), repo_root=workspace, ci=True)
+        (skills,) = [r for r in results if r.check_id == "S"]
+        assert skills.status == "FAIL"
+
+
+# ── The catalogue in the system prompt ────────────────────────────────
+
+
+class TestCatalog:
+    def test_absent_list_shows_every_skill(self):
+        out = _catalog()
+        for name in ("alpha", "beta", "gamma"):
+            assert f"/{name} " in out
+
+    def test_a_list_limits_the_catalogue(self):
+        out = _catalog(allowed_skills=("alpha", "gamma"))
+        assert "/alpha " in out and "/gamma " in out
+        assert "/beta " not in out
+
+    def test_an_empty_list_emits_no_catalogue(self):
+        assert _catalog(allowed_skills=()) == ""
+
+    def test_the_list_does_not_grant_a_skill_the_tools_rule_out(self):
+        out = _catalog(allowed_skills=("alpha", "mailer"))
+        assert "/alpha " in out
+        assert "/mailer " not in out
+
+
+def _static(config: AgentConfig, workspace: Path) -> str:
+    class _Frozen(_real_datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[override]
+            return _real_datetime(2026, 3, 4, 9, 41, tzinfo=tz)
+
+    with patch.object(engine_config_module, "datetime", _Frozen):
+        return engine_config_module.build_system_prompt(config, workspace).static_body
+
+
+def _agent(**kw: Any) -> AgentConfig:
+    return AgentConfig(
+        id="example-agent",
+        name="Example",
+        instruction_file="brain/example.md",
+        tools_allowed=list(SKILL_TOOLS),
+        timezone="UTC",
+        **kw,
+    )
+
+
+class TestSystemPrompt:
+    def test_the_prompt_lists_only_the_agents_skills(self, workspace):
+        body = _static(_agent(skills=("beta",)), workspace)
+        assert "/beta " in body
+        assert "/alpha " not in body
+
+    def test_without_a_list_the_prompt_is_unchanged(self, workspace):
+        body = _static(_agent(), workspace)
+        for name in ("alpha", "beta", "gamma"):
+            assert f"/{name} " in body
+
+    def test_the_skill_list_is_part_of_the_cache_stamp(self, workspace):
+        # Same agent id, same files: only the list changed. The cached body
+        # must not be served for the new list.
+        first = _static(_agent(skills=("alpha",)), workspace)
+        second = _static(_agent(skills=("gamma",)), workspace)
+        assert "/alpha " in first and "/gamma " not in first
+        assert "/gamma " in second and "/alpha " not in second
+
+
+# ── The skill tools ───────────────────────────────────────────────────
+
+
+def _call(tool: str, args: dict[str, Any], skills: tuple[str, ...] | None) -> dict[str, Any]:
+    from robothor.engine.skills import clear_agent_skills, set_agent_skills
+    from robothor.engine.tools.handlers.skills import HANDLERS
+
+    async def go() -> dict[str, Any]:
+        token = set_agent_skills(skills)
+        try:
+            return await HANDLERS[tool](args, _Ctx())
+        finally:
+            clear_agent_skills(token)
+
+    return asyncio.run(go())
+
+
+class TestSkillTools:
+    def test_list_skills_shows_only_the_listed(self, workspace):
+        out = _call("list_skills", {}, ("alpha",))
+        assert [r["name"] for r in out["skills"]] == ["alpha"]
+
+    def test_list_skills_without_a_list_shows_all(self, workspace):
+        out = _call("list_skills", {}, None)
+        assert sorted(r["name"] for r in out["skills"]) == ["alpha", "beta", "gamma"]
+
+    def test_an_empty_list_lists_nothing(self, workspace):
+        assert _call("list_skills", {}, ())["skills"] == []
+
+    def test_skill_view_refuses_an_unlisted_skill(self, workspace):
+        assert _call("skill_view", {"name": "beta"}, ("alpha",)) == {
+            "error": "Skill 'beta' not found"
+        }
+        assert _call("skill_view", {"name": "alpha"}, ("alpha",))["name"] == "alpha"
+
+    def test_invoke_skill_refuses_an_unlisted_skill(self, workspace):
+        out = _call("invoke_skill", {"name": "beta"}, ("alpha",))
+        assert out["error"] == "Skill 'beta' not found"
+        assert out["available_skills"] == ["alpha"]  # never names what it hides
+        assert "Do alpha." in _call("invoke_skill", {"name": "alpha"}, ("alpha",))["content"]
+
+    def test_without_a_list_every_skill_is_invocable(self, workspace):
+        assert "Do beta." in _call("invoke_skill", {"name": "beta"}, None)["content"]
+
+    def test_a_refused_skill_counts_no_use(self, workspace):
+        _call("skill_view", {"name": "beta"}, ("alpha",))
+        state = workspace / "brain" / "skills" / "beta" / "state.json"
+        assert not state.exists() or json.loads(state.read_text()).get("usage_count", 0) == 0
+
+
+class TestPublishedPerRun:
+    def test_the_run_publishes_the_agents_list_and_withdraws_it(self):
+        from robothor.engine.skills import agent_skills
+        from robothor.engine.tools.registry import ToolRegistry
+        from robothor.engine.toolset_prep import publish_toolset, withdraw_toolset
+
+        registry = ToolRegistry()
+        cfg = manifest_to_agent_config(
+            {"id": "narrow", "name": "narrow", "tools_allowed": SKILL_TOOLS, "skills": ["alpha"]}
+        )
+        assert agent_skills() is None
+        tokens = publish_toolset(registry, cfg, registry.get_tool_names(cfg))
+        try:
+            assert agent_skills() == frozenset({"alpha"})
+        finally:
+            withdraw_toolset(tokens)
+        assert agent_skills() is None
+
+    def test_an_agent_without_a_list_publishes_no_restriction(self):
+        from robothor.engine.skills import agent_skills
+        from robothor.engine.tools.registry import ToolRegistry
+        from robothor.engine.toolset_prep import publish_toolset, withdraw_toolset
+
+        registry = ToolRegistry()
+        cfg = manifest_to_agent_config({"id": "broad", "name": "broad"})
+        tokens = publish_toolset(registry, cfg, registry.get_tool_names(cfg))
+        try:
+            assert agent_skills() is None
+        finally:
+            withdraw_toolset(tokens)
