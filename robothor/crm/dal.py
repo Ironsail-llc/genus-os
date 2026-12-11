@@ -2619,7 +2619,8 @@ def update_task(
 
     Accepted: title, body, status, due_at, person_id, company_id,
               created_by_agent, assigned_to_agent, priority, tags,
-              parent_task_id, resolved_at, resolution, requires_human.
+              parent_task_id, resolved_at, resolution, requires_human,
+              follow_up_at (an explicit None clears it).
 
     When a status transition is requested:
     - Validates against VALID_TRANSITIONS
@@ -2657,6 +2658,10 @@ def update_task(
         if key in fields and fields[key] is not None:
             sets.append(f"{col} = %s")
             vals.append(fields[key])
+    # An explicit follow_up_at=None clears it (disarms task.due); every other
+    # None field means "leave alone".
+    if "follow_up_at" in fields and fields["follow_up_at"] is None:
+        sets.append("follow_up_at = NULL")
     # tags needs special handling (array type)
     if "tags" in fields and fields["tags"] is not None:
         sets.append("tags = %s")
