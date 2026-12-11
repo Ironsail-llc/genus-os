@@ -473,3 +473,53 @@ class TestKeyedStop:
         assert len(entries) == 1
         started = await redis.hget(hooks.backlog.started_key("example-intake"), entries[0][0])
         assert started is None
+
+    @pytest.mark.asyncio
+    async def test_a_deadline_while_queued_for_the_slot_again_releases_the_agent(
+        self, engine_config, monkeypatch
+    ):
+        # The step takes the agent's lock, then queues for its slot again; the
+        # workflow's deadline cancels it there. The agent must not stay locked.
+        from robothor.engine import lanes
+
+        monkeypatch.setattr(lanes, "_LANES", lanes.ExecutionLanes(background_limit=1))
+        agent = _GatedAgent()
+        engine = _engine(engine_config, agent, _definition(timeout_seconds=2) | {"triggers": []})
+        load, deliver = _patch_agent(_agent_config())
+        reached = asyncio.Event()
+        real_acquire = engine._acquire_agent_instance
+
+        async def acquire(*args: Any, **kwargs: Any) -> Any:
+            reached.set()
+            return await real_acquire(*args, **kwargs)
+
+        engine._acquire_agent_instance = acquire  # type: ignore[method-assign]
+        hog_has_slot = asyncio.Event()
+        hog_done = asyncio.Event()
+
+        async def hog() -> None:
+            async with lanes.run_slot(lanes.Lane.BACKGROUND):
+                hog_has_slot.set()
+                await hog_done.wait()
+
+        assert await dedup.try_acquire(AGENT)
+        with load, deliver:
+            run_task = asyncio.ensure_future(
+                engine.execute(
+                    "example-intake",
+                    trigger_type="cron",
+                    initial_context={"event": {"id": "evt-1"}},
+                )
+            )
+            await asyncio.wait_for(reached.wait(), timeout=5)
+            hog_task = asyncio.ensure_future(hog())
+            await asyncio.wait_for(hog_has_slot.wait(), timeout=5)  # the lent slot
+            await dedup.release(AGENT)  # the step takes the lock, then queues
+            run = await asyncio.wait_for(run_task, timeout=10)
+            hog_done.set()
+            await hog_task
+
+        assert run.status != RunStatus.COMPLETED
+        assert agent.started == []
+        assert not dedup.is_running(AGENT)
+        assert int(lanes.get_lanes().snapshot()["background"]["active"]) == 0
