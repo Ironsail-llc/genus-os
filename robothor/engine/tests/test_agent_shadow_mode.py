@@ -680,10 +680,10 @@ class TestPendingOutwardTools:
     must move across, which the drift test below enforces.
     """
 
-    def test_escalating_a_case_is_pending_outward(self):
-        from robothor.engine.tools.constants import PENDING_OUTWARD_NAMES
+    def test_escalating_a_case_is_outward(self):
+        from robothor.engine.tools.constants import OUTWARD_TOOLS
 
-        assert "escalate_case" in PENDING_OUTWARD_NAMES
+        assert "escalate_case" in OUTWARD_TOOLS
 
     def test_a_pending_name_is_unregistered_or_already_moved(self):
         from robothor.engine.tools.constants import OUTWARD_TOOLS, PENDING_OUTWARD_NAMES
@@ -698,12 +698,13 @@ class TestPendingOutwardTools:
 
         assert not PENDING_OUTWARD_NAMES & READONLY_TOOLS
 
-    async def test_an_unregistered_pending_name_is_harmless(self, handlers):
+    async def test_an_unregistered_pending_name_is_harmless(self, handlers, monkeypatch):
         """Named but not registered: the call is an unknown tool, in shadow as
         in live, never a shadow record of a tool that does not exist."""
+        monkeypatch.setattr(outward, "PENDING_OUTWARD_NAMES", frozenset({"example_pending"}))
         for mode in (agent_mode.SHADOW, agent_mode.LIVE):
             with agent_mode.mode_scope(mode):
-                result = await _call("escalate_case", {"reason": "x"})
+                result = await _call("example_pending", {"reason": "x"})
             assert "Unknown tool" in str(result.get("error")), (mode, result)
             assert not result.get("shadow")
 
