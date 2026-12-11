@@ -2484,6 +2484,17 @@ def create_task(
                 )
             except Exception:
                 logger.warning("Failed to publish task.created event", exc_info=True)
+            if assigned_to_agent:
+                _publish_task_assigned(
+                    tenant_id,
+                    actor=created_by_agent or "system",
+                    task_id=task_id,
+                    assigned_to_agent=assigned_to_agent,
+                    tags=tags or [],
+                    person_id=person_id,
+                    company_id=company_id,
+                    created_by_agent=created_by_agent,
+                )
             return task_id
         except Exception as e:
             conn.rollback()
@@ -2681,6 +2692,16 @@ def update_task(
             # If status is changing, validate the transition
             current_status = None
             subtask_warning = None
+            # The task as it was, when this call sets its agent: a change of
+            # agent is published as task.assigned once the update commits.
+            before = None
+            if fields.get("assigned_to_agent") is not None:
+                cur.execute(
+                    "SELECT assigned_to_agent, tags, person_id, company_id, created_by_agent "
+                    "FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                    (task_id, tenant_id),
+                )
+                before = cur.fetchone()
             if new_status:
                 cur.execute(
                     "SELECT status FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
@@ -2725,6 +2746,19 @@ def update_task(
                 _safe_audit("update", "task", task_id, details={"fields": list(fields.keys())})
                 if new_status and current_status and current_status != new_status:
                     _publish_room_task(tenant_id, task_id)
+                if before and before["assigned_to_agent"] != fields["assigned_to_agent"]:
+                    _publish_task_assigned(
+                        tenant_id,
+                        actor=changed_by or "system",
+                        task_id=task_id,
+                        assigned_to_agent=fields["assigned_to_agent"],
+                        tags=_coalesce(fields.get("tags"), before["tags"]) or [],
+                        person_id=_coalesce(fields.get("person_id"), before["person_id"]),
+                        company_id=_coalesce(fields.get("company_id"), before["company_id"]),
+                        created_by_agent=_coalesce(
+                            fields.get("created_by_agent"), before["created_by_agent"]
+                        ),
+                    )
                 if subtask_warning:
                     return {"success": True, "warning": subtask_warning}
             return ok_bool
@@ -2732,6 +2766,52 @@ def update_task(
             conn.rollback()
             logger.error("Failed to update task %s: %s", sanitize_log(task_id), e)
             return False
+
+
+def _coalesce(value: Any, fallback: Any) -> Any:
+    return fallback if value is None else value
+
+
+def _publish_task_assigned(
+    tenant_id: str,
+    *,
+    actor: str,
+    task_id: str,
+    assigned_to_agent: str,
+    tags: list[str],
+    person_id: str | None,
+    company_id: str | None,
+    created_by_agent: str | None,
+) -> None:
+    """Publish ``crm:task.assigned``: the task now belongs to ``assigned_to_agent``.
+
+    An agent whose manifest hooks this event with ``match:
+    {assigned_to_agent: <its id>}`` is started with the task id
+    (robothor.engine.hooks). ``actor`` is who assigned it, so an agent that
+    assigns a task to itself does not start itself.
+    """
+    try:
+        from robothor.events.bus import publish as publish_event
+
+        publish_event(
+            stream="crm",
+            event_type="task.assigned",
+            payload={
+                "task_id": task_id,
+                "assigned_to_agent": assigned_to_agent,
+                "tags": tags,
+                "person_id": person_id,
+                "company_id": company_id,
+                "created_by_agent": created_by_agent,
+            },
+            source="crm_dal",
+            actor=actor,
+            tenant_id=tenant_id,
+        )
+    except Exception:
+        logger.warning(
+            "Failed to publish task.assigned for %s", sanitize_log(task_id), exc_info=True
+        )
 
 
 def _publish_room_task(tenant_id: str, task_id: str) -> None:

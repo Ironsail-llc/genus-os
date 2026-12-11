@@ -19,6 +19,8 @@ from robothor.engine.models import AgentConfig
 from robothor.engine.tools.dispatch import ToolContext
 from robothor.engine.tools.handlers import crm as crm_handlers
 
+PERSON = "00000000-0000-4000-8000-0000000000a1"
+COMPANY = "00000000-0000-4000-8000-0000000000c1"
 CASE = {"ticket": "T-1", "asks": ["refill"], "facts": {"clinic": "Example Clinic"}}
 
 
@@ -56,7 +58,7 @@ class TestRegistration:
         assert set(params["required"]) == {"summary", "case"}
         assert params["properties"]["case"]["type"] == "object"
         assert params["properties"]["tags"]["type"] == "array"
-        assert {"person_id", "company_id"} <= set(params["properties"])
+        assert {"personId", "companyId"} <= set(params["properties"])
 
     def test_not_opt_in_so_tools_allowed_offers_it(self):
         from robothor.engine.tools.constants import OPT_IN_TOOLS
@@ -91,8 +93,8 @@ class TestEscalateCase:
                 {
                     "summary": "Pharmacy cannot fill the order",
                     "case": CASE,
-                    "person_id": "p-1",
-                    "company_id": "c-1",
+                    "personId": PERSON,
+                    "companyId": COMPANY,
                     "tags": ["desk"],
                 }
             )
@@ -102,8 +104,8 @@ class TestEscalateCase:
         kwargs = create.call_args.kwargs
         assert kwargs["assigned_to_agent"] == "main"
         assert kwargs["created_by_agent"] == "example-agent"
-        assert kwargs["person_id"] == "p-1"
-        assert kwargs["company_id"] == "c-1"
+        assert kwargs["person_id"] == PERSON
+        assert kwargs["company_id"] == COMPANY
         assert kwargs["tenant_id"] == "test-tenant"
         assert "escalation" in kwargs["tags"] and "desk" in kwargs["tags"]
         assert "Pharmacy cannot fill the order" in kwargs["title"]

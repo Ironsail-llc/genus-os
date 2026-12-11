@@ -268,6 +268,47 @@ consumer name, so nothing is replayed at start, and a crashed replica's
 entries stay pending. `include_payload` and `requeue_if_busy` are documented
 with the other hook fields in `docs/agents/schema.yaml`.
 
+A hook (an agent's, or a workflow's `hook` trigger) can be narrowed to some
+events of its type with `match:`, a mapping of payload field to value. Every
+entry must equal the event's payload field exactly; a key may be a dotted path
+into nested objects (`order.site.region`). A missing field, or a payload that is
+not JSON, does not match. Without `match` the hook fires on stream and event
+type alone.
+
+```yaml
+hooks:
+  - stream: platform
+    event_type: platform.order.created
+    match: {kind: refill, order.site.region: north}
+```
+
+#### A task assigned to an agent starts it
+
+The CRM publishes `task.assigned` on the `crm` stream when a task is created
+with an agent, or its agent is set or changed later (not when another field
+changes). Its payload is `task_id`, `assigned_to_agent`, `tags`, `person_id`,
+`company_id` and `created_by_agent`; the envelope's `actor` is who assigned it.
+An agent that hooks it for itself is started with the task id in its message,
+followed by the event inside an `<untrusted_content>` boundary (as with
+`include_payload`):
+
+```yaml
+hooks:
+  - stream: crm
+    event_type: task.assigned
+    match: {assigned_to_agent: example-agent}
+    message: Work the task assigned to you.
+```
+
+It is started once per assignment: a second event naming the same agent for
+the same task starts nothing (the latest assignment of each task is kept in
+Redis for seven days), while a task reassigned away and back is a new
+assignment. An agent that assigns a task to itself is not started by it. When
+the agent is busy the event waits as with `requeue_if_busy`, whatever the hook
+says: an assignment is never dropped. The `escalate_case` tool
+([Tools](TOOLS.md#escalation-escalate_case)) creates such a task for the
+manifest's `escalates_to` agent.
+
 A workflow with a `hook` trigger gets the event as its run's `event` context
 (`type`, `stream`, `delivery_id`, the parsed `payload`, and `id` for webhook
 events), so its steps

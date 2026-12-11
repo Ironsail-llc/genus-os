@@ -320,6 +320,7 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             timezone=t.get("timezone", "America/New_York"),
             requeue_if_busy=bool(t.get("requeue_if_busy", False)),
             concurrent=bool(t.get("concurrent", False)),
+            match=dict(t.get("match") or {}),
         )
         for t in data.get("triggers", [])
     ]

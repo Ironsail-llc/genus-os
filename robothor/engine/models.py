@@ -122,6 +122,9 @@ class AgentHook:
     include_payload: bool = False
     # When the agent is already running, retry the event instead of dropping it
     requeue_if_busy: bool = False
+    # Payload fields (dotted paths allowed) the event must carry with these
+    # exact values; empty fires on stream and event type alone
+    match: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -387,6 +390,8 @@ class AgentConfig:
 
     # Metadata
     reports_to: str = ""
+    # The agent escalate_case hands a case to ("" when the manifest names none)
+    escalates_to: str = ""
     department: str = ""
     task_protocol: bool = False
     auto_task: bool = False  # Engine auto-creates/manages CRM task per run
@@ -977,6 +982,7 @@ class WorkflowTriggerDef:
     timezone: str = "America/New_York"
     requeue_if_busy: bool = False  # hook only: re-add an event that found the workflow running
     concurrent: bool = False  # runs of the workflow take no run lock and never skip as busy
+    match: dict[str, Any] = field(default_factory=dict)  # hook only: payload fields that must equal
 
 
 @dataclass

@@ -14,8 +14,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yaml
 
-from robothor.engine.config import manifest_to_agent_config
 from robothor.engine import hooks as hooks_module
+from robothor.engine.config import manifest_to_agent_config
 from robothor.engine.hooks import STREAM_PREFIX, EventHooks, build_event_triggers
 from robothor.engine.manifest_schema import validate
 from robothor.engine.workflow import parse_workflow
