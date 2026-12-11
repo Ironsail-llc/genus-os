@@ -759,12 +759,30 @@ write through `gh`, `ssh`/`scp`/`rsync`, a mail CLI, or a Python request with
 a body. Reads, `web_fetch` and `web_search`, and messages between agents are
 not outward.
 
+**The run's own reply is held too.** Nothing a shadow agent says reaches a
+person outside the platform. Its final text is kept on the run
+(`agent_runs.output_text`) with `delivery_status = "shadow"`, and:
+
+- announce delivery sends nothing (any `delivery.channel`), and a heartbeat
+  sends no status ping;
+- on a messaging platform (Telegram, Slack, any plugin channel) the sender gets
+  no reply, no streamed text and no progress, and the turn is not saved to the
+  conversation's history;
+- a service caller on the chat API gets an empty final text and no stream.
+
+The one place the reply is shown: a signed-in member talking to the agent in
+the platform's own chat (the Helm, a `webchat` turn by a person rather than a
+service account). That person is inside the platform and is the one rehearsing
+the agent, so they see the run as it happens and its delivery status is the
+usual one.
+
 What shadow does not hold:
 
-- **The run's own reply.** Shadow holds tool calls. The run's final text is
-  delivered as the manifest's `delivery` says, and an inbound-channel agent's
-  reply goes back to the sender. Rehearse such an agent with `delivery: none`,
-  or off its customer-facing channel.
+- **Telegram's `/plan` and `/deep` commands.** These operator commands send
+  their result straight to the chat that gave them; use them on a shadow agent
+  only from the operator's own chat.
+- **A messaging channel's "thinking" placeholder.** The channel may show it
+  before the run starts; it carries nothing the agent wrote.
 - **Every shell send.** The shell rule recognizes the common ways a command
   sends; it is not a sandbox. A script that reaches the network some other way
   still runs, so give a shadow agent `exec` knowingly.
