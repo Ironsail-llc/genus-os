@@ -89,3 +89,15 @@ def test_accepted_is_a_valid_previous_finding_status():
         "prior_issues": [{"comment_id": 3, "description": "d", "status": "accepted", "note": "n"}],
     }
     assert validate_review_output(out) == []
+
+
+def test_medium_sits_between_major_and_minor():
+    from robothor.pr_review.schema import SEVERITIES
+
+    assert SEVERITIES == ("blocker", "major", "medium", "minor", "nit")
+
+
+def test_the_skill_brief_defines_a_medium_finding():
+    text = (SKILL_DIR / "SKILL.md").read_text()
+    assert "**medium**" in text
+    assert "never blocks" in text
