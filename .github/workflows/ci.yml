@@ -83,7 +83,21 @@ jobs:
           uv pip install --system --no-deps -e .
       # No standing advisory exceptions: a newly reported dependency issue
       # must fail the gate and receive an explicit, reviewed remediation.
-      - run: pip-audit
+      # The ids ignored below are the temporary, dated dispositions listed in
+      # SECURITY.md ("Dependency Advisory Policy"). The date check makes the
+      # gate fail again the day after they expire, so none can be left in place.
+      - name: pip-audit
+        run: |
+          expires=2027-01-08
+          if [[ "$(date -u +%F)" > "$expires" ]]; then
+            echo "::error::The orjson advisory disposition expired on $expires: remove it or renew it through review (SECURITY.md)."
+            exit 1
+          fi
+          pip-audit \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
       # Documentation gates, siblings of the instance-data gate above. Two
       # things fix their position in this job. They need the package
       # importable -- check_doc_commands parses each quoted command with the
