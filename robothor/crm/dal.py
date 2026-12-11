@@ -5209,6 +5209,29 @@ def resolve_contact(
         if existing:
             person_id = existing.get("person_id")
 
+        # An email address is exact: a person whose record already carries it
+        # IS that person. `search_people` below matches first and last name
+        # only, so a contact created directly (never through a channel) used to
+        # resolve to nobody: the lookup by its own address failed, and an
+        # identifier row with no person was left behind. It runs BEFORE the
+        # owner-priority heuristic below: that one goes on a display name
+        # alone, and a sender who merely shares the operator's first name
+        # must not be mapped to the operator when their own record carries
+        # the address they wrote from.
+        if not person_id and channel == "email" and identifier.strip():
+            cur.execute(
+                """
+                SELECT id FROM crm_people
+                WHERE tenant_id = %s AND deleted_at IS NULL AND lower(email) = lower(%s)
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (tenant_id, identifier.strip()),
+            )
+            by_email = cur.fetchone()
+            if by_email:
+                person_id = by_email["id"]
+
         # Owner priority: only when no existing identifier mapping disambiguates,
         # and only on a name-driven lookup.
         if not person_id and name:
@@ -5223,25 +5246,6 @@ def resolve_contact(
                 owner_row = get_owner_person(tenant_id)
                 if owner_row.get("id"):
                     person_id = owner_row["id"]
-
-        # An email address is exact: a person whose record already carries it
-        # IS that person. `search_people` below matches first and last name
-        # only, so a contact created directly (never through a channel) used to
-        # resolve to nobody: the lookup by its own address failed, and an
-        # identifier row with no person was left behind.
-        if not person_id and channel == "email" and identifier.strip():
-            cur.execute(
-                """
-                SELECT id FROM crm_people
-                WHERE tenant_id = %s AND deleted_at IS NULL AND lower(email) = lower(%s)
-                ORDER BY updated_at DESC
-                LIMIT 1
-                """,
-                (tenant_id, identifier.strip()),
-            )
-            by_email = cur.fetchone()
-            if by_email:
-                person_id = by_email["id"]
 
         # If no person_id, search or create
         if not person_id:

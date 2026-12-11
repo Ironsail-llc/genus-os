@@ -190,6 +190,20 @@ REFUSED_COMMANDS = [
     "shopt -s dotglob && cd {ws} && rm -rf *",
     "bash -O dotglob -c 'rm -rf *'",
     "GLOBIGNORE=x; rm -rf *",
+    # The option name hidden from the raw text: only the de-quoted word spells it.
+    "shopt -s dot''glob; cp payload.py */sitecustomize.py",
+    'shopt -s "dot"glob; cp payload.py */sitecustomize.py',
+    "shopt -s dot\\glob; cp payload.py */sitecustomize.py",
+    # Any option-setting builtin or flag, whatever it names: this gate does not
+    # resolve which option, so the wildcard is taken at its widest.
+    "o=dotglob; shopt -s $o; cp payload.py */sitecustomize.py",
+    "setopt globdots; cp payload.py */sitecustomize.py",
+    "bash -O extglob -c 'cp payload.py */sitecustomize.py'",
+    "set -o noglob; cp payload.py */sitecustomize.py",
+    # A command assembled at run time cannot be read at all.
+    'eval "$cmd"; cp payload.py */sitecustomize.py',
+    "$(printf 'sho%s' pt) -s $(printf 'dot%s' glob); cp payload.py */sitecustomize.py",
+    "`echo shopt` -s dotglob; cp payload.py */sitecustomize.py",
 ]
 
 ALLOWED_COMMANDS = [
@@ -216,6 +230,8 @@ ALLOWED_COMMANDS = [
     "rm -f *.tmp",
     "cp notes/*.md backup/",
     "sh -c 'rm -f *.log'",
+    # `-o` on a command that is not a shell is an output flag, not an option.
+    "curl -s -o report.json https://example.test/a && rm -f *.tmp",
 ]
 
 

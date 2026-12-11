@@ -167,8 +167,39 @@ def _candidates(token: str) -> list[str]:
     return out
 
 
-#: Shell options that make a wildcard match names starting with a dot.
-_DOTFILE_GLOBBING = re.compile(r"dotglob|GLOBIGNORE|glob_?dots", re.IGNORECASE)
+#: What can make a wildcard match names starting with a dot: the options
+#: themselves, the builtins that set shell options, and the constructs that
+#: build a command this gate cannot read (so it cannot rule the options out).
+_DOTFILE_GLOBBING = re.compile(
+    r"dotglob|GLOBIGNORE|glob_?dots|\bshopt\b|\bsetopt\b|\beval\b|\$\(|`", re.IGNORECASE
+)
+#: `bash -O <option>` and `set -o <option>`: an option flag counts only in a
+#: segment that runs a shell or `set`, so `curl -o out.json` is not one.
+_OPTION_FLAGS = frozenset({"-O", "+O", "-o", "+o"})
+_OPTION_TAKERS = frozenset({"set", "sh", "bash", "dash", "zsh", "ksh"})
+
+
+def _may_glob_dotfiles(command: str, segments: list[list[str]]) -> bool:
+    """True unless the command plainly leaves the shell's leading-dot rule on.
+
+    Judged on the raw text AND on the words `shlex` hands back. The raw text
+    alone is not enough: ``shopt -s dot''glob`` runs ``shopt -s dotglob``, and
+    only the de-quoted word spells the option. Anything that sets a shell
+    option, or assembles a command at run time (``eval``, ``$(...)``,
+    backticks), is taken as possibly turning the rule off: this gate cannot
+    resolve it, and a wildcard it wrongly narrowed would be a write it let
+    through.
+    """
+    if _DOTFILE_GLOBBING.search(command):
+        return True
+    for segment in segments:
+        takes_options = any(tok.rsplit("/", 1)[-1] in _OPTION_TAKERS for tok in segment)
+        for token in segment:
+            if _DOTFILE_GLOBBING.search(token):
+                return True
+            if takes_options and token in _OPTION_FLAGS:
+                return True
+    return False
 
 
 def _component_matches(name: str, pattern: str, dotfiles: bool) -> bool:
@@ -179,8 +210,8 @@ def _component_matches(name: str, pattern: str, dotfiles: bool) -> bool:
     in the workspace names no managed path. ``fnmatch`` has no such rule, which
     refused every command that held an asterisk anywhere above a managed
     dot-directory. The dot has to be written (``.*``, ``.plug*``) unless the
-    command turns that rule off (``shopt -s dotglob``, ``GLOBIGNORE``, zsh's
-    ``globdots``), in which case every wildcard is taken at its widest.
+    command may turn that rule off (:func:`_may_glob_dotfiles`), in which case
+    every wildcard is taken at its widest.
     """
     if not dotfiles and name.startswith(".") and not pattern.startswith("."):
         return False
@@ -263,10 +294,10 @@ def exec_writes_managed(
     )
 
     shell_cwd = cwd or str(Path.cwd())
+    segments = _segments(command)
     # Carried into a wrapped script too: `bash -O dotglob -c 'rm -rf *'` sets it
     # outside the word that globs.
-    dotfiles = _dotfiles or bool(_DOTFILE_GLOBBING.search(command))
-    segments = _segments(command)
+    dotfiles = _dotfiles or _may_glob_dotfiles(command, segments)
     bases = [shell_cwd]
     for target in _changed_directories(segments):
         expanded = Path(_expanduser(_expand_variables(target, shell_cwd)))
