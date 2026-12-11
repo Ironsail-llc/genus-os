@@ -1215,12 +1215,19 @@ class EventHooks:
                     if trigger.get("include_payload"):
                         message += _format_event_block(bare_stream, event_type, decoded)
 
+                # A run started for an assigned task records that task.
+                task_kwargs: dict[str, Any] = {}
+                if _is_task_assigned(bare_stream, event_type):
+                    task_id, _ = _assignment(decoded)
+                    if task_id:
+                        task_kwargs["task_id"] = task_id
                 run = await self.runner.execute(
                     agent_id=agent_id,
                     message=message,
                     trigger_type=TriggerType.HOOK,
                     trigger_detail=f"{bare_stream}:{event_type}",
                     agent_config=agent_config,
+                    **task_kwargs,
                 )
 
                 if agent_config:
