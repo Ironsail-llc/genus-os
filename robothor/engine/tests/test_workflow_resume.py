@@ -227,7 +227,7 @@ class FakeStore:
         if held_by == owner or held_by in self.ledger.alive:
             return ResumeClaim(outcome="live")
         count = int(row["context"]["_resume"].get("count", 0)) + 1
-        row["context"]["_resume"] = {"owner": owner, "count": count}
+        row["context"]["_resume"] = {**row["context"]["_resume"], "owner": owner, "count": count}
         row["status"] = "running"
         in_flight = []
         for step in self.ledger.steps:
