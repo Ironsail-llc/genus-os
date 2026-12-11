@@ -15,7 +15,7 @@ external system? Four sources, one answer:
   exists for.
 * ``exec`` / ``execute_code``, per call: outward when the command pushes,
   writes through the code host's CLI, opens a remote shell or copy, sends mail
-  or makes a Python request with a body (``_OUTWARD_SHELL``), or when the
+  or makes a Python request with a body (``_shell_sends``), or when the
   act/observe classifier calls it a remote write (an HTTP POST/PUT/PATCH/
   DELETE, a body sent to a host). A local command, or a fetch, runs. This is a
   recognizer, not a sandbox: a script that reaches the network in a way no
@@ -45,21 +45,82 @@ _SHELL_TOOLS = frozenset({"exec", "execute_code"})
 #: Shell and Python sends that carry no HTTP verb, so the act/observe
 #: classifier (an advisory, biased toward "neither") does not see them: a push,
 #: a write through the code host's CLI, a remote shell or copy, mail, and a
-#: Python request with a body. Matched on the call's text before the classifier.
-_OUTWARD_SHELL = re.compile(
-    r"\bgit\b[^\n;|&]*\spush\b"
-    r"|\bgh\s+(?:pr|issue|release|repo|gist|label|workflow|run|secret|variable)\s+"
-    r"(?:create|comment|edit|merge|close|reopen|review|delete|ready|lock|unlock|transfer"
-    r"|upload|fork|rename|archive|set|run|cancel|rerun|enable|disable)\b"
-    r"|\bgh\s+api\b[^\n;|&]*\s(?:-X|--method|-f|-F|--field|--raw-field|--input)\b"
-    r"|(?:^|[\n;&|(`]|\$\()\s*(?:sudo\s+)?"
-    r"(?:ssh|scp|sftp|rsync|sendmail|mailx?|mutt|msmtp|nc|ncat|telnet)(?=\s|$)"
-    r"|\b\w+\s+(?:gmail|mail|chat|calendar)\s+(?:send|reply|create|post|update|delete|respond)\b"
-    r"|\bsmtplib\b|\bftplib\b|\bparamiko\b"
-    r"|\bRequest\s*\([^)]*\bdata\s*="
-    r"|\burlopen\s*\([^)]*,\s*(?:data\s*=\s*)?[\w\"'b]",
-    re.IGNORECASE,
+#: Python request with a body. Read as TOKENS rather than one regular
+#: expression, for two reasons: the list spelling a snippet uses
+#: (``subprocess.run(["git", "push"])``) separates the words with quotes and
+#: commas, and every pattern here runs on model-written text, so each one is
+#: linear in its input.
+_SEGMENTS = re.compile(r"[;&|\n]+")
+_TOKENS = re.compile(r"[^\s\"',\[\]()`]+")
+_LIST_HEAD = re.compile(r"\[\s*[\"']([^\"'\s]+)[\"']")
+_PY_REQUEST = re.compile(r"\b(?:Request|urlopen)\s*\(")
+_WRAPPERS = frozenset({"sudo", "env", "timeout", "nohup", "xargs", "exec", "command", "time"})
+_REMOTE_PROGRAMS = frozenset(
+    {
+        "ssh",
+        "scp",
+        "sftp",
+        "rsync",
+        "sendmail",
+        "mail",
+        "mailx",
+        "mutt",
+        "msmtp",
+        "nc",
+        "ncat",
+        "telnet",
+    }
 )
+_GH_GROUPS = frozenset(
+    {"pr", "issue", "release", "repo", "gist", "label", "workflow", "run", "secret", "variable"}
+)
+_GH_VERBS = frozenset(
+    {
+        "create", "comment", "edit", "merge", "close", "reopen", "review", "delete", "ready",
+        "lock", "unlock", "transfer", "upload", "fork", "rename", "archive", "set", "run",
+        "cancel", "rerun", "enable", "disable",
+    }
+)  # fmt: skip
+_GH_API_WRITE_FLAGS = frozenset({"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"})
+_MAIL_SURFACES = frozenset({"gmail", "mail", "chat", "calendar"})
+_MAIL_VERBS = frozenset({"send", "reply", "create", "post", "update", "delete", "respond"})
+_PY_SENDERS = ("smtplib", "ftplib", "paramiko")
+
+
+def _program(token: str) -> str:
+    return token.rsplit("/", 1)[-1].lower()
+
+
+def _segment_sends(segment: str) -> bool:
+    """One command (or one line of a snippet): does it send?"""
+    tokens = _TOKENS.findall(segment)
+    names = [_program(t) for t in tokens]
+    first = 0
+    while first < len(names) and (names[first] in _WRAPPERS or "=" in tokens[first]):
+        first += 1
+    heads = {names[first]} if first < len(names) else set()
+    heads |= {_program(head) for head in _LIST_HEAD.findall(segment)}
+    if heads & _REMOTE_PROGRAMS:
+        return True
+    if "git" in names and "push" in names[names.index("git") + 1 :]:
+        return True
+    for i, name in enumerate(names):
+        after = names[i + 1 : i + 3]
+        if name == "gh" and len(after) == 2 and after[0] in _GH_GROUPS and after[1] in _GH_VERBS:
+            return True
+        if name == "gh" and after[:1] == ["api"] and _GH_API_WRITE_FLAGS & set(tokens[i + 2 :]):
+            return True
+        if i and name in _MAIL_SURFACES and after[:1] and after[0] in _MAIL_VERBS:
+            return True
+    return False
+
+
+def _shell_sends(text: str) -> bool:
+    if any(sender in text for sender in _PY_SENDERS):
+        return True
+    if _PY_REQUEST.search(text) and "data" in text:
+        return True
+    return any(_segment_sends(segment) for segment in _SEGMENTS.split(text))
 
 
 def _shell_text(args: dict[str, Any]) -> str:
@@ -118,7 +179,7 @@ def is_outward(name: str, args: dict[str, Any] | None) -> bool:
     if name in _SHELL_TOOLS:
         from robothor.engine.act_observe import CHANGE, classify
 
-        if _OUTWARD_SHELL.search(_shell_text(args or {})):
+        if _shell_sends(_shell_text(args or {})):
             return True
         return classify(name, args or {}, frozenset()) == CHANGE
     if _adapter_route(name) is not None:

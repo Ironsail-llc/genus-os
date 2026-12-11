@@ -29,6 +29,17 @@ _bot_logger = logging.getLogger("robothor.engine.telegram")
 INTERACTIVE_SEND_FAILED_STATUS = "failed: telegram send returned no messages"
 
 
+def kept_answer(run: Any) -> str:
+    """The answer to keep in the chat's history, store and memory.
+
+    "" for a shadow run whose reply was held: the sender never got it, so the
+    next turn must not read it as something that was said.
+    """
+    from robothor.engine.agent_mode import reply_held
+
+    return "" if reply_held(run) else (run.output_text or "")
+
+
 class TelegramDeliveryMixin:
     """Records, on the run, whether its interactive reply was delivered."""
 

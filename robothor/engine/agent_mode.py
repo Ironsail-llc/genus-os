@@ -252,7 +252,9 @@ def reply_hold(mode: str, trigger_type: Any, user_role: str, user_id: str) -> st
       caller on the chat API -- reply, streamed text and progress
       (:data:`HOLD_ALL`);
     * every other run (scheduled, hook, workflow, manual, webhook, ...) -- its
-      delivery (:data:`HOLD_REPLY`); it streams to nobody.
+      delivery (:data:`HOLD_REPLY`). Such a run streams only to an
+      authenticated caller inside the platform, when it has one: the IDE
+      integration or the CLI that started it.
     """
     if mode != SHADOW:
         return None
