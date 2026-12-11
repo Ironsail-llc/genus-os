@@ -736,6 +736,132 @@ curl -XPOST localhost:18800/api/admin/scheduler/reconcile   # needs engine:contr
 The watchdog reconciles every five minutes anyway, so a restart is never
 required — it is just the impatient version of waiting.
 
+### Shadow mode
+
+A new agent should run beside today's work before it acts. The top-level
+manifest key `mode` decides:
+
+| `mode` | What happens |
+| --- | --- |
+| `live` (default) | The agent runs and acts. |
+| `shadow` | The agent runs as normal: it reasons, reads, and makes internal records (CRM, memory, knowledge). A tool call that would act **outside** the platform is not executed. |
+| `"off"` | The agent does not run, and nothing is delivered for it. A run or workflow step that targets it ends with "Not run: agent '…' is switched off (mode: off)", never "completed". Quote it: a bare `off` is YAML for false (which the loader also reads as off). |
+
+Outward means a message to a person or a write in an external system: the
+connected mail, calendar and chat sends, tracker and code-host writes,
+`git_push`, `make_call`, `send_file`, MCP and federated calls, a child
+tenant's write tools, `run_workflow`, `escalate_case` (it starts the
+escalation target), the browser and desktop input, any MCP
+adapter tool not declared read-only, every plugin tool its plugin declares
+`outward` ([Plugins](PLUGINS.md#a-tool-that-acts-outside-the-platform)), and
+an `exec`/`execute_code` command that sends: an HTTP write, `git push`, a
+write through `gh`, `ssh`/`scp`/`rsync`, a mail CLI, or a Python request with
+a body. Reads, `web_fetch` and `web_search`, and messages between agents are
+not outward.
+
+**The run's own reply is held too.** Nothing a shadow agent says reaches a
+person outside the platform. Its final text is kept on the run
+(`agent_runs.output_text`) with `delivery_status = "shadow"`, and:
+
+- announce delivery sends nothing (any `delivery.channel`), and a heartbeat
+  sends no status ping;
+- on a messaging platform (Telegram, Slack, any plugin channel) the sender gets
+  no reply, no streamed text and no progress, and the turn is not saved to the
+  conversation's history;
+- a service caller on the chat API gets an empty final text and no stream.
+
+The one place the reply is shown: a signed-in member talking to the agent in
+the platform's own chat (the Helm, a `webchat` turn by a person rather than a
+service account). That person is inside the platform and is the one rehearsing
+the agent, so they see the run as it happens and its delivery status is the
+usual one.
+
+What shadow does not hold:
+
+- **Telegram's `/plan` and `/deep` commands.** These operator commands send
+  their result straight to the chat that gave them; use them on a shadow agent
+  only from the operator's own chat.
+- **The chat API's deep-reasoning endpoint.** It returns its result directly;
+  a service caller should not run a shadow agent through it.
+- **A messaging channel's "thinking" placeholder.** The channel may show it
+  before the run starts; it carries nothing the agent wrote.
+- **Every shell send.** The shell rule recognizes the common ways a command
+  sends; it is not a sandbox. A script that reaches the network some other way
+  still runs, so give a shadow agent `exec` knowingly.
+- **What a live agent does next.** A task or notification a shadow agent
+  creates is an internal record; a live agent that picks it up acts on it.
+
+A shadowed call is recorded on the run step like any other tool call, under
+its own tool name, with its complete arguments (credentials redacted as
+always), and returns to the model:
+
+```json
+{"shadow": true, "recorded": true, "executed": false, "tool": "<name>",
+ "note": "Not executed: this agent is in shadow mode. ..."}
+```
+
+Run verification treats that step as not done, so an "I sent it" against it
+is never verified. To list what an agent would have done, select its tool
+steps whose `tool_output` has `"shadow": true`.
+
+Each held call also writes one `agent.outward_held` row to the audit log, so
+what a shadow agent would have done sits beside what live agents did: the
+agent as actor, the tool as action, and in `details` the `run_id`, the `mode`,
+`target` (the tool's declared effect target, argument names to values, only
+when the plugin declares one under `effects`) and `args_digest` (a sha256 of
+the arguments as canonical JSON). The arguments themselves are never in the
+row; they stay on the run step. A held `exec` or `execute_code` carries the
+digest only. A live call and a call that is not outward write no such row, and
+an audit write that fails never changes the hold.
+
+**Switching without a release.** The operator's `.robothor/config.yaml` in
+the workspace has the last word. It is read from disk at the start of every
+run, not from a cache, so a switch applies to the very next run even where the
+file's modification time lags (a host bind mount) or two edits land in one
+tick. The general config layering ignores `mode` in this file, so
+removing an agent's entry falls back to its manifest's mode on the next run too. A file that exists but cannot be read, is not YAML, or gives an agent a
+non-mapping entry fails cautious: the agent runs in `shadow`, or stays `"off"`
+if its manifest says so, and an error is logged.
+
+```yaml
+my-agent:
+  mode: live      # promote it
+_all:
+  mode: shadow    # or hold every agent that has no entry of its own
+```
+
+An entry replaces the manifest's mode in either direction: `_all: {mode:
+shadow}` also starts an agent whose manifest says `"off"`, and `_all: {mode:
+live}` promotes every shadow manifest. Give such an agent its own entry.
+
+**Down the tree.** A run started inside a shadow run (a spawned sub-agent) is
+in shadow whatever its own mode says: shadow only widens, never narrows to
+live. A workflow `tool` step names no agent and is never shadowed; to rehearse
+a workflow, put its outward work in an agent step.
+
+**Reading the mode later.** Every run records the mode it actually ran in,
+after the operator file and the parent rule: `agent_runs.runtime_context->>'mode'`
+is `live`, `shadow` or `off`. An `off` agent leaves no run row; its workflow
+step carries the value instead. In a workflow, a later step reads an agent
+step's mode as `{{ steps.<step_id>.mode }}`, the same three values. For
+example, a closing `tool` step can pass it on so it does not act on a rehearsal:
+
+```yaml
+steps:
+  - id: draft
+    type: agent
+    agent_id: my-agent
+    message: "Answer the case"
+  - id: close
+    type: tool
+    tool_name: update_task
+    tool_args:
+      id: "{{ trigger.task_id }}"
+      resolution: "draft ran in {{ steps.draft.mode }} mode"
+```
+
+An `off` agent step still ends `failed` ("Not run"), and its `mode` is `off`.
+
 ### Step 5 (or instead of 1–4): the Helm's agent builder
 
 `/api/agent-manifests` is the same flow from the browser, with no ssh session

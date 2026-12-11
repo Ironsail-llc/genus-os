@@ -442,6 +442,7 @@ litellm.suppress_debug_info = True
 # Register custom pricing so litellm.completion_cost() prices our models.
 # Single-sourced from model_registry._MODEL_REGISTRY (G6) when Rip 17 is on;
 # otherwise the legacy two-model block, preserved inside the function.
+from robothor.engine import agent_mode  # noqa: E402
 from robothor.engine.model_registry import register_pricing_with_litellm, run_scoped  # noqa: E402
 
 register_pricing_with_litellm()
@@ -541,6 +542,7 @@ class AgentRunner(
     @lane_gated
     @runtime_entrypoint
     @run_scoped
+    @agent_mode.mode_scoped
     async def execute(
         self,
         agent_id: str,
@@ -615,6 +617,11 @@ class AgentRunner(
         )
         if refusal is not None:
             return refusal
+        # off / shadow / live, and a child never less cautious (agent_mode.py).
+        if (mode := await agent_mode.enter_run_mode(agent_config, self.config.workspace)) == "off":
+            return agent_mode.not_run(
+                agent_id, message, trigger_type, trigger_detail, resolved_tenant
+            )
 
         actor = principal(
             agent_config,
@@ -630,6 +637,9 @@ class AgentRunner(
             session.start("", message, [])
             return session.fail("Authentication identity required for interactive run")
         effective_user_id, effective_user_role = actor
+        hold = agent_mode.reply_hold(mode, trigger_type, effective_user_role, effective_user_id)
+        if hold == agent_mode.HOLD_ALL:  # shadow, outside the platform: nothing streams out
+            on_content = on_tool = on_status = on_stream_event = None
 
         # ── Identity — who is this run's message addressed to? ────────────
         # Precedence and its reasoning live in robothor/engine/run_identity.py:
@@ -663,6 +673,8 @@ class AgentRunner(
 
         await attach_session(session)
         seat_session(session, agent_config, live_inbox, typed_message, actor, resume_from_run_id)
+        session.run.delivery_status = agent_mode.SHADOW_DELIVERY_STATUS if hold else None
+        session.run.agent_mode = mode
 
         # Benchmark sandbox marker — stamps the AgentRun (read by the tool
         # wrappers) and the task-local run context (read by the memory write

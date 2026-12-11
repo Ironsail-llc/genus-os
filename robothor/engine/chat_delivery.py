@@ -80,6 +80,10 @@ def _saved_result(
 
 
 async def final_result(run: AgentRun, auth: AuthContext) -> dict[str, Any]:
+    from robothor.engine.agent_mode import reply_held
+
+    if reply_held(run):  # shadow, service caller: recorded on the run, sent to nobody
+        return {"text": ""}
     fallback = result_text(run)
     if run.status not in _INTERRUPTED:
         return {"text": fallback}
