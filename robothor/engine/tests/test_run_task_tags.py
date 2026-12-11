@@ -107,3 +107,15 @@ def test_successful_run_does_not_touch_tags(task_store):
     assert task_store["tags"] == ORIGINAL
     assert all("tags" not in update for update in task_store["updates"])
     assert any(update.get("resolved") for update in task_store["updates"])
+
+
+def test_unreadable_task_is_still_reopened_without_touching_tags(task_store, monkeypatch):
+    def broken_read(*_: Any, **__: Any) -> None:
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr("robothor.crm.dal.get_task", broken_read)
+    _finalise(RunStatus.FAILED)
+
+    assert task_store["status"] == "TODO"
+    assert task_store["tags"] == ORIGINAL
+    assert all("tags" not in update for update in task_store["updates"])
