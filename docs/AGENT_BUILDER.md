@@ -158,6 +158,46 @@ steps:
 Branches may be any step type except `condition`, `approval`, and nested
 `parallel` — flow control stays at the top level, enforced at load.
 
+#### When the engine stops mid-run
+
+A run started by a `hook` or `cron` trigger survives an engine stop or crash.
+The run records its context, every completed step's output and where it goes
+next with each step's row, so the next start (or, under HA, a live replica
+once the one running it is gone) carries on with the same run, from the first
+step that had not completed, with no opt-in:
+
+- a completed step never runs again; later steps read its stored output;
+- the step that was in flight runs again from its start (its old row is
+  closed as failed, `Interrupted: ...`); so does a `parallel` branch that had
+  not finished, while its finished siblings keep their results;
+- an `agent` step that was in flight runs as one new agent run; the
+  interrupted agent run is cancelled with a reason naming the workflow resume,
+  and the agent resume (`ROBOTHOR_RESUME_IN_FLIGHT`) never also resumes it;
+- the run keeps its id and its place: a later event of the same workflow (or
+  of the same `concurrency_key`) still waits for it;
+- the resumed run gets a fresh `timeout_seconds`, and keeps its start time;
+- a run is resumed at most 3 times; interrupted once more, it fails with an
+  error naming the steps in flight, so a step that brings the engine down
+  cannot do so forever.
+
+A run started by hand or by an agent (`run_workflow`), or by a managed fleet
+schedule (admitted by its release, so only its schedule may start it), is
+closed as cancelled instead, as is a run still queued for its slot. A live
+engine never resumes its own runs; under HA another replica's runs are
+resumed only once its liveness lock has stayed free for two minutes, and an
+engine whose run was claimed elsewhere stops at its next step. A run suspended at an
+[approval](#asking-a-human-mid-workflow) resumes at its gate, as before.
+
+**Tool steps must be safe to repeat.** The step in flight at a stop may have
+done its work, or part of it, before the engine went down, and it runs again
+from its start. A tool a workflow calls must therefore give the same outcome
+when called twice with the same arguments: create through an idempotency key
+or an external id (`externalId: "ticket:{{ event.payload.id }}"`), look up
+before it writes, set a state rather than toggle it, and never send a message
+or charge a payment that a second call would repeat without such a key. A
+step that cannot be made safe belongs in an agent step, whose agent can check
+what was already done.
+
 #### Triggered by an event
 
 A `hook` trigger runs the workflow when a matching event lands on a stream,
@@ -175,14 +215,16 @@ workflow's backlog in Redis before the engine acknowledges it, and the backlog
 runs them one at a time in arrival order, however long the workflow stays busy.
 Nothing is retried on a timer and nothing is dead-lettered for waiting. A
 backlog survives a restart: the next start carries on from the oldest event
-still in it. Only an event whose run never started runs then. A run is marked
-started the moment it begins its first step, and a run cut off after that, by a
-stop or a crash, may already have acted (sent a message), so it is never
-started again: its event is closed with a warning naming the workflow and the
-event id, and whatever steps it had not finished do not run. Under HA every
-replica writes the events it reads to the backlog and only the leader runs it;
-the started mark is a claim, so a new leader never starts a run another replica
-holds. The drop for a busy workflow without `requeue_if_busy` is decided by the
+still in it. An event whose run never started runs then. A run is marked
+started the moment it begins its first step, naming the run; a run cut off
+after that, by a stop or a crash, is never started again from the beginning:
+it resumes, in its event's place, from the first step that had not completed
+([When the engine stops mid-run](#when-the-engine-stops-mid-run)), and the
+event leaves the backlog when it ends. An event an older engine marked (no run
+named) is closed with a warning naming the workflow and the event id. Under HA
+every replica writes the events it reads to the backlog and only the leader
+runs it; the started mark is a claim, so a new leader never starts a run
+another replica holds, and resumes it only once that replica is gone. The drop for a busy workflow without `requeue_if_busy` is decided by the
 replica that read the event, so under HA such an event read by another replica
 than the one running the workflow is kept rather than dropped. A backlog holds
 at most as many events as an event stream does (`EVENT_BUS_MAXLEN`, default

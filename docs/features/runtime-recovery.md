@@ -42,3 +42,17 @@ rollback leaves the additive runtime tables in place; do not delete effect or
 approval receipts to retry an action. The runtime drill helpers exercise populated
 upgrades, repeated migration application, daemon restarts, and interrupted goals
 against a private database. Generated logs and acceptance archives are not shipped.
+
+## Workflow runs cut off by a restart
+
+A workflow run started by a hook or cron trigger survives an engine stop or crash. After
+the restart it resumes as the same run, from the first step that had not completed. A
+live replica also resumes it once the replica that was running it is gone. Completed
+steps keep their stored output and never run again. The step that was in flight runs
+again from its start, so a workflow's tool steps must be safe to repeat: a second call
+with the same arguments must give the same outcome. An agent step that was in flight
+runs as one new agent run. The interrupted agent run is cancelled and never resumed on
+its own. A run keeps its place: a later event of the same workflow, or of the same
+`concurrency_key`, waits for it. A run is resumed at most three times; interrupted once
+more, it fails with an error naming the steps that were in flight. Manual runs are still
+closed as cancelled, and a run waiting on an approval resumes at its gate.
