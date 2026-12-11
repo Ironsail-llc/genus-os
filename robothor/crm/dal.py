@@ -3411,7 +3411,8 @@ def resurface_due_followups(tenant_id: str = DEFAULT_TENANT) -> list[str]:
     The cleared column is the record that the event fired, so each
     ``(task, follow_up_at)`` emits once, across ticks, replicas (the rows are
     locked) and restarts; setting a new ``follow_up_at`` arms the task again.
-    A publish the bus did not take leaves that task armed for the next tick.
+    A publish the bus did not take leaves that task, and every task after it
+    in this tick, armed for the next tick: one refused publish per tick.
 
     Called every minute by the daemon watchdog and at the start of every
     scout beat and drain cycle.
@@ -3456,8 +3457,12 @@ def resurface_due_followups(tenant_id: str = DEFAULT_TENANT) -> list[str]:
                     actor="system:follow_up",
                     tenant_id=tenant_id,
                 )
-                if msg_id is not None or not bus.EVENT_BUS_ENABLED:
-                    fired.append(r)
+                if msg_id is None and bus.EVENT_BUS_ENABLED:
+                    # The bus refused it (Redis down): every later publish is
+                    # another connection attempt made under these row locks.
+                    # Stop here; the rest stay armed for the next tick.
+                    break
+                fired.append(r)
             if not fired:
                 conn.commit()
                 return []
