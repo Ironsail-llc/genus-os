@@ -823,6 +823,29 @@ in shadow whatever its own mode says: shadow only widens, never narrows to
 live. A workflow `tool` step names no agent and is never shadowed; to rehearse
 a workflow, put its outward work in an agent step.
 
+**Reading the mode later.** Every run records the mode it actually ran in,
+after the operator file and the parent rule: `agent_runs.runtime_context->>'mode'`
+is `live`, `shadow` or `off`. An `off` agent leaves no run row; its workflow
+step carries the value instead. In a workflow, a later step reads an agent
+step's mode as `{{ steps.<step_id>.mode }}`, the same three values. For
+example, a closing `tool` step can pass it on so it does not act on a rehearsal:
+
+```yaml
+steps:
+  - id: draft
+    type: agent
+    agent_id: my-agent
+    message: "Answer the case"
+  - id: close
+    type: tool
+    tool_name: update_task
+    tool_args:
+      id: "{{ trigger.task_id }}"
+      resolution: "draft ran in {{ steps.draft.mode }} mode"
+```
+
+An `off` agent step still ends `failed` ("Not run"), and its `mode` is `off`.
+
 ### Step 5 (or instead of 1–4): the Helm's agent builder
 
 `/api/agent-manifests` is the same flow from the browser, with no ssh session
