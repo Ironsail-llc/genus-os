@@ -305,14 +305,23 @@ declares it for its own write tools ([Plugins](PLUGINS.md#a-write-tools-target-a
 Only a declared target narrows the fence: one guessed from the arguments would
 let a retry that adds a blank optional argument look like another target and
 go out twice, so core tools and undeclared plugin tools keep the whole-tool
-fence. A refusal says so plainly: the write was **not sent**, which earlier
+fence. The exception is the four CRM writes keyed by an outside reference,
+whose target the engine declares itself: `create_message` (`conversationId`,
+`externalId`), `create_conversation` (`externalSystem`, `externalId`) and
+`resolve_person_by_identifier` / `resolve_company_by_identifier` (`system`,
+`identifier`). An uncertain message in one conversation does not hold a message
+in another. A refusal says so plainly: the write was **not sent**, which earlier
 action it waits on (tool, target and time), and how that action is cleared.
 
 An uncertain write is settled by:
 
-- **A read-back.** `create_task`, `create_note`, and any plugin tool that
-  registers a verifier, are read back right after the uncertain call and by
-  the engine's periodic sweep. A read-back that finds the write applied or
+- **A read-back.** `create_task`, `create_note`, the four CRM reference writes
+  above, and any plugin tool that registers a verifier, are read back right
+  after the uncertain call and by the engine's periodic sweep. A CRM reference
+  write is looked up by its reference: found is applied (the row comes back with
+  `created: false`), not found is not applied, since the DAL makes one row per
+  reference however often it is called. A `create_message` with no
+  `externalId` has nothing to look up and stays uncertain. A read-back that finds the write applied or
   definitely not applied clears it; one that cannot tell leaves it.
 - **An operator.** `genus effects list` shows a tenant's unresolved writes
   (tool, target, when). Having checked the other system,

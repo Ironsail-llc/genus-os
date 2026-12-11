@@ -359,6 +359,32 @@ class TestResolveCompanyByIdentifier:
         assert theirs["id"] != mine["id"]
 
 
+# ── lookups the effect read-back uses ────────────────────────────────────────
+
+
+class TestReadBackLookups:
+    def test_message_and_conversation_by_reference(
+        self, db_cursor, mock_get_connection, other_tenant
+    ):
+        from robothor.crm.dal import (
+            get_conversation_by_reference,
+            get_message_by_external_id,
+            open_conversation_by_reference,
+            send_message,
+        )
+
+        ref = _ext("ticket")
+        convo = open_conversation_by_reference(SYSTEM, ref, subject="Hi", person_id=_person())
+        sent = send_message(convo["id"], "hello", external_id="m-1")
+        assert get_conversation_by_reference(SYSTEM, ref)["id"] == convo["id"]
+        assert get_message_by_external_id(convo["id"], "m-1")["id"] == sent["id"]
+        assert get_message_by_external_id(convo["id"], "m-2") is None
+        assert get_conversation_by_reference(SYSTEM, "nope") is None
+        # Another tenant sees neither.
+        assert get_conversation_by_reference(SYSTEM, ref, tenant_id=other_tenant) is None
+        assert get_message_by_external_id(convo["id"], "m-1", tenant_id=other_tenant) is None
+
+
 # ── tool results through the handler: JSON-safe ─────────────────────────────
 
 

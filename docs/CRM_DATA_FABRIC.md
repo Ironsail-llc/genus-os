@@ -158,6 +158,15 @@ returns that message with `created: False`. Both are keyed per tenant: a
 second tenant with the same reference gets its own row. There is no unique
 index on the reference; every writer goes through these functions.
 
+Effects: an uncertain call of one of these writes fences only a repeat on the
+same reference (conversation and message id, ticket id, contact id), and the
+engine reads it back by that reference (`robothor/engine/runtime/crm_ref_recovery.py`,
+through `get_message_by_external_id`, `get_conversation_by_reference`,
+`get_person_by_identifier` and `get_company_by_identifier`). Tool results are
+made JSON-safe (`robothor.crm.models.json_safe`) because the engine stores each
+write's result as its receipt. See `docs/TOOLS.md`, "Writes whose outcome is
+unknown".
+
 Data scoping: a restricted session sees a conversation when it is its own
 person's, or when it has neither a person nor a company (org-general). A
 company's conversation with no person is not org-general. The same rule gates

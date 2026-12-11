@@ -8,6 +8,7 @@ import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 from robothor.constants import SANDBOX_DENIAL_PREFIX
+from robothor.crm.models import json_safe
 from robothor.crm.tool_ids import id_argument_error
 from robothor.engine.runtime.effects import EffectIdentityError
 
@@ -1216,7 +1217,8 @@ async def _create_message(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
             "error": "Failed to create message — the conversation is not one this session "
             "can see, or the write failed; use list_conversations to find a conversation id"
         }
-    return dict(msg_result)
+    # The row carries datetimes; the engine stores the result as JSON.
+    return cast("dict[str, Any]", json_safe(dict(msg_result)))
 
 
 @_handler("create_conversation")
@@ -1235,22 +1237,21 @@ async def _create_conversation(args: dict[str, Any], ctx: ToolContext) -> dict[s
     if scope is not None and (person_id is None or person_id != scope.person_id):
         return {"error": "this session may open conversations only for its own person"}
     try:
-        return cast(
-            "dict[str, Any]",
-            await asyncio.to_thread(
-                open_conversation_by_reference,
-                args.get("externalSystem") or "",
-                args.get("externalId") or "",
-                subject=args.get("subject") or "",
-                person_id=person_id,
-                company_id=company_id,
-                channel=(args.get("channel") or "").strip() or "agent",
-                scope=scope,
-                tenant_id=ctx.tenant_id,
-            ),
+        opened = await asyncio.to_thread(
+            open_conversation_by_reference,
+            args.get("externalSystem") or "",
+            args.get("externalId") or "",
+            subject=args.get("subject") or "",
+            person_id=person_id,
+            company_id=company_id,
+            channel=(args.get("channel") or "").strip() or "agent",
+            scope=scope,
+            tenant_id=ctx.tenant_id,
         )
     except ValueError as exc:
         return {"error": str(exc)}
+    # The engine stores the result as JSON: no datetimes.
+    return cast("dict[str, Any]", json_safe(opened))
 
 
 @_handler("toggle_conversation_status")
@@ -1493,14 +1494,13 @@ async def _resolve_by_identifier(
     if scope_for_query(data_scoping_mode(), ctx.identity) is not None:
         return {"error": "this session may not resolve contacts by outside id"}
     try:
-        return cast(
-            "dict[str, Any]",
-            await asyncio.to_thread(
-                resolve, system, identifier, **display, tenant_id=ctx.tenant_id
-            ),
+        resolved = await asyncio.to_thread(
+            resolve, system, identifier, **display, tenant_id=ctx.tenant_id
         )
     except ValueError as exc:
         return {"error": str(exc)}
+    # The engine stores the result as JSON: no datetimes.
+    return cast("dict[str, Any]", json_safe(resolved))
 
 
 @_handler("resolve_person_by_identifier")

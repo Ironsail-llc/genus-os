@@ -124,6 +124,13 @@ def spec(tool_name: str) -> EffectSpec | None:
 #: arguments; the arguments are kept as a digest only (they may name anyone).
 _CORE_TARGET_KEYS: dict[str, tuple[str, ...]] = {
     "org_tool_write": ("tenant", "tool", "args_digest"),
+    # CRM writes keyed by an outside reference: the DAL is idempotent on it,
+    # so an uncertain call fences a repeat on the same reference only, and
+    # crm_ref_recovery reads it back by that reference.
+    "create_message": ("conversationId", "externalId"),
+    "create_conversation": ("externalSystem", "externalId"),
+    "resolve_person_by_identifier": ("system", "identifier"),
+    "resolve_company_by_identifier": ("system", "identifier"),
 }
 
 #: The part of a core target the fence compares. For ``org_tool_write`` that
@@ -165,7 +172,7 @@ def target_of(tool_name: str, arguments: Any) -> dict[str, Any]:
     """
     if not isinstance(arguments, dict):
         return {}
-    if tool_name in _CORE_TARGET_KEYS:
+    if tool_name == "org_tool_write":
         return _core_target(tool_name, arguments)
     keys = declared_target(tool_name)
     if keys:
@@ -219,6 +226,10 @@ def fences_whole_tool(tool_name: str) -> bool:
 
 
 def verifier(tool_name: str) -> Callable[[dict[str, Any]], effects.Verification] | None:
+    from robothor.engine.runtime import crm_ref_recovery
+
+    if tool_name in crm_ref_recovery.TOOLS:
+        return crm_ref_recovery.verify
     declared = spec(tool_name)
     return declared.verify if declared is not None else None
 
@@ -239,7 +250,7 @@ def recover(scope: effects.EffectScope, effect_id: Any) -> dict[str, Any] | None
         if not record:
             return None
         tool_name = record["tool_name"]
-        if tool_name in effects.READBACK_TOOLS:
+        if tool_name in ("create_task", "create_note"):
             from robothor.engine.runtime import note_recovery, task_recovery
 
             core = {"create_task": task_recovery.recover, "create_note": note_recovery.recover}
@@ -262,8 +273,13 @@ def recover(scope: effects.EffectScope, effect_id: Any) -> dict[str, Any] | None
 
 
 def sweep(tenant_id: str) -> int:
-    """Run every plugin verifier over its tool's uncertain effects. Bounded; never raises."""
-    tools = sorted(name for name, declared in plugin_specs().items() if declared.verify)
+    """Run every plugin verifier, and the CRM reference read-back, over uncertain effects.
+
+    Bounded; never raises."""
+    from robothor.engine.runtime import crm_ref_recovery
+
+    plugin = {name for name, declared in plugin_specs().items() if declared.verify}
+    tools = sorted(plugin | crm_ref_recovery.TOOLS)
     if not tools:
         return 0
     settled = 0

@@ -13,6 +13,7 @@ Usage:
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from robothor.constants import DEFAULT_TENANT
@@ -184,6 +185,18 @@ def routine_to_dict(row: dict[str, Any]) -> dict[str, Any]:
         "createdAt": row["created_at"].isoformat() if row.get("created_at") else None,
         "updatedAt": row["updated_at"].isoformat() if row.get("updated_at") else None,
     }
+
+
+def json_safe(value: Any) -> Any:
+    """``value`` with every datetime as ISO 8601 and anything else unknown as text.
+
+    A tool's result is stored as JSON (the engine's effect ledger keeps it as
+    the write's receipt); a raw database row with a ``created_at`` would fail
+    that after the write, and the write would read as an unknown outcome.
+    """
+    return json.loads(
+        json.dumps(value, default=lambda v: v.isoformat() if hasattr(v, "isoformat") else str(v))
+    )
 
 
 def conversation_to_dict(row: dict[str, Any]) -> dict[str, Any]:

@@ -5490,6 +5490,40 @@ def create_conversation(
             return None
 
 
+def get_conversation_by_reference(
+    system: str, external_id: str, *, tenant_id: str = DEFAULT_TENANT
+) -> dict[str, Any] | None:
+    """The conversation ``open_conversation_by_reference`` made for this reference, or ``None``."""
+    ref = {"system": (system or "").strip(), "id": (external_id or "").strip()}
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT id FROM crm_conversations "
+            "WHERE tenant_id = %s AND additional_attributes->'externalRef' = %s::jsonb "
+            "ORDER BY id LIMIT 1",
+            (tenant_id, json.dumps(ref)),
+        )
+        row = cur.fetchone()
+    return get_conversation(int(row["id"]), tenant_id) if row else None
+
+
+def get_message_by_external_id(
+    conversation_id: int, external_id: str, *, tenant_id: str = DEFAULT_TENANT
+) -> dict[str, Any] | None:
+    """The message ``send_message`` recorded under this outside id, or ``None``."""
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT m.* FROM crm_conversations c "
+            "JOIN crm_messages m ON m.tenant_id = c.tenant_id "
+            "AND m.id = (c.additional_attributes->'messageRefs'->>%s)::int "
+            "WHERE c.id = %s AND c.tenant_id = %s",
+            ((external_id or "").strip(), conversation_id, tenant_id),
+        )
+        row = cur.fetchone()
+    return dict(row) if row else None
+
+
 class _ConversationRefusedError(Exception):
     """A refusal raised after the transaction was already ended cleanly."""
 

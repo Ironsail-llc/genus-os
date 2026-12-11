@@ -51,7 +51,18 @@ class EffectScope(Protocol):
 # Tools whose uncertain effects a host-owned verifier can read back and settle
 # (task_recovery, note_recovery). Defined here, not in effect_recovery, because
 # begin() needs it and effect_recovery imports this module.
-READBACK_TOOLS: frozenset[str] = frozenset({"create_task", "create_note"})
+# The four CRM writes keyed by an outside reference read back by that
+# reference (crm_ref_recovery).
+READBACK_TOOLS: frozenset[str] = frozenset(
+    {
+        "create_task",
+        "create_note",
+        "create_message",
+        "create_conversation",
+        "resolve_person_by_identifier",
+        "resolve_company_by_identifier",
+    }
+)
 
 # Tools the agent drives directly and whose result it can usually check itself:
 # list the directory, read the file back, look at the page again. They are NOT
