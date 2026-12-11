@@ -10,7 +10,7 @@ These streams carry system events:
 |--------|-----|--------|
 | Email | `robothor:events:email` | `email.new`, `email.classified`, `email.responded` |
 | Calendar | `robothor:events:calendar` | `calendar.new`, `calendar.modified`, `calendar.rescheduled`, `calendar.cancellation`, `calendar.conflict` |
-| CRM | `robothor:events:crm` | `crm.create`, `crm.update`, `crm.merge`, `crm.delete` |
+| CRM | `robothor:events:crm` | `crm.create`, `crm.update`, `crm.merge`, `crm.delete`, `task.created`, `task.resolved`, `task.due` — see [A task falls due](#a-task-falls-due-taskdue) |
 | Vision | `robothor:events:vision` | `vision.motion`, `vision.person`, `vision.unknown` |
 | Health | `robothor:events:health` | `health.check`, `health.alert`, `health.recovery` |
 | Agent | `robothor:events:agent` | `agent.started`, `agent.completed`, `agent.error` |
@@ -160,6 +160,33 @@ or `follow-up` (a due `pendingReviewAt`); calendar items are `meeting` or
 thread ids already escalated, which are left out of `items`. A rebuild with
 items is announced as **`triage.refreshed`** on the `email` stream, payload
 `{"total": <items>, "emails": <email items>}`.
+
+## A task falls due: `task.due`
+
+When an open CRM task's `follow_up_at` passes, the engine publishes one
+`task.due` on the `crm` stream, tagged with the task's tenant:
+
+```json
+{
+  "task_id": "<uuid>",
+  "tags": ["example"],
+  "assigned_to_agent": "example-agent",
+  "person_id": "<uuid or null>",
+  "company_id": "<uuid or null>",
+  "follow_up_at": "2026-01-05T09:00:00+00:00"
+}
+```
+
+The engine's watchdog checks every minute (one indexed query for its tenant),
+as do the scout and drain beats. Publishing clears `follow_up_at` and the task
+comes back into the queues, so the event fires once per follow-up time: across
+repeated checks, engine replicas and restarts (a task that fell due while the
+engine was down fires on the first check after start). Setting a new
+`follow_up_at` arms it again; clearing it, resolving the task or deleting it
+means no event. If Redis does not take the event, the task stays armed and the
+next check retries.
+
+A workflow starts on it with a hook on stream `crm`, event `task.due`.
 
 ## Publishing
 

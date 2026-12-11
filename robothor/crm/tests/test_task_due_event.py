@@ -249,4 +249,3 @@ def test_a_failed_publish_leaves_the_task_armed_for_the_next_tick(tasks, bus):
     _tick(tasks)
 
     assert len(_due(bus)) == 1
-
