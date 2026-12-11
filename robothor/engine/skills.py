@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import tempfile
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -216,6 +217,38 @@ def get_skill_content(name: str) -> str | None:
 _SKILL_INVOCATION_TOOLS: frozenset[str] = frozenset({"invoke_skill", "skill_view"})
 
 
+# ── The running agent's own skill list ─────────────────────────────────
+# Published per run with the agent's toolset (toolset_prep.publish_toolset), so
+# the skill tools answer for the agent that calls them. None: the agent has no
+# ``skills:`` list and sees every skill, exactly as before.
+_agent_skills_var: ContextVar[frozenset[str] | None] = ContextVar("_agent_skills_var", default=None)
+
+
+def set_agent_skills(names: Collection[str] | None) -> Token[frozenset[str] | None]:
+    """Record this run's skill list (None: no restriction); returns a reset token."""
+    return _agent_skills_var.set(None if names is None else frozenset(names))
+
+
+def clear_agent_skills(token: Token[frozenset[str] | None]) -> None:
+    """Restore the prior skill list. Pair every set with one clear."""
+    _agent_skills_var.reset(token)
+
+
+def agent_skills() -> frozenset[str] | None:
+    """The running agent's skill list, or None when it has none."""
+    return _agent_skills_var.get()
+
+
+def visible_skills(
+    skills: dict[str, SkillDefinition], allowed: Collection[str] | None = None
+) -> dict[str, SkillDefinition]:
+    """``skills`` narrowed to ``allowed``, or to the running agent's list when not given."""
+    names = agent_skills() if allowed is None else frozenset(allowed)
+    if names is None:
+        return skills
+    return {n: d for n, d in skills.items() if n in names}
+
+
 def _lean_skill_catalog_enabled() -> bool:
     """Return True when the Rip 3 lean skill catalog should be emitted.
 
@@ -236,8 +269,13 @@ def build_skill_catalog(
     skills: dict[str, SkillDefinition] | None = None,
     *,
     granted_tools: Collection[str] | None = None,
+    allowed_skills: Collection[str] | None = None,
 ) -> str:
     """Build a system prompt section listing available skills.
+
+    ``allowed_skills`` is the agent's manifest ``skills:`` list: when given,
+    only those skills (and of them only the ones the filters below keep) are
+    listed. None lists every skill; an empty list emits ``""``.
 
     When ``granted_tools`` is provided:
     * If neither ``invoke_skill`` nor ``skill_view`` is granted, emits ``""``.
@@ -262,6 +300,8 @@ def build_skill_catalog(
 
     if skills is None:
         skills = load_skills()
+    if allowed_skills is not None:
+        skills = visible_skills(skills, allowed_skills)
 
     # Anti-bloat (Phase 3): never surface archived agent-skills in the prompt.
     # compute_skill_state is time-derived, so this holds even if no curator pass

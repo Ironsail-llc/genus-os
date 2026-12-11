@@ -958,8 +958,23 @@ It never widens reach: a name the agent may not use (denied, opt-in and not
 opted in) is ignored. Keep the list short; each pinned schema is sent on every
 call.
 
-Two drop-in locations make the rest composable without a shared file:
+Three drop-in locations make the rest composable without a shared file:
 
+* **Skills:** ship each skill as a `files:` entry into the instance skills tree,
+  `{src: skills/<name>/SKILL.md, dest: brain/skills/<name>/SKILL.md}` (plus any
+  other file the skill reads, under the same directory). The instance tree `brain/skills/` is
+  what the engine reads (unless `ROBOTHOR_INSTANCE_SKILLS_DIR`
+  points it elsewhere, in which case a skill shipped this way is not read), so
+  the skill is live on the next run. An instance skill of the same name the
+  plugin did not write is refused, as for any other instance `brain/` file. Give the plugin's
+  agents a `skills:` list naming it ([Agent Builder](AGENT_BUILDER.md#skills-per-agent))
+  so each sees only its own. `genus plugin remove` deletes the `SKILL.md` it
+  wrote, unless it has been edited since, and the skill is gone from every
+  catalogue. Remove leaves the directory itself and any `state.json` usage
+  sidecar the engine wrote beside it: a directory without a `SKILL.md` is not a
+  skill, so nothing reads them, but they are not cleaned up. The `SKILL.md` in an
+  agent bundle (`agents/<id>/SKILL.md`) is the agent's description card, not a
+  skill the engine runs.
 * **Instruction fragments:** ship `brain/agents/<agent>/…` or
   `brain/agents/<agent>.d/<distribution>.md` as a `files:` entry (allowed for an
   agent the plugin patches) and `append` it to the agent's `bootstrap_files`;
