@@ -1225,8 +1225,10 @@ class WorkflowEngine:
             # no, and the run stopped doing what they declined — that is the
             # control working. Marking it FAILED would page them about their
             # own decision, which is how a useful prompt gets muted.
+            # Only an approval step can reject: another step's tool_output is
+            # data (a tool result, a parsed agent answer), never this signal.
             rejection = (result.tool_output or {}).get("approval_rejected")
-            if rejection:
+            if rejection and step.type == WorkflowStepType.APPROVAL:
                 run.status = RunStatus.CANCELLED
                 run.error_message = (
                     f"Step '{step.id}' rejected by {rejection.get('decided_by', 'operator')}"
