@@ -750,7 +750,8 @@ manifest key `mode` decides:
 Outward means a message to a person or a write in an external system: the
 connected mail, calendar and chat sends, tracker and code-host writes,
 `git_push`, `make_call`, `send_file`, MCP and federated calls, a child
-tenant's write tools, `run_workflow`, the browser and desktop input, any MCP
+tenant's write tools, `run_workflow`, `escalate_case` (it starts the
+escalation target), the browser and desktop input, any MCP
 adapter tool not declared read-only, every plugin tool its plugin declares
 `outward` ([Plugins](PLUGINS.md#a-tool-that-acts-outside-the-platform)), and
 an `exec`/`execute_code` command that sends: an HTTP write, `git push`, a
