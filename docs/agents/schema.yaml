@@ -677,6 +677,16 @@ optional:
       description: >
         Max agents per spawn_agents() call (0 = use engine default, which is
         ROBOTHOR_MAX_SPAWN_BATCH env var, default 10).
+    max_parallel_instances:
+      type: integer
+      default: 1
+      description: >
+        Workflow agent steps for this agent that may run at once (1 to 100).
+        Above 1, a step that finds every instance busy waits for one instead
+        of being skipped. Needs schedule.session_target: isolated; a
+        persistent-session agent that sets it fails validation and runs one
+        instance at a time. Cron, heartbeat and direct hook runs still take
+        the agent's single lock.
 
     error_feedback:
       type: boolean

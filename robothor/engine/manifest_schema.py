@@ -69,6 +69,7 @@ ISSUE_CODES = frozenset(
         "unknown_sandbox_mode",
         "lifecycle_hook_invalid",
         "invalid_ambient",
+        "parallel_instances_need_isolated",
         # The backstop for `validate`'s "never raises" promise. See
         # `_membership` and the guard in `validate`.
         "validator_error",
@@ -765,6 +766,32 @@ def _check_ambient(issues: list[ManifestIssue], data: dict[str, Any]) -> None:
             fail(f"ambient.watch[{index}]", reason)
 
 
+def _check_parallel_instances(
+    issues: list[ManifestIssue], schedule: Any, v2: dict[str, Any]
+) -> None:
+    """Parallel instances need an isolated session. An error, not a warning.
+
+    A persistent session is one conversation; two runs writing it at once
+    would interleave their turns. The engine runs such an agent one instance at
+    a time whatever the manifest says (``AgentConfig.parallel_instances``), so
+    without this the setting would silently do nothing.
+    """
+    instances = v2.get("max_parallel_instances", 1)
+    if not isinstance(instances, int) or isinstance(instances, bool) or instances <= 1:
+        return
+    target = schedule.get("session_target", "isolated") if isinstance(schedule, dict) else None
+    if target != "isolated":
+        issues.append(
+            ManifestIssue(
+                "v2.max_parallel_instances",
+                "parallel_instances_need_isolated",
+                f"max_parallel_instances={instances} needs schedule.session_target: isolated "
+                f"(got {target!r}); a persistent session runs one instance at a time",
+                "error",
+            )
+        )
+
+
 def _check_semantics(issues: list[ManifestIssue], data: dict[str, Any]) -> None:
     _check_misplaced_keys(issues, data)
     _check_ambient(issues, data)
@@ -873,6 +900,8 @@ def _check_semantics(issues: list[ManifestIssue], data: dict[str, Any]) -> None:
         _check_range(issues, "v2", v2, "safety_cap", 1, 10000)
         _check_range(issues, "v2", v2, "progress_report_interval", 1, 10000)
         _check_range(issues, "v2", v2, "human_approval_timeout", 10, 3600)
+        _check_range(issues, "v2", v2, "max_parallel_instances", 1, 100)
+        _check_parallel_instances(issues, schedule, v2)
 
         max_cost = v2.get("max_cost_usd", 0)
         if isinstance(max_cost, (int, float)) and max_cost < 0:

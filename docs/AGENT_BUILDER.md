@@ -213,19 +213,34 @@ same backlog, and no event is ever skipped as busy. Use it for a workflow that o
 hands each event on to something that serialises its own work, such as a
 channel pipeline with its own per-conversation lock; without it, an event that
 lands a moment after another waits for the run before it to finish. Every step must be safe
-to run twice at once, since two events can be in the same step together. A
-concurrent workflow has no `agent` steps, only tool steps and the steps that
-route between them (condition, transform, parallel): an agent step runs one at
-a time per agent and is skipped while that agent is busy, so an overlapping run
-would drop it and still be recorded as completed.
+to run twice at once, since two events can be in the same step together. An
+unbounded concurrent workflow has no `agent` steps, only tool steps and the
+steps that route between them (condition, transform, parallel): an agent step
+runs one at a time per agent, so a burst of overlapping runs would all wait on
+the one busy agent (see [Busy agents](#busy-agents) below).
+
+To run agent steps in parallel, bound the workflow: `max_concurrent_runs: N`
+(an integer from 1 to 100, on a `concurrent: true` trigger) runs at most N of
+its events at once, and the rest wait in the backlog in arrival order, none
+dropped. A bounded concurrent workflow may have `agent` steps. In it an agent
+step that finds its agent busy waits for it, as in any workflow
+([Busy agents](#busy-agents)). How many of those steps run at the
+same moment is the agent's own setting: by default one, so the runs take turns
+at that step; an agent that sets `v2.max_parallel_instances: M` runs up to M at
+once (see [Parallel instances](#parallel-instances) below). Each run is its own
+agent run, with its own run record, budgets, timeout and cost.
 The setting covers every run of the workflow, whichever trigger starts it, and
 the tool-call rate limit (below) still defers a run as usual. Its runs take a
 slot in the `hooks` execution lane, not the background lane, so a burst of
 events neither waits behind long background runs nor takes their slots:
 `ROBOTHOR_LANE_HOOKS_LIMIT` (default 8) caps how many run at once. A
 workflow without `concurrent` is background work and takes a background slot. A concurrent
-workflow with an `agent` step (at the top level or inside `parallel`), or with
-`requeue_if_busy` on any trigger, is an error: the workflow does not load.
+workflow with an `agent` step (at the top level or inside `parallel`) and no
+`max_concurrent_runs`, or with `requeue_if_busy` on any trigger, is an error:
+the workflow does not load. So is `max_concurrent_runs` without `concurrent`
+or a `concurrency_key`.
+The limit applies to the runs the backlog starts; a manual or cron run of the
+same workflow is not counted against it.
 
 ```yaml
 id: example-dispatch
@@ -245,6 +260,100 @@ steps:
 
 An engine older than this setting ignores it and runs the workflow one run at
 a time, as before.
+
+A fleet of narrow agents handling concurrent inbound events, four at a time:
+
+```yaml
+id: example-intake
+triggers:
+  - type: hook
+    stream: platform
+    event_type: platform.message.created
+    concurrent: true
+    max_concurrent_runs: 4
+
+steps:
+  - id: handle
+    type: agent
+    agent_id: example-handler     # sets v2.max_parallel_instances: 4
+    message: "Handle message {{ event.payload.data.message.id }}"
+```
+
+##### One run per key: `concurrency_key`
+
+A workflow may set a top-level `concurrency_key`, a template rendered against
+the run's context like any step field, usually a field of the event:
+
+```yaml
+id: example-case-intake
+concurrency_key: "{{ event.payload.case_id }}"
+triggers:
+  - type: hook
+    stream: platform
+    event_type: platform.case.updated
+    max_concurrent_runs: 4        # optional: at most 4 keys at once
+
+steps:
+  - id: handle
+    type: agent
+    agent_id: example-handler
+    message: "Handle case {{ event.payload.case_id }}"
+```
+
+At most one run per rendered key is in flight; runs for different keys run at
+the same time. An event whose key is busy waits in the workflow's backlog
+behind the earlier events of that key and runs after them, in arrival order;
+it is never dropped, and events for other keys that arrive after it are not
+held up by it. Every event goes through the backlog, so `requeue_if_busy` is
+implied. `max_concurrent_runs` (1 to 100) on the trigger bounds how many keys
+run at once (default 100); the runs take slots in the `hooks` lane, so
+`ROBOTHOR_LANE_HOOKS_LIMIT` bounds them too. A cron or manual run of the
+workflow renders the key against its own context and takes the same per-key
+lock: while a run for that key is in flight it is skipped as "workflow already
+running", as an unkeyed workflow's would be.
+
+A key that does not render (the field is missing or empty, or the expression
+fails) fails the run with an error naming `concurrency_key`; the run is
+recorded and the event is not retried. It never falls back to a shared key.
+
+A keyed workflow may have `agent` steps. Each run's agent step runs under a
+lock of its own run, the way a sub-agent spawn does, so the same agent runs
+once per key at the same time; the agent's own single-instance lock stays with
+its cron, heartbeat, hook and chat runs, which are not held up by a keyed
+workflow's steps nor hold them up. The agent should therefore be isolated
+(`schedule.session_target: isolated`, the default): a persistent session would
+be written by several runs at once. `concurrency_key` cannot be combined with
+`concurrent: true` on a trigger: the workflow does not load.
+
+##### Busy agents
+
+In any workflow, an agent step whose agent is already running (a cron run, a
+chat, another workflow's step) waits for it: it looks again after half a
+second, then at doubling intervals up to every 5 seconds, until the workflow's
+`timeout_seconds` is a second from spent. While it waits the run gives its
+execution-lane slot back and queues for one again once the agent is free, so
+the run it waits for (a cron run takes its agent's lock before its slot) is
+never stuck behind it. If the agent is still busy then, the
+step fails with "Agent <id> busy", and the step's `retry_count` and
+`on_failure` apply as for any other failure (`on_failure: skip` records it
+skipped with that reason). A step is never skipped silently because its agent
+was busy, and a run whose agent step did not run never reads completed.
+
+##### Parallel instances
+
+An agent runs one instance at a time by default: a workflow agent step that
+reaches it while it is busy waits for it ([Busy agents](#busy-agents)). An
+agent whose runs are isolated
+(`schedule.session_target: isolated`, the default) may set
+`v2.max_parallel_instances: N` (1 to 100): up to N workflow agent steps for it
+then run at once, and a further one waits for a free instance. Each instance is a separate run with its own session, run record,
+budgets, timeout and cost. A persistent session is one conversation, so a
+`persistent` agent that sets it above 1 fails manifest validation, and the
+engine runs it one instance at a time regardless. The setting covers workflow
+agent steps only: cron, heartbeat and direct hook runs of the agent still take
+its single lock, and one of them finds the agent busy while its first instance
+runs. Every running instance takes a slot in its lane like any other run, so
+`ROBOTHOR_LANE_HOOKS_LIMIT` also bounds them.
 
 The payload comes from outside: a tool that receives it validates what it
 is given.

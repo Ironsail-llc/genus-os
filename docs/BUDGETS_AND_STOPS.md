@@ -89,6 +89,7 @@ or workflow run partway through.
 | Capacity governor | `capacity_governor.py` | Mode policy and thermal readings | No; lowers the pool's slot count | Log "Capacity: mode=..." | Control | no |
 | Cron dedup, agent error breaker, spend velocity, safety timeout | `scheduler.py`, `hooks.py`, `workflow_backlog.py`, `fleet_breakers.py` | `ROBOTHOR_AGENT_BREAKER_CONSECUTIVE_ERRORS` (5; 0 = off), `ROBOTHOR_AGENT_BREAKER_IDENTICAL_ERRORS` (3; 0 = off), `ROBOTHOR_AGENT_BREAKER_ERROR_RATE` (0.60; 0.0 = off), `ROBOTHOR_AGENT_BREAKER_MIN_SAMPLES` (5), `ROBOTHOR_AGENT_BREAKER_WINDOW_SECONDS` (3600), `ROBOTHOR_AGENT_BREAKER_COOLDOWN_SECONDS` (900); timeout + 120 s | Refuses scheduled, hook, and queued workflow runs while open (single half-open probe after cooldown) | Structured `event=circuit_breaker_tripped` log, Prometheus metrics, and a paused CRM task for scheduled runs | Control (safety) | yes, `agent_error_breaker` / `spend_velocity_cap` |
 | Workflow already running or rate-limited | `workflow.py` | `rate_limit_per_minute` (0, meaning 60) | Refuses at start | SKIPPED "Skipped: workflow already running" or "Deferred: tool-call rate limit reached" | Control / budget (calls) | no |
+| Workflow agent step whose agent stays busy | `workflow.py` `_acquire_agent_instance` | The workflow's `timeout_seconds` (900) | Yes; the step waits, then fails | Step FAILED "Agent <id> busy: ...", then the step's `retry_count` and `on_failure` | Control | no |
 
 ### The run loop
 
