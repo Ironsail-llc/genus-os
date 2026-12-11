@@ -252,6 +252,9 @@ class TestOtherOutputIsUnchanged:
             '```python\n{"a": 1}\n```',  # a block that is not JSON-tagged
             '```json\n{"a": 1}\n``` and some prose',
             "",
+            '{"score": NaN}',  # non-finite constants are not JSON
+            '{"score": Infinity}',
+            '{"score": -Infinity}',
         ],
     )
     @pytest.mark.asyncio
@@ -345,3 +348,50 @@ class TestParsedAnswerIsNotAControlSignal:
 
         assert run.status == RunStatus.COMPLETED
         assert run.context["steps"]["after"]["status"] == "completed"
+
+
+# ── the run row stays writable ─────────────────────────────────────────
+
+
+def _stored_run_context(statements: list[tuple[str, tuple]]) -> str:
+    """The ``context`` the run's final UPDATE wrote."""
+    for sql, params in statements:
+        if sql.startswith("UPDATE workflow_runs") and "context = %s" in sql:
+            set_clause = sql.split(" SET ", 1)[1].split(" WHERE ", 1)[0]
+            names = [part.split("=")[0].strip() for part in set_clause.split(",")]
+            return str(params[names.index("context")])
+    raise AssertionError("the run's final row was not written")
+
+
+class TestRunRowStaysWritable:
+    """Postgres JSONB rejects a bare NaN token and a NUL character, and a
+    rejected value loses the whole ``workflow_runs`` UPDATE (status and
+    resume point included)."""
+
+    @pytest.mark.parametrize("text", ['{"score": NaN}', '{"score": -Infinity}'])
+    @pytest.mark.asyncio
+    async def test_non_finite_answer_leaves_the_run_context_valid_json(
+        self, engine_config, no_side_effects, text
+    ):
+        engine = _engine(engine_config, _agent_only(), text)
+        with _capture_sql() as statements:
+            run = await _run(engine)
+
+        assert run.status == RunStatus.COMPLETED
+        context = _stored_run_context(statements)
+        json.loads(context, parse_constant=lambda name: pytest.fail(f"{name} in context"))
+
+    @pytest.mark.asyncio
+    async def test_nul_in_an_answer_is_dropped_before_it_reaches_the_run(
+        self, engine_config, no_side_effects
+    ):
+        engine = _engine(engine_config, _agent_only(), '{"note": "a\\u0000b"}')
+        with _capture_sql() as statements:
+            run = await _run(engine)
+
+        assert run.context["steps"]["decide"]["tool_output"] == {"note": "ab"}
+        # output_text keeps the literal text "\u0000" (a backslash, not a NUL);
+        # what must not reach JSONB is a decoded NUL character.
+        stored = json.loads(_stored_run_context(statements))
+        assert stored["steps"]["decide"]["tool_output"] == {"note": "ab"}
+        assert "\x00" not in json.dumps(stored, ensure_ascii=False)
