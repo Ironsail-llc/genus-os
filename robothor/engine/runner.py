@@ -674,6 +674,7 @@ class AgentRunner(
         await attach_session(session)
         seat_session(session, agent_config, live_inbox, typed_message, actor, resume_from_run_id)
         session.run.delivery_status = agent_mode.SHADOW_DELIVERY_STATUS if hold else None
+        session.run.agent_mode = mode
 
         # Benchmark sandbox marker — stamps the AgentRun (read by the tool
         # wrappers) and the task-local run context (read by the memory write

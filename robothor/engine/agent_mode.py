@@ -209,6 +209,7 @@ def not_run(
     run.error_message = f"Not run: agent '{agent_id}' is switched off (mode: off)"
     run.completed_at = datetime.now(UTC)
     run.delivery_status = OFF_DELIVERY_STATUS
+    run.agent_mode = OFF
     logger.info("Agent %s not run: mode is off", sanitize_log(agent_id))
     return run
 

@@ -636,6 +636,10 @@ class AgentRun:
     # and why; stamped by the runner once the run's identity is resolved.
     capability_tier: str = ""
     capability_tier_reason: str = ""
+    # The run's effective agent mode, "live" / "shadow" / "off" (agent_mode.py),
+    # once resolved; "" for a run refused before that. Persisted in
+    # runtime_context["mode"] and handed to later workflow steps as steps.<id>.mode.
+    agent_mode: str = ""
     agent_id: str = ""
 
     trigger_type: TriggerType = TriggerType.MANUAL
@@ -1019,6 +1023,8 @@ class WorkflowStepResult:
     tool_output: dict[str, Any] | None = None
     condition_branch: str | None = None
     error_message: str | None = None
+    # An agent step's effective mode (AgentRun.agent_mode); None for other types.
+    mode: str | None = None
     duration_ms: int = 0
     started_at: datetime | None = None
     completed_at: datetime | None = None

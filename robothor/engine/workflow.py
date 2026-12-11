@@ -1201,6 +1201,7 @@ class WorkflowEngine:
                 "tool_output": result.tool_output,
                 "condition_branch": result.condition_branch,
                 "agent_run_id": result.agent_run_id,
+                "mode": result.mode,
             }
 
             # Persist step result
@@ -1333,6 +1334,7 @@ class WorkflowEngine:
                 "tool_output": branch_result.tool_output,
                 "condition_branch": branch_result.condition_branch,
                 "agent_run_id": branch_result.agent_run_id,
+                "mode": branch_result.mode,
             }
             self._persist_step(run, branch_result)
             if branch_result.status == WorkflowStepStatus.FAILED:
@@ -1514,6 +1516,7 @@ class WorkflowEngine:
 
             result.agent_run_id = agent_run.id
             result.output_text = agent_run.output_text
+            result.mode = getattr(agent_run, "agent_mode", "") or None
 
             if agent_run.status.value == "completed":
                 result.status = WorkflowStepStatus.COMPLETED
