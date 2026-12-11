@@ -265,9 +265,9 @@ class ResumeStore:
     def supersede_agent_runs(self, run: WorkflowRun, step_ids: list[str], reason: str) -> int:
         """Cancel the agent runs of ``step_ids`` the interruption left behind.
 
-        Those steps run again as new agent runs; the interrupted ones are
-        cancelled with ``reason`` and never resumed on their own (the agent
-        resume skips a workflow's agent runs).
+        Those steps run again as new agent runs; the interrupted ones, and the
+        agent runs they spawned, are cancelled with ``reason`` and never resumed
+        on their own (the agent resume skips a workflow's agent runs).
         """
         if not step_ids:
             return 0
@@ -292,10 +292,26 @@ class ResumeStore:
                 ),
             )
             superseded = [str(r[0]) for r in cur.fetchall()]
+            # The agents they spawned, and theirs, died with them: cancelled
+            # with the same reason (the step runs again and spawns anew).
+            descendants: list[str] = []
+            if superseded:
+                cur.execute(
+                    "WITH RECURSIVE family AS ("
+                    "SELECT id FROM agent_runs WHERE tenant_id = %s AND parent_run_id = ANY(%s::uuid[]) "
+                    "UNION SELECT child.id FROM agent_runs child "
+                    "JOIN family f ON child.parent_run_id = f.id WHERE child.tenant_id = %s) "
+                    "UPDATE agent_runs SET status = 'cancelled', error_message = %s, "
+                    "completed_at = COALESCE(completed_at, NOW()) "
+                    "WHERE id IN (SELECT id FROM family) AND status IN ('pending', 'running') "
+                    "RETURNING id::text",
+                    (run.tenant_id, superseded, run.tenant_id, reason),
+                )
+                descendants = [str(r[0]) for r in cur.fetchall()]
             conn.commit()
         # What those runs left open inside the engine (a spawn) sent nothing
         # outward; their real outward writes stay uncertain, fenced by target.
         from robothor.engine.runtime import effects
 
-        effects.settle_engine_internal(run.tenant_id, superseded, note=reason)
+        effects.settle_engine_internal(run.tenant_id, superseded + descendants, note=reason)
         return len(superseded)
