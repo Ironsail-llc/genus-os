@@ -830,6 +830,8 @@ workflows:         # copied to <workspace>/docs/workflows/<basename>
 patches:           # edit an EXISTING agent the plugin does not own
   - agent: main
     file: patches/main.patch.yaml
+skills:            # skill directories, each with a SKILL.md
+  - skills/desk-triage
 files:             # other workspace files, inside an allowlist
   - src: extra/webhooks.yaml
     dest: docs/webhooks.yaml
@@ -838,13 +840,14 @@ files:             # other workspace files, inside an allowlist
 
 ```toml
 [tool.setuptools.package-data]
-example_agent = ["genus-plugin.yaml", "agents/**/*", "workflows/*", "patches/*", "extra/*"]
+example_agent = ["genus-plugin.yaml", "agents/**/*", "workflows/*", "patches/*", "skills/**/*", "extra/*"]
 ```
 
 | key | what it is | what happens to it |
 |---|---|---|
 | `agents` | a directory laid out like `templates/agents/core/main`: `manifest.template.yaml`, `instructions.template.md`, optional `setup.yaml` and `SKILL.md` | rendered by the agent-template installer — the same code as `genus agent install` — into `docs/agents/<id>.yaml` and the instruction file under the instance's `brain/`, and recorded in `.robothor/installed.yaml` with `source: plugin:<distribution>`. With no `setup.yaml`, the agent id is the directory name and the version is the plugin's. `.robothor/overrides/<id>.yaml` applies exactly as it does to any template |
 | `workflows` | a file | copied to `docs/workflows/<basename>` |
+| `skills` | a directory named after the skill (kebab-case) holding a `SKILL.md`, and any file the skill reads beside it | each regular file directly in it is copied into the instance skills tree, `brain/skills/<name>/<file>`, exactly as a `files:` entry in `overwrite` mode would be: same instance `brain/` ownership rules, same ledger, same remove. A directory without `SKILL.md`, or with a name that is not a valid skill name, is refused before pip runs |
 | `patches` | `agent:` an agent id the plugin does **not** ship, `file:` a YAML file with top-level `install:` and `remove:` sections | each section has `set:` — a deep merge for mappings; any other value, lists included, replaces — `delete:`, a list of keys, dotted for nested ones, and `append:` / `detach:`, which add or take out single list items (see [Composable patches](#composable-patches-append-and-detach)). The order is `set`, `append`, `delete`, `detach`. A patch may not touch `id`. A patch whose target agent does not exist is skipped with a warning. **A list replaces**: `set: {tools_allowed: [x]}` on an agent with no `tools_allowed` (which means every non-opt-in tool) narrows it to `x`. `append:` does not help there either: it refuses to create or fill an absent or empty `tools_allowed` (or `heartbeat_tools_allowed` / `worker_tools_allowed`), and only adds `x` to an allowlist the agent already has. To give an unrestricted agent a plugin tool that is opt-in, append it to `tools_opt_in` |
 | `files` | `src`, `dest`, `mode` (`overwrite`, the default, or `if_missing`) | `dest` must be under `brain/`, `docs/workflows/` or `docs/hooks/`, be exactly `docs/webhooks.yaml`, or be one `<name>.yaml` directly in `docs/webhooks.d/`. `if_missing` never replaces a file that exists. `brain/` has ownership rules, below (all of these are instance paths) |
 
@@ -960,9 +963,9 @@ call.
 
 Three drop-in locations make the rest composable without a shared file:
 
-* **Skills:** ship each skill as a `files:` entry into the instance skills tree,
-  `{src: skills/<name>/SKILL.md, dest: brain/skills/<name>/SKILL.md}` (plus any
-  other file the skill reads, under the same directory). The instance tree `brain/skills/` is
+* **Skills:** declare each skill directory under `skills:` (above). It lands in the instance skills tree,
+  the same as a `files:` entry `{src: skills/<name>/SKILL.md, dest: brain/skills/<name>/SKILL.md}`
+  would (plus any other file in the directory). The instance tree `brain/skills/` is
   what the engine reads (unless `ROBOTHOR_INSTANCE_SKILLS_DIR`
   points it elsewhere, in which case a skill shipped this way is not read), so
   the skill is live on the next run. An instance skill of the same name the
