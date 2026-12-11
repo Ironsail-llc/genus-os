@@ -167,91 +167,19 @@ def _candidates(token: str) -> list[str]:
     return out
 
 
-#: Names that turn a shell's leading-dot rule off, or carry options into a
-#: child shell: the options themselves, and the variables bash and sh read
-#: their options or a startup file from.
-_DOTFILE_GLOBBING = re.compile(
-    r"dotglob|GLOBIGNORE|glob_?dots|BASHOPTS|SHELLOPTS|BASH_ENV", re.IGNORECASE
-)
-#: Words that set shell options or run text this gate has not read.
-_OPTION_SETTERS = frozenset({"shopt", "setopt", "eval", "source"})
-#: `bash -O <option>` and `set -o <option>`: an option flag counts only in a
-#: segment that runs a shell or `set`, so `curl -o out.json` is not one.
-_OPTION_FLAGS = frozenset({"-O", "+O", "-o", "+o"})
-_OPTION_TAKERS = frozenset({"set", "sh", "bash", "dash", "zsh", "ksh"})
-
-
-def _may_glob_dotfiles(command: str, segments: list[list[str]]) -> bool:
-    """True unless the command is plain enough to know the leading-dot rule holds.
-
-    This fails closed. A wildcard is narrowed to non-dot names only for a
-    command whose every word is written out; anything else is judged as before,
-    with each wildcard taken at its widest:
-
-    - any ``$`` or backtick. A name can be assembled at run time
-      (``declare GLOB${x}IGNORE=1``, ``$'\x49'``, ``$(...)``), so no expansion
-      at all is trusted;
-    - an option or option-carrying variable named anywhere, in the raw text, in
-      the de-quoted words (``shopt -s dot''glob`` only spells it there) or in a
-      brace expansion (``declare GLOB{IGNORE,X}=1``);
-    - a word that sets options or runs unread text (``shopt``, ``setopt``,
-      ``eval``, ``source``, a leading ``.``), an ``ENV=`` assignment, or an
-      option flag on a shell or on ``set``.
-    """
-    from robothor.engine.secret_paths import _expand_braces
-
-    if "$" in command or "`" in command or _DOTFILE_GLOBBING.search(command):
-        return True
-    for segment in segments:
-        names = [tok.rsplit("/", 1)[-1] for tok in segment]
-        if names[:1] == ["."]:
-            return True
-        takes_options = any(name in _OPTION_TAKERS for name in names)
-        for token, name in zip(segment, names, strict=True):
-            if name in _OPTION_SETTERS or token.startswith("ENV="):
-                return True
-            if takes_options and token in _OPTION_FLAGS:
-                return True
-            if any(_DOTFILE_GLOBBING.search(word) for word in _expand_braces(token)):
-                return True
-    return False
-
-
-def _component_matches(name: str, pattern: str, dotfiles: bool) -> bool:
-    """One path component against one glob component, the way a shell matches.
-
-    A wildcard does not match a leading dot: ``*`` in a directory names
-    ``notes`` and never ``.robothor``, so ``count(*)`` in a query or ``rm *.tmp``
-    in the workspace names no managed path. ``fnmatch`` has no such rule, which
-    refused every command that held an asterisk anywhere above a managed
-    dot-directory. The dot has to be written (``.*``, ``.plug*``) unless the
-    command may turn that rule off (:func:`_may_glob_dotfiles`), in which case
-    every wildcard is taken at its widest.
-    """
-    if not dotfiles and name.startswith(".") and not pattern.startswith("."):
-        return False
-    return fnmatch.fnmatchcase(name, pattern)
-
-
-def _glob_names(pattern: str, targets: list[Path], *, dotfiles: bool = False) -> bool:
+def _glob_names(pattern: str, targets: list[Path]) -> bool:
     """True when a glob could match a managed path or something under one."""
     parts = PurePosixPath(pattern).parts
     for target in targets:
         tparts = target.parts
         n = min(len(parts), len(tparts))
-        if n and all(_component_matches(tparts[i], parts[i], dotfiles) for i in range(n)):
+        if n and all(fnmatch.fnmatchcase(tparts[i], parts[i]) for i in range(n)):
             return True
     return False
 
 
 def _names_managed(
-    token: str,
-    bases: list[str],
-    dirs: list[Path],
-    files: list[Path],
-    cwd: str,
-    *,
-    dotfiles: bool = False,
+    token: str, bases: list[str], dirs: list[Path], files: list[Path], cwd: str
 ) -> bool:
     from robothor.engine.secret_paths import _expand_braces
 
@@ -265,7 +193,7 @@ def _names_managed(
             for spelled in spellings:
                 normal = os.path.normpath(spelled)
                 if any(ch in normal for ch in _GLOB_CHARS):
-                    if _glob_names(normal, [*dirs, *files], dotfiles=dotfiles):
+                    if _glob_names(normal, [*dirs, *files]):
                         return True
                     continue
                 if _is_managed(_resolve(normal), dirs, files):
@@ -289,9 +217,7 @@ def _only_reads(word: str | None, args: list[str]) -> bool:
 _MAX_NESTING = 4
 
 
-def exec_writes_managed(
-    command: str, *, cwd: str | None = None, _depth: int = 0, _dotfiles: bool = False
-) -> str | None:
+def exec_writes_managed(command: str, *, cwd: str | None = None, _depth: int = 0) -> str | None:
     """The refusal for a shell command that may write a managed path, else None.
 
     A command is refused when any word in it names the plugin directory (or
@@ -310,9 +236,6 @@ def exec_writes_managed(
 
     shell_cwd = cwd or str(Path.cwd())
     segments = _segments(command)
-    # Carried into a wrapped script too: `bash -O dotglob -c 'rm -rf *'` sets it
-    # outside the word that globs.
-    dotfiles = _dotfiles or _may_glob_dotfiles(command, segments)
     bases = [shell_cwd]
     for target in _changed_directories(segments):
         expanded = Path(_expanduser(_expand_variables(target, shell_cwd)))
@@ -325,12 +248,10 @@ def exec_writes_managed(
     for tok in (t for seg in segments for t in seg if any(ch.isspace() for ch in t)):
         if _depth >= _MAX_NESTING:
             return REFUSAL
-        if exec_writes_managed(tok, cwd=shell_cwd, _depth=_depth + 1, _dotfiles=dotfiles):
+        if exec_writes_managed(tok, cwd=shell_cwd, _depth=_depth + 1):
             return REFUSAL
     named = any(
-        _names_managed(tok, bases, dirs, files, shell_cwd, dotfiles=dotfiles)
-        for seg in segments
-        for tok in seg
+        _names_managed(tok, bases, dirs, files, shell_cwd) for seg in segments for tok in seg
     )
     if not named:
         return None
