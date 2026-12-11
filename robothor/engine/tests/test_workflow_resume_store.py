@@ -65,6 +65,14 @@ def test_claim_charges_the_run_and_closes_its_in_flight_steps(dsn):
                 "'workflow:example-flow:think',%s,'running')",
                 (agent_run, tenant, run_id),
             )
+            # The interrupted agent run was inside spawn_agents: an earlier
+            # engine left that call's effect uncertain.
+            cur.execute(
+                "INSERT INTO agent_runtime_effects(id,tenant_id,principal_id,request_id,run_id,"
+                "agent_id,tool_name,fingerprint,target,state) VALUES (%s,%s,%s,%s,%s,"
+                "'example-agent','spawn_agents','fp','{}','uncertain')",
+                (str(uuid4()), tenant, "service:workflow:example-flow", run_id, agent_run),
+            )
         store, me = ResumeStore(tenant), "me-" + uuid4().hex
         assert [r for r, _ in store.interrupted()] == [run_id]
 
@@ -89,11 +97,17 @@ def test_claim_charges_the_run_and_closes_its_in_flight_steps(dsn):
                 (run_id,),
             )
             assert cur.fetchone() == ("failed",)
+            cur.execute(
+                "SELECT state FROM agent_runtime_effects WHERE run_id=%s AND tool_name='spawn_agents'",
+                (agent_run,),
+            )
+            assert cur.fetchone() == ("not_applied",)
             cur.execute("SELECT context->'_resume' FROM workflow_runs WHERE id=%s", (run_id,))
             assert cur.fetchone()[0] == {"owner": me, "count": 1}
         store.release()
     finally:
         with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
             cur.execute("DELETE FROM agent_runs WHERE id=%s", (agent_run,))
             cur.execute("DELETE FROM workflow_runs WHERE tenant_id=%s", (tenant,))
             cur.execute("DELETE FROM crm_tenants WHERE id=%s", (tenant,))
