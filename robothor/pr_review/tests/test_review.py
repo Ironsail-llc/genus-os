@@ -160,6 +160,45 @@ async def test_minor_findings_alone_approve_with_nothing_posted(env):
     assert result["verdict"] == "APPROVE"
 
 
+async def test_medium_findings_are_posted_and_never_block(env, caplog):
+    issues = [
+        _issue("major", title="m"),
+        _issue("medium", title="edge", line=4),
+        _issue("minor", line=5),
+        _issue("nit", line=6),
+    ]
+    job = FakeJob(result={"structured_output": _output("REQUEST_CHANGES", issues)})
+    result = await _finalize(env, job)
+    posted = env["poster"].reviews[0]
+    assert [i["severity"] for i in posted["issues"]] == ["major", "medium"]
+    assert posted["verdict"] == "REQUEST_CHANGES"
+    assert result["verdict"] == "REQUEST_CHANGES"
+    row = await env["store"].get(TENANT, REPO, 7)
+    # A medium opens no inline thread, so it carries no comment id to track.
+    assert [i["comment_id"] for i in row.last_review["issues"]] == [9000, None]
+
+
+async def test_medium_findings_alone_approve_and_are_posted(env):
+    job = FakeJob(
+        result={"structured_output": _output("COMMENT", [_issue("medium", title="edge")])}
+    )
+    result = await _finalize(env, job)
+    posted = env["poster"].reviews[0]
+    assert posted["verdict"] == "APPROVE"
+    assert [i["title"] for i in posted["issues"]] == ["edge"]
+    assert result["verdict"] == "APPROVE"
+
+
+async def test_at_most_three_medium_findings_are_posted(env, caplog):
+    issues = [_issue("medium", title=f"m{n}", line=n + 1) for n in range(5)]
+    job = FakeJob(result={"structured_output": _output("COMMENT", issues)})
+    with caplog.at_level("INFO", logger="robothor.pr_review.review"):
+        await _finalize(env, job)
+    posted = env["poster"].reviews[0]
+    assert [i["title"] for i in posted["issues"]] == ["m0", "m1", "m2"]
+    assert "dropped 2 non-blocking findings" in caplog.text
+
+
 async def test_the_review_footer_names_the_model_effort_and_guidelines(env):
     job = FakeJob(result={"structured_output": _output("APPROVE", []), "model": "claude-opus-5-5"})
     job.effort = "high"  # type: ignore[attr-defined]

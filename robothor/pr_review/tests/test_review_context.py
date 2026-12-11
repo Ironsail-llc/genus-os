@@ -227,7 +227,8 @@ def test_deep_prompt_asks_for_a_full_read_not_lens_passes():
 def test_prompt_asks_only_for_blocking_findings_this_pr_introduces():
     task = build_review_prompt("g", _ctx())
     assert "including minor ones and nits" not in task
-    assert "only blocker and major findings" in task
+    assert "posts only blocker, major and medium findings" in task
+    assert "medium finding never blocks" in task
     assert "already on the base branch" in task
 
 
@@ -246,6 +247,14 @@ def test_a_rereview_has_a_finish_line():
     assert "follow-up ticket" in task  # a deferral is accepted
     assert "never widen" in task.lower()  # partial resolution stays on the original defect
     assert "get this pull request to APPROVE" in task
+
+
+def test_a_rereview_raises_new_mediums_only_in_the_changes_since():
+    task = build_review_prompt(
+        "g", _ctx(mode="incremental", since_sha="0" * 40, round_number=2)
+    )
+    assert "only blocker, major or medium ones" in task
+    assert "did not flag is settled" in task
 
 
 def test_a_rereview_after_an_approval_reports_only_blockers():
