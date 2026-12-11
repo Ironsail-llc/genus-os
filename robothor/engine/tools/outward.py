@@ -12,9 +12,13 @@ external system? Four sources, one answer:
 * An MCP adapter's tool that its bundle did not declare read-only: it runs in
   another system by definition, and an unclassified write is the case shadow
   exists for.
-* ``exec`` / ``execute_code``, per call: outward when the act/observe
-  classifier calls the command a remote write (an HTTP POST/PUT/PATCH/DELETE,
-  a body sent to a host). A local command, or a fetch, runs.
+* ``exec`` / ``execute_code``, per call: outward when the command pushes,
+  writes through the code host's CLI, opens a remote shell or copy, sends mail
+  or makes a Python request with a body (``_OUTWARD_SHELL``), or when the
+  act/observe classifier calls it a remote write (an HTTP POST/PUT/PATCH/
+  DELETE, a body sent to a host). A local command, or a fetch, runs. This is a
+  recognizer, not a sandbox: a script that reaches the network in a way no
+  pattern names still runs, so give a shadow agent a shell knowingly.
 
 Anything else is not outward: reads, and the platform's own records (CRM,
 memory, knowledge, notes and notifications between agents).
@@ -23,6 +27,7 @@ memory, knowledge, notes and notifications between agents).
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from robothor.engine.tools.constants import OUTWARD_TOOLS
@@ -35,6 +40,29 @@ __all__ = ["is_outward", "plugin_outward_tools"]
 _plugin_cache: tuple[int, frozenset[str]] | None = None
 
 _SHELL_TOOLS = frozenset({"exec", "execute_code"})
+
+#: Shell and Python sends that carry no HTTP verb, so the act/observe
+#: classifier (an advisory, biased toward "neither") does not see them: a push,
+#: a write through the code host's CLI, a remote shell or copy, mail, and a
+#: Python request with a body. Matched on the call's text before the classifier.
+_OUTWARD_SHELL = re.compile(
+    r"\bgit\b[^\n;|&]*\spush\b"
+    r"|\bgh\s+(?:pr|issue|release|repo|gist|label|workflow|run|secret|variable)\s+"
+    r"(?:create|comment|edit|merge|close|reopen|review|delete|ready|lock|unlock|transfer"
+    r"|upload|fork|rename|archive|set|run|cancel|rerun|enable|disable)\b"
+    r"|\bgh\s+api\b[^\n;|&]*\s(?:-X|--method|-f|-F|--field|--raw-field|--input)\b"
+    r"|(?:^|[\n;&|(`]|\$\()\s*(?:sudo\s+)?"
+    r"(?:ssh|scp|sftp|rsync|sendmail|mailx?|mutt|msmtp|nc|ncat|telnet)(?=\s|$)"
+    r"|\b\w+\s+(?:gmail|mail|chat|calendar)\s+(?:send|reply|create|post|update|delete|respond)\b"
+    r"|\bsmtplib\b|\bftplib\b|\bparamiko\b"
+    r"|\bRequest\s*\([^)]*\bdata\s*="
+    r"|\burlopen\s*\([^)]*,\s*(?:data\s*=\s*)?[\w\"'b]",
+    re.IGNORECASE,
+)
+
+
+def _shell_text(args: dict[str, Any]) -> str:
+    return " ".join(str(v) for v in args.values() if isinstance(v, str | int | float))
 
 
 def plugin_outward_tools() -> frozenset[str]:
@@ -77,6 +105,8 @@ def is_outward(name: str, args: dict[str, Any] | None) -> bool:
     if name in _SHELL_TOOLS:
         from robothor.engine.act_observe import CHANGE, classify
 
+        if _OUTWARD_SHELL.search(_shell_text(args or {})):
+            return True
         return classify(name, args or {}, frozenset()) == CHANGE
     if _adapter_route(name) is not None:
         from robothor.engine.tools.read_only import adapter_read_only_tools

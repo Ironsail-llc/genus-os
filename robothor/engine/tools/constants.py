@@ -775,6 +775,9 @@ OUTWARD_TOOLS: frozenset[str] = frozenset(
         "git_push",
         "create_pull_request",
         "claude_code_publish",
+        # The review suite's steps that post a review and announce it in chat.
+        "pr_review_finalize",
+        "pr_review_work",
         # A person, reached directly.
         "make_call",
         "send_file",

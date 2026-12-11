@@ -508,6 +508,13 @@ async def deliver(config: AgentConfig, run: AgentRun) -> bool:
 
     await attribute_run_outcome(config, run)
 
+    # An agent switched off (mode: off) did not run and stays quiet.
+    from robothor.engine.agent_mode import OFF_DELIVERY_STATUS
+
+    if run.delivery_status == OFF_DELIVERY_STATUS:
+        await _persist_delivery_status(run)
+        return True
+
     # Sub-agent output should never reach Telegram (belt-and-suspenders)
     if run.parent_run_id is not None:
         logger.debug("Suppressing delivery for sub-agent run %s", run.id)

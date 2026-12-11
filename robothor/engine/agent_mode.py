@@ -48,6 +48,8 @@ from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
+from robothor.engine.sanitize import sanitize_log
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
 
@@ -68,6 +70,11 @@ SHADOW_NOTE = (
     "recorded for review; nothing was sent or changed outside the platform. "
     "Do not say it was done."
 )
+
+#: The delivery status an ``off`` run carries from the start. Delivery and the
+#: heartbeat ping read it and send nothing: switching an agent off makes it
+#: quiet, it does not turn every trigger into a "Task incomplete" message.
+OFF_DELIVERY_STATUS = "suppressed_off"
 
 _CURRENT: ContextVar[str | None] = ContextVar("genus_agent_mode", default=None)
 
@@ -90,7 +97,7 @@ def normalize_mode(value: Any) -> str:
     text = str(value).strip().lower()
     if text in MODES:
         return text
-    logger.warning("Unknown agent mode %r; running in shadow", text[:40])
+    logger.warning("Unknown agent mode %r; running in shadow", sanitize_log(text[:40]))
     return SHADOW
 
 
@@ -166,7 +173,7 @@ async def enter_run_mode(config: AgentConfig, workspace: Path | str | None) -> s
     mode = effective_mode(own, _CURRENT.get())
     _CURRENT.set(mode)
     if mode != LIVE:
-        logger.info("Agent %s runs in %s mode", config.id, mode)
+        logger.info("Agent %s runs in %s mode", sanitize_log(config.id), mode)
     return mode
 
 
@@ -187,7 +194,8 @@ def not_run(
     run.status = RunStatus.SKIPPED
     run.error_message = f"Not run: agent '{agent_id}' is switched off (mode: off)"
     run.completed_at = datetime.now(UTC)
-    logger.info("Agent %s not run: mode is off", agent_id)
+    run.delivery_status = OFF_DELIVERY_STATUS
+    logger.info("Agent %s not run: mode is off", sanitize_log(agent_id))
     return run
 
 
@@ -209,5 +217,9 @@ def shadowed(name: str, args: dict[str, Any], *, agent_id: str = "") -> dict[str
 
     if not is_outward(name, args):
         return None
-    logger.info("Shadow: %s by %s recorded, not executed", name, agent_id or "<unknown>")
+    logger.info(
+        "Shadow: %s by %s recorded, not executed",
+        sanitize_log(name),
+        sanitize_log(agent_id or "<unknown>"),
+    )
     return shadow_result(name)

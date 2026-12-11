@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 #: stream offsets an existing instance holds live under it.
 ROOT_EVENT_GROUP = "engine"
 
+from robothor.engine.agent_mode import normalize_mode  # noqa: E402
 from robothor.engine.manifest_schema import ManifestSchemaError  # noqa: E402
 from robothor.engine.sanitize import sanitize_log as _sanitize  # noqa: E402
 from robothor.engine.service_roles import resolve_service_role  # noqa: E402
@@ -708,7 +709,6 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
     # v2 enhancement fields
     v2 = manifest.get("v2", {})
 
-    from robothor.engine.agent_mode import normalize_mode
     from robothor.engine.provider_routing import parse_provider_order
 
     config = AgentConfig(
