@@ -272,15 +272,19 @@ def begin(
         #    argument through. Every other tool, and any row with no target_key
         #    (recorded before targets were, or for a tool with no declared
         #    target), fences the whole tool, as all of them did before.
+        # A row of a verified tool that its read-back cannot look up (see
+        # effect_tools.READBACK_NEEDS) keeps the window like any unverifiable one.
+        unreadable, unreadable_params = effect_tools.unreadable_rows_sql()
         cur.execute(
-            """SELECT id,tool_name,target,fingerprint,goal_id,created_at
+            f"""SELECT id,tool_name,target,fingerprint,goal_id,created_at
                FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
                AND (state IN ('prepared','dispatching','uncertain') AND fingerprint=%s
                  OR state='uncertain' AND (request_id=%s OR goal_id=%s OR budget_id=%s
                    OR (goal_id IS NULL AND budget_id IS NULL AND tool_name=%s AND NOT %s
                        AND (%s OR target_key IS NULL OR target_key=%s)
-                       AND (%s OR updated_at > now() - %s::interval))))
-               ORDER BY created_at LIMIT 1""",
+                       AND ((%s AND NOT {unreadable})
+                            OR updated_at > now() - %s::interval))))
+               ORDER BY created_at LIMIT 1""",  # noqa: S608 - constant SQL fragment
             (
                 context.tenant_id,
                 context.principal_id,
@@ -293,6 +297,7 @@ def begin(
                 effect_tools.fences_whole_tool(tool_name),
                 key,
                 effect_tools.has_verifier(tool_name),
+                *unreadable_params,
                 UNCERTAIN_FENCE_WINDOW,
             ),
         )

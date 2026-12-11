@@ -6,7 +6,17 @@ the DAL is idempotent on it: a repeat returns the first row. So an uncertain
 call is settled by looking the reference up -- the row exists (applied, the
 row as the result, ``created: false``) or it does not (not applied: a retry
 cannot make a second row, whatever the first call is still doing). A message
-with no ``externalId`` has no reference and stays unknown.
+with no ``externalId`` has no reference and stays unknown; it keeps the fence
+window and the expiry of any unverifiable write (``effect_tools.READBACK_NEEDS``).
+
+``not_applied`` here means "no row yet", not "no row ever": an original call
+still running (a timed-out thread) can still land after it. That is safe only
+because the DAL is idempotent on the reference, so the retry the verdict lets
+through returns that row instead of making a second one.
+
+The lookup is tenant-wide and does not re-apply a restricted session's data
+scope; the writes themselves refuse a restricted session a conversation it
+cannot see.
 """
 
 from __future__ import annotations

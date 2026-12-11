@@ -321,7 +321,8 @@ An uncertain write is settled by:
   write is looked up by its reference: found is applied (the row comes back with
   `created: false`), not found is not applied, since the DAL makes one row per
   reference however often it is called. A `create_message` with no
-  `externalId` has nothing to look up and stays uncertain. A read-back that finds the write applied or
+  `externalId` has nothing to look up, so it is treated like any write that
+  cannot be read back: fenced for 24 hours, then expired by the sweep. A read-back that finds the write applied or
   definitely not applied clears it; one that cannot tell leaves it.
 - **An operator.** `genus effects list` shows a tenant's unresolved writes
   (tool, target, when). Having checked the other system,

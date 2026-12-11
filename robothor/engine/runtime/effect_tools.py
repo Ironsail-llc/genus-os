@@ -225,6 +225,22 @@ def fences_whole_tool(tool_name: str) -> bool:
     return declared is None or not declared.target or declared.fence == "tool"
 
 
+#: Read-backs that need one argument of the call. A row without it (a
+#: ``create_message`` with no ``externalId``, or one recorded before the tool
+#: declared a target) cannot be read back, so it keeps the fence window and
+#: the expiry of an unverifiable write instead of fencing forever.
+READBACK_NEEDS: dict[str, str] = {"create_message": "externalId"}
+
+
+def unreadable_rows_sql() -> tuple[str, tuple[str, ...]]:
+    """SQL (and its parameters) true for an effect row whose read-back has nothing to look up."""
+    if not READBACK_NEEDS:
+        return "FALSE", ()
+    parts = ["(tool_name = %s AND COALESCE(target->>%s, '') = '')"] * len(READBACK_NEEDS)
+    params = tuple(v for pair in READBACK_NEEDS.items() for v in pair)
+    return "(" + " OR ".join(parts) + ")", params
+
+
 def verifier(tool_name: str) -> Callable[[dict[str, Any]], effects.Verification] | None:
     from robothor.engine.runtime import crm_ref_recovery
 
