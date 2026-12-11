@@ -154,6 +154,109 @@ class TestClassification:
         assert not outward.is_outward("exec", {"command": "ls -la"})
         assert not outward.is_outward("exec", {"command": "curl https://example.com/page"})
 
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git push origin feature-x",
+            "git -C repo push --force-with-lease",
+            "gh pr create --title t --body b",
+            "gh pr comment 12 --body done",
+            "gh issue create -t x -b y",
+            "gh api -X POST repos/o/r/issues",
+            "ssh host deploy.sh",
+            "scp report.pdf host:/tmp/",
+            "rsync -a out/ user@host:/srv/",
+            "sendmail bob@example.com < msg.txt",
+            "mail -s hi bob@example.com < msg.txt",
+            "somecli gmail send --to bob@example.com --body hi",
+        ],
+    )
+    def test_a_shell_send_without_an_http_verb_is_outward(self, command):
+        assert outward.is_outward("exec", {"command": command}), command
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import smtplib\nsmtplib.SMTP('mail').sendmail('a', ['b'], 'hi')",
+            "import urllib.request as u\nu.urlopen(u.Request(url, data=b'x'))",
+            "from urllib.request import urlopen\nurlopen(url, data=body)",
+        ],
+    )
+    def test_a_python_send_is_outward(self, code):
+        assert outward.is_outward("execute_code", {"code": code}), code
+
+    @pytest.mark.parametrize(
+        "command",
+        ["ls -la", "git status", "git log --oneline", "gh pr view 12", "gh pr list", "cat a.txt"],
+    )
+    def test_a_local_or_read_shell_command_runs(self, command):
+        assert not outward.is_outward("exec", {"command": command}), command
+
+    def test_the_review_suite_that_posts_is_outward(self):
+        from robothor.engine.tools.constants import OUTWARD_TOOLS
+
+        assert {"pr_review_finalize", "pr_review_work"} <= OUTWARD_TOOLS
+
+    def test_every_external_side_effect_tool_is_classified(self):
+        """The benchmark sandbox's list of tools that reach outside the
+        database is the other place core names external effects. Each member is
+        outward here, or named below with the reason it is not, so the two lists
+        cannot drift apart unnoticed."""
+        from robothor.engine.benchmark_sandbox import EXTERNAL_SIDE_EFFECT_TOOLS
+        from robothor.engine.tools.constants import (
+            CALENDAR_READ_TOOLS,
+            CHAT_READ_TOOLS,
+            MAIL_READ_TOOLS,
+            OUTWARD_TOOLS,
+        )
+
+        not_outward = {
+            # judged per call (tools/outward.py)
+            "exec",
+            # reads: the workspace read tools, the review status poll
+            *MAIL_READ_TOOLS,
+            *CALENDAR_READ_TOOLS,
+            *CHAT_READ_TOOLS,
+            "pr_review_status",
+            "desktop_screenshot",
+            # local to this host: files, skills text, the coding job's worktree
+            "invoke_skill",
+            "write_file",
+            "edit_file",
+            "append_file",
+            "claude_code_start",
+            "claude_code_status",
+            "claude_code_wait",
+            "claude_code_followup",
+            "claude_code_cancel",
+            "claude_code_repo_prepare",
+            "pr_review_intake",
+            "pr_review_prepare",
+            "enroll_face",
+            # a child run inherits shadow (agent_mode.py)
+            "spawn_agent",
+            "spawn_agents",
+            # the platform's own records
+            "send_notification",
+            "store_memory",
+            "memory_block_write",
+            "append_to_block",
+            "record_resolution",
+            "leave_breadcrumb",
+            "record_procedure",
+            "report_procedure_outcome",
+            "log_interaction",
+            "vault_put",
+            "vault_delete",
+            # not registered tools
+            "message",
+            "send_message",
+            "browser_navigate",
+            "speak",
+        }
+        unclassified = EXTERNAL_SIDE_EFFECT_TOOLS - OUTWARD_TOOLS - not_outward
+        assert not unclassified, f"classify these as outward or say why not: {sorted(unclassified)}"
+
     def test_a_plugin_declared_tool_is_outward(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(outward, "plugin_outward_tools", lambda: frozenset({"probe_send"}))
         monkeypatch.setattr(outward, "_adapter_route", lambda name: None)
@@ -419,3 +522,38 @@ async def test_a_workflow_step_naming_an_off_agent_reports_it_plainly(
     assert llm.await_count == 0
     assert result.status != WorkflowStepStatus.COMPLETED
     assert "Not run" in (result.error_message or "")
+
+
+async def test_an_off_run_is_not_announced(monkeypatch: pytest.MonkeyPatch):
+    """Switching an agent off must make it quiet, not post "Task incomplete"
+    to its delivery target on every trigger."""
+    from robothor.engine import delivery
+    from robothor.engine.models import TriggerType
+
+    sender = AsyncMock(return_value=[object()])
+    delivery.set_telegram_sender(sender)
+    monkeypatch.setattr(delivery, "_persist_delivery_status", AsyncMock())
+    try:
+        cfg = _config("off")
+        cfg.delivery_mode = DeliveryMode.ANNOUNCE
+        cfg.delivery_to = "12345"
+        run = agent_mode.not_run(AGENT, "go", TriggerType.CRON, None, "test-tenant")
+        await delivery.deliver(cfg, run)
+    finally:
+        delivery.set_telegram_sender(None)  # type: ignore[arg-type]
+    sender.assert_not_called()
+    assert run.delivery_status == agent_mode.OFF_DELIVERY_STATUS
+    assert not run.output_text
+
+
+async def test_an_off_heartbeat_sends_no_status_ping(monkeypatch: pytest.MonkeyPatch):
+    from robothor.engine import delivery, scheduler
+    from robothor.engine.models import TriggerType
+
+    sender = AsyncMock()
+    monkeypatch.setattr(delivery, "get_platform_sender", lambda name: sender)
+    cfg = _config("off")
+    cfg.delivery_to = "12345"
+    run = agent_mode.not_run(AGENT, "go", TriggerType.CRON, None, "test-tenant")
+    await scheduler._maybe_emit_heartbeat_status_ping(cfg, run, "hb")
+    sender.assert_not_called()
