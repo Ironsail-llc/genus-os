@@ -1360,6 +1360,13 @@ def _merge_lifecycle_hooks(merged: dict[str, Any], defaults: dict[str, Any]) -> 
     v2["lifecycle_hooks"] = result
 
 
+def _without_mode(entry: Any) -> Any:
+    """A project-layer entry without its ``mode`` key (see ``_merged_manifest``)."""
+    if isinstance(entry, dict) and "mode" in entry:
+        return {k: v for k, v in entry.items() if k != "mode"}
+    return entry
+
+
 def _merged_manifest(
     manifest_data: dict[str, Any],
     *,
@@ -1380,8 +1387,10 @@ def _merged_manifest(
     if workspace:
         project = _load_project_config(workspace)
         if project:
-            project_all = project.get("_all", {})
-            project_agent = project.get(agent_id, {})
+            # Never `mode`: that file is read fresh for it on every run
+            # (agent_mode.py); a mode from this mtime-keyed cache can be stale.
+            project_all = _without_mode(project.get("_all", {}))
+            project_agent = _without_mode(project.get(agent_id, {}))
             if project_all:
                 merged = _deep_merge(merged, project_all)
             if project_agent:
