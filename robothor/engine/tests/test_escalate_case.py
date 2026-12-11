@@ -136,22 +136,18 @@ class TestEscalateCase:
         create.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_shadow_records_the_escalation_without_assigning(self):
-        """Acceptance 6: recorded, not assigned, so no run starts; nothing goes outward."""
+    async def test_handler_always_assigns_shadow_is_the_dispatchers(self):
+        """Shadow mode stops an outward tool before its handler runs; the handler has no mode."""
+        ctx = _ctx()
+        object.__setattr__(ctx, "mode", "shadow")
         with (
             patch.object(crm_handlers, "escalation_target", return_value="main"),
-            patch.object(crm_handlers, "run_mode", return_value="shadow"),
             patch("robothor.crm.dal.create_task", return_value="task-2") as create,
         ):
-            result = await _call({"summary": "s", "case": CASE})
+            result = await _call({"summary": "s", "case": CASE}, ctx)
 
-        kwargs = create.call_args.kwargs
-        assert kwargs["assigned_to_agent"] is None
-        assert {"escalation", "shadow", "would-escalate"} <= set(kwargs["tags"])
-        assert result["id"] == "task-2"
-        assert result["shadow"] is True
-        assert result["assigned_to_agent"] is None
-        assert result["would_escalate_to"] == "main"
+        assert create.call_args.kwargs["assigned_to_agent"] == "main"
+        assert result == {"id": "task-2", "assigned_to_agent": "main"}
 
     @pytest.mark.asyncio
     async def test_failed_create_is_reported(self):
