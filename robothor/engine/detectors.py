@@ -37,6 +37,7 @@ from psycopg2.extras import RealDictCursor
 from robothor.constants import (
     DEFAULT_TENANT,
     GUARDRAIL_BLOCKED_ERROR_TYPE,
+    REFUSAL_GATES_NOT_DEGRADATION,
     SANDBOX_DENIED_ERROR_TYPE,
 )
 
@@ -232,6 +233,9 @@ def check_tool_degradation(
 ) -> list[dict[str, Any]]:
     """Return tools with significant failure volume or rate in last hour."""
     from robothor.db.connection import get_connection
+    from robothor.engine.models import ErrorType
+
+    _UNCERTAIN_OUTCOME = ErrorType.UNCERTAIN_OUTCOME.value
 
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -244,11 +248,20 @@ def check_tool_degradation(
             FROM agent_tool_events
             WHERE created_at > NOW() - make_interval(hours := %s)
               AND tool_name IS NOT NULL
-              AND (error_type IS NULL OR error_type NOT IN (%s, %s))
+              AND (error_type IS NULL OR (
+                    error_type NOT IN (%s, %s, %s)
+                    AND split_part(error_type, '.', 1) <> ALL(%s::text[])
+                  ))
             GROUP BY tool_name
             HAVING COUNT(*) > 0
             """,
-            (hours, SANDBOX_DENIED_ERROR_TYPE, GUARDRAIL_BLOCKED_ERROR_TYPE),
+            (
+                hours,
+                SANDBOX_DENIED_ERROR_TYPE,
+                GUARDRAIL_BLOCKED_ERROR_TYPE,
+                _UNCERTAIN_OUTCOME,
+                list(REFUSAL_GATES_NOT_DEGRADATION),
+            ),
         )
         rows = [dict(r) for r in cur.fetchall()]
 
