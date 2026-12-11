@@ -57,6 +57,27 @@ class TestPayloadMatches:
         assert payload_matches({"count": 3, "urgent": True}, env)
         assert not payload_matches({"count": 4}, env)
 
+    def test_list_field_matches_when_it_contains_the_value(self):
+        env = _envelope({"tags": ["desk", "urgent"]})
+        assert payload_matches({"tags": "desk"}, env)
+        assert not payload_matches({"tags": "billing"}, env)
+
+    def test_list_expected_needs_every_element_present(self):
+        env = _envelope({"tags": ["desk", "urgent", "refill"]})
+        assert payload_matches({"tags": ["desk", "refill"]}, env)
+        assert not payload_matches({"tags": ["desk", "billing"]}, env)
+
+    def test_dotted_path_into_a_list_field(self):
+        env = _envelope({"task": {"tags": ["desk"]}})
+        assert payload_matches({"task.tags": "desk"}, env)
+        assert not payload_matches({"task.tags": "other"}, env)
+
+    def test_scalar_field_keeps_exact_equality(self):
+        env = _envelope({"kind": "desk"})
+        assert payload_matches({"kind": "desk"}, env)
+        assert not payload_matches({"kind": ["desk"]}, env)
+        assert not payload_matches({"tags": "desk"}, env)
+
     def test_unparseable_payload_matches_only_without_match(self):
         env = {"type": "x", "payload": "not json"}
         assert payload_matches(None, env)
@@ -195,6 +216,35 @@ class TestAgentHookFiltering:
 
 
 class TestWorkflowHookFiltering:
+    @pytest.mark.asyncio
+    async def test_workflow_tag_match_against_a_tags_list(self, engine_config):
+        wf = parse_workflow(
+            {
+                "id": "wf-desk",
+                "triggers": [
+                    {
+                        "type": "hook",
+                        "stream": "crm",
+                        "event_type": "task.due",
+                        "match": {"tags": "desk"},
+                    }
+                ],
+                "steps": [{"id": "s", "type": "noop"}],
+            }
+        )
+        hooks = EventHooks(engine_config, MagicMock())
+        hooks._event_triggers = {"crm": []}
+        hooks._prefixed_to_bare = {f"{STREAM_PREFIX}crm": "crm"}
+        hooks.workflow_engine = MagicMock()
+        hooks.workflow_engine.get_workflows_for_event.return_value = [wf]
+        hooks._run_workflow = AsyncMock(return_value=None)
+
+        for msg_id, tags in ((b"1-0", ["desk", "x"]), (b"2-0", ["other"])):
+            data = {b"type": b"task.due", b"payload": json.dumps({"tags": tags}).encode()}
+            await hooks._handle_event(f"{STREAM_PREFIX}crm", msg_id, data, AsyncMock(), "engine")
+
+        assert hooks._run_workflow.await_count == 1
+
     @pytest.mark.asyncio
     async def test_workflow_runs_only_for_matching_payload(self, engine_config):
         wf = parse_workflow(
