@@ -1246,6 +1246,7 @@ the way the installer reads it (`./brain/x` is `brain/x`, an instance path):
 | `files` → `docs/hooks/` | the engine executes them |
 | `files` → `docs/webhooks.yaml`, `docs/webhooks.d/` (instance drop-ins) | configuration the engine loads |
 | `files` → `brain/` (instance) | text a model reads |
+| `skills` (instance `brain/skills/`) | text a model reads |
 | `patches` | they change an agent the plugin does not own |
 
 A packaged `.yaml` is otherwise inert data to the scan, which is why the
