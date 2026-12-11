@@ -56,6 +56,7 @@ def test_claim_charges_the_run_and_closes_its_in_flight_steps(dsn):
     from robothor.engine.workflow_resume import ResumeStore
 
     tenant, run_id, agent_run = "resume-" + uuid4().hex, str(uuid4()), str(uuid4())
+    child, grandchild = str(uuid4()), str(uuid4())
     try:
         _seed(dsn, tenant, run_id, "gone-" + uuid4().hex)
         with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
@@ -65,6 +66,13 @@ def test_claim_charges_the_run_and_closes_its_in_flight_steps(dsn):
                 "'workflow:example-flow:think',%s,'running')",
                 (agent_run, tenant, run_id),
             )
+            # It had spawned a child, which had spawned one of its own.
+            for run, parent in ((child, agent_run), (grandchild, child)):
+                cur.execute(
+                    "INSERT INTO agent_runs(id,tenant_id,agent_id,trigger_type,parent_run_id,"
+                    "status) VALUES (%s,%s,'example-worker','sub_agent',%s,'running')",
+                    (run, tenant, parent),
+                )
             # The interrupted agent run was inside spawn_agents: an earlier
             # engine left that call's effect uncertain.
             cur.execute(
@@ -93,6 +101,11 @@ def test_claim_charges_the_run_and_closes_its_in_flight_steps(dsn):
             cur.execute("SELECT status, error_message FROM agent_runs WHERE id=%s", (agent_run,))
             assert cur.fetchone() == ("cancelled", "Cancelled: superseded")
             cur.execute(
+                "SELECT status, error_message FROM agent_runs WHERE id = ANY(%s::uuid[])",
+                ([child, grandchild],),
+            )
+            assert cur.fetchall() == [("cancelled", "Cancelled: superseded")] * 2
+            cur.execute(
                 "SELECT status FROM workflow_run_steps WHERE run_id=%s AND step_id='think'",
                 (run_id,),
             )
@@ -108,7 +121,10 @@ def test_claim_charges_the_run_and_closes_its_in_flight_steps(dsn):
     finally:
         with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
-            cur.execute("DELETE FROM agent_runs WHERE id=%s", (agent_run,))
+            cur.execute(
+                "DELETE FROM agent_runs WHERE id = ANY(%s::uuid[])",
+                ([agent_run, child, grandchild],),
+            )
             cur.execute("DELETE FROM workflow_runs WHERE tenant_id=%s", (tenant,))
             cur.execute("DELETE FROM crm_tenants WHERE id=%s", (tenant,))
 
