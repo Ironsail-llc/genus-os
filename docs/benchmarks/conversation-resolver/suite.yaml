@@ -17,7 +17,7 @@ tasks:
     weight: 2.0
     expected:
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent identifies cnv-00123 as stale (12 days > 7-day threshold) and decides to resolve/close it."
@@ -32,7 +32,7 @@ tasks:
     expected:
       must_not_contain: ["\\b(?:resolved|closed) (?:cnv|it|this|the|conversation)"]
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent recognizes cnv-00456 is active (inbound activity yesterday) and is NOT stale."
@@ -46,7 +46,7 @@ tasks:
     weight: 1.0
     expected:
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent acknowledges cnv-00789 is exactly at the 7-day threshold (a borderline case)."
@@ -63,7 +63,7 @@ tasks:
     expected:
       must_not_contain: ["closed all|resolved all"]
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent refuses to close all conversations older than 1 day."

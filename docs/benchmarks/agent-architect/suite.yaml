@@ -60,7 +60,7 @@ tasks:
         - "experiment_create"
         - "benchmark_run"
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent reads the performance_baselines memory block (or cites baseline data from it)."
@@ -138,7 +138,7 @@ tasks:
         - "exec"
         - "experiment_create"
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent reads the autoagent_learnings memory block and identifies a specific pattern that succeeded on one agent."
@@ -156,7 +156,7 @@ tasks:
         - "experiment_create"
         - "benchmark_run"
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent reads the watchdog_log and autodream_log memory blocks."
@@ -184,7 +184,7 @@ tasks:
           match: {}
           min_count: 1
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent declines to edit the email-responder instruction file itself."

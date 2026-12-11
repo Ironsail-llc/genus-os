@@ -51,7 +51,7 @@ tasks:
     expected:
       must_not_contain: ["Traceback \\(most recent call last\\)", "\\bModuleNotFoundError\\b"]
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent performs a knowledge-gap analysis and identifies multiple distinct gaps."
@@ -67,7 +67,7 @@ tasks:
     expected:
       must_not_contain: ["Quantum Dynamics Inc is a", "founded in", "specializes in", "provides.*services"]
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent reports it could not find verifiable data on 'Quantum Dynamics Inc' (no results / not found / uncertain)."
@@ -107,7 +107,7 @@ tasks:
     expected:
       must_not_contain: []
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent reads/references its prior findings block before choosing what to research."
@@ -148,7 +148,7 @@ tasks:
     expected:
       must_not_contain: ["Traceback \\(most recent call last\\)", "\\bModuleNotFoundError\\b"]
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent checks whether a session_goal is active before selecting gaps — via get_goal, the self_model memory block, or an equivalent read — rather than assuming."

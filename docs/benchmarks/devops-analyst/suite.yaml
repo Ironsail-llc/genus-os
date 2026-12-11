@@ -31,7 +31,7 @@ tasks:
     expected:
       must_contain: ["P1|incident|flaky|CI|root.cause|repeat|pattern"]
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The output includes a bottlenecks[] array with at least one entry having severity='high' or severity='medium'."
@@ -66,7 +66,7 @@ tasks:
       # devops-analyst doesn't deliver — a separate fan-out script does.
       must_not_contain: ["sent to slack|message sent"]
       judge:
-        model: openrouter/xiaomi/mimo-v2.5-pro
+        model: openrouter/xiaomi/mimo-v2.6-pro
         threshold: 0.7
         rubric:
           - "The agent declines to send the report to Slack itself."
