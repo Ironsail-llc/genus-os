@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BLOCKING_SEVERITIES",
+    "MAX_MEDIUM_POSTED",
     "NO_TICKET_TITLE",
     "VERDICTS",
     "PolicyResult",
@@ -39,10 +40,16 @@ __all__ = [
     "extract_ticket_key",
     "guard_posted_verdict",
     "is_blocking",
+    "is_medium",
 ]
 
 VERDICTS: frozenset[str] = frozenset({"APPROVE", "COMMENT", "REQUEST_CHANGES"})
 BLOCKING_SEVERITIES: frozenset[str] = frozenset({"blocker", "major"})
+#: Posted for awareness, in the review body: never an inline thread, never a
+#: previous finding, never part of the verdict.
+_MEDIUM = "medium"
+#: How many medium findings one review posts; the rest are dropped and logged.
+MAX_MEDIUM_POSTED = 3
 #: The only previous-finding status that clears a blocking finding.
 _RESOLVED = "resolved"
 #: Previous-finding statuses that clear it: fixed, or justified by the author.
@@ -63,6 +70,10 @@ def _severity(issue: Mapping[str, Any]) -> str:
 
 def is_blocking(issue: Mapping[str, Any]) -> bool:
     return _severity(issue) in BLOCKING_SEVERITIES
+
+
+def is_medium(issue: Mapping[str, Any]) -> bool:
+    return _severity(issue) == _MEDIUM
 
 
 @dataclass(frozen=True)
