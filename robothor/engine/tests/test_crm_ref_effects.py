@@ -185,3 +185,71 @@ def test_the_sweep_settles_them(effect_db, no_plugins):
     with patch("robothor.crm.dal.get_message_by_external_id", return_value=None):
         effect_tools.sweep(ctx.tenant_id)
     assert effects.read(ctx, row["id"])["state"] == "not_applied"
+
+
+# ── rows nothing can read back keep the 24-hour window and expire ────────────
+
+
+def _age(effect_db: Any, effect_id: Any, *, hours: int = 25) -> None:
+    with effect_db() as conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE agent_runtime_effects SET updated_at = now() - %s::interval WHERE id = %s",
+            (f"{hours} hours", str(effect_id)),
+        )
+
+
+class TestUnreadableRowsStillLapse:
+    """A create_message with no outside id cannot be read back, so it must keep
+    the time limit every unverifiable write has: fenced for 24 hours, then
+    released by the sweep. So must a row written before this tool declared a
+    target (no target key, no outside id)."""
+
+    def test_an_unreferenced_message_fence_lifts_after_the_window(self, effect_db, no_plugins):
+        ctx = context()
+        args = {"conversationId": 1, "content": "hello"}
+        row = _uncertain(ctx, "create_message", args)
+        _age(effect_db, row["id"])
+        later = effects.begin(
+            _later(ctx), "worker", "main", "create_message", {**args, "content": "x"}
+        )
+        assert later["state"] == "prepared"
+
+    def test_a_referenced_message_stays_fenced_until_read_back(self, effect_db, no_plugins):
+        ctx = context()
+        row = _uncertain(ctx, "create_message", _msg(1, "m-1"))
+        _age(effect_db, row["id"])
+        with pytest.raises(effects.EffectPendingError):
+            effects.begin(_later(ctx), "worker", "main", "create_message", _msg(1, "m-1"))
+
+    def test_the_sweep_expires_an_unreferenced_message(self, effect_db, no_plugins):
+        from robothor.engine.runtime import effect_recovery
+
+        ctx = context()
+        row = _uncertain(ctx, "create_message", {"conversationId": 1, "content": "hello"})
+        referenced = _uncertain(_later(ctx, 3), "create_message", _msg(1, "m-1"))
+        _age(effect_db, row["id"])
+        _age(effect_db, referenced["id"])
+        assert effect_recovery.reconcile_unverifiable(ctx.tenant_id) == 1
+        assert effects.read(ctx, row["id"])["state"] == "finished"
+        assert effects.read(ctx, referenced["id"])["state"] == "uncertain"
+
+    def test_a_row_from_before_the_declared_target_lapses(self, effect_db, no_plugins):
+        # Written by the previous release: no target key, no outside id. It
+        # fences every create_message by its principal, as it did then, and
+        # for no longer than it did then.
+        from robothor.engine.runtime import effect_recovery
+
+        ctx = context()
+        row = _uncertain(ctx, "create_message", {"conversationId": 1, "content": "hello"})
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE agent_runtime_effects SET target_key = NULL, "
+                "target = '{\"conversationId\": 1}'::jsonb WHERE id = %s",
+                (str(row["id"]),),
+            )
+        with pytest.raises(effects.EffectPendingError):
+            effects.begin(_later(ctx), "worker", "main", "create_message", _msg(2, "m-5"))
+        _age(effect_db, row["id"])
+        prepared = effects.begin(_later(ctx, 2), "worker", "main", "create_message", _msg(2, "m-5"))
+        assert prepared["state"] == "prepared"
+        assert effect_recovery.reconcile_unverifiable(ctx.tenant_id) == 1
