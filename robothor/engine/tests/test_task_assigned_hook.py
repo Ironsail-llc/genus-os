@@ -194,3 +194,66 @@ class TestBusyTargetIsQueued:
         copy = {k.encode(): str(v).encode() for k, v in retry.items()}
         await _fire(hooks, copy, redis, b"9-0")
         assert _started(hooks) == ["example-agent"]
+
+
+class TestRunCarriesTheTask:
+    @pytest.mark.asyncio
+    async def test_hook_hands_the_task_id_to_the_run(self, engine_config):
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        await _fire(hooks, _event("example-agent"), FakeRedis())
+        assert hooks.runner.execute.await_args.kwargs["task_id"] == TASK_ID
+
+    @pytest.mark.asyncio
+    async def test_other_hooks_hand_no_task_id(self, engine_config):
+        hooks = EventHooks(engine_config, MagicMock())
+        hooks._event_triggers = {
+            "platform": [{"event_type": "platform.order.created", "agent_id": "a", "message": "m"}]
+        }
+        hooks._prefixed_to_bare = {f"{STREAM_PREFIX}platform": "platform"}
+        hooks.runner.execute = AsyncMock(return_value=_make_run())
+        data = {b"type": b"platform.order.created", b"payload": b'{"task_id": "x"}'}
+        with (
+            patch("robothor.engine.hooks.try_acquire", return_value=True),
+            patch("robothor.engine.hooks.release", new_callable=AsyncMock),
+            patch("robothor.engine.hooks.deliver", new_callable=AsyncMock),
+            patch("robothor.engine.config.load_agent_config", return_value=None),
+        ):
+            await hooks._handle_event(
+                f"{STREAM_PREFIX}platform", b"1-0", data, AsyncMock(), "engine"
+            )
+        assert "task_id" not in hooks.runner.execute.await_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_runner_records_the_task_on_the_run_row(self, engine_config):
+        import asyncio
+
+        from robothor.engine.runner import AgentRunner
+        from robothor.engine.tests.test_budget_ends_the_run import (
+            _agent,
+            _every_other_layer_dead,
+            _response,
+        )
+
+        async def quick(**_kw):
+            return _response(content="done")
+
+        with patch("robothor.engine.runner.get_registry"):
+            runner = AgentRunner(engine_config)
+            runner.registry = MagicMock()
+            runner.registry.build_for_agent.return_value = []
+            runner.registry.get_tool_names.return_value = []
+        with (
+            _every_other_layer_dead(quick),
+            patch("robothor.engine.runner.create_run") as create_run,
+        ):
+            run = await asyncio.wait_for(
+                runner.execute(
+                    "budgeted-agent",
+                    "work the task",
+                    agent_config=_agent(timeout_seconds=600),
+                    task_id=TASK_ID,
+                ),
+                timeout=30,
+            )
+        assert run.task_id == TASK_ID
+        assert create_run.call_args.args[0].task_id == TASK_ID
