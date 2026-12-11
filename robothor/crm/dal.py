@@ -4086,6 +4086,26 @@ def get_task_history(
 
 # ─── Conversations ───────────────────────────────────────────────────────
 
+# What a restricted session may see of crm_conversations: its own person's
+# rows, and org-general ones. A conversation with no person is org-general
+# only when it names no company either: a company's ticket is not the whole
+# tenant's.
+_CONVO_OWN_ROW_CLAUSE = (
+    " AND (c.person_id = %s OR (c.person_id IS NULL"
+    " AND NOT (COALESCE(c.additional_attributes, '{}'::jsonb) ? 'companyId')))"
+)
+
+
+def _conversation_visible(row: dict[str, Any], scope: DataScope | None) -> bool:
+    """Whether ``scope`` may see this conversation row (the clause above, in Python)."""
+    if scope is None or not scope.restricted:
+        return True
+    person = row.get("person_id")
+    if person is not None:
+        return str(person) == str(scope.person_id)
+    attrs = row.get("additional_attributes")
+    return not (isinstance(attrs, dict) and "companyId" in attrs)
+
 
 def list_conversations(
     status: str = "open",
@@ -4104,7 +4124,7 @@ def list_conversations(
     own_row_clause = ""
     params: tuple[Any, ...] = (status, tenant_id)
     if scope is not None and scope.restricted:
-        own_row_clause = " AND (c.person_id = %s OR c.person_id IS NULL)"
+        own_row_clause = _CONVO_OWN_ROW_CLAUSE
         params = (*params, scope.person_id)
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -4137,7 +4157,7 @@ def get_conversation(
     own_row_clause = ""
     params: tuple[Any, ...] = (conversation_id, tenant_id)
     if scope is not None and scope.restricted:
-        own_row_clause = " AND (c.person_id = %s OR c.person_id IS NULL)"
+        own_row_clause = _CONVO_OWN_ROW_CLAUSE
         params = (*params, scope.person_id)
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -4176,12 +4196,12 @@ def list_messages(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         if scope is not None and scope.restricted:
             cur.execute(
-                "SELECT person_id FROM crm_conversations WHERE id = %s AND tenant_id = %s",
+                "SELECT person_id, additional_attributes FROM crm_conversations "
+                "WHERE id = %s AND tenant_id = %s",
                 (conversation_id, tenant_id),
             )
             convo = cur.fetchone()
-            convo_person = convo["person_id"] if convo else None
-            if convo_person not in (None, scope.person_id):
+            if convo is not None and not _conversation_visible(convo, scope):
                 return {"error": "Access denied — conversation not linked to your record"}
         cur.execute(
             """
@@ -4204,6 +4224,7 @@ def send_message(
     sender_type: str | None = None,
     sender_name: str | None = None,
     external_id: str | None = None,
+    scope: DataScope | None = None,
 ) -> dict[str, Any] | None:
     """Create a message in a conversation of this tenant.
 
@@ -4214,22 +4235,24 @@ def send_message(
     message with ``created: False`` and writes nothing. The ids are kept on
     the conversation (``additional_attributes.messageRefs``), whose row lock
     serializes concurrent sends. Returns the message row plus ``created``,
-    or ``None`` when the conversation is not in this tenant or the write fails.
+    or ``None`` when the conversation is not in this tenant, ``scope`` may not
+    see it (the ``list_messages`` rule), or the write fails.
     """
     external_id = (external_id or "").strip() or None
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             cur.execute(
-                "SELECT additional_attributes FROM crm_conversations "
+                "SELECT person_id, additional_attributes FROM crm_conversations "
                 "WHERE id = %s AND tenant_id = %s FOR UPDATE",
                 (conversation_id, tenant_id),
             )
             convo = cur.fetchone()
-            if convo is None:
-                conn.rollback()
+            if convo is None or not _conversation_visible(convo, scope):
+                # Nothing written: commit only ends the transaction and its lock.
+                conn.commit()
                 logger.warning(
-                    "send_message: conversation %s not found in this tenant",
+                    "send_message: conversation %s not found or not visible to this session",
                     sanitize_log(conversation_id),
                 )
                 return None
@@ -5467,6 +5490,10 @@ def create_conversation(
             return None
 
 
+class _ConversationRefusedError(Exception):
+    """A refusal raised after the transaction was already ended cleanly."""
+
+
 def open_conversation_by_reference(
     system: str,
     external_id: str,
@@ -5475,6 +5502,7 @@ def open_conversation_by_reference(
     person_id: str | None = None,
     company_id: str | None = None,
     channel: str = "agent",
+    scope: DataScope | None = None,
     tenant_id: str = DEFAULT_TENANT,
 ) -> dict[str, Any]:
     """Open the conversation an outside system knows as ``external_id``, once.
@@ -5488,7 +5516,9 @@ def open_conversation_by_reference(
     ``crm_conversations.additional_attributes``; a transaction-scoped advisory
     lock on the reference serializes concurrent opens, so two racing calls
     make one row. Returns ``{"id", "created", "conversation"}``; refusals
-    raise ``ValueError``.
+    raise ``ValueError``. With a restricted ``scope``, a reference that
+    already belongs to a conversation the session may not see is refused,
+    without saying whose it is.
     """
     system = _required_text(system, "system")
     external_id = _required_text(external_id, "external_id")
@@ -5512,12 +5542,18 @@ def open_conversation_by_reference(
                 (json.dumps(["crm_conversation_ref", tenant_id, system, external_id]),),
             )
             cur.execute(
-                "SELECT id FROM crm_conversations "
+                "SELECT id, person_id, additional_attributes FROM crm_conversations "
                 "WHERE tenant_id = %s AND additional_attributes->'externalRef' = %s::jsonb "
                 "ORDER BY id LIMIT 1",
                 (tenant_id, json.dumps(ref)),
             )
             found = cur.fetchone()
+            if found and not _conversation_visible(found, scope):
+                # Nothing written yet: end the transaction (and the lock) cleanly.
+                conn.commit()
+                raise _ConversationRefusedError(
+                    "that outside reference belongs to a conversation this session cannot open"
+                )
             if found:
                 conn.commit()
                 convo_id = int(found["id"])
@@ -5551,13 +5587,15 @@ def open_conversation_by_reference(
                         "system": system,
                     },
                 )
+        except _ConversationRefusedError as refused:
+            raise ValueError(str(refused)) from None
         except Exception:
             conn.rollback()
             raise
     return {
         "id": convo_id,
         "created": created,
-        "conversation": get_conversation(convo_id, tenant_id),
+        "conversation": get_conversation(convo_id, tenant_id, scope=scope),
     }
 
 

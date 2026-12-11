@@ -158,6 +158,13 @@ returns that message with `created: False`. Both are keyed per tenant: a
 second tenant with the same reference gets its own row. There is no unique
 index on the reference; every writer goes through these functions.
 
+Data scoping: a restricted session sees a conversation when it is its own
+person's, or when it has neither a person nor a company (org-general). A
+company's conversation with no person is not org-general. The same rule gates
+`list_conversations`, `get_conversation`, `list_messages`, `send_message` and
+the existing-reference branch of `open_conversation_by_reference`, which
+refuses a reference the session cannot see rather than returning it.
+
 Notes and tasks carry no conversation column. The case note and the open task
 are linked by the conversation's person or company plus the conversation id in
 the note's title and the task's tag `conversation:<id>`; see `docs/TOOLS.md`.

@@ -1194,6 +1194,8 @@ async def _list_messages(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
 @_handler("create_message")
 async def _create_message(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from robothor.crm.dal import send_message
+    from robothor.engine.feature_flags import data_scoping_mode
+    from robothor.identity.scope import scope_for_query
 
     msg_result = await asyncio.to_thread(
         send_message,
@@ -1204,12 +1206,15 @@ async def _create_message(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         sender_type=args.get("senderType"),
         sender_name=args.get("senderName"),
         external_id=args.get("externalId"),
+        # The list_messages ownership rule: a restricted session writes (and
+        # reads back by outside id) only conversations it may see.
+        scope=scope_for_query(data_scoping_mode(), ctx.identity),
         tenant_id=ctx.tenant_id,
     )
     if not msg_result:
         return {
-            "error": "Failed to create message — the conversation is not in this tenant, "
-            "or the write failed; use list_conversations to find a real conversation id"
+            "error": "Failed to create message — the conversation is not one this session "
+            "can see, or the write failed; use list_conversations to find a conversation id"
         }
     return dict(msg_result)
 
@@ -1240,6 +1245,7 @@ async def _create_conversation(args: dict[str, Any], ctx: ToolContext) -> dict[s
                 person_id=person_id,
                 company_id=company_id,
                 channel=(args.get("channel") or "").strip() or "agent",
+                scope=scope,
                 tenant_id=ctx.tenant_id,
             ),
         )

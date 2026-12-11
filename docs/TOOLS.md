@@ -2376,9 +2376,12 @@ the conversation in them:
 
 All four tools are writes: read-only roles may not call them, and a benchmark
 run outside the sandbox tenant is refused. Under `ROBOTHOR_DATA_SCOPING=enforce`
-a restricted session may open a conversation only for its own person (one with
-no person is readable by every session in the tenant), and may not call the two
-`resolve_*` tools at all.
+a restricted session may open a conversation only for its own person, is
+refused when the reference already belongs to a conversation it cannot see
+(without being told whose), may add messages only to conversations it can see,
+and may not call the two `resolve_*` tools at all. A conversation that names a
+company is not org-general: with no person on it, a restricted session does not
+see it.
 
 ### Storing a memory: `store_memory`
 
