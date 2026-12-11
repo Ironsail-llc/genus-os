@@ -194,8 +194,11 @@ the object, two objects or two blocks, an array, a number, a string, invalid
 JSON, an object holding `NaN` or `Infinity`) leaves `tool_output` unset, the step still completes, and a template
 reading `tool_output.<field>` renders empty. The object is stored on the run's
 step row under the same 64 KB cap as a tool step's output: above it the row
-holds a truncation marker (`_truncated`, `original_bytes`, `preview`), while
-later steps of the same run still read the whole object. The parsed answer is
+holds a truncation marker (`_truncated`, `original_bytes`, `preview`). Within
+one uninterrupted run, later steps read the whole object; a run that resumes
+after an interruption reads the stored copy, so above the cap it gets the
+marker, not the object. Keep agent answers that later steps depend on well
+under 64 KB. The parsed answer is
 data only: a key such as `approval_rejected` in it never stops the run, since
 only an `approval` step's decision can.
 
