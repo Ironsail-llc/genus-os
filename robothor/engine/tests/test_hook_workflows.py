@@ -26,6 +26,7 @@ def _wf(requeue: bool = False) -> MagicMock:
     wf = MagicMock()
     wf.id = "order-flow"
     wf.concurrent = False
+    wf.concurrency_key = ""
     wf.triggers = [
         WorkflowTriggerDef(
             type="hook", stream="platform", event_type=EVENT, requeue_if_busy=requeue

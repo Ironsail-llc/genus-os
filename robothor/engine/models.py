@@ -1013,6 +1013,9 @@ class WorkflowDef:
     delivery_mode: str = "none"
     delivery_channel: str = ""
     delivery_to: str = ""
+    #: A template rendered against each run's context (``{{ event.payload.x }}``):
+    #: one run per rendered key at a time, different keys at once. Empty: unkeyed.
+    concurrency_key: str = ""
 
     @property
     def concurrent(self) -> bool:

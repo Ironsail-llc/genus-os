@@ -127,7 +127,9 @@ class TestBusyAgentStep:
         with load, deliver:
             task = asyncio.ensure_future(
                 engine.execute(
-                    "example-intake", trigger_type="cron", initial_context={"event": {"id": "evt-1"}}
+                    "example-intake",
+                    trigger_type="cron",
+                    initial_context={"event": {"id": "evt-1"}},
                 )
             )
             await asyncio.sleep(0.1)
@@ -355,9 +357,7 @@ class TestKeyedRuns:
         assert agent.started == []
 
     @pytest.mark.asyncio
-    async def test_a_direct_run_of_a_busy_key_is_refused_like_a_busy_workflow(
-        self, engine_config
-    ):
+    async def test_a_direct_run_of_a_busy_key_is_refused_like_a_busy_workflow(self, engine_config):
         agent = _GatedAgent()
         engine = _keyed_engine(engine_config, agent, triggers=[])
         load, deliver = _patch_agent(_agent_config())
@@ -367,14 +367,18 @@ class TestKeyedRuns:
 
         with load, deliver:
             first = asyncio.ensure_future(
-                engine.execute("example-intake", trigger_type="cron", initial_context=ctx("a1", "A"))
+                engine.execute(
+                    "example-intake", trigger_type="cron", initial_context=ctx("a1", "A")
+                )
             )
             await _until(lambda: agent.started == ["a1"])
             same = await engine.execute(
                 "example-intake", trigger_type="cron", initial_context=ctx("a2", "A")
             )
             other = asyncio.ensure_future(
-                engine.execute("example-intake", trigger_type="cron", initial_context=ctx("b1", "B"))
+                engine.execute(
+                    "example-intake", trigger_type="cron", initial_context=ctx("b1", "B")
+                )
             )
             await _until(lambda: "b1" in agent.running)
             agent.gate("a1").set()
