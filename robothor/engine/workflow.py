@@ -371,12 +371,14 @@ def _concurrency_key(data: dict[str, Any]) -> str:
 
 
 def render_concurrency_key(template: str, context: dict[str, Any]) -> str | None:
-    """Render a ``concurrency_key`` strictly; None when it has no value.
+    """Render a ``concurrency_key`` strictly; None when it has no value (or is unset).
 
     Unlike :func:`_render_template`, an expression that fails or has no value
     is not left in place or rendered empty: a run whose key cannot be known
     must not share a key with every other such run.
     """
+    if not template:
+        return None
     failed = False
 
     def _replace(match: re.Match[str]) -> str:
@@ -788,22 +790,18 @@ class WorkflowEngine:
             return identity
         effective_user_id, effective_user_role = identity
 
-        key: str | None = None
-        if wf.concurrency_key:
-            key = render_concurrency_key(
-                wf.concurrency_key, {"steps": {}, **(initial_context or {})}
+        key = render_concurrency_key(wf.concurrency_key, {"steps": {}, **(initial_context or {})})
+        if wf.concurrency_key and key is None:
+            return self._unkeyed_run(
+                wf,
+                trigger_type=trigger_type,
+                trigger_detail=trigger_detail,
+                correlation_id=correlation_id,
+                user_id=effective_user_id,
+                user_role=effective_user_role,
+                run_id=run_id,
+                context=initial_context,
             )
-            if key is None:
-                return self._unkeyed_run(
-                    wf,
-                    trigger_type=trigger_type,
-                    trigger_detail=trigger_detail,
-                    correlation_id=correlation_id,
-                    user_id=effective_user_id,
-                    user_role=effective_user_role,
-                    run_id=run_id,
-                    context=initial_context,
-                )
 
         refused = await self._admit_or_defer(
             wf,
@@ -818,29 +816,17 @@ class WorkflowEngine:
             return refused
         dedup_key = _run_lock_key(wf, key)  # None: a concurrent run holds no lock
 
-        # Initialize run
-        run = WorkflowRun(
-            workflow_id=workflow_id,
-            tenant_id=self.config.tenant_id,
-            user_id=effective_user_id,
-            user_role=effective_user_role,
+        run = self._new_run(
+            wf,
             trigger_type=trigger_type,
             trigger_detail=trigger_detail,
             correlation_id=correlation_id,
-            # Pending, with no start time, until the lane slot is taken: a
-            # queued run is not running, and the stuck-run alert, the reaper
-            # and duration_ms all read `running` and started_at.
-            status=RunStatus.PENDING,
-            context={"steps": {}, **(initial_context or {})},
+            user_id=effective_user_id,
+            user_role=effective_user_role,
+            run_id=run_id,
+            context=initial_context,
+            rate_slot=rate_slot,
         )
-        if run_id:
-            run.id = run_id
-        if rate_slot is not None:
-            self._rate_slots[run.id] = rate_slot
-
-        # Record run in DB
-        self._persist_run_start(run, wf)
-
         logger.info(
             "Workflow started: %s (trigger=%s, run=%s)",
             _sanitize(workflow_id),
@@ -990,6 +976,41 @@ class WorkflowEngine:
                 )
         return effective_user_id, effective_user_role
 
+    def _new_run(
+        self,
+        wf: WorkflowDef,
+        *,
+        trigger_type: str,
+        trigger_detail: str,
+        correlation_id: str | None,
+        user_id: str,
+        user_role: str,
+        run_id: str | None,
+        context: dict[str, Any] | None,
+        rate_slot: float | None = None,
+    ) -> WorkflowRun:
+        """A new run of ``wf``, pending, recorded in the database."""
+        run = WorkflowRun(
+            workflow_id=wf.id,
+            tenant_id=self.config.tenant_id,
+            user_id=user_id,
+            user_role=user_role,
+            trigger_type=trigger_type,
+            trigger_detail=trigger_detail,
+            correlation_id=correlation_id,
+            # Pending, with no start time, until the lane slot is taken: a
+            # queued run is not running, and the stuck-run alert, the reaper
+            # and duration_ms all read `running` and started_at.
+            status=RunStatus.PENDING,
+            context={"steps": {}, **(context or {})},
+        )
+        if run_id:
+            run.id = run_id
+        if rate_slot is not None:
+            self._rate_slots[run.id] = rate_slot
+        self._persist_run_start(run, wf)
+        return run
+
     def _unkeyed_run(
         self,
         wf: WorkflowDef,
@@ -1008,20 +1029,16 @@ class WorkflowEngine:
         or overlap with, runs it has nothing to do with.
         """
         now = datetime.now(UTC)
-        run = WorkflowRun(
-            workflow_id=wf.id,
-            tenant_id=self.config.tenant_id,
-            user_id=user_id,
-            user_role=user_role,
+        run = self._new_run(
+            wf,
             trigger_type=trigger_type,
             trigger_detail=trigger_detail,
             correlation_id=correlation_id,
-            status=RunStatus.PENDING,
-            context={"steps": {}, **(context or {})},
+            user_id=user_id,
+            user_role=user_role,
+            run_id=run_id,
+            context=context,
         )
-        if run_id:
-            run.id = run_id
-        self._persist_run_start(run, wf)
         run.status = RunStatus.FAILED
         run.error_message = (
             f"concurrency_key {wf.concurrency_key!r} did not render to a value for this run"

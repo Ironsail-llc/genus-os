@@ -1023,7 +1023,9 @@ class TestSchedulerAndHooksWiring:
                 return 1 if self.hashes.get(key, {}).pop(field, None) is not None else 0
 
         fake_redis = _FakeStreamRedis()
-        wf_obj = SimpleNamespace(id="demo", concurrent=False, triggers=[])
+        wf_obj = SimpleNamespace(
+            id="demo", concurrent=False, concurrency_key="", max_concurrent_runs=0, triggers=[]
+        )
         wf_engine = MagicMock()
         wf_engine.get_workflow.return_value = wf_obj
         wf_engine.first_step_free_slots.return_value = None
@@ -1189,7 +1191,9 @@ class TestBreakersOperatorAPI:
         hooks = EventHooks(config, MagicMock(), workflow_engine=wf_engine)
         hooks._source_key = {"robothor:events:crm": "robothor:events:crm"}
         hooks.backlog.enqueue = AsyncMock(return_value=True)
-        wf_obj = SimpleNamespace(id="demo", concurrent=False, triggers=[])
+        wf_obj = SimpleNamespace(
+            id="demo", concurrent=False, concurrency_key="", max_concurrent_runs=0, triggers=[]
+        )
         redis_client = AsyncMock()
         await hooks._run_workflow(
             wf_obj,
