@@ -15,6 +15,7 @@ from typing import Any
 _THINK_BLOCK_RE = re.compile(r"(?is)<(think|thinking|reasoning)>.*?</\1>")
 _FENCE_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_-]*)[ \t]*\r?\n?(.*?)```", re.DOTALL)
 _WHOLE_FENCE_RE = re.compile(r"(?s)\A\s*```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?\s*```\s*\Z")
+_SOLE_JSON_FENCE_RE = re.compile(r"(?is)\A```(?:json)?[ \t]*\r?\n(.*?)```\Z")
 
 
 def strip_llm_wrappers(text: str) -> str:
@@ -108,3 +109,30 @@ def parse_llm_json(
         return top_level[0]
 
     raise json.JSONDecodeError("No valid JSON found in LLM response", cleaned, 0)
+
+
+def parse_sole_json_object(text: str) -> dict[str, Any] | None:
+    """The JSON object ``text`` consists of, or ``None``.
+
+    Strict, unlike :func:`parse_llm_json`: after surrounding whitespace is
+    removed, ``text`` must be exactly one JSON object, or exactly one fenced
+    code block (tagged ``json`` or untagged) holding exactly one. Prose around
+    it, a second object or block, an array, a scalar or invalid JSON all
+    answer ``None``, and so does an object holding ``NaN`` or ``Infinity``.
+    """
+    if not isinstance(text, str):
+        return None
+    body = text.strip()
+    fenced = _SOLE_JSON_FENCE_RE.match(body)
+    if fenced:
+        body = fenced.group(1).strip()
+    try:
+        # NaN / Infinity are not JSON, and JSONB rejects them: not an object.
+        value = json.loads(body, parse_constant=_reject_constant)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-finite constant {name}")

@@ -189,6 +189,14 @@ treat an exception as a refusal: a lookup that failed is not a clean list.
 The knowledge-base tools (`kb_*`) are engine tools, not imports: an agent
 that runs your plugin's workflow lists them in `tools_allowed`.
 
+In a workflow your plugin ships, an `agent` step whose answer is exactly one
+JSON object (or one fenced `json` or untagged block holding one, with only
+whitespace around it) exposes it as `steps.<id>.tool_output`, so a later
+condition or tool argument reads `{{ steps.<id>.tool_output.<field> }}`
+directly. Any other answer, and an object holding `NaN` or `Infinity`, leaves
+`tool_output` unset; the text is always in `steps.<id>.output_text`. The
+parsed answer is data only: only an `approval` step's decision can stop a run.
+
 ## Checking what loaded
 
 Plugin failures are logged at WARNING with the plugin name and the reason:
