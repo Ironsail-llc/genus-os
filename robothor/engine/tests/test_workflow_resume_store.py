@@ -68,7 +68,7 @@ def test_claim_charges_the_run_and_closes_its_in_flight_steps(dsn):
         store, me = ResumeStore(tenant), "me-" + uuid4().hex
         assert [r for r, _ in store.interrupted()] == [run_id]
 
-        claim = store.claim(run_id, me, lambda _: False)
+        claim = store.claim(run_id, me)
         assert claim.outcome == "claimed"
         assert claim.resumes == 1
         assert claim.in_flight == [("think", "agent")]
@@ -78,7 +78,7 @@ def test_claim_charges_the_run_and_closes_its_in_flight_steps(dsn):
         # Held by a live engine now: nobody else claims it.
         store.hold(me)
         other = ResumeStore(tenant)
-        assert other.claim(run_id, "other-" + uuid4().hex, lambda _: False).outcome == "live"
+        assert other.claim(run_id, "other-" + uuid4().hex).outcome == "live"
 
         assert store.supersede_agent_runs(claim.run, ["think"], "Cancelled: superseded") == 1
         with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
