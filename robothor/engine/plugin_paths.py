@@ -167,12 +167,14 @@ def _candidates(token: str) -> list[str]:
     return out
 
 
-#: What can make a wildcard match names starting with a dot: the options
-#: themselves, the builtins that set shell options, and the constructs that
-#: build a command this gate cannot read (so it cannot rule the options out).
+#: Names that turn a shell's leading-dot rule off, or carry options into a
+#: child shell: the options themselves, and the variables bash and sh read
+#: their options or a startup file from.
 _DOTFILE_GLOBBING = re.compile(
-    r"dotglob|GLOBIGNORE|glob_?dots|\bshopt\b|\bsetopt\b|\beval\b|\$\(|`", re.IGNORECASE
+    r"dotglob|GLOBIGNORE|glob_?dots|BASHOPTS|SHELLOPTS|BASH_ENV", re.IGNORECASE
 )
+#: Words that set shell options or run text this gate has not read.
+_OPTION_SETTERS = frozenset({"shopt", "setopt", "eval", "source"})
 #: `bash -O <option>` and `set -o <option>`: an option flag counts only in a
 #: segment that runs a shell or `set`, so `curl -o out.json` is not one.
 _OPTION_FLAGS = frozenset({"-O", "+O", "-o", "+o"})
@@ -180,24 +182,37 @@ _OPTION_TAKERS = frozenset({"set", "sh", "bash", "dash", "zsh", "ksh"})
 
 
 def _may_glob_dotfiles(command: str, segments: list[list[str]]) -> bool:
-    """True unless the command plainly leaves the shell's leading-dot rule on.
+    """True unless the command is plain enough to know the leading-dot rule holds.
 
-    Judged on the raw text AND on the words `shlex` hands back. The raw text
-    alone is not enough: ``shopt -s dot''glob`` runs ``shopt -s dotglob``, and
-    only the de-quoted word spells the option. Anything that sets a shell
-    option, or assembles a command at run time (``eval``, ``$(...)``,
-    backticks), is taken as possibly turning the rule off: this gate cannot
-    resolve it, and a wildcard it wrongly narrowed would be a write it let
-    through.
+    This fails closed. A wildcard is narrowed to non-dot names only for a
+    command whose every word is written out; anything else is judged as before,
+    with each wildcard taken at its widest:
+
+    - any ``$`` or backtick. A name can be assembled at run time
+      (``declare GLOB${x}IGNORE=1``, ``$'\x49'``, ``$(...)``), so no expansion
+      at all is trusted;
+    - an option or option-carrying variable named anywhere, in the raw text, in
+      the de-quoted words (``shopt -s dot''glob`` only spells it there) or in a
+      brace expansion (``declare GLOB{IGNORE,X}=1``);
+    - a word that sets options or runs unread text (``shopt``, ``setopt``,
+      ``eval``, ``source``, a leading ``.``), an ``ENV=`` assignment, or an
+      option flag on a shell or on ``set``.
     """
-    if _DOTFILE_GLOBBING.search(command):
+    from robothor.engine.secret_paths import _expand_braces
+
+    if "$" in command or "`" in command or _DOTFILE_GLOBBING.search(command):
         return True
     for segment in segments:
-        takes_options = any(tok.rsplit("/", 1)[-1] in _OPTION_TAKERS for tok in segment)
-        for token in segment:
-            if _DOTFILE_GLOBBING.search(token):
+        names = [tok.rsplit("/", 1)[-1] for tok in segment]
+        if names[:1] == ["."]:
+            return True
+        takes_options = any(name in _OPTION_TAKERS for name in names)
+        for token, name in zip(segment, names, strict=True):
+            if name in _OPTION_SETTERS or token.startswith("ENV="):
                 return True
             if takes_options and token in _OPTION_FLAGS:
+                return True
+            if any(_DOTFILE_GLOBBING.search(word) for word in _expand_braces(token)):
                 return True
     return False
 

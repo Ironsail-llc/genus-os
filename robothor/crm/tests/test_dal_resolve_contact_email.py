@@ -121,7 +121,7 @@ def test_the_record_s_own_address_beats_the_owner_name_heuristic():
         patch("robothor.owner_config.load_owner_config", return_value=owner_cfg),
         patch.object(dal, "_safe_audit"),
     ):
-        dal.resolve_contact("email", "bob@example.com", "Philip", "acme")
+        dal.resolve_contact("email", "bob@example.com", "Alice", "acme")
 
     owner.assert_not_called()
     search.assert_not_called()
@@ -142,7 +142,7 @@ def test_the_owner_name_heuristic_still_applies_when_no_record_carries_the_addre
         patch("robothor.owner_config.load_owner_config", return_value=owner_cfg),
         patch.object(dal, "_safe_audit"),
     ):
-        dal.resolve_contact("email", "new-address@example.com", "Philip", "acme")
+        dal.resolve_contact("email", "new-address@example.com", "Alice", "acme")
 
     search.assert_not_called()
     assert _upsert_params(cur)[-1] == "p-owner"
