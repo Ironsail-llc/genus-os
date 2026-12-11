@@ -10,6 +10,7 @@ against the real test database; each test rolls back unless it says otherwise.
 
 from __future__ import annotations
 
+import json
 import threading
 import uuid
 from typing import Any
@@ -356,6 +357,52 @@ class TestResolveCompanyByIdentifier:
         theirs = resolve_company_by_identifier(SYSTEM, ident, name="Acme", tenant_id=other_tenant)
         assert theirs["created"] is True
         assert theirs["id"] != mine["id"]
+
+
+# ── tool results through the handler: JSON-safe ─────────────────────────────
+
+
+class TestToolResultsAreJsonSafe:
+    """The engine stores a write's result in its effect ledger as JSON. A row
+    that still carries a datetime fails that, after the write, and the tool
+    answers "outcome unknown" for a message that exists."""
+
+    async def _tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        from robothor.engine.tools.dispatch import _execute_tool
+
+        result = await _execute_tool(name, args, tenant_id=DEFAULT_TENANT, user_role="service")
+        assert "error" not in result, result
+        json.dumps(result)  # strict: no default=
+        return result
+
+    @pytest.mark.asyncio
+    async def test_all_four_tools(self, db_cursor, mock_get_connection):
+        person = await self._tool(
+            "resolve_person_by_identifier",
+            {"system": SYSTEM, "identifier": _ext("user"), "firstName": "Alice"},
+        )
+        again = await self._tool(
+            "resolve_person_by_identifier", {"system": SYSTEM, "identifier": "x-none"}
+        )
+        assert again["created"] is True
+        await self._tool(
+            "resolve_company_by_identifier",
+            {"system": SYSTEM, "identifier": _ext("org"), "name": "Acme"},
+        )
+        convo = await self._tool(
+            "create_conversation",
+            {
+                "subject": "Refund",
+                "externalSystem": SYSTEM,
+                "externalId": _ext("ticket"),
+                "personId": person["id"],
+            },
+        )
+        msg = {"conversationId": convo["id"], "content": "hello", "externalId": "m-1"}
+        first = await self._tool("create_message", msg)
+        repeat = await self._tool("create_message", msg)
+        assert first["created"] is True and repeat["created"] is False
+        assert repeat["id"] == first["id"]
 
 
 # ── identity data scoping (a restricted session) ─────────────────────────────
