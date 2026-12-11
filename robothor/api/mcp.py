@@ -558,12 +558,7 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "dueAt": {"type": "string", "description": "Due date (ISO 8601)"},
                     "followUpAt": {
                         "type": "string",
-                        "description": (
-                            "When to follow up: ISO 8601 date-time with a timezone "
-                            "(e.g. 2026-01-05T09:00:00Z). The task stays out of the "
-                            "queues until then, and the engine emits one task.due "
-                            "event on the crm stream when it passes."
-                        ),
+                        "description": "ISO 8601 with timezone; emits task.due",
                     },
                     "personId": {"type": "string", "description": "Person UUID to link"},
                     "companyId": {"type": "string", "description": "Company UUID to link"},
@@ -663,12 +658,7 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "dueAt": {"type": "string"},
                     "followUpAt": {
                         "type": "string",
-                        "description": (
-                            "Set or move the follow-up time: ISO 8601 date-time with a "
-                            "timezone. The engine emits one task.due event on the crm "
-                            "stream when it passes; a new time arms it again. null or "
-                            "an empty string clears it."
-                        ),
+                        "description": "ISO 8601 with timezone; emits task.due; null clears",
                     },
                     "personId": {"type": "string"},
                     "companyId": {"type": "string"},
