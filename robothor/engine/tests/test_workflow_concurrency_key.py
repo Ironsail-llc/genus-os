@@ -388,3 +388,78 @@ class TestKeyedRuns:
 
         assert same.status == RunStatus.SKIPPED
         assert [r.status for r in results] == [RunStatus.COMPLETED] * 2
+
+
+# ── Review: no lock-order stall, no run started during a stop ───────
+
+
+class TestWaitGivesUpItsLaneSlot:
+    @pytest.mark.asyncio
+    async def test_a_cron_holding_the_agent_and_waiting_for_a_slot_is_not_stalled(
+        self, engine_config, monkeypatch
+    ):
+        # The cron takes the agent's lock, then queues for the only background
+        # slot, which the workflow holds while its step waits for that lock.
+        from robothor.engine import lanes
+
+        monkeypatch.setattr(lanes, "_LANES", lanes.ExecutionLanes(background_limit=1))
+        agent = _GatedAgent()
+        agent.gate("evt-1").set()
+        engine = _engine(engine_config, agent, _definition(timeout_seconds=5) | {"triggers": []})
+        load, deliver = _patch_agent(_agent_config())
+        cron_ran = asyncio.Event()
+
+        def background_active() -> int:
+            return int(lanes.get_lanes().snapshot()["background"]["active"])
+
+        async def cron_waiting_for_a_slot() -> None:
+            try:
+                async with lanes.run_slot(lanes.Lane.BACKGROUND):
+                    cron_ran.set()
+            finally:
+                await dedup.release(AGENT)
+
+        assert await dedup.try_acquire(AGENT)
+        with load, deliver:
+            run_task = asyncio.ensure_future(
+                engine.execute(
+                    "example-intake",
+                    trigger_type="cron",
+                    initial_context={"event": {"id": "evt-1"}},
+                )
+            )
+            await _until(lambda: background_active() == 1)
+            cron = asyncio.ensure_future(cron_waiting_for_a_slot())
+            await asyncio.wait_for(cron_ran.wait(), timeout=2)
+            run = await run_task
+            await cron
+
+        assert run.status == RunStatus.COMPLETED
+        assert _step(run).status == WorkflowStepStatus.COMPLETED
+        assert background_active() == 0  # every slot given back, none twice
+
+
+class TestKeyedStop:
+    @pytest.mark.asyncio
+    async def test_a_stop_starts_no_further_run_of_a_key(self, engine_config):
+        agent = _GatedAgent()
+        engine = _keyed_engine(engine_config, agent)
+        hooks, runs = _hooks(engine_config, engine)
+        load, deliver = _patch_agent(_agent_config())
+        with load, deliver:
+            await _deliver(hooks, "a1", "A")
+            await _deliver(hooks, "a2", "A")
+            await _until(lambda: agent.started == ["a1"])
+            stopping = asyncio.ensure_future(hooks.backlog.stop(timeout=1))
+            await asyncio.sleep(0.05)
+            agent.gate("a1").set()  # a1 ends inside the stop's grace window
+            await stopping
+
+        # a2 never started: it stays in the backlog, unclaimed, for the next start.
+        assert agent.started == ["a1"]
+        redis = hooks.redis  # type: ignore[attr-defined]
+        key = hooks.backlog.key("example-intake")
+        entries = await redis.xrange(key, min="-", max="+")
+        assert len(entries) == 1
+        started = await redis.hget(hooks.backlog.started_key("example-intake"), entries[0][0])
+        assert started is None
