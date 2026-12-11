@@ -419,6 +419,16 @@ class TestWaitGivesUpItsLaneSlot:
             finally:
                 await dedup.release(AGENT)
 
+        # The step has reached its agent wait, with the run inside its slot.
+        reached = asyncio.Event()
+        real_acquire = engine._acquire_agent_instance
+
+        async def acquire(*args: Any, **kwargs: Any) -> Any:
+            reached.set()
+            return await real_acquire(*args, **kwargs)
+
+        engine._acquire_agent_instance = acquire  # type: ignore[method-assign]
+
         assert await dedup.try_acquire(AGENT)
         with load, deliver:
             run_task = asyncio.ensure_future(
@@ -428,7 +438,7 @@ class TestWaitGivesUpItsLaneSlot:
                     initial_context={"event": {"id": "evt-1"}},
                 )
             )
-            await _until(lambda: background_active() == 1)
+            await asyncio.wait_for(reached.wait(), timeout=5)
             cron = asyncio.ensure_future(cron_waiting_for_a_slot())
             await asyncio.wait_for(cron_ran.wait(), timeout=2)
             run = await run_task

@@ -193,6 +193,9 @@ class WorkflowBacklog:
         # (the head is running), and the run slots the keys share.
         self._chains: dict[str, dict[str, deque[tuple[str, dict[str, str]]]]] = {}
         self._slots: dict[str, asyncio.Semaphore] = {}
+        # Set by stop(): a keyed chain starts no further run, so an entry it
+        # had not started stays in Redis, unclaimed, for the next start.
+        self._stopping = False
 
     def bind(self, redis_client: Any) -> None:
         self._redis = redis_client
@@ -294,6 +297,7 @@ class WorkflowBacklog:
 
         Whatever has not finished stays in Redis for the next start.
         """
+        self._stopping = True
         drainers = list(self._drainers.values())
         for task in drainers:
             task.cancel()
@@ -313,6 +317,7 @@ class WorkflowBacklog:
         self._seen.clear()
         self._chains.clear()
         self._slots.clear()
+        self._stopping = False
 
     def _start(self, workflow_id: str) -> None:
         wake = self._wake.setdefault(workflow_id, asyncio.Event())
@@ -462,9 +467,11 @@ class WorkflowBacklog:
             self._slots[wf.id] = slots
         scope = f"workflow:{wf.id}"
         try:
-            while queue:
+            while queue and not self._stopping:
                 msg_id, fields = queue[0]
                 async with slots:
+                    if self._stopping:
+                        return
                     stopped = False
                     while check_workflow_breaker(
                         scope, tenant_id=self.tenant_id, record_stop=not stopped
