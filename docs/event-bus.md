@@ -271,7 +271,8 @@ with the other hook fields in `docs/agents/schema.yaml`.
 A workflow with a `hook` trigger gets the event as its run's `event` context
 (`type`, `stream`, `delivery_id`, the parsed `payload`, and `id` for webhook
 events), so its steps
-can template it, and its trigger takes the same `requeue_if_busy` option, or
+can template it (an `agent` step's message receives each templated value
+inside an `<untrusted_content>` boundary too), and its trigger takes the same `requeue_if_busy` option, or
 `concurrent: true` to let its runs overlap. A workflow's event is written to
 that workflow's backlog in Redis before it is acknowledged, and runs from there
 in arrival order, at the workflow's tool-call rate limit, across restarts,
