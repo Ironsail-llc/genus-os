@@ -599,11 +599,6 @@ def escalation_target(agent_id: str) -> str:
     return (cfg.escalates_to or "") if cfg is not None else ""
 
 
-def run_mode(ctx: ToolContext) -> str:
-    """The calling run's mode: ``live`` unless the run carries another (``shadow``)."""
-    return str(getattr(ctx, "mode", "") or "live")
-
-
 def _escalation_body(summary: str, case: dict[str, Any], agent_id: str) -> str:
     import json as _json
 
@@ -616,9 +611,7 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
     """Hand a case to this agent's ``escalates_to`` agent as a task assigned to it.
 
     The task carries the case in its body and the tag ``escalation``; its
-    ``task.assigned`` event starts the target through its hook. In shadow the
-    task is recorded but not assigned (tagged ``shadow`` and
-    ``would-escalate``), so nothing starts.
+    ``task.assigned`` event starts the target through its hook.
     """
     from robothor.crm.dal import create_task
 
@@ -637,10 +630,7 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
             ),
             "retryable": False,
         }
-    shadow = run_mode(ctx) == "shadow"
     tags = ["escalation"] + [str(t) for t in (args.get("tags") or []) if str(t) != "escalation"]
-    if shadow:
-        tags += ["shadow", "would-escalate"]
     task_id = await asyncio.to_thread(
         create_task,
         title=f"Escalation: {summary[:120]}",
@@ -648,7 +638,7 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
         person_id=args.get("personId"),
         company_id=args.get("companyId"),
         created_by_agent=ctx.task_author_override or ctx.agent_id,
-        assigned_to_agent=None if shadow else target,
+        assigned_to_agent=target,
         tags=tags,
         tenant_id=ctx.tenant_id,
     )
@@ -656,13 +646,7 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
         return task_id
     if not task_id:
         return {"error": "Failed to create the escalation task", "retryable": False}
-    result: dict[str, Any] = {
-        "id": task_id,
-        "assigned_to_agent": None if shadow else target,
-    }
-    if shadow:
-        result.update({"shadow": True, "would_escalate_to": target})
-    return result
+    return {"id": task_id, "assigned_to_agent": target}
 
 
 @_handler("get_task")

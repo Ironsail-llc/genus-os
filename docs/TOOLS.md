@@ -384,9 +384,7 @@ not the total. Neither counts a task snoozed until a future follow-up. Use
 JSON) in its body, linked to `personId` and `companyId` when given, and returns
 `{id, assigned_to_agent}`. That agent starts when its manifest hooks
 `crm` / `task.assigned` for itself ([Event Bus](event-bus.md#a-task-assigned-to-an-agent-starts-it)).
-With no `escalates_to` it returns an error and creates nothing. A run in
-shadow mode records the task unassigned, tagged `shadow` and `would-escalate`,
-and returns `shadow: true` with `would_escalate_to`, so no agent starts. Use it
+With no `escalates_to` it returns an error and creates nothing. Use it
 rather than `create_task` when the case belongs to whoever this agent escalates
 to: the manifest, not the model, names the target.
 
