@@ -154,27 +154,89 @@ def mode_scoped(run: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]
     return scoped
 
 
+#: What :func:`_read_operator_file` returns for a file that exists but cannot
+#: be used: unreadable, not YAML, or not a mapping of agent ids to entries.
+_UNREADABLE = object()
+
+
+def _read_operator_file(workspace: Path | str) -> Any:
+    """The operator's ``.robothor/config.yaml``, read from disk now.
+
+    Deliberately NOT the config layer's cached loader: that one is keyed on
+    the file's mtime, and on a host bind mount new content is visible while
+    ``st_mtime`` lags by over a minute (two edits in one tick look like none).
+    The mode is the only stop between an agent and the outside world, so a
+    switch must take effect on the next run. The file is tiny; it is read once
+    per run (:func:`enter_run_mode`).
+
+    Returns the mapping, ``None`` when there is no file, or :data:`_UNREADABLE`.
+    """
+    path = Path(workspace) / ".robothor" / "config.yaml"
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.error("Operator config unreadable (%s); agents run in shadow", type(exc).__name__)
+        return _UNREADABLE
+    try:
+        import yaml
+
+        data = yaml.safe_load(text)
+    except Exception as exc:  # noqa: BLE001 - any parse failure is the same answer
+        logger.error("Operator config is not YAML (%s); agents run in shadow", type(exc).__name__)
+        return _UNREADABLE
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        logger.error("Operator config is not a mapping; agents run in shadow")
+        return _UNREADABLE
+    return data
+
+
+def _operator_override(agent_id: str, workspace: Path | str | None) -> tuple[str | None, bool]:
+    """``(mode the operator file names or None, whether the file is unusable)``."""
+    if not workspace:
+        return None, False
+    project = _read_operator_file(workspace)
+    if project is None:
+        return None, False
+    if project is _UNREADABLE:
+        return None, True
+    for key in (agent_id, "_all"):
+        entry = project.get(key)
+        if entry is None:
+            continue
+        if not isinstance(entry, dict):
+            logger.error("Operator config entry is not a mapping; this agent runs in shadow")
+            return None, True
+        if "mode" in entry:
+            return normalize_mode(entry["mode"]), False
+    return None, False
+
+
 def operator_mode(agent_id: str, workspace: Path | str | None) -> str | None:
     """The mode the operator's ``.robothor/config.yaml`` names, or None.
 
-    The agent's own entry wins over ``_all``. Read through the same cached
-    loader the config layering uses, so an edit is seen on the next run.
+    The agent's own entry wins over ``_all``. Read fresh from disk (see
+    :func:`_read_operator_file`); an unusable file answers ``shadow``.
     """
-    if not workspace:
-        return None
-    from robothor.engine.config import _load_project_config
-
-    project = _load_project_config(Path(workspace))
-    for key in (agent_id, "_all"):
-        entry = project.get(key)
-        if isinstance(entry, dict) and "mode" in entry:
-            return normalize_mode(entry["mode"])
-    return None
+    mode, unusable = _operator_override(agent_id, workspace)
+    return SHADOW if unusable else mode
 
 
 def resolve_mode(config: AgentConfig, workspace: Path | str | None) -> str:
-    """This agent's own mode: the operator's override, else the manifest's."""
-    return operator_mode(config.id, workspace) or normalize_mode(getattr(config, "mode", None))
+    """This agent's own mode: the operator's override, else the manifest's.
+
+    An operator file that exists but cannot be used fails cautious, the rule
+    an unknown mode value already follows: the agent runs in ``shadow``, or
+    stays ``off`` if its manifest says so. It is never loosened to live.
+    """
+    manifest = normalize_mode(getattr(config, "mode", None))
+    mode, unusable = _operator_override(config.id, workspace)
+    if unusable:
+        return effective_mode(manifest, SHADOW)
+    return mode or manifest
 
 
 async def enter_run_mode(config: AgentConfig, workspace: Path | str | None) -> str:
