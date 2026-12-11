@@ -362,6 +362,22 @@ optional:
       Declarative list of secret keys this agent depends on. Validated by
       validate_agents.py (check M) and cross-referenced by vault audit.
     example: ["OPENROUTER_API_KEY", "ROBOTHOR_TELEGRAM_BOT_TOKEN"]
+  mode:
+    type: string
+    enum: ["off", "shadow", "live"]
+    default: live
+    description: >
+      Whether the agent acts. `live` (the default) is ordinary behaviour.
+      `shadow` runs the agent as normal, with reads and internal records, but
+      any tool call that would act outside the platform (a message to a
+      person, a write in an external system) is recorded on the run step with
+      its full arguments and not executed; the model is told it was recorded
+      in shadow. `off` does not run the agent: a run or workflow step that
+      targets it ends `skipped` with "Not run". Write `"off"` quoted (a bare
+      off is read as false, which the loader also takes as off). An operator
+      overrides it without a release in `.robothor/config.yaml` under the
+      agent's id (or `_all`). A sub-agent is never less cautious than the run
+      that spawned it.
   role:
     type: string
     description: >

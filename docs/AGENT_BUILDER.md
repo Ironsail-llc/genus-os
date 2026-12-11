@@ -736,6 +736,54 @@ curl -XPOST localhost:18800/api/admin/scheduler/reconcile   # needs engine:contr
 The watchdog reconciles every five minutes anyway, so a restart is never
 required — it is just the impatient version of waiting.
 
+### Shadow mode
+
+A new agent should run beside today's work before it acts. The top-level
+manifest key `mode` decides:
+
+| `mode` | What happens |
+| --- | --- |
+| `live` (default) | The agent runs and acts. |
+| `shadow` | The agent runs as normal: it reasons, reads, and makes internal records (CRM, memory, knowledge). A tool call that would act **outside** the platform is not executed. |
+| `"off"` | The agent does not run. A run or workflow step that targets it ends with "Not run: agent '…' is switched off (mode: off)", never "completed". Quote it: a bare `off` is YAML for false (which the loader also reads as off). |
+
+Outward means a message to a person or a write in an external system: the
+connected mail, calendar and chat sends, tracker and code-host writes,
+`git_push`, `make_call`, `send_file`, MCP and federated calls, a child
+tenant's write tools, `run_workflow`, the browser and desktop input, any MCP
+adapter tool not declared read-only, every plugin tool its plugin declares
+`outward` ([Plugins](PLUGINS.md#a-tool-that-acts-outside-the-platform)), and
+an `exec`/`execute_code` command that sends an HTTP write. Reads, `web_fetch`
+and `web_search`, and messages between agents are not outward.
+
+A shadowed call is recorded on the run step like any other tool call, under
+its own tool name, with its complete arguments (credentials redacted as
+always), and returns to the model:
+
+```json
+{"shadow": true, "recorded": true, "executed": false, "tool": "<name>",
+ "note": "Not executed: this agent is in shadow mode. ..."}
+```
+
+Run verification treats that step as not done, so an "I sent it" against it
+is never verified. To list what an agent would have done, select its tool
+steps whose `tool_output` has `"shadow": true`.
+
+**Switching without a release.** The operator's `.robothor/config.yaml` in
+the workspace has the last word, read at the start of every run:
+
+```yaml
+my-agent:
+  mode: live      # promote it
+_all:
+  mode: shadow    # or hold every agent that has no entry of its own
+```
+
+**Down the tree.** A run started inside a shadow run (a spawned sub-agent) is
+in shadow whatever its own mode says: shadow only widens, never narrows to
+live. A workflow `tool` step names no agent and is never shadowed; to rehearse
+a workflow, put its outward work in an agent step.
+
 ### Step 5 (or instead of 1–4): the Helm's agent builder
 
 `/api/agent-manifests` is the same flow from the browser, with no ssh session
