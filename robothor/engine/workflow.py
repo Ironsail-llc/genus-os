@@ -57,6 +57,7 @@ if TYPE_CHECKING:
 from robothor.engine import workflow_budget  # noqa: E402
 from robothor.engine.lanes import Lane, run_slot  # noqa: E402
 from robothor.engine.sanitize import sanitize_log as _sanitize  # noqa: E402
+from robothor.engine.untrusted import wrap_untrusted  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -279,10 +280,12 @@ def _retry_delay(attempt: int) -> int:
     return _RETRY_BACKOFF_SECONDS[min(attempt, len(_RETRY_BACKOFF_SECONDS) - 1)]
 
 
-def _render_template(template: str, context: dict[str, Any]) -> str:
+def _render_template(template: str, context: dict[str, Any], *, untrusted_source: str = "") -> str:
     """Render {{ expr }} templates against context dict.
 
     Safe because workflow YAMLs are checked into git (same trust as agent manifests).
+    With ``untrusted_source`` (an agent step's message), every non-empty value
+    read from the event or a prior step is wrapped inline as untrusted content.
     """
 
     def _replace(match: re.Match[str]) -> str:
@@ -292,12 +295,52 @@ def _render_template(template: str, context: dict[str, Any]) -> str:
             if result is None:
                 logger.debug("Template %r has no value: rendered empty", expr)
                 return ""
+            origins = _untrusted_origins(expr, context) if untrusted_source else []
+            if origins and str(result):
+                source = f"{untrusted_source}:{','.join(origins)}"
+                return wrap_untrusted(str(result), source, inline=True)
             return str(result)
         except Exception as e:
             logger.warning("Template eval failed for '%s': %s", expr, e)
             return str(match.group(0))
 
     return str(_TEMPLATE_RE.sub(_replace, template))
+
+
+def _untrusted_origins(expr: str, context: dict[str, Any]) -> list[str]:
+    """Where a template value comes from: ``event`` and/or ``steps.<id>``."""
+    try:
+        tree = _ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return []
+    known = context.get("steps") or {}
+    origins: list[str] = []
+    bare_steps = False
+    for node in _ast.walk(tree):
+        path: list[str] = []
+        while isinstance(node, (_ast.Attribute, _ast.Subscript)):
+            if isinstance(node, _ast.Attribute):
+                path.insert(0, node.attr)
+            elif isinstance(node.slice, _ast.Constant):
+                path.insert(0, str(node.slice.value))
+            else:
+                path.clear()
+            node = node.value
+        if not isinstance(node, _ast.Name) or node.id not in ("event", "steps"):
+            continue
+        origin = node.id
+        if node.id == "steps":
+            if not path:
+                bare_steps = True  # the name alone, or a chain we cannot name
+                continue
+            # A step id may itself contain dots (parallel branches): longest match.
+            ids = [".".join(path[:n]) for n in range(len(path), 0, -1)]
+            origin = "steps." + next((i for i in ids if i in known), path[0])
+        if origin not in origins:
+            origins.append(origin)
+    if bare_steps and not any(o.startswith("steps.") for o in origins):
+        origins.append("steps")
+    return origins
 
 
 def _eval_condition(expression: str, value: Any) -> bool:
@@ -1495,7 +1538,10 @@ class WorkflowEngine:
 
         try:
             # Render message template — warmup handled centrally by runner.execute()
-            message = _render_template(step.message, run.context)
+            # Event and prior-step values reach the model as untrusted content.
+            message = _render_template(
+                step.message, run.context, untrusted_source=f"workflow:{run.workflow_id}"
+            )
 
             agent_run = await self.runner.execute(
                 agent_id=step.agent_id,
