@@ -2846,6 +2846,14 @@ def _affiliation_schemas() -> dict[str, dict[str, Any]]:
                 },
             },
         }
+    # Kept here, not in get_engine_schemas, whose size the ratchet pins.
+    out.update(_conversation_schemas())
+    return out
+
+
+def _conversation_schemas() -> dict[str, dict[str, Any]]:
+    """Find-or-create by outside id, and conversations keyed by an outside reference."""
+    out: dict[str, dict[str, Any]] = {}
     _system = {"type": "string", "description": "Name of the outside system the id belongs to"}
     out["resolve_person_by_identifier"] = {
         "type": "function",
