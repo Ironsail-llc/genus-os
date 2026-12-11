@@ -37,6 +37,13 @@ class FakeRedis:
     async def get(self, key):
         return self.kv.get(key)
 
+    async def scan_iter(self, match=None, count=None):  # noqa: ARG002
+        import fnmatch
+
+        for key in list(self.kv):
+            if match is None or fnmatch.fnmatchcase(key, match):
+                yield key
+
 
 def _make_run(status: str = "completed") -> MagicMock:
     run = MagicMock()
@@ -145,13 +152,22 @@ class TestOncePerAssignment:
         assert _started(hooks) == ["example-agent"]
 
     @pytest.mark.asyncio
-    async def test_replay_of_the_same_entry_runs_again(self, engine_config):
-        """A pending entry replayed after a restart is the same assignment, not a duplicate."""
+    async def test_replay_of_an_entry_whose_run_started_starts_nothing(self, engine_config):
+        """A restart replay of an assignment that already ran is not a second run."""
         hooks = _hooks(engine_config, _trigger("example-agent"))
         redis = FakeRedis()
         await _fire(hooks, _event("example-agent"), redis, b"1-0")
         await _fire(hooks, _event("example-agent"), redis, b"1-0")
-        assert _started(hooks) == ["example-agent", "example-agent"]
+        assert _started(hooks) == ["example-agent"]
+
+    @pytest.mark.asyncio
+    async def test_replay_of_an_entry_that_never_ran_runs(self, engine_config):
+        """The engine stopped after reading the entry and before the run started."""
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        redis = FakeRedis()
+        await _fire(hooks, _event("example-agent"), redis, b"1-0", busy={"example-agent"})
+        await _fire(hooks, _event("example-agent"), redis, b"1-0")
+        assert _started(hooks) == ["example-agent"]
 
     @pytest.mark.asyncio
     async def test_reassigned_away_and_back_starts_again(self, engine_config):
@@ -257,3 +273,156 @@ class TestRunCarriesTheTask:
             )
         assert run.task_id == TASK_ID
         assert create_run.call_args.args[0].task_id == TASK_ID
+
+
+def _task(assignee: str = "example-agent", status: str = "TODO", task_id: str = TASK_ID):
+    return {
+        "id": task_id,
+        "assigned_to_agent": assignee,
+        "status": status,
+        "tags": ["escalation"],
+        "person_id": None,
+        "company_id": None,
+        "created_by_agent": "intake",
+        "created_at": "2026-12-11T10:00:00+00:00",
+    }
+
+
+async def _sweep(hooks, redis, task=None, breaker_open=False):
+    with (
+        patch("robothor.engine.hooks.try_acquire", return_value=True),
+        patch("robothor.engine.hooks.release", new_callable=AsyncMock),
+        patch("robothor.engine.hooks.deliver", new_callable=AsyncMock),
+        patch("robothor.engine.config.load_agent_config", return_value=None),
+        patch("robothor.engine.fleet_breakers.check_hook_breaker", return_value=breaker_open),
+        patch("robothor.crm.dal.get_task", return_value=task),
+    ):
+        return await hooks.sweep_assignments(redis)
+
+
+class TestExactlyOneRunPerAssignment:
+    """E6: one assignment, one run, however many deliveries reach the engine."""
+
+    @pytest.mark.asyncio
+    async def test_concurrent_deliveries_of_one_assignment_start_one_run(self, engine_config):
+        import asyncio
+
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        redis = FakeRedis()
+        deliveries = [b"1-0", b"1-0", b"1-0", b"2-0", b"3-0"]
+        await asyncio.gather(*(_fire(hooks, _event("example-agent"), redis, m) for m in deliveries))
+        assert _started(hooks) == ["example-agent"]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_run_is_not_retried_for_the_same_assignment(self, engine_config):
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        hooks.runner.execute = AsyncMock(return_value=_make_run("failed"))
+        redis = FakeRedis()
+        await _fire(hooks, _event("example-agent"), redis)
+        assert _started(hooks) == ["example-agent"]
+        redis.xadd.assert_not_awaited()
+
+    def test_identical_hooks_on_one_agent_load_once(self, tmp_path):
+        import yaml
+
+        from robothor.engine.hooks import build_event_triggers
+
+        agents = tmp_path / "agents"
+        agents.mkdir()
+        hook = {
+            "stream": "crm",
+            "event_type": "task.assigned",
+            "match": {"assigned_to_agent": "main"},
+        }
+        (agents / "main.yaml").write_text(yaml.dump({"id": "main", "hooks": [hook, dict(hook)]}))
+        triggers = build_event_triggers(agents)
+        assert len(triggers["crm"]) == 1
+
+
+class TestAPendingAssignmentSurvivesARestart:
+    """E7: an assignment that could not run yet is run later, once."""
+
+    @pytest.mark.asyncio
+    async def test_busy_then_restart_then_the_run_happens_once(self, engine_config):
+        redis = FakeRedis()
+        first = _hooks(engine_config, _trigger("example-agent"))
+        registry = MagicMock()
+        await _fire(
+            first, _event("example-agent"), redis, b"1-0", busy={"example-agent"}, registry=registry
+        )
+        assert _started(first) == []
+        requeued = registry.spawn.call_args.args[0]
+        requeued.close()  # the engine restarts before the delayed re-add fires
+
+        restarted = _hooks(engine_config, _trigger("example-agent"))
+        await _sweep(restarted, redis, task=_task())
+        assert _started(restarted) == ["example-agent"]
+        assert restarted.runner.execute.await_args.kwargs["run_task_id"] == TASK_ID
+
+        # A second sweep, and a late requeued copy, start nothing more.
+        await _sweep(restarted, redis, task=_task())
+        copy = {
+            k.encode(): str(v).encode()
+            for k, v in {
+                **{k.decode(): v.decode() for k, v in _event("example-agent").items()},
+                "_retry_agents": "example-agent",
+                "_busy_requeue_count": "1",
+                "_assignment_entry": "1-0",
+            }.items()
+        }
+        await _fire(restarted, copy, redis, b"9-0")
+        assert _started(restarted) == ["example-agent"]
+
+    @pytest.mark.asyncio
+    async def test_breaker_open_then_closed_runs_once(self, engine_config):
+        redis = FakeRedis()
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        registry = MagicMock()
+        with patch("robothor.engine.fleet_breakers.check_hook_breaker", return_value=True):
+            await _fire(hooks, _event("example-agent"), redis, b"1-0", registry=registry)
+        assert _started(hooks) == []
+        registry.spawn.call_args.args[0].close()
+
+        await _sweep(hooks, redis, task=_task(), breaker_open=True)
+        assert _started(hooks) == []
+        await _sweep(hooks, redis, task=_task(), breaker_open=False)
+        await _sweep(hooks, redis, task=_task(), breaker_open=False)
+        assert _started(hooks) == ["example-agent"]
+
+    @pytest.mark.asyncio
+    async def test_requeue_and_sweep_together_run_once(self, engine_config):
+        import asyncio
+
+        redis = FakeRedis()
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        registry = MagicMock()
+        await _fire(
+            hooks, _event("example-agent"), redis, b"1-0", busy={"example-agent"}, registry=registry
+        )
+        registry.spawn.call_args.args[0].close()
+        copy_fields = {k.decode(): v.decode() for k, v in _event("example-agent").items()}
+        copy_fields.update(_retry_agents="example-agent", _busy_requeue_count="1")
+        copy_fields["_assignment_entry"] = "1-0"
+        copy = {k.encode(): v.encode() for k, v in copy_fields.items()}
+        await asyncio.gather(_fire(hooks, copy, redis, b"9-0"), _sweep(hooks, redis, task=_task()))
+        assert _started(hooks) == ["example-agent"]
+
+    @pytest.mark.asyncio
+    async def test_sweep_skips_a_task_no_longer_assigned_or_closed(self, engine_config):
+        redis = FakeRedis()
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        registry = MagicMock()
+        await _fire(
+            hooks, _event("example-agent"), redis, b"1-0", busy={"example-agent"}, registry=registry
+        )
+        registry.spawn.call_args.args[0].close()
+        await _sweep(hooks, redis, task=_task(assignee="main"))
+        await _sweep(hooks, redis, task=_task(status="DONE"))
+        await _sweep(hooks, redis, task=None)
+        assert _started(hooks) == []
+
+    @pytest.mark.asyncio
+    async def test_sweep_never_starts_an_assignment_it_never_saw(self, engine_config):
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        await _sweep(hooks, FakeRedis(), task=_task())
+        assert _started(hooks) == []

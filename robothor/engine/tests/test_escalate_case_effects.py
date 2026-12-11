@@ -57,6 +57,11 @@ class TestTarget:
         assert key(TOOL, a) != key(TOOL, b)
         assert key(TOOL, a) != key(TOOL, other_agent)
 
+    def test_a_held_call_without_the_agent_still_names_the_case(self):
+        """The shadow dispatcher records a held call by target_of(tool, args) alone."""
+        target = effect_tools.target_of(TOOL, _args())
+        assert target["caseKey"] == "T-1"
+
     def test_it_has_a_core_read_back(self):
         assert TOOL in effects.READBACK_TOOLS
         assert effect_tools.has_verifier(TOOL)
