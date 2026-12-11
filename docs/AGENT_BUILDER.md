@@ -804,6 +804,16 @@ Run verification treats that step as not done, so an "I sent it" against it
 is never verified. To list what an agent would have done, select its tool
 steps whose `tool_output` has `"shadow": true`.
 
+Each held call also writes one `agent.outward_held` row to the audit log, so
+what a shadow agent would have done sits beside what live agents did: the
+agent as actor, the tool as action, and in `details` the `run_id`, the `mode`,
+`target` (the tool's declared effect target, argument names to values, only
+when the plugin declares one under `effects`) and `args_digest` (a sha256 of
+the arguments as canonical JSON). The arguments themselves are never in the
+row; they stay on the run step. A held `exec` or `execute_code` carries the
+digest only. A live call and a call that is not outward write no such row, and
+an audit write that fails never changes the hold.
+
 **Switching without a release.** The operator's `.robothor/config.yaml` in
 the workspace has the last word. It is read from disk at the start of every
 run, not from a cache, so a switch applies to the very next run even where the

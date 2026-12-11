@@ -178,9 +178,7 @@ class TestTheHeldRow:
 
 
 class TestTheHoldNeverDependsOnTheAudit:
-    async def test_a_writer_that_raises_leaves_the_hold_unchanged(
-        self, handlers, monkeypatch
-    ):
+    async def test_a_writer_that_raises_leaves_the_hold_unchanged(self, handlers, monkeypatch):
         broken = MagicMock()
         broken.submit.side_effect = RuntimeError("audit store down")
         monkeypatch.setattr("robothor.engine.event_writer.get_event_writer", lambda: broken)
