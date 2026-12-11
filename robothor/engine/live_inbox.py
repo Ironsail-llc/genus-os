@@ -242,6 +242,10 @@ async def deliver_interim(session: Any, text: str) -> bool:
 
     It must never fail the run.
     """
+    from robothor.engine.agent_mode import reply_held
+
+    if reply_held(getattr(session, "run", None)):  # shadow: the answer reaches nobody
+        return False
     inbox = getattr(session, "live_inbox", None)
     callback = inbox.on_interim if inbox is not None else None
     if callback is None or not text.strip():
