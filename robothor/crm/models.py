@@ -188,10 +188,16 @@ def routine_to_dict(row: dict[str, Any]) -> dict[str, Any]:
 
 def conversation_to_dict(row: dict[str, Any]) -> dict[str, Any]:
     """Convert a crm_conversations row to API response shape."""
+    attrs = row.get("additional_attributes")
+    attrs = attrs if isinstance(attrs, dict) else {}
     return {
         "id": row["id"],  # Integer, not UUID
         "status": row.get("status") or "open",
         "inboxName": row.get("inbox_name") or "",
+        # Set by open_conversation_by_reference; None on older conversations.
+        "subject": attrs.get("subject"),
+        "externalRef": attrs.get("externalRef"),
+        "companyId": attrs.get("companyId"),
         "messagesCount": row.get("messages_count") or 0,
         "personId": str(row["person_id"]) if row.get("person_id") else None,
         "personName": row.get("person_name") or row.get("display_name") or "",

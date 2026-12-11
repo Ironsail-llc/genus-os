@@ -271,7 +271,7 @@ class TestResolvePersonByIdentifier:
         assert again["created"] is False
         assert again["id"] == first["id"]
         # An existing person is returned as it is, never renamed by a resolve.
-        assert again["person"]["firstName"] == "Alice"
+        assert again["person"]["name"]["firstName"] == "Alice"
 
     def test_never_matches_by_name(self, db_cursor, mock_get_connection):
         from robothor.crm.dal import create_person, resolve_person_by_identifier
@@ -299,7 +299,7 @@ class TestResolvePersonByIdentifier:
         ident = _ext("user")
         resolved = resolve_person_by_identifier(SYSTEM, ident)
         assert resolved["created"] is True
-        assert resolved["person"]["firstName"] == ident
+        assert resolved["person"]["name"]["firstName"] == ident
 
     def test_a_deleted_person_is_not_resurrected(self, db_cursor, mock_get_connection):
         from robothor.crm.dal import delete_person, resolve_person_by_identifier
