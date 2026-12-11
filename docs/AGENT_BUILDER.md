@@ -330,7 +330,10 @@ be written by several runs at once. `concurrency_key` cannot be combined with
 In any workflow, an agent step whose agent is already running (a cron run, a
 chat, another workflow's step) waits for it: it looks again after half a
 second, then at doubling intervals up to every 5 seconds, until the workflow's
-`timeout_seconds` is a second from spent. If the agent is still busy then, the
+`timeout_seconds` is a second from spent. While it waits the run gives its
+execution-lane slot back and queues for one again once the agent is free, so
+the run it waits for (a cron run takes its agent's lock before its slot) is
+never stuck behind it. If the agent is still busy then, the
 step fails with "Agent <id> busy", and the step's `retry_count` and
 `on_failure` apply as for any other failure (`on_failure: skip` records it
 skipped with that reason). A step is never skipped silently because its agent

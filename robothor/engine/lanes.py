@@ -79,11 +79,14 @@ class _Holder:
     """The slot a run holds. Tasks the run creates copy a reference to it, and
     see ``released`` once the run ends, so leftover work stops riding on it."""
 
-    __slots__ = ("lane", "released")
+    __slots__ = ("lane", "lent", "released")
 
     def __init__(self, lane: Lane) -> None:
         self.lane = lane
         self.released = False
+        # Given back for a wait (lend_slot) and not taken again: the run's
+        # own release must not free a slot it no longer holds.
+        self.lent = False
 
 
 #: The slot held by the run this task belongs to, if any.
@@ -363,15 +366,42 @@ async def run_slot(lane: Lane) -> AsyncIterator[None]:
     if _holds_a_slot():
         yield
         return
-    async with get_lanes().slot(lane):
-        mine = _Holder(lane)
-        held, current = _HOLDING.set(mine), _LANE.set(lane)
-        try:
-            yield
-        finally:
-            mine.released = True
-            _LANE.reset(current)
-            _HOLDING.reset(held)
+    lanes = get_lanes()
+    await lanes.acquire(lane)
+    mine = _Holder(lane)
+    held, current = _HOLDING.set(mine), _LANE.set(lane)
+    try:
+        yield
+    finally:
+        mine.released = True
+        _LANE.reset(current)
+        _HOLDING.reset(held)
+        if not mine.lent:
+            lanes.release(lane)
+
+
+@asynccontextmanager
+async def lend_slot() -> AsyncIterator[None]:
+    """Give the current run's slot back for the enclosed wait, then queue for it again.
+
+    For a run that waits on something another run holds: that run may itself
+    be queued for a slot in this lane (a cron run takes its agent's lock, then
+    its slot), so a wait that kept the slot could stall both. A no-op when the
+    current run holds no slot. Cancelled while queued again, the run holds no
+    slot and its own release frees none.
+    """
+    holder = _HOLDING.get()
+    if holder is None or holder.released or holder.lent:
+        yield
+        return
+    lanes = get_lanes()
+    lanes.release(holder.lane)
+    holder.lent = True
+    try:
+        yield
+    finally:
+        await lanes.acquire(holder.lane)
+        holder.lent = False
 
 
 _P = ParamSpec("_P")

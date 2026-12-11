@@ -1728,7 +1728,8 @@ class WorkflowEngine:
 
         Otherwise it takes a free instance lock of the agent, looking again
         with backoff while every instance is busy, until the workflow's
-        deadline less :data:`AGENT_BUSY_DEADLINE_MARGIN_SECONDS`.
+        deadline less :data:`AGENT_BUSY_DEADLINE_MARGIN_SECONDS`, with its
+        lane slot given back for the wait.
         """
         from robothor.engine.dedup import try_acquire, try_acquire_instance
 
@@ -1743,13 +1744,22 @@ class WorkflowEngine:
             if deadline is not None
             else None
         )
+        held = await try_acquire_instance(step.agent_id, instances)
+        if held is not None:
+            return held
+        # The run's lane slot is given back while it waits: the run holding
+        # the agent (a cron run takes the agent's lock before its slot) may be
+        # queued for that very slot.
+        from robothor.engine.lanes import lend_slot
+
         pause = AGENT_INSTANCE_WAIT_SECONDS
-        while (held := await try_acquire_instance(step.agent_id, instances)) is None:
-            left = None if until is None else until - time.monotonic()
-            if left is not None and left <= 0:
-                return None
-            await asyncio.sleep(pause if left is None else min(pause, left))
-            pause = min(pause * 2, AGENT_INSTANCE_MAX_WAIT_SECONDS)
+        async with lend_slot():
+            while (held := await try_acquire_instance(step.agent_id, instances)) is None:
+                left = None if until is None else until - time.monotonic()
+                if left is not None and left <= 0:
+                    return None
+                await asyncio.sleep(pause if left is None else min(pause, left))
+                pause = min(pause * 2, AGENT_INSTANCE_MAX_WAIT_SECONDS)
         return held
 
     def _workflow_guardrails(self, rate_limit_per_minute: int = 0) -> Any:
