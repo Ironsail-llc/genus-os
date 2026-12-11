@@ -1255,3 +1255,64 @@ class TestCancelledResumeFreesTheAgent:
         assert not dedup.is_running(AGENT)  # the lock the step took is freed
         (run_id,) = list(ledger.runs)
         assert ledger.runs[run_id]["status"] == "running"  # left to resume again
+
+
+# ── QA: a manual run cut off by a restart is closed, not left running ──
+
+
+class TestAnInterruptedManualRunIsClosed:
+    @pytest.mark.asyncio
+    async def test_the_next_start_cancels_it_with_the_reason(self, engine_config) -> None:
+        ledger, tools = Ledger(), Tools()
+        data = _three_tools()
+        first = _engine(engine_config, ledger, tools, data)
+        tools.gate("slow")
+        task = asyncio.create_task(
+            first.execute(data["id"], trigger_type="manual", user_id="alice", user_role="owner")
+        )
+        await _until(tools.entered["slow"].is_set)
+        (run_id,) = list(ledger.runs)
+        snap = ledger.snapshot()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        ledger.restore(snap)  # a crash: no handler wrote anything
+        ledger.crash(first)
+        assert ledger.runs[run_id]["status"] == "running"
+
+        await _resume_all(_engine(engine_config, ledger, tools, data))
+
+        row = ledger.runs[run_id]
+        assert row["status"] == "cancelled"
+        assert "engine restarted mid-run" in row["error_message"]
+        assert "manual runs are not resumed" in row["error_message"]
+        assert tools.count("slow") == 1 and tools.count("last") == 0
+
+    def test_the_reaper_skips_only_runs_that_resume(self) -> None:
+        from robothor.engine import daemon
+
+        executed: list[str] = []
+
+        class Cursor:
+            rowcount = 0
+
+            def execute(self, sql: str, params: Any = None) -> None:
+                executed.append(sql)
+
+        class Conn:
+            def __enter__(self) -> Conn:
+                return self
+
+            def __exit__(self, *a: Any) -> bool:
+                return False
+
+            def cursor(self) -> Cursor:
+                return Cursor()
+
+            def commit(self) -> None:
+                pass
+
+        with patch("robothor.db.connection.get_connection", return_value=Conn()):
+            daemon._cleanup_stale_workflow_runs("test-tenant")
+        (sql,) = [s for s in executed if "UPDATE workflow_runs" in s]
+        assert "resumable" in sql  # a run that will not resume is still reaped
