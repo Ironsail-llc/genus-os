@@ -91,3 +91,16 @@ def test_skills_is_not_a_contribution_declaration() -> None:
     parsed = parse_manifest(_BASE + "skills:\n  - skills/intake-triage\n")
     assert parsed is not None
     assert "skills" not in parsed.declared
+
+
+def test_the_scan_names_the_skills_a_wheel_ships(tmp_path) -> None:
+    from robothor.plugins import scan
+    from robothor.plugins.wheel import open_wheel
+
+    path = tmp_path / f"{_PKG}-1.0.0-py3-none-any.whl"
+    _assets._wheel(
+        path, manifest=_BASE + "skills:\n  - skills/intake-triage\n", extra=_with_skill()
+    )
+    result = scan.scan_wheel(open_wheel(path, tmp_path / "u"))
+    assert result.verdict == scan.REVIEW
+    assert any("brain/skills/intake-triage" in r for r in result.reasons)
