@@ -808,7 +808,8 @@ steps whose `tool_output` has `"shadow": true`.
 the workspace has the last word. It is read from disk at the start of every
 run, not from a cache, so a switch applies to the very next run even where the
 file's modification time lags (a host bind mount) or two edits land in one
-tick. A file that exists but cannot be read, is not YAML, or gives an agent a
+tick. The general config layering ignores `mode` in this file, so
+removing an agent's entry falls back to its manifest's mode on the next run too. A file that exists but cannot be read, is not YAML, or gives an agent a
 non-mapping entry fails cautious: the agent runs in `shadow`, or stays `"off"`
 if its manifest says so, and an error is logged.
 
