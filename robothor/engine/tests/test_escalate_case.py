@@ -1,0 +1,237 @@
+"""``escalates_to`` at runtime: the ``escalate_case`` tool hands a case to that agent.
+
+The tool creates a CRM task assigned to the calling agent's ``escalates_to``
+agent, carrying the case in its body and tagged ``escalation``; the
+``task.assigned`` event that creates then starts the target agent through its
+hook.
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from robothor.engine.config import manifest_to_agent_config
+from robothor.engine.models import AgentConfig
+from robothor.engine.tools.dispatch import ToolContext
+from robothor.engine.tools.handlers import crm as crm_handlers
+
+CASE = {"ticket": "T-1", "asks": ["refill"], "facts": {"clinic": "Example Clinic"}}
+
+
+def _ctx(agent_id: str = "example-agent", **kw) -> ToolContext:
+    return ToolContext(agent_id=agent_id, tenant_id="test-tenant", **kw)
+
+
+async def _call(args, ctx=None):
+    return await crm_handlers.HANDLERS["escalate_case"](args, ctx or _ctx())
+
+
+class TestManifest:
+    def test_escalates_to_is_parsed(self):
+        config = manifest_to_agent_config({"id": "example-agent", "escalates_to": "main"})
+        assert config.escalates_to == "main"
+
+    def test_escalates_to_defaults_to_empty(self):
+        config = manifest_to_agent_config({"id": "example-agent"})
+        assert config.escalates_to == ""
+
+    def test_escalation_target_reads_the_callers_manifest(self):
+        cfg = AgentConfig(id="example-agent", name="Example", escalates_to="main")
+        with patch("robothor.engine.config.load_agent_config", return_value=cfg):
+            assert crm_handlers.escalation_target("example-agent") == "main"
+        with patch("robothor.engine.config.load_agent_config", return_value=None):
+            assert crm_handlers.escalation_target("example-agent") == ""
+
+
+class TestRegistration:
+    def test_schema_is_a_core_tool(self):
+        from robothor.engine.tools.registry import builtin_schemas
+
+        fn = builtin_schemas()["escalate_case"]["function"]
+        params = fn["parameters"]
+        assert set(params["required"]) == {"summary", "case"}
+        assert params["properties"]["case"]["type"] == "object"
+        assert params["properties"]["tags"]["type"] == "array"
+        assert {"person_id", "company_id"} <= set(params["properties"])
+
+    def test_not_opt_in_so_tools_allowed_offers_it(self):
+        from robothor.engine.tools.constants import OPT_IN_TOOLS
+        from robothor.engine.tools.registry import ToolRegistry
+
+        assert "escalate_case" not in OPT_IN_TOOLS
+        config = AgentConfig(
+            id="example-agent",
+            name="Example",
+            model_primary="test/model",
+            tools_allowed=["escalate_case"],
+        )
+        names = {s["function"]["name"] for s in ToolRegistry().build_for_agent(config)}
+        assert "escalate_case" in names
+
+    @pytest.mark.asyncio
+    async def test_benchmark_runs_are_refused_like_other_crm_writes(self):
+        with patch("robothor.crm.dal.create_task") as create:
+            result = await _call({"summary": "s", "case": CASE}, _ctx(is_benchmark=True))
+        assert "error" in result
+        create.assert_not_called()
+
+
+class TestEscalateCase:
+    @pytest.mark.asyncio
+    async def test_creates_a_task_for_escalates_to_with_the_case(self):
+        with (
+            patch.object(crm_handlers, "escalation_target", return_value="main"),
+            patch("robothor.crm.dal.create_task", return_value="task-1") as create,
+        ):
+            result = await _call(
+                {
+                    "summary": "Pharmacy cannot fill the order",
+                    "case": CASE,
+                    "person_id": "p-1",
+                    "company_id": "c-1",
+                    "tags": ["desk"],
+                }
+            )
+
+        assert result["id"] == "task-1"
+        assert result["assigned_to_agent"] == "main"
+        kwargs = create.call_args.kwargs
+        assert kwargs["assigned_to_agent"] == "main"
+        assert kwargs["created_by_agent"] == "example-agent"
+        assert kwargs["person_id"] == "p-1"
+        assert kwargs["company_id"] == "c-1"
+        assert kwargs["tenant_id"] == "test-tenant"
+        assert "escalation" in kwargs["tags"] and "desk" in kwargs["tags"]
+        assert "Pharmacy cannot fill the order" in kwargs["title"]
+        body = kwargs["body"]
+        assert "Pharmacy cannot fill the order" in body
+        case_json = body.split("```json\n", 1)[1].split("\n```", 1)[0]
+        assert json.loads(case_json) == CASE
+
+    @pytest.mark.asyncio
+    async def test_no_escalates_to_is_an_error_and_creates_nothing(self):
+        """Acceptance 5."""
+        with (
+            patch.object(crm_handlers, "escalation_target", return_value=""),
+            patch("robothor.crm.dal.create_task") as create,
+        ):
+            result = await _call({"summary": "s", "case": CASE})
+        assert "escalates_to" in result["error"]
+        create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_case_must_be_an_object(self):
+        with (
+            patch.object(crm_handlers, "escalation_target", return_value="main"),
+            patch("robothor.crm.dal.create_task") as create,
+        ):
+            result = await _call({"summary": "s", "case": "just text"})
+        assert "error" in result
+        create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_shadow_records_the_escalation_without_assigning(self):
+        """Acceptance 6: recorded, not assigned, so no run starts; nothing goes outward."""
+        with (
+            patch.object(crm_handlers, "escalation_target", return_value="main"),
+            patch.object(crm_handlers, "run_mode", return_value="shadow"),
+            patch("robothor.crm.dal.create_task", return_value="task-2") as create,
+        ):
+            result = await _call({"summary": "s", "case": CASE})
+
+        kwargs = create.call_args.kwargs
+        assert kwargs["assigned_to_agent"] is None
+        assert {"escalation", "shadow", "would-escalate"} <= set(kwargs["tags"])
+        assert result["id"] == "task-2"
+        assert result["shadow"] is True
+        assert result["assigned_to_agent"] is None
+        assert result["would_escalate_to"] == "main"
+
+    @pytest.mark.asyncio
+    async def test_failed_create_is_reported(self):
+        with (
+            patch.object(crm_handlers, "escalation_target", return_value="main"),
+            patch("robothor.crm.dal.create_task", return_value=None),
+        ):
+            result = await _call({"summary": "s", "case": CASE})
+        assert "error" in result
+
+
+def _conn():
+    cur = MagicMock()
+    cur.fetchone.return_value = None
+    cur.rowcount = 1
+    conn = MagicMock()
+    conn.cursor.return_value = cur
+    conn.__enter__ = MagicMock(return_value=conn)
+    conn.__exit__ = MagicMock(return_value=False)
+    return conn
+
+
+class TestEscalationStartsTheTarget:
+    """Acceptance 4: a task for main exists with the case, and a main run starts."""
+
+    @pytest.mark.asyncio
+    async def test_escalate_case_then_hook_starts_main(self, engine_config):
+        from robothor.engine.hooks import STREAM_PREFIX, EventHooks
+        from robothor.events.bus import _make_envelope
+
+        published: list[dict] = []
+        with (
+            patch.object(crm_handlers, "escalation_target", return_value="main"),
+            patch("robothor.crm.dal.get_connection", return_value=_conn()),
+            patch("robothor.crm.dal._safe_audit"),
+            patch("robothor.events.bus.publish", side_effect=lambda **kw: published.append(kw)),
+        ):
+            result = await _call({"summary": "Needs a person", "case": CASE})
+
+        assigned = [p for p in published if p["event_type"] == "task.assigned"]
+        assert len(assigned) == 1
+        assert assigned[0]["payload"]["assigned_to_agent"] == "main"
+        envelope = _make_envelope(
+            "task.assigned",
+            assigned[0]["payload"],
+            source=assigned[0]["source"],
+            actor=assigned[0]["actor"],
+            tenant_id=assigned[0]["tenant_id"],
+        )
+
+        hooks = EventHooks(engine_config, MagicMock())
+        hooks._event_triggers = {
+            "crm": [
+                {
+                    "event_type": "task.assigned",
+                    "agent_id": "main",
+                    "message": "A case was escalated to you.",
+                    "match": {"assigned_to_agent": "main"},
+                }
+            ]
+        }
+        hooks._prefixed_to_bare = {f"{STREAM_PREFIX}crm": "crm"}
+        run = MagicMock()
+        run.status = SimpleNamespace(value="completed")
+        hooks.runner.execute = AsyncMock(return_value=run)
+        redis = AsyncMock()
+        redis.set = AsyncMock(return_value=None)
+        with (
+            patch("robothor.engine.hooks.try_acquire", return_value=True),
+            patch("robothor.engine.hooks.release", new_callable=AsyncMock),
+            patch("robothor.engine.hooks.deliver", new_callable=AsyncMock),
+            patch("robothor.engine.config.load_agent_config", return_value=None),
+        ):
+            await hooks._handle_event(
+                f"{STREAM_PREFIX}crm",
+                b"1-0",
+                {k.encode(): v.encode() for k, v in envelope.items()},
+                redis,
+                "engine",
+            )
+
+        hooks.runner.execute.assert_awaited_once()
+        kwargs = hooks.runner.execute.await_args.kwargs
+        assert kwargs["agent_id"] == "main"
+        assert f"Task id: {result['id']}" in kwargs["message"]
