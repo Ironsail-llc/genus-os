@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from robothor.pr_review.policy import MAX_MEDIUM_POSTED
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -193,11 +195,14 @@ def _operating_notes(c: ReviewContext) -> list[str]:
         "or unchanged lines (new-file numbering), LEFT side for removed lines (old-file "
         "numbering). If a finding is not tied to a changed line, set line to null; it will "
         "go in the review body.",
-        "- Report only blocker and major findings that this pull request introduces. "
-        "Behaviour already on the base branch is not a finding (at most one summary line "
-        "suggesting a follow-up), and neither is style, naming or polish. The service "
-        "posts only blocker and major findings and drops anything else, so do not repeat "
+        "- Report only findings that this pull request introduces. Behaviour already on "
+        "the base branch is not a finding (at most one summary line suggesting a "
+        "follow-up), and neither is style, naming or polish. The service posts only "
+        "blocker, major and medium findings and drops anything else, so do not repeat "
         "findings in the summary.",
+        "- A medium finding never blocks: it is posted in the review body for the author's "
+        f"awareness, at most {MAX_MEDIUM_POSTED} a review, and is not tracked on a "
+        "re-review. Use medium only where the guidelines define it; otherwise report none.",
         "- The service decides the posted verdict from your findings: any blocker or major "
         "finding, or a previous one you do not report resolved, is never approved. Assign "
         "severities honestly; propose APPROVE only when nothing blocking remains.",
@@ -464,8 +469,8 @@ def build_review_prompt(guidelines: Guidelines | str, c: ReviewContext) -> str:
         "- partially_resolved names only what is left of the original defect, at the places "
         "the original finding named. Never widen a previous finding to new files or new "
         "surfaces, and never re-raise it as a new issue.",
-        "- Raise new issues only in the changes since the last review, and only blocker or "
-        "major ones. Code an earlier round reviewed and did not flag is settled.",
+        "- Raise new issues only in the changes since the last review, and only blocker, "
+        "major or medium ones. Code an earlier round reviewed and did not flag is settled.",
         "- If an earlier finding of yours was wrong, mark it resolved and say so. Do not "
         "replace it with a different blocker.",
         *(
