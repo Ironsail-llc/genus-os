@@ -305,3 +305,78 @@ def test_telegram_keeps_no_answer_the_sender_never_got():
     assert kept_answer(_shadow_run()) == ""
     live = AgentRun(id="run-2", agent_id=AGENT, status=RunStatus.COMPLETED, output_text="hi")
     assert kept_answer(live) == "hi"
+
+
+# ─── round 4: a later workflow step reads the agent step's mode ──────
+
+
+class TestTheModeIsReadable:
+    """A workflow's later TOOL step runs with no agent mode bound, so it reads
+    the agent step's effective mode from the step context: ``{{ steps.<id>.mode }}``.
+    The run row carries it too, in ``runtime_context->>'mode'``."""
+
+    def test_the_run_row_carries_the_mode(self):
+        from robothor.engine.runtime.current import run_identity
+
+        run = AgentRun(agent_id=AGENT)
+        assert "mode" not in run_identity(run), "a run that resolved no mode records none"
+        run.agent_mode = "shadow"
+        assert run_identity(run)["mode"] == "shadow"
+
+    def test_an_off_run_says_off(self):
+        run = agent_mode.not_run(AGENT, "go", TriggerType.WORKFLOW, None, "test-tenant")
+        assert run.agent_mode == "off"
+
+    async def test_the_runner_records_the_effective_mode(self, runner, mock_litellm_response):
+        run, _ = await _run(
+            runner, mock_litellm_response, _config("shadow"), trigger_type=TriggerType.CRON
+        )
+        assert run.agent_mode == "shadow"
+        run, _ = await _run(
+            runner, mock_litellm_response, _config("live"), trigger_type=TriggerType.CRON
+        )
+        assert run.agent_mode == "live"
+        with agent_mode.mode_scope(agent_mode.SHADOW):  # a parent in shadow: stricter wins
+            run, _ = await _run(
+                runner, mock_litellm_response, _config("live"), trigger_type=TriggerType.SUB_AGENT
+            )
+        assert run.agent_mode == "shadow"
+
+    @pytest.mark.parametrize("parallel", [False, True])
+    @pytest.mark.parametrize("mode", ["live", "shadow", "off"])
+    async def test_a_later_step_reads_it(self, engine_config, monkeypatch, mode, parallel):
+        from robothor.engine import config as config_module
+        from robothor.engine import dedup, delivery
+        from robothor.engine.models import WorkflowDef, WorkflowStepDef, WorkflowStepType
+        from robothor.engine.workflow import WorkflowEngine, _render_template
+
+        monkeypatch.setattr(
+            config_module, "load_agent_config_or_reason", lambda *a, **k: (_config(mode), None)
+        )
+        monkeypatch.setattr(dedup, "try_acquire", AsyncMock(return_value=True))
+        monkeypatch.setattr(dedup, "release", AsyncMock())
+        monkeypatch.setattr(delivery, "deliver", AsyncMock())
+        if mode == "off":
+            agent_run = agent_mode.not_run(AGENT, "go", TriggerType.WORKFLOW, None, "t")
+        else:
+            agent_run = AgentRun(agent_id=AGENT, status=RunStatus.COMPLETED, output_text="ok")
+            agent_run.agent_mode = mode
+        runner = MagicMock()
+        runner.execute = AsyncMock(return_value=agent_run)
+        act = WorkflowStepDef(id="act", type=WorkflowStepType.AGENT, agent_id=AGENT, message="go")
+        step = (
+            WorkflowStepDef(id="fan", type=WorkflowStepType.PARALLEL, parallel_steps=[act])
+            if parallel
+            else act
+        )
+        engine = WorkflowEngine(engine_config, runner)
+        engine._workflows["wf"] = WorkflowDef(id="wf", name="wf", steps=[step], timeout_seconds=60)
+        engine._persist_run_start = MagicMock()
+        engine._persist_run_end = MagicMock()
+        engine._persist_step = MagicMock()
+        run = await engine.execute("wf")
+
+        assert run.context["steps"]["act"]["mode"] == mode
+        assert _render_template("{{ steps.act.mode }}", run.context) == mode
+        if mode == "off":
+            assert run.context["steps"]["act"]["status"] == "failed"
