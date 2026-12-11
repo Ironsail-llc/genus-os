@@ -98,8 +98,9 @@ class InboundResult:
     failed: bool = False
     identity: IdentityContext | None = None
     run: Any | None = None
-    #: WHICH of the four outcomes this is: ``refused``, ``answer``,
-    #: ``no_output`` or ``failed``. Named rather than inferred, because a
+    #: WHICH of the outcomes this is: ``refused``, ``answer``,
+    #: ``no_output``, ``failed`` or ``held`` (a shadow run: ``reply`` is "",
+    #: send nothing). Named rather than inferred, because a
     #: channel that reconstructed it by comparing ``reply`` against the two
     #: sentence constants would answer differently the day an agent's output
     #: happens to be one of them — and Slack renders the four shapes
@@ -319,6 +320,13 @@ async def handle_message(
             return InboundResult(
                 reply=FAILED_REPLY, ran=False, failed=True, identity=identity, kind="failed"
             )
+
+        from robothor.engine.agent_mode import reply_held
+
+        if reply_held(run):
+            # Shadow: the reply is recorded on the run and sent to nobody, nor
+            # remembered as an answer the sender was given (agent_mode.py).
+            return InboundResult(reply="", ran=True, identity=identity, run=run, kind="held")
 
         output = str(getattr(run, "output_text", "") or "")
         # Only a COMPLETED run with something to say is remembered. The runner

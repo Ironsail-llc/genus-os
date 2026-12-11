@@ -508,10 +508,11 @@ async def deliver(config: AgentConfig, run: AgentRun) -> bool:
 
     await attribute_run_outcome(config, run)
 
-    # An agent switched off (mode: off) did not run and stays quiet.
-    from robothor.engine.agent_mode import OFF_DELIVERY_STATUS
+    # An agent switched off did not run, and a shadow run's reply is recorded
+    # on the run, not sent (robothor/engine/agent_mode.py): both stay quiet.
+    from robothor.engine.agent_mode import OFF_DELIVERY_STATUS, SHADOW_DELIVERY_STATUS
 
-    if run.delivery_status == OFF_DELIVERY_STATUS:
+    if run.delivery_status in (OFF_DELIVERY_STATUS, SHADOW_DELIVERY_STATUS):
         await _persist_delivery_status(run)
         return True
 

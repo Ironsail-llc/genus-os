@@ -196,7 +196,7 @@ async def _maybe_emit_heartbeat_status_ping(
     from robothor.engine.delivery import get_platform_sender
 
     delivered = (run.delivery_status or "").startswith("delivered")
-    if delivered or run.delivery_status == "suppressed_off":  # agent_mode.OFF_DELIVERY_STATUS
+    if delivered or run.delivery_status in ("suppressed_off", "shadow"):  # agent_mode: held
         return
 
     sender = get_platform_sender("telegram")

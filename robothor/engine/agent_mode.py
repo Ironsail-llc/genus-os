@@ -76,6 +76,20 @@ SHADOW_NOTE = (
 #: quiet, it does not turn every trigger into a "Task incomplete" message.
 OFF_DELIVERY_STATUS = "suppressed_off"
 
+#: The delivery status a shadow run carries from the start when its reply is
+#: held: the would-be text stays on the run (``output_text``) and nothing is
+#: sent -- not by announce delivery, not as a channel reply.
+SHADOW_DELIVERY_STATUS = "shadow"
+
+#: :func:`reply_hold` answers. ``HOLD_REPLY``: the final reply is held.
+#: ``HOLD_ALL``: the run is a conversation on a surface outside the platform,
+#: so its streamed text and progress are held too.
+HOLD_REPLY = "reply"
+HOLD_ALL = "all"
+
+#: Messaging platforms: a reply there goes to whoever wrote in.
+_MESSAGING_TRIGGERS = frozenset({"telegram", "slack", "channel"})
+
 _CURRENT: ContextVar[str | None] = ContextVar("genus_agent_mode", default=None)
 
 _P = ParamSpec("_P")
@@ -223,3 +237,33 @@ def shadowed(name: str, args: dict[str, Any], *, agent_id: str = "") -> dict[str
         sanitize_log(agent_id or "<unknown>"),
     )
     return shadow_result(name)
+
+
+def reply_hold(mode: str, trigger_type: Any, user_role: str, user_id: str) -> str | None:
+    """Whether a run's own reply is held, and how much of it.
+
+    THE LINE. In shadow, nothing the agent says reaches a person outside the
+    platform. The one exception is a signed-in person talking to the agent in
+    the platform's own chat (a ``webchat`` turn that is not a service caller):
+    they are inside the platform and are the one rehearsing it, so they see
+    the reply. Everything else is held:
+
+    * a messaging platform (Telegram, Slack, any plugin channel) and a service
+      caller on the chat API -- reply, streamed text and progress
+      (:data:`HOLD_ALL`);
+    * every other run (scheduled, hook, workflow, manual, webhook, ...) -- its
+      delivery (:data:`HOLD_REPLY`); it streams to nobody.
+    """
+    if mode != SHADOW:
+        return None
+    trigger = str(getattr(trigger_type, "value", trigger_type))
+    if trigger == "webchat":
+        from robothor.engine.run_identity import _is_service_caller
+
+        return HOLD_ALL if _is_service_caller(user_role, user_id) else None
+    return HOLD_ALL if trigger in _MESSAGING_TRIGGERS else HOLD_REPLY
+
+
+def reply_held(run: Any) -> bool:
+    """True for a run whose reply must not be sent (see :func:`reply_hold`)."""
+    return getattr(run, "delivery_status", None) == SHADOW_DELIVERY_STATUS

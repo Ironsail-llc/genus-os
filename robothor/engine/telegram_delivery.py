@@ -57,6 +57,10 @@ class TelegramDeliveryMixin:
         """
         if run is None:
             return
+        from robothor.engine.agent_mode import reply_held
+
+        if reply_held(run):  # a held shadow reply is not a failed send
+            return
         try:
             delivered = bool(sent)
             run.delivery_status = "delivered" if delivered else INTERACTIVE_SEND_FAILED_STATUS
