@@ -789,6 +789,9 @@ OUTWARD_TOOLS: frozenset[str] = frozenset(
         # A person, reached directly.
         "make_call",
         "send_file",
+        # Files a task for the calling agent's escalation target, which starts
+        # that agent: a shadow agent's escalation must not wake its lead.
+        "escalate_case",
         # Another system's tools: an MCP server, a connected instance, a child
         # tenant's write tools. Each may itself send.
         "mcp_call_tool",
@@ -817,10 +820,4 @@ OUTWARD_TOOLS: frozenset[str] = frozenset(
 # move it into OUTWARD_TOOLS; a test fails until it is moved.
 # Named *_NAMES, not *_TOOLS: every *_TOOLS table here must hold only
 # dispatchable tools (test_registered_tool_names.py), and these are not yet.
-PENDING_OUTWARD_NAMES: frozenset[str] = frozenset(
-    {
-        # Files a task for the calling agent's escalation target, which starts
-        # that agent: a shadow agent's escalation must not wake its lead.
-        "escalate_case",
-    }
-)
+PENDING_OUTWARD_NAMES: frozenset[str] = frozenset()
