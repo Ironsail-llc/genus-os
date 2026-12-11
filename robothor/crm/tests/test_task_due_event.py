@@ -249,3 +249,17 @@ def test_a_failed_publish_leaves_the_task_armed_for_the_next_tick(tasks, bus):
     _tick(tasks)
 
     assert len(_due(bus)) == 1
+
+
+def test_a_refused_publish_ends_the_tick_so_one_tick_tries_the_bus_once(tasks, bus):
+    """With Redis down, each publish is a fresh connection attempt made while
+    the tick holds the due rows' locks: the first refusal stops the tick, and
+    every due task stays armed for the next one."""
+    for n in range(3):
+        tasks.add(f"task-{n}", follow_up_at=T0 - timedelta(minutes=1))
+    bus.side_effect = lambda *a, **k: None
+
+    assert _tick(tasks) == []
+
+    assert bus.call_count == 1
+    assert all(tasks.get(f"task-{n}")["follow_up_at"] is not None for n in range(3))
