@@ -74,6 +74,20 @@ class TestRegistration:
         names = {s["function"]["name"] for s in ToolRegistry().build_for_agent(config)}
         assert "escalate_case" in names
 
+    @staticmethod
+    def _reachable(**config):
+        """Every tool the agent may call, advertised up front or found by tool_search."""
+        from robothor.engine.tools.registry import ToolRegistry
+
+        cfg = AgentConfig(id="example-agent", name="Example", model_primary="test/model", **config)
+        return set(ToolRegistry().get_tool_names(cfg))
+
+    def test_agent_without_a_tool_list_or_escalates_to_cannot_reach_it(self):
+        assert "escalate_case" not in self._reachable()
+
+    def test_agent_without_a_tool_list_but_with_escalates_to_can_reach_it(self):
+        assert "escalate_case" in self._reachable(escalates_to="main")
+
     @pytest.mark.asyncio
     async def test_benchmark_runs_are_refused_like_other_crm_writes(self):
         with patch("robothor.crm.dal.create_task") as create:
