@@ -167,19 +167,45 @@ def _candidates(token: str) -> list[str]:
     return out
 
 
-def _glob_names(pattern: str, targets: list[Path]) -> bool:
+#: Shell options that make a wildcard match names starting with a dot.
+_DOTFILE_GLOBBING = re.compile(r"dotglob|GLOBIGNORE|glob_?dots", re.IGNORECASE)
+
+
+def _component_matches(name: str, pattern: str, dotfiles: bool) -> bool:
+    """One path component against one glob component, the way a shell matches.
+
+    A wildcard does not match a leading dot: ``*`` in a directory names
+    ``notes`` and never ``.robothor``, so ``count(*)`` in a query or ``rm *.tmp``
+    in the workspace names no managed path. ``fnmatch`` has no such rule, which
+    refused every command that held an asterisk anywhere above a managed
+    dot-directory. The dot has to be written (``.*``, ``.plug*``) unless the
+    command turns that rule off (``shopt -s dotglob``, ``GLOBIGNORE``, zsh's
+    ``globdots``), in which case every wildcard is taken at its widest.
+    """
+    if not dotfiles and name.startswith(".") and not pattern.startswith("."):
+        return False
+    return fnmatch.fnmatchcase(name, pattern)
+
+
+def _glob_names(pattern: str, targets: list[Path], *, dotfiles: bool = False) -> bool:
     """True when a glob could match a managed path or something under one."""
     parts = PurePosixPath(pattern).parts
     for target in targets:
         tparts = target.parts
         n = min(len(parts), len(tparts))
-        if n and all(fnmatch.fnmatchcase(tparts[i], parts[i]) for i in range(n)):
+        if n and all(_component_matches(tparts[i], parts[i], dotfiles) for i in range(n)):
             return True
     return False
 
 
 def _names_managed(
-    token: str, bases: list[str], dirs: list[Path], files: list[Path], cwd: str
+    token: str,
+    bases: list[str],
+    dirs: list[Path],
+    files: list[Path],
+    cwd: str,
+    *,
+    dotfiles: bool = False,
 ) -> bool:
     from robothor.engine.secret_paths import _expand_braces
 
@@ -193,7 +219,7 @@ def _names_managed(
             for spelled in spellings:
                 normal = os.path.normpath(spelled)
                 if any(ch in normal for ch in _GLOB_CHARS):
-                    if _glob_names(normal, [*dirs, *files]):
+                    if _glob_names(normal, [*dirs, *files], dotfiles=dotfiles):
                         return True
                     continue
                 if _is_managed(_resolve(normal), dirs, files):
@@ -217,7 +243,9 @@ def _only_reads(word: str | None, args: list[str]) -> bool:
 _MAX_NESTING = 4
 
 
-def exec_writes_managed(command: str, *, cwd: str | None = None, _depth: int = 0) -> str | None:
+def exec_writes_managed(
+    command: str, *, cwd: str | None = None, _depth: int = 0, _dotfiles: bool = False
+) -> str | None:
     """The refusal for a shell command that may write a managed path, else None.
 
     A command is refused when any word in it names the plugin directory (or
@@ -235,6 +263,9 @@ def exec_writes_managed(command: str, *, cwd: str | None = None, _depth: int = 0
     )
 
     shell_cwd = cwd or str(Path.cwd())
+    # Carried into a wrapped script too: `bash -O dotglob -c 'rm -rf *'` sets it
+    # outside the word that globs.
+    dotfiles = _dotfiles or bool(_DOTFILE_GLOBBING.search(command))
     segments = _segments(command)
     bases = [shell_cwd]
     for target in _changed_directories(segments):
@@ -248,10 +279,12 @@ def exec_writes_managed(command: str, *, cwd: str | None = None, _depth: int = 0
     for tok in (t for seg in segments for t in seg if any(ch.isspace() for ch in t)):
         if _depth >= _MAX_NESTING:
             return REFUSAL
-        if exec_writes_managed(tok, cwd=shell_cwd, _depth=_depth + 1):
+        if exec_writes_managed(tok, cwd=shell_cwd, _depth=_depth + 1, _dotfiles=dotfiles):
             return REFUSAL
     named = any(
-        _names_managed(tok, bases, dirs, files, shell_cwd) for seg in segments for tok in seg
+        _names_managed(tok, bases, dirs, files, shell_cwd, dotfiles=dotfiles)
+        for seg in segments
+        for tok in seg
     )
     if not named:
         return None
