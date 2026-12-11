@@ -271,8 +271,10 @@ with the other hook fields in `docs/agents/schema.yaml`.
 A hook (an agent's, or a workflow's `hook` trigger) can be narrowed to some
 events of its type with `match:`, a mapping of payload field to value. Every
 entry must equal the event's payload field exactly; a key may be a dotted path
-into nested objects (`order.site.region`). A missing field, or a payload that is
-not JSON, does not match. Without `match` the hook fires on stream and event
+into nested objects (`order.site.region`). A list field such as `tags` matches
+when it holds the value, or every value of a list given as the value:
+`match: {tags: example-tag}`. A missing field, or a payload that is not JSON,
+does not match. Without `match` the hook fires on stream and event
 type alone.
 
 ```yaml

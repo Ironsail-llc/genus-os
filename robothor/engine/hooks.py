@@ -311,9 +311,10 @@ def _event_payload(envelope: dict[str, Any]) -> Any:
 def payload_matches(match: dict[str, Any] | None, envelope: dict[str, Any]) -> bool:
     """Whether the event's payload carries every ``match`` field with its exact value.
 
-    A key may be a dotted path into nested objects (``order.site.region``). No
-    ``match`` (or an empty one) matches every event; a missing field, or a
-    payload that is not JSON, matches no ``match``.
+    A key may be a dotted path into nested objects (``order.site.region``). A
+    list field matches when it holds the value (``tags: desk``), or every value
+    of a list. No ``match`` (or an empty one) matches every event; a missing
+    field, or a payload that is not JSON, matches no ``match``.
     """
     if not match:
         return True
@@ -324,9 +325,17 @@ def payload_matches(match: dict[str, Any] | None, envelope: dict[str, Any]) -> b
             value = value.get(part, _MISSING) if isinstance(value, dict) else _MISSING
             if value is _MISSING:
                 return False
-        if value != expected:
+        if not _field_matches(value, expected):
             return False
     return True
+
+
+def _field_matches(value: Any, expected: Any) -> bool:
+    """A list field holds the value (or every value of a list); a scalar equals it."""
+    if isinstance(value, list | tuple):
+        wanted = expected if isinstance(expected, list | tuple) else [expected]
+        return all(item in value for item in wanted)
+    return bool(value == expected)
 
 
 def _workflow_matches(wf: Any, stream: str, event_type: str, envelope: dict[str, Any]) -> bool:

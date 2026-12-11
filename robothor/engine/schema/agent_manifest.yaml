@@ -326,7 +326,9 @@ optional:
         description: >-
           Payload fields the event must carry, each with exactly this value;
           every entry must match. A key may be a dotted path into nested
-          objects (order.site.region). Without it the hook fires on stream and
+          objects (order.site.region). A list field (tags) matches when it
+          holds the value, or every value of a list: match {tags: example-tag}.
+          Without it the hook fires on stream and
           event type alone. A hook whose match is not a mapping is skipped.
           The usual one: stream crm, event_type task.assigned, match
           {assigned_to_agent: <this agent's id>} starts the agent once per

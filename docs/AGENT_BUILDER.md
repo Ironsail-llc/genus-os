@@ -191,7 +191,8 @@ log.
 
 A trigger may add `match:`, payload fields the event must carry with those
 exact values (dotted paths allowed), to run the workflow for some events of
-the type only; see [Event Bus](event-bus.md#webhook-ingress).
+the type only. A list field such as `tags` matches when it holds the value
+(`match: {tags: example-tag}`); see [Event Bus](event-bus.md#webhook-ingress).
 
 ```yaml
 id: order-events
