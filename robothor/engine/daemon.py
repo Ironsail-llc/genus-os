@@ -513,9 +513,10 @@ def _cleanup_stale_workflow_runs(tenant_id: str | None = None) -> int:
             cur = conn.cursor()
             # A run queued for its lane slot is 'pending' with no start time;
             # an engine that died while it waited leaves that row behind too.
-            # A running run that records an owner (`_resume` in its context)
-            # is not stuck: the workflow engine resumes it once its owner is
-            # gone (WorkflowEngine.resume_interrupted_runs), or fails it.
+            # A running hook or cron run that records an owner (`_resume`,
+            # not marked `resumable: false`) is not stuck: the workflow engine
+            # resumes it once its owner is gone, or fails it. Any other run
+            # left running is reaped here, as before.
             cur.execute(
                 "UPDATE workflow_runs SET status='timeout', "
                 "completed_at=NOW(), "
@@ -525,7 +526,8 @@ def _cleanup_stale_workflow_runs(tenant_id: str | None = None) -> int:
                 "ELSE 'Reaped: engine restarted mid-run' END "
                 "WHERE tenant_id=%s AND ("
                 "(status='running' AND started_at < NOW() - INTERVAL '2 hours' "
-                "AND NOT COALESCE(context ? '_resume', false)) "
+                "AND NOT COALESCE(context ? '_resume' "
+                "AND context->'_resume'->>'resumable' IS DISTINCT FROM 'false', false)) "
                 "OR (status='pending' AND started_at IS NULL "
                 "AND created_at < NOW() - INTERVAL '2 hours'))",
                 (tenant_id,),

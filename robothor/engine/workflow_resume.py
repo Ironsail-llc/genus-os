@@ -235,7 +235,7 @@ class ResumeStore:
                 return ResumeClaim(outcome="live")
 
             resumes = int(marker.get("count") or 0) + 1
-            context[RESUME_KEY] = {"owner": owner, "count": resumes}
+            context[RESUME_KEY] = {**marker, "owner": owner, "count": resumes}
             cur.execute(
                 "UPDATE workflow_runs SET status = 'running', context = %s WHERE id = %s",
                 (json.dumps(context, default=str), run_id),

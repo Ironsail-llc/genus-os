@@ -1044,10 +1044,11 @@ class WorkflowEngine:
             run.id = run_id
         if rate_slot is not None:
             self._rate_slots[run.id] = rate_slot
-        if trigger_type in RESUMABLE_TRIGGERS and not fleet_run(trigger_detail):
-            # Its owner and resume count: a run this engine does not finish
-            # (a stop, a crash) resumes at the next start (resume_interrupted).
-            run.context[RESUME_KEY] = {"owner": self.owner, "count": 0}
+        # Its owner and resume count. A hook or cron run this engine does not
+        # finish (a stop, a crash) resumes at the next start
+        # (resume_interrupted); any other run left behind is closed there.
+        resumable = trigger_type in RESUMABLE_TRIGGERS and not fleet_run(trigger_detail)
+        run.context[RESUME_KEY] = {"owner": self.owner, "count": 0, "resumable": resumable}
         self._persist_run_start(run, wf)
         return run
 
@@ -2048,7 +2049,7 @@ class WorkflowEngine:
         its context as of its last completed step, and the step in flight
         stays ``running`` too, until an engine claims the run.
         """
-        if run.status != RunStatus.RUNNING or RESUME_KEY not in run.context:
+        if run.status != RunStatus.RUNNING or not _resumable(run):
             return False
         logger.warning(
             "Workflow %s interrupted mid-run (engine shutdown), run=%s: it resumes at the "
@@ -2146,6 +2147,15 @@ class WorkflowEngine:
                     _sanitize(e),
                 )
 
+        if not _resumable(run):
+            # Started by hand, an agent or a fleet schedule: its caller is gone
+            # and only that caller may start it again.
+            run.status = RunStatus.CANCELLED
+            run.error_message = (
+                f"Cancelled: engine restarted mid-run; {run.trigger_type or 'manual'} "
+                "runs are not resumed"
+            )
+            return ResumeClaim(outcome="resumed", run=self._finish_resumed(run))
         cursor = run.context.get(CURSOR_KEY)
         at = ", ".join(f"'{s}'" for s in in_flight) or f"'{cursor or 'start'}'"
         wf = self._workflows.get(run.workflow_id)
@@ -2932,3 +2942,13 @@ def _result_from_context(step: WorkflowStepDef, entry: dict[str, Any]) -> Workfl
 def _run_context_json(run: WorkflowRun) -> str:
     """The run's context as stored in ``workflow_runs.context``."""
     return json.dumps(_jsonb_safe(run.context), default=str)
+
+
+def _resumable(run: WorkflowRun) -> bool:
+    """Whether the run resumes after an interruption (a hook or cron run).
+
+    A marker without the flag was written before it existed, by a hook or
+    cron run: resumable.
+    """
+    marker = run.context.get(RESUME_KEY)
+    return isinstance(marker, dict) and marker.get("resumable", True) is not False
