@@ -191,7 +191,7 @@ parsing the text itself:
 removed, the answer is a single `{...}` object, or a single fenced code block
 (tagged `json` or untagged) that holds one. Anything else (prose, prose around
 the object, two objects or two blocks, an array, a number, a string, invalid
-JSON) leaves `tool_output` unset, the step still completes, and a template
+JSON, an object holding `NaN` or `Infinity`) leaves `tool_output` unset, the step still completes, and a template
 reading `tool_output.<field>` renders empty. The object is stored on the run's
 step row under the same 64 KB cap as a tool step's output: above it the row
 holds a truncation marker (`_truncated`, `original_bytes`, `preview`), while
