@@ -24,6 +24,13 @@ COMPANY = "00000000-0000-4000-8000-0000000000c1"
 CASE = {"ticket": "T-1", "asks": ["refill"], "facts": {"clinic": "Example Clinic"}}
 
 
+@pytest.fixture(autouse=True)
+def _no_open_escalation():
+    """No escalation task exists yet unless a test says otherwise."""
+    with patch("robothor.crm.dal.list_tasks", return_value=[]) as listed:
+        yield listed
+
+
 def _ctx(agent_id: str = "example-agent", **kw) -> ToolContext:
     return ToolContext(agent_id=agent_id, tenant_id="test-tenant", **kw)
 
@@ -161,7 +168,60 @@ class TestEscalateCase:
             result = await _call({"summary": "s", "case": CASE}, ctx)
 
         assert create.call_args.kwargs["assigned_to_agent"] == "main"
-        assert result == {"id": "task-2", "assigned_to_agent": "main"}
+        assert result == {"id": "task-2", "assigned_to_agent": "main", "created": True}
+
+    @pytest.mark.asyncio
+    async def test_case_key_is_tagged_on_the_task(self):
+        with (
+            patch.object(crm_handlers, "escalation_target", return_value="main"),
+            patch("robothor.crm.dal.create_task", return_value="task-3") as create,
+        ):
+            result = await _call({"summary": "s", "case": CASE, "caseKey": "T-1"})
+        assert "case:T-1" in create.call_args.kwargs["tags"]
+        assert result == {"id": "task-3", "assigned_to_agent": "main", "created": True}
+
+    @pytest.mark.asyncio
+    async def test_without_a_case_key_the_sorted_tags_name_the_case(self):
+        with (
+            patch.object(crm_handlers, "escalation_target", return_value="main"),
+            patch("robothor.crm.dal.create_task", return_value="task-4") as create,
+        ):
+            await _call({"summary": "s", "case": CASE, "tags": ["refill", "desk"]})
+        assert "case:tags:desk,refill" in create.call_args.kwargs["tags"]
+
+    @pytest.mark.asyncio
+    async def test_an_open_escalation_for_the_case_is_returned_not_duplicated(
+        self, _no_open_escalation
+    ):
+        _no_open_escalation.return_value = [{"id": "task-old", "assigned_to_agent": "main"}]
+        with (
+            patch.object(crm_handlers, "escalation_target", return_value="main"),
+            patch("robothor.crm.dal.create_task") as create,
+        ):
+            result = await _call({"summary": "again", "case": CASE, "caseKey": "T-1"})
+        create.assert_not_called()
+        assert result == {"id": "task-old", "assigned_to_agent": "main", "created": False}
+        kwargs = _no_open_escalation.call_args.kwargs
+        assert kwargs["tags"] == ["escalation", "case:T-1"]
+        assert kwargs["created_by_agent"] == "example-agent"
+        assert kwargs["exclude_resolved"] is True
+
+    @pytest.mark.asyncio
+    async def test_no_case_key_and_no_tags_always_creates(self, _no_open_escalation):
+        with (
+            patch.object(crm_handlers, "escalation_target", return_value="main"),
+            patch("robothor.crm.dal.create_task", return_value="task-5"),
+        ):
+            result = await _call({"summary": "s", "case": CASE})
+        _no_open_escalation.assert_not_called()
+        assert result["created"] is True
+
+    def test_schema_takes_an_optional_case_key(self):
+        from robothor.engine.tools.registry import builtin_schemas
+
+        params = builtin_schemas()["escalate_case"]["function"]["parameters"]
+        assert params["properties"]["caseKey"]["type"] == "string"
+        assert "caseKey" not in params["required"]
 
     @pytest.mark.asyncio
     async def test_failed_create_is_reported(self):
