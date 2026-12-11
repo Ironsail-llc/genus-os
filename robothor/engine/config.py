@@ -708,12 +708,14 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
     # v2 enhancement fields
     v2 = manifest.get("v2", {})
 
+    from robothor.engine.agent_mode import normalize_mode
     from robothor.engine.provider_routing import parse_provider_order
 
     config = AgentConfig(
         id=manifest["id"],
         name=manifest.get("name", manifest["id"]),
         description=manifest.get("description", ""),
+        mode=normalize_mode(manifest.get("mode")),
         model_primary=model.get("primary", ""),
         model_fallbacks=_with_last_resort(model.get("primary", ""), model.get("fallbacks", [])),
         model_compaction=str(model.get("compaction") or ""),
@@ -1401,6 +1403,9 @@ def _merged_manifest(
 
     # Fleet-level lifecycle hooks (concatenate, not replace)
     _merge_lifecycle_hooks(merged, defaults or {})
+    # YAML reads a bare `mode: off` as false; it means "off" (agent_mode.py).
+    if merged.get("mode") is False:
+        merged["mode"] = "off"
     return merged
 
 

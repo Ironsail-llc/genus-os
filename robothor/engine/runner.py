@@ -442,6 +442,7 @@ litellm.suppress_debug_info = True
 # Register custom pricing so litellm.completion_cost() prices our models.
 # Single-sourced from model_registry._MODEL_REGISTRY (G6) when Rip 17 is on;
 # otherwise the legacy two-model block, preserved inside the function.
+from robothor.engine.agent_mode import OFF, enter_run_mode, mode_scoped, not_run  # noqa: E402
 from robothor.engine.model_registry import register_pricing_with_litellm, run_scoped  # noqa: E402
 
 register_pricing_with_litellm()
@@ -541,6 +542,7 @@ class AgentRunner(
     @lane_gated
     @runtime_entrypoint
     @run_scoped
+    @mode_scoped
     async def execute(
         self,
         agent_id: str,
@@ -615,6 +617,9 @@ class AgentRunner(
         )
         if refusal is not None:
             return refusal
+        # off / shadow / live, and a child never less cautious (agent_mode.py).
+        if await enter_run_mode(agent_config, self.config.workspace) == OFF:
+            return not_run(agent_id, message, trigger_type, trigger_detail, resolved_tenant)
 
         actor = principal(
             agent_config,

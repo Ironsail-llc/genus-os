@@ -306,6 +306,9 @@ class AgentConfig:
     id: str
     name: str
     description: str = ""
+    # "live" (acts), "shadow" (runs; outward tool calls are recorded, not run)
+    # or "off" (does not run). See robothor/engine/agent_mode.py.
+    mode: str = "live"
 
     # Models
     model_primary: str = ""

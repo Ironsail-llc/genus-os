@@ -874,6 +874,12 @@ async def _execute_tool(
         # is reserved under the arguments the handler is given.
         args, crossing = crossing.args, None
 
+    # ── An agent in shadow mode: an outward call is recorded, not run ──
+    from robothor.engine.agent_mode import shadowed
+
+    if (held := shadowed(name, args, agent_id=agent_id)) is not None:
+        return held
+
     from robothor.engine.runtime.effect_dispatch import invoke
 
     return await invoke(

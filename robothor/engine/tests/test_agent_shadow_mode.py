@@ -28,8 +28,6 @@ from robothor.engine.models import AgentConfig, DeliveryMode, RunStatus
 from robothor.engine.runner import AgentRunner
 from robothor.engine.tools import outward
 
-pytestmark = pytest.mark.asyncio
-
 AGENT = "test-agent"
 
 
@@ -97,7 +95,9 @@ def handlers(monkeypatch: pytest.MonkeyPatch) -> _Handlers:
 async def _call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     from robothor.engine.tools.dispatch import _execute_tool
 
-    return await _execute_tool(name, args, agent_id=AGENT, tenant_id="test-tenant", user_role="service")
+    return await _execute_tool(
+        name, args, agent_id=AGENT, tenant_id="test-tenant", user_role="service"
+    )
 
 
 # ─── what is outward ─────────────────────────────────────────────────
@@ -130,7 +130,7 @@ class TestClassification:
         from robothor.engine.tools.constants import OUTWARD_TOOLS
         from robothor.engine.tools.dispatch import builtin_handlers
 
-        assert OUTWARD_TOOLS <= set(builtin_handlers()), OUTWARD_TOOLS - set(builtin_handlers())
+        assert set(builtin_handlers()) >= OUTWARD_TOOLS, OUTWARD_TOOLS - set(builtin_handlers())
 
     def test_internal_records_are_not_outward(self):
         for name in (
@@ -209,7 +209,13 @@ class TestModeResolution:
 
     @pytest.mark.parametrize(
         ("raw", "expected"),
-        [("shadow", "shadow"), ("live", "live"), ("off", "off"), (False, "off"), ("Shadow", "shadow")],
+        [
+            ("shadow", "shadow"),
+            ("live", "live"),
+            ("off", "off"),
+            (False, "off"),
+            ("Shadow", "shadow"),
+        ],
     )
     def test_manifest_mode_is_read(self, raw, expected):
         from robothor.engine.config import manifest_to_agent_config
@@ -228,7 +234,10 @@ class TestModeResolution:
         assert cfg.mode == agent_mode.OFF
         from robothor.engine.manifest_schema import errors, validate
 
-        assert not errors(validate({"id": AGENT, "name": "x", "mode": "off"}))
+        for value in ("off", "shadow", "live"):
+            issues = errors(validate({"id": AGENT, "name": "x", "mode": value}))
+            assert not [i for i in issues if i.path == "mode"], issues
+        assert [i for i in errors(validate({"mode": "sometimes"})) if i.path == "mode"]
 
     def test_the_operator_file_flips_the_mode_without_touching_the_manifest(self, tmp_path: Path):
         robothor_dir = tmp_path / ".robothor"
@@ -344,7 +353,9 @@ class TestRunner:
         assert handlers.ran == [("probe_send", args)]
 
     async def test_a_read_runs_in_shadow(self, runner, handlers, mock_litellm_response):
-        first = mock_litellm_response(content=None, tool_calls=[_tool_call("probe_read", {"q": "a"})])
+        first = mock_litellm_response(
+            content=None, tool_calls=[_tool_call("probe_read", {"q": "a"})]
+        )
         first.choices[0].message.content = None
         await _run(runner, _config("shadow"), [first, mock_litellm_response("Read.")])
         assert handlers.ran == [("probe_read", {"q": "a"})]
@@ -355,7 +366,9 @@ class TestRunner:
         robothor_dir = Path(engine_config.workspace) / ".robothor"
         robothor_dir.mkdir(exist_ok=True)
         (robothor_dir / "config.yaml").write_text(f"{AGENT}:\n  mode: shadow\n")
-        first = mock_litellm_response(content=None, tool_calls=[_tool_call("probe_send", {"to": "bob"})])
+        first = mock_litellm_response(
+            content=None, tool_calls=[_tool_call("probe_send", {"to": "bob"})]
+        )
         first.choices[0].message.content = None
         await _run(runner, _config("live"), [first, mock_litellm_response("ok")])
         assert handlers.ran == [], "the operator's shadow override was ignored"
@@ -379,8 +392,8 @@ async def test_a_workflow_step_naming_an_off_agent_reports_it_plainly(
     engine_config, monkeypatch: pytest.MonkeyPatch
 ):
     from robothor.engine import dedup, delivery
-    from robothor.engine.workflow import WorkflowEngine, WorkflowStepDef, WorkflowStepResult
     from robothor.engine.models import WorkflowStepStatus
+    from robothor.engine.workflow import WorkflowEngine, WorkflowStepDef, WorkflowStepResult
 
     (Path(engine_config.manifest_dir) / f"{AGENT}.yaml").write_text(
         f"id: {AGENT}\nname: Test\ndescription: t\nmode: off\n"
