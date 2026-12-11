@@ -67,7 +67,28 @@ advisory fails CI and release builds until it is remediated. If an advisory
 cannot be fixed immediately, its temporary, time-bounded disposition must be
 documented here and approved through security review, with an expiry date; an
 entry past its expiry date must be removed or renewed through the same review,
-never left in place. There are currently no such exceptions.
+never left in place.
+
+Current exceptions:
+
+| Advisories | Package | Recorded | Expires |
+|------------|---------|----------|---------|
+| PYSEC-2026-4403, PYSEC-2026-4404, PYSEC-2026-4405, PYSEC-2026-4406 | orjson | 2026-12-11 | 2027-01-11 |
+
+**orjson.** Published 2026-12-08 and 2026-12-10: a hash-collision key
+substitution and a use-after-free on a released `memoryview` in `loads()`, and
+two heap buffer overflows in `dumps()`. Every published release through 3.13.0
+(the newest) is affected and none lists a fixed version, so no dependency floor
+can clear them. orjson stays a declared dependency because some litellm
+releases import it from their completion path without declaring it (see the
+comment in `pyproject.toml`). In the locked set (litellm 1.100.4), orjson is
+imported only by the litellm proxy server, which this project never runs, and
+by FastAPI's `ORJSONResponse`, which this project never uses; the platform's
+own code does not import it. Removal condition: when orjson publishes a release
+outside all four advisories, raise the floor in `pyproject.toml` to it, update
+`uv.lock`, and drop the four `--ignore-vuln` flags from the `security` job in
+`.github/workflows/ci.yml`. If no fixed release exists by the expiry date, this
+entry is renewed or the dependency removed through security review.
 
 ## Scope
 

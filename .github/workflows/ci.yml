@@ -81,9 +81,19 @@ jobs:
             --output-file /tmp/requirements.txt
           uv pip install --system -r /tmp/requirements.txt
           uv pip install --system --no-deps -e .
-      # No standing advisory exceptions: a newly reported dependency issue
-      # must fail the gate and receive an explicit, reviewed remediation.
-      - run: pip-audit
+      # A newly reported dependency issue must fail the gate and receive an
+      # explicit, reviewed remediation. One time-bounded exception, recorded
+      # under "Dependency Advisory Policy" in SECURITY.md (expires 2027-01-11):
+      # the four orjson advisories PYSEC-2026-4403/4404/4405/4406 affect every
+      # published release through 3.13.0, the newest, so no floor can clear
+      # them. Remove these ignores and raise the orjson floor in
+      # pyproject.toml as soon as a fixed release is published.
+      - run: >-
+          pip-audit
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
       # Documentation gates, siblings of the instance-data gate above. Two
       # things fix their position in this job. They need the package
       # importable -- check_doc_commands parses each quoted command with the
