@@ -400,6 +400,34 @@ class TestModeResolution:
         finally:
             cfg.chmod(0o600)
 
+    def test_the_mode_never_comes_from_the_cached_project_layer(self, tmp_path: Path):
+        """The operator deletes a `live` entry, falling back to a `shadow`
+        manifest, at an unchanged mtime: the next run must be shadow, not live
+        for as long as the cached project layer lags."""
+        from robothor.engine.config import load_agent_config
+
+        manifests = tmp_path / "agents"
+        manifests.mkdir()
+        (manifests / f"{AGENT}.yaml").write_text(
+            f"id: {AGENT}\nname: x\ndescription: shipped\nmode: shadow\n"
+        )
+        cfg_file = tmp_path / ".robothor" / "config.yaml"
+        cfg_file.parent.mkdir()
+        cfg_file.write_text(f"{AGENT}:\n  mode: live\n  description: operator\n")
+        stamp = cfg_file.stat()
+
+        warm = load_agent_config(AGENT, manifests, workspace=tmp_path)  # cache is warm
+        assert warm is not None
+        assert warm.mode == agent_mode.SHADOW, "the project layer must not set the mode"
+        assert warm.description == "operator", "every other project key still applies"
+        assert agent_mode.resolve_mode(warm, tmp_path) == agent_mode.LIVE
+
+        cfg_file.write_text(f"{AGENT}:\n  description: operator\n")
+        os.utime(cfg_file, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        again = load_agent_config(AGENT, manifests, workspace=tmp_path)
+        assert again is not None
+        assert agent_mode.resolve_mode(again, tmp_path) == agent_mode.SHADOW
+
     def test_no_operator_file_leaves_the_manifest(self, tmp_path: Path):
         assert agent_mode.resolve_mode(_config("live"), tmp_path) == agent_mode.LIVE
         assert agent_mode.resolve_mode(_config("shadow"), tmp_path) == agent_mode.SHADOW
