@@ -108,6 +108,7 @@ class TestCreateConversation:
             person_id=PID,
             company_id=CID,
             channel="email",
+            scope=None,
             tenant_id="tenant-a",
         )
 
@@ -202,7 +203,28 @@ class TestCreateConversationScoping:
         ):
             result = await self._call(args)
         assert result["id"] == 1
-        mock.assert_called_once()
+        # The DAL gets the session's scope, so an existing reference that
+        # belongs to someone else is refused there, not returned.
+        scope = mock.call_args.kwargs["scope"]
+        assert scope.restricted and scope.person_id == PID
+
+    @pytest.mark.asyncio
+    async def test_create_message_passes_the_scope_in_enforce(self):
+        with (
+            patch.dict(os.environ, {"ROBOTHOR_DATA_SCOPING": "enforce"}),
+            patch("robothor.crm.dal.send_message", return_value=None) as mock,
+        ):
+            result = await _execute_tool_impl(
+                "create_message",
+                {"conversationId": 7, "content": "x"},
+                tenant_id="tenant-a",
+                user_id="user-1",
+                user_role="user",
+                identity=self.USER,
+            )
+        assert "error" in result
+        scope = mock.call_args.kwargs["scope"]
+        assert scope.restricted and scope.person_id == PID
 
 
 class TestCreateMessage:
@@ -231,6 +253,7 @@ class TestCreateMessage:
             sender_type="contact",
             sender_name="Alice",
             external_id="m-1",
+            scope=None,
             tenant_id="tenant-a",
         )
 

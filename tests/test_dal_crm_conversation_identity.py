@@ -358,6 +358,106 @@ class TestResolveCompanyByIdentifier:
         assert theirs["id"] != mine["id"]
 
 
+# ── identity data scoping (a restricted session) ─────────────────────────────
+
+
+def _restricted(person_id: str):
+    from robothor.identity.scope import DataScope
+
+    return DataScope(tenant_id=DEFAULT_TENANT, person_id=person_id, restricted=True)
+
+
+class TestRestrictedScope:
+    """Under enforce mode a restricted session sees its own person's rows and
+    org-general ones. A conversation that names a company is not org-general,
+    and an outside reference must not reach another person's conversation."""
+
+    def test_a_reference_owned_by_someone_else_is_refused(self, db_cursor, mock_get_connection):
+        from robothor.crm.dal import open_conversation_by_reference
+
+        alice, bob = _person(), _person()
+        ref = _ext("ticket")
+        open_conversation_by_reference(SYSTEM, ref, subject="Alice's ticket", person_id=alice)
+        with pytest.raises(ValueError) as refused:
+            open_conversation_by_reference(
+                SYSTEM, ref, subject="x", person_id=bob, scope=_restricted(bob)
+            )
+        assert "Alice" not in str(refused.value)
+        assert (
+            _count(
+                db_cursor,
+                "SELECT count(*) FROM crm_conversations "
+                "WHERE tenant_id = %s AND additional_attributes->'externalRef'->>'id' = %s",
+                (DEFAULT_TENANT, ref),
+            )
+            == 1
+        )
+
+    def test_own_reference_is_returned(self, db_cursor, mock_get_connection):
+        from robothor.crm.dal import open_conversation_by_reference
+
+        alice = _person()
+        ref = _ext("ticket")
+        first = open_conversation_by_reference(SYSTEM, ref, subject="Mine", person_id=alice)
+        again = open_conversation_by_reference(
+            SYSTEM, ref, subject="Mine", person_id=alice, scope=_restricted(alice)
+        )
+        assert again["id"] == first["id"]
+        assert again["created"] is False
+        assert again["conversation"]["subject"] == "Mine"
+
+    def test_send_message_refuses_someone_elses_conversation(self, db_cursor, mock_get_connection):
+        from robothor.crm.dal import list_messages, open_conversation_by_reference, send_message
+
+        alice, bob = _person(), _person()
+        convo = open_conversation_by_reference(SYSTEM, _ext(), subject="Alice's", person_id=alice)[
+            "id"
+        ]
+        send_message(convo, "private detail", external_id="m-1")
+        # Neither a new message nor the stored one (by its outside id).
+        assert send_message(convo, "x", external_id="m-1", scope=_restricted(bob)) is None
+        assert send_message(convo, "y", scope=_restricted(bob)) is None
+        assert len(list_messages(convo)) == 1
+        assert send_message(convo, "z", scope=_restricted(alice))["created"] is True
+
+    def test_a_company_conversation_is_not_org_general(self, db_cursor, mock_get_connection):
+        from robothor.crm.dal import (
+            create_company,
+            get_conversation,
+            list_conversations,
+            list_messages,
+            open_conversation_by_reference,
+            send_message,
+        )
+
+        bob = _person()
+        company_id = create_company("Acme Holdings")
+        convo = open_conversation_by_reference(
+            SYSTEM, _ext(), subject="Invoice dispute", company_id=company_id
+        )["id"]
+        send_message(convo, "invoice detail")
+        scope = _restricted(bob)
+        assert get_conversation(convo, scope=scope) is None
+        assert convo not in [c["id"] for c in list_conversations(page_size=500, scope=scope)]
+        assert "error" in list_messages(convo, scope=scope)
+        assert send_message(convo, "x", scope=scope) is None
+        # Unrestricted callers still see it.
+        assert get_conversation(convo)["companyId"] == company_id
+
+    def test_a_conversation_with_no_person_and_no_company_stays_org_general(
+        self, db_cursor, mock_get_connection
+    ):
+        from robothor.crm.dal import get_conversation
+
+        db_cursor.execute(
+            "INSERT INTO crm_conversations (status, inbox_name, tenant_id) "
+            "VALUES ('open', 'general', %s) RETURNING id",
+            (DEFAULT_TENANT,),
+        )
+        convo = db_cursor.fetchone()["id"]
+        assert get_conversation(convo, scope=_restricted(_person()))["id"] == convo
+
+
 # ── concurrency (real connections, committed rows) ───────────────────────────
 
 
