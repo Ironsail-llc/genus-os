@@ -565,28 +565,28 @@ async def test_an_off_heartbeat_sends_no_status_ping(monkeypatch: pytest.MonkeyP
 class TestPendingOutwardTools:
     """A core tool still on its way (another branch) can be classified now.
 
-    It lives in ``PENDING_OUTWARD_TOOLS``, not ``OUTWARD_TOOLS``, so the
+    It lives in ``PENDING_OUTWARD_NAMES``, not ``OUTWARD_TOOLS``, so the
     "only registered tools" assertion keeps its meaning; once registered it
     must move across, which the drift test below enforces.
     """
 
     def test_escalating_a_case_is_pending_outward(self):
-        from robothor.engine.tools.constants import PENDING_OUTWARD_TOOLS
+        from robothor.engine.tools.constants import PENDING_OUTWARD_NAMES
 
-        assert "escalate_case" in PENDING_OUTWARD_TOOLS
+        assert "escalate_case" in PENDING_OUTWARD_NAMES
 
     def test_a_pending_name_is_unregistered_or_already_moved(self):
-        from robothor.engine.tools.constants import OUTWARD_TOOLS, PENDING_OUTWARD_TOOLS
+        from robothor.engine.tools.constants import OUTWARD_TOOLS, PENDING_OUTWARD_NAMES
         from robothor.engine.tools.dispatch import builtin_handlers
 
         registered = set(builtin_handlers())
-        stale = {n for n in PENDING_OUTWARD_TOOLS if n in registered and n not in OUTWARD_TOOLS}
+        stale = {n for n in PENDING_OUTWARD_NAMES if n in registered and n not in OUTWARD_TOOLS}
         assert not stale, f"registered now: move {sorted(stale)} into OUTWARD_TOOLS"
 
     def test_a_pending_name_is_never_read_only(self):
-        from robothor.engine.tools.constants import PENDING_OUTWARD_TOOLS, READONLY_TOOLS
+        from robothor.engine.tools.constants import PENDING_OUTWARD_NAMES, READONLY_TOOLS
 
-        assert not PENDING_OUTWARD_TOOLS & READONLY_TOOLS
+        assert not PENDING_OUTWARD_NAMES & READONLY_TOOLS
 
     async def test_an_unregistered_pending_name_is_harmless(self, handlers):
         """Named but not registered: the call is an unknown tool, in shadow as

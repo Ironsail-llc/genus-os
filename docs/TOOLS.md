@@ -363,7 +363,7 @@ mail, calendar and chat writes, tracker and code-host writes, `git_push`,
 `federation_trigger`, `org_tool_write`, `run_workflow`, `browser` and the
 desktop input tools (`OUTWARD_TOOLS` in `robothor/engine/tools/constants.py`).
 `escalate_case`, which files a task that starts the caller's escalation
-target, is listed in `PENDING_OUTWARD_TOOLS` until it is registered; a name
+target, is listed in `PENDING_OUTWARD_NAMES` until it is registered; a name
 there counts only once a tool exists for it.
 Three more kinds count: a plugin tool its plugin declares `outward`, an MCP
 adapter tool its bundle did not declare read-only, and an `exec` or

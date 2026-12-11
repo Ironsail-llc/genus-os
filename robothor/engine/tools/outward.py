@@ -5,7 +5,7 @@ The question an agent in ``shadow`` mode asks of every call
 external system? Four sources, one answer:
 
 * ``OUTWARD_TOOLS`` -- core's own sends and external writes, built from the
-  tool families in ``constants.py`` -- and ``PENDING_OUTWARD_TOOLS``, core
+  tool families in ``constants.py`` -- and ``PENDING_OUTWARD_NAMES``, core
   tools classified before they are registered, counted only once they are.
 * A plugin's ``outward`` entry in its ``genus.tools`` payload, validated at
   load like ``read_only`` (its own tools only, never a tool it also declared
@@ -31,7 +31,7 @@ import logging
 import re
 from typing import Any
 
-from robothor.engine.tools.constants import OUTWARD_TOOLS, PENDING_OUTWARD_TOOLS
+from robothor.engine.tools.constants import OUTWARD_TOOLS, PENDING_OUTWARD_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +113,7 @@ def is_outward(name: str, args: dict[str, Any] | None) -> bool:
     """True when this call would act outside the platform."""
     if name in OUTWARD_TOOLS or name in plugin_outward_tools():
         return True
-    if name in PENDING_OUTWARD_TOOLS:
+    if name in PENDING_OUTWARD_NAMES:
         return _registered(name)
     if name in _SHELL_TOOLS:
         from robothor.engine.act_observe import CHANGE, classify
