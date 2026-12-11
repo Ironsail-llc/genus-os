@@ -538,7 +538,7 @@ def _skill_list(manifest: dict[str, Any]) -> tuple[str, ...] | None:
 
 
 def _spawn_options(v2: dict[str, Any]) -> dict[str, Any]:
-    """Parse the manifest's delegation limits and target scope."""
+    """Parse the manifest's delegation limits, target scope and parallel instances."""
     return {
         "can_spawn_agents": v2.get("can_spawn_agents", False),
         "spawn_allowed_agents": list(v2.get("spawn_allowed_agents", [])),
@@ -548,6 +548,7 @@ def _spawn_options(v2: dict[str, Any]) -> dict[str, Any]:
         "sub_agent_timeout_seconds": int(v2.get("sub_agent_timeout_seconds", 0)),
         "max_concurrent_spawns": int(v2.get("max_concurrent_spawns", 0)),
         "max_spawn_batch": int(v2.get("max_spawn_batch", 0)),
+        "max_parallel_instances": int(v2.get("max_parallel_instances", 1)),
     }
 
 

@@ -204,9 +204,7 @@ class TestBoundedBacklog:
     @pytest.mark.asyncio
     async def test_n_events_run_up_to_the_limit_at_once_and_none_is_dropped(self, engine_config):
         agent = _Agent(hold=0.05)
-        engine = _engine(
-            engine_config, agent, _definition(concurrent=True, max_concurrent_runs=2)
-        )
+        engine = _engine(engine_config, agent, _definition(concurrent=True, max_concurrent_runs=2))
         hooks, runs = _hooks(engine_config, engine)
         load, deliver = _patch_agent(_agent_config(instances=5))
         with load, deliver:
@@ -227,9 +225,7 @@ class TestBoundedBacklog:
         # The workflow overlaps, the agent does not: its steps wait for it,
         # one at a time, instead of being skipped.
         agent = _Agent(hold=0.02)
-        engine = _engine(
-            engine_config, agent, _definition(concurrent=True, max_concurrent_runs=3)
-        )
+        engine = _engine(engine_config, agent, _definition(concurrent=True, max_concurrent_runs=3))
         hooks, runs = _hooks(engine_config, engine)
         load, deliver = _patch_agent(_agent_config(instances=1))
         with load, deliver:
@@ -285,7 +281,9 @@ class TestParallelInstances:
         engine = _engine(engine_config, agent, *defs)
         load, deliver = _patch_agent(_agent_config(instances=2))
         with load, deliver:
-            runs = await asyncio.gather(*(engine.execute(d["id"], trigger_type="cron") for d in defs))
+            runs = await asyncio.gather(
+                *(engine.execute(d["id"], trigger_type="cron") for d in defs)
+            )
 
         assert agent.peak == 2
         assert all(_agent_step_statuses(r) == [WorkflowStepStatus.COMPLETED] for r in runs)

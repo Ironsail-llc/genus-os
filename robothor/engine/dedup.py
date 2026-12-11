@@ -142,6 +142,23 @@ def release_sync(agent_id: str) -> None:
     _running.discard(agent_id)
 
 
+def instance_keys(agent_id: str, instances: int) -> list[str]:
+    """The lock keys of an agent's instances. The first is the agent's own lock.
+
+    So one instance is exactly the old single lock, and ``is_running(agent_id)``
+    still says whether the agent is running at all.
+    """
+    return [agent_id] + [f"{agent_id}#{n}" for n in range(2, max(1, instances) + 1)]
+
+
+async def try_acquire_instance(agent_id: str, instances: int = 1) -> str | None:
+    """Take one free instance lock of the agent; the key held, or None when all are busy."""
+    for key in instance_keys(agent_id, instances):
+        if await try_acquire(key):
+            return key
+    return None
+
+
 def is_running(agent_id: str) -> bool:
     """Check if an agent is currently running."""
     return agent_id in _running
