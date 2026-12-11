@@ -250,9 +250,7 @@ def test_a_rereview_has_a_finish_line():
 
 
 def test_a_rereview_raises_new_mediums_only_in_the_changes_since():
-    task = build_review_prompt(
-        "g", _ctx(mode="incremental", since_sha="0" * 40, round_number=2)
-    )
+    task = build_review_prompt("g", _ctx(mode="incremental", since_sha="0" * 40, round_number=2))
     assert "only blocker, major or medium ones" in task
     assert "did not flag is settled" in task
 

@@ -160,7 +160,7 @@ async def test_minor_findings_alone_approve_with_nothing_posted(env):
     assert result["verdict"] == "APPROVE"
 
 
-async def test_medium_findings_are_posted_and_never_block(env, caplog):
+async def test_medium_findings_are_posted_and_never_block(env):
     issues = [
         _issue("major", title="m"),
         _issue("medium", title="edge", line=4),
@@ -174,8 +174,8 @@ async def test_medium_findings_are_posted_and_never_block(env, caplog):
     assert posted["verdict"] == "REQUEST_CHANGES"
     assert result["verdict"] == "REQUEST_CHANGES"
     row = await env["store"].get(TENANT, REPO, 7)
-    # A medium opens no inline thread, so it carries no comment id to track.
-    assert [i["comment_id"] for i in row.last_review["issues"]] == [9000, None]
+    # A medium is not a previous finding on the next round: only blocking ones are kept.
+    assert [i["severity"] for i in row.last_review["issues"]] == ["major"]
 
 
 async def test_medium_findings_alone_approve_and_are_posted(env):
