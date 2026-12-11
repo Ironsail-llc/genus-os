@@ -1471,6 +1471,7 @@ class WorkflowEngine:
         from robothor.engine.config import load_agent_config_or_reason
         from robothor.engine.dedup import release, try_acquire
         from robothor.engine.delivery import deliver
+        from robothor.engine.json_utils import parse_sole_json_object
 
         # `_or_reason`: a refused manifest is a FAILED step with a reason the
         # run report can show, not a raise out of the workflow engine.
@@ -1514,6 +1515,10 @@ class WorkflowEngine:
 
             result.agent_run_id = agent_run.id
             result.output_text = agent_run.output_text
+            # An answer that is exactly one JSON object is also readable field
+            # by field: {{ steps.<id>.tool_output.<field> }}. Anything else
+            # leaves tool_output unset. Persisted under the step-output cap.
+            result.tool_output = parse_sole_json_object(agent_run.output_text or "")
 
             if agent_run.status.value == "completed":
                 result.status = WorkflowStepStatus.COMPLETED
