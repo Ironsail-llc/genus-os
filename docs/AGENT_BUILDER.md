@@ -171,8 +171,9 @@ step that had not completed, with no opt-in:
   closed as failed, `Interrupted: ...`); so does a `parallel` branch that had
   not finished, while its finished siblings keep their results;
 - an `agent` step that was in flight runs as one new agent run; the
-  interrupted agent run is cancelled with a reason naming the workflow resume,
-  and the agent resume (`ROBOTHOR_RESUME_IN_FLIGHT`) never also resumes it;
+  interrupted agent run, and any agent runs it spawned, are cancelled with a
+  reason naming the workflow resume,
+  and the agent resume (`ROBOTHOR_RESUME_IN_FLIGHT`) never also resumes them;
 - the run keeps its id and its place: a later event of the same workflow (or
   of the same `concurrency_key`) still waits for it;
 - the resumed run gets a fresh `timeout_seconds`, and keeps its start time;
