@@ -5,7 +5,8 @@ The question an agent in ``shadow`` mode asks of every call
 external system? Four sources, one answer:
 
 * ``OUTWARD_TOOLS`` -- core's own sends and external writes, built from the
-  tool families in ``constants.py``.
+  tool families in ``constants.py`` -- and ``PENDING_OUTWARD_TOOLS``, core
+  tools classified before they are registered, counted only once they are.
 * A plugin's ``outward`` entry in its ``genus.tools`` payload, validated at
   load like ``read_only`` (its own tools only, never a tool it also declared
   read-only).
@@ -30,7 +31,7 @@ import logging
 import re
 from typing import Any
 
-from robothor.engine.tools.constants import OUTWARD_TOOLS
+from robothor.engine.tools.constants import OUTWARD_TOOLS, PENDING_OUTWARD_TOOLS
 
 logger = logging.getLogger(__name__)
 
@@ -98,10 +99,22 @@ def _adapter_route(name: str) -> str | None:
     return route if isinstance(route, str) and route else None
 
 
+def _registered(name: str) -> bool:
+    """Whether a handler exists for ``name`` (core's or a plugin's)."""
+    try:
+        from robothor.engine.tools.dispatch import _get_handlers
+
+        return name in _get_handlers()
+    except Exception:  # noqa: BLE001 - cannot tell: hold it, the cautious answer
+        return True
+
+
 def is_outward(name: str, args: dict[str, Any] | None) -> bool:
     """True when this call would act outside the platform."""
     if name in OUTWARD_TOOLS or name in plugin_outward_tools():
         return True
+    if name in PENDING_OUTWARD_TOOLS:
+        return _registered(name)
     if name in _SHELL_TOOLS:
         from robothor.engine.act_observe import CHANGE, classify
 

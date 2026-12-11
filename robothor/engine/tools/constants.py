@@ -800,3 +800,17 @@ OUTWARD_TOOLS: frozenset[str] = frozenset(
         "desktop_key",
     }
 )
+
+# Outward core tools named before they are registered: a tool on its way in
+# from another change is classified as soon as it lands, not one release
+# later. The gate treats a name here as outward only while a handler for it
+# exists, so a name with no tool behind it changes nothing at run time (the
+# call is an unknown tool, in shadow as in live). Once a name is registered,
+# move it into OUTWARD_TOOLS; a test fails until it is moved.
+PENDING_OUTWARD_TOOLS: frozenset[str] = frozenset(
+    {
+        # Files a task for the calling agent's escalation target, which starts
+        # that agent: a shadow agent's escalation must not wake its lead.
+        "escalate_case",
+    }
+)
