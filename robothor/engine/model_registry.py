@@ -87,6 +87,10 @@ class ModelLimits:
     # response as standard-lane, the fallback reads the row) and multiplied by
     # this. A row that leaves it at 1.0 leaves the lane to litellm's own rates.
     priority_cost_multiplier: float = 1.0
+    # Whether the model takes sampling parameters (``temperature``). A model
+    # that ignores them is sent none, so a provider that starts refusing them
+    # cannot fail the call. OpenAI reasoning models are recognised without it.
+    accepts_sampling: bool = True
 
 
 # ─── Registry ────────────────────────────────────────────────────────
@@ -550,6 +554,74 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
         accepts_images=True,
         priority_cost_multiplier=2.0,
     ),
+    # GPT-6.2 Astra on the OpenAI API. Prices from OpenAI's pricing page
+    # (2026-12), standard tier; the priority tier is billed at twice these.
+    # The same call shape as GPT-6.2 Sol, and the same window decision: the
+    # model takes 1.05M input tokens, but above 272,000 the whole request is
+    # billed at 2x input and 1.5x output, so the row sizes to that boundary.
+    "openai/gpt-6.2-astra": ModelLimits(
+        max_input_tokens=272_000,
+        max_output_tokens=128_000,
+        default_output_tokens=16_384,
+        input_cost_per_token=0.000_008,  # $8.00/M
+        output_cost_per_token=0.000_04,  # $40.00/M
+        cache_write_cost_per_token=0.000_01,  # $10.00/M
+        cache_read_cost_per_token=0.000_000_4,  # $0.40/M
+        supports_thinking=True,
+        ttft_hint_ms=2000,
+        accepts_images=True,
+        priority_cost_multiplier=2.0,
+    ),
+    # Gemini 4 on Vertex AI. Prices from the Vertex AI pricing page
+    # (2026-12): standard tier, global endpoint (regional endpoints cost 10%
+    # more). The context of 1,048,576 tokens is shared by input and output.
+    # The call shape is Gemini 3.8 Flash's: no thinking parameter is sent, so
+    # each model thinks at its own default level, and no cache marker.
+    "vertex_ai/gemini-4-hydrogen": ModelLimits(
+        max_input_tokens=1_048_576,
+        max_output_tokens=65_536,
+        default_output_tokens=16_384,
+        input_cost_per_token=0.000_001_5,  # $1.50/M
+        output_cost_per_token=0.000_007_5,  # $7.50/M
+        cache_read_cost_per_token=0.000_000_075,  # $0.075/M
+        accepts_images=True,
+        supports_cache_control=False,
+    ),
+    "vertex_ai/gemini-4-neon": ModelLimits(
+        max_input_tokens=1_048_576,
+        max_output_tokens=65_536,
+        default_output_tokens=16_384,
+        input_cost_per_token=0.000_003,  # $3.00/M
+        output_cost_per_token=0.000_015,  # $15.00/M
+        cache_read_cost_per_token=0.000_000_15,  # $0.15/M
+        accepts_images=True,
+        supports_cache_control=False,
+    ),
+    # Argon and Carbon return at most 32,768 output tokens on a call that is
+    # not streamed (65,536 streamed); the row takes the lower, which holds for
+    # both. They ignore sampling parameters, so none is sent.
+    "vertex_ai/gemini-4-argon": ModelLimits(
+        max_input_tokens=1_048_576,
+        max_output_tokens=32_768,
+        default_output_tokens=16_384,
+        input_cost_per_token=0.000_004,  # $4.00/M
+        output_cost_per_token=0.000_02,  # $20.00/M
+        cache_read_cost_per_token=0.000_000_2,  # $0.20/M
+        accepts_images=True,
+        supports_cache_control=False,
+        accepts_sampling=False,
+    ),
+    "vertex_ai/gemini-4-carbon": ModelLimits(
+        max_input_tokens=1_048_576,
+        max_output_tokens=32_768,
+        default_output_tokens=16_384,
+        input_cost_per_token=0.000_004,  # $4.00/M
+        output_cost_per_token=0.000_02,  # $20.00/M
+        cache_read_cost_per_token=0.000_000_2,  # $0.20/M
+        accepts_images=True,
+        supports_cache_control=False,
+        accepts_sampling=False,
+    ),
     # Amazon Nova 2 Lite on Bedrock, US cross-Region profile. Figures from
     # litellm's catalog (2026-10). Here for the dashboard canvas: the fastest
     # full render measured (2026-11). It reasons only when asked to, and the
@@ -573,8 +645,11 @@ _MODEL_REGISTRY: dict[str, ModelLimits] = {
 _MODEL_REGISTRY["gpt-5.6-luna"] = _MODEL_REGISTRY["openai/gpt-5.6-luna"]
 _MODEL_REGISTRY["gpt-6-luna"] = _MODEL_REGISTRY["openai/gpt-6-luna"]
 _MODEL_REGISTRY["gpt-6.2-sol"] = _MODEL_REGISTRY["openai/gpt-6.2-sol"]
+_MODEL_REGISTRY["gpt-6.2-astra"] = _MODEL_REGISTRY["openai/gpt-6.2-astra"]
 # Vertex reports a Gemini response under the bare id, for the same reason.
 _MODEL_REGISTRY["gemini-3.8-flash"] = _MODEL_REGISTRY["vertex_ai/gemini-3.8-flash"]
+for _gemini_4 in ("hydrogen", "neon", "argon", "carbon"):
+    _MODEL_REGISTRY[f"gemini-4-{_gemini_4}"] = _MODEL_REGISTRY[f"vertex_ai/gemini-4-{_gemini_4}"]
 # Bedrock reports the inference profile id, without the `bedrock/` prefix.
 _MODEL_REGISTRY["us.amazon.nova-2-lite-v1:0"] = _MODEL_REGISTRY[
     "bedrock/us.amazon.nova-2-lite-v1:0"
@@ -1023,6 +1098,16 @@ def _declared_limits(model_id: str) -> ModelLimits | None:
         if limits:
             return limits
     return None
+
+
+def accepts_sampling(model_id: str) -> bool:
+    """Whether a call to *model_id* may carry ``temperature``.
+
+    Read from the declared row only, so a model nobody has described keeps its
+    temperature and logs no "unknown model" warning from this question.
+    """
+    declared = _declared_limits(model_id)
+    return declared is None or declared.accepts_sampling
 
 
 def supports_cache_control(model_id: str) -> bool:

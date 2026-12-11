@@ -783,13 +783,19 @@ def short_answer_kwargs(model: str, answer_tokens: int) -> dict[str, Any]:
 
 
 def drop_unsupported_sampling(model: str, kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Remove ``temperature`` from a call to an OpenAI reasoning model, in place.
+    """Remove ``temperature`` from a call to a model that takes none, in place.
 
     GPT-5-family reasoning calls reject any sampling temperature, and every
     engine call site passes one (0.3 for agents, 0.1 for compaction and
-    planning). Every other model keeps its temperature untouched.
+    planning). A registry row marked ``accepts_sampling=False`` (a model that
+    ignores sampling) is sent none either. Every other model keeps its
+    temperature untouched.
     """
-    if "temperature" in kwargs and is_openai_reasoning_model(model):
+    if "temperature" not in kwargs:
+        return kwargs
+    from robothor.engine.model_registry import accepts_sampling
+
+    if is_openai_reasoning_model(model) or not accepts_sampling(model):
         kwargs.pop("temperature")
     return kwargs
 
