@@ -557,3 +557,61 @@ async def test_an_off_heartbeat_sends_no_status_ping(monkeypatch: pytest.MonkeyP
     run = agent_mode.not_run(AGENT, "go", TriggerType.CRON, None, "test-tenant")
     await scheduler._maybe_emit_heartbeat_status_ping(cfg, run, "hb")
     sender.assert_not_called()
+
+
+# ─── outward tools named before they are registered ──────────────────
+
+
+class TestPendingOutwardTools:
+    """A core tool still on its way (another branch) can be classified now.
+
+    It lives in ``PENDING_OUTWARD_TOOLS``, not ``OUTWARD_TOOLS``, so the
+    "only registered tools" assertion keeps its meaning; once registered it
+    must move across, which the drift test below enforces.
+    """
+
+    def test_escalating_a_case_is_pending_outward(self):
+        from robothor.engine.tools.constants import PENDING_OUTWARD_TOOLS
+
+        assert "escalate_case" in PENDING_OUTWARD_TOOLS
+
+    def test_a_pending_name_is_unregistered_or_already_moved(self):
+        from robothor.engine.tools.constants import OUTWARD_TOOLS, PENDING_OUTWARD_TOOLS
+        from robothor.engine.tools.dispatch import builtin_handlers
+
+        registered = set(builtin_handlers())
+        stale = {n for n in PENDING_OUTWARD_TOOLS if n in registered and n not in OUTWARD_TOOLS}
+        assert not stale, f"registered now: move {sorted(stale)} into OUTWARD_TOOLS"
+
+    def test_a_pending_name_is_never_read_only(self):
+        from robothor.engine.tools.constants import PENDING_OUTWARD_TOOLS, READONLY_TOOLS
+
+        assert not PENDING_OUTWARD_TOOLS & READONLY_TOOLS
+
+    async def test_an_unregistered_pending_name_is_harmless(self, handlers):
+        """Named but not registered: the call is an unknown tool, in shadow as
+        in live, never a shadow record of a tool that does not exist."""
+        for mode in (agent_mode.SHADOW, agent_mode.LIVE):
+            with agent_mode.mode_scope(mode):
+                result = await _call("escalate_case", {"reason": "x"})
+            assert "Unknown tool" in str(result.get("error")), (mode, result)
+            assert not result.get("shadow")
+
+    async def test_once_registered_it_is_held_in_shadow(self, handlers, monkeypatch):
+        from robothor.engine.tools import dispatch
+
+        ran: list[str] = []
+
+        async def escalate(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
+            ran.append("escalate_case")
+            return {"task_id": "t1"}
+
+        table = {**handlers.table(), "escalate_case": escalate}
+        monkeypatch.setattr(dispatch, "_get_handlers", lambda: table)
+        with agent_mode.mode_scope(agent_mode.SHADOW):
+            result = await _call("escalate_case", {"reason": "x"})
+        assert ran == []
+        assert result["shadow"] is True
+        with agent_mode.mode_scope(agent_mode.LIVE):
+            await _call("escalate_case", {"reason": "x"})
+        assert ran == ["escalate_case"]
