@@ -20,6 +20,7 @@ Everything that does not opt in runs one instance at a time.
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -41,6 +42,12 @@ from robothor.engine.workflow import WorkflowEngine, parse_workflow
 STREAM = f"{STREAM_PREFIX}platform"
 EVENT = "platform.message.created"
 AGENT = "example-agent"
+_UNTRUSTED = re.compile(r"<untrusted_content[^>]*>(.*?)</untrusted_content>", re.DOTALL)
+
+
+def _plain(message: str) -> str:
+    """An agent step's message with its untrusted-content wrappers taken off."""
+    return _UNTRUSTED.sub(r"\1", message)
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +91,7 @@ class _Agent:
     async def execute(self, **kwargs: Any) -> Any:
         self.running += 1
         self.peak = max(self.peak, self.running)
-        self.messages.append(kwargs["message"])
+        self.messages.append(_plain(kwargs["message"]))
         try:
             if self.gate is not None:
                 await asyncio.wait_for(self.gate.wait(), timeout=5)

@@ -32,6 +32,7 @@ from robothor.engine.tests.test_workflow_parallel_agents import (
     _engine,
     _hooks,
     _patch_agent,
+    _plain,
     _until,
 )
 from robothor.engine.workflow import parse_workflow
@@ -82,7 +83,7 @@ class _GatedAgent:
     async def execute(self, **kwargs: Any) -> Any:
         from unittest.mock import MagicMock
 
-        message = kwargs["message"]
+        message = _plain(kwargs["message"])
         self.started.append(message)
         self.running.add(message)
         self.peak = max(self.peak, len(self.running))
