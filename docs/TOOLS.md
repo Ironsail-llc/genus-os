@@ -376,6 +376,18 @@ not the total. Neither counts a task snoozed until a future follow-up. Use
 `list_my_tasks` for an agent's own inbox. The convention (field mapping, hand-offs) is the "Cases" section of
 `docs/CRM_DATA_FABRIC.md`.
 
+### Follow-ups: `followUpAt` on `create_task` and `update_task`
+
+`followUpAt` sets when to come back to a task: an ISO 8601 date-time with a
+timezone, such as `2026-01-05T09:00:00Z`. Until then the task is snoozed out of
+the queues. When the time passes, the engine emits one `task.due` event on the
+`crm` stream, which a workflow hook can start on
+([Event bus](event-bus.md#a-task-falls-due-taskdue)). On `update_task` a new
+time moves it and arms the event again; `null` or an empty string clears it.
+A time without a timezone, or one that does not parse, is refused with an
+error naming `followUpAt`, and nothing is written. Both tools return the time
+they stored as `followUpAt`.
+
 ### Sales intelligence (`sales_*`)
 
 | Tool | Purpose |

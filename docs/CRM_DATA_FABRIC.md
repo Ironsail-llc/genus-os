@@ -446,7 +446,8 @@ session to cover them all.
 
 An overdue case an agent owns is not counted: it is in that agent's inbox. A
 task snoozed until a future `follow_up_at` is not overdue for the check or for
-`list_tasks`; it comes back when the follow-up time passes. Answering the
+`list_tasks`; it comes back when the follow-up time passes, and the engine
+publishes one `task.due` event for it ([Event bus](event-bus.md#a-task-falls-due-taskdue)). Answering the
 operator's question (`answer_question`) clears `requires_human`, so an answered
 case leaves the count.
 

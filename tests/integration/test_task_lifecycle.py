@@ -192,8 +192,16 @@ class TestFollowUpResurface:
         )
         db_conn.commit()
 
-        resurfaced = resurface_due_followups(tenant_id=DEFAULT_TENANT)
+        # Resurfacing publishes task.due first; CI's integration job has no
+        # Redis, so the bus is stubbed (a publish the bus refuses keeps the
+        # task armed, by design).
+        from unittest.mock import patch
+
+        with patch("robothor.events.bus.publish", return_value="1-0") as publish:
+            resurfaced = resurface_due_followups(tenant_id=DEFAULT_TENANT)
         assert task_id in resurfaced
+        due = [c for c in publish.call_args_list if c.args[:2] == ("crm", "task.due")]
+        assert [c.args[2]["task_id"] for c in due] == [task_id]
 
         cur.execute("SELECT follow_up_at FROM crm_tasks WHERE id = %s", (task_id,))
         assert cur.fetchone()[0] is None
