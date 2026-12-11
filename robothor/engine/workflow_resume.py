@@ -282,7 +282,7 @@ class ResumeStore:
                 "WHERE tenant_id = %s AND trigger_type = 'workflow' "
                 "AND trigger_detail = ANY(%s) AND correlation_id::text = %s "
                 "AND status IN ('pending', 'running', 'cancelled') "
-                "AND COALESCE(error_message, '') <> %s",
+                "AND COALESCE(error_message, '') <> %s RETURNING id::text",
                 (
                     reason,
                     run.tenant_id,
@@ -291,6 +291,11 @@ class ResumeStore:
                     reason,
                 ),
             )
-            count = int(cur.rowcount or 0)
+            superseded = [str(r[0]) for r in cur.fetchall()]
             conn.commit()
-            return count
+        # What those runs left open inside the engine (a spawn) sent nothing
+        # outward; their real outward writes stay uncertain, fenced by target.
+        from robothor.engine.runtime import effects
+
+        effects.settle_engine_internal(run.tenant_id, superseded, note=reason)
+        return len(superseded)
