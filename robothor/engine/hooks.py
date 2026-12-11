@@ -1220,7 +1220,7 @@ class EventHooks:
                 if _is_task_assigned(bare_stream, event_type):
                     task_id, _ = _assignment(decoded)
                     if task_id:
-                        task_kwargs["task_id"] = task_id
+                        task_kwargs["run_task_id"] = task_id
                 run = await self.runner.execute(
                     agent_id=agent_id,
                     message=message,

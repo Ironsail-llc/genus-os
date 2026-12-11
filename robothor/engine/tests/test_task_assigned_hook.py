@@ -201,7 +201,7 @@ class TestRunCarriesTheTask:
     async def test_hook_hands_the_task_id_to_the_run(self, engine_config):
         hooks = _hooks(engine_config, _trigger("example-agent"))
         await _fire(hooks, _event("example-agent"), FakeRedis())
-        assert hooks.runner.execute.await_args.kwargs["task_id"] == TASK_ID
+        assert hooks.runner.execute.await_args.kwargs["run_task_id"] == TASK_ID
 
     @pytest.mark.asyncio
     async def test_other_hooks_hand_no_task_id(self, engine_config):
@@ -221,7 +221,7 @@ class TestRunCarriesTheTask:
             await hooks._handle_event(
                 f"{STREAM_PREFIX}platform", b"1-0", data, AsyncMock(), "engine"
             )
-        assert "task_id" not in hooks.runner.execute.await_args.kwargs
+        assert "run_task_id" not in hooks.runner.execute.await_args.kwargs
 
     @pytest.mark.asyncio
     async def test_runner_records_the_task_on_the_run_row(self, engine_config):
@@ -251,7 +251,7 @@ class TestRunCarriesTheTask:
                     "budgeted-agent",
                     "work the task",
                     agent_config=_agent(timeout_seconds=600),
-                    task_id=TASK_ID,
+                    run_task_id=TASK_ID,
                 ),
                 timeout=30,
             )

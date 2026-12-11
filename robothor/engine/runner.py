@@ -569,7 +569,7 @@ class AgentRunner(
         on_complete: Callable[[AgentRun], Awaitable[None]] | None = None,
         typed_message: str | None = None,
         system_prompt_override: str | None = None,
-        task_id: str | None = None,
+        run_task_id: str | None = None,
     ) -> AgentRun:
         """Execute an agent with the given message.
 
@@ -997,9 +997,9 @@ class AgentRunner(
         # leaving all sub-agent runs with NULL task_id — 0 of 44,611 rows.
         if spawn_context and spawn_context.parent_task_id:
             session.run.task_id = spawn_context.parent_task_id
-        elif task_id:
+        elif run_task_id:
             # The task a hook started this run for (crm task.assigned).
-            session.run.task_id = task_id
+            session.run.task_id = run_task_id
 
         # Watchdog was created and started before setup phase (see above).
         # Stall timeout is the primary protection — kills on inactivity, not
@@ -1067,7 +1067,7 @@ class AgentRunner(
                     try:
                         from robothor.crm.dal import create_task as dal_create_task
 
-                        auto_task_id = await asyncio.to_thread(
+                        task_id = await asyncio.to_thread(
                             lambda: dal_create_task(
                                 title=f"{agent_config.name}: {trigger_type.value} run",
                                 body=f"run_id: {session.run.id}\ntrigger: {trigger_detail or 'scheduled'}",
@@ -1079,9 +1079,7 @@ class AgentRunner(
                                 tenant_id=self.config.tenant_id,
                             ),
                         )
-                        session.run.task_id = (
-                            auto_task_id if isinstance(auto_task_id, str) else None
-                        )
+                        session.run.task_id = task_id if isinstance(task_id, str) else None
                         # Persist the task_id back to the DB — create_run
                         # inserted the row before the auto-task existed, so
                         # the INSERT had NULL task_id.
