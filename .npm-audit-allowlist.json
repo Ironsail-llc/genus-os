@@ -196,5 +196,17 @@
     "package": "tar",
     "reason": "Bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy and no published npm bundles a patched tar yet — remove when a published npm ships a patched bundle",
     "added": "2026-12-05"
+  },
+  {
+    "id": "GHSA-5qxq-cgm8-6j7r",
+    "package": "tar",
+    "reason": "Bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy and no published npm bundles a patched tar yet — remove when a published npm ships a patched bundle",
+    "added": "2026-12-11"
+  },
+  {
+    "id": "GHSA-343g-5v7x-x325",
+    "package": "tar",
+    "reason": "Bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy and no published npm bundles a patched tar yet — remove when a published npm ships a patched bundle",
+    "added": "2026-12-11"
   }
 ]
