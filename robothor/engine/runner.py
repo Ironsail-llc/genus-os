@@ -1067,7 +1067,7 @@ class AgentRunner(
                     try:
                         from robothor.crm.dal import create_task as dal_create_task
 
-                        task_id = await asyncio.to_thread(
+                        auto_task_id = await asyncio.to_thread(
                             lambda: dal_create_task(
                                 title=f"{agent_config.name}: {trigger_type.value} run",
                                 body=f"run_id: {session.run.id}\ntrigger: {trigger_detail or 'scheduled'}",
@@ -1079,7 +1079,9 @@ class AgentRunner(
                                 tenant_id=self.config.tenant_id,
                             ),
                         )
-                        session.run.task_id = task_id if isinstance(task_id, str) else None
+                        session.run.task_id = (
+                            auto_task_id if isinstance(auto_task_id, str) else None
+                        )
                         # Persist the task_id back to the DB — create_run
                         # inserted the row before the auto-task existed, so
                         # the INSERT had NULL task_id.
