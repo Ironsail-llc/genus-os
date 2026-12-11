@@ -1,3 +1,9 @@
+## [1.151.0](https://github.com/Ironsail-llc/genus-os/compare/v1.150.0...v1.151.0) (2026-12-11)
+
+### Features
+
+* **pr-review:** post medium findings as non-blocking comments (GEN-1210) ([#1001](https://github.com/Ironsail-llc/genus-os/issues/1001)) ([e7dea37](https://github.com/Ironsail-llc/genus-os/commit/e7dea377cc9c706f8cc05153929e9e28962cb0c7))
+
 ## [1.150.0](https://github.com/Ironsail-llc/genus-os/compare/v1.149.0...v1.150.0) (2026-12-06)
 
 ### Features
