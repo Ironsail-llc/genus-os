@@ -17,6 +17,7 @@ affected.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -362,6 +363,47 @@ class TestModeResolution:
         (robothor_dir / "config.yaml").write_text("_all:\n  mode: shadow\n")
         assert agent_mode.resolve_mode(_config("live"), tmp_path) == agent_mode.SHADOW
 
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [("live", "shadow"), ("shadow", "live"), ("live", '"off"'), ("shadow", '"off"')],
+    )
+    def test_an_edit_with_an_unchanged_mtime_is_seen(self, tmp_path: Path, before, after):
+        cfg = tmp_path / ".robothor" / "config.yaml"
+        cfg.parent.mkdir()
+        cfg.write_text(f"{AGENT}:\n  mode: {before}\n")
+        stamp = cfg.stat()
+        assert agent_mode.operator_mode(AGENT, tmp_path) == before
+        cfg.write_text(f"{AGENT}:\n  mode: {after}\n")
+        os.utime(cfg, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert cfg.stat().st_mtime_ns == stamp.st_mtime_ns
+        assert agent_mode.operator_mode(AGENT, tmp_path) == after.strip('"')
+
+    @pytest.mark.parametrize("content", ["{{{ not yaml", "- a\n- list\n", f"{AGENT}: shadow\n"])
+    def test_a_malformed_operator_file_fails_cautious(self, tmp_path: Path, content):
+        """The file exists, so the operator meant something; what cannot be read
+        runs in shadow, the documented cautious mode, and never loosens off."""
+        cfg = tmp_path / ".robothor" / "config.yaml"
+        cfg.parent.mkdir()
+        cfg.write_text(content)
+        assert agent_mode.resolve_mode(_config("live"), tmp_path) == agent_mode.SHADOW
+        assert agent_mode.resolve_mode(_config("off"), tmp_path) == agent_mode.OFF
+
+    def test_an_unreadable_operator_file_fails_cautious(self, tmp_path: Path):
+        cfg = tmp_path / ".robothor" / "config.yaml"
+        cfg.parent.mkdir()
+        cfg.write_text(f"{AGENT}:\n  mode: live\n")
+        cfg.chmod(0)
+        try:
+            if os.access(cfg, os.R_OK):
+                pytest.skip("running as a user that can read a mode-000 file")
+            assert agent_mode.resolve_mode(_config("live"), tmp_path) == agent_mode.SHADOW
+        finally:
+            cfg.chmod(0o600)
+
+    def test_no_operator_file_leaves_the_manifest(self, tmp_path: Path):
+        assert agent_mode.resolve_mode(_config("live"), tmp_path) == agent_mode.LIVE
+        assert agent_mode.resolve_mode(_config("shadow"), tmp_path) == agent_mode.SHADOW
+
     def test_nothing_set_anywhere_is_live(self, tmp_path: Path):
         assert agent_mode.resolve_mode(AgentConfig(id=AGENT, name="x"), tmp_path) == agent_mode.LIVE
 
@@ -479,6 +521,42 @@ class TestRunner:
         first.choices[0].message.content = None
         await _run(runner, _config("live"), [first, mock_litellm_response("ok")])
         assert handlers.ran == [], "the operator's shadow override was ignored"
+
+    async def test_a_switch_to_shadow_holds_the_very_next_run_even_with_the_same_mtime(
+        self, runner, handlers, mock_litellm_response, engine_config
+    ):
+        """Reproduced on a host bind mount: new content is visible at once while
+        st_mtime lags, and two edits in one mtime tick look like none. The mode
+        is the only stop, so the next run must see the new content."""
+        cfg = Path(engine_config.workspace) / ".robothor" / "config.yaml"
+        cfg.parent.mkdir(exist_ok=True)
+        cfg.write_text(f"{AGENT}:\n  mode: live\n")
+        stamp = cfg.stat()
+        args = {"to": "bob"}
+
+        def turn() -> list[Any]:
+            first = mock_litellm_response(content=None, tool_calls=[_tool_call("probe_send", args)])
+            first.choices[0].message.content = None
+            return [first, mock_litellm_response("ok")]
+
+        await _run(runner, _config("shadow"), turn())
+        assert handlers.ran == [("probe_send", args)], "the operator's live entry was ignored"
+        cfg.write_text(f"{AGENT}:\n  mode: shadow\n")
+        os.utime(cfg, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        await _run(runner, _config("shadow"), turn())
+        assert handlers.ran == [("probe_send", args)], "a run after the switch to shadow ran live"
+
+    async def test_the_mode_is_read_once_per_run(self, runner, mock_litellm_response, monkeypatch):
+        reads: list[Any] = []
+        real = agent_mode._read_operator_file
+
+        def counting(workspace: Any) -> Any:
+            reads.append(workspace)
+            return real(workspace)
+
+        monkeypatch.setattr(agent_mode, "_read_operator_file", counting)
+        await _run(runner, _config("shadow"), [mock_litellm_response("done")])
+        assert len(reads) == 1
 
     async def test_an_off_agent_does_not_run_and_says_so(self, runner, mock_litellm_response):
         run, llm = await _run(runner, _config("off"), [mock_litellm_response("should not run")])
