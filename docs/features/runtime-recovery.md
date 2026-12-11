@@ -56,3 +56,12 @@ its own. A run keeps its place: a later event of the same workflow, or of the sa
 `concurrency_key`, waits for it. A run is resumed at most three times; interrupted once
 more, it fails with an error naming the steps that were in flight. Manual runs are still
 closed as cancelled, and a run waiting on an approval resumes at its gate.
+
+Starting sub-agents (`spawn_agent`, `spawn_agents`) is the engine's own orchestration, not a
+write to an outside system, so it is never recorded as an action with an outcome to settle:
+a restart inside a spawn cannot block later spawns. Each spawned agent's own outward actions
+are recorded and fenced as usual. When a workflow resume replaces an interrupted agent run,
+any spawn that run left open is recorded as not applied. A real outward write the run left
+with an unknown outcome stays unknown. If its tool declares a target, it blocks a repeat of
+that tool on that target only; without a declared target it blocks every later call of that
+tool by the same identity, and every run of one workflow acts as the same identity.
