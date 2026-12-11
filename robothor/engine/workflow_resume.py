@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import socket
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -54,11 +55,49 @@ PARALLEL_KEY = "_resume_parallel"
 #: waiting on it, gone after a restart; it is closed as cancelled instead.
 RESUMABLE_TRIGGERS = frozenset({"hook", "cron"})
 
+#: Under HA, how long another engine's liveness lock must stay free before its
+#: runs are claimed. A live engine can lose the lock for a moment (a database
+#: restart, a dropped connection) and takes it back on its next scan, every
+#: 60 s; a free lock alone is not proof that it died.
+OWNER_GRACE_SECONDS = 120
+
+
+class RunTakenOver(Exception):  # noqa: N818 - a state, not an error
+    """This engine's run was claimed by another engine: it must not go on."""
+
+
 #: The error on a step row that was in flight when its run was interrupted.
 INTERRUPTED_STEP_MESSAGE = (
     "Interrupted: the engine stopped while this step ran; it runs again from its start "
     "when the run resumes"
 )
+
+
+def fleet_run(trigger_detail: str) -> bool:
+    """A managed fleet schedule's run: admitted by its release and generation, so
+    only its schedule may start it; a resume would run it unadmitted."""
+    return (trigger_detail or "").startswith("fleet:")
+
+
+class OwnerWatch:
+    """When a free liveness lock means a dead owner.
+
+    With no grace (one engine per tenant), at once. With a grace (HA), only
+    once the lock has been seen free, every time it was looked at, for that long.
+    """
+
+    def __init__(self, grace_seconds: float, clock: Callable[[], float] = time.monotonic) -> None:
+        self.grace_seconds = grace_seconds
+        self._clock = clock
+        self._free_since: dict[str, float] = {}
+
+    def dead(self, owner: str, *, lock_free: bool) -> bool:
+        if not lock_free:
+            self._free_since.pop(owner, None)
+            return False
+        now = self._clock()
+        first = self._free_since.setdefault(owner, now)
+        return now - first >= self.grace_seconds
 
 
 def new_owner() -> str:
@@ -95,6 +134,9 @@ class ResumeStore:
         self.tenant_id = tenant_id
         self._held: connection | None = None
         self._owner = ""
+        from robothor.engine.leader import ha_leader_enabled
+
+        self._watch = OwnerWatch(OWNER_GRACE_SECONDS if ha_leader_enabled() else 0)
 
     def hold(self, owner: str) -> None:
         """Hold ``owner``'s liveness lock for as long as this process lives.
@@ -148,22 +190,23 @@ class ResumeStore:
             )
             return [(str(r[0]), str(r[1])) for r in cur.fetchall()]
 
-    @staticmethod
-    def _owner_alive(cur: Any, tenant_id: str, owner: str) -> bool:
-        """Whether ``owner``'s liveness lock is held. Probing takes and drops it."""
-        key = _lock_key(tenant_id, owner)
+    def _owner_alive(self, cur: Any, owner: str) -> bool:
+        """Whether ``owner`` may still be running. Probing its lock takes and drops it."""
+        key = _lock_key(self.tenant_id, owner)
         cur.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", (key,))
-        if not cur.fetchone()[0]:
-            return True
-        cur.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (key,))
-        return False
+        free = bool(cur.fetchone()[0])
+        if free:
+            cur.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (key,))
+        return not self._watch.dead(owner, lock_free=free)
 
-    def claim(self, run_id: str, owner: str, is_live: Callable[[str], bool]) -> ResumeClaim:
+    def claim(self, run_id: str, owner: str) -> ResumeClaim:
         """Take an interrupted run for ``owner``, charging one resume.
 
-        ``is_live(run_id)``: whether this engine runs it now. A run another
-        owner holds is claimed only when that owner's lock is free. The steps
-        left ``running`` are closed in the same transaction.
+        A run ``owner`` itself holds is never claimed: a live engine does not
+        resume its own runs (it may be stopping; it may have lost only a
+        write). A run another owner holds is claimed only once that owner is gone
+        (:class:`OwnerWatch`). The steps left ``running`` are closed in the
+        same transaction.
         """
         from robothor.db.connection import get_connection
 
@@ -187,9 +230,7 @@ class ResumeStore:
                 conn.rollback()
                 return ResumeClaim(outcome="finished")
             held_by = str(marker.get("owner") or "")
-            if (held_by == owner and is_live(run_id)) or (
-                held_by != owner and held_by and self._owner_alive(cur, self.tenant_id, held_by)
-            ):
+            if held_by == owner or (held_by and self._owner_alive(cur, held_by)):
                 conn.rollback()
                 return ResumeClaim(outcome="live")
 
