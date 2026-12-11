@@ -572,7 +572,7 @@ class WorkflowBacklog:
             await self._refresh(wf.id)
 
     async def _resume(self, wf: Any, msg_id: str, fields: dict[str, str], run_id: str) -> bool:
-        """Resume the entry's interrupted run and wait for it. False: another engine holds it.
+        """Resume the entry's interrupted run and wait for it. False: another engine removed it.
 
         True means the entry is done with (the run resumed and ended, or had
         already ended), and is removed. A run nobody can resume (an older
@@ -581,16 +581,16 @@ class WorkflowBacklog:
         engine = self._engine()
         while True:
             outcome = await engine.resume_interrupted(run_id)
-            if outcome.outcome != "error":
+            if outcome.outcome not in ("error", "live"):
                 break
-            # The database could not be asked: the run keeps its place and
-            # waits, unless another engine has removed the entry meanwhile.
+            # The database could not be asked, or the run's owner still looks
+            # alive (it runs it, or under HA it died inside the owner grace):
+            # the event keeps its place and waits, and so do later events of
+            # its workflow or key, unless the owner has removed the entry.
             await asyncio.sleep(ERROR_RETRY_SECONDS)
             with contextlib.suppress(Exception):
                 if not await self._redis.xrange(self.key(wf.id), min=msg_id, max=msg_id):
                     return False
-        if outcome.outcome == "live":
-            return False
         if outcome.outcome == "unknown":
             await self._close(wf.id, msg_id, fields, f"run {run_id}, not resumable")
         return True

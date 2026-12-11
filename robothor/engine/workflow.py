@@ -65,6 +65,8 @@ from robothor.engine.workflow_resume import (  # noqa: E402
     RESUME_KEY,
     ResumeClaim,
     ResumeStore,
+    RunTakenOver,
+    fleet_run,
     new_owner,
 )
 
@@ -904,6 +906,8 @@ class WorkflowEngine:
                 if not self._interrupted(run):
                     self._close_cancelled(run)
                 raise
+            except RunTakenOver:
+                return self._taken_over(run)
             except Exception as e:
                 run.status = RunStatus.FAILED
                 run.error_message = str(e)
@@ -919,7 +923,7 @@ class WorkflowEngine:
             # every duration/throughput query downstream would read the wait
             # as work.
             if run.status == RunStatus.AWAITING_APPROVAL:
-                self._persist_run_end(run)
+                self._record_end(run)
                 logger.info(
                     "Workflow suspended: %s run=%s awaiting approval",
                     _sanitize(workflow_id),
@@ -928,7 +932,7 @@ class WorkflowEngine:
                 return run
 
             self._finalize_status(run, wf)
-            self._persist_run_end(run)
+            self._record_end(run)
 
             logger.info(
                 "Workflow complete: %s status=%s duration=%dms steps=%d",
@@ -1040,7 +1044,7 @@ class WorkflowEngine:
             run.id = run_id
         if rate_slot is not None:
             self._rate_slots[run.id] = rate_slot
-        if trigger_type in RESUMABLE_TRIGGERS:
+        if trigger_type in RESUMABLE_TRIGGERS and not fleet_run(trigger_detail):
             # Its owner and resume count: a run this engine does not finish
             # (a stop, a crash) resumes at the next start (resume_interrupted).
             run.context[RESUME_KEY] = {"owner": self.owner, "count": 0}
@@ -1992,6 +1996,32 @@ class WorkflowEngine:
 
     # ── Approval ───────────────────────────────────────────────────────
 
+    @property
+    def _unwritten(self) -> dict[str, WorkflowRun]:
+        """Runs that ended here whose end the database did not take, to write again."""
+        runs: dict[str, WorkflowRun] = self.__dict__.setdefault("_unwritten_ends", {})
+        return runs
+
+    def _record_end(self, run: WorkflowRun) -> None:
+        """Persist the run's end; one the database refused is written again on the next scan.
+
+        Not resumed: its steps ran, and a live engine never resumes its own runs.
+        """
+        if self._persist_run_end(run) is False and RESUME_KEY in run.context:
+            self._unwritten[run.id] = run
+        else:
+            self._unwritten.pop(run.id, None)
+
+    def _taken_over(self, run: WorkflowRun) -> WorkflowRun:
+        """Another engine claimed this run (this one looked dead to it): stop here."""
+        logger.warning(
+            "Workflow %s run %s was claimed by another engine: this one stops; the other "
+            "carries it on",
+            _sanitize(run.workflow_id),
+            run.id,
+        )
+        return run
+
     def _close_cancelled(self, run: WorkflowRun) -> None:
         """Record a run an engine stop cut off that does not resume as cancelled.
 
@@ -2035,6 +2065,8 @@ class WorkflowEngine:
         runs a live one must pick up). A run is resumed only once no live
         engine owns it. Returns the resumes started.
         """
+        for run in list(self._unwritten.values()):
+            self._record_end(run)
         store = self._resume_store
         try:
             await asyncio.to_thread(store.hold, self.owner)
@@ -2078,9 +2110,7 @@ class WorkflowEngine:
         from robothor.engine.dedup import release
 
         try:
-            claim = await asyncio.to_thread(
-                self._resume_store.claim, run_id, self.owner, lambda r: r in self._live
-            )
+            claim = await asyncio.to_thread(self._resume_store.claim, run_id, self.owner)
         except Exception as e:
             logger.warning("Cannot claim interrupted run %s: %s", run_id, _sanitize(e))
             return ResumeClaim(outcome="error")
@@ -2173,12 +2203,14 @@ class WorkflowEngine:
             except asyncio.CancelledError:
                 self._interrupted(run)
                 raise
+            except RunTakenOver:
+                return ResumeClaim(outcome="live", run=self._taken_over(run))
             except Exception as e:
                 run.status = RunStatus.FAILED
                 run.error_message = str(e)
                 logger.error("Resumed workflow %s failed: %s", _sanitize(wf.id), _sanitize(e))
             if run.status == RunStatus.AWAITING_APPROVAL:
-                self._persist_run_end(run)
+                self._record_end(run)
                 return ResumeClaim(outcome="resumed", run=run)
             return ResumeClaim(outcome="resumed", run=self._finish_resumed(run))
         finally:
@@ -2266,7 +2298,7 @@ class WorkflowEngine:
             failed = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.FAILED)
             run.status = RunStatus.FAILED if failed > 0 else RunStatus.COMPLETED
 
-        self._persist_run_end(run)
+        self._record_end(run)
         logger.info(
             "Resumed workflow complete: %s status=%s",
             _sanitize(run.workflow_id),
@@ -2609,7 +2641,7 @@ class WorkflowEngine:
         except Exception as e:
             logger.warning("Failed to mark workflow run running: %s", e)
 
-    def _persist_run_end(self, run: WorkflowRun) -> None:
+    def _persist_run_end(self, run: WorkflowRun) -> bool:
         """Update workflow run with final status."""
         try:
             from robothor.db.connection import get_connection
@@ -2640,8 +2672,10 @@ class WorkflowEngine:
                     ),
                 )
                 conn.commit()
+            return True
         except Exception as e:
             logger.warning("Failed to persist workflow run end: %s", e)
+            return False
 
     def _persist_step_start(
         self, run: WorkflowRun, result: WorkflowStepResult, *, redispatch: bool = False
@@ -2750,6 +2784,7 @@ class WorkflowEngine:
         """
         if result.status == WorkflowStepStatus.FAILED:
             _log_step_failure(run, result)
+        taken = False
         try:
             from robothor.db.connection import get_connection
             from robothor.engine.guardrails import redact_secrets
@@ -2767,6 +2802,29 @@ class WorkflowEngine:
 
             with get_connection() as conn:
                 cur = conn.cursor()
+                # The run's context first, fenced on its owner: when another
+                # engine has claimed the run, nothing more of it is written
+                # here, and this engine stops (RunTakenOver). With the step's
+                # row, in one commit: what a resumed run reads back
+                # (completed steps' outputs, where to go on) is never behind
+                # the rows that say a step completed.
+                owner = (run.context.get(RESUME_KEY) or {}).get("owner", "")
+                cur.execute(
+                    "UPDATE workflow_runs SET context = %s WHERE id = %s "
+                    "AND (%s = '' OR context->'_resume'->>'owner' = %s)",
+                    (_run_context_json(run), run.id, owner, owner),
+                )
+                if not cur.rowcount and owner:
+                    # No row at all (the run's start write was lost) is not a
+                    # takeover: the step is written and the run goes on.
+                    cur.execute(
+                        "SELECT context->'_resume'->>'owner' FROM workflow_runs WHERE id = %s",
+                        (run.id,),
+                    )
+                    if cur.fetchone() is not None:
+                        conn.rollback()
+                        taken = True
+                        return
                 cur.execute(
                     """UPDATE workflow_run_steps
                        SET status = %s, agent_run_id = %s, tool_output = %s,
@@ -2815,16 +2873,12 @@ class WorkflowEngine:
                             result.completed_at,
                         ),
                     )
-                # The run's context with the step's row, in one commit: what a
-                # resumed run reads back (completed steps' outputs, where to
-                # go on) is never behind the rows that say a step completed.
-                cur.execute(
-                    "UPDATE workflow_runs SET context = %s WHERE id = %s",
-                    (_run_context_json(run), run.id),
-                )
                 conn.commit()
         except Exception as e:
             logger.warning("Failed to persist workflow step: %s", e)
+        finally:
+            if taken:
+                raise RunTakenOver(run.id)
 
 
 def _log_step_failure(run: WorkflowRun, result: WorkflowStepResult) -> None:
