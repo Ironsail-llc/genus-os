@@ -180,6 +180,10 @@ class TestClassification:
             "import smtplib\nsmtplib.SMTP('mail').sendmail('a', ['b'], 'hi')",
             "import urllib.request as u\nu.urlopen(u.Request(url, data=b'x'))",
             "from urllib.request import urlopen\nurlopen(url, data=body)",
+            'subprocess.run(["git", "push", "origin", "main"])',
+            "subprocess.run(['ssh', 'host', 'deploy.sh'])",
+            'subprocess.check_call(["gh", "pr", "create", "--title", "t"])',
+            'subprocess.run(["/usr/bin/scp", "out.pdf", "host:/tmp/"])',
         ],
     )
     def test_a_python_send_is_outward(self, code):
@@ -615,3 +619,15 @@ class TestPendingOutwardTools:
         with agent_mode.mode_scope(agent_mode.LIVE):
             await _call("escalate_case", {"reason": "x"})
         assert ran == ["escalate_case"]
+
+
+def test_the_shell_rule_is_linear_on_hostile_input():
+    """The recognizer reads text the model wrote; a pathological input must
+    not stall the event loop (a polynomial regular expression would)."""
+    import time
+
+    hostile = "\n" * 50_000 + "git" + " a" * 50_000
+    started = time.monotonic()
+    outward.is_outward("exec", {"command": hostile})
+    outward.is_outward("execute_code", {"code": "[" + "'" * 50_000})
+    assert time.monotonic() - started < 2.0

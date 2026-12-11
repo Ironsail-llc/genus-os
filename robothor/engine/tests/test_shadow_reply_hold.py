@@ -265,3 +265,43 @@ class TestRunner:
         )
         assert run.delivery_status is None
         assert events
+
+
+# ─── round 3: the interim send, the chat API's other paths, Telegram's record ──
+
+
+async def test_a_held_run_sends_no_interim_answer():
+    """A follow-up arriving during the final model call makes the engine hand
+    the superseded answer to the channel as an interim message. In shadow that
+    is the agent's text reaching the sender, so it is held like the reply."""
+    from robothor.engine.live_inbox import deliver_interim
+
+    on_interim = AsyncMock()
+    session = MagicMock()
+    session.live_inbox.on_interim = on_interim
+    session.run = _shadow_run()
+    assert await deliver_interim(session, "Hello Bob, your order shipped.") is False
+    on_interim.assert_not_awaited()
+
+    session.run = AgentRun(id="run-2", agent_id=AGENT, status=RunStatus.COMPLETED)
+    assert await deliver_interim(session, "Hello Bob.") is True
+    on_interim.assert_awaited_once()
+
+
+def test_the_chat_api_result_text_is_held():
+    """``/chat/plan`` and plan revise build their reply from ``result_text``."""
+    from robothor.engine.chat_result import result_text
+
+    assert result_text(_shadow_run()) == ""
+    live = AgentRun(id="run-2", agent_id=AGENT, status=RunStatus.COMPLETED, output_text="hi")
+    assert result_text(live) == "hi"
+
+
+def test_telegram_keeps_no_answer_the_sender_never_got():
+    """Telegram writes the answer into the chat's history, the chat store and
+    conversation memory; a held answer was never given, so none of them."""
+    from robothor.engine.telegram_delivery import kept_answer
+
+    assert kept_answer(_shadow_run()) == ""
+    live = AgentRun(id="run-2", agent_id=AGENT, status=RunStatus.COMPLETED, output_text="hi")
+    assert kept_answer(live) == "hi"
