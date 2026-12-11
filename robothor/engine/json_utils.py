@@ -118,7 +118,7 @@ def parse_sole_json_object(text: str) -> dict[str, Any] | None:
     removed, ``text`` must be exactly one JSON object, or exactly one fenced
     code block (tagged ``json`` or untagged) holding exactly one. Prose around
     it, a second object or block, an array, a scalar or invalid JSON all
-    answer ``None``.
+    answer ``None``, and so does an object holding ``NaN`` or ``Infinity``.
     """
     if not isinstance(text, str):
         return None
@@ -127,7 +127,12 @@ def parse_sole_json_object(text: str) -> dict[str, Any] | None:
     if fenced:
         body = fenced.group(1).strip()
     try:
-        value = json.loads(body)
+        # NaN / Infinity are not JSON, and JSONB rejects them: not an object.
+        value = json.loads(body, parse_constant=_reject_constant)
     except ValueError:
         return None
     return value if isinstance(value, dict) else None
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-finite constant {name}")

@@ -1519,8 +1519,9 @@ class WorkflowEngine:
             result.output_text = agent_run.output_text
             # An answer that is exactly one JSON object is also readable field
             # by field: {{ steps.<id>.tool_output.<field> }}. Anything else
-            # leaves tool_output unset. Persisted under the step-output cap.
-            result.tool_output = parse_sole_json_object(agent_run.output_text or "")
+            # leaves tool_output unset. Persisted under the step-output cap;
+            # NULs dropped so the run's JSONB context stays writable.
+            result.tool_output = _jsonb_safe(parse_sole_json_object(agent_run.output_text or ""))
 
             if agent_run.status.value == "completed":
                 result.status = WorkflowStepStatus.COMPLETED
