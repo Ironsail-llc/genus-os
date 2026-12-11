@@ -1,8 +1,8 @@
 """Agent steps that run in parallel, for a fleet of narrow agents handling bursts.
 
 By default an agent runs one instance at a time: an agent step whose agent is
-busy is skipped, and a ``concurrent`` workflow may not have an agent step at
-all, because an overlapping run would drop it. Two opt-ins lift that, both
+busy waits for it (``test_workflow_concurrency_key``), and a ``concurrent``
+workflow may not have an agent step at all. Two opt-ins lift that, both
 bounded:
 
 * a hook trigger that sets ``concurrent: true`` with ``max_concurrent_runs: N``
@@ -14,7 +14,7 @@ bounded:
   then run at once, and a further one waits for a free instance. A persistent
   session is one conversation, so it cannot opt in.
 
-Everything that does not opt in behaves as before.
+Everything that does not opt in runs one instance at a time.
 """
 
 from __future__ import annotations
@@ -289,7 +289,8 @@ class TestParallelInstances:
         assert all(_agent_step_statuses(r) == [WorkflowStepStatus.COMPLETED] for r in runs)
 
     @pytest.mark.asyncio
-    async def test_an_agent_that_did_not_opt_in_still_skips_when_busy(self, engine_config):
+    async def test_an_agent_that_did_not_opt_in_runs_its_steps_in_turn(self, engine_config):
+        # One instance: the second step waits for the first, it is never skipped.
         agent = _Agent()
         agent.gate = asyncio.Event()
         engine = _engine(engine_config, agent, *_two_workflows())
@@ -298,11 +299,13 @@ class TestParallelInstances:
             task = asyncio.ensure_future(_run_both(engine))
             await _until(lambda: agent.running == 1)
             await asyncio.sleep(0.05)
+            assert agent.running == 1
             agent.gate.set()
             runs = await task
 
-        statuses = sorted(s for r in runs for s in _agent_step_statuses(r))
-        assert statuses == sorted([WorkflowStepStatus.COMPLETED, WorkflowStepStatus.SKIPPED])
+        statuses = [s for r in runs for s in _agent_step_statuses(r)]
+        assert statuses == [WorkflowStepStatus.COMPLETED] * 2
+        assert [r.status for r in runs] == [RunStatus.COMPLETED] * 2
         assert agent.peak == 1
 
     @pytest.mark.asyncio
@@ -321,8 +324,8 @@ class TestParallelInstances:
             runs = await task
 
         assert agent.peak == 1
-        statuses = sorted(s for r in runs for s in _agent_step_statuses(r))
-        assert WorkflowStepStatus.SKIPPED in statuses
+        statuses = [s for r in runs for s in _agent_step_statuses(r)]
+        assert statuses == [WorkflowStepStatus.COMPLETED] * 2
 
     @pytest.mark.asyncio
     async def test_every_instance_is_released(self, engine_config):
