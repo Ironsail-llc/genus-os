@@ -494,10 +494,12 @@ class TestResurfaceDueFollowups:
         assert resurface_due_followups(tenant_id="t1") == []
         mock_conn.commit.assert_called()
 
+    @patch("robothor.events.bus.publish", return_value="1-0")
     @patch("robothor.crm.dal._record_transition")
     @patch("robothor.crm.dal.get_connection")
-    def test_due_rows_cleared_and_history_written(self, mock_get_conn, mock_record):
-        """When follow_up_at <= NOW, the field is cleared and a history row is written."""
+    def test_due_rows_cleared_and_history_written(self, mock_get_conn, mock_record, _publish):
+        """When follow_up_at <= NOW, task.due is published, the field is cleared
+        and a history row is written."""
         from datetime import datetime
 
         past = datetime(2020, 1, 1, tzinfo=UTC)
