@@ -104,6 +104,12 @@ format, and are sent no thinking parameter: each thinks at its own default
 level. Argon and Carbon ignore sampling parameters, so the engine sends them no
 `temperature`.
 
+The client library refuses `tool_choice` for an OpenAI reasoning model its
+bundled catalog does not list, unless parameter dropping is switched on. At
+start the engine tells the library that each OpenAI and Vertex AI entry it
+carries takes tools, for ids the catalog does not list, so a call does not depend
+on that setting. A model the catalog does list keeps the catalog's answer.
+
 ### Service tier
 
 Shared pay-as-you-go capacity is first come, first served, so a standard

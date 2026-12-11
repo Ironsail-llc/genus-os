@@ -1261,6 +1261,47 @@ def _register_reasoning_capability() -> None:
             litellm.register_model(payload)
 
 
+#: Providers whose rows are published to litellm with tool support, and the
+#: provider name litellm's own catalog files their models under.
+_TOOL_CAPABLE_PROVIDERS = {"openai": "openai", "vertex_ai": "vertex_ai-language-models"}
+
+
+def _register_tool_capability() -> None:
+    """Tell litellm that a curated direct-provider row takes tools.
+
+    litellm gates ``tool_choice`` for OpenAI reasoning models on its catalog's
+    ``supports_tool_choice``, looked up under the bare id. A model the bundled
+    catalog does not list is refused with ``UnsupportedParamsError:
+    ['tool_choice']`` before the request leaves the process, unless parameter
+    dropping happens to be switched on by the environment. The registry knows
+    these models take tools; the call must not depend on an env var.
+
+    Widens only, and only for ids litellm does not catalogue (no
+    ``litellm_provider`` on its entry): a model litellm knows keeps its own
+    answer. Each row is published under its routed id and its bare id.
+    """
+    import litellm
+
+    payload: dict[str, dict[str, Any]] = {}
+    for model_id in _MODEL_REGISTRY:
+        provider, _, bare = model_id.partition("/")
+        catalog_provider = _TOOL_CAPABLE_PROVIDERS.get(provider)
+        if not bare or catalog_provider is None:
+            continue
+        for key in (model_id, bare):
+            if (litellm.model_cost.get(key) or {}).get("litellm_provider"):
+                continue
+            payload[key] = {
+                "litellm_provider": catalog_provider,
+                "mode": "chat",
+                "supports_function_calling": True,
+                "supports_tool_choice": True,
+            }
+    if payload:
+        with _quiet_litellm():
+            litellm.register_model(payload)
+
+
 def register_pricing_with_litellm() -> None:
     """Seed litellm's cost table so ``completion_cost`` prices our models.
 
@@ -1310,6 +1351,7 @@ def register_pricing_with_litellm() -> None:
                 }
             )
 
+    _register_tool_capability()
     # Last, so it is the final word on the capability under either branch.
     _register_reasoning_capability()
 
