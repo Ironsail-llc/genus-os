@@ -387,6 +387,7 @@ async def test_prepare_builds_the_claude_code_arguments(env, tmp_path):
     assert "Walk every lens." in args["task"]
     assert '<repository_rules path="CLAUDE.md">' in args["task"]
     assert "initial review" in args["task"]
+    assert "backend" not in args  # empty: the job resolves it from the model and settings
     assert calls["dest"] == Path(tmp_path / "clones" / "acme" / "widgets")
     assert calls["head_sha"] == SHA1 and calls["number"] == 7
     row = await env["store"].get(TENANT, REPO, 7)
@@ -897,3 +898,37 @@ async def test_a_busy_row_is_not_failed_by_a_refused_prepare(env):
     result = await _prepare_with(env, unused_checkout)
     assert result.get("already_started") is True
     assert (await env["store"].get(TENANT, REPO, 7)).status == "reviewing"
+
+
+async def test_prepare_passes_the_configured_review_backend(env, tmp_path):
+    start = StartRecorder()
+    await _queue(env)
+
+    async def fake_checkout(dest, **kw):
+        return tmp_path
+
+    async def fake_read(path, sha, rel):
+        return None
+
+    cfg = ReviewerConfig(
+        repos=(REPO,),
+        clone_root=str(tmp_path / "clones"),
+        review_model="gemini-4-neon-high",
+        review_backend="agy",
+    )
+    await prepare(
+        cfg,
+        env["store"],
+        TENANT,
+        REPO,
+        7,
+        github=env["github"],
+        skill_text="# Review guidelines",
+        token="t",
+        checkout=fake_checkout,
+        reader=fake_read,
+        start_job=start,
+    )
+    [args] = start.calls
+    assert args["backend"] == "agy"
+    assert args["model"] == "gemini-4-neon-high"

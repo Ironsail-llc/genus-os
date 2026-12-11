@@ -536,6 +536,8 @@ async def _prepare(
         start_args["effort"] = effort
     if cfg.review_model:
         start_args["model"] = cfg.review_model
+    if cfg.review_backend:
+        start_args["backend"] = cfg.review_backend
 
     # Claim the row before spending money on a job: one job per row at a time.
     previous_status = row.status
