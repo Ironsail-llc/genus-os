@@ -32,9 +32,12 @@ def _resolve_content(
 
     Returns the final content string on success, or an error dict on failure.
     """
-    from robothor.engine.skills import load_skills
+    from robothor.engine.skills import load_skills, visible_skills
 
-    skills = load_skills()
+    # Only the skills the calling agent may use: one outside its manifest's
+    # `skills:` list answers as not found, and is never named.
+    every_skill = load_skills()
+    skills = visible_skills(every_skill)
     defn = skills.get(skill_name)
     if defn is None:
         available = sorted(skills.keys())
@@ -61,7 +64,8 @@ def _resolve_content(
     # --- Resolve depends_on (prepend dependent skill content) -----------------
     parts: list[str] = []
     for dep_name in defn.depends_on:
-        dep = skills.get(dep_name)
+        # A listed skill's prerequisites come with it: they are part of its body.
+        dep = every_skill.get(dep_name)
         if dep:
             parts.append(f"<!-- prerequisite: {dep_name} -->\n{dep.content}\n")
         else:
@@ -153,9 +157,10 @@ async def _list_skills(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         read_skill_view,
         shadows_bundled,
         skill_origin,
+        visible_skills,
     )
 
-    skills = load_skills()
+    skills = visible_skills(load_skills())
     rows: list[dict[str, Any]] = []
     for s in skills.values():
         view = read_skill_view(s.name)
@@ -206,17 +211,18 @@ async def _skill_view(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         read_skill_view,
         shadows_bundled,
         skill_origin,
+        visible_skills,
     )
 
     name = (args.get("name") or "").strip()
     if not name:
         return {"error": "name is required"}
 
-    content = get_skill_content(name)
+    skills = visible_skills(load_skills())
+    content = get_skill_content(name) if name in skills else None
     if content is None:
         return {"error": f"Skill '{name}' not found"}
 
-    skills = load_skills()
     defn = skills[name]
     view = read_skill_view(name) or {}
     origin = skill_origin(view)
