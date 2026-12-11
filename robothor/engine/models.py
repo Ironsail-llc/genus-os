@@ -476,6 +476,9 @@ class AgentConfig:
     # explicit timeout_seconds argument for a narrowed task.
     sub_agent_timeout_seconds: int = 0
     max_concurrent_spawns: int = 0  # 0 = use engine default
+    #: Workflow agent steps for this agent that may run at once (v2). Honoured
+    #: only for an isolated session: see :attr:`parallel_instances`.
+    max_parallel_instances: int = 1
     max_spawn_batch: int = 0  # 0 = use engine default
 
     # MCP client — external MCP servers agents can call
@@ -573,6 +576,18 @@ class AgentConfig:
 
     # ── Config validation ──
     validation_warnings: list[str] = field(default_factory=list)
+
+    @property
+    def parallel_instances(self) -> int:
+        """Instances of this agent the workflow engine may run at once.
+
+        A persistent session is one conversation: two runs writing it at once
+        would interleave their turns. Only an isolated agent gets more than one,
+        whatever the manifest says (the validator reports the conflict).
+        """
+        if self.session_target != "isolated":
+            return 1
+        return max(1, self.max_parallel_instances)
 
 
 @dataclass
@@ -977,6 +992,9 @@ class WorkflowTriggerDef:
     timezone: str = "America/New_York"
     requeue_if_busy: bool = False  # hook only: re-add an event that found the workflow running
     concurrent: bool = False  # runs of the workflow take no run lock and never skip as busy
+    #: hook only, with ``concurrent``: runs of the backlog in flight at once (0: the
+    #: backlog's default). Bounded, a concurrent workflow may have agent steps.
+    max_concurrent_runs: int = 0
 
 
 @dataclass
@@ -1000,6 +1018,12 @@ class WorkflowDef:
     def concurrent(self) -> bool:
         """Whether runs of this workflow may overlap: any trigger sets ``concurrent``."""
         return any(t.concurrent for t in self.triggers)
+
+    @property
+    def max_concurrent_runs(self) -> int:
+        """The tightest ``max_concurrent_runs`` any trigger sets; 0 when none does."""
+        limits = [t.max_concurrent_runs for t in self.triggers if t.max_concurrent_runs > 0]
+        return min(limits) if limits else 0
 
 
 @dataclass

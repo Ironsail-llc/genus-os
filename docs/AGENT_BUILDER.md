@@ -213,19 +213,33 @@ same backlog, and no event is ever skipped as busy. Use it for a workflow that o
 hands each event on to something that serialises its own work, such as a
 channel pipeline with its own per-conversation lock; without it, an event that
 lands a moment after another waits for the run before it to finish. Every step must be safe
-to run twice at once, since two events can be in the same step together. A
-concurrent workflow has no `agent` steps, only tool steps and the steps that
-route between them (condition, transform, parallel): an agent step runs one at
-a time per agent and is skipped while that agent is busy, so an overlapping run
-would drop it and still be recorded as completed.
+to run twice at once, since two events can be in the same step together. An
+unbounded concurrent workflow has no `agent` steps, only tool steps and the
+steps that route between them (condition, transform, parallel): an agent step
+runs one at a time per agent and is skipped while that agent is busy, so an
+overlapping run would drop it and still be recorded as completed.
+
+To run agent steps in parallel, bound the workflow: `max_concurrent_runs: N`
+(an integer from 1 to 100, on a `concurrent: true` trigger) runs at most N of
+its events at once, and the rest wait in the backlog in arrival order, none
+dropped. A bounded concurrent workflow may have `agent` steps. In it an agent
+step that finds its agent busy waits for it, inside the workflow's
+`timeout_seconds`, instead of being skipped. How many of those steps run at the
+same moment is the agent's own setting: by default one, so the runs take turns
+at that step; an agent that sets `v2.max_parallel_instances: M` runs up to M at
+once (see [Parallel instances](#parallel-instances) below). Each run is its own
+agent run, with its own run record, budgets, timeout and cost.
 The setting covers every run of the workflow, whichever trigger starts it, and
 the tool-call rate limit (below) still defers a run as usual. Its runs take a
 slot in the `hooks` execution lane, not the background lane, so a burst of
 events neither waits behind long background runs nor takes their slots:
 `ROBOTHOR_LANE_HOOKS_LIMIT` (default 8) caps how many run at once. A
 workflow without `concurrent` is background work and takes a background slot. A concurrent
-workflow with an `agent` step (at the top level or inside `parallel`), or with
-`requeue_if_busy` on any trigger, is an error: the workflow does not load.
+workflow with an `agent` step (at the top level or inside `parallel`) and no
+`max_concurrent_runs`, or with `requeue_if_busy` on any trigger, is an error:
+the workflow does not load. So is `max_concurrent_runs` without `concurrent`.
+The limit applies to the runs the backlog starts; a manual or cron run of the
+same workflow is not counted against it.
 
 ```yaml
 id: example-dispatch
@@ -245,6 +259,40 @@ steps:
 
 An engine older than this setting ignores it and runs the workflow one run at
 a time, as before.
+
+A fleet of narrow agents handling concurrent inbound events, four at a time:
+
+```yaml
+id: example-intake
+triggers:
+  - type: hook
+    stream: platform
+    event_type: platform.message.created
+    concurrent: true
+    max_concurrent_runs: 4
+
+steps:
+  - id: handle
+    type: agent
+    agent_id: example-handler     # sets v2.max_parallel_instances: 4
+    message: "Handle message {{ event.payload.data.message.id }}"
+```
+
+##### Parallel instances
+
+An agent runs one instance at a time by default: a workflow agent step that
+reaches it while it is busy is skipped. An agent whose runs are isolated
+(`schedule.session_target: isolated`, the default) may set
+`v2.max_parallel_instances: N` (1 to 100): up to N workflow agent steps for it
+then run at once, and a further one waits for a free instance rather than being
+skipped. Each instance is a separate run with its own session, run record,
+budgets, timeout and cost. A persistent session is one conversation, so a
+`persistent` agent that sets it above 1 fails manifest validation, and the
+engine runs it one instance at a time regardless. The setting covers workflow
+agent steps only: cron, heartbeat and direct hook runs of the agent still take
+its single lock, and one of them finds the agent busy while its first instance
+runs. Every running instance takes a slot in its lane like any other run, so
+`ROBOTHOR_LANE_HOOKS_LIMIT` also bounds them.
 
 The payload comes from outside: a tool that receives it validates what it
 is given.

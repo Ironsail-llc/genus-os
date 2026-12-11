@@ -309,6 +309,31 @@ def _eval_condition(expression: str, value: Any) -> bool:
         return False
 
 
+#: The most runs ``max_concurrent_runs`` may allow: the backlog's own ceiling.
+MAX_CONCURRENT_RUNS_LIMIT = 100
+
+#: How often an agent step that waits for a free instance of its agent looks again.
+AGENT_INSTANCE_WAIT_SECONDS = 1.0
+
+
+def _max_concurrent_runs(workflow_id: Any, trigger: dict[str, Any]) -> int:
+    """A trigger's ``max_concurrent_runs``: 0 when unset, else 1..100 on a concurrent trigger."""
+    if "max_concurrent_runs" not in trigger:
+        return 0
+    limit = trigger["max_concurrent_runs"]
+    if type(limit) is not int or not 1 <= limit <= MAX_CONCURRENT_RUNS_LIMIT:
+        raise ValueError(
+            f"workflow {workflow_id!r}: max_concurrent_runs must be an integer from 1 to "
+            f"{MAX_CONCURRENT_RUNS_LIMIT}"
+        )
+    if not trigger.get("concurrent"):
+        raise ValueError(
+            f"workflow {workflow_id!r}: max_concurrent_runs needs concurrent: true on the "
+            "same trigger (without it the workflow runs one event at a time)"
+        )
+    return limit
+
+
 def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
     """Parse a workflow definition from a YAML dict."""
     triggers = [
@@ -320,6 +345,7 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             timezone=t.get("timezone", "America/New_York"),
             requeue_if_busy=bool(t.get("requeue_if_busy", False)),
             concurrent=bool(t.get("concurrent", False)),
+            max_concurrent_runs=_max_concurrent_runs(data.get("id"), t),
         )
         for t in data.get("triggers", [])
     ]
@@ -430,15 +456,20 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
 
     # An agent step serialises on the agent's own lock and is skipped, not
     # failed, when that lock is held: two overlapping runs would drop one
-    # event's agent step while its run reads completed.
-    if any(t.concurrent for t in triggers):
+    # event's agent step while its run reads completed. A concurrent workflow
+    # bounded by max_concurrent_runs may have them: there an agent step waits
+    # for a free instance of its agent instead (_run_agent_step), and the bound
+    # keeps a burst from starting more agent runs than the operator sized for.
+    bounded = any(t.max_concurrent_runs > 0 for t in triggers)
+    if any(t.concurrent for t in triggers) and not bounded:
         for step in steps:
             for candidate in (step, *step.parallel_steps):
                 if candidate.type == WorkflowStepType.AGENT:
                     raise ValueError(
                         f"workflow {data.get('id')!r}: a concurrent workflow cannot have "
                         f"agent steps (step {candidate.id!r}); overlapping runs would skip it "
-                        "while the agent is busy"
+                        "while the agent is busy. Set max_concurrent_runs on the trigger to "
+                        "run them in parallel, bounded"
                     )
 
     rate_limit = data.get("rate_limit_per_minute", 0)
@@ -1469,7 +1500,7 @@ class WorkflowEngine:
     ) -> None:
         """Execute an agent step via runner.execute()."""
         from robothor.engine.config import load_agent_config_or_reason
-        from robothor.engine.dedup import release, try_acquire
+        from robothor.engine.dedup import release
         from robothor.engine.delivery import deliver
 
         # `_or_reason`: a refused manifest is a FAILED step with a reason the
@@ -1482,8 +1513,10 @@ class WorkflowEngine:
             result.error_message = reason
             return
 
-        # Prevent overlap with cron-triggered or other workflow-triggered runs
-        if not await try_acquire(step.agent_id):
+        # Prevent overlap with cron-triggered or other workflow-triggered runs.
+        # One instance by default; an isolated agent may allow more.
+        held = await self._acquire_agent_instance(step, run, agent_config.parallel_instances)
+        if held is None:
             logger.info(
                 "Agent %s already running, skipping workflow step %s",
                 step.agent_id,
@@ -1521,7 +1554,27 @@ class WorkflowEngine:
                 result.status = WorkflowStepStatus.FAILED
                 result.error_message = agent_run.error_message or agent_run.status.value
         finally:
-            await release(step.agent_id)
+            await release(held)
+
+    async def _acquire_agent_instance(
+        self, step: WorkflowStepDef, run: WorkflowRun, instances: int
+    ) -> str | None:
+        """Take a free instance lock of the step's agent; None means skip the step.
+
+        As before, a step whose agent is busy is skipped, unless the agent
+        allows parallel instances or the run belongs to a concurrent workflow:
+        then it waits for a free instance, inside the workflow's deadline, so
+        an overlapping run never drops its event's agent step.
+        """
+        from robothor.engine.dedup import try_acquire_instance
+
+        wf = self._workflows.get(run.workflow_id)
+        waits = instances > 1 or (wf is not None and wf.concurrent)
+        while (held := await try_acquire_instance(step.agent_id, instances)) is None:
+            if not waits:
+                return None
+            await asyncio.sleep(AGENT_INSTANCE_WAIT_SECONDS)
+        return held
 
     def _workflow_guardrails(self, rate_limit_per_minute: int = 0) -> Any:
         """Baseline guardrails for workflow tool steps.

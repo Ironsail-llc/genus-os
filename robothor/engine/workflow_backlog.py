@@ -18,7 +18,8 @@ deletes the entry once the run has finished. So:
   starts, so under HA a new leader cannot start a run another replica holds.
 
 A workflow whose trigger is ``concurrent`` has up to
-:data:`MAX_CONCURRENT_RUNS` runs in flight, started in arrival order; any
+:data:`MAX_CONCURRENT_RUNS` runs in flight (fewer when the trigger sets
+``max_concurrent_runs``), started in arrival order; any
 other workflow runs its backlog one event at a time. Under HA every replica
 may write to a backlog but only the leader runs it, so no event runs twice
 because two replicas drained it. A non-concurrent
@@ -381,7 +382,8 @@ class WorkflowBacklog:
                 )
                 return
             if slots is None:
-                slots = asyncio.Semaphore(MAX_CONCURRENT_RUNS if wf.concurrent else 1)
+                limit = wf.max_concurrent_runs or MAX_CONCURRENT_RUNS
+                slots = asyncio.Semaphore(limit if wf.concurrent else 1)
             await slots.acquire()
             from robothor.engine.fleet_breakers import (
                 check_workflow_breaker,

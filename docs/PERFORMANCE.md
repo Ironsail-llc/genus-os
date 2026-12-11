@@ -321,7 +321,8 @@ see it working. A setting named here is a tunable from [Tuning](#tuning).
   lanes, each with its own thread workers, so blocking background work cannot
   delay a turn's own blocking calls. Background runs are capped by
   `ROBOTHOR_MAX_CONCURRENT_BACKGROUND`. The runs of a `concurrent: true` hook
-  workflow, which only hand each event on, take a third lane, `hooks`, capped by
+  workflow, which usually only hand each event on (or, bounded by
+  `max_concurrent_runs`, run agent steps in parallel), take a third lane, `hooks`, capped by
   `ROBOTHOR_LANE_HOOKS_LIMIT`, so overlapping events neither queue behind
   background runs nor take their slots. Interactive runs are uncapped by default
   (`ROBOTHOR_MAX_CONCURRENT_INTERACTIVE` is 0); a cap there queues a turn with no
