@@ -745,7 +745,7 @@ manifest key `mode` decides:
 | --- | --- |
 | `live` (default) | The agent runs and acts. |
 | `shadow` | The agent runs as normal: it reasons, reads, and makes internal records (CRM, memory, knowledge). A tool call that would act **outside** the platform is not executed. |
-| `"off"` | The agent does not run. A run or workflow step that targets it ends with "Not run: agent '…' is switched off (mode: off)", never "completed". Quote it: a bare `off` is YAML for false (which the loader also reads as off). |
+| `"off"` | The agent does not run, and nothing is delivered for it. A run or workflow step that targets it ends with "Not run: agent '…' is switched off (mode: off)", never "completed". Quote it: a bare `off` is YAML for false (which the loader also reads as off). |
 
 Outward means a message to a person or a write in an external system: the
 connected mail, calendar and chat sends, tracker and code-host writes,
@@ -753,8 +753,22 @@ connected mail, calendar and chat sends, tracker and code-host writes,
 tenant's write tools, `run_workflow`, the browser and desktop input, any MCP
 adapter tool not declared read-only, every plugin tool its plugin declares
 `outward` ([Plugins](PLUGINS.md#a-tool-that-acts-outside-the-platform)), and
-an `exec`/`execute_code` command that sends an HTTP write. Reads, `web_fetch`
-and `web_search`, and messages between agents are not outward.
+an `exec`/`execute_code` command that sends: an HTTP write, `git push`, a
+write through `gh`, `ssh`/`scp`/`rsync`, a mail CLI, or a Python request with
+a body. Reads, `web_fetch` and `web_search`, and messages between agents are
+not outward.
+
+What shadow does not hold:
+
+- **The run's own reply.** Shadow holds tool calls. The run's final text is
+  delivered as the manifest's `delivery` says, and an inbound-channel agent's
+  reply goes back to the sender. Rehearse such an agent with `delivery: none`,
+  or off its customer-facing channel.
+- **Every shell send.** The shell rule recognizes the common ways a command
+  sends; it is not a sandbox. A script that reaches the network some other way
+  still runs, so give a shadow agent `exec` knowingly.
+- **What a live agent does next.** A task or notification a shadow agent
+  creates is an internal record; a live agent that picks it up acts on it.
 
 A shadowed call is recorded on the run step like any other tool call, under
 its own tool name, with its complete arguments (credentials redacted as
@@ -778,6 +792,10 @@ my-agent:
 _all:
   mode: shadow    # or hold every agent that has no entry of its own
 ```
+
+An entry replaces the manifest's mode in either direction: `_all: {mode:
+shadow}` also starts an agent whose manifest says `"off"`, and `_all: {mode:
+live}` promotes every shadow manifest. Give such an agent its own entry.
 
 **Down the tree.** A run started inside a shadow run (a spawned sub-agent) is
 in shadow whatever its own mode says: shadow only widens, never narrows to
