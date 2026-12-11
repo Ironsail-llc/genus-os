@@ -781,6 +781,8 @@ What shadow does not hold:
 - **Telegram's `/plan` and `/deep` commands.** These operator commands send
   their result straight to the chat that gave them; use them on a shadow agent
   only from the operator's own chat.
+- **The chat API's deep-reasoning endpoint.** It returns its result directly;
+  a service caller should not run a shadow agent through it.
 - **A messaging channel's "thinking" placeholder.** The channel may show it
   before the run starts; it carries nothing the agent wrote.
 - **Every shell send.** The shell rule recognizes the common ways a command
