@@ -65,7 +65,7 @@ OpenAI accepts at most 128 tools on one request. An agent with broad tool access
 can exceed that; deferred tool loading keeps the
 advertised set small.
 
-The registry carries three models on the OpenAI API, each also under the bare id
+The registry carries four models on the OpenAI API, each also under the bare id
 the API reports back on a response:
 
 | Model id | Window the engine sizes to | Output | Price per 1M tokens (input / cached input / cache write / output) |
@@ -73,13 +73,42 @@ the API reports back on a response:
 | `openai/gpt-5.6-luna` | 922,000 | 128,000 | $0.20 / $0.02 / $0.25 / $1.20 |
 | `openai/gpt-6-luna` | 922,000 | 128,000 | $0.10 / $0.01 / $0.125 / $0.50 |
 | `openai/gpt-6.2-sol` | 272,000 | 128,000 | $2.00 / $0.10 / $2.50 / $10.00 |
+| `openai/gpt-6.2-astra` | 272,000 | 128,000 | $8.00 / $0.40 / $10.00 / $40.00 |
 
-All three take images and are billed at twice these prices on the priority
-tier. GPT-6.2 Sol accepts up to 922,000 input tokens, but a request above
-272,000 is billed at twice the input rate and 1.5 times the output rate for the
-whole request. The registry has no field for a tiered price, so its entry sizes
-the window to that boundary: compaction fires long before it, and the ceiling
-the engine enforces after compaction keeps every request below it.
+All four take images and are billed at twice these prices on the priority
+tier. GPT-6.2 Sol accepts up to 922,000 input tokens and GPT-6.2 Astra up to
+1,050,000, but on both a request above 272,000 is billed at twice the input
+rate and 1.5 times the output rate for the whole request. The registry has no
+field for a tiered price, so their entries size the window to that boundary:
+compaction fires long before it, and the ceiling the engine enforces after
+compaction keeps every request below it.
+
+### Gemini on Vertex AI
+
+The registry carries five Gemini models on Vertex AI, each also under the bare
+id Vertex reports back on a response. Prices are the standard tier on the
+global endpoint; a regional endpoint costs 10% more.
+
+| Model id | Context | Output | Price per 1M tokens (input / cached input / output) |
+|---|---|---|---|
+| `vertex_ai/gemini-3.8-flash` | 1,048,576 | 65,536 | $0.75 / $0.075 / $3.75 |
+| `vertex_ai/gemini-4-hydrogen` | 1,048,576 | 65,536 | $1.50 / $0.075 / $7.50 |
+| `vertex_ai/gemini-4-neon` | 1,048,576 | 65,536 | $3.00 / $0.15 / $15.00 |
+| `vertex_ai/gemini-4-argon` | 1,048,576 | 32,768 | $4.00 / $0.20 / $20.00 |
+| `vertex_ai/gemini-4-carbon` | 1,048,576 | 32,768 | $4.00 / $0.20 / $20.00 |
+
+A Gemini 4 model's context is shared by input and output. Argon and Carbon
+return at most 32,768 tokens on a call that is not streamed, so their entries
+use that ceiling. All five take tools, `tool_choice` and the JSON response
+format, and are sent no thinking parameter: each thinks at its own default
+level. Argon and Carbon ignore sampling parameters, so the engine sends them no
+`temperature`.
+
+The client library refuses `tool_choice` for an OpenAI reasoning model its
+bundled catalog does not list, unless parameter dropping is switched on. At
+start the engine tells the library that each OpenAI and Vertex AI entry it
+carries takes tools, for ids the catalog does not list, so a call does not depend
+on that setting. A model the catalog does list keeps the catalog's answer.
 
 ### Service tier
 

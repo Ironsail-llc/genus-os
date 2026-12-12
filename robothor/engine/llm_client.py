@@ -782,14 +782,66 @@ def short_answer_kwargs(model: str, answer_tokens: int) -> dict[str, Any]:
     return {"max_tokens": answer_tokens}
 
 
+#: Added to the last user message of a JSON-mode request that names JSON nowhere.
+JSON_WORD_LINE = "Respond with a single JSON object."
+
+
+def _user_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(str(block.get("text", "")) for block in content if isinstance(block, dict))
+    return ""
+
+
+def ensure_json_word(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Make a ``json_object`` request name JSON in a user message, in place.
+
+    OpenAI refuses ``response_format: json_object`` unless an input message
+    contains the word "json"; a system or developer turn becomes
+    ``instructions`` on its Responses path and does not count. Other
+    providers keep the same rule. A request whose user messages already name
+    it, or that is not in JSON mode, is left as it is. The message list and
+    the edited message are copies, so the caller's history is untouched.
+    """
+    response_format = kwargs.get("response_format")
+    if not isinstance(response_format, dict) or response_format.get("type") != "json_object":
+        return kwargs
+    messages = list(kwargs.get("messages") or [])
+    users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if any("json" in _user_text(messages[i]).lower() for i in users):
+        return kwargs
+    if not users:
+        messages.append({"role": "user", "content": JSON_WORD_LINE})
+    else:
+        last = dict(messages[users[-1]])
+        content = last.get("content")
+        if isinstance(content, list):
+            last["content"] = [*content, {"type": "text", "text": JSON_WORD_LINE}]
+        elif content:
+            last["content"] = f"{content}\n\n{JSON_WORD_LINE}"
+        else:
+            last["content"] = JSON_WORD_LINE
+        messages[users[-1]] = last
+    kwargs["messages"] = messages
+    return kwargs
+
+
 def drop_unsupported_sampling(model: str, kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Remove ``temperature`` from a call to an OpenAI reasoning model, in place.
+    """Remove ``temperature`` from a call to a model that takes none, in place.
 
     GPT-5-family reasoning calls reject any sampling temperature, and every
     engine call site passes one (0.3 for agents, 0.1 for compaction and
-    planning). Every other model keeps its temperature untouched.
+    planning). A registry row marked ``accepts_sampling=False`` (a model that
+    ignores sampling) is sent none either. Every other model keeps its
+    temperature untouched.
     """
-    if "temperature" in kwargs and is_openai_reasoning_model(model):
+    if "temperature" not in kwargs:
+        return kwargs
+    from robothor.engine.model_registry import accepts_sampling
+
+    if is_openai_reasoning_model(model) or not accepts_sampling(model):
         kwargs.pop("temperature")
     return kwargs
 
@@ -1592,6 +1644,7 @@ async def llm_call(
         # agent's history would carry engine bookkeeping and another provider's
         # reasoning into this payload. No-op for everything else.
         kwargs["messages"] = strip_reasoning_for_model(messages, candidate)
+        ensure_json_word(kwargs)
         try:
             return await retry_async(
                 _attempt,
@@ -2502,7 +2555,7 @@ class LLMClient:
                 },
                 *kwargs["messages"],
             ]
-        return kwargs
+        return ensure_json_word(kwargs)
 
     # ─── Model error handling ────────────────────────────────────────
 
