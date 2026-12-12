@@ -199,6 +199,50 @@ or charge a payment that a second call would repeat without such a key. A
 step that cannot be made safe belongs in an agent step, whose agent can check
 what was already done.
 
+#### Reading fields from an agent step's answer
+
+An `agent` step's answer is always in `steps.<id>.output_text`. When that
+answer is exactly one JSON object, the parsed object is also in
+`steps.<id>.tool_output`, so a later step reads a field directly instead of
+parsing the text itself:
+
+```yaml
+  - id: decide
+    type: agent
+    agent_id: triage-analyst
+    message: 'Reply with only {"action": "send" | "wait", "subject": "..."}'
+
+  - id: route
+    type: condition
+    input: "{{ steps.decide.tool_output.action }}"
+    branches:
+      - when: "value == 'send'"
+        goto: send
+      - otherwise: true
+        goto: done
+
+  - id: send
+    type: tool
+    tool_name: send_note
+    tool_args:
+      subject: "{{ steps.decide.tool_output.subject }}"
+```
+
+"Exactly one JSON object" means: once leading and trailing whitespace is
+removed, the answer is a single `{...}` object, or a single fenced code block
+(tagged `json` or untagged) that holds one. Anything else (prose, prose around
+the object, two objects or two blocks, an array, a number, a string, invalid
+JSON, an object holding `NaN` or `Infinity`) leaves `tool_output` unset, the step still completes, and a template
+reading `tool_output.<field>` renders empty. The object is stored on the run's
+step row under the same 64 KB cap as a tool step's output: above it the row
+holds a truncation marker (`_truncated`, `original_bytes`, `preview`). Within
+one uninterrupted run, later steps read the whole object; a run that resumes
+after an interruption reads the stored copy, so above the cap it gets the
+marker, not the object. Keep agent answers that later steps depend on well
+under 64 KB. The parsed answer is
+data only: a key such as `approval_rejected` in it never stops the run, since
+only an `approval` step's decision can.
+
 #### Triggered by an event
 
 A `hook` trigger runs the workflow when a matching event lands on a stream,
