@@ -138,3 +138,85 @@ class TestASupersededRunsEngineInternalEffects:
 
 def test_the_fenced_tool_is_the_plugin_message_tool():
     assert TOOL not in effects.ENGINE_INTERNAL_TOOLS
+
+
+# ── Reads are never fenced ──
+
+#: Read-looking engine tools that are NOT in the read-only table, each reviewed:
+#: they write or reach something a plan-mode or read-only run must not.
+REVIEWED_NOT_READ_ONLY = frozenset(
+    {
+        "get_accretion_ledger",  # reviewed: kept with its owner's classification
+        "list_pending_approvals",
+        "memory_vault_get",  # returns secrets: never in plan mode
+        "pr_review_status",
+        "toggle_conversation_status",  # a write
+    }
+)
+
+_READ_SHAPED = (
+    r"^(get|list|find|search|read|view|describe|lookup|fetch)_|_(view|read|search|lookup)$"
+)
+
+
+class TestReadsAreNeverEffects:
+    @pytest.mark.asyncio
+    async def test_concurrent_identical_skill_views_by_one_workflow_principal_both_run(
+        self, monkeypatch
+    ):
+        # Several cases of one workflow start at once; their leads read the same skill.
+        def journal(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("a read was admitted to the effects journal")
+
+        monkeypatch.setattr(effects, "begin", journal)
+        for request, run in (("case-a", "lead-a"), ("case-b", "lead-b")):
+            dispatched = AsyncMock(return_value={"skill": "routing"})
+            token = active_context.set(ExecutionContext("test-tenant", PRINCIPAL, request))
+            try:
+                result = await effect_dispatch.invoke(
+                    "skill_view", {"name": "routing"}, _tool_context(run), dispatched
+                )
+            finally:
+                active_context.reset(token)
+            assert result == {"skill": "routing"} and dispatched.await_count == 1
+
+    def test_every_read_only_engine_tool_bypasses_the_journal(self):
+        from robothor.engine.tools.constants import READONLY_TOOLS
+
+        admitted = [
+            name
+            for name in sorted(READONLY_TOOLS)
+            if not effect_dispatch._bypass(name, {}, _tool_context("run"))
+        ]
+        assert admitted == []
+
+    def test_every_read_shaped_engine_tool_is_classified_read_only(self):
+        """A new reading tool left out of the table would be fenced like a write."""
+        import re
+
+        from robothor.engine.tools.constants import READONLY_TOOLS
+        from robothor.engine.tools.dispatch import builtin_handlers
+
+        shaped = re.compile(_READ_SHAPED)
+        missing = sorted(
+            name
+            for name in builtin_handlers()
+            if shaped.search(name)
+            and name not in READONLY_TOOLS
+            and name not in REVIEWED_NOT_READ_ONLY
+        )
+        assert missing == []
+
+    @pytest.mark.parametrize("tool", ["skill_view", "find_procedure"])
+    def test_skill_and_procedure_reads_are_read_only(self, tool):
+        from robothor.engine.tools.constants import READONLY_TOOLS
+
+        assert tool in READONLY_TOOLS
+
+    def test_invoke_skill_is_not_journalled_though_it_stays_out_of_plan_mode(self):
+        # It only returns a skill's text, but it is how an agent reaches a
+        # skill's instructions, so plan mode and the benchmark keep it out.
+        from robothor.engine.tools.constants import READONLY_TOOLS
+
+        assert "invoke_skill" not in READONLY_TOOLS
+        assert effect_dispatch._bypass("invoke_skill", {"name": "x"}, _tool_context("run"))
