@@ -659,18 +659,11 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Replaces all tags; prefer addTags/removeTags",
+                        "description": "Replaces all; prefer addTags/removeTags",
                     },
                     "addTags": {"type": "array", "items": {"type": "string"}},
-                    "removeTags": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "escalation and case:* tags are kept",
-                    },
-                    "allowDroppingEngineTags": {
-                        "type": "boolean",
-                        "description": "Let tags/removeTags drop those",
-                    },
+                    "removeTags": {"type": "array", "items": {"type": "string"}},
+                    "allowDroppingEngineTags": {"type": "boolean"},
                     "resolution": {"type": "string", "description": "Resolution summary"},
                     "requiresHuman": {
                         "type": "boolean",
