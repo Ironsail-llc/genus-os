@@ -772,25 +772,25 @@ async def _update_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         "assignedToAgent": "assigned_to_agent",
         "priority": "priority",
         "tags": "tags",
+        "addTags": "add_tags",
+        "removeTags": "remove_tags",
+        "allowDroppingEngineTags": "allow_dropping_engine_tags",
         "resolution": "resolution",
         "requiresHuman": "requires_human",
     }
+    from robothor.crm.task_tags import task_tag_args_error, task_update_result
+
     kwargs = {dal_key: args[k] for k, dal_key in field_map.items() if k in args and k != "id"}
+    bad = task_tag_args_error(args)
+    if bad is not None:
+        return bad
     if "followUpAt" in args:
         follow_up_at, follow_up_error = parse_follow_up_at(args["followUpAt"])
         if follow_up_error:
             return {"error": follow_up_error}
         kwargs["follow_up_at"] = follow_up_at  # None clears it
     if kwargs.get("requires_human") and requires_human_tags(ctx.agent_id):
-        # Flipping an existing task onto a person: judge the tags the task
-        # will carry after this call — the ones sent now, else its current ones.
-        tags = kwargs.get("tags")
-        if tags is None:
-            from robothor.crm.dal import get_task
-
-            current = await asyncio.to_thread(get_task, tid, tenant_id=ctx.tenant_id)
-            tags = (current or {}).get("tags")
-        denial = requires_human_denial(ctx, tags)
+        denial = await _requires_human_update_denial(ctx, tid, kwargs)
         if denial is not None:
             return denial
     # Author attribution for task history: context override > agent_id.
@@ -798,11 +798,31 @@ async def _update_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     ok = await asyncio.to_thread(
         update_task, tid, changed_by=changed_by, tenant_id=ctx.tenant_id, **kwargs
     )
-    result: dict[str, Any] = {"success": ok, "id": tid}
+    result = task_update_result(tid, ok)
     if "follow_up_at" in kwargs:
         when = kwargs["follow_up_at"]
         result["followUpAt"] = when.isoformat() if when is not None else None
     return result
+
+
+async def _requires_human_update_denial(
+    ctx: ToolContext, tid: str, kwargs: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Flipping an existing task onto a person: judge the tags it will carry after this call."""
+    from robothor.crm.dal import get_task
+    from robothor.crm.task_tags import apply_tag_edit
+
+    tags = kwargs.get("tags")
+    if tags is None or "add_tags" in kwargs or "remove_tags" in kwargs:
+        current = await asyncio.to_thread(get_task, tid, tenant_id=ctx.tenant_id)
+        tags = apply_tag_edit(
+            (current or {}).get("tags"),
+            tags=tags,
+            add=kwargs.get("add_tags"),
+            remove=kwargs.get("remove_tags"),
+            allow_dropping_engine_tags=bool(kwargs.get("allow_dropping_engine_tags")),
+        ).tags
+    return requires_human_denial(ctx, tags)
 
 
 @_handler("delete_task")

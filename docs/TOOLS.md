@@ -2904,12 +2904,53 @@ silently dropping the flag, so the model acts on it:
 > (money or signature). This is yours to do: do it, or assign it to an agent
 > that can.
 
-`update_task` judges the tags the task will carry after the call: the `tags`
-sent in the same call, else the task's current tags. Clearing the flag is never
+`update_task` judges the tags the task will carry after the call: the task's
+current tags with this call's `tags`, `removeTags` and `addTags` applied (see
+[Editing a task's tags](#editing-a-tasks-tags)). Clearing the flag is never
 refused. Absent or empty = the platform default, no restriction. The floor is
 enforced in the engine's tool handlers, which every agent run crosses; the
 `robothor-memory` MCP server used by the operator's own Claude sessions has no
 authenticated agent identity and stays unrestricted.
+
+### Editing a task's tags
+
+`update_task` takes three tag arguments. Use `addTags` / `removeTags` to change
+a task's tags: they apply to the tags the task carries now, so the rest stay.
+`tags` is the full list and replaces them.
+
+| Argument | Effect |
+|----------|--------|
+| `addTags: [..]` | Appends each tag the task does not already carry |
+| `removeTags: [..]` | Removes the named tags, and only those |
+| `tags: [..]` | Replaces the task's tags with this list |
+| `allowDroppingEngineTags: true` | Lets `tags` / `removeTags` drop an engine-owned tag |
+
+**Together** they apply in one order: `tags` (when sent) sets the base list,
+then `removeTags` removes from it, then `addTags` appends to it. A tag named in
+both `removeTags` and `addTags` ends up present. Order is kept and no tag is
+listed twice; tags compare exactly, case included. The read and the write run
+in one transaction holding the task's row lock, so two concurrent edits do not
+lose each other's tags.
+
+**Engine-owned tags** are tags the engine reads back: `escalation` and any tag
+starting `case:` (how a repeat escalation finds the open task for its case).
+A task that carries one keeps it through `tags` and `removeTags` unless the call
+also sends `allowDroppingEngineTags: true`, which is for an operator or engine
+code that means to close the loop by hand. The set is defined once, in
+`robothor/crm/task_tags.py` (`ENGINE_OWNED_TAGS`, `ENGINE_OWNED_TAG_PREFIXES`);
+code that writes or matches those tags imports it from there.
+
+A call that touches tags returns the task's tags after the edit and the
+engine-owned tags it kept that it would otherwise have dropped:
+
+```json
+{"success": true, "id": "<task id>", "tags": ["thread", "escalation"], "kept_engine_tags": ["escalation"]}
+```
+
+A call without tag arguments returns `{"success": ..., "id": ...}` as before.
+A tag argument that is not a list of strings is refused before anything is
+written. The same arguments and result apply to the MCP server's
+`update_task` and to the bridge's `PATCH /api/tasks/{id}`.
 
 ---
 
