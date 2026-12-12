@@ -1423,8 +1423,11 @@ install-from-a-path or a URL is CLI-only.
 Agents returning machine-consumed objects can declare `model.response_format:
 json_object`. The runner requests JSON mode for both streaming and non-streaming
 calls, including model fallbacks, and asks for one final object without Markdown
-or trailing commentary. The default is `text`; concurrent agents keep their own
-format. Choose primary and fallback models that support the provider's JSON mode.
+or trailing commentary. OpenAI refuses JSON mode unless an input message names
+JSON (system text does not count), so when no user message contains the word the
+engine adds "Respond with a single JSON object." to the last one; the same
+applies to the planner, verifier, compaction and workflow LLM steps. The default
+is `text`; concurrent agents keep their own format. Choose primary and fallback models that support the provider's JSON mode.
 Tool calls remain available. JSON mode controls syntax, not business correctness:
 validate the result against the workflow's schema and evidence rules before
 accepting it. A truncated or unsupported response still fails validation.
