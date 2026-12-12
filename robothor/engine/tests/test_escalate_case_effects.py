@@ -60,6 +60,18 @@ class TestTarget:
         target = effect_tools.target_of(TOOL, _args())
         assert target["caseKey"] == "T-1"
 
+    def test_the_dispatch_path_passes_the_calling_agent(self):
+        """effects.begin, which every dispatched write goes through, names the agent."""
+        seen: dict[str, Any] = {}
+
+        def spy(tool, args, agent_id=""):
+            seen["agent_id"] = agent_id
+            raise RuntimeError("stop before the database")
+
+        with patch.object(effect_tools, "target_of", side_effect=spy), pytest.raises(RuntimeError):
+            effects.begin(context(), "worker", "desk-lead", TOOL, _args())
+        assert seen["agent_id"] == "desk-lead"
+
     def test_it_has_a_core_read_back(self):
         assert TOOL in effects.READBACK_TOOLS
         assert effect_tools.has_verifier(TOOL)
