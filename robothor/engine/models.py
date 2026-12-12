@@ -122,6 +122,9 @@ class AgentHook:
     include_payload: bool = False
     # When the agent is already running, retry the event instead of dropping it
     requeue_if_busy: bool = False
+    # Payload fields (dotted paths allowed) the event must carry with these
+    # exact values; empty fires on stream and event type alone
+    match: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -387,6 +390,8 @@ class AgentConfig:
 
     # Metadata
     reports_to: str = ""
+    # The agent escalate_case hands a case to ("" when the manifest names none)
+    escalates_to: str = ""
     department: str = ""
     task_protocol: bool = False
     auto_task: bool = False  # Engine auto-creates/manages CRM task per run
@@ -995,6 +1000,7 @@ class WorkflowTriggerDef:
     #: hook only, with ``concurrent``: runs of the backlog in flight at once (0: the
     #: backlog's default). Bounded, a concurrent workflow may have agent steps.
     max_concurrent_runs: int = 0
+    match: dict[str, Any] = field(default_factory=dict)  # hook only: payload fields that must equal
 
 
 @dataclass

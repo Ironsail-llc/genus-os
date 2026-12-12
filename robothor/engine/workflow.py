@@ -427,6 +427,7 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             requeue_if_busy=bool(t.get("requeue_if_busy", False)),
             concurrent=bool(t.get("concurrent", False)),
             max_concurrent_runs=_max_concurrent_runs(data.get("id"), t, bool(concurrency_key)),
+            match=dict(t.get("match") or {}),
         )
         for t in data.get("triggers", [])
     ]
