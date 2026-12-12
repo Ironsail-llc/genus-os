@@ -281,6 +281,30 @@ exact values (dotted paths allowed), to run the workflow for some events of
 the type only. A list field such as `tags` matches when it holds the value
 (`match: {tags: example-tag}`); see [Event Bus](event-bus.md#webhook-ingress).
 
+In an `agent` step's `message`, every value rendered from the event
+(`{{ event... }}`) or from an earlier step (`{{ steps.<id>... }}`) reaches the
+model as untrusted content, the same boundary a hook with `include_payload`
+uses and the one the platform's security preamble tells every agent to treat
+as data. Each value is wrapped where it stands in the sentence, with a source
+naming the workflow and where the value came from:
+
+```text
+message: "Look up order {{ event.payload.order_id }} and reply to {{ steps.lookup.tool_output.name }}."
+# the agent receives:
+Look up order <untrusted_content source="workflow:order-events:event">ord-1</untrusted_content> and reply to <untrusted_content source="workflow:order-events:steps.lookup">Alice</untrusted_content>.
+```
+
+The rule has no exceptions: a short identifier or a number is wrapped like a
+paragraph of text, so a field that is "always an id" cannot become the one
+place an attacker's text arrives unmarked. A value that renders empty stays
+empty and unwrapped; an expression that mixes sources names all of them
+(`source="workflow:<id>:steps.lookup,event"`). A closing tag inside a value is
+neutralised, so it cannot end the boundary early. The author's own text in the
+template is never wrapped, so a message with no `{{ }}` value is unchanged.
+This applies to `agent` steps only: tool arguments, conditions and transforms
+still receive the plain value, and `llm` and `classify` prompts still render
+values as plain text.
+
 ```yaml
 id: order-events
 triggers:

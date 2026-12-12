@@ -386,7 +386,8 @@ creates such a task for the manifest's `escalates_to` agent.
 A workflow with a `hook` trigger gets the event as its run's `event` context
 (`type`, `stream`, `delivery_id`, the parsed `payload`, and `id` for webhook
 events), so its steps
-can template it, and its trigger takes the same `requeue_if_busy` option, or
+can template it (an `agent` step's message receives each templated value
+inside an `<untrusted_content>` boundary too), and its trigger takes the same `requeue_if_busy` option, or
 `concurrent: true` to let its runs overlap (with `max_concurrent_runs: N` to
 bound them, which also lets the workflow run agent steps in parallel), or a
 workflow-level `concurrency_key` to run one event per key at a time and
