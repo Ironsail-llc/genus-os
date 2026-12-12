@@ -218,8 +218,25 @@ class TestUnreadableRowsStillLapse:
         ctx = context()
         row = _uncertain(ctx, "create_message", _msg(1, "m-1"))
         _age(effect_db, row["id"])
+        # Reworded, so the identical-call fence does not answer for the window.
+        reworded = {**_msg(1, "m-1"), "content": "reworded"}
         with pytest.raises(effects.EffectPendingError):
-            effects.begin(_later(ctx), "worker", "main", "create_message", _msg(1, "m-1"))
+            effects.begin(_later(ctx), "worker", "main", "create_message", reworded)
+
+    def test_a_blank_outside_id_counts_as_none(self, effect_db, no_plugins):
+        # The DAL strips the id, so "  " writes an unreferenced message that
+        # the read-back cannot find: it must lapse like one.
+        from robothor.engine.runtime import effect_recovery
+
+        ctx = context()
+        args = {"conversationId": 1, "content": "hello", "externalId": "  "}
+        row = _uncertain(ctx, "create_message", args)
+        _age(effect_db, row["id"])
+        later = effects.begin(
+            _later(ctx), "worker", "main", "create_message", {**args, "content": "x"}
+        )
+        assert later["state"] == "prepared"
+        assert effect_recovery.reconcile_unverifiable(ctx.tenant_id) == 1
 
     def test_the_sweep_expires_an_unreferenced_message(self, effect_db, no_plugins):
         from robothor.engine.runtime import effect_recovery
