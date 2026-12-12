@@ -612,9 +612,9 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
 
     The task carries the case in its body and the tags ``escalation`` and
     ``case:<key>``; its ``task.assigned`` event starts the target through its
-    hook. The case key is ``caseKey``, else the sorted tags: while this agent
-    has an open escalation for the case, a repeat returns it (``created:
-    false``) instead of a second task.
+    hook. With a ``caseKey``, while this agent has an open escalation for that
+    case a repeat returns it (``created: false``) instead of a second task;
+    without one every call is a new case.
     """
     from robothor.crm.dal import create_task
     from robothor.engine.runtime import escalation_recovery
@@ -642,7 +642,7 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
         if existing:
             return {
                 "id": existing["id"],
-                "assigned_to_agent": existing.get("assigned_to_agent"),
+                "assigned_to_agent": existing.get("assignedToAgent"),
                 "created": False,
             }
     tags = ["escalation"] + [str(t) for t in (args.get("tags") or []) if str(t) != "escalation"]

@@ -1226,8 +1226,9 @@ class EventHooks:
         assignment's entry with them.
         """
         actor = str(decoded.get("actor") or "")
-        matched = [t for t in matched if t["agent_id"] != actor]
         task_id, assignee = _assignment(decoded)
+        hooked = any(t["agent_id"] == assignee for t in matched)
+        matched = [t for t in matched if t["agent_id"] != actor]
         if addressed or not task_id or not assignee:
             return matched
         entry = msg_id.decode() if isinstance(msg_id, bytes) else str(msg_id)
@@ -1246,7 +1247,11 @@ class EventHooks:
         decoded[ASSIGNMENT_ENTRY_FIELD] = entry
         if assignee == actor:
             # Assigned to itself: nothing to run, now or from the sweep.
-            await self._mark_assignment_self(redis_client, decoded, assignee)
+            await self._mark_assignment_run(redis_client, decoded, assignee, "self")
+        elif not hooked:
+            # No hook took it when it was seen: the sweep does not start it
+            # later either, even if the agent gains the hook since.
+            await self._mark_assignment_run(redis_client, decoded, assignee, "nohook")
         return matched
 
     def _assignment_run_key(self, decoded: dict[str, Any], agent_id: str) -> str | None:
@@ -1285,16 +1290,17 @@ class EventHooks:
             return None
         return attempt if isinstance(attempt, int) else 1
 
-    async def _mark_assignment_self(
-        self, redis_client: Any, decoded: dict[str, Any], agent_id: str
+    async def _mark_assignment_run(
+        self, redis_client: Any, decoded: dict[str, Any], agent_id: str, state: str
     ) -> None:
+        """Record an assignment that has no run to make (``self``, ``nohook``)."""
         key = self._assignment_run_key(decoded, agent_id)
         if key is None or redis_client is None:
             return
         try:
-            await redis_client.set(key, "self|0|0|0", nx=True, ex=TASK_ASSIGNED_SEEN_SECONDS)
+            await redis_client.set(key, f"{state}|0|0|0", nx=True, ex=TASK_ASSIGNED_SEEN_SECONDS)
         except Exception as e:
-            logger.warning("Could not record self-assignment %r: %s", key, e)
+            logger.warning("Could not record assignment %r as %s: %s", key, state, e)
 
     async def _finish_assignment_run(
         self, decoded: dict[str, Any], agent_id: str, attempt: int, completed: bool
@@ -1388,8 +1394,9 @@ class EventHooks:
             run_key = f"{TASK_ASSIGNED_RUN_PREFIX}{tenant}:{task_id}:{assignee}:{entry}"
             if not _assignment_run_due(await redis_client.get(run_key)):
                 continue
+            # get_task returns the API shape (crm.models.task_to_dict): camelCase.
             task = await asyncio.to_thread(get_task, task_id, tenant_id=tenant)
-            if not task or task.get("assigned_to_agent") != assignee:
+            if not task or task.get("assignedToAgent") != assignee:
                 continue
             if task.get("status") == "DONE":
                 continue
@@ -1397,9 +1404,9 @@ class EventHooks:
                 "task_id": task_id,
                 "assigned_to_agent": assignee,
                 "tags": task.get("tags") or [],
-                "person_id": task.get("person_id"),
-                "company_id": task.get("company_id"),
-                "created_by_agent": task.get("created_by_agent"),
+                "person_id": task.get("personId"),
+                "company_id": task.get("companyId"),
+                "created_by_agent": task.get("createdByAgent"),
             }
             envelope = {
                 "type": TASK_ASSIGNED_EVENT,
@@ -1409,7 +1416,7 @@ class EventHooks:
                 ASSIGNMENT_ENTRY_FIELD: entry,
             }
             if payload_matches(trigger.get("match"), envelope):
-                pending.append((str(task.get("created_at") or ""), trigger, envelope))
+                pending.append((str(task.get("createdAt") or ""), trigger, envelope))
         for _, trigger, envelope in sorted(pending, key=lambda item: item[0]):
             await self._run_agent_trigger(
                 trigger, TASK_ASSIGNED_STREAM, TASK_ASSIGNED_EVENT, envelope, [], []

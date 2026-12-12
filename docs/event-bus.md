@@ -317,7 +317,9 @@ not started by it. When the agent is busy, or its circuit breaker is open, the
 event waits as with `requeue_if_busy`, whatever the hook says. An assignment the
 engine saw but has not run is never dropped. At start, and every five minutes,
 the engine starts each such assignment whose task is still open and still
-assigned to that agent, oldest first. This covers a requeue lost on a restart
+assigned to that agent, oldest first. This applies only to assignments a hook
+took when they were seen: an agent that gains the hook later is not started for
+older tasks. This covers a requeue lost on a restart
 and one whose requeue budget ran out. Assignments are remembered for seven
 days. The `escalate_case` tool ([Tools](TOOLS.md#escalation-escalate_case))
 creates such a task for the manifest's `escalates_to` agent.
