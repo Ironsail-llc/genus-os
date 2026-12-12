@@ -7,6 +7,7 @@ in its message and the payload wrapped as untrusted content.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -608,3 +609,144 @@ class TestTheSweepResumesOnlyWhatAHookTook:
         await _sweep(hooks, redis, task=_task(person_id=person, tags=["care"]))
         message = hooks.runner.execute.await_args.kwargs["message"]
         assert person in message and '"care"' in message and '"intake"' in message
+
+
+class TestAnInterruptedRunCountsAsAnAttempt:
+    """E8: the assignment follows the run's real end, not a six-hour guess."""
+
+    T0 = 1_800_000_000.0
+
+    async def _interrupted(self, hooks, redis, at, msg_id=b"1-0", sweep_task=None):
+        """Start the run, then lose the engine under it (shutdown cancels it)."""
+        import asyncio
+
+        hooks.runner.execute = AsyncMock(side_effect=asyncio.CancelledError)
+        with patch("robothor.engine.hooks._now", return_value=at):
+            try:
+                if sweep_task is None:
+                    await _fire(hooks, _event("example-agent"), redis, msg_id)
+                else:
+                    await _sweep(hooks, redis, task=sweep_task)
+            except asyncio.CancelledError:
+                pass
+
+    async def _sweep_at(self, hooks, redis, at, run_row, boot, task=None):
+        with (
+            patch("robothor.engine.hooks._now", return_value=at),
+            patch("robothor.engine.hooks._assignment_run_row", return_value=run_row),
+            patch("robothor.engine.hooks._engine_started_at", return_value=boot),
+        ):
+            await _sweep(hooks, redis, task=task or _task())
+
+    @staticmethod
+    def _restarted(engine_config):
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        hooks.runner.execute = AsyncMock(return_value=_make_run("completed"))
+        return hooks
+
+    @pytest.mark.asyncio
+    async def test_a_run_reaped_after_a_restart_is_retried_after_the_backoff(self, engine_config):
+        redis = FakeRedis()
+        await self._interrupted(_hooks(engine_config, _trigger("example-agent")), redis, self.T0)
+        hooks = self._restarted(engine_config)
+        boot = self.T0 + 4
+        reaped = {"status": "timeout", "started_at": self.T0, "completed_at": self.T0 + 1200}
+        await self._sweep_at(hooks, redis, self.T0 + 1210, reaped, boot)  # inside the backoff
+        assert _started(hooks) == []
+        await self._sweep_at(hooks, redis, self.T0 + 1200 + 301, reaped, boot)
+        await self._sweep_at(hooks, redis, self.T0 + 9000, reaped, boot)
+        assert _started(hooks) == ["example-agent"]
+
+    @pytest.mark.asyncio
+    async def test_a_run_left_running_by_a_dead_engine_is_retried(self, engine_config):
+        redis = FakeRedis()
+        await self._interrupted(_hooks(engine_config, _trigger("example-agent")), redis, self.T0)
+        hooks = self._restarted(engine_config)
+        orphan = {"status": "running", "started_at": self.T0, "completed_at": None}
+        await self._sweep_at(hooks, redis, self.T0 + 600, orphan, self.T0 + 300)
+        await self._sweep_at(hooks, redis, self.T0 + 600 + 301, orphan, self.T0 + 300)
+        assert _started(hooks) == ["example-agent"]
+
+    @pytest.mark.asyncio
+    async def test_a_claim_whose_run_never_started_before_the_restart_is_retried(
+        self, engine_config
+    ):
+        redis = FakeRedis()
+        await self._interrupted(_hooks(engine_config, _trigger("example-agent")), redis, self.T0)
+        hooks = self._restarted(engine_config)
+        await self._sweep_at(hooks, redis, self.T0 + 600, None, self.T0 + 300)
+        await self._sweep_at(hooks, redis, self.T0 + 600 + 301, None, self.T0 + 300)
+        assert _started(hooks) == ["example-agent"]
+
+    @pytest.mark.asyncio
+    async def test_a_run_still_running_with_a_live_owner_is_not_retried(self, engine_config):
+        redis = FakeRedis()
+        await self._interrupted(_hooks(engine_config, _trigger("example-agent")), redis, self.T0)
+        hooks = self._restarted(engine_config)
+        live = {"status": "running", "started_at": self.T0, "completed_at": None}
+        for later in (600, 3600, 4 * 3600):
+            await self._sweep_at(hooks, redis, self.T0 + later, live, self.T0 - 3600)
+        assert _started(hooks) == []
+
+    @pytest.mark.asyncio
+    async def test_three_interrupted_runs_exhaust_the_assignment(self, engine_config):
+        redis = FakeRedis()
+        boot = self.T0 + 4
+        with (
+            patch("robothor.crm.dal.update_task", return_value=True) as update,
+            patch("robothor.engine.alerts.alert", new_callable=AsyncMock) as alert,
+        ):
+            await self._interrupted(
+                _hooks(engine_config, _trigger("example-agent")), redis, self.T0
+            )
+            at = self.T0
+            for _ in range(2):
+                reaped = {"status": "timeout", "started_at": at, "completed_at": at + 10}
+                at = at + 10 + 2800
+                hooks = _hooks(engine_config, _trigger("example-agent"))
+                import asyncio
+
+                hooks.runner.execute = AsyncMock(side_effect=asyncio.CancelledError)
+                with (
+                    patch("robothor.engine.hooks._now", return_value=at),
+                    patch("robothor.engine.hooks._assignment_run_row", return_value=reaped),
+                    patch("robothor.engine.hooks._engine_started_at", return_value=boot),
+                ):
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await _sweep(hooks, redis, task=_task())
+                assert len(_started(hooks)) == 1
+            last = {"status": "cancelled", "started_at": at, "completed_at": at + 10}
+            final = self._restarted(engine_config)
+            await self._sweep_at(final, redis, at + 5000, last, boot)
+            await self._sweep_at(final, redis, at + 90000, last, boot)
+        assert _started(final) == []
+        assert TASK_ASSIGNED_FAILED in update.call_args.kwargs["tags"]
+        assert alert.await_count == 1
+
+
+TASK_ASSIGNED_FAILED = "agent-failed"
+
+
+class TestTheExhaustedAlertReachesTheOperator:
+    """D-R5-4: the operator alert path (a page), not a row in the failing agent's inbox."""
+
+    @pytest.mark.asyncio
+    async def test_exhausted_alert_pages_the_operator(self, engine_config):
+        hooks = _hooks(engine_config, _trigger("main"))
+        hooks._redis = FakeRedis()
+        decoded = {k.decode(): v.decode() for k, v in _event("main").items()}
+        decoded["_assignment_entry"] = "1-0"
+        with (
+            patch("robothor.crm.dal.get_task", return_value=_task(assignee="main")),
+            patch("robothor.crm.dal.update_task", return_value=True),
+            patch("robothor.crm.dal.send_notification") as notify,
+            patch(
+                "robothor.engine.alerts._page", new_callable=AsyncMock, return_value=True
+            ) as page,
+        ):
+            await hooks._finish_assignment_run(decoded, "main", 3, completed=False)
+        page.assert_awaited_once()
+        level, title, body = page.await_args.args[:3]
+        assert level == "critical"
+        assert "main" in title and TASK_ID in body and "3" in body
+        notify.assert_not_called()
