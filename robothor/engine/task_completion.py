@@ -8,8 +8,10 @@ A completed turn is not always completed task work. The task stays open when:
   its own resolution stands;
 - the task row has a follow-up time in the future: the agent is waiting and
   the follow-up brings the task back;
-- the agent called ``update_task`` on this task during the run with a status
-  other than DONE.
+- the last status the agent wrote to this task with ``update_task`` during the
+  run hands it back (``TODO`` or ``REVIEW``). ``IN_PROGRESS`` alone is not a
+  hold: the task protocol sets it before working a task, and it is the status
+  a task must have to be resolved. An agent that is waiting sets a follow-up.
 
 The follow-up time is read from the task row at finalize time, so it counts
 however it was written. The status is read from the run's own tool calls: the
@@ -42,6 +44,10 @@ logger = logging.getLogger(__name__)
 FAILURE_TAGS: frozenset[str] = frozenset({"failed", "timeout", "agent-failed"})
 
 _CLOSED_STATUSES = frozenset({"DONE", "CANCELLED"})
+
+#: Status writes that do not hold the task open: closing it, or the protocol's
+#: "working on it" before the work.
+_NOT_A_HOLD = frozenset({"DONE", "IN_PROGRESS"})
 
 
 def capture_pending_items(run: AgentRun, session: AgentSession | None) -> None:
@@ -137,7 +143,7 @@ def _follow_up_pending(value: Any) -> bool:
 
 
 def _agent_left_open(run: AgentRun) -> bool:
-    """True when the last status the agent wrote to this task was not DONE."""
+    """True when the last status the agent wrote to this task hands it back."""
     from robothor.engine.wrapped_call import inner_call
 
     last: str | None = None
@@ -150,7 +156,7 @@ def _agent_left_open(run: AgentRun) -> bool:
         if "status" not in args or not _succeeded(step.tool_output):
             continue
         last = str(args.get("status") or "").upper()
-    return last is not None and last != "DONE"
+    return last is not None and last not in _NOT_A_HOLD
 
 
 def _succeeded(output: Any) -> bool:

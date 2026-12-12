@@ -53,13 +53,15 @@ stays as the agent left it when:
   becomes the task's next action;
 - the task has a follow-up time (`follow_up_at`) in the future, however it was
   set: the agent is waiting, and the task comes back when the time passes;
-- during the run the agent called `update_task` on that task with a status
-  other than `DONE` (the last such call that succeeded counts);
+- the last status the agent set on that task with `update_task` during the
+  run hands it back (`TODO` or `REVIEW`). Setting `IN_PROGRESS` alone does not
+  hold the task: the task protocol sets it before working a task. An agent that
+  is waiting sets a follow-up time instead;
 - the task is already `DONE` or `CANCELLED`: the agent's own resolution stands.
 
 If the task cannot be read, it is closed as before. A failed or timed-out run
-re-opens the task to `TODO` and tags it with the agent id, `failed` and the
-run's status. The next run on that task that completes removes those failure
+re-opens the task to `TODO` and replaces its tags with the agent id, `failed`
+and the run's status (so a `case:` key it carried is lost today). The next run on that task that completes removes those failure
 tags together (`failed`, `timeout`, `agent-failed`, and the completing agent's
 id), whatever started it; every other tag stays. A task with no failure tag is
 not rewritten.
