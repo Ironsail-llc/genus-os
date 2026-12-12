@@ -2709,8 +2709,24 @@ def list_tasks(
         return [task_to_dict(r) for r in cur.fetchall()]
 
 
+def _tag_list_error(name: str, value: Any) -> dict[str, Any] | None:
+    """An error when a tag argument is given but is not a list of strings."""
+    if value is None:
+        return None
+    if isinstance(value, list) and all(isinstance(t, str) for t in value):
+        return None
+    return {"error": f"{name} must be a list of strings"}
+
+
 def update_task(
-    task_id: str, changed_by: str | None = None, tenant_id: str = DEFAULT_TENANT, **fields: Any
+    task_id: str,
+    changed_by: str | None = None,
+    tenant_id: str = DEFAULT_TENANT,
+    *,
+    add_tags: list[str] | None = None,
+    remove_tags: list[str] | None = None,
+    allow_dropping_engine_tags: bool = False,
+    **fields: Any,
 ) -> bool | dict[str, Any]:
     """Update a task.
 
@@ -2718,6 +2734,13 @@ def update_task(
               created_by_agent, assigned_to_agent, priority, tags,
               parent_task_id, resolved_at, resolution, requires_human,
               follow_up_at (an explicit None clears it).
+
+    Tags (``robothor.crm.task_tags``): ``tags`` replaces the base list, then
+    ``remove_tags`` removes and ``add_tags`` appends, all applied to the task's
+    current tags under a row lock in this one transaction. An engine-owned tag
+    the task carries is kept unless ``allow_dropping_engine_tags``. When any tag
+    argument is given, success returns ``{"success": True, "tags": [...],
+    "kept_engine_tags": [...]}``.
 
     When a status transition is requested:
     - Validates against VALID_TRANSITIONS
@@ -2728,6 +2751,15 @@ def update_task(
     Returns True on success, dict on transition with details, False if not found.
     """
     new_status = fields.get("status")
+    for name, value in (
+        ("tags", fields.get("tags")),
+        ("add_tags", add_tags),
+        ("remove_tags", remove_tags),
+    ):
+        bad = _tag_list_error(name, value)
+        if bad is not None:
+            return bad
+    tag_edit = any(v is not None for v in (fields.get("tags"), add_tags, remove_tags))
 
     col_map = {
         "title": "title",
@@ -2759,10 +2791,6 @@ def update_task(
     # None field means "leave alone".
     if "follow_up_at" in fields and fields["follow_up_at"] is None:
         sets.append("follow_up_at = NULL")
-    # tags needs special handling (array type)
-    if "tags" in fields and fields["tags"] is not None:
-        sets.append("tags = %s")
-        vals.append(fields["tags"])
     # JSONB fields
     if "blockers" in fields and fields["blockers"] is not None:
         sets.append("blockers = %s::jsonb")
@@ -2773,14 +2801,13 @@ def update_task(
             return {"error": reason}
         sets.append("autonomy_budget = %s::jsonb")
         vals.append(json.dumps(fields["autonomy_budget"]))
-    if not sets:
+    if not sets and not tag_edit:
         return False
     sets.append("updated_at = NOW()")
     vals.extend([task_id, tenant_id])
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
-            # If status is changing, validate the transition
             current_status = None
             subtask_warning = None
             # The task as it was, when this call sets its agent: a change of
@@ -2793,27 +2820,47 @@ def update_task(
                     (task_id, tenant_id),
                 )
                 before = cur.fetchone()
-            if new_status:
+            edit = None
+            current_tags: list[str] = []
+            if new_status or tag_edit:
+                # One locked read: the status to validate a transition against,
+                # and the tags an edit applies to.
                 cur.execute(
-                    "SELECT status FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                    "SELECT status, tags FROM crm_tasks "
+                    "WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s FOR UPDATE",
                     (task_id, tenant_id),
                 )
                 row = cur.fetchone()
                 if not row:
+                    conn.rollback()  # release the row lock now, not at pool return
                     return False
                 current_status = row["status"]
-                if current_status != new_status:
-                    ok, reason = _validate_transition(
-                        current_status, new_status, fields.get("resolution")
-                    )
-                    if not ok:
-                        return {"error": reason, "from": current_status, "to": new_status}
-                    # Auto-set started_at on first move to IN_PROGRESS
-                    if new_status == "IN_PROGRESS":
-                        sets.insert(-1, "started_at = COALESCE(started_at, NOW())")
-                    # Check subtask completion (soft gate)
-                    if new_status in ("REVIEW", "DONE"):
-                        subtask_warning = _check_subtask_completion(cur, task_id)
+                current_tags = list(row.get("tags") or [])
+            if tag_edit:
+                from robothor.crm.task_tags import apply_tag_edit
+
+                edit = apply_tag_edit(
+                    current_tags,
+                    tags=fields.get("tags"),
+                    add=add_tags,
+                    remove=remove_tags,
+                    allow_dropping_engine_tags=allow_dropping_engine_tags,
+                )
+                sets.insert(-1, "tags = %s")
+                vals.insert(-2, edit.tags)
+            if new_status and current_status is not None and current_status != new_status:
+                ok, reason = _validate_transition(
+                    current_status, new_status, fields.get("resolution")
+                )
+                if not ok:
+                    conn.rollback()
+                    return {"error": reason, "from": current_status, "to": new_status}
+                # Auto-set started_at on first move to IN_PROGRESS
+                if new_status == "IN_PROGRESS":
+                    sets.insert(-1, "started_at = COALESCE(started_at, NOW())")
+                # Check subtask completion (soft gate)
+                if new_status in ("REVIEW", "DONE"):
+                    subtask_warning = _check_subtask_completion(cur, task_id)
 
             cur.execute(
                 f"UPDATE crm_tasks SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
@@ -2834,7 +2881,10 @@ def update_task(
                 )
             conn.commit()
             if ok_bool:
-                _safe_audit("update", "task", task_id, details={"fields": list(fields.keys())})
+                audited = list(fields.keys()) + ["tags"] * (
+                    edit is not None and "tags" not in fields
+                )
+                _safe_audit("update", "task", task_id, details={"fields": audited})
                 if new_status and current_status and current_status != new_status:
                     _publish_room_task(tenant_id, task_id)
                 if before and before["assigned_to_agent"] != fields["assigned_to_agent"]:
@@ -2843,15 +2893,21 @@ def update_task(
                         actor=changed_by or "system",
                         task_id=task_id,
                         assigned_to_agent=fields["assigned_to_agent"],
-                        tags=_coalesce(fields.get("tags"), before["tags"]) or [],
+                        tags=(edit.tags if edit is not None else before["tags"]) or [],
                         person_id=_coalesce(fields.get("person_id"), before["person_id"]),
                         company_id=_coalesce(fields.get("company_id"), before["company_id"]),
                         created_by_agent=_coalesce(
                             fields.get("created_by_agent"), before["created_by_agent"]
                         ),
                     )
+                result: dict[str, Any] = {"success": True}
+                if edit is not None:
+                    result["tags"] = edit.tags
+                    result["kept_engine_tags"] = edit.kept_engine_tags
                 if subtask_warning:
-                    return {"success": True, "warning": subtask_warning}
+                    result["warning"] = subtask_warning
+                if len(result) > 1:
+                    return result
             return ok_bool
         except Exception as e:
             conn.rollback()
