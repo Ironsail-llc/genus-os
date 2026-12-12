@@ -643,11 +643,7 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "update_task",
-            "description": (
-                "Update a task's fields. To change tags, prefer addTags / removeTags: "
-                "they edit the task's current tags. The result carries the task's tags "
-                "and kept_engine_tags when the call touched tags."
-            ),
+            "description": "Update a task's fields.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -663,31 +659,17 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": (
-                            "The full tag list: replaces the task's tags. With addTags / "
-                            "removeTags it sets the base they apply to. Engine-owned tags "
-                            "(escalation, case:*) the task carries are kept."
-                        ),
+                        "description": "Replaces all tags; prefer addTags/removeTags",
                     },
-                    "addTags": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Tags to add to the task's current tags (no duplicates)",
-                    },
+                    "addTags": {"type": "array", "items": {"type": "string"}},
                     "removeTags": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": (
-                            "Tags to remove from the task's current tags. Engine-owned "
-                            "tags (escalation, case:*) are kept unless allowDroppingEngineTags"
-                        ),
+                        "description": "escalation and case:* tags are kept",
                     },
                     "allowDroppingEngineTags": {
                         "type": "boolean",
-                        "description": (
-                            "Only when you mean to drop an engine-owned tag (escalation, "
-                            "case:*): lets tags / removeTags remove it"
-                        ),
+                        "description": "Let tags/removeTags drop those",
                     },
                     "resolution": {"type": "string", "description": "Resolution summary"},
                     "requiresHuman": {
