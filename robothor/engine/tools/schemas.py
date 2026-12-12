@@ -2846,6 +2846,105 @@ def _affiliation_schemas() -> dict[str, dict[str, Any]]:
                 },
             },
         }
+    # Kept here, not in get_engine_schemas, whose size the ratchet pins.
+    out.update(_conversation_schemas())
+    return out
+
+
+def _conversation_schemas() -> dict[str, dict[str, Any]]:
+    """Find-or-create by outside id, and conversations keyed by an outside reference."""
+    out: dict[str, dict[str, Any]] = {}
+    _system = {"type": "string", "description": "Name of the outside system the id belongs to"}
+    out["resolve_person_by_identifier"] = {
+        "type": "function",
+        "function": {
+            "name": "resolve_person_by_identifier",
+            "description": (
+                "Find or create the CRM person an outside system knows by an id (a user id, "
+                "a phone number on a channel, an account number). Matches on system and "
+                "identifier only, never by name: the same id always returns the same person, "
+                "and two people with the same name but different ids stay two people. An "
+                "existing person is returned unchanged; the name fields are used only when "
+                "creating. Returns {id, created, deleted, person}."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "system": _system,
+                    "identifier": {"type": "string", "description": "The person's id there"},
+                    "firstName": {
+                        "type": "string",
+                        "description": "First name for a new person (default: the identifier)",
+                    },
+                    "lastName": {"type": "string", "description": "Last name for a new person"},
+                    "email": {"type": "string", "description": "Email for a new person"},
+                    "phone": {"type": "string", "description": "Phone for a new person"},
+                },
+                "required": ["system", "identifier"],
+            },
+        },
+    }
+    out["resolve_company_by_identifier"] = {
+        "type": "function",
+        "function": {
+            "name": "resolve_company_by_identifier",
+            "description": (
+                "Find or create the CRM company an outside system knows by an id. Matches on "
+                "system and identifier only, never by name. An existing company is returned "
+                "unchanged; name and domainName are used only when creating. "
+                "Returns {id, created, deleted, company}."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "system": _system,
+                    "identifier": {"type": "string", "description": "The company's id there"},
+                    "name": {
+                        "type": "string",
+                        "description": "Name for a new company (default: the identifier)",
+                    },
+                    "domainName": {"type": "string", "description": "Website domain"},
+                },
+                "required": ["system", "identifier"],
+            },
+        },
+    }
+    out["create_conversation"] = {
+        "type": "function",
+        "function": {
+            "name": "create_conversation",
+            "description": (
+                "Open a CRM conversation for a ticket or thread in an outside system, for a "
+                "person and/or a company. externalSystem + externalId make it idempotent: "
+                "calling again with the same reference returns the same conversation with "
+                "created=false. Add messages with create_message; record the case as a note "
+                "(create_note) and the open work as a task (create_task with the tag "
+                "conversation:<id>), both on the same person or company. "
+                "Returns {id, created, conversation}."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subject": {"type": "string", "description": "Title of the conversation"},
+                    "externalSystem": {
+                        "type": "string",
+                        "description": "Name of the outside system the ticket or thread lives in",
+                    },
+                    "externalId": {
+                        "type": "string",
+                        "description": "The ticket's or thread's id in that system",
+                    },
+                    "personId": {"type": "string", "description": "Person UUID"},
+                    "companyId": {"type": "string", "description": "Company UUID"},
+                    "channel": {
+                        "type": "string",
+                        "description": "Channel or source label, e.g. email, chat (default agent)",
+                    },
+                },
+                "required": ["subject", "externalSystem", "externalId"],
+            },
+        },
+    }
     return out
 
 

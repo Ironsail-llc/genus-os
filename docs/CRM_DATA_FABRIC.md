@@ -114,6 +114,70 @@ is the one canonical function that maps a channel identifier to a
 `person_id`. Owner-priority, tenant-aware. Every write-through goes
 through this — no ad-hoc contact matching anywhere.
 
+**`resolve_contact` falls back to a name.** When the identifier has no
+mapping, it takes the first `search_people` match for the name (or for the
+identifier itself when no name is given), so two different people who share a
+name can end up on one row. Its callers still take that path:
+`robothor/crm/interactions.py::log_interaction` (the bridge's
+`/log-interaction`, the MCP and engine `log_interaction` tools), the bridge's
+`/resolve-contact`, and `get_contact_360(identifier=…)`.
+
+**Identifier only.** `resolve_person_by_identifier(system, identifier, *,
+first_name=None, last_name=None, email=None, phone=None)` and
+`resolve_company_by_identifier(system, identifier, *, name=None,
+domain_name=None)` find or create by the outside id alone and never match a
+name: the same id gives one row, the same name with different ids gives two.
+An existing row is returned unchanged (they are the upserts below with
+`update_existing=False`); a soft-deleted one comes back `deleted: true` and is
+not restored. Each returns `{"id", "created", "deleted", "person"|"company"}`.
+New code that has an outside id should use these.
+
+## Conversations keyed by an outside id
+
+A ticket or thread in another system maps to one `crm_conversations` row,
+using existing columns only:
+
+| What | Where |
+|---|---|
+| The reference `{system, id}` | `additional_attributes.externalRef` |
+| Subject | `additional_attributes.subject` |
+| Company (no column of its own) | `additional_attributes.companyId` |
+| Channel or source label | `inbox_name` |
+| A message's outside id → `crm_messages.id` | `additional_attributes.messageRefs` |
+| A message's author | `crm_messages.sender_type`, `sender_name`; direction is `message_type` |
+
+`open_conversation_by_reference(system, external_id, *, subject,
+person_id=None, company_id=None, channel="agent")` takes a transaction-scoped
+advisory lock on `(tenant, system, external_id)`, looks the reference up in
+the tenant and inserts only when it is absent, so a retry or a concurrent call
+returns the first row with `created: False`. The person and company must be
+live rows of the tenant. `send_message(..., sender_type=None,
+sender_name=None, external_id=None)` locks the conversation row (refusing one
+outside the tenant), and with an `external_id` already in `messageRefs`
+returns that message with `created: False`. Both are keyed per tenant: a
+second tenant with the same reference gets its own row. There is no unique
+index on the reference; every writer goes through these functions.
+
+Effects: an uncertain call of one of these writes fences only a repeat on the
+same reference (conversation and message id, ticket id, contact id), and the
+engine reads it back by that reference (`robothor/engine/runtime/crm_ref_recovery.py`,
+through `get_message_by_external_id`, `get_conversation_by_reference`,
+`get_person_by_identifier` and `get_company_by_identifier`). Tool results are
+made JSON-safe (`robothor.crm.models.json_safe`) because the engine stores each
+write's result as its receipt. See `docs/TOOLS.md`, "Writes whose outcome is
+unknown".
+
+Data scoping: a restricted session sees a conversation when it is its own
+person's, or when it has neither a person nor a company (org-general). A
+company's conversation with no person is not org-general. The same rule gates
+`list_conversations`, `get_conversation`, `list_messages`, `send_message` and
+the existing-reference branch of `open_conversation_by_reference`, which
+refuses a reference the session cannot see rather than returning it.
+
+Notes and tasks carry no conversation column. The case note and the open task
+are linked by the conversation's person or company plus the conversation id in
+the note's title and the task's tag `conversation:<id>`; see `docs/TOOLS.md`.
+
 ## Do-not-contact
 
 `crm_people.do_not_contact` (migration 113, BOOLEAN NOT NULL DEFAULT FALSE
@@ -354,6 +418,11 @@ Delivery agents can call these directly:
   `find_company_by_identifier(system, identifier)`,
   `find_person_by_identifier(system, identifier)` — see
   [Organization structure](#organization-structure) and `docs/TOOLS.md`
+- `resolve_person_by_identifier(system, identifier, firstName?, …)`,
+  `resolve_company_by_identifier(system, identifier, name?, domainName?)`,
+  `create_conversation(subject, externalSystem, externalId, personId?,
+  companyId?, channel?)`, `create_message(…, senderType?, senderName?,
+  externalId?)` — see [Conversations keyed by an outside id](#conversations-keyed-by-an-outside-id)
 
 Every id argument is validated at the tool boundary before the query runs:
 person, company, note, task and notification ids must be UUIDs and

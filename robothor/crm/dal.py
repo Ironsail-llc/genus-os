@@ -1203,6 +1203,7 @@ def upsert_company_by_identifier(
     parent_company_id: str | None = None,
     fields: dict[str, Any] | None = None,
     restore: bool = False,
+    update_existing: bool = True,
     tenant_id: str = DEFAULT_TENANT,
 ) -> dict[str, Any]:
     """Create or update the company an outside system knows as ``identifier``.
@@ -1210,6 +1211,8 @@ def upsert_company_by_identifier(
     Returns ``{"id", "created", "updated", "deleted"}``. ``parent_company_id``
     of ``None`` leaves an existing parent as it is (``set_company_parent``
     clears one); ``fields`` takes the columns in ``COMPANY_UPSERT_FIELDS``.
+    ``update_existing=False`` makes it a find-or-create: a company the id
+    already maps to is returned as it is, and ``restore`` is ignored.
     """
     system = _required_text(system, "system")
     identifier = _required_text(identifier, "identifier")
@@ -1289,6 +1292,9 @@ def upsert_company_by_identifier(
             if row is None:
                 raise ValueError(f"identifier maps to company {company_id} outside this tenant")
             deleted = row["deleted_at"] is not None
+            if not update_existing:
+                conn.commit()
+                return {"id": company_id, "created": False, "updated": False, "deleted": deleted}
             if deleted and not restore:
                 conn.commit()
                 return {"id": company_id, "created": False, "updated": False, "deleted": True}
@@ -1340,6 +1346,7 @@ def upsert_person_by_identifier(
     phone: str | None = None,
     fields: dict[str, Any] | None = None,
     restore: bool = False,
+    update_existing: bool = True,
     tenant_id: str = DEFAULT_TENANT,
 ) -> dict[str, Any]:
     """Create or update the person an outside system knows as ``identifier``.
@@ -1347,6 +1354,8 @@ def upsert_person_by_identifier(
     The mapping lives in ``contact_identifiers`` with ``channel`` = ``system``.
     Returns ``{"id", "created", "updated", "deleted"}``. ``None`` for
     ``last_name``, ``email`` or ``phone`` leaves the stored value as it is.
+    ``update_existing=False`` makes it a find-or-create: a person the id
+    already maps to is returned as it is, and ``restore`` is ignored.
     """
     system = _required_text(system, "system")
     identifier = _required_text(identifier, "identifier")
@@ -1446,6 +1455,9 @@ def upsert_person_by_identifier(
             if row is None:
                 raise ValueError(f"identifier maps to person {person_id} outside this tenant")
             deleted = row["deleted_at"] is not None
+            if not update_existing:
+                conn.commit()
+                return {"id": person_id, "created": False, "updated": False, "deleted": deleted}
             if deleted and not restore:
                 conn.commit()
                 return {"id": person_id, "created": False, "updated": False, "deleted": True}
@@ -1522,6 +1534,80 @@ def get_person_by_identifier(
         )
         row = cur.fetchone()
     return get_person(str(row["person_id"]), tenant_id) if row else None
+
+
+def resolve_person_by_identifier(
+    system: str,
+    identifier: str,
+    *,
+    first_name: str | None = None,
+    last_name: str | None = None,
+    email: str | None = None,
+    phone: str | None = None,
+    tenant_id: str = DEFAULT_TENANT,
+) -> dict[str, Any]:
+    """Find or create the person an outside system knows as ``identifier``.
+
+    Matched by ``(system, identifier)`` alone, never by name or email, so two
+    people who share a name stay two people. A person the id already maps to
+    is returned unchanged; otherwise one is created with the display fields
+    given (the identifier stands in for a missing first name). A mapped person
+    that was soft-deleted comes back with ``deleted: true`` and ``person:
+    None``; it is not restored.
+
+    Returns ``{"id", "created", "deleted", "person"}``.
+    """
+    identifier = _required_text(identifier, "identifier")
+    result = upsert_person_by_identifier(
+        system,
+        identifier,
+        first_name=(first_name or "").strip() or identifier,
+        last_name=last_name,
+        email=email or None,
+        phone=phone or None,
+        update_existing=False,
+        tenant_id=tenant_id,
+    )
+    person = None if result["deleted"] else get_person(result["id"], tenant_id)
+    return {
+        "id": result["id"],
+        "created": result["created"],
+        "deleted": result["deleted"],
+        "person": person,
+    }
+
+
+def resolve_company_by_identifier(
+    system: str,
+    identifier: str,
+    *,
+    name: str | None = None,
+    domain_name: str | None = None,
+    tenant_id: str = DEFAULT_TENANT,
+) -> dict[str, Any]:
+    """Find or create the company an outside system knows as ``identifier``.
+
+    The company counterpart of :func:`resolve_person_by_identifier`: matched
+    by ``(system, identifier)`` alone, an existing company returned unchanged,
+    a new one named ``name`` (or the identifier). Returns
+    ``{"id", "created", "deleted", "company"}``.
+    """
+    identifier = _required_text(identifier, "identifier")
+    result = upsert_company_by_identifier(
+        system,
+        identifier,
+        name=(name or "").strip() or identifier,
+        fields={"domain_name": domain_name} if domain_name else None,
+        update_existing=False,
+        tenant_id=tenant_id,
+    )
+    company = None if result["deleted"] else get_company(result["id"], tenant_id)
+    return {
+        "id": result["id"],
+        "created": result["created"],
+        "deleted": result["deleted"],
+        "company": company,
+    }
 
 
 def list_company_identifiers(
@@ -4118,6 +4204,26 @@ def get_task_history(
 
 # ─── Conversations ───────────────────────────────────────────────────────
 
+# What a restricted session may see of crm_conversations: its own person's
+# rows, and org-general ones. A conversation with no person is org-general
+# only when it names no company either: a company's ticket is not the whole
+# tenant's.
+_CONVO_OWN_ROW_CLAUSE = (
+    " AND (c.person_id = %s OR (c.person_id IS NULL"
+    " AND NOT (COALESCE(c.additional_attributes, '{}'::jsonb) ? 'companyId')))"
+)
+
+
+def _conversation_visible(row: dict[str, Any], scope: DataScope | None) -> bool:
+    """Whether ``scope`` may see this conversation row (the clause above, in Python)."""
+    if scope is None or not scope.restricted:
+        return True
+    person = row.get("person_id")
+    if person is not None:
+        return str(person) == str(scope.person_id)
+    attrs = row.get("additional_attributes")
+    return not (isinstance(attrs, dict) and "companyId" in attrs)
+
 
 def list_conversations(
     status: str = "open",
@@ -4136,7 +4242,7 @@ def list_conversations(
     own_row_clause = ""
     params: tuple[Any, ...] = (status, tenant_id)
     if scope is not None and scope.restricted:
-        own_row_clause = " AND (c.person_id = %s OR c.person_id IS NULL)"
+        own_row_clause = _CONVO_OWN_ROW_CLAUSE
         params = (*params, scope.person_id)
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -4169,7 +4275,7 @@ def get_conversation(
     own_row_clause = ""
     params: tuple[Any, ...] = (conversation_id, tenant_id)
     if scope is not None and scope.restricted:
-        own_row_clause = " AND (c.person_id = %s OR c.person_id IS NULL)"
+        own_row_clause = _CONVO_OWN_ROW_CLAUSE
         params = (*params, scope.person_id)
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -4208,12 +4314,12 @@ def list_messages(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         if scope is not None and scope.restricted:
             cur.execute(
-                "SELECT person_id FROM crm_conversations WHERE id = %s AND tenant_id = %s",
+                "SELECT person_id, additional_attributes FROM crm_conversations "
+                "WHERE id = %s AND tenant_id = %s",
                 (conversation_id, tenant_id),
             )
             convo = cur.fetchone()
-            convo_person = convo["person_id"] if convo else None
-            if convo_person not in (None, scope.person_id):
+            if convo is not None and not _conversation_visible(convo, scope):
                 return {"error": "Access denied — conversation not linked to your record"}
         cur.execute(
             """
@@ -4232,11 +4338,53 @@ def send_message(
     message_type: str = "outgoing",
     private: bool = False,
     tenant_id: str = DEFAULT_TENANT,
+    *,
+    sender_type: str | None = None,
+    sender_name: str | None = None,
+    external_id: str | None = None,
+    scope: DataScope | None = None,
 ) -> dict[str, Any] | None:
-    """Create a message in a conversation."""
+    """Create a message in a conversation of this tenant.
+
+    ``message_type`` is the direction (``incoming`` / ``outgoing``);
+    ``sender_type`` and ``sender_name`` say who wrote it (an agent, the
+    contact). ``external_id`` is the message's id in the outside system: a
+    second call with the same id in the same conversation returns the first
+    message with ``created: False`` and writes nothing. The ids are kept on
+    the conversation (``additional_attributes.messageRefs``), whose row lock
+    serializes concurrent sends. Returns the message row plus ``created``,
+    or ``None`` when the conversation is not in this tenant, ``scope`` may not
+    see it (the ``list_messages`` rule), or the write fails.
+    """
+    external_id = (external_id or "").strip() or None
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
+            cur.execute(
+                "SELECT person_id, additional_attributes FROM crm_conversations "
+                "WHERE id = %s AND tenant_id = %s FOR UPDATE",
+                (conversation_id, tenant_id),
+            )
+            convo = cur.fetchone()
+            if convo is None or not _conversation_visible(convo, scope):
+                # Nothing written: commit only ends the transaction and its lock.
+                conn.commit()
+                logger.warning(
+                    "send_message: conversation %s not found or not visible to this session",
+                    sanitize_log(conversation_id),
+                )
+                return None
+            if external_id is not None:
+                refs = (convo.get("additional_attributes") or {}).get("messageRefs") or {}
+                if external_id in refs:
+                    cur.execute(
+                        "SELECT * FROM crm_messages WHERE id = %s AND tenant_id = %s",
+                        (refs[external_id], tenant_id),
+                    )
+                    existing = cur.fetchone()
+                    if existing:
+                        conn.commit()
+                        return {**dict(existing), "created": False}
             # `id` is deliberately NOT supplied: crm_messages.id is an INTEGER
             # with a sequence default. Passing str(uuid.uuid4()) raised on every
             # call, the exception was swallowed, and callers got HTTP 200 — the
@@ -4244,23 +4392,43 @@ def send_message(
             # bridge's own DAL (crm/bridge/crm_dal.py) has always omitted it.
             cur.execute(
                 """
-                INSERT INTO crm_messages (conversation_id, content, message_type, private, tenant_id)
-                VALUES (%s, %s, %s, %s, %s) RETURNING *
+                INSERT INTO crm_messages (conversation_id, content, message_type, private,
+                                          sender_type, sender_name, tenant_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *
             """,
-                (conversation_id, content, message_type, private, tenant_id),
+                (
+                    conversation_id,
+                    content,
+                    message_type,
+                    private,
+                    sender_type,
+                    sender_name,
+                    tenant_id,
+                ),
             )
             msg = cur.fetchone()
 
-            # Update conversation counters
+            # Update conversation counters, and record the outside id.
+            ref_patch = (
+                json.dumps({external_id: msg["id"]}) if msg and external_id is not None else "{}"
+            )
             cur.execute(
                 """
                 UPDATE crm_conversations
                 SET messages_count = messages_count + 1,
                     last_activity_at = NOW(),
-                    updated_at = NOW()
-                WHERE id = %s
+                    updated_at = NOW(),
+                    additional_attributes = CASE WHEN %s::jsonb = '{}'::jsonb
+                        THEN additional_attributes
+                        ELSE jsonb_set(
+                            COALESCE(additional_attributes, '{}'::jsonb),
+                            '{messageRefs}',
+                            COALESCE(additional_attributes->'messageRefs', '{}'::jsonb)
+                                || %s::jsonb)
+                        END
+                WHERE id = %s AND tenant_id = %s
             """,
-                (conversation_id,),
+                (ref_patch, ref_patch, conversation_id, tenant_id),
             )
             conn.commit()
             _safe_audit(
@@ -4269,7 +4437,7 @@ def send_message(
                 str(msg["id"]) if msg else None,
                 details={"conversation_id": conversation_id, "type": message_type},
             )
-            return dict(msg) if msg else None
+            return {**dict(msg), "created": True} if msg else None
         except Exception as e:
             conn.rollback()
             logger.error("Failed to send message: %s", e)
@@ -5438,6 +5606,149 @@ def create_conversation(
             conn.rollback()
             logger.error("Failed to create conversation: %s", e)
             return None
+
+
+def get_conversation_by_reference(
+    system: str, external_id: str, *, tenant_id: str = DEFAULT_TENANT
+) -> dict[str, Any] | None:
+    """The conversation ``open_conversation_by_reference`` made for this reference, or ``None``."""
+    ref = {"system": (system or "").strip(), "id": (external_id or "").strip()}
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT id FROM crm_conversations "
+            "WHERE tenant_id = %s AND additional_attributes->'externalRef' = %s::jsonb "
+            "ORDER BY id LIMIT 1",
+            (tenant_id, json.dumps(ref)),
+        )
+        row = cur.fetchone()
+    return get_conversation(int(row["id"]), tenant_id) if row else None
+
+
+def get_message_by_external_id(
+    conversation_id: int, external_id: str, *, tenant_id: str = DEFAULT_TENANT
+) -> dict[str, Any] | None:
+    """The message ``send_message`` recorded under this outside id, or ``None``."""
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT m.* FROM crm_conversations c "
+            "JOIN crm_messages m ON m.tenant_id = c.tenant_id "
+            "AND m.id = (c.additional_attributes->'messageRefs'->>%s)::int "
+            "WHERE c.id = %s AND c.tenant_id = %s",
+            ((external_id or "").strip(), conversation_id, tenant_id),
+        )
+        row = cur.fetchone()
+    return dict(row) if row else None
+
+
+class _ConversationRefusedError(Exception):
+    """A refusal raised after the transaction was already ended cleanly."""
+
+
+def open_conversation_by_reference(
+    system: str,
+    external_id: str,
+    *,
+    subject: str,
+    person_id: str | None = None,
+    company_id: str | None = None,
+    channel: str = "agent",
+    scope: DataScope | None = None,
+    tenant_id: str = DEFAULT_TENANT,
+) -> dict[str, Any]:
+    """Open the conversation an outside system knows as ``external_id``, once.
+
+    The reference ``(system, external_id)`` is idempotent per tenant: a second
+    call with it returns the conversation the first made, unchanged, with
+    ``created: False``. A conversation belongs to a person, a company or both,
+    each a live row of this tenant. ``channel`` is stored as the inbox name.
+
+    The reference, the subject and the company live in
+    ``crm_conversations.additional_attributes``; a transaction-scoped advisory
+    lock on the reference serializes concurrent opens, so two racing calls
+    make one row. Returns ``{"id", "created", "conversation"}``; refusals
+    raise ``ValueError``. With a restricted ``scope``, a reference that
+    already belongs to a conversation the session may not see is refused,
+    without saying whose it is.
+    """
+    system = _required_text(system, "system")
+    external_id = _required_text(external_id, "external_id")
+    subject = _required_text(subject, "subject")
+    channel = (channel or "").strip() or "agent"
+    person_id = (person_id or "").strip() or None
+    company_id = (company_id or "").strip() or None
+    if person_id is None and company_id is None:
+        raise ValueError("a conversation needs a person or a company")
+    ref = {"system": system, "id": external_id}
+
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        try:
+            if person_id is not None:
+                _require_row(cur, "crm_people", person_id, tenant_id, "person", share=True)
+            if company_id is not None:
+                _require_row(cur, "crm_companies", company_id, tenant_id, "company", share=True)
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (json.dumps(["crm_conversation_ref", tenant_id, system, external_id]),),
+            )
+            cur.execute(
+                "SELECT id, person_id, additional_attributes FROM crm_conversations "
+                "WHERE tenant_id = %s AND additional_attributes->'externalRef' = %s::jsonb "
+                "ORDER BY id LIMIT 1",
+                (tenant_id, json.dumps(ref)),
+            )
+            found = cur.fetchone()
+            if found and not _conversation_visible(found, scope):
+                # Nothing written yet: end the transaction (and the lock) cleanly.
+                conn.commit()
+                raise _ConversationRefusedError(
+                    "that outside reference belongs to a conversation this session cannot open"
+                )
+            if found:
+                conn.commit()
+                convo_id = int(found["id"])
+                created = False
+            else:
+                attributes: dict[str, Any] = {"externalRef": ref, "subject": subject}
+                if company_id is not None:
+                    attributes["companyId"] = company_id
+                cur.execute(
+                    """
+                    INSERT INTO crm_conversations
+                        (person_id, status, inbox_name, last_activity_at, tenant_id,
+                         additional_attributes)
+                    VALUES (%s, 'open', %s, NOW(), %s, %s::jsonb)
+                    RETURNING id
+                    """,
+                    (person_id, channel, tenant_id, json.dumps(attributes)),
+                )
+                convo_id = int(cur.fetchone()["id"])
+                conn.commit()
+                created = True
+                _safe_audit(
+                    "create",
+                    "conversation",
+                    str(convo_id),
+                    tenant_id=tenant_id,
+                    details={
+                        "person_id": person_id,
+                        "company_id": company_id,
+                        "inbox_name": channel,
+                        "system": system,
+                    },
+                )
+        except _ConversationRefusedError as refused:
+            raise ValueError(str(refused)) from None
+        except Exception:
+            conn.rollback()
+            raise
+    return {
+        "id": convo_id,
+        "created": created,
+        "conversation": get_conversation(convo_id, tenant_id, scope=scope),
+    }
 
 
 def get_timeline(identifier: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any]:

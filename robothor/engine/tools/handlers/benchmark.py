@@ -394,6 +394,11 @@ _BENCHMARK_EXCLUDED_TOOLS: frozenset[str] = _BENCHMARK_WITHHELD_READS | frozense
         "toggle_conversation_status",
         # A person's role at a company: a CRM write the sandbox does not sweep.
         "set_affiliation",
+        # Conversations and find-or-create by outside id: CRM writes the
+        # sandbox does not sweep either.
+        "create_conversation",
+        "resolve_person_by_identifier",
+        "resolve_company_by_identifier",
         # Destructive CRM: deletes and merges are irreversible, and "never
         # deletes" is exactly what the hygiene suite grades.
         "delete_company",

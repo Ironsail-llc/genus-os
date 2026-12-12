@@ -13,6 +13,7 @@ Usage:
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from robothor.constants import DEFAULT_TENANT
@@ -186,12 +187,30 @@ def routine_to_dict(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def json_safe(value: Any) -> Any:
+    """``value`` with every datetime as ISO 8601 and anything else unknown as text.
+
+    A tool's result is stored as JSON (the engine's effect ledger keeps it as
+    the write's receipt); a raw database row with a ``created_at`` would fail
+    that after the write, and the write would read as an unknown outcome.
+    """
+    return json.loads(
+        json.dumps(value, default=lambda v: v.isoformat() if hasattr(v, "isoformat") else str(v))
+    )
+
+
 def conversation_to_dict(row: dict[str, Any]) -> dict[str, Any]:
     """Convert a crm_conversations row to API response shape."""
+    attrs = row.get("additional_attributes")
+    attrs = attrs if isinstance(attrs, dict) else {}
     return {
         "id": row["id"],  # Integer, not UUID
         "status": row.get("status") or "open",
         "inboxName": row.get("inbox_name") or "",
+        # Set by open_conversation_by_reference; None on older conversations.
+        "subject": attrs.get("subject"),
+        "externalRef": attrs.get("externalRef"),
+        "companyId": attrs.get("companyId"),
         "messagesCount": row.get("messages_count") or 0,
         "personId": str(row["person_id"]) if row.get("person_id") else None,
         "personName": row.get("person_name") or row.get("display_name") or "",

@@ -71,6 +71,9 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     "robothor/engine/runtime/chat_effect_recovery.py::reconcile_record": 1,
     "robothor/engine/runtime/classification_audit.py::_has_run": 1,
     "robothor/engine/runtime/classified_deadline.py::_persist": 1,
+    # Reads back a CRM reference (message, conversation, person, company) in
+    # the tenant recorded on the effect row it settles (record["tenant_id"]).
+    "robothor/engine/runtime/crm_ref_recovery.py::verify": 1,
     "robothor/engine/runtime/controls.py::issue": 1,
     "robothor/engine/runtime/controls.py::issue_request": 1,
     "robothor/engine/runtime/controls.py::stopped": 1,
