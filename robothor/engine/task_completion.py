@@ -39,10 +39,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 #: Tags that say a run failed. ``failed`` / ``timeout`` are written by the
-#: finalizer for a failed or timed-out run, ``agent-failed`` when an
-#: assignment's runs all failed. The run's agent id, written beside them, goes
-#: only when one of these is there.
-FAILURE_TAGS: frozenset[str] = frozenset({"failed", "timeout", "agent-failed"})
+#: finalizer for a failed or timed-out run, ``cancelled`` for a cancelled one,
+#: ``agent-failed`` when an assignment's runs all failed. The run's agent id,
+#: written beside them, goes only when one of these is there.
+FAILURE_TAGS: frozenset[str] = frozenset({"failed", "timeout", "cancelled", "agent-failed"})
 
 _CLOSED_STATUSES = frozenset({"DONE", "CANCELLED"})
 
