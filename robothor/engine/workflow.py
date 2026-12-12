@@ -2925,6 +2925,7 @@ def _step_context(result: WorkflowStepResult) -> dict[str, Any]:
         "tool_output": result.tool_output,
         "condition_branch": result.condition_branch,
         "agent_run_id": result.agent_run_id,
+        "mode": result.mode,
     }
 
 
@@ -2938,6 +2939,7 @@ def _result_from_context(step: WorkflowStepDef, entry: dict[str, Any]) -> Workfl
         tool_output=entry.get("tool_output"),
         condition_branch=entry.get("condition_branch"),
         agent_run_id=entry.get("agent_run_id"),
+        mode=entry.get("mode"),
     )
 
 
