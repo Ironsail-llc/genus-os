@@ -141,6 +141,11 @@ class TestTaskToDict:
         result = task_to_dict(row)
         assert result["status"] == "TODO"
         assert result["dueAt"] is None
+        assert result["followUpAt"] is None
+
+    def test_follow_up_time_is_returned(self):
+        row = {"id": "t", "follow_up_at": NOW, "updated_at": None, "created_at": None}
+        assert task_to_dict(row)["followUpAt"] == NOW.isoformat()
 
 
 class TestConversationToDict:
