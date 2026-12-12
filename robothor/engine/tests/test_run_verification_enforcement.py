@@ -55,6 +55,10 @@ def crm(monkeypatch: pytest.MonkeyPatch):
         lambda **kw: calls["next_action"].append(kw) or True,
     )
     monkeypatch.setattr(
+        "robothor.crm.dal.get_task",
+        lambda task_id, **kw: {"id": task_id, "tags": []},
+    )
+    monkeypatch.setattr(
         "robothor.crm.dal.update_task",
         lambda task_id, **kw: calls["update"].append({"task_id": task_id, **kw}) or True,
     )

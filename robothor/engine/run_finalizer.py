@@ -858,13 +858,10 @@ class RunFinalizationMixin:
             from robothor.engine.feature_flags import run_verification_mode
             from robothor.engine.models import RunStatus
 
-            if run.status in (RunStatus.FAILED, RunStatus.TIMEOUT):
-                dal_update_task(
-                    run.task_id,
-                    status="TODO",
-                    tags=[run.agent_id, "failed", run.status.value],
-                    tenant_id=run.tenant_id,
-                )
+            if run.status in _ERROR_STATUSES:
+                from robothor.engine.run_task_outcome import record_unsuccessful_run
+
+                record_unsuccessful_run(run, dal_update_task)
                 return
             if run.status != RunStatus.COMPLETED:
                 return
