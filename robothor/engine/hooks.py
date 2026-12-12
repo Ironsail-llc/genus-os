@@ -134,7 +134,12 @@ ASSIGNMENT_ENTRY_FIELD = "_assignment_entry"
 # under it) counts as failed.
 TASK_ASSIGNED_MAX_ATTEMPTS = 3
 TASK_ASSIGNED_RETRY_DELAYS = (300, 900, 2700)
+# Only a backstop: the sweep reads the run's own row first (see
+# _reconcile_running_assignment) and counts a run that ended, or that no live
+# engine owns, at once.
 TASK_ASSIGNED_STALE_RUN_SECONDS = 6 * 3600
+# A claim younger than this with no run row yet is a run still starting.
+TASK_ASSIGNED_BOOT_SLACK_SECONDS = 60
 TASK_ASSIGNED_FAILED_TAG = "agent-failed"
 # The run key's value: ``<state>|<attempts>|<next eligible>|<started>``, the
 # state one of running, failed, done, exhausted, self. A claim is allowed when
@@ -159,6 +164,48 @@ _CLAIM_ASSIGNMENT_RUN = (
 
 def _now() -> float:
     return time.time()
+
+
+def _engine_started_at() -> float | None:
+    """When this engine's daemon started (``ROBOTHOR_DAEMON_START_TS``), as epoch seconds."""
+    from datetime import datetime
+
+    stamp = os.environ.get("ROBOTHOR_DAEMON_START_TS", "")
+    try:
+        return datetime.fromisoformat(stamp).timestamp() if stamp else None
+    except ValueError:
+        return None
+
+
+def _assignment_run_row(
+    tenant_id: str, agent_id: str, task_id: str, since: float
+) -> dict[str, Any] | None:
+    """The agent's newest run for the task started at or after ``since``.
+
+    ``{status, started_at, completed_at}`` with the times as epoch seconds, or
+    None when there is none. A hook run records its task (``run_task_id``).
+    """
+    from robothor.db.connection import get_connection
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT status, started_at, completed_at FROM agent_runs
+               WHERE tenant_id = %s AND agent_id = %s AND task_id = %s
+                 AND started_at >= to_timestamp(%s)
+               ORDER BY started_at DESC LIMIT 1""",
+            (tenant_id, agent_id, task_id, since),
+        )
+        row = cur.fetchone()
+    if not row:
+        return None
+    status, started, completed = (
+        (row[k] for k in ("status", "started_at", "completed_at")) if isinstance(row, dict) else row
+    )
+    return {
+        "status": str(status or ""),
+        "started_at": started.timestamp() if started else None,
+        "completed_at": completed.timestamp() if completed else None,
+    }
 
 
 # The task's current assignment, ``<assignee>\n<entry>``: kept while the same
@@ -1303,9 +1350,17 @@ class EventHooks:
             logger.warning("Could not record assignment %r as %s: %s", key, state, e)
 
     async def _finish_assignment_run(
-        self, decoded: dict[str, Any], agent_id: str, attempt: int, completed: bool
+        self,
+        decoded: dict[str, Any],
+        agent_id: str,
+        attempt: int,
+        completed: bool,
+        ended_at: float | None = None,
     ) -> None:
-        """Record how an assignment's run ended; after the last failure, tag and alert."""
+        """Record how an assignment's run ended; after the last failure, tag and alert.
+
+        The pause before the next attempt runs from when the run ended.
+        """
         key = self._assignment_run_key(decoded, agent_id)
         if key is None or self._redis is None:
             return
@@ -1315,13 +1370,61 @@ class EventHooks:
             state = f"exhausted|{attempt}|0|0"
         else:
             delay = TASK_ASSIGNED_RETRY_DELAYS[min(attempt, len(TASK_ASSIGNED_RETRY_DELAYS)) - 1]
-            state = f"failed|{attempt}|{_now() + delay}|0"
+            state = f"failed|{attempt}|{(ended_at or _now()) + delay}|0"
         try:
             await self._redis.set(key, state, ex=TASK_ASSIGNED_SEEN_SECONDS)
         except Exception as e:
             logger.warning("Could not record the end of assignment run %r: %s", key, e)
         if not completed and attempt >= TASK_ASSIGNED_MAX_ATTEMPTS:
             await self._assignment_exhausted(decoded, agent_id, attempt)
+
+    async def _reconcile_running_assignment(
+        self, state: str, task_id: str, assignee: str, entry: str, run_key: str
+    ) -> Any:
+        """Bring a ``running`` assignment in line with its run's real state.
+
+        A run that ended other than completed (failed, timed out, cancelled,
+        reaped), one that no live engine owns (started before this engine
+        did), or a claim whose run never started before a restart counts as a
+        failed attempt now. A completed run ends the cycle. A run still
+        running under this engine is left alone. Returns the run key's state.
+        """
+        _, _, rest = state.partition("|")
+        attempts_text, _, rest = rest.partition("|")
+        started = float(rest.partition("|")[2] or 0)
+        attempt = int(attempts_text or 0)
+        try:
+            row = await asyncio.to_thread(
+                _assignment_run_row, self.config.tenant_id, assignee, task_id, started - 5
+            )
+        except Exception as e:
+            logger.warning("Could not read the run of task %r: %s", task_id, e)
+            return state
+        boot = _engine_started_at()
+        before_boot = boot is not None and started < boot - TASK_ASSIGNED_BOOT_SLACK_SECONDS
+        decoded = {
+            "payload": json.dumps({"task_id": task_id, "assigned_to_agent": assignee}),
+            ASSIGNMENT_ENTRY_FIELD: entry,
+        }
+        if row is None:
+            if not before_boot:
+                return state  # still starting under this engine
+            ended: float | None = None
+        elif row["status"] == "completed":
+            await self._finish_assignment_run(decoded, assignee, attempt, True)
+            return await self._redis.get(run_key)
+        elif row["status"] in ("running", "pending"):
+            run_started = row.get("started_at") or started
+            if boot is None or run_started >= boot - TASK_ASSIGNED_BOOT_SLACK_SECONDS:
+                return state  # a live run of this engine
+            ended = None
+        else:
+            ended = row.get("completed_at")
+        logger.info(
+            "Task %r: %s's run ended without completing (attempt %d)", task_id, assignee, attempt
+        )
+        await self._finish_assignment_run(decoded, assignee, attempt, False, ended_at=ended)
+        return await self._redis.get(run_key)
 
     async def _assignment_exhausted(
         self, decoded: dict[str, Any], agent_id: str, attempts: int
@@ -1344,8 +1447,11 @@ class EventHooks:
             logger.warning("Could not tag task %r %s: %s", task_id, TASK_ASSIGNED_FAILED_TAG, e)
         entry = str(decoded.get(ASSIGNMENT_ENTRY_FIELD) or "")
         try:
+            # Critical, like a workflow failing repeatedly: it pages the
+            # operator (Telegram, then the fallbacks), instead of a digest row
+            # in main's inbox, which is the failing agent's when it is main.
             await alert(
-                "warning",
+                "critical",
                 f"Assigned task not worked: {agent_id}",
                 f"{agent_id} did not complete task {task_id} in {attempts} runs. "
                 f"The task stays assigned to it, tagged {TASK_ASSIGNED_FAILED_TAG}.",
@@ -1392,7 +1498,14 @@ class EventHooks:
                 continue
             task_id = key[len(prefix) :]
             run_key = f"{TASK_ASSIGNED_RUN_PREFIX}{tenant}:{task_id}:{assignee}:{entry}"
-            if not _assignment_run_due(await redis_client.get(run_key)):
+            state = await redis_client.get(run_key)
+            if isinstance(state, bytes):
+                state = state.decode()
+            if isinstance(state, str) and state.startswith("running|"):
+                state = await self._reconcile_running_assignment(
+                    state, task_id, assignee, entry, run_key
+                )
+            if not _assignment_run_due(state):
                 continue
             # get_task returns the API shape (crm.models.task_to_dict): camelCase.
             task = await asyncio.to_thread(get_task, task_id, tenant_id=tenant)
