@@ -3,7 +3,7 @@
 A "thread" is a ``crm_tasks`` row tagged ``thread`` that represents ongoing work
 spanning multiple heartbeat cycles — research questions, stuck experiments,
 broken agents, overdue reports, PR follow-through. This module reads the pool;
-creation is inline via ``update_task(tags=[..., 'thread'])`` from heartbeat
+creation is inline via ``update_task(id, addTags=['thread'])`` from heartbeat
 instructions.
 
 Priority order (first → last):
@@ -190,7 +190,7 @@ def format_thread_pool(threads: list[Thread]) -> str:
             "--- THREAD POOL ---\n"
             "(empty) No open threads tagged `thread`. If you notice multi-heartbeat "
             "work slipping through the cracks (research, stuck experiments, overdue "
-            "reports, stale PRs), promote it: update_task(id, tags=[..., 'thread'])."
+            "reports, stale PRs), promote it: update_task(id, addTags=['thread'])."
         )
 
     lines = ["--- THREAD POOL — advance, close, escalate, or propose at least one per beat ---"]

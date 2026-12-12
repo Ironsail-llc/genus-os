@@ -73,7 +73,9 @@ class TestEngineOwnedTagsSurvive:
         assert result.kept_engine_tags == []
 
     def test_remove_cannot_drop_engine_owned(self):
-        result = apply_tag_edit(["escalation", "billing", "case:T-1"], remove=["case:T-1", "billing"])
+        result = apply_tag_edit(
+            ["escalation", "billing", "case:T-1"], remove=["case:T-1", "billing"]
+        )
         assert result.tags == ["escalation", "case:T-1"]
         assert result.kept_engine_tags == ["case:T-1"]
 

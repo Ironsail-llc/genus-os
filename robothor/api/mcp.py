@@ -643,7 +643,11 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "update_task",
-            "description": "Update a task's fields.",
+            "description": (
+                "Update a task's fields. To change tags, prefer addTags / removeTags: "
+                "they edit the task's current tags. The result carries the task's tags "
+                "and kept_engine_tags when the call touched tags."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -659,7 +663,31 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "New tags",
+                        "description": (
+                            "The full tag list: replaces the task's tags. With addTags / "
+                            "removeTags it sets the base they apply to. Engine-owned tags "
+                            "(escalation, case:*) the task carries are kept."
+                        ),
+                    },
+                    "addTags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Tags to add to the task's current tags (no duplicates)",
+                    },
+                    "removeTags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Tags to remove from the task's current tags. Engine-owned "
+                            "tags (escalation, case:*) are kept unless allowDroppingEngineTags"
+                        ),
+                    },
+                    "allowDroppingEngineTags": {
+                        "type": "boolean",
+                        "description": (
+                            "Only when you mean to drop an engine-owned tag (escalation, "
+                            "case:*): lets tags / removeTags remove it"
+                        ),
                     },
                     "resolution": {"type": "string", "description": "Resolution summary"},
                     "requiresHuman": {
@@ -1483,15 +1511,23 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             "assignedToAgent": "assigned_to_agent",
             "priority": "priority",
             "tags": "tags",
+            "addTags": "add_tags",
+            "removeTags": "remove_tags",
+            "allowDroppingEngineTags": "allow_dropping_engine_tags",
             "resolution": "resolution",
             "requiresHuman": "requires_human",
         }
+        from robothor.crm.task_tags import task_tag_args_error, task_update_result
+
+        bad = task_tag_args_error(arguments)
+        if bad is not None:
+            return bad
         kwargs = {
             dal_key: arguments[arg_key]
             for arg_key, dal_key in field_map.items()
             if arg_key in arguments
         }
-        return {"success": update_task(tid, **kwargs), "id": tid}
+        return task_update_result(tid, update_task(tid, **kwargs))
 
     elif name == "delete_task":
         from robothor.crm.dal import delete_task

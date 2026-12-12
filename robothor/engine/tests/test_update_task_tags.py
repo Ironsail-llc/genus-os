@@ -29,9 +29,7 @@ def _dal_result(tags, kept=()):
 
 class TestEngineTool:
     async def test_add_and_remove_reach_the_dal_in_the_callers_tenant(self):
-        with patch(
-            "robothor.crm.dal.update_task", return_value=_dal_result(["a", "b"])
-        ) as dal:
+        with patch("robothor.crm.dal.update_task", return_value=_dal_result(["a", "b"])) as dal:
             result = await HANDLERS["update_task"](
                 {"id": TID, "addTags": ["b"], "removeTags": ["c"]}, CTX
             )
