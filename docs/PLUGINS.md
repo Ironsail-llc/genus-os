@@ -359,7 +359,9 @@ When one of your write tools returns an unknown outcome (`outcome_unknown:
 True`: the request reached the other system, the answer did not come back),
 the engine refuses a later write that could repeat it until it is settled
 ([Tools](TOOLS.md#writes-whose-outcome-is-unknown)). Two declarations in your
-`genus.tools` payload make that precise and let it clear on its own:
+`genus.tools` payload make that precise and let it clear on its own. A plugin
+cannot declare its tool a reporting tool, one that the same-request fence lets
+through: `reporting` is core-only, and an `effects` entry naming it is refused.
 
 ```python
 # acme_tools/__init__.py

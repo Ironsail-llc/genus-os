@@ -107,3 +107,10 @@ def test_with_no_unknown_outcome_nothing_changes(effect_db) -> None:
     ctx = context()
     assert _begin(ctx, "escalate_case", _escalation())["state"] == "prepared"
     assert _begin(ctx, WRITE, _write())["state"] == "prepared"
+
+
+def test_a_plugin_declaring_reporting_is_refused_at_load() -> None:
+    from robothor.plugins.loader import _effect_specs
+
+    refused = _effect_specs({"example_write": {"reporting": True}}, {"example_write"})
+    assert isinstance(refused, str) and "refused" in refused

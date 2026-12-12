@@ -84,6 +84,13 @@ class EffectSpec:
     #: Read-back: ``verify(record) -> effects.Verification``. Synchronous; it
     #: runs off the event loop. Must answer ``unknown`` when it cannot tell.
     verify: Callable[[dict[str, Any]], effects.Verification] | None = None
+    #: A reporting tool tells an agent or a person about work, and is never the
+    #: work itself, so an unknown outcome elsewhere in the same request or goal
+    #: does not hold it back. Its own identical-call and same-target fences
+    #: still hold. Core tools only: a plugin's declaration is ignored
+    #: (is_reporting), since a plugin cannot loosen the fence for its own
+    #: write by calling it a report.
+    reporting: bool = False
 
 
 #: ``(plugin generation, specs)``; rebuilt when plugins reload.
@@ -150,6 +157,24 @@ def _core_target(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         "tool": arguments.get("tool"),
         "args_digest": args_digest(inner if isinstance(inner, dict) else {}),
     }
+
+
+#: Core tools declared reporting (EffectSpec.reporting). escalate_case hands a
+#: case to another agent; send_notification tells an agent or a person.
+_CORE_SPECS: dict[str, EffectSpec] = {
+    "escalate_case": EffectSpec(reporting=True),
+    "send_notification": EffectSpec(reporting=True),
+}
+
+
+def is_reporting(tool_name: str) -> bool:
+    """Whether the request-wide and goal-wide fence lets this tool through.
+
+    Read from the core's own declarations only; a plugin's ``reporting`` is
+    not honoured.
+    """
+    declared = _CORE_SPECS.get(tool_name)
+    return bool(declared and declared.reporting)
 
 
 def declared_target(tool_name: str) -> tuple[str, ...] | None:

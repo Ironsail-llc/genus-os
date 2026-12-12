@@ -251,7 +251,10 @@ def begin(
         #    any request, for as long as it is unresolved: never send twice;
         # 2. any uncertain write in this request, goal or goal family: a goal's
         #    family is reconciled by the goal machinery, and within one request
-        #    the agent must not route around an action it just lost track of;
+        #    the agent must not route around an action it just lost track of.
+        #    A reporting tool (effect_tools.is_reporting: escalate_case,
+        #    send_notification) is not held by this one: telling someone about
+        #    the unknown write is not that write;
         # 3. across requests, the same tool on the same TARGET (what the write
         #    acts on; effect_tools.target_of), however it is worded: a reworded
         #    "send that again" must wait. Unbounded for tools a verifier settles,
@@ -266,7 +269,7 @@ def begin(
             """SELECT id,tool_name,target,fingerprint,goal_id,created_at
                FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
                AND (state IN ('prepared','dispatching','uncertain') AND fingerprint=%s
-                 OR state='uncertain' AND (request_id=%s OR goal_id=%s OR budget_id=%s
+                 OR state='uncertain' AND (NOT %s AND (request_id=%s OR goal_id=%s OR budget_id=%s)
                    OR (goal_id IS NULL AND budget_id IS NULL AND tool_name=%s AND NOT %s
                        AND (%s OR target_key IS NULL OR target_key=%s)
                        AND (%s OR updated_at > now() - %s::interval))))
@@ -275,6 +278,7 @@ def begin(
                 context.tenant_id,
                 context.principal_id,
                 digest,
+                effect_tools.is_reporting(tool_name),
                 context.request_id,
                 context.goal_id,
                 context.budget_id,
