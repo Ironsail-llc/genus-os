@@ -128,6 +128,39 @@ TASK_ASSIGNED_RUN_PREFIX = "robothor:hooks:task-assigned-run:"
 # lost on restart, a retry budget spent while the agent's breaker was open).
 TASK_ASSIGNED_SWEEP_SECONDS = 300
 ASSIGNMENT_ENTRY_FIELD = "_assignment_entry"
+# A run that does not complete is tried again by the sweep, never at once:
+# at most this many runs per assignment, each after the pause that follows
+# the attempt before it. A run left "running" this long (the engine died
+# under it) counts as failed.
+TASK_ASSIGNED_MAX_ATTEMPTS = 3
+TASK_ASSIGNED_RETRY_DELAYS = (300, 900, 2700)
+TASK_ASSIGNED_STALE_RUN_SECONDS = 6 * 3600
+TASK_ASSIGNED_FAILED_TAG = "agent-failed"
+# The run key's value: ``<state>|<attempts>|<next eligible>|<started>``, the
+# state one of running, failed, done, exhausted, self. A claim is allowed when
+# no run key exists, or the last attempt failed and its pause is over (or a
+# run went stale), and fewer than the maximum attempts were made.
+_CLAIM_ASSIGNMENT_RUN = (
+    "local v = redis.call('get', KEYS[1]) local attempts = 0 "
+    "local now = tonumber(ARGV[1]) "
+    "if v then "
+    "local st, a, nx, started = string.match(v, '^([^|]*)|([^|]*)|([^|]*)|([^|]*)$') "
+    "attempts = tonumber(a) or 0 "
+    "if st == 'failed' then if now < (tonumber(nx) or 0) then return nil end "
+    "elseif st == 'running' then "
+    "if now - (tonumber(started) or 0) < tonumber(ARGV[3]) then return nil end "
+    "else return nil end "
+    "if attempts >= tonumber(ARGV[2]) then return nil end end "
+    "attempts = attempts + 1 "
+    "redis.call('set', KEYS[1], 'running|' .. attempts .. '|0|' .. ARGV[1], 'EX', ARGV[4]) "
+    "return attempts"
+)
+
+
+def _now() -> float:
+    return time.time()
+
+
 # The task's current assignment, ``<assignee>\n<entry>``: kept while the same
 # agent is named again (a duplicate event is the same assignment), replaced
 # when another agent is. Returns the assignment the event belongs to.
@@ -370,6 +403,26 @@ def _workflow_matches(wf: Any, stream: str, event_type: str, envelope: dict[str,
     return not on_event or any(
         payload_matches(getattr(t, "match", None), envelope) for t in on_event
     )
+
+
+def _assignment_run_due(value: Any) -> bool:
+    """Whether the sweep should try an assignment whose run key holds ``value``."""
+    if value is None:
+        return True
+    text = value.decode() if isinstance(value, bytes) else str(value)
+    state, _, rest = text.partition("|")
+    attempts, _, rest = rest.partition("|")
+    next_at, _, started = rest.partition("|")
+    try:
+        if int(attempts or 0) >= TASK_ASSIGNED_MAX_ATTEMPTS:
+            return False
+        if state == "failed":
+            return _now() >= float(next_at or 0)
+        if state == "running":
+            return _now() - float(started or 0) >= TASK_ASSIGNED_STALE_RUN_SECONDS
+    except ValueError:
+        return False
+    return False
 
 
 def _is_task_assigned(stream: str, event_type: str) -> bool:
@@ -1193,7 +1246,7 @@ class EventHooks:
         decoded[ASSIGNMENT_ENTRY_FIELD] = entry
         if assignee == actor:
             # Assigned to itself: nothing to run, now or from the sweep.
-            await self._claim_assignment_run(redis_client, decoded, assignee, "self")
+            await self._mark_assignment_self(redis_client, decoded, assignee)
         return matched
 
     def _assignment_run_key(self, decoded: dict[str, Any], agent_id: str) -> str | None:
@@ -1204,18 +1257,99 @@ class EventHooks:
         return f"{TASK_ASSIGNED_RUN_PREFIX}{self.config.tenant_id}:{task_id}:{agent_id}:{entry}"
 
     async def _claim_assignment_run(
-        self, redis_client: Any, decoded: dict[str, Any], agent_id: str, value: str = "run"
-    ) -> bool:
-        """Take the one run of this assignment; False when another delivery has it."""
+        self, redis_client: Any, decoded: dict[str, Any], agent_id: str
+    ) -> int | None:
+        """Take the next run of this assignment: its attempt number, or None when not due.
+
+        None when another delivery is running it, it completed, its last
+        failure's pause is not over, or its attempts are spent. Without a run
+        key or a Redis that answers, the run goes ahead as attempt 1.
+        """
         key = self._assignment_run_key(decoded, agent_id)
         if key is None or redis_client is None:
-            return True
+            return 1
         try:
-            claimed = await redis_client.set(key, value, nx=True, ex=TASK_ASSIGNED_SEEN_SECONDS)
+            attempt = await redis_client.eval(
+                _CLAIM_ASSIGNMENT_RUN,
+                1,
+                key,
+                _now(),
+                TASK_ASSIGNED_MAX_ATTEMPTS,
+                TASK_ASSIGNED_STALE_RUN_SECONDS,
+                TASK_ASSIGNED_SEEN_SECONDS,
+            )
         except Exception as e:
             logger.warning("Could not claim the run of assignment %r: %s", key, e)
-            return True
-        return claimed is not None and claimed is not False
+            return 1
+        if attempt is None:
+            return None
+        return attempt if isinstance(attempt, int) else 1
+
+    async def _mark_assignment_self(
+        self, redis_client: Any, decoded: dict[str, Any], agent_id: str
+    ) -> None:
+        key = self._assignment_run_key(decoded, agent_id)
+        if key is None or redis_client is None:
+            return
+        try:
+            await redis_client.set(key, "self|0|0|0", nx=True, ex=TASK_ASSIGNED_SEEN_SECONDS)
+        except Exception as e:
+            logger.warning("Could not record self-assignment %r: %s", key, e)
+
+    async def _finish_assignment_run(
+        self, decoded: dict[str, Any], agent_id: str, attempt: int, completed: bool
+    ) -> None:
+        """Record how an assignment's run ended; after the last failure, tag and alert."""
+        key = self._assignment_run_key(decoded, agent_id)
+        if key is None or self._redis is None:
+            return
+        if completed:
+            state = f"done|{attempt}|0|0"
+        elif attempt >= TASK_ASSIGNED_MAX_ATTEMPTS:
+            state = f"exhausted|{attempt}|0|0"
+        else:
+            delay = TASK_ASSIGNED_RETRY_DELAYS[min(attempt, len(TASK_ASSIGNED_RETRY_DELAYS)) - 1]
+            state = f"failed|{attempt}|{_now() + delay}|0"
+        try:
+            await self._redis.set(key, state, ex=TASK_ASSIGNED_SEEN_SECONDS)
+        except Exception as e:
+            logger.warning("Could not record the end of assignment run %r: %s", key, e)
+        if not completed and attempt >= TASK_ASSIGNED_MAX_ATTEMPTS:
+            await self._assignment_exhausted(decoded, agent_id, attempt)
+
+    async def _assignment_exhausted(
+        self, decoded: dict[str, Any], agent_id: str, attempts: int
+    ) -> None:
+        """Leave the task assigned, add ``agent-failed`` to its tags, raise one alert."""
+        from robothor.crm.dal import get_task, update_task
+        from robothor.engine.alerts import alert
+
+        task_id, _ = _assignment(decoded)
+        tenant = self.config.tenant_id
+        try:
+            task = await asyncio.to_thread(get_task, task_id, tenant_id=tenant)
+            tags = list((task or {}).get("tags") or [])
+            if TASK_ASSIGNED_FAILED_TAG not in tags:
+                tags.append(TASK_ASSIGNED_FAILED_TAG)
+                await asyncio.to_thread(
+                    update_task, task_id, changed_by="engine", tenant_id=tenant, tags=tags
+                )
+        except Exception as e:
+            logger.warning("Could not tag task %r %s: %s", task_id, TASK_ASSIGNED_FAILED_TAG, e)
+        entry = str(decoded.get(ASSIGNMENT_ENTRY_FIELD) or "")
+        try:
+            await alert(
+                "warning",
+                f"Assigned task not worked: {agent_id}",
+                f"{agent_id} did not complete task {task_id} in {attempts} runs. "
+                f"The task stays assigned to it, tagged {TASK_ASSIGNED_FAILED_TAG}.",
+                alert_id=f"task-assigned-exhausted:{task_id}:{agent_id}:{entry}",
+                kind="task_assigned_exhausted",
+                metadata={"task_id": task_id, "agent_id": agent_id, "attempts": attempts},
+                tenant_id=tenant,
+            )
+        except Exception as e:
+            logger.warning("Could not raise the alert for task %r: %s", task_id, e)
 
     async def sweep_assignments(self, redis_client: Any) -> int:
         """Start assignments that were seen but never run, oldest task first.
@@ -1252,7 +1386,7 @@ class EventHooks:
                 continue
             task_id = key[len(prefix) :]
             run_key = f"{TASK_ASSIGNED_RUN_PREFIX}{tenant}:{task_id}:{assignee}:{entry}"
-            if await redis_client.get(run_key) is not None:
+            if not _assignment_run_due(await redis_client.get(run_key)):
                 continue
             task = await asyncio.to_thread(get_task, task_id, tenant_id=tenant)
             if not task or task.get("assigned_to_agent") != assignee:
@@ -1276,19 +1410,13 @@ class EventHooks:
             }
             if payload_matches(trigger.get("match"), envelope):
                 pending.append((str(task.get("created_at") or ""), trigger, envelope))
-        started = 0
         for _, trigger, envelope in sorted(pending, key=lambda item: item[0]):
-            failed: list[str] = []
-            busy: list[str] = []
-            before = self._assignment_run_key(envelope, trigger["agent_id"])
             await self._run_agent_trigger(
-                trigger, TASK_ASSIGNED_STREAM, TASK_ASSIGNED_EVENT, envelope, failed, busy
+                trigger, TASK_ASSIGNED_STREAM, TASK_ASSIGNED_EVENT, envelope, [], []
             )
-            if before and not busy and await redis_client.get(before) is not None:
-                started += 1
-        if started:
-            logger.info("Started %d pending task assignment(s)", started)
-        return started
+        if pending:
+            logger.info("Swept %d pending task assignment(s)", len(pending))
+        return len(pending)
 
     async def _run_agent_trigger(
         self,
@@ -1302,7 +1430,7 @@ class EventHooks:
         """Run one hook agent for one event, in that agent's lane and a fleet run slot."""
         agent_id = trigger["agent_id"]
         assignment = _is_task_assigned(bare_stream, event_type)
-        claimed = False
+        attempt: int | None = None
         # Hook runs for one agent take turns, in the order they reach its lane;
         # other agents, workflows and streams go on without waiting for them.
         async with self._agent_lanes.setdefault(agent_id, asyncio.Lock()), self._agent_runs:
@@ -1346,10 +1474,10 @@ class EventHooks:
                 # is the only run of that assignment.
                 task_kwargs: dict[str, Any] = {}
                 if assignment:
-                    if not await self._claim_assignment_run(self._redis, decoded, agent_id):
-                        logger.info("Assignment already run by %s: no second run", agent_id)
+                    attempt = await self._claim_assignment_run(self._redis, decoded, agent_id)
+                    if attempt is None:
+                        logger.info("Assignment for %s run or not due: no run now", agent_id)
                         return
-                    claimed = True
                     task_id, _ = _assignment(decoded)
                     if task_id:
                         task_kwargs["run_task_id"] = task_id
@@ -1375,11 +1503,14 @@ class EventHooks:
                     cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
                 )
 
-                if failed_flag:
-                    # An assignment's run happened; a failed one is not re-run.
-                    if not claimed:
-                        failed_agents.append(agent_id)
-                elif (
+                if attempt is not None:
+                    # The sweep tries an assignment again, later; never at once.
+                    await self._finish_assignment_run(
+                        decoded, agent_id, attempt, run.status.value == "completed"
+                    )
+                elif failed_flag:
+                    failed_agents.append(agent_id)
+                if not failed_flag and (
                     run.status.value == "completed"
                     and agent_config
                     and agent_config.downstream_agents
@@ -1404,7 +1535,9 @@ class EventHooks:
                 )
             except Exception as e:
                 logger.error("Hook execution failed for %s: %s", agent_id, e)
-                if not claimed:
+                if attempt is not None:
+                    await self._finish_assignment_run(decoded, agent_id, attempt, False)
+                else:
                     failed_agents.append(agent_id)
                 try:
                     from robothor.engine.fleet_breakers import record_run_outcome

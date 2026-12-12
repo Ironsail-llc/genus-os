@@ -304,8 +304,14 @@ hooks:
 
 It is started exactly once per assignment. Duplicate events, a restart replay,
 a requeued copy and the sweep below all take the same run key in Redis just
-before the run, and only one gets it. A failed run is not retried, and
-identical hooks declared twice on one agent load as one hook. A task reassigned
+before the run, and only one gets it. Identical hooks declared twice on one
+agent load as one hook. A run that does not complete (failed, timed out,
+cancelled) is not retried at once. The sweep below tries it again after 5
+minutes, then after 15, so an assignment gets at most 3 runs. The attempt count
+is kept in Redis across restarts, and a completed run ends the cycle. After
+the third failure the task stays assigned, `agent-failed` is added to its tags
+(the others are kept), and one warning alert reaches the alert digest.
+Reassigning the task starts a fresh cycle. A task reassigned
 away and back is a new assignment. An agent that assigns a task to itself is
 not started by it. When the agent is busy, or its circuit breaker is open, the
 event waits as with `requeue_if_busy`, whatever the hook says. An assignment the

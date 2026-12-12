@@ -37,8 +37,31 @@ class FakeRedis:
     async def get(self, key):
         return self.kv.get(key)
 
-    async def eval(self, script, numkeys, key, assignee, entry, ttl):  # noqa: ARG002
-        """The assignment record, as hooks._RECORD_ASSIGNMENT does it in Redis."""
+    async def eval(self, script, numkeys, key, *argv):  # noqa: ARG002
+        """The two hooks scripts, as Redis runs them."""
+        from robothor.engine import hooks as hooks_module
+
+        if script == hooks_module._CLAIM_ASSIGNMENT_RUN:
+            now, most, stale, _ttl = argv
+            current = self.kv.get(key)
+            attempts = 0
+            if current is not None:
+                state, a, nxt, started = current.split("|")
+                attempts = int(a or 0)
+                if state == "failed":
+                    if now < float(nxt or 0):
+                        return None
+                elif state == "running":
+                    if now - float(started or 0) < stale:
+                        return None
+                else:
+                    return None
+                if attempts >= most:
+                    return None
+            attempts += 1
+            self.kv[key] = f"running|{attempts}|0|{now}"
+            return attempts
+        assignee, entry, _ttl = argv
         current = self.kv.get(key)
         if current is not None and current.partition("\n")[0] == assignee:
             return current
