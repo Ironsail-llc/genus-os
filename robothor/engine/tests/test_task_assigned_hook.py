@@ -306,17 +306,23 @@ class TestRunCarriesTheTask:
         assert create_run.call_args.args[0].task_id == TASK_ID
 
 
-def _task(assignee: str = "example-agent", status: str = "TODO", task_id: str = TASK_ID):
-    return {
-        "id": task_id,
-        "assigned_to_agent": assignee,
-        "status": status,
-        "tags": ["escalation"],
-        "person_id": None,
-        "company_id": None,
-        "created_by_agent": "intake",
-        "created_at": "2026-12-11T10:00:00+00:00",
-    }
+def _task(assignee: str = "example-agent", status: str = "TODO", task_id: str = TASK_ID, **row):
+    """A task as robothor.crm.dal.get_task returns it (task_to_dict: camelCase keys)."""
+    from datetime import UTC, datetime
+
+    from robothor.crm.models import task_to_dict
+
+    return task_to_dict(
+        {
+            "id": task_id,
+            "assigned_to_agent": assignee,
+            "status": status,
+            "tags": ["escalation"],
+            "created_by_agent": "intake",
+            "created_at": datetime(2026, 12, 11, 10, tzinfo=UTC),
+            **row,
+        }
+    )
 
 
 async def _sweep(hooks, redis, task=None, breaker_open=False):
@@ -523,7 +529,7 @@ class TestAFailedAssignmentRunIsRetriedBySweep:
         hooks = _hooks(engine_config, _trigger("example-agent"))
         self._failing(hooks, ["failed", "timeout", "cancelled", "completed"])
         redis = FakeRedis()
-        task = {**_task(), "tags": ["escalation", "care"]}
+        task = _task(tags=["escalation", "care"])
         with (
             patch("robothor.crm.dal.update_task", return_value=True) as update,
             patch("robothor.engine.alerts.alert", new_callable=AsyncMock) as alert,
@@ -575,3 +581,30 @@ class TestAFailedAssignmentRunIsRetriedBySweep:
             await _fire(hooks, _event("main"), redis, b"5-0")
             await _fire(hooks, _event("example-agent"), redis, b"6-0")
         assert len(_started(hooks)) == 4
+
+
+class TestTheSweepResumesOnlyWhatAHookTook:
+    @pytest.mark.asyncio
+    async def test_an_agent_that_gains_the_hook_later_is_not_started_for_old_tasks(
+        self, engine_config
+    ):
+        redis = FakeRedis()
+        before = _hooks(engine_config)  # no hook yet: the assignment is only seen
+        await _fire(before, _event("example-agent"), redis, b"1-0")
+        after = _hooks(engine_config, _trigger("example-agent"))
+        await _sweep(after, redis, task=_task())
+        assert _started(after) == []
+
+    @pytest.mark.asyncio
+    async def test_the_swept_run_carries_the_tasks_own_fields(self, engine_config):
+        redis = FakeRedis()
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        registry = MagicMock()
+        await _fire(
+            hooks, _event("example-agent"), redis, b"1-0", busy={"example-agent"}, registry=registry
+        )
+        registry.spawn.call_args.args[0].close()
+        person = "00000000-0000-4000-8000-0000000000a1"
+        await _sweep(hooks, redis, task=_task(person_id=person, tags=["care"]))
+        message = hooks.runner.execute.await_args.kwargs["message"]
+        assert person in message and '"care"' in message and '"intake"' in message

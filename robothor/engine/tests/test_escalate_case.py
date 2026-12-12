@@ -31,6 +31,13 @@ def _no_open_escalation():
         yield listed
 
 
+def _row(**over):
+    """A task as the DAL returns it (task_to_dict: camelCase keys)."""
+    from robothor.crm.models import task_to_dict
+
+    return task_to_dict({"id": "task-x", "assigned_to_agent": "main", **over})
+
+
 def _ctx(agent_id: str = "example-agent", **kw) -> ToolContext:
     return ToolContext(agent_id=agent_id, tenant_id="test-tenant", **kw)
 
@@ -181,19 +188,27 @@ class TestEscalateCase:
         assert result == {"id": "task-3", "assigned_to_agent": "main", "created": True}
 
     @pytest.mark.asyncio
-    async def test_without_a_case_key_the_sorted_tags_name_the_case(self):
+    async def test_without_a_case_key_two_cases_with_the_same_tags_make_two_tasks(
+        self, _no_open_escalation
+    ):
+        """Tags are categories, not a case: without caseKey every call is a new case."""
+        _no_open_escalation.return_value = [_row(id="task-old")]
         with (
             patch.object(crm_handlers, "escalation_target", return_value="main"),
-            patch("robothor.crm.dal.create_task", return_value="task-4") as create,
+            patch("robothor.crm.dal.create_task", side_effect=["task-a", "task-b"]) as create,
         ):
-            await _call({"summary": "s", "case": CASE, "tags": ["refill", "desk"]})
-        assert "case:tags:desk,refill" in create.call_args.kwargs["tags"]
+            first = await _call({"summary": "Alice", "case": CASE, "tags": ["refill"]})
+            second = await _call({"summary": "Bob", "case": CASE, "tags": ["refill"]})
+        assert (first["id"], second["id"]) == ("task-a", "task-b")
+        assert create.call_count == 2
+        _no_open_escalation.assert_not_called()
+        assert not [t for t in create.call_args.kwargs["tags"] if t.startswith("case:")]
 
     @pytest.mark.asyncio
     async def test_an_open_escalation_for_the_case_is_returned_not_duplicated(
         self, _no_open_escalation
     ):
-        _no_open_escalation.return_value = [{"id": "task-old", "assigned_to_agent": "main"}]
+        _no_open_escalation.return_value = [_row(id="task-old")]
         with (
             patch.object(crm_handlers, "escalation_target", return_value="main"),
             patch("robothor.crm.dal.create_task") as create,

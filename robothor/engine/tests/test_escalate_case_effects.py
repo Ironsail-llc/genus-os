@@ -37,12 +37,10 @@ class TestTarget:
         target = effect_tools.target_of(TOOL, _args(), agent_id="desk-lead")
         assert target == {"caseKey": "T-1", "agent": "desk-lead"}
 
-    def test_without_a_case_key_the_key_comes_from_the_sorted_tags(self):
+    def test_without_a_case_key_the_target_names_no_case(self):
         args = _args(caseKey=None, tags=["refill", "desk"])
         target = effect_tools.target_of(TOOL, args, agent_id="desk-lead")
-        assert target["caseKey"] == "tags:desk,refill"
-        reordered = effect_tools.target_of(TOOL, _args(caseKey=None, tags=["desk", "refill"]))
-        assert reordered["caseKey"] == "tags:desk,refill"
+        assert target == {"caseKey": "", "agent": "desk-lead"}
 
     def test_the_fence_is_per_case_not_the_whole_tool(self):
         assert effect_tools.fences_whole_tool(TOOL) is False
@@ -80,7 +78,11 @@ def _record(case_key: str = "T-1", agent: str = "desk-lead") -> dict[str, Any]:
 
 class TestReadBack:
     def test_an_escalation_task_for_the_case_is_applied(self):
-        task = {"id": "task-1", "assigned_to_agent": "main", "tags": ["escalation", "case:T-1"]}
+        from robothor.crm.models import task_to_dict
+
+        task = task_to_dict(
+            {"id": "task-1", "assigned_to_agent": "main", "tags": ["escalation", "case:T-1"]}
+        )
         verify = effect_tools.verifier(TOOL)
         with patch("robothor.crm.dal.list_tasks", return_value=[task]) as listed:
             verdict = verify(_record())
@@ -163,3 +165,27 @@ def test_the_stored_target_names_the_case_and_agent(effect_db) -> None:
     ctx = context()
     row = _uncertain(ctx, _args())
     assert effects.read(ctx, row["id"])["target"] == {"caseKey": "T-1", "agent": "desk-lead"}
+
+
+def test_a_keyless_uncertain_escalation_is_released_after_the_window(effect_db) -> None:
+    """No case key, nothing to read back: it expires like an unverifiable write."""
+    ctx = context()
+    row = _uncertain(ctx, _args(caseKey=None))
+    with effect_db() as conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE agent_runtime_effects SET updated_at = now() - interval '2 days' WHERE id=%s",
+            (row["id"],),
+        )
+    assert effect_recovery.reconcile_unverifiable(ctx.tenant_id) == 1
+    assert effects.read(ctx, row["id"])["state"] != "uncertain"
+
+
+def test_a_keyed_uncertain_escalation_is_left_to_its_read_back(effect_db) -> None:
+    ctx = context()
+    row = _uncertain(ctx, _args())
+    with effect_db() as conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE agent_runtime_effects SET updated_at = now() - interval '2 days' WHERE id=%s",
+            (row["id"],),
+        )
+    assert effect_recovery.reconcile_unverifiable(ctx.tenant_id) == 0
