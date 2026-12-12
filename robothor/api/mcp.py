@@ -943,7 +943,11 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "create_message",
-            "description": "Create a message in a conversation.",
+            "description": (
+                "Create a message in a conversation. With externalId (the message's id in "
+                "the outside system) it is idempotent: the same id in the same conversation "
+                "returns the first message with created=false."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -951,13 +955,22 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "content": {"type": "string", "description": "Message content"},
                     "messageType": {
                         "type": "string",
-                        "description": "incoming or outgoing (default: outgoing)",
+                        "description": "Direction: incoming or outgoing (default: outgoing)",
                         "default": "outgoing",
                     },
                     "private": {
                         "type": "boolean",
                         "description": "Private note (default: false)",
                         "default": False,
+                    },
+                    "senderType": {
+                        "type": "string",
+                        "description": "Who wrote it, e.g. agent or contact",
+                    },
+                    "senderName": {"type": "string", "description": "Author's display name"},
+                    "externalId": {
+                        "type": "string",
+                        "description": "The message's id in the outside system",
                     },
                 },
                 "required": ["conversationId", "content"],
@@ -1668,6 +1681,9 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             content=arguments.get("content", ""),
             message_type=arguments.get("messageType", "outgoing"),
             private=arguments.get("private", False),
+            sender_type=arguments.get("senderType"),
+            sender_name=arguments.get("senderName"),
+            external_id=arguments.get("externalId"),
         )
         return dict(result) if result else {"error": "Failed to create message"}
 

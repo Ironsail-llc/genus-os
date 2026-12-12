@@ -40,16 +40,20 @@ def reconcile_unverifiable(tenant_id: str) -> int:
     Goal-owned effects are left alone (``expire`` refuses them): their family
     fence is reconciled by the goal machinery, not by elapsed time.
     """
+    from robothor.engine.runtime import effect_tools
+
+    # A verified tool's row its read-back cannot look up expires like any other.
+    unreadable, unreadable_params = effect_tools.unreadable_rows_sql()
     with tenant_scope(tenant_id), effects.get_connection() as conn, conn.cursor() as cur:
         cur.execute(
-            """SELECT id,principal_id,tool_name FROM agent_runtime_effects
+            f"""SELECT id,principal_id,tool_name FROM agent_runtime_effects
                WHERE tenant_id=%s AND state='uncertain' AND goal_id IS NULL
-                 AND (NOT (tool_name = ANY(%s))
+                 AND (NOT (tool_name = ANY(%s)) OR {unreadable}
                       -- an escalation with no case key has nothing to read back by
                       OR tool_name = 'escalate_case' AND coalesce(target->>'caseKey', '') = '')
                  AND updated_at < now() - %s::interval
-               ORDER BY updated_at,id LIMIT 100""",
-            (tenant_id, _verified_tools(), UNVERIFIABLE_GRACE),
+               ORDER BY updated_at,id LIMIT 100""",  # noqa: S608 - constant SQL fragment
+            (tenant_id, _verified_tools(), *unreadable_params, UNVERIFIABLE_GRACE),
         )
         rows = cur.fetchall()
     settled = 0

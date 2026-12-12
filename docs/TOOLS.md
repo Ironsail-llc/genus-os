@@ -305,14 +305,24 @@ declares it for its own write tools ([Plugins](PLUGINS.md#a-write-tools-target-a
 Only a declared target narrows the fence: one guessed from the arguments would
 let a retry that adds a blank optional argument look like another target and
 go out twice, so core tools and undeclared plugin tools keep the whole-tool
-fence. A refusal says so plainly: the write was **not sent**, which earlier
+fence. The exception is the four CRM writes keyed by an outside reference,
+whose target the engine declares itself: `create_message` (`conversationId`,
+`externalId`), `create_conversation` (`externalSystem`, `externalId`) and
+`resolve_person_by_identifier` / `resolve_company_by_identifier` (`system`,
+`identifier`). An uncertain message in one conversation does not hold a message
+in another. A refusal says so plainly: the write was **not sent**, which earlier
 action it waits on (tool, target and time), and how that action is cleared.
 
 An uncertain write is settled by:
 
-- **A read-back.** `create_task`, `create_note`, and any plugin tool that
-  registers a verifier, are read back right after the uncertain call and by
-  the engine's periodic sweep. A read-back that finds the write applied or
+- **A read-back.** `create_task`, `create_note`, the four CRM reference writes
+  above, and any plugin tool that registers a verifier, are read back right
+  after the uncertain call and by the engine's periodic sweep. A CRM reference
+  write is looked up by its reference: found is applied (the row comes back with
+  `created: false`), not found is not applied, since the DAL makes one row per
+  reference however often it is called. A `create_message` with no
+  `externalId` has nothing to look up, so it is treated like any write that
+  cannot be read back: fenced for 24 hours, then expired by the sweep. A read-back that finds the write applied or
   definitely not applied clears it; one that cannot tell leaves it.
 - **An operator.** `genus effects list` shows a tenant's unresolved writes
   (tool, target, when). Having checked the other system,
@@ -2403,6 +2413,37 @@ only affiliations of its own person, `set_affiliation` refuses any other
 person, and `find_person_by_identifier` answers `found=false` for anyone else.
 Companies are not scoped. Plugins that sync an organization chart use the DAL upserts directly
 (`upsert_company_by_identifier`, `upsert_person_by_identifier`).
+
+### The CRM as the record of an agent's work: `create_conversation`, `create_message`, `resolve_*_by_identifier`
+
+A ticket or thread in another system is a CRM conversation, the case is a note,
+the open work is a task. Every write is keyed by the outside system's id, so a
+retried call finds what the first one made, and nothing is matched by name.
+
+| Tool | Use it to | Not |
+|---|---|---|
+| `resolve_person_by_identifier` | Find or create the person an outside system knows by an id (`system`, `identifier`, optional `firstName`, `lastName`, `email`, `phone`). Same id, same person; two people with one name and different ids stay two. An existing person is returned unchanged: the name fields only fill a new row (`firstName` defaults to the identifier). Returns `{id, created, deleted, person}`; a soft-deleted match is `deleted=true` with `person=null` and is not restored. | `create_person`, which always makes a new row, and `get_contact_360(identifier=…)`, which falls back to a name search. |
+| `resolve_company_by_identifier` | The same for a company (`system`, `identifier`, optional `name`, `domainName`). Returns `{id, created, deleted, company}`. | `create_company`, which takes no outside id. `find_company_by_identifier` stays the read-only lookup. |
+| `create_conversation` | Open a conversation for a person and/or a company (`personId`, `companyId`, at least one) with `subject`, a `channel` label (default `agent`) and the reference `externalSystem` + `externalId`. The same reference in the same tenant returns the existing conversation, unchanged, with `created=false`. Returns `{id, created, conversation}`; the conversation carries `subject`, `externalRef` and `companyId`. | Opening one per message: one ticket, one conversation. |
+| `create_message` | Add a message: `conversationId`, `content`, `messageType` (direction: `incoming` / `outgoing`), and optionally `senderType` (who wrote it, e.g. `agent`, `contact`), `senderName` and `externalId` (the message's id in the outside system). The same `externalId` in the same conversation returns the first message with `created=false`. A conversation outside the caller's tenant is refused. | |
+
+**Linking the case note and the open task.** Notes and tasks have no
+conversation column. Put both on the conversation's person or company and name
+the conversation in them:
+
+- the case note: `create_note` with the same `personId` / `companyId`, a title
+  such as `Conversation 42: refund request`, and the outside reference in the body;
+- the open task: `create_task` with the same `personId` / `companyId` and the tag
+  `conversation:42`. `list_tasks(tags=["conversation:42"])` finds it again.
+
+All four tools are writes: read-only roles may not call them, and a benchmark
+run outside the sandbox tenant is refused. Under `ROBOTHOR_DATA_SCOPING=enforce`
+a restricted session may open a conversation only for its own person, is
+refused when the reference already belongs to a conversation it cannot see
+(without being told whose), may add messages only to conversations it can see,
+and may not call the two `resolve_*` tools at all. A conversation that names a
+company is not org-general: with no person on it, a restricted session does not
+see it.
 
 ### Storing a memory: `store_memory`
 
