@@ -830,6 +830,8 @@ workflows:         # copied to <workspace>/docs/workflows/<basename>
 patches:           # edit an EXISTING agent the plugin does not own
   - agent: main
     file: patches/main.patch.yaml
+skills:            # skill directories, each with a SKILL.md
+  - skills/desk-triage
 files:             # other workspace files, inside an allowlist
   - src: extra/webhooks.yaml
     dest: docs/webhooks.yaml
@@ -838,13 +840,14 @@ files:             # other workspace files, inside an allowlist
 
 ```toml
 [tool.setuptools.package-data]
-example_agent = ["genus-plugin.yaml", "agents/**/*", "workflows/*", "patches/*", "extra/*"]
+example_agent = ["genus-plugin.yaml", "agents/**/*", "workflows/*", "patches/*", "skills/**/*", "extra/*"]
 ```
 
 | key | what it is | what happens to it |
 |---|---|---|
 | `agents` | a directory laid out like `templates/agents/core/main`: `manifest.template.yaml`, `instructions.template.md`, optional `setup.yaml` and `SKILL.md` | rendered by the agent-template installer — the same code as `genus agent install` — into `docs/agents/<id>.yaml` and the instruction file under the instance's `brain/`, and recorded in `.robothor/installed.yaml` with `source: plugin:<distribution>`. With no `setup.yaml`, the agent id is the directory name and the version is the plugin's. `.robothor/overrides/<id>.yaml` applies exactly as it does to any template |
 | `workflows` | a file | copied to `docs/workflows/<basename>` |
+| `skills` | a directory named after the skill (kebab-case) holding a `SKILL.md`, and any file the skill reads beside it | each regular file directly in it is copied into the instance skills tree, `brain/skills/<name>/<file>`, exactly as a `files:` entry in `overwrite` mode would be: same instance `brain/` ownership rules, same ledger, same remove. A directory without `SKILL.md`, or with a name that is not a valid skill name, is refused before pip runs |
 | `patches` | `agent:` an agent id the plugin does **not** ship, `file:` a YAML file with top-level `install:` and `remove:` sections | each section has `set:` — a deep merge for mappings; any other value, lists included, replaces — `delete:`, a list of keys, dotted for nested ones, and `append:` / `detach:`, which add or take out single list items (see [Composable patches](#composable-patches-append-and-detach)). The order is `set`, `append`, `delete`, `detach`. A patch may not touch `id`. A patch whose target agent does not exist is skipped with a warning. **A list replaces**: `set: {tools_allowed: [x]}` on an agent with no `tools_allowed` (which means every non-opt-in tool) narrows it to `x`. `append:` does not help there either: it refuses to create or fill an absent or empty `tools_allowed` (or `heartbeat_tools_allowed` / `worker_tools_allowed`), and only adds `x` to an allowlist the agent already has. To give an unrestricted agent a plugin tool that is opt-in, append it to `tools_opt_in` |
 | `files` | `src`, `dest`, `mode` (`overwrite`, the default, or `if_missing`) | `dest` must be under `brain/`, `docs/workflows/` or `docs/hooks/`, be exactly `docs/webhooks.yaml`, or be one `<name>.yaml` directly in `docs/webhooks.d/`. `if_missing` never replaces a file that exists. `brain/` has ownership rules, below (all of these are instance paths) |
 
@@ -958,8 +961,23 @@ It never widens reach: a name the agent may not use (denied, opt-in and not
 opted in) is ignored. Keep the list short; each pinned schema is sent on every
 call.
 
-Two drop-in locations make the rest composable without a shared file:
+Three drop-in locations make the rest composable without a shared file:
 
+* **Skills:** declare each skill directory under `skills:` (above). It lands in the instance skills tree,
+  the same as a `files:` entry `{src: skills/<name>/SKILL.md, dest: brain/skills/<name>/SKILL.md}`
+  would (plus any other file in the directory). The instance tree `brain/skills/` is
+  what the engine reads (unless `ROBOTHOR_INSTANCE_SKILLS_DIR`
+  points it elsewhere, in which case a skill shipped this way is not read), so
+  the skill is live on the next run. An instance skill of the same name the
+  plugin did not write is refused, as for any other instance `brain/` file. Give the plugin's
+  agents a `skills:` list naming it ([Agent Builder](AGENT_BUILDER.md#skills-per-agent))
+  so each sees only its own. `genus plugin remove` deletes the `SKILL.md` it
+  wrote, unless it has been edited since, and the skill is gone from every
+  catalogue. Remove leaves the directory itself and any `state.json` usage
+  sidecar the engine wrote beside it: a directory without a `SKILL.md` is not a
+  skill, so nothing reads them, but they are not cleaned up. The `SKILL.md` in an
+  agent bundle (`agents/<id>/SKILL.md`) is the agent's description card, not a
+  skill the engine runs.
 * **Instruction fragments:** ship `brain/agents/<agent>/…` or
   `brain/agents/<agent>.d/<distribution>.md` as a `files:` entry (allowed for an
   agent the plugin patches) and `append` it to the agent's `bootstrap_files`;
@@ -1228,6 +1246,7 @@ the way the installer reads it (`./brain/x` is `brain/x`, an instance path):
 | `files` → `docs/hooks/` | the engine executes them |
 | `files` → `docs/webhooks.yaml`, `docs/webhooks.d/` (instance drop-ins) | configuration the engine loads |
 | `files` → `brain/` (instance) | text a model reads |
+| `skills` (instance `brain/skills/`) | text a model reads |
 | `patches` | they change an agent the plugin does not own |
 
 A packaged `.yaml` is otherwise inert data to the scan, which is why the

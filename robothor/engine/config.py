@@ -495,7 +495,7 @@ def _delivery_fields(delivery: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_policy(manifest: dict[str, Any]) -> dict[str, Any]:
-    """The three manifest keys that say what an agent may reach.
+    """The manifest keys that say what an agent may reach.
 
     One function because they are one decision -- which tools, which not, and
     which credentials the tools' child processes may see -- and because
@@ -521,7 +521,20 @@ def _tool_policy(manifest: dict[str, Any]) -> dict[str, Any]:
         "secret_grants": [
             str(name).strip() for name in manifest.get("secrets", []) if str(name).strip()
         ],
+        "skills": _skill_list(manifest),
     }
+
+
+def _skill_list(manifest: dict[str, Any]) -> tuple[str, ...] | None:
+    """The manifest's ``skills:`` list; None when absent (every skill, as before).
+
+    An empty list is kept empty: the agent gets no skills.
+    """
+    raw = manifest.get("skills")
+    if raw is None:
+        return None
+    items = raw if isinstance(raw, list | tuple) else []
+    return tuple(dict.fromkeys(str(n).strip() for n in items if str(n).strip()))
 
 
 def _spawn_options(v2: dict[str, Any]) -> dict[str, Any]:
@@ -1735,7 +1748,7 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
     granted_tools = frozenset(get_registry().get_tool_names(config))
     interactive = config.delivery_mode != DeliveryMode.NONE or not config.cron_expr
     capabilities = capability_block(config)
-    skill_stamp = skill_catalog_fingerprint()
+    skill_stamp = (skill_catalog_fingerprint(), config.skills)
     stamp: tuple[Any, ...] = (max_mtime, skill_stamp, capabilities, granted_tools, interactive)
 
     cached = _prompt_cache.get(cache_key)
@@ -1802,7 +1815,9 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
         try:
             from robothor.engine.skills import build_skill_catalog
 
-            skill_section = build_skill_catalog(granted_tools=granted_tools)
+            skill_section = build_skill_catalog(
+                granted_tools=granted_tools, allowed_skills=config.skills
+            )
             if skill_section:
                 parts.append(skill_section)
                 total_chars += len(skill_section)
@@ -1838,7 +1853,7 @@ def _snapshot_prompt_body(config: AgentConfig) -> str:
     if capabilities:
         parts.append(capabilities)
     try:
-        catalog = build_skill_catalog(granted_tools=granted_tools)
+        catalog = build_skill_catalog(granted_tools=granted_tools, allowed_skills=config.skills)
         if catalog:
             parts.append(catalog)
     except Exception as exc:
