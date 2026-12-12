@@ -236,7 +236,7 @@ def unreadable_rows_sql() -> tuple[str, tuple[str, ...]]:
     """SQL (and its parameters) true for an effect row whose read-back has nothing to look up."""
     if not READBACK_NEEDS:
         return "FALSE", ()
-    parts = ["(tool_name = %s AND COALESCE(target->>%s, '') = '')"] * len(READBACK_NEEDS)
+    parts = ["(tool_name = %s AND COALESCE(btrim(target->>%s), '') = '')"] * len(READBACK_NEEDS)
     params = tuple(v for pair in READBACK_NEEDS.items() for v in pair)
     return "(" + " OR ".join(parts) + ")", params
 
