@@ -124,6 +124,13 @@ def spec(tool_name: str) -> EffectSpec | None:
 #: arguments; the arguments are kept as a digest only (they may name anyone).
 _CORE_TARGET_KEYS: dict[str, tuple[str, ...]] = {
     "org_tool_write": ("tenant", "tool", "args_digest"),
+    # CRM writes keyed by an outside reference: the DAL is idempotent on it,
+    # so an uncertain call fences a repeat on the same reference only, and
+    # crm_ref_recovery reads it back by that reference.
+    "create_message": ("conversationId", "externalId"),
+    "create_conversation": ("externalSystem", "externalId"),
+    "resolve_person_by_identifier": ("system", "identifier"),
+    "resolve_company_by_identifier": ("system", "identifier"),
 }
 
 #: The part of a core target the fence compares. For ``org_tool_write`` that
@@ -165,7 +172,7 @@ def target_of(tool_name: str, arguments: Any) -> dict[str, Any]:
     """
     if not isinstance(arguments, dict):
         return {}
-    if tool_name in _CORE_TARGET_KEYS:
+    if tool_name == "org_tool_write":
         return _core_target(tool_name, arguments)
     keys = declared_target(tool_name)
     if keys:
@@ -218,7 +225,27 @@ def fences_whole_tool(tool_name: str) -> bool:
     return declared is None or not declared.target or declared.fence == "tool"
 
 
+#: Read-backs that need one argument of the call. A row without it (a
+#: ``create_message`` with no ``externalId``, or one recorded before the tool
+#: declared a target) cannot be read back, so it keeps the fence window and
+#: the expiry of an unverifiable write instead of fencing forever.
+READBACK_NEEDS: dict[str, str] = {"create_message": "externalId"}
+
+
+def unreadable_rows_sql() -> tuple[str, tuple[str, ...]]:
+    """SQL (and its parameters) true for an effect row whose read-back has nothing to look up."""
+    if not READBACK_NEEDS:
+        return "FALSE", ()
+    parts = ["(tool_name = %s AND COALESCE(btrim(target->>%s), '') = '')"] * len(READBACK_NEEDS)
+    params = tuple(v for pair in READBACK_NEEDS.items() for v in pair)
+    return "(" + " OR ".join(parts) + ")", params
+
+
 def verifier(tool_name: str) -> Callable[[dict[str, Any]], effects.Verification] | None:
+    from robothor.engine.runtime import crm_ref_recovery
+
+    if tool_name in crm_ref_recovery.TOOLS:
+        return crm_ref_recovery.verify
     declared = spec(tool_name)
     return declared.verify if declared is not None else None
 
@@ -239,7 +266,7 @@ def recover(scope: effects.EffectScope, effect_id: Any) -> dict[str, Any] | None
         if not record:
             return None
         tool_name = record["tool_name"]
-        if tool_name in effects.READBACK_TOOLS:
+        if tool_name in ("create_task", "create_note"):
             from robothor.engine.runtime import note_recovery, task_recovery
 
             core = {"create_task": task_recovery.recover, "create_note": note_recovery.recover}
@@ -262,8 +289,13 @@ def recover(scope: effects.EffectScope, effect_id: Any) -> dict[str, Any] | None
 
 
 def sweep(tenant_id: str) -> int:
-    """Run every plugin verifier over its tool's uncertain effects. Bounded; never raises."""
-    tools = sorted(name for name, declared in plugin_specs().items() if declared.verify)
+    """Run every plugin verifier, and the CRM reference read-back, over uncertain effects.
+
+    Bounded; never raises."""
+    from robothor.engine.runtime import crm_ref_recovery
+
+    plugin = {name for name, declared in plugin_specs().items() if declared.verify}
+    tools = sorted(plugin | crm_ref_recovery.TOOLS)
     if not tools:
         return 0
     settled = 0

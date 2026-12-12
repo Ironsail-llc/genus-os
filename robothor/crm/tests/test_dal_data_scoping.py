@@ -260,7 +260,7 @@ class TestListConversations:
         list_conversations(tenant_id="tenant-a")
 
         sql, _params = mock_cur.execute.call_args[0]
-        assert "c.person_id = %s OR c.person_id IS NULL" not in sql
+        assert "c.person_id = %s OR (c.person_id IS NULL" not in sql
 
     @patch("robothor.crm.dal.get_connection")
     def test_restricted_scope_adds_predicate(self, mock_get_conn):
@@ -272,7 +272,9 @@ class TestListConversations:
         list_conversations(tenant_id="tenant-a", scope=RESTRICTED)
 
         sql, params = mock_cur.execute.call_args[0]
-        assert "c.person_id = %s OR c.person_id IS NULL" in sql
+        assert "c.person_id = %s OR (c.person_id IS NULL" in sql
+        # A person-less conversation that names a company is not org-general.
+        assert "? 'companyId'" in sql
         assert "person-1" in params
 
 
@@ -287,7 +289,9 @@ class TestGetConversation:
         get_conversation(1, tenant_id="tenant-a", scope=RESTRICTED)
 
         sql, params = mock_cur.execute.call_args[0]
-        assert "c.person_id = %s OR c.person_id IS NULL" in sql
+        assert "c.person_id = %s OR (c.person_id IS NULL" in sql
+        # A person-less conversation that names a company is not org-general.
+        assert "? 'companyId'" in sql
         assert "person-1" in params
 
     @patch("robothor.crm.dal.get_connection")
@@ -300,7 +304,7 @@ class TestGetConversation:
         get_conversation(1, tenant_id="tenant-a")
 
         sql, params = mock_cur.execute.call_args[0]
-        assert "c.person_id = %s OR c.person_id IS NULL" not in sql
+        assert "c.person_id = %s OR (c.person_id IS NULL" not in sql
         assert params == (1, "tenant-a")
 
 

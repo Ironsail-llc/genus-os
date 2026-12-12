@@ -378,7 +378,13 @@ def test_verifiable_uncertainty_keeps_the_cross_request_tool_fence(effect_db):
 def test_readback_tools_are_the_registered_verifiers():
     from robothor.engine.runtime import effect_recovery
 
-    assert frozenset({"create_task", "create_note"}) == effects.READBACK_TOOLS
-    assert effect_recovery.has_verifier("create_task")
-    assert effect_recovery.has_verifier("create_note")
+    crm_refs = {
+        "create_message",
+        "create_conversation",
+        "resolve_person_by_identifier",
+        "resolve_company_by_identifier",
+    }
+    assert frozenset({"create_task", "create_note", *crm_refs}) == effects.READBACK_TOOLS
+    for tool in effects.READBACK_TOOLS:
+        assert effect_recovery.has_verifier(tool)
     assert not effect_recovery.has_verifier("exec")
