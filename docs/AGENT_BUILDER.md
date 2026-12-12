@@ -232,6 +232,11 @@ at most as many events as an event stream does (`EVENT_BUS_MAXLEN`, default
 10,000); past that, further events go to `<stream>:dlq`, with an error in the
 log.
 
+A trigger may add `match:`, payload fields the event must carry with those
+exact values (dotted paths allowed), to run the workflow for some events of
+the type only. A list field such as `tags` matches when it holds the value
+(`match: {tags: example-tag}`); see [Event Bus](event-bus.md#webhook-ingress).
+
 ```yaml
 id: order-events
 triggers:

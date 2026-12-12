@@ -51,7 +51,8 @@ class EffectScope(Protocol):
 # Tools whose uncertain effects a host-owned verifier can read back and settle
 # (task_recovery, note_recovery). Defined here, not in effect_recovery, because
 # begin() needs it and effect_recovery imports this module.
-READBACK_TOOLS: frozenset[str] = frozenset({"create_task", "create_note"})
+# escalate_case reads back by its case key (escalation_recovery).
+READBACK_TOOLS: frozenset[str] = frozenset({"create_task", "create_note", "escalate_case"})
 
 # Tools the agent drives directly and whose result it can usually check itself:
 # list the directory, read the file back, look at the page again. They are NOT
@@ -235,7 +236,7 @@ def begin(
     from robothor.engine.runtime import effect_tools
 
     digest = fingerprint(tool_name, arguments)
-    target = effect_tools.target_of(tool_name, arguments)
+    target = effect_tools.target_of(tool_name, arguments, agent_id=agent_id)
     key = effect_tools.target_key(tool_name, target)
     with (
         tenant_scope(context.tenant_id),

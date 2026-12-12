@@ -124,6 +124,9 @@ def spec(tool_name: str) -> EffectSpec | None:
 #: arguments; the arguments are kept as a digest only (they may name anyone).
 _CORE_TARGET_KEYS: dict[str, tuple[str, ...]] = {
     "org_tool_write": ("tenant", "tool", "args_digest"),
+    # One case of one agent (escalation_recovery): an uncertain escalation
+    # fences that case only, and is read back by its case key.
+    "escalate_case": ("caseKey", "agent"),
 }
 
 #: The part of a core target the fence compares. For ``org_tool_write`` that
@@ -156,7 +159,7 @@ def declared_target(tool_name: str) -> tuple[str, ...] | None:
     return declared.target if declared is not None and declared.target else None
 
 
-def target_of(tool_name: str, arguments: Any) -> dict[str, Any]:
+def target_of(tool_name: str, arguments: Any, agent_id: str = "") -> dict[str, Any]:
     """What this write acts on: its declared target arguments, exactly as sent.
 
     A tool with no declared target is described (for an operator and a
@@ -165,6 +168,10 @@ def target_of(tool_name: str, arguments: Any) -> dict[str, Any]:
     """
     if not isinstance(arguments, dict):
         return {}
+    if tool_name == "escalate_case":
+        from robothor.engine.runtime import escalation_recovery
+
+        return escalation_recovery.target(arguments, agent_id)
     if tool_name in _CORE_TARGET_KEYS:
         return _core_target(tool_name, arguments)
     keys = declared_target(tool_name)
@@ -219,6 +226,10 @@ def fences_whole_tool(tool_name: str) -> bool:
 
 
 def verifier(tool_name: str) -> Callable[[dict[str, Any]], effects.Verification] | None:
+    from robothor.engine.runtime import escalation_recovery
+
+    if tool_name == escalation_recovery.TOOL:
+        return escalation_recovery.verify
     declared = spec(tool_name)
     return declared.verify if declared is not None else None
 
@@ -239,7 +250,7 @@ def recover(scope: effects.EffectScope, effect_id: Any) -> dict[str, Any] | None
         if not record:
             return None
         tool_name = record["tool_name"]
-        if tool_name in effects.READBACK_TOOLS:
+        if tool_name in ("create_task", "create_note"):
             from robothor.engine.runtime import note_recovery, task_recovery
 
             core = {"create_task": task_recovery.recover, "create_note": note_recovery.recover}
@@ -262,8 +273,13 @@ def recover(scope: effects.EffectScope, effect_id: Any) -> dict[str, Any] | None
 
 
 def sweep(tenant_id: str) -> int:
-    """Run every plugin verifier over its tool's uncertain effects. Bounded; never raises."""
-    tools = sorted(name for name, declared in plugin_specs().items() if declared.verify)
+    """Run every plugin verifier, and the escalation read-back, over uncertain effects.
+
+    Bounded; never raises."""
+    from robothor.engine.runtime import escalation_recovery
+
+    plugin = {name for name, declared in plugin_specs().items() if declared.verify}
+    tools = sorted(plugin | {escalation_recovery.TOOL})
     if not tools:
         return 0
     settled = 0

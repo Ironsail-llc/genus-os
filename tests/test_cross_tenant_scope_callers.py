@@ -90,6 +90,9 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     # agent runs' engine-internal calls.
     "robothor/engine/runtime/effects.py::settle_engine_internal": 1,
     "robothor/engine/runtime/effects.py::unresolved": 1,
+    # Reads back an uncertain escalate_case: the escalation task in the
+    # effect's own tenant (record["tenant_id"]), never another's.
+    "robothor/engine/runtime/escalation_recovery.py::verify": 1,
     "robothor/engine/runtime/note_recovery.py::sweep": 2,
     "robothor/engine/runtime/note_recovery.py::verify": 1,
     "robothor/engine/runtime/task_receipts.py::remember_existing": 1,
