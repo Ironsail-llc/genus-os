@@ -207,6 +207,16 @@ recommended:
       `tools_allowed`. An agent with an explicit `tools_allowed` names opt-in
       tools there instead. `tools_denied` still wins.
     example: ["claude_code_start", "claude_code_wait"]
+  skills:
+    type: list[string]
+    description: >
+      The skills this agent gets, by name. Absent: every skill on the instance,
+      as before. A list: the skill catalogue in the system prompt, and what
+      list_skills, skill_view and invoke_skill answer for this agent, are only
+      these (still filtered by the skill tools the agent holds and by each
+      skill's tools_required). An empty list: no skills. A name no skill on
+      the instance answers to fails the manifest checks, like an unknown tool.
+    example: ["intake-triage", "refund-policy"]
   tools_eager:
     type: list[string]
     default: []
