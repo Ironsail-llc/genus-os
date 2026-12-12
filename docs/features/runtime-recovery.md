@@ -65,3 +65,28 @@ any spawn that run left open is recorded as not applied. A real outward write th
 with an unknown outcome stays unknown. If its tool declares a target, it blocks a repeat of
 that tool on that target only; without a declared target it blocks every later call of that
 tool by the same identity, and every run of one workflow acts as the same identity.
+
+## The task a run was started for
+
+When a run started for a CRM task completes, the engine closes the task
+(`Run completed: …`) unless the agent left it open or closed it itself. The task
+stays as the agent left it when:
+
+- the agent's checklist (`todo_write`) still has pending items; the next one
+  becomes the task's next action;
+- the task has a follow-up time (`follow_up_at`) still in the future when the
+  run ends, however it was set: the agent is waiting, and the task comes back
+  when the time passes;
+- the task is already `DONE` or `CANCELLED`: the agent's own resolution stands.
+
+Nothing else holds it. A status the agent set (`TODO`, `REVIEW`,
+`IN_PROGRESS`) does not: an agent that is waiting sets a follow-up time, and a
+follow-up cleared or passed by the end of the run does not count. A task still
+in `TODO` (assigned, or re-opened by a failed run, and never touched) is moved
+to `IN_PROGRESS` and then closed, since only an `IN_PROGRESS` or `REVIEW` task
+can be resolved. If the task cannot be read, it is closed as before. A failed or timed-out run
+re-opens the task to `TODO` and replaces its tags with the agent id, `failed`
+and the run's status (so a `case:` key it carried is lost today). The next run on that task that completes removes those failure
+tags together (`failed`, `timeout`, `agent-failed`, and the completing agent's
+id), whatever started it; every other tag stays. A task with no failure tag is
+not rewritten.
