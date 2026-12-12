@@ -296,7 +296,7 @@ that could repeat it, **before anything is sent**:
 | The later write | Refused while the earlier one is uncertain? |
 |---|---|
 | The identical call (same tool, same arguments), in any request | Yes, until it is settled |
-| Any write in the same request, goal or goal family | Yes: the agent must not route around an action it just lost track of, and a goal's family is reconciled by the goal |
+| Any write in the same request, goal or goal family | Yes: the agent must not route around an action it just lost track of, and a goal's family is reconciled by the goal. A **reporting** tool is not held by this row (below) |
 | The same tool on the **same target** in a later request, however it is worded | Yes, for 24 hours for a tool nothing can read back; until settled for one that can |
 | The same tool on a **different** target, or any other tool, in a later request | No, when the tool declares its target; a tool that declares none waits on any later call of it, as every tool did before |
 
@@ -312,6 +312,19 @@ whose target the engine declares itself: `create_message` (`conversationId`,
 `identifier`). An uncertain message in one conversation does not hold a message
 in another. A refusal says so plainly: the write was **not sent**, which earlier
 action it waits on (tool, target and time), and how that action is cleared.
+
+**What the agent can still do.** After an unknown outcome the agent can still
+report it. The reporting tools are `escalate_case` (hand the case to the
+manifest's `escalates_to` agent) and `send_notification` (tell an agent or a
+person). Telling someone about another tool's write is not that write, so in
+the "same request, goal or goal family" row another tool's unknown write does
+not hold them back. Their own unknown calls still do, in every scope (request,
+goal and goal family). A repeat of the same report (the same case key for
+`escalate_case`; any `send_notification`, which names no target), however it is
+reworded, waits like any other write, as does the identical call. Reads are never fenced. Only core tools are reporting
+tools (`EffectSpec.reporting` in `robothor/engine/runtime/effect_tools.py`). A
+plugin cannot declare one of its own tools reporting, because calling its own
+write a report would let it slip past the fence.
 
 An uncertain write is settled by:
 
