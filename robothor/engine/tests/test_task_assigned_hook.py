@@ -750,3 +750,48 @@ class TestTheExhaustedAlertReachesTheOperator:
         assert level == "critical"
         assert "main" in title and TASK_ID in body and "3" in body
         notify.assert_not_called()
+
+
+class TestACompletedRunClearsTheFailureTags:
+    T0 = 1_800_000_000.0
+
+    @pytest.mark.asyncio
+    async def test_completed_after_a_failure_removes_only_the_failure_tags(self, engine_config):
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        runs = iter(["failed", "completed"])
+        hooks.runner.execute = AsyncMock(side_effect=lambda **_kw: _make_run(next(runs)))
+        redis = FakeRedis()
+        task = _task(tags=["escalation", "care", "failed", "timeout"])
+        with patch("robothor.engine.hooks._now", return_value=self.T0):
+            await _fire(hooks, _event("example-agent"), redis, b"1-0")
+        with (
+            patch("robothor.engine.hooks._now", return_value=self.T0 + 301),
+            patch("robothor.crm.dal.update_task", return_value=True) as update,
+        ):
+            await _sweep(hooks, redis, task=task)
+        assert len(_started(hooks)) == 2
+        assert update.call_args.kwargs["tags"] == ["escalation", "care", "timeout"]
+
+    @pytest.mark.asyncio
+    async def test_completed_after_exhaustion_and_reassignment_removes_agent_failed(
+        self, engine_config
+    ):
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        task = _task(tags=["escalation", "agent-failed", "failed"])
+        with (
+            patch("robothor.crm.dal.get_task", return_value=task),
+            patch("robothor.crm.dal.update_task", return_value=True) as update,
+        ):
+            await _fire(hooks, _event("example-agent"), FakeRedis(), b"1-0")
+        assert update.call_args.kwargs["tags"] == ["escalation"]
+
+    @pytest.mark.asyncio
+    async def test_a_first_run_that_completes_leaves_the_tags_alone(self, engine_config):
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        task = _task(tags=["escalation", "failed"])
+        with (
+            patch("robothor.crm.dal.get_task", return_value=task),
+            patch("robothor.crm.dal.update_task", return_value=True) as update,
+        ):
+            await _fire(hooks, _event("example-agent"), FakeRedis(), b"1-0")
+        update.assert_not_called()
