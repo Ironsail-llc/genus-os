@@ -13,6 +13,7 @@ Usage:
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 # ─── Blocklists ──────────────────────────────────────────────────────────────
@@ -225,3 +226,33 @@ def validate_budget(budget: Any) -> tuple[bool, str]:
                 return False, f"hard_floor entries must be strings (got {type(entry).__name__})"
 
     return True, ""
+
+
+# ─── Follow-up time ──────────────────────────────────────────────────────────
+
+
+def parse_follow_up_at(value: Any) -> tuple[datetime | None, str | None]:
+    """Parse a task tool's ``followUpAt``: ISO 8601 with a timezone.
+
+    Returns ``(when, None)``, or ``(None, error)`` naming the argument and the
+    expected shape. ``None`` and ``""`` parse to ``(None, None)``: no time,
+    which on update clears it.
+    """
+    if value is None or value == "":
+        return None, None
+    error = (
+        f"followUpAt must be an ISO 8601 date-time with a timezone, "
+        f"e.g. 2026-01-05T09:00:00Z; got {str(value)[:40]!r}"
+    )
+    if not isinstance(value, str) or "T" not in value.upper():
+        return None, error
+    text = value.strip()
+    if text[-1:] in ("z", "Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        return None, error
+    if when.tzinfo is None or when.utcoffset() is None:
+        return None, error
+    return when, None
