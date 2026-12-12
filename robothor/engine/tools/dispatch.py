@@ -622,6 +622,42 @@ def _audit_tool_call(
         pass
 
 
+#: Calls whose arguments are a whole program: their row carries the digest only.
+_DIGEST_ONLY_TOOLS = frozenset({"exec", "execute_code"})
+
+
+def _audit_outward_held(name: str, args: dict[str, Any], ctx: ToolContext) -> None:
+    """Record an outward call held in shadow as one ``agent.outward_held`` row.
+
+    The row names the run, the mode, the tool's declared effect target (only
+    when the tool declares one, and only those arguments) and a sha256 of the
+    arguments -- never the arguments themselves; they are on the run step.
+    Never raises: a failed write is logged and the hold stands as it is.
+    """
+    try:
+        from robothor.audit.logger import log_event
+        from robothor.engine.agent_mode import current_mode
+        from robothor.engine.event_writer import get_event_writer
+        from robothor.engine.runtime.effect_tools import declared_target, target_of
+        from robothor.tenancy.remote_contract import args_digest
+
+        details: dict[str, Any] = {"run_id": ctx.run_id, "mode": current_mode()}
+        if name not in _DIGEST_ONLY_TOOLS and declared_target(name):
+            details["target"] = target_of(name, args)
+        details["args_digest"] = args_digest(args)
+        get_event_writer().submit(
+            log_event,
+            event_type="agent.outward_held",
+            action=name,
+            category="agent",
+            actor=ctx.agent_id or "unknown",
+            user_id=ctx.user_id,
+            details=details,
+        )
+    except Exception as exc:  # noqa: BLE001 - audit must never change the hold
+        logger.warning("Shadow hold of %s not audited: %s", name, type(exc).__name__)
+
+
 def _audit_own_dry_run(
     name: str, crossing: Any, ctx: ToolContext, result: dict[str, Any]
 ) -> dict[str, Any]:
@@ -878,6 +914,7 @@ async def _execute_tool(
     from robothor.engine.agent_mode import shadowed
 
     if (held := shadowed(name, args, agent_id=agent_id)) is not None:
+        _audit_outward_held(name, args, ctx)
         return held
 
     from robothor.engine.runtime.effect_dispatch import invoke
