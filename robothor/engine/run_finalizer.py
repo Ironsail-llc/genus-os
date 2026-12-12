@@ -86,35 +86,6 @@ logger = logging.getLogger(__name__)
 _ERROR_STATUSES = frozenset({RunStatus.FAILED, RunStatus.TIMEOUT, RunStatus.CANCELLED})
 _REASON_MAX = 500
 
-
-def _run_outcome_tags(run: AgentRun) -> list[str]:
-    """The tags an unsuccessful run adds to its task: who ran it and how it ended."""
-    if run.status == RunStatus.CANCELLED:
-        return [run.agent_id, "cancelled"]
-    return [run.agent_id, "failed", run.status.value]
-
-
-def _reopen_task_after_unsuccessful_run(run: AgentRun, update_task: Any) -> None:
-    """Re-open the run's task and merge the outcome tags into the tags it has.
-
-    The task's existing tags belong to whoever created or triaged it, so they
-    are kept in order; each outcome tag is appended once. When the current
-    tags cannot be read the task is still re-opened, with its tags untouched.
-    """
-    from robothor.crm.dal import get_task
-
-    try:
-        task = get_task(run.task_id, tenant_id=run.tenant_id) if run.task_id else None
-    except Exception as e:  # noqa: BLE001 - re-opening matters more than tagging
-        logger.warning("Could not read task tags before re-opening: %s", _sanitize(e))
-        task = None
-    if task is None:
-        update_task(run.task_id, status="TODO", tenant_id=run.tenant_id)
-        return
-    merged = list(dict.fromkeys([*(task.get("tags") or []), *_run_outcome_tags(run)]))
-    update_task(run.task_id, status="TODO", tags=merged, tenant_id=run.tenant_id)
-
-
 # Run ids whose telemetry has been published: one publish per run, whichever
 # call site gets there first. Bounded; oldest ids are forgotten first.
 _PUBLISHED_RUN_IDS: OrderedDict[str, None] = OrderedDict()
@@ -888,7 +859,9 @@ class RunFinalizationMixin:
             from robothor.engine.models import RunStatus
 
             if run.status in _ERROR_STATUSES:
-                _reopen_task_after_unsuccessful_run(run, dal_update_task)
+                from robothor.engine.run_task_outcome import record_unsuccessful_run
+
+                record_unsuccessful_run(run, dal_update_task)
                 return
             if run.status != RunStatus.COMPLETED:
                 return

@@ -121,9 +121,7 @@ def test_unreadable_task_is_still_reopened_without_touching_tags(task_store, mon
 
 
 @pytest.mark.parametrize("current_status", ["IN_PROGRESS", "REVIEW", "DONE"])
-def test_cancelled_run_merges_its_tag_but_leaves_the_task_status_alone(
-    task_store, current_status
-):
+def test_cancelled_run_merges_its_tag_but_leaves_the_task_status_alone(task_store, current_status):
     """A cancel is a restart, an operator stop or a budget kill: not a re-open."""
     task_store["status"] = current_status
     _finalise(RunStatus.CANCELLED)
