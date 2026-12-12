@@ -121,6 +121,7 @@ def task_to_dict(row: dict[str, Any]) -> dict[str, Any]:
         "body": row.get("body") or "",
         "status": row.get("status") or "TODO",
         "dueAt": row["due_at"].isoformat() if row.get("due_at") else None,
+        "followUpAt": row["follow_up_at"].isoformat() if row.get("follow_up_at") else None,
         "personId": str(row["person_id"]) if row.get("person_id") else None,
         "companyId": str(row["company_id"]) if row.get("company_id") else None,
         "createdByAgent": row.get("created_by_agent") or "",
