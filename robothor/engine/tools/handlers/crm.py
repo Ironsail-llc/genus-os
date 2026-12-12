@@ -58,6 +58,7 @@ _CRM_MUTATING_TOOLS: frozenset[str] = frozenset(
         "delete_task",
         "approve_task",
         "reject_task",
+        "escalate_case",
         # Operator-facing / conversational.
         "send_notification",
         "ack_notification",
@@ -579,6 +580,91 @@ async def _create_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         if task_id
         else {"error": "Failed to create task", "outcome_unknown": True, "retryable": False}
     )
+
+
+# ── Escalation (the manifest's escalates_to, at runtime) ──
+
+
+def escalation_target(agent_id: str) -> str:
+    """The agent's ``escalates_to``, or ``""`` when its manifest names none.
+
+    A seam, like ``requires_human_tags``: read from the merged manifest (fleet
+    ``_defaults.yaml`` included), so the suite can replace it.
+    """
+    if not agent_id:
+        return ""
+    from robothor.engine.config import EngineConfig, load_agent_config
+
+    cfg = load_agent_config(agent_id, EngineConfig.from_env().manifest_dir)
+    return (cfg.escalates_to or "") if cfg is not None else ""
+
+
+def _escalation_body(summary: str, case: dict[str, Any], agent_id: str) -> str:
+    import json as _json
+
+    case_json = _json.dumps(case, indent=2, ensure_ascii=False, default=str)
+    return f"Escalated by {agent_id}.\n\n{summary}\n\nCase:\n```json\n{case_json}\n```"
+
+
+@_handler("escalate_case")
+async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Hand a case to this agent's ``escalates_to`` agent as a task assigned to it.
+
+    The task carries the case in its body and the tags ``escalation`` and
+    ``case:<key>``; its ``task.assigned`` event starts the target through its
+    hook. With a ``caseKey``, while this agent has an open escalation for that
+    case a repeat returns it (``created: false``) instead of a second task;
+    without one every call is a new case.
+    """
+    from robothor.crm.dal import create_task
+    from robothor.engine.runtime import escalation_recovery
+
+    summary = str(args.get("summary") or "").strip()
+    case = args.get("case")
+    if not summary:
+        return {"error": "escalate_case needs a summary", "retryable": False}
+    if not isinstance(case, dict):
+        return {"error": "escalate_case needs case as an object", "retryable": False}
+    target = await asyncio.to_thread(escalation_target, ctx.agent_id)
+    if not target:
+        return {
+            "error": (
+                f"Agent {ctx.agent_id or '(none)'} has no escalates_to in its manifest, "
+                "so there is no one to escalate to. Nothing was created."
+            ),
+            "retryable": False,
+        }
+    key = escalation_recovery.case_key(args)
+    if key:
+        existing = await asyncio.to_thread(
+            escalation_recovery.find, ctx.tenant_id, ctx.agent_id, key, open_only=True
+        )
+        if existing:
+            return {
+                "id": existing["id"],
+                "assigned_to_agent": existing.get("assignedToAgent"),
+                "created": False,
+            }
+    tags = ["escalation"] + [str(t) for t in (args.get("tags") or []) if str(t) != "escalation"]
+    if key:
+        tags.append(escalation_recovery.case_tag(key))
+    task_id = await asyncio.to_thread(
+        create_task,
+        title=f"Escalation: {summary[:120]}",
+        body=_escalation_body(summary, case, ctx.agent_id),
+        person_id=args.get("personId"),
+        company_id=args.get("companyId"),
+        # The calling agent, as the read-back and the repeat check look it up.
+        created_by_agent=ctx.agent_id,
+        assigned_to_agent=target,
+        tags=tags,
+        tenant_id=ctx.tenant_id,
+    )
+    if isinstance(task_id, dict):
+        return task_id
+    if not task_id:
+        return {"error": "Failed to create the escalation task", "retryable": False}
+    return {"id": task_id, "assigned_to_agent": target, "created": True}
 
 
 @_handler("get_task")

@@ -582,19 +582,30 @@ def _eager_tool_compression(v2: dict[str, Any]) -> Any:
     )
 
 
-def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
-    """Convert a YAML manifest dict to an AgentConfig."""
-    model = manifest.get("model", {})
-    schedule = manifest.get("schedule", {})
-    delivery = manifest.get("delivery", {})
-    streams = manifest.get("streams", {})
-    warmup = manifest.get("warmup", {})
+def _hook_match(hook: dict[str, Any]) -> dict[str, Any] | None:
+    """A hook's ``match`` mapping, ``{}`` when absent, None when it is not a mapping."""
+    raw = hook.get("match")
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return {str(k): v for k, v in raw.items()}
+    return None
 
-    # Parse hooks
+
+def _parse_hooks(manifest: dict[str, Any]) -> list[AgentHook]:
+    """The manifest's ``hooks``; malformed entries are logged and skipped."""
     raw_hooks = manifest.get("hooks", [])
     parsed_hooks: list[AgentHook] = []
     for h in raw_hooks:
-        if isinstance(h, dict) and h.get("stream") and h.get("event_type"):
+        if isinstance(h, dict) and _hook_match(h) is None:
+            # A hook that cannot be narrowed as written is dropped, not widened
+            # to every event of its type.
+            logger.warning(
+                "Hook in %s skipped: match must be a mapping of payload field to value: %s",
+                _sanitize(manifest.get("id", "?")),
+                _sanitize(h),
+            )
+        elif isinstance(h, dict) and h.get("stream") and h.get("event_type"):
             parsed_hooks.append(
                 AgentHook(
                     stream=h["stream"],
@@ -602,6 +613,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
                     message=h.get("message", ""),
                     include_payload=bool(h.get("include_payload", False)),
                     requeue_if_busy=bool(h.get("requeue_if_busy", False)),
+                    match=_hook_match(h) or {},
                 )
             )
         else:
@@ -614,6 +626,18 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
                 _sanitize(manifest.get("id", "?")),
                 _sanitize(h),
             )
+    return parsed_hooks
+
+
+def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
+    """Convert a YAML manifest dict to an AgentConfig."""
+    model = manifest.get("model", {})
+    schedule = manifest.get("schedule", {})
+    delivery = manifest.get("delivery", {})
+    streams = manifest.get("streams", {})
+    warmup = manifest.get("warmup", {})
+
+    parsed_hooks = _parse_hooks(manifest)
 
     # Parse heartbeat config
     raw_heartbeat = manifest.get("heartbeat", {})
@@ -744,6 +768,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         instruction_file=manifest.get("instruction_file", ""),
         bootstrap_files=manifest.get("bootstrap_files", []),
         reports_to=manifest.get("reports_to", ""),
+        escalates_to=manifest.get("escalates_to") or "",
         department=manifest.get("department", ""),
         task_protocol=manifest.get("task_protocol", False),
         auto_task=manifest.get("auto_task", False),

@@ -376,6 +376,26 @@ not the total. Neither counts a task snoozed until a future follow-up. Use
 `list_my_tasks` for an agent's own inbox. The convention (field mapping, hand-offs) is the "Cases" section of
 `docs/CRM_DATA_FABRIC.md`.
 
+### Escalation: `escalate_case`
+
+`escalate_case` hands a case to the agent the caller's manifest names in
+`escalates_to`. It creates a CRM task assigned to that agent, tagged
+`escalation` (plus any `tags` given), with `summary` and the `case` object (as
+JSON) in its body, linked to `personId` and `companyId` when given, and returns
+`{id, assigned_to_agent, created}`. Pass `caseKey`, your key for the case (a
+ticket or record key). The task is then tagged `case:<key>`. While this agent
+has an open escalation for that key, a repeat returns it with `created: false`
+instead of a second task. An escalation whose outcome is unknown (a restart
+mid-call) holds back later escalations of that case only, and is read back by
+its key. Without `caseKey` every call creates a new task, since tags are
+categories, not cases. An unknown outcome then holds back this agent's keyless
+escalations until it expires, after a day. That agent starts when its manifest hooks
+`crm` / `task.assigned` for itself ([Event Bus](event-bus.md#a-task-assigned-to-an-agent-starts-it)).
+With no `escalates_to` it returns an error and creates nothing. An agent with
+no `tools_allowed` list gets it only when its manifest has `escalates_to`. Use it
+rather than `create_task` when the case belongs to whoever this agent escalates
+to: the manifest, not the model, names the target.
+
 ### Sales intelligence (`sales_*`)
 
 | Tool | Purpose |

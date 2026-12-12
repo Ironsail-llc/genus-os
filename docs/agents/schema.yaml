@@ -266,6 +266,10 @@ optional:
     type: list[string]
   escalates_to:
     type: string
+    description: >-
+      Agent ID the escalate_case tool hands a case to: it creates a task
+      assigned to that agent, tagged escalation, with the case in its body.
+      Without it escalate_case returns an error.
   downstream_agents:
     type: list[string]
   teams:
@@ -315,7 +319,21 @@ optional:
           seconds and doubles every 10 tries up to a minute; up to 80 tries,
           about 50 minutes, on a budget separate from failed-run retries,
           then parked in the stream's dead-letter queue, which nothing drains
-          automatically. Default drops the event.
+          automatically. Default drops the event. A crm task.assigned hook
+          always waits like this: an assignment is never dropped.
+      match:
+        type: object
+        description: >-
+          Payload fields the event must carry, each with exactly this value;
+          every entry must match. A key may be a dotted path into nested
+          objects (order.site.region). A list field (tags) matches when it
+          holds the value, or every value of a list: match {tags: example-tag}.
+          Without it the hook fires on stream and
+          event type alone. A hook whose match is not a mapping is skipped.
+          The usual one: stream crm, event_type task.assigned, match
+          {assigned_to_agent: <this agent's id>} starts the agent once per
+          task assigned to it (never for a task it assigned to itself), with
+          the task id in its message and the event wrapped as untrusted data.
   streams:
     read:
       type: list[string]

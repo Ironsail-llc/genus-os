@@ -44,7 +44,9 @@ def reconcile_unverifiable(tenant_id: str) -> int:
         cur.execute(
             """SELECT id,principal_id,tool_name FROM agent_runtime_effects
                WHERE tenant_id=%s AND state='uncertain' AND goal_id IS NULL
-                 AND NOT (tool_name = ANY(%s))
+                 AND (NOT (tool_name = ANY(%s))
+                      -- an escalation with no case key has nothing to read back by
+                      OR tool_name = 'escalate_case' AND coalesce(target->>'caseKey', '') = '')
                  AND updated_at < now() - %s::interval
                ORDER BY updated_at,id LIMIT 100""",
             (tenant_id, _verified_tools(), UNVERIFIABLE_GRACE),

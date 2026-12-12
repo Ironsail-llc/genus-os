@@ -569,6 +569,7 @@ class AgentRunner(
         on_complete: Callable[[AgentRun], Awaitable[None]] | None = None,
         typed_message: str | None = None,
         system_prompt_override: str | None = None,
+        run_task_id: str | None = None,
     ) -> AgentRun:
         """Execute an agent with the given message.
 
@@ -996,6 +997,9 @@ class AgentRunner(
         # leaving all sub-agent runs with NULL task_id — 0 of 44,611 rows.
         if spawn_context and spawn_context.parent_task_id:
             session.run.task_id = spawn_context.parent_task_id
+        elif run_task_id:
+            # The task a hook started this run for (crm task.assigned).
+            session.run.task_id = run_task_id
 
         # Watchdog was created and started before setup phase (see above).
         # Stall timeout is the primary protection — kills on inactivity, not

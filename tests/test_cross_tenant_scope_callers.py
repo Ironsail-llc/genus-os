@@ -87,6 +87,9 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     "robothor/engine/runtime/effects.py::read": 1,
     "robothor/engine/runtime/effects.py::resolve": 1,
     "robothor/engine/runtime/effects.py::unresolved": 1,
+    # Reads back an uncertain escalate_case: the escalation task in the
+    # effect's own tenant (record["tenant_id"]), never another's.
+    "robothor/engine/runtime/escalation_recovery.py::verify": 1,
     "robothor/engine/runtime/note_recovery.py::sweep": 2,
     "robothor/engine/runtime/note_recovery.py::verify": 1,
     "robothor/engine/runtime/task_receipts.py::remember_existing": 1,

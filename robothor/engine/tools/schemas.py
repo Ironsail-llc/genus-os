@@ -2849,13 +2849,58 @@ def _affiliation_schemas() -> dict[str, dict[str, Any]]:
     return out
 
 
+_ESCALATION_SCHEMAS: dict[str, dict[str, Any]] = {
+    "escalate_case": {
+        "type": "function",
+        "function": {
+            "name": "escalate_case",
+            "description": (
+                "Hand a case to the agent your manifest names in escalates_to: creates a "
+                "task assigned to that agent, tagged escalation, with the case in its body, "
+                "which starts that agent. Returns the task id; while one is open for the "
+                "same caseKey, returns it (created: false). Errors when your manifest "
+                "has no escalates_to."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "One line: what the other agent must decide or do",
+                    },
+                    "caseKey": {
+                        "type": "string",
+                        "description": "Your key for the case (ticket or record key)",
+                    },
+                    "case": {
+                        "type": "object",
+                        "description": "The case: what was asked, the facts used, what was done",
+                    },
+                    "personId": {"type": "string", "description": "CRM person the case is about"},
+                    "companyId": {
+                        "type": "string",
+                        "description": "CRM company the case is about",
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Extra task tags (escalation is always added)",
+                    },
+                },
+                "required": ["summary", "case"],
+            },
+        },
+    },
+}
+
+
 def get_engine_schemas() -> dict[str, dict[str, Any]]:
     """Return all engine-specific tool schemas keyed by tool name."""
     schemas: dict[str, dict[str, Any]] = {}
 
     schemas.update(_CODE_SCHEMAS)
     schemas.update(_CLAUDE_CODE_SCHEMAS)
-    schemas.update(_ATTACHMENT_SCHEMAS)
+    schemas.update(_ATTACHMENT_SCHEMAS | _ESCALATION_SCHEMAS)
 
     schemas["read_file"] = {
         "type": "function",

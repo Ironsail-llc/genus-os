@@ -268,6 +268,94 @@ consumer name, so nothing is replayed at start, and a crashed replica's
 entries stay pending. `include_payload` and `requeue_if_busy` are documented
 with the other hook fields in `docs/agents/schema.yaml`.
 
+A hook (an agent's, or a workflow's `hook` trigger) can be narrowed to some
+events of its type with `match:`, a mapping of payload field to value. Every
+entry must equal the event's payload field exactly; a key may be a dotted path
+into nested objects (`order.site.region`). A list field such as `tags` matches
+when it holds the value, or every value of a list given as the value:
+`match: {tags: example-tag}`. A missing field, or a payload that is not JSON,
+does not match. Without `match` the hook fires on stream and event
+type alone.
+
+```yaml
+hooks:
+  - stream: platform
+    event_type: platform.order.created
+    match: {kind: refill, order.site.region: north}
+```
+
+#### A task assigned to an agent starts it
+
+The CRM publishes `task.assigned` on the `crm` stream when a task is created
+with an agent, or its agent is set or changed later (not when another field
+changes). Its payload is `task_id`, `assigned_to_agent`, `tags`, `person_id`,
+`company_id` and `created_by_agent`; the envelope's `actor` is who assigned it.
+An agent that hooks it for itself is started with the task id in its message,
+followed by the event inside an `<untrusted_content>` boundary (as with
+`include_payload`):
+
+```yaml
+hooks:
+  - stream: crm
+    event_type: task.assigned
+    match: {assigned_to_agent: example-agent}
+    message: Work the task assigned to you.
+```
+
+It is started exactly once per assignment. Duplicate events, a restart replay,
+a requeued copy and the sweep below all take the same run key in Redis just
+before the run, and only one gets it. Identical hooks declared twice on one
+agent load as one hook. A run that does not complete is not retried at once.
+That includes one that failed, timed out or was cancelled, one reaped after an
+engine restart, and one left running with no live engine under it.
+
+Who owns a running assignment decides whether it is still alive. Each engine
+has a boot id that is new at every start. While it runs, it keeps the Redis key
+`robothor:hooks:engine-alive:<boot id>` (90 s, refreshed every 30 s), and it
+deletes the key the moment it is told to stop, before it drains its runs; a run still finishing
+then cannot set the key again. Every claim records its owner's boot id.
+
+- **Owned by this engine:** the run's own row decides.
+- **Owned by another engine whose key exists (a live replica):** left alone, never taken over.
+- **Owned by an engine with no key:** dead now. Its run row is marked `cancelled` with a reason naming the
+  restart, and the attempt counts.
+
+So a restart is noticed at the sweep that runs at start. A crash, which leaves
+the key to lapse, is noticed at the sweep that follows 95 s later. If Redis
+cannot say whether an owner is alive, nothing is changed and the next sweep
+asks again. A claim still running after six hours is retried whatever its owner
+says. With `ROBOTHOR_RESUME_IN_FLIGHT` on, a run resumed after a restart is a
+new row continuing the old one. The assignment follows it: a resumed run that
+is still running belongs to the engine that resumed it, and is not retried. A
+resume that has been charged but not started yet is waited for.
+
+The sweep below tries it again after 5
+minutes, then after 15, so an assignment gets at most 3 runs. The attempt count
+is kept in Redis across restarts, and a completed run ends the cycle. After
+the third failure the task stays assigned, `agent-failed` is added to its tags
+(the others are kept), and one critical alert pages the operator, by the same
+route as a workflow that keeps failing.
+Reassigning the task starts a fresh cycle. A run that completes after earlier
+failed attempts removes `agent-failed` and `failed` from the task's tags,
+keeping the rest. A task reassigned
+away and back is a new assignment. An agent that assigns a task to itself is
+not started by it. When the agent is busy, or its circuit breaker is open, the
+event waits as with `requeue_if_busy`, whatever the hook says. An assignment the
+engine saw but has not run is never dropped. At start, and every five minutes,
+the engine starts each such assignment whose task is still open and still
+assigned to that agent, oldest first. This applies only to assignments a hook
+took when they were seen: an agent that gains the hook later is not started for
+older tasks. This covers a requeue lost on a restart
+and one whose requeue budget ran out. Assignments are remembered for seven
+days. Any other `crm` event whose payload names a `task_id` assigned to the hook's
+agent (such as `task.due`, with `match: {assigned_to_agent: <its id>}`) starts
+a run attached to that task. The run's message names the task id and says what
+the event means, and the event is wrapped as data. If the agent is busy, the run
+waits like an assignment. It does not take the assignment's one-run claim: the
+assignment has had its run, and this is new work on the same task. The
+`escalate_case` tool ([Tools](TOOLS.md#escalation-escalate_case))
+creates such a task for the manifest's `escalates_to` agent.
+
 A workflow with a `hook` trigger gets the event as its run's `event` context
 (`type`, `stream`, `delivery_id`, the parsed `payload`, and `id` for webhook
 events), so its steps
