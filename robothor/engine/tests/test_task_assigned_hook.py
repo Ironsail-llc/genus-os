@@ -463,3 +463,92 @@ class TestAPendingAssignmentSurvivesARestart:
         hooks = _hooks(engine_config, _trigger("example-agent"))
         await _sweep(hooks, FakeRedis(), task=_task())
         assert _started(hooks) == []
+
+
+class TestAFailedAssignmentRunIsRetriedBySweep:
+    """A run that does not complete is tried again later, at most three times in all."""
+
+    T0 = 1_800_000_000.0
+
+    @staticmethod
+    def _failing(hooks, statuses):
+        runs = iter(statuses)
+        hooks.runner.execute = AsyncMock(side_effect=lambda **_kw: _make_run(next(runs)))
+
+    async def _sweep_at(self, hooks, redis, at, task=None):
+        with patch("robothor.engine.hooks._now", return_value=at):
+            await _sweep(hooks, redis, task=task or _task())
+
+    async def _first(self, hooks, redis):
+        with patch("robothor.engine.hooks._now", return_value=self.T0):
+            await _fire(hooks, _event("example-agent"), redis, b"1-0")
+
+    @pytest.mark.asyncio
+    async def test_fail_once_then_succeed_on_the_sweep(self, engine_config):
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        self._failing(hooks, ["failed", "completed"])
+        redis = FakeRedis()
+        await self._first(hooks, redis)
+        await self._sweep_at(hooks, redis, self.T0 + 60)  # not yet: backoff
+        assert len(_started(hooks)) == 1
+        await self._sweep_at(hooks, redis, self.T0 + 301)
+        await self._sweep_at(hooks, redis, self.T0 + 5000)  # completed ends it
+        assert len(_started(hooks)) == 2
+
+    @pytest.mark.asyncio
+    async def test_three_failures_tag_the_task_alert_once_and_stop(self, engine_config):
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        self._failing(hooks, ["failed", "timeout", "cancelled", "completed"])
+        redis = FakeRedis()
+        task = {**_task(), "tags": ["escalation", "care"]}
+        with (
+            patch("robothor.crm.dal.update_task", return_value=True) as update,
+            patch("robothor.engine.alerts.alert", new_callable=AsyncMock) as alert,
+        ):
+            await self._first(hooks, redis)
+            await self._sweep_at(hooks, redis, self.T0 + 301, task)
+            await self._sweep_at(hooks, redis, self.T0 + 301 + 901, task)
+            await self._sweep_at(hooks, redis, self.T0 + 100_000, task)
+        assert len(_started(hooks)) == 3
+        tags = update.call_args.kwargs["tags"]
+        assert set(tags) == {"escalation", "care", "agent-failed"}
+        assert "assigned_to_agent" not in update.call_args.kwargs
+        assert alert.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_restart_between_attempts_keeps_the_count(self, engine_config):
+        redis = FakeRedis()
+        first = _hooks(engine_config, _trigger("example-agent"))
+        self._failing(first, ["failed"])
+        await self._first(first, redis)
+        second = _hooks(engine_config, _trigger("example-agent"))
+        self._failing(second, ["failed"])
+        await self._sweep_at(second, redis, self.T0 + 301)
+        third = _hooks(engine_config, _trigger("example-agent"))
+        self._failing(third, ["failed", "failed"])
+        with (
+            patch("robothor.crm.dal.update_task", return_value=True),
+            patch("robothor.engine.alerts.alert", new_callable=AsyncMock) as alert,
+        ):
+            await self._sweep_at(third, redis, self.T0 + 301 + 901)
+            await self._sweep_at(third, redis, self.T0 + 100_000)
+        assert len(_started(first)) + len(_started(second)) + len(_started(third)) == 3
+        assert alert.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_reassigned_after_exhaustion_runs_again(self, engine_config):
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        self._failing(hooks, ["failed", "failed", "failed", "completed"])
+        redis = FakeRedis()
+        with (
+            patch("robothor.crm.dal.update_task", return_value=True),
+            patch("robothor.engine.alerts.alert", new_callable=AsyncMock),
+        ):
+            await self._first(hooks, redis)
+            await self._sweep_at(hooks, redis, self.T0 + 301)
+            await self._sweep_at(hooks, redis, self.T0 + 301 + 901)
+        assert len(_started(hooks)) == 3
+        with patch("robothor.engine.hooks._now", return_value=self.T0 + 200_000):
+            await _fire(hooks, _event("main"), redis, b"5-0")
+            await _fire(hooks, _event("example-agent"), redis, b"6-0")
+        assert len(_started(hooks)) == 4
