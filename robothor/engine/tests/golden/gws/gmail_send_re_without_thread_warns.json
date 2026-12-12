@@ -90,6 +90,22 @@
         "gmail",
         "users",
         "messages",
+        "list",
+        "--params",
+        "{\"userId\": \"me\", \"q\": \"subject:\\\"Kickoff\\\" in:sent\", \"maxResults\": 8}"
+      ],
+      "params": {
+        "maxResults": 8,
+        "q": "subject:\"Kickoff\" in:sent",
+        "userId": "me"
+      },
+      "timeout": 30
+    },
+    {
+      "argv": [
+        "gmail",
+        "users",
+        "messages",
         "send",
         "--params",
         "{\"userId\":\"me\"}",
