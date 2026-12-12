@@ -114,3 +114,41 @@ def test_a_plugin_declaring_reporting_is_refused_at_load() -> None:
 
     refused = _effect_specs({"example_write": {"reporting": True}}, {"example_write"})
     assert isinstance(refused, str) and "refused" in refused
+
+
+def _goal(ctx: Any, request: str = "attempt-1") -> Any:
+    """A goal run: goal and budget ids set, as the goal controller sets them."""
+    return replace(
+        ctx, request_id=request, goal_id="goal-1", attempt_id=request, budget_id="goal-1"
+    )
+
+
+class TestInsideAGoalAReportingToolKeepsItsOwnFence:
+    """The exemption covers other tools' unknown writes only, in every scope."""
+
+    def test_a_reworded_escalation_of_the_same_case_is_refused(self, effect_db) -> None:
+        ctx = _goal(context())
+        _uncertain(ctx, "escalate_case", _escalation())
+        with pytest.raises(effects.EffectPendingError):
+            _begin(_goal(ctx, "attempt-2"), "escalate_case", _escalation(summary="reworded"))
+
+    def test_an_escalation_of_another_case_goes_through(self, effect_db) -> None:
+        ctx = _goal(context())
+        _uncertain(ctx, "escalate_case", _escalation())
+        later = _goal(ctx, "attempt-2")
+        assert _begin(later, "escalate_case", _escalation(caseKey="rec-2"))["state"] == "prepared"
+
+    def test_a_reworded_notification_is_refused(self, effect_db) -> None:
+        ctx = _goal(context())
+        _uncertain(ctx, "send_notification", _notification())
+        with pytest.raises(effects.EffectPendingError):
+            _begin(_goal(ctx, "attempt-2"), "send_notification", _notification(subject="again"))
+
+    def test_another_tools_unknown_write_does_not_hold_reporting(self, effect_db) -> None:
+        ctx = _goal(context())
+        _uncertain(ctx, WRITE, _write())
+        later = _goal(ctx, "attempt-2")
+        assert _begin(later, "escalate_case", _escalation())["state"] == "prepared"
+        assert _begin(later, "send_notification", _notification())["state"] == "prepared"
+        with pytest.raises(effects.EffectPendingError):
+            _begin(later, "create_task", {"title": "do it again"})
