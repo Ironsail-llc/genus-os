@@ -636,7 +636,8 @@ class TestAnInterruptedRunCountsAsAnAttempt:
         with patch("robothor.engine.hooks._now", return_value=self.T0):
             with contextlib.suppress(asyncio.CancelledError):
                 await _fire(old, _event("example-agent"), redis, b"1-0")
-        await old.forget_alive(redis)
+        old.attach_redis(redis)
+        await old.stop()
         return old
 
     async def _sweep_at(self, hooks, redis, at, run_row, ended=None):
@@ -924,3 +925,82 @@ class TestAResumedRunKeepsItsAssignment:
         await self._sweep_at(new, redis, self.T0 + 100, failed)
         await self._sweep_at(new, redis, self.T0 + 90 + 301, None)
         assert _started(new) == ["example-agent"]
+
+
+class TestACleanStopForgetsTheEngine:
+    """A clean stop deletes the liveness key, and nothing sets it again."""
+
+    @pytest.mark.asyncio
+    async def test_stop_deletes_the_key_and_later_refreshes_do_nothing(self, engine_config):
+        redis = FakeRedis()
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        hooks.attach_redis(redis)
+        await hooks._mark_alive(redis)
+        alive = f"robothor:hooks:engine-alive:{hooks.boot_id}"
+        assert alive in redis.kv
+        await hooks.stop()
+        assert alive not in redis.kv
+        await hooks._mark_alive(redis)  # a run still finishing during shutdown
+        assert alive not in redis.kv
+
+
+class TestATaskEventHandsTheRunItsTask:
+    """Any crm event naming a task assigned to the hook's agent attaches the run to it."""
+
+    @staticmethod
+    def _due(assignee="example-agent", **payload):
+        fields = {
+            "task_id": TASK_ID,
+            "assigned_to_agent": assignee,
+            "tags": ["escalation", "care"],
+            "person_id": None,
+            "company_id": None,
+            **payload,
+        }
+        data = {
+            "type": "task.due",
+            "actor": "system",
+            "tenant_id": "test-tenant",
+            "payload": json.dumps(fields),
+        }
+        return {k.encode(): str(v).encode() for k, v in data.items()}
+
+    @staticmethod
+    def _due_hooks(engine_config, **extra):
+        trigger = {
+            "event_type": "task.due",
+            "agent_id": "example-agent",
+            "message": "",
+            "match": {"assigned_to_agent": "example-agent"},
+            **extra,
+        }
+        return _hooks(engine_config, trigger)
+
+    @pytest.mark.asyncio
+    async def test_a_due_task_starts_a_run_attached_to_it(self, engine_config):
+        hooks = self._due_hooks(engine_config)
+        redis = FakeRedis()
+        await _fire(hooks, self._due(), redis)
+        kwargs = hooks.runner.execute.await_args.kwargs
+        assert kwargs["run_task_id"] == TASK_ID
+        assert f"Task id: {TASK_ID}" in kwargs["message"]
+        assert "follow-up" in kwargs["message"].lower()
+        assert '<untrusted_content source="hook:crm">' in kwargs["message"]
+        assert not [k for k in redis.kv if "task-assigned-run:" in k]  # no assignment claim
+
+    @pytest.mark.asyncio
+    async def test_a_task_of_another_agent_is_not_attached(self, engine_config):
+        trigger = {"event_type": "task.due", "agent_id": "example-agent", "message": "m"}
+        hooks = _hooks(engine_config, trigger)
+        await _fire(hooks, self._due(assignee="main"), FakeRedis())
+        kwargs = hooks.runner.execute.await_args.kwargs
+        assert "run_task_id" not in kwargs
+        assert kwargs["message"] == "m"
+
+    @pytest.mark.asyncio
+    async def test_a_busy_agent_gets_the_due_task_later(self, engine_config):
+        hooks = self._due_hooks(engine_config)
+        registry = MagicMock()
+        await _fire(hooks, self._due(), FakeRedis(), busy={"example-agent"}, registry=registry)
+        assert _started(hooks) == []
+        registry.spawn.assert_called_once()
