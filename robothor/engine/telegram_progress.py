@@ -211,6 +211,15 @@ async def deliver_reply(
     """
     if progress is not None:
         await progress.aclose()
+    from robothor.engine.agent_mode import reply_held
+
+    if reply_held(run):  # shadow: recorded on the run, sent to nobody
+        if progress is not None:
+            with contextlib.suppress(Exception):
+                await progress.bot.delete_message(
+                    chat_id=int(progress.chat_id), message_id=progress.message_id
+                )
+        return []
     if run.output_text:
         sent = await send(chat_id, run.output_text)
     elif run.error_message:

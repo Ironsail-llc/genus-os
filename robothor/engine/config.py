@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 #: stream offsets an existing instance holds live under it.
 ROOT_EVENT_GROUP = "engine"
 
+from robothor.engine.agent_mode import normalize_mode  # noqa: E402
 from robothor.engine.manifest_schema import ManifestSchemaError  # noqa: E402
 from robothor.engine.sanitize import sanitize_log as _sanitize  # noqa: E402
 from robothor.engine.service_roles import resolve_service_role  # noqa: E402
@@ -752,6 +753,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         id=manifest["id"],
         name=manifest.get("name", manifest["id"]),
         description=manifest.get("description", ""),
+        mode=normalize_mode(manifest.get("mode")),
         model_primary=model.get("primary", ""),
         model_fallbacks=_with_last_resort(model.get("primary", ""), model.get("fallbacks", [])),
         model_compaction=str(model.get("compaction") or ""),
@@ -1397,6 +1399,13 @@ def _merge_lifecycle_hooks(merged: dict[str, Any], defaults: dict[str, Any]) -> 
     v2["lifecycle_hooks"] = result
 
 
+def _without_mode(entry: Any) -> Any:
+    """A project-layer entry without its ``mode`` key (see ``_merged_manifest``)."""
+    if isinstance(entry, dict) and "mode" in entry:
+        return {k: v for k, v in entry.items() if k != "mode"}
+    return entry
+
+
 def _merged_manifest(
     manifest_data: dict[str, Any],
     *,
@@ -1417,8 +1426,10 @@ def _merged_manifest(
     if workspace:
         project = _load_project_config(workspace)
         if project:
-            project_all = project.get("_all", {})
-            project_agent = project.get(agent_id, {})
+            # Never `mode`: that file is read fresh for it on every run
+            # (agent_mode.py); a mode from this mtime-keyed cache can be stale.
+            project_all = _without_mode(project.get("_all", {}))
+            project_agent = _without_mode(project.get(agent_id, {}))
             if project_all:
                 merged = _deep_merge(merged, project_all)
             if project_agent:
@@ -1440,6 +1451,9 @@ def _merged_manifest(
 
     # Fleet-level lifecycle hooks (concatenate, not replace)
     _merge_lifecycle_hooks(merged, defaults or {})
+    # YAML reads a bare `mode: off` as false; it means "off" (agent_mode.py).
+    if merged.get("mode") is False:
+        merged["mode"] = "off"
     return merged
 
 

@@ -1780,6 +1780,7 @@ class WorkflowEngine:
 
             result.agent_run_id = agent_run.id
             result.output_text = agent_run.output_text
+            result.mode = getattr(agent_run, "agent_mode", "") or None
 
             if agent_run.status.value == "completed":
                 result.status = WorkflowStepStatus.COMPLETED
