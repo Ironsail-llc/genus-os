@@ -659,8 +659,11 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "New tags",
+                        "description": "Replaces all; prefer addTags/removeTags",
                     },
+                    "addTags": {"type": "array", "items": {"type": "string"}},
+                    "removeTags": {"type": "array", "items": {"type": "string"}},
+                    "allowDroppingEngineTags": {"type": "boolean"},
                     "resolution": {"type": "string", "description": "Resolution summary"},
                     "requiresHuman": {
                         "type": "boolean",
@@ -1483,15 +1486,23 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             "assignedToAgent": "assigned_to_agent",
             "priority": "priority",
             "tags": "tags",
+            "addTags": "add_tags",
+            "removeTags": "remove_tags",
+            "allowDroppingEngineTags": "allow_dropping_engine_tags",
             "resolution": "resolution",
             "requiresHuman": "requires_human",
         }
+        from robothor.crm.task_tags import task_tag_args_error, task_update_result
+
+        bad = task_tag_args_error(arguments)
+        if bad is not None:
+            return bad
         kwargs = {
             dal_key: arguments[arg_key]
             for arg_key, dal_key in field_map.items()
             if arg_key in arguments
         }
-        return {"success": update_task(tid, **kwargs), "id": tid}
+        return task_update_result(tid, update_task(tid, **kwargs))
 
     elif name == "delete_task":
         from robothor.crm.dal import delete_task

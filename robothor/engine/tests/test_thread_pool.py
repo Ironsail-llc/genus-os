@@ -165,6 +165,8 @@ class TestFormatThreadPool:
         assert "THREAD POOL" in out
         assert "(empty)" in out
         assert "promote it" in out
+        # Adding one tag, not rewriting the list: a full ``tags`` drops the rest.
+        assert "addTags" in out
 
     def test_single_thread_renders_one_line(self):
         t = _make_thread(id_="abcd1234-aaaa-bbbb-cafe-eeeeeeeeeeee", title="Hello")

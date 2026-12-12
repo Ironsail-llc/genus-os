@@ -145,6 +145,9 @@ class UpdateTaskRequest(BaseModel):
     assignedToAgent: str | None = None
     priority: str | None = None
     tags: list[str] | None = None
+    addTags: list[str] | None = None
+    removeTags: list[str] | None = None
+    allowDroppingEngineTags: bool | None = None
     parentTaskId: str | None = None
     resolution: str | None = None
     objective: str | None = None
