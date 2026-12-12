@@ -288,7 +288,7 @@ class TestEscalationStartsTheTarget:
         run.status = SimpleNamespace(value="completed")
         hooks.runner.execute = AsyncMock(return_value=run)
         redis = AsyncMock()
-        redis.set = AsyncMock(return_value=None)
+        redis.set = AsyncMock(return_value=True)
         with (
             patch("robothor.engine.hooks.try_acquire", return_value=True),
             patch("robothor.engine.hooks.release", new_callable=AsyncMock),

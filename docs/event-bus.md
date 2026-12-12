@@ -302,14 +302,19 @@ hooks:
     message: Work the task assigned to you.
 ```
 
-It is started once per assignment: a second event naming the same agent for
-the same task starts nothing (the latest assignment of each task is kept in
-Redis for seven days), while a task reassigned away and back is a new
-assignment. An agent that assigns a task to itself is not started by it. When
-the agent is busy the event waits as with `requeue_if_busy`, whatever the hook
-says: an assignment is never dropped. The `escalate_case` tool
-([Tools](TOOLS.md#escalation-escalate_case)) creates such a task for the
-manifest's `escalates_to` agent.
+It is started exactly once per assignment. Duplicate events, a restart replay,
+a requeued copy and the sweep below all take the same run key in Redis just
+before the run, and only one gets it. A failed run is not retried, and
+identical hooks declared twice on one agent load as one hook. A task reassigned
+away and back is a new assignment. An agent that assigns a task to itself is
+not started by it. When the agent is busy, or its circuit breaker is open, the
+event waits as with `requeue_if_busy`, whatever the hook says. An assignment the
+engine saw but has not run is never dropped. At start, and every five minutes,
+the engine starts each such assignment whose task is still open and still
+assigned to that agent, oldest first. This covers a requeue lost on a restart
+and one whose requeue budget ran out. Assignments are remembered for seven
+days. The `escalate_case` tool ([Tools](TOOLS.md#escalation-escalate_case))
+creates such a task for the manifest's `escalates_to` agent.
 
 A workflow with a `hook` trigger gets the event as its run's `event` context
 (`type`, `stream`, `delivery_id`, the parsed `payload`, and `id` for webhook

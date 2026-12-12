@@ -120,6 +120,24 @@ TASK_ASSIGNED_STREAM = "crm"
 TASK_ASSIGNED_EVENT = "task.assigned"
 TASK_ASSIGNED_SEEN_SECONDS = 7 * 24 * 3600
 TASK_ASSIGNED_SEEN_PREFIX = "robothor:hooks:task-assigned:"
+# One key per assignment whose run has started (or that starts none: an agent
+# assigning a task to itself). Taken with SET NX just before the run, so two
+# deliveries of one assignment, a requeued copy and the sweep never both run.
+TASK_ASSIGNED_RUN_PREFIX = "robothor:hooks:task-assigned-run:"
+# How often the engine looks for assignments seen but never run (a requeue
+# lost on restart, a retry budget spent while the agent's breaker was open).
+TASK_ASSIGNED_SWEEP_SECONDS = 300
+ASSIGNMENT_ENTRY_FIELD = "_assignment_entry"
+# The task's current assignment, ``<assignee>\n<entry>``: kept while the same
+# agent is named again (a duplicate event is the same assignment), replaced
+# when another agent is. Returns the assignment the event belongs to.
+_RECORD_ASSIGNMENT = (
+    "local v = redis.call('get', KEYS[1]) "
+    "if v then local a = string.match(v, '^([^\\n]*)\\n') "
+    "if a == ARGV[1] then redis.call('expire', KEYS[1], ARGV[3]) return v end end "
+    "local n = ARGV[1] .. '\\n' .. ARGV[2] "
+    "redis.call('set', KEYS[1], n, 'EX', ARGV[3]) return n"
+)
 TASK_ASSIGNED_DEFAULT_MESSAGE = "A task was assigned to you. Work it."
 
 # Must match event_bus.STREAM_PREFIX — publishers write to these keys
@@ -197,7 +215,11 @@ def build_event_triggers(
                 "requeue_if_busy": hook.requeue_if_busy,
                 "match": dict(hook.match),
             }
-            triggers.setdefault(hook.stream, []).append(entry)
+            stream_triggers = triggers.setdefault(hook.stream, [])
+            # The same hook declared twice (a template's and a patch's copy)
+            # is one hook, not two runs per event.
+            if entry not in stream_triggers:
+                stream_triggers.append(entry)
 
     # Also register streams from workflow hook triggers so the consumer
     # subscribes to them. Workflow dispatch (line ~293) handles execution.
@@ -439,6 +461,8 @@ class EventHooks:
         self.deferred_runs = DeferredRuns(tenant, backlog=self.backlog.stats)
         # Events reach the backlog in the order the consumer read them.
         self._enqueue_order = asyncio.Lock()
+        # The Redis client task.assigned runs claim their assignment in.
+        self._redis: Any = None
 
     def _owns_event(self, decoded: dict[str, Any]) -> bool:
         """Whether this engine's tenant is the one the event belongs to.
@@ -918,6 +942,7 @@ class EventHooks:
         reading = False
         replayed = False
         next_check = 0.0
+        next_sweep = 0.0
         refresher = asyncio.create_task(
             self._refresh_root_group_claim(r), name="hook-root-group-claim"
         )
@@ -932,6 +957,12 @@ class EventHooks:
                     await asyncio.wait_for(self._stop_event.wait(), GROUP_RIVAL_RECHECK_SECONDS)
                 next_check = 0.0
                 continue
+            if time.monotonic() >= next_sweep:
+                # At start, then every few minutes: assignments seen, never run.
+                next_sweep = time.monotonic() + TASK_ASSIGNED_SWEEP_SECONDS
+                get_task_registry().spawn(
+                    self._sweep_assignments_safely(r), name="hook-task-assigned-sweep"
+                )
             if not replayed:
                 replayed = True
                 # Events read before a restart but never acknowledged come first
@@ -1062,6 +1093,7 @@ class EventHooks:
             and payload_matches(trigger.get("match"), decoded)
         ]
         if _is_task_assigned(bare_stream, event_type):
+            self._redis = redis_client
             matched = await self._task_assigned_runs(
                 matched, decoded, redis_client, msg_id, addressed
             )
@@ -1131,39 +1163,132 @@ class EventHooks:
         msg_id: Any,
         addressed: bool,
     ) -> list[dict[str, Any]]:
-        """The task.assigned triggers that start a run: once per assignment, never self.
+        """The task.assigned triggers that may start a run: never the assigner itself.
 
-        An agent that assigned the task to itself (the event's actor) is not
-        started by it. A first delivery records the assignment as the task's
-        latest; another event naming the same agent for the same task is the
-        same assignment, so it starts nothing, while a re-delivery of the same
-        stream entry (a restart replay) and a retry or busy copy (addressed)
-        still run. A task reassigned away and back is a new assignment.
+        A first delivery records the task's assignment (agent and the stream
+        entry that first named it); another event naming the same agent for
+        the same task belongs to that assignment, so the run key, taken just
+        before the run, lets only one of them run. A task reassigned away and
+        back is a new assignment. Retry and busy copies (addressed) carry the
+        assignment's entry with them.
         """
         actor = str(decoded.get("actor") or "")
         matched = [t for t in matched if t["agent_id"] != actor]
         task_id, assignee = _assignment(decoded)
-        # Recorded for every first delivery, hooked or not, so a task that
-        # went to another agent and came back counts as a new assignment.
         if addressed or not task_id or not assignee:
             return matched
         entry = msg_id.decode() if isinstance(msg_id, bytes) else str(msg_id)
         key = f"{TASK_ASSIGNED_SEEN_PREFIX}{self.config.tenant_id}:{task_id}"
         try:
-            previous = await redis_client.set(
-                key, f"{assignee}\n{entry}", ex=TASK_ASSIGNED_SEEN_SECONDS, get=True
+            current = await redis_client.eval(
+                _RECORD_ASSIGNMENT, 1, key, assignee, entry, TASK_ASSIGNED_SEEN_SECONDS
             )
         except Exception as e:
             logger.warning("Could not record the assignment of task %r: %s", task_id, e)
-            return matched
-        if isinstance(previous, bytes):
-            previous = previous.decode()
-        if isinstance(previous, str):
-            seen_assignee, _, seen_entry = previous.partition("\n")
-            if seen_assignee == assignee and seen_entry != entry:
-                logger.info("Task %r already assigned to %r: no second run", task_id, assignee)
-                return []
+            current = None
+        if isinstance(current, bytes):
+            current = current.decode()
+        if isinstance(current, str) and "\n" in current:
+            entry = current.partition("\n")[2]
+        decoded[ASSIGNMENT_ENTRY_FIELD] = entry
+        if assignee == actor:
+            # Assigned to itself: nothing to run, now or from the sweep.
+            await self._claim_assignment_run(redis_client, decoded, assignee, "self")
         return matched
+
+    def _assignment_run_key(self, decoded: dict[str, Any], agent_id: str) -> str | None:
+        task_id, _ = _assignment(decoded)
+        entry = str(decoded.get(ASSIGNMENT_ENTRY_FIELD) or "")
+        if not task_id or not entry:
+            return None
+        return f"{TASK_ASSIGNED_RUN_PREFIX}{self.config.tenant_id}:{task_id}:{agent_id}:{entry}"
+
+    async def _claim_assignment_run(
+        self, redis_client: Any, decoded: dict[str, Any], agent_id: str, value: str = "run"
+    ) -> bool:
+        """Take the one run of this assignment; False when another delivery has it."""
+        key = self._assignment_run_key(decoded, agent_id)
+        if key is None or redis_client is None:
+            return True
+        try:
+            claimed = await redis_client.set(key, value, nx=True, ex=TASK_ASSIGNED_SEEN_SECONDS)
+        except Exception as e:
+            logger.warning("Could not claim the run of assignment %r: %s", key, e)
+            return True
+        return claimed is not None and claimed is not False
+
+    async def sweep_assignments(self, redis_client: Any) -> int:
+        """Start assignments that were seen but never run, oldest task first.
+
+        Covers a busy or breaker requeue lost on restart and one whose requeue
+        budget ran out: the seen marker names the assignment, no run key exists
+        for it, and the task is still open and still assigned to that agent.
+        An assignment the engine never saw is not started here. Returns the
+        number of runs started.
+        """
+        from robothor.crm.dal import get_task
+
+        hooked = {
+            t["agent_id"]: t
+            for t in self._event_triggers.get(TASK_ASSIGNED_STREAM, [])
+            if t.get("event_type") == TASK_ASSIGNED_EVENT
+        }
+        if not hooked:
+            return 0
+        self._redis = redis_client
+        tenant = self.config.tenant_id
+        prefix = f"{TASK_ASSIGNED_SEEN_PREFIX}{tenant}:"
+        pending: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        async for raw_key in redis_client.scan_iter(match=prefix + "*", count=200):
+            key = raw_key.decode() if isinstance(raw_key, bytes) else str(raw_key)
+            value = await redis_client.get(key)
+            if isinstance(value, bytes):
+                value = value.decode()
+            if not isinstance(value, str) or "\n" not in value:
+                continue
+            assignee, _, entry = value.partition("\n")
+            trigger = hooked.get(assignee)
+            if trigger is None:
+                continue
+            task_id = key[len(prefix) :]
+            run_key = f"{TASK_ASSIGNED_RUN_PREFIX}{tenant}:{task_id}:{assignee}:{entry}"
+            if await redis_client.get(run_key) is not None:
+                continue
+            task = await asyncio.to_thread(get_task, task_id, tenant_id=tenant)
+            if not task or task.get("assigned_to_agent") != assignee:
+                continue
+            if task.get("status") == "DONE":
+                continue
+            payload = {
+                "task_id": task_id,
+                "assigned_to_agent": assignee,
+                "tags": task.get("tags") or [],
+                "person_id": task.get("person_id"),
+                "company_id": task.get("company_id"),
+                "created_by_agent": task.get("created_by_agent"),
+            }
+            envelope = {
+                "type": TASK_ASSIGNED_EVENT,
+                "actor": "sweep",
+                "tenant_id": tenant,
+                "payload": json.dumps(payload),
+                ASSIGNMENT_ENTRY_FIELD: entry,
+            }
+            if payload_matches(trigger.get("match"), envelope):
+                pending.append((str(task.get("created_at") or ""), trigger, envelope))
+        started = 0
+        for _, trigger, envelope in sorted(pending, key=lambda item: item[0]):
+            failed: list[str] = []
+            busy: list[str] = []
+            before = self._assignment_run_key(envelope, trigger["agent_id"])
+            await self._run_agent_trigger(
+                trigger, TASK_ASSIGNED_STREAM, TASK_ASSIGNED_EVENT, envelope, failed, busy
+            )
+            if before and not busy and await redis_client.get(before) is not None:
+                started += 1
+        if started:
+            logger.info("Started %d pending task assignment(s)", started)
+        return started
 
     async def _run_agent_trigger(
         self,
@@ -1176,6 +1301,8 @@ class EventHooks:
     ) -> None:
         """Run one hook agent for one event, in that agent's lane and a fleet run slot."""
         agent_id = trigger["agent_id"]
+        assignment = _is_task_assigned(bare_stream, event_type)
+        claimed = False
         # Hook runs for one agent take turns, in the order they reach its lane;
         # other agents, workflows and streams go on without waiting for them.
         async with self._agent_lanes.setdefault(agent_id, asyncio.Lock()), self._agent_runs:
@@ -1215,9 +1342,14 @@ class EventHooks:
                     if trigger.get("include_payload"):
                         message += _format_event_block(bare_stream, event_type, decoded)
 
-                # A run started for an assigned task records that task.
+                # A run started for an assigned task records that task, and
+                # is the only run of that assignment.
                 task_kwargs: dict[str, Any] = {}
-                if _is_task_assigned(bare_stream, event_type):
+                if assignment:
+                    if not await self._claim_assignment_run(self._redis, decoded, agent_id):
+                        logger.info("Assignment already run by %s: no second run", agent_id)
+                        return
+                    claimed = True
                     task_id, _ = _assignment(decoded)
                     if task_id:
                         task_kwargs["run_task_id"] = task_id
@@ -1244,7 +1376,9 @@ class EventHooks:
                 )
 
                 if failed_flag:
-                    failed_agents.append(agent_id)
+                    # An assignment's run happened; a failed one is not re-run.
+                    if not claimed:
+                        failed_agents.append(agent_id)
                 elif (
                     run.status.value == "completed"
                     and agent_config
@@ -1270,7 +1404,8 @@ class EventHooks:
                 )
             except Exception as e:
                 logger.error("Hook execution failed for %s: %s", agent_id, e)
-                failed_agents.append(agent_id)
+                if not claimed:
+                    failed_agents.append(agent_id)
                 try:
                     from robothor.engine.fleet_breakers import record_run_outcome
 
@@ -1279,6 +1414,12 @@ class EventHooks:
                     logger.debug("Hook breaker failure recording failed", exc_info=True)
             finally:
                 await release(agent_id)
+
+    async def _sweep_assignments_safely(self, redis_client: Any) -> None:
+        try:
+            await self.sweep_assignments(redis_client)
+        except Exception as e:
+            logger.warning("Task assignment sweep failed: %s", e)
 
     @staticmethod
     async def _dead_letter(

@@ -37,6 +37,14 @@ class FakeRedis:
     async def get(self, key):
         return self.kv.get(key)
 
+    async def eval(self, script, numkeys, key, assignee, entry, ttl):  # noqa: ARG002
+        """The assignment record, as hooks._RECORD_ASSIGNMENT does it in Redis."""
+        current = self.kv.get(key)
+        if current is not None and current.partition("\n")[0] == assignee:
+            return current
+        self.kv[key] = f"{assignee}\n{entry}"
+        return self.kv[key]
+
     async def scan_iter(self, match=None, count=None):  # noqa: ARG002
         import fnmatch
 
@@ -310,7 +318,23 @@ class TestExactlyOneRunPerAssignment:
         hooks = _hooks(engine_config, _trigger("example-agent"))
         redis = FakeRedis()
         deliveries = [b"1-0", b"1-0", b"1-0", b"2-0", b"3-0"]
-        await asyncio.gather(*(_fire(hooks, _event("example-agent"), redis, m) for m in deliveries))
+        # One set of patches around all of them: patches opened and closed by
+        # overlapping coroutines would restore each other's originals.
+        with (
+            patch("robothor.engine.hooks.try_acquire", return_value=True),
+            patch("robothor.engine.hooks.release", new_callable=AsyncMock),
+            patch("robothor.engine.hooks.deliver", new_callable=AsyncMock),
+            patch("robothor.engine.config.load_agent_config", return_value=None),
+            patch("robothor.engine.hooks.get_task_registry", return_value=MagicMock()),
+        ):
+            await asyncio.gather(
+                *(
+                    hooks._handle_event(
+                        f"{STREAM_PREFIX}crm", m, _event("example-agent"), redis, "engine"
+                    )
+                    for m in deliveries
+                )
+            )
         assert _started(hooks) == ["example-agent"]
 
     @pytest.mark.asyncio
@@ -404,7 +428,20 @@ class TestAPendingAssignmentSurvivesARestart:
         copy_fields.update(_retry_agents="example-agent", _busy_requeue_count="1")
         copy_fields["_assignment_entry"] = "1-0"
         copy = {k.encode(): v.encode() for k, v in copy_fields.items()}
-        await asyncio.gather(_fire(hooks, copy, redis, b"9-0"), _sweep(hooks, redis, task=_task()))
+        with (
+            patch("robothor.engine.hooks.try_acquire", return_value=True),
+            patch("robothor.engine.hooks.release", new_callable=AsyncMock),
+            patch("robothor.engine.hooks.deliver", new_callable=AsyncMock),
+            patch("robothor.engine.config.load_agent_config", return_value=None),
+            patch("robothor.engine.hooks.get_task_registry", return_value=MagicMock()),
+            patch("robothor.engine.fleet_breakers.check_hook_breaker", return_value=False),
+            patch("robothor.crm.dal.get_task", return_value=_task()),
+        ):
+            await asyncio.gather(
+                hooks._handle_event(f"{STREAM_PREFIX}crm", b"9-0", copy, redis, "engine"),
+                hooks.sweep_assignments(redis),
+            )
+
         assert _started(hooks) == ["example-agent"]
 
     @pytest.mark.asyncio
