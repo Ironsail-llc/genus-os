@@ -312,7 +312,8 @@ engine restart, and one left running with no live engine under it.
 Who owns a running assignment decides whether it is still alive. Each engine
 has a boot id that is new at every start. While it runs, it keeps the Redis key
 `robothor:hooks:engine-alive:<boot id>` (90 s, refreshed every 30 s), and it
-deletes the key when it stops. Every claim records its owner's boot id.
+deletes the key the moment it is told to stop, before it drains its runs; a run still finishing
+then cannot set the key again. Every claim records its owner's boot id.
 
 - **Owned by this engine:** the run's own row decides.
 - **Owned by another engine whose key exists (a live replica):** left alone, never taken over.
@@ -346,7 +347,13 @@ assigned to that agent, oldest first. This applies only to assignments a hook
 took when they were seen: an agent that gains the hook later is not started for
 older tasks. This covers a requeue lost on a restart
 and one whose requeue budget ran out. Assignments are remembered for seven
-days. The `escalate_case` tool ([Tools](TOOLS.md#escalation-escalate_case))
+days. Any other `crm` event whose payload names a `task_id` assigned to the hook's
+agent (such as `task.due`, with `match: {assigned_to_agent: <its id>}`) starts
+a run attached to that task. The run's message names the task id and says what
+the event means, and the event is wrapped as data. If the agent is busy, the run
+waits like an assignment. It does not take the assignment's one-run claim: the
+assignment has had its run, and this is new work on the same task. The
+`escalate_case` tool ([Tools](TOOLS.md#escalation-escalate_case))
 creates such a task for the manifest's `escalates_to` agent.
 
 A workflow with a `hook` trigger gets the event as its run's `event` context

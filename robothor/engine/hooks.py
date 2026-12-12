@@ -530,6 +530,30 @@ def _task_assigned_message(trigger: dict[str, Any], envelope: dict[str, Any]) ->
     return message + _format_event_block(TASK_ASSIGNED_STREAM, TASK_ASSIGNED_EVENT, envelope)
 
 
+#: What the run is told when a task event other than an assignment starts it.
+_TASK_EVENT_WORDING = {"task.due": "A follow-up is due on a task assigned to you. Work it."}
+
+
+def _task_event_for(agent_id: str, stream: str, envelope: dict[str, Any]) -> str:
+    """The task a ``crm`` event hands this agent's run: its ``task_id`` when the
+    payload names the task as assigned to this agent, else ``""``."""
+    if stream != TASK_ASSIGNED_STREAM:
+        return ""
+    task_id, assignee = _assignment(envelope)
+    return task_id if task_id and assignee == agent_id else ""
+
+
+def _task_event_message(trigger: dict[str, Any], event_type: str, envelope: dict[str, Any]) -> str:
+    """The hook's own text (or what the event means), the task id, then the event as data."""
+    message = trigger.get("message") or _TASK_EVENT_WORDING.get(
+        event_type, f"A task assigned to you has an update ({event_type}). Work it."
+    )
+    task_id, _ = _assignment(envelope)
+    if _SAFE_TASK_ID.match(task_id):
+        message += f"\n\nTask id: {task_id}"
+    return message + _format_event_block(TASK_ASSIGNED_STREAM, event_type, envelope)
+
+
 # Module-level reference for backward compatibility with tests
 # Populated at import time from legacy; overridden at runtime by start()
 EVENT_TRIGGERS = dict(_LEGACY_EVENT_TRIGGERS)
@@ -599,6 +623,10 @@ class EventHooks:
         self._redis: Any = None
         # This engine's identity for the claims it takes; new at every start.
         self.boot_id = uuid.uuid4().hex
+        # The Redis client the hook loop opened (for stop()), and whether the
+        # engine is stopping: then nothing sets the liveness key again.
+        self._client: Any = None
+        self._stopping = False
 
     def _owns_event(self, decoded: dict[str, Any]) -> bool:
         """Whether this engine's tenant is the one the event belongs to.
@@ -1025,6 +1053,7 @@ class EventHooks:
             )
             await r.ping()  # type: ignore[misc,unused-ignore]
             logger.info("Event hooks connected to Redis")
+            self.attach_redis(r)
         except Exception as e:
             logger.warning("Redis not available, event hooks disabled: %s", e)
             await self._idle()
@@ -1533,9 +1562,14 @@ class EventHooks:
         except Exception as e:
             logger.warning("Could not adopt assignment claim %r: %s", run_key, e)
 
+    def attach_redis(self, redis_client: Any) -> None:
+        """The client stop() deletes the liveness key with."""
+        self._client = redis_client
+        self._redis = self._redis or redis_client
+
     async def _mark_alive(self, redis_client: Any) -> None:
         """Keep this engine's liveness key (its claims are not orphans while it is there)."""
-        if redis_client is None:
+        if redis_client is None or self._stopping:
             return
         try:
             await redis_client.set(
@@ -1674,6 +1708,10 @@ class EventHooks:
         """Run one hook agent for one event, in that agent's lane and a fleet run slot."""
         agent_id = trigger["agent_id"]
         assignment = _is_task_assigned(bare_stream, event_type)
+        # Any other crm event about a task assigned to this agent (task.due):
+        # the run is attached to that task and told which one, but does not
+        # take the assignment's claim, whose run that assignment already had.
+        event_task = "" if assignment else _task_event_for(agent_id, bare_stream, decoded)
         attempt: int | None = None
         # Hook runs for one agent take turns, in the order they reach its lane;
         # other agents, workflows and streams go on without waiting for them.
@@ -1681,7 +1719,8 @@ class EventHooks:
             # Dedup: skip if agent is already running (shared with scheduler)
             if not await try_acquire(agent_id):
                 # An assignment is never dropped: it waits for the agent.
-                if trigger.get("requeue_if_busy") or _is_task_assigned(bare_stream, event_type):
+                # An assignment or a task's event is never dropped: it waits.
+                if trigger.get("requeue_if_busy") or assignment or event_task:
                     logger.info("Requeueing %s:%s — %s busy", bare_stream, event_type, agent_id)
                     busy_agents.append(agent_id)
                 else:
@@ -1709,6 +1748,8 @@ class EventHooks:
                 # Warmup is handled centrally by runner.execute()
                 if _is_task_assigned(bare_stream, event_type):
                     message = _task_assigned_message(trigger, decoded)
+                elif event_task:
+                    message = _task_event_message(trigger, event_type, decoded)
                 else:
                     message = trigger["message"]
                     if trigger.get("include_payload"):
@@ -1725,6 +1766,8 @@ class EventHooks:
                     task_id, _ = _assignment(decoded)
                     if task_id:
                         task_kwargs["run_task_id"] = task_id
+                elif event_task:
+                    task_kwargs["run_task_id"] = event_task
                 run = await self.runner.execute(
                     agent_id=agent_id,
                     message=message,
@@ -1995,5 +2038,14 @@ class EventHooks:
             await asyncio.sleep(60)
 
     async def stop(self) -> None:
-        """Signal the event loop to stop."""
+        """Signal the event loop to stop, and forget this engine's liveness at once.
+
+        Deleted here, not after the loop drains: the daemon cancels the hook
+        task soon after, before a 20 s drain would reach the delete, and the
+        next engine would then wait for the key to lapse to count this one's
+        running claims.
+        """
+        self._stopping = True
         self._stop_event.set()
+        if self._client is not None:
+            await self.forget_alive(self._client)
