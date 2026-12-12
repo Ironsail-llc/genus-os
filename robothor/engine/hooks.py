@@ -1377,6 +1377,32 @@ class EventHooks:
             logger.warning("Could not record the end of assignment run %r: %s", key, e)
         if not completed and attempt >= TASK_ASSIGNED_MAX_ATTEMPTS:
             await self._assignment_exhausted(decoded, agent_id, attempt)
+        if completed:
+            await self._clear_failure_tags(decoded, attempt)
+
+    async def _clear_failure_tags(self, decoded: dict[str, Any], attempt: int) -> None:
+        """After failed attempts, a completed run takes off the tags they left.
+
+        Exactly ``agent-failed`` and ``failed``; every other tag stays. A first
+        run that completes changes nothing unless ``agent-failed`` is there
+        (left by an earlier, exhausted assignment of the same task).
+        """
+        from robothor.crm.dal import get_task, update_task
+
+        task_id, _ = _assignment(decoded)
+        tenant = self.config.tenant_id
+        try:
+            task = await asyncio.to_thread(get_task, task_id, tenant_id=tenant)
+            tags = list((task or {}).get("tags") or [])
+            if attempt <= 1 and TASK_ASSIGNED_FAILED_TAG not in tags:
+                return
+            kept = [t for t in tags if t not in (TASK_ASSIGNED_FAILED_TAG, "failed")]
+            if kept != tags:
+                await asyncio.to_thread(
+                    update_task, task_id, changed_by="engine", tenant_id=tenant, tags=kept
+                )
+        except Exception as e:
+            logger.warning("Could not clear the failure tags of task %r: %s", task_id, e)
 
     async def _reconcile_running_assignment(
         self, state: str, task_id: str, assignee: str, entry: str, run_key: str

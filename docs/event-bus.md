@@ -313,7 +313,9 @@ is kept in Redis across restarts, and a completed run ends the cycle. After
 the third failure the task stays assigned, `agent-failed` is added to its tags
 (the others are kept), and one critical alert pages the operator, by the same
 route as a workflow that keeps failing.
-Reassigning the task starts a fresh cycle. A task reassigned
+Reassigning the task starts a fresh cycle. A run that completes after earlier
+failed attempts removes `agent-failed` and `failed` from the task's tags,
+keeping the rest. A task reassigned
 away and back is a new assignment. An agent that assigns a task to itself is
 not started by it. When the agent is busy, or its circuit breaker is open, the
 event waits as with `requeue_if_busy`, whatever the hook says. An assignment the
