@@ -82,7 +82,7 @@ _TAG_LIST_ARGS = ("tags", "addTags", "removeTags")
 
 
 def task_tag_args_error(args: dict[str, Any]) -> dict[str, Any] | None:
-    """An error when a tool's ``tags`` / ``addTags`` / ``removeTags`` is not a list of strings.
+    """An error when a tool's tag lists are not lists of strings, or its override not a boolean.
 
     ``null`` counts as not given. The engine tool and the MCP server share it.
     """
@@ -92,6 +92,10 @@ def task_tag_args_error(args: dict[str, Any]) -> dict[str, Any] | None:
             continue
         if not (isinstance(value, list) and all(isinstance(t, str) for t in value)):
             return {"error": f"{name} must be a list of strings", "retryable": False}
+    # The one guard on engine-owned tags: only a real boolean may turn it off.
+    override = args.get("allowDroppingEngineTags")
+    if override is not None and not isinstance(override, bool):
+        return {"error": "allowDroppingEngineTags must be true or false", "retryable": False}
     return None
 
 
