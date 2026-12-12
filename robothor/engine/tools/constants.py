@@ -465,6 +465,14 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         "web_fetch",
         "web_render",
         "web_search",
+        # Skills and procedures: reading one bumps only this instance's usage
+        # counter. Journalled as writes, concurrent runs of one workflow reading
+        # the same skill refused each other as "outcome unknown".
+        "skill_view",
+        "find_procedure",
+        # CRM task listings.
+        "list_agent_tasks",
+        "list_tasks_summary",
         # Memory read-only tools
         "search_memory",
         "get_entity",

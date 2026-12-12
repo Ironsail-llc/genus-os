@@ -66,6 +66,15 @@ READBACK_TOOLS: frozenset[str] = frozenset({"create_task", "create_note"})
 # deny-list and deliberately includes exec and file writes.
 HOST_LOCAL_TOOLS: frozenset[str] = frozenset({"exec", "execute_code", "browser", "write_file"})
 
+# Work inside the engine, not a write to an outside system: starting
+# sub-agents, and handing an agent a skill's text (invoke_skill, kept out of
+# the read-only table only so plan mode and the benchmark withhold it). Never
+# recorded as a fenced effect (effect_dispatch), so an engine stop inside the
+# call, or two runs of one workflow (one principal) making it at once, cannot
+# fence the principal's later calls. What a spawned agent sends outward is
+# recorded under its own run, as any agent's is.
+ENGINE_INTERNAL_TOOLS: frozenset[str] = frozenset({"spawn_agent", "spawn_agents", "invoke_skill"})
+
 # How long an uncertain effect from a tool with no verifier fences a reworded
 # call of the same tool, on the same target, in a later request. Every other tool (mail, calendar,
 # CRM writes, messages) cannot be read back, so a "send that again" after a
@@ -452,6 +461,31 @@ def _release(context: EffectScope, effect_id: Any, *, source: str, actor: str, n
             ),
         )
         return bool(cur.rowcount == 1)
+
+
+def settle_engine_internal(tenant_id: str, run_ids: list[str], *, note: str) -> int:
+    """Settle as not applied the engine-internal calls superseded agent runs left open.
+
+    For runs whose work is redone elsewhere (a workflow resume runs the step
+    again as a new agent run): a spawn they left prepared, in flight or
+    uncertain sent nothing outward. Real outward writes are left as they are.
+    """
+    if not run_ids:
+        return 0
+    with tenant_scope(tenant_id), get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """UPDATE agent_runtime_effects SET state='not_applied', resolution=%s,
+               version=version+1,updated_at=now()
+               WHERE tenant_id=%s AND run_id = ANY(%s) AND tool_name = ANY(%s)
+               AND state IN ('prepared','dispatching','uncertain')""",
+            (
+                Json({"source": "superseded", "verified": False, "actor": "engine", "note": note}),
+                tenant_id,
+                list(run_ids),
+                sorted(ENGINE_INTERNAL_TOOLS),
+            ),
+        )
+        return int(cur.rowcount or 0)
 
 
 def unresolved(tenant_id: str, limit: int = 100) -> list[dict[str, Any]]:

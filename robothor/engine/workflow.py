@@ -57,6 +57,18 @@ if TYPE_CHECKING:
 from robothor.engine import workflow_budget  # noqa: E402
 from robothor.engine.lanes import Lane, run_slot  # noqa: E402
 from robothor.engine.sanitize import sanitize_log as _sanitize  # noqa: E402
+from robothor.engine.workflow_resume import (  # noqa: E402
+    CURSOR_KEY,
+    PARALLEL_KEY,
+    RESULTS_KEY,
+    RESUMABLE_TRIGGERS,
+    RESUME_KEY,
+    ResumeClaim,
+    ResumeStore,
+    RunTakenOver,
+    fleet_run,
+    new_owner,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +87,12 @@ IN_FLIGHT_STEP_KEY = "_in_flight_steps"
 #: first dispatch does not pay for a close-out UPDATE that can only ever match
 #: zero rows. Survives suspend/resume with the rest of the context.
 DISPATCHED_STEPS_KEY = "_dispatched_steps"
+
+#: Times one run may be resumed after an interruption (engine stop or crash).
+#: The count is charged before each resume, so a step that brings the engine
+#: down every time it runs fails its run after this many tries instead of
+#: crashing the engine forever.
+MAX_WORKFLOW_RESUMES = 3
 
 #: Ceiling on the JSON stored for one step's ``tool_input`` or ``tool_output``.
 #: A larger payload is replaced by a truncation marker carrying a preview, so
@@ -267,9 +285,21 @@ _RATE_LIMIT_WAIT_SECONDS = 5
 _MAX_RATE_LIMIT_WAIT_SECONDS = 30
 
 
-def _run_lock_key(wf: WorkflowDef) -> str | None:
-    """The one lock key a workflow's runs take and release; None when they overlap."""
-    return None if wf.concurrent else f"workflow:{wf.id}"
+def _run_lock_key(wf: WorkflowDef, key: str | None = None) -> str | None:
+    """The one lock key a workflow's runs take and release; None when they overlap.
+
+    A workflow with a ``concurrency_key`` takes one lock per rendered ``key``.
+    """
+    if wf.concurrent:
+        return None
+    if wf.concurrency_key:
+        return f"workflow:{wf.id}:key:{key}"
+    return f"workflow:{wf.id}"
+
+
+def _overlaps(wf: WorkflowDef) -> bool:
+    """Whether runs of the workflow may run at once: concurrent, or keyed."""
+    return wf.concurrent or bool(wf.concurrency_key)
 
 
 def _retry_delay(attempt: int) -> int:
@@ -309,8 +339,84 @@ def _eval_condition(expression: str, value: Any) -> bool:
         return False
 
 
+#: The most runs ``max_concurrent_runs`` may allow: the backlog's own ceiling.
+MAX_CONCURRENT_RUNS_LIMIT = 100
+
+#: How soon an agent step whose agent is busy first looks again; each later
+#: look waits twice as long, up to :data:`AGENT_INSTANCE_MAX_WAIT_SECONDS`.
+AGENT_INSTANCE_WAIT_SECONDS = 0.5
+AGENT_INSTANCE_MAX_WAIT_SECONDS = 5.0
+
+#: Of the workflow's deadline, what a busy-agent wait leaves unspent, so the
+#: step fails as busy (and ``on_failure`` applies) before the run times out.
+AGENT_BUSY_DEADLINE_MARGIN_SECONDS = 1.0
+
+
+def _max_concurrent_runs(workflow_id: Any, trigger: dict[str, Any], keyed: bool = False) -> int:
+    """A trigger's ``max_concurrent_runs``: 0 when unset, else 1..100.
+
+    Only where runs overlap: a ``concurrent`` trigger, or a workflow with a
+    ``concurrency_key`` (``keyed``).
+    """
+    if "max_concurrent_runs" not in trigger:
+        return 0
+    limit = trigger["max_concurrent_runs"]
+    if type(limit) is not int or not 1 <= limit <= MAX_CONCURRENT_RUNS_LIMIT:
+        raise ValueError(
+            f"workflow {workflow_id!r}: max_concurrent_runs must be an integer from 1 to "
+            f"{MAX_CONCURRENT_RUNS_LIMIT}"
+        )
+    if not trigger.get("concurrent") and not keyed:
+        raise ValueError(
+            f"workflow {workflow_id!r}: max_concurrent_runs needs concurrent: true on the "
+            "same trigger or a concurrency_key (without either the workflow runs one event "
+            "at a time)"
+        )
+    return limit
+
+
+def _concurrency_key(data: dict[str, Any]) -> str:
+    """The workflow's ``concurrency_key`` template; empty when unset."""
+    if "concurrency_key" not in data:
+        return ""
+    key = data["concurrency_key"]
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError(
+            f"workflow {data.get('id')!r}: concurrency_key must be a non-empty string "
+            "(a template such as '{{ event.payload.case_id }}')"
+        )
+    return key
+
+
+def render_concurrency_key(template: str, context: dict[str, Any]) -> str | None:
+    """Render a ``concurrency_key`` strictly; None when it has no value (or is unset).
+
+    Unlike :func:`_render_template`, an expression that fails or has no value
+    is not left in place or rendered empty: a run whose key cannot be known
+    must not share a key with every other such run.
+    """
+    if not template:
+        return None
+    failed = False
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal failed
+        try:
+            value = _safe_eval(match.group(1), context)
+        except Exception:
+            value = None
+        if value is None or not str(value).strip():
+            failed = True
+            return ""
+        return str(value)
+
+    rendered = _TEMPLATE_RE.sub(_replace, template).strip()
+    return None if failed or not rendered else rendered
+
+
 def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
     """Parse a workflow definition from a YAML dict."""
+    concurrency_key = _concurrency_key(data)
     triggers = [
         WorkflowTriggerDef(
             type=t.get("type", ""),
@@ -320,6 +426,7 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             timezone=t.get("timezone", "America/New_York"),
             requeue_if_busy=bool(t.get("requeue_if_busy", False)),
             concurrent=bool(t.get("concurrent", False)),
+            max_concurrent_runs=_max_concurrent_runs(data.get("id"), t, bool(concurrency_key)),
         )
         for t in data.get("triggers", [])
     ]
@@ -328,6 +435,14 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
         raise ValueError(
             f"workflow {data.get('id')!r}: a concurrent trigger cannot be combined with "
             "requeue_if_busy (concurrent runs are never busy)"
+        )
+    # A key already lets different keys overlap; concurrent would drop the
+    # one-run-per-key promise.
+    if concurrency_key and any(t.concurrent for t in triggers):
+        raise ValueError(
+            f"workflow {data.get('id')!r}: concurrency_key cannot be combined with a "
+            "concurrent trigger (runs with different keys already overlap; use "
+            "max_concurrent_runs to bound them)"
         )
 
     def _parse_step(s: dict[str, Any], *, inside_parallel: bool = False) -> WorkflowStepDef:
@@ -428,17 +543,22 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
                 raise ValueError(f"duplicate step id {sid!r} in workflow {data.get('id')!r}")
             seen_ids.add(sid)
 
-    # An agent step serialises on the agent's own lock and is skipped, not
-    # failed, when that lock is held: two overlapping runs would drop one
-    # event's agent step while its run reads completed.
-    if any(t.concurrent for t in triggers):
+    # An agent step waits for its agent's lock (_run_agent_step). In an
+    # unbounded concurrent workflow a burst would start every run at once and
+    # leave all but one waiting on that lock until they fail as busy. Bounded
+    # by max_concurrent_runs it may have them: the bound keeps a burst from
+    # starting more agent runs than the operator sized for. A workflow with a
+    # concurrency_key may always have them: each key's run holds its own lock.
+    bounded = any(t.max_concurrent_runs > 0 for t in triggers)
+    if any(t.concurrent for t in triggers) and not bounded:
         for step in steps:
             for candidate in (step, *step.parallel_steps):
                 if candidate.type == WorkflowStepType.AGENT:
                     raise ValueError(
                         f"workflow {data.get('id')!r}: a concurrent workflow cannot have "
-                        f"agent steps (step {candidate.id!r}); overlapping runs would skip it "
-                        "while the agent is busy"
+                        f"agent steps (step {candidate.id!r}); overlapping runs would wait on "
+                        "the busy agent. Set max_concurrent_runs on the trigger to run them "
+                        "in parallel, bounded, or a concurrency_key to run one per key"
                     )
 
     rate_limit = data.get("rate_limit_per_minute", 0)
@@ -463,6 +583,7 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
         delivery_mode=delivery.get("mode", "none"),
         delivery_channel=delivery.get("channel", ""),
         delivery_to=delivery.get("to", ""),
+        concurrency_key=concurrency_key,
     )
 
 
@@ -485,6 +606,36 @@ class WorkflowEngine:
         self._workflows: dict[str, WorkflowDef] = {}
         self._consecutive_failures: dict[tuple[str, str], int] = {}
         self._last_failure_page_at: dict[tuple[str, str], float] = {}
+
+    @property
+    def owner(self) -> str:
+        """This engine process's owner token, recorded on every run it may resume."""
+        owner: str = self.__dict__.setdefault("_owner_token", new_owner())
+        return owner
+
+    @property
+    def _live(self) -> set[str]:
+        """Ids of the runs this engine is executing now."""
+        live: set[str] = self.__dict__.setdefault("_live_runs", set())
+        return live
+
+    @property
+    def _resuming(self) -> dict[str, asyncio.Task[Any]]:
+        """Run id -> the task resuming it, while it runs."""
+        tasks: dict[str, asyncio.Task[Any]] = self.__dict__.setdefault("_resume_tasks", {})
+        return tasks
+
+    @property
+    def _resume_store(self) -> ResumeStore:
+        store = self.__dict__.get("_resume_store_obj")
+        if store is None:
+            store = ResumeStore(self.config.tenant_id)
+            self.__dict__["_resume_store_obj"] = store
+        return store
+
+    @_resume_store.setter
+    def _resume_store(self, store: Any) -> None:
+        self.__dict__["_resume_store_obj"] = store
 
     @property
     def _rate_slots(self) -> dict[str, float]:
@@ -687,8 +838,22 @@ class WorkflowEngine:
             return identity
         effective_user_id, effective_user_role = identity
 
+        key = render_concurrency_key(wf.concurrency_key, {"steps": {}, **(initial_context or {})})
+        if wf.concurrency_key and key is None:
+            return self._unkeyed_run(
+                wf,
+                trigger_type=trigger_type,
+                trigger_detail=trigger_detail,
+                correlation_id=correlation_id,
+                user_id=effective_user_id,
+                user_role=effective_user_role,
+                run_id=run_id,
+                context=initial_context,
+            )
+
         refused = await self._admit_or_defer(
             wf,
+            key=key,
             trigger_type=trigger_type,
             trigger_detail=trigger_detail,
             user_id=effective_user_id,
@@ -697,31 +862,20 @@ class WorkflowEngine:
         )
         if refused is not None:
             return refused
-        dedup_key = _run_lock_key(wf)  # None: a concurrent run holds no lock
+        dedup_key = _run_lock_key(wf, key)  # None: a concurrent run holds no lock
 
-        # Initialize run
-        run = WorkflowRun(
-            workflow_id=workflow_id,
-            tenant_id=self.config.tenant_id,
-            user_id=effective_user_id,
-            user_role=effective_user_role,
+        run = self._new_run(
+            wf,
             trigger_type=trigger_type,
             trigger_detail=trigger_detail,
             correlation_id=correlation_id,
-            # Pending, with no start time, until the lane slot is taken: a
-            # queued run is not running, and the stuck-run alert, the reaper
-            # and duration_ms all read `running` and started_at.
-            status=RunStatus.PENDING,
-            context={"steps": {}, **(initial_context or {})},
+            user_id=effective_user_id,
+            user_role=effective_user_role,
+            run_id=run_id,
+            context=initial_context,
+            rate_slot=rate_slot,
         )
-        if run_id:
-            run.id = run_id
-        if rate_slot is not None:
-            self._rate_slots[run.id] = rate_slot
-
-        # Record run in DB
-        self._persist_run_start(run, wf)
-
+        self._live.add(run.id)
         logger.info(
             "Workflow started: %s (trigger=%s, run=%s)",
             _sanitize(workflow_id),
@@ -732,8 +886,8 @@ class WorkflowEngine:
         try:
             try:
                 # The lane slot before the clock: queue time is not run time. A
-                # concurrent hook workflow's runs overlap by design: their own lane.
-                async with run_slot(Lane.HOOKS if wf.concurrent else Lane.BACKGROUND):
+                # concurrent or keyed workflow's runs overlap by design: their own lane.
+                async with run_slot(Lane.HOOKS if _overlaps(wf) else Lane.BACKGROUND):
                     if on_start is not None and not await on_start():
                         run.status = RunStatus.SKIPPED
                         run.error_message = "Skipped: this event's run was already started"
@@ -748,26 +902,12 @@ class WorkflowEngine:
                 self._close_orphan_steps(run, run.error_message)
                 logger.warning("Workflow %s timed out", _sanitize(workflow_id))
             except asyncio.CancelledError:
-                # Engine shutdown/restart cancelled this task mid-run. Without
-                # this finalizer the DB row stays 'running' forever (the 2026-08
-                # diagnosis found 29 immortal orphans, oldest 171 days old).
-                # Persist a terminal status, then re-raise so cancellation
-                # propagates normally.
-                run.status = RunStatus.CANCELLED
-                run.error_message = "Cancelled: engine shutdown mid-run"
-                run.completed_at = datetime.now(UTC)
-                if run.started_at:
-                    run.duration_ms = int(
-                        (run.completed_at - run.started_at).total_seconds() * 1000
-                    )
-                self._close_orphan_steps(run, run.error_message)
-                self._persist_run_end(run)
-                logger.warning(
-                    "Workflow %s cancelled mid-run (engine shutdown), run=%s",
-                    _sanitize(workflow_id),
-                    run.id,
-                )
+                # Engine shutdown/restart cancelled this task mid-run.
+                if not self._interrupted(run):
+                    self._close_cancelled(run)
                 raise
+            except RunTakenOver:
+                return self._taken_over(run)
             except Exception as e:
                 run.status = RunStatus.FAILED
                 run.error_message = str(e)
@@ -783,7 +923,7 @@ class WorkflowEngine:
             # every duration/throughput query downstream would read the wait
             # as work.
             if run.status == RunStatus.AWAITING_APPROVAL:
-                self._persist_run_end(run)
+                self._record_end(run)
                 logger.info(
                     "Workflow suspended: %s run=%s awaiting approval",
                     _sanitize(workflow_id),
@@ -792,7 +932,7 @@ class WorkflowEngine:
                 return run
 
             self._finalize_status(run, wf)
-            self._persist_run_end(run)
+            self._record_end(run)
 
             logger.info(
                 "Workflow complete: %s status=%s duration=%dms steps=%d",
@@ -822,6 +962,7 @@ class WorkflowEngine:
             # A slot the first call never took (the run ended first) stays
             # counted: the run was admitted on it.
             self._rate_slots.pop(run.id, None)
+            self._live.discard(run.id)
             if dedup_key is not None:
                 await release(dedup_key)
 
@@ -871,10 +1012,94 @@ class WorkflowEngine:
                 )
         return effective_user_id, effective_user_role
 
+    def _new_run(
+        self,
+        wf: WorkflowDef,
+        *,
+        trigger_type: str,
+        trigger_detail: str,
+        correlation_id: str | None,
+        user_id: str,
+        user_role: str,
+        run_id: str | None,
+        context: dict[str, Any] | None,
+        rate_slot: float | None = None,
+    ) -> WorkflowRun:
+        """A new run of ``wf``, pending, recorded in the database."""
+        run = WorkflowRun(
+            workflow_id=wf.id,
+            tenant_id=self.config.tenant_id,
+            user_id=user_id,
+            user_role=user_role,
+            trigger_type=trigger_type,
+            trigger_detail=trigger_detail,
+            correlation_id=correlation_id,
+            # Pending, with no start time, until the lane slot is taken: a
+            # queued run is not running, and the stuck-run alert, the reaper
+            # and duration_ms all read `running` and started_at.
+            status=RunStatus.PENDING,
+            context={"steps": {}, **(context or {})},
+        )
+        if run_id:
+            run.id = run_id
+        if rate_slot is not None:
+            self._rate_slots[run.id] = rate_slot
+        # Its owner and resume count. A hook or cron run this engine does not
+        # finish (a stop, a crash) resumes at the next start
+        # (resume_interrupted); any other run left behind is closed there.
+        resumable = trigger_type in RESUMABLE_TRIGGERS and not fleet_run(trigger_detail)
+        run.context[RESUME_KEY] = {"owner": self.owner, "count": 0, "resumable": resumable}
+        self._persist_run_start(run, wf)
+        return run
+
+    def _unkeyed_run(
+        self,
+        wf: WorkflowDef,
+        *,
+        trigger_type: str,
+        trigger_detail: str,
+        correlation_id: str | None,
+        user_id: str,
+        user_role: str,
+        run_id: str | None,
+        context: dict[str, Any] | None,
+    ) -> WorkflowRun:
+        """The failed, recorded run of an event whose ``concurrency_key`` has no value.
+
+        Never a fallback to some shared key: the run could then wait behind,
+        or overlap with, runs it has nothing to do with.
+        """
+        now = datetime.now(UTC)
+        run = self._new_run(
+            wf,
+            trigger_type=trigger_type,
+            trigger_detail=trigger_detail,
+            correlation_id=correlation_id,
+            user_id=user_id,
+            user_role=user_role,
+            run_id=run_id,
+            context=context,
+        )
+        run.status = RunStatus.FAILED
+        run.error_message = (
+            f"concurrency_key {wf.concurrency_key!r} did not render to a value for this run"
+        )
+        run.started_at = run.started_at or now
+        run.completed_at = now
+        self._persist_run_end(run)
+        logger.warning(
+            "Workflow %s not run: %s (trigger=%s)",
+            _sanitize(wf.id),
+            run.error_message,
+            _sanitize(trigger_detail),
+        )
+        return run
+
     async def _admit_or_defer(
         self,
         wf: WorkflowDef,
         *,
+        key: str | None = None,
         trigger_type: str,
         trigger_detail: str,
         user_id: str,
@@ -890,9 +1115,9 @@ class WorkflowEngine:
         """
         from robothor.engine.dedup import release, try_acquire
 
-        # Prevent concurrent runs of the same workflow, unless its trigger
-        # allows them.
-        dedup_key = _run_lock_key(wf)
+        # Prevent concurrent runs of the same workflow (of the same key, for a
+        # keyed workflow), unless its trigger allows them.
+        dedup_key = _run_lock_key(wf, key)
         if dedup_key is not None and not await try_acquire(dedup_key):
             logger.info(
                 "Workflow %s already running, skipping duplicate",
@@ -1195,13 +1420,28 @@ class WorkflowEngine:
             run.step_results.append(result)
 
             # Store result in context for template rendering
-            run.context["steps"][step.id] = {
-                "status": result.status.value,
-                "output_text": result.output_text or "",
-                "tool_output": result.tool_output,
-                "condition_branch": result.condition_branch,
-                "agent_run_id": result.agent_run_id,
-            }
+            run.context["steps"][step.id] = _step_context(result)
+
+            # Where the run goes on from here, in the context the step's row is
+            # persisted with: a run interrupted after this point resumes there.
+            # A step that ends the run (a wait, a rejection, a timeout, an
+            # abort) is where it resumes, should it be cut off before it ends.
+            next_idx = self._next_index(step, result, step_index, current_idx)
+            failed = result.status == WorkflowStepStatus.FAILED
+            ends_run = (
+                result.status in (WorkflowStepStatus.WAITING, WorkflowStepStatus.TIMEOUT)
+                or bool((result.tool_output or {}).get("approval_rejected"))
+                or (failed and step.on_failure == "abort")
+            )
+            if ends_run:
+                run.context[CURSOR_KEY] = step.id
+            else:
+                run.context[CURSOR_KEY] = wf.steps[next_idx].id if next_idx < len(wf.steps) else ""
+            run.context[RESULTS_KEY] = [
+                [r.step_id, r.step_type.value, r.status.value] for r in run.step_results
+            ]
+            if failed and step.on_failure == "skip":
+                run.context[RESULTS_KEY][-1][2] = WorkflowStepStatus.SKIPPED.value
 
             # Persist step result
             self._persist_step(run, result)
@@ -1253,16 +1493,24 @@ class WorkflowEngine:
                     result.status = WorkflowStepStatus.SKIPPED
                     # Continue to next step
 
-            # Determine next step
-            if result.condition_branch and result.condition_branch in step_index:
-                # Condition branch — jump to target
-                current_idx = step_index[result.condition_branch]
-            elif step.next and step.next in step_index:
-                # Explicit next step
-                current_idx = step_index[step.next]
-            else:
-                # Sequential
-                current_idx += 1
+            current_idx = next_idx
+
+    @staticmethod
+    def _next_index(
+        step: WorkflowStepDef,
+        result: WorkflowStepResult,
+        step_index: dict[str, int],
+        current_idx: int,
+    ) -> int:
+        """The index of the step that runs after ``step``."""
+        if result.condition_branch and result.condition_branch in step_index:
+            # Condition branch — jump to target
+            return step_index[result.condition_branch]
+        if step.next and step.next in step_index:
+            # Explicit next step
+            return step_index[step.next]
+        # Sequential
+        return current_idx + 1
 
     async def _execute_parallel(
         self, step: WorkflowStepDef, run: WorkflowRun, wf: WorkflowDef
@@ -1294,7 +1542,22 @@ class WorkflowEngine:
 
         semaphore = asyncio.Semaphore(step.max_concurrent) if step.max_concurrent > 0 else None
 
+        # Branches that finished before an interruption keep their results;
+        # each branch is recorded as it finishes, so a resume knows them.
+        prior = run.context.get(PARALLEL_KEY) or {}
+        reuse = set(prior.get("done") or []) if prior.get("resumed") == step.id else set()
+        run.context[PARALLEL_KEY] = {"step": step.id, "done": sorted(reuse)}
+
         async def run_branch(branch: WorkflowStepDef) -> WorkflowStepResult:
+            if branch.id in reuse:
+                return _result_from_context(branch, run.context["steps"].get(branch.id) or {})
+            branch_result = await attempt_branch(branch)
+            run.context["steps"][branch.id] = _step_context(branch_result)
+            run.context[PARALLEL_KEY]["done"].append(branch.id)
+            self._persist_step(run, branch_result)
+            return branch_result
+
+        async def attempt_branch(branch: WorkflowStepDef) -> WorkflowStepResult:
             async def once() -> WorkflowStepResult:
                 if semaphore is None:
                     return await self._execute_single_step(branch, run, wf)
@@ -1324,17 +1587,10 @@ class WorkflowEngine:
 
         branch_results = await asyncio.gather(*(run_branch(b) for b in step.parallel_steps))
 
+        run.context.pop(PARALLEL_KEY, None)
         failed = []
         for branch, branch_result in zip(step.parallel_steps, branch_results, strict=True):
             run.step_results.append(branch_result)
-            run.context["steps"][branch.id] = {
-                "status": branch_result.status.value,
-                "output_text": branch_result.output_text or "",
-                "tool_output": branch_result.tool_output,
-                "condition_branch": branch_result.condition_branch,
-                "agent_run_id": branch_result.agent_run_id,
-            }
-            self._persist_step(run, branch_result)
             if branch_result.status == WorkflowStepStatus.FAILED:
                 failed.append(branch.id)
 
@@ -1469,7 +1725,7 @@ class WorkflowEngine:
     ) -> None:
         """Execute an agent step via runner.execute()."""
         from robothor.engine.config import load_agent_config_or_reason
-        from robothor.engine.dedup import release, try_acquire
+        from robothor.engine.dedup import release
         from robothor.engine.delivery import deliver
 
         # `_or_reason`: a refused manifest is a FAILED step with a reason the
@@ -1482,15 +1738,24 @@ class WorkflowEngine:
             result.error_message = reason
             return
 
-        # Prevent overlap with cron-triggered or other workflow-triggered runs
-        if not await try_acquire(step.agent_id):
-            logger.info(
-                "Agent %s already running, skipping workflow step %s",
-                step.agent_id,
-                step.id,
+        # Prevent overlap with cron-triggered or other workflow-triggered runs.
+        # One instance by default; an isolated agent may allow more. A busy
+        # agent is waited for, never skipped: a skipped step would let the
+        # run read completed with the agent's work not done.
+        waited = time.monotonic()
+        held = await self._acquire_agent_instance(step, run, agent_config.parallel_instances)
+        if held is None:
+            result.status = WorkflowStepStatus.FAILED
+            result.error_message = (
+                f"Agent {step.agent_id} busy: still running after "
+                f"{time.monotonic() - waited:.0f}s of waiting, inside the workflow deadline"
             )
-            result.status = WorkflowStepStatus.SKIPPED
-            result.error_message = f"Agent {step.agent_id} already running"
+            logger.warning(
+                "Workflow %s step %s failed: %s",
+                _sanitize(run.workflow_id),
+                step.id,
+                result.error_message,
+            )
             return
 
         try:
@@ -1521,7 +1786,60 @@ class WorkflowEngine:
                 result.status = WorkflowStepStatus.FAILED
                 result.error_message = agent_run.error_message or agent_run.status.value
         finally:
-            await release(step.agent_id)
+            await release(held)
+
+    async def _acquire_agent_instance(
+        self, step: WorkflowStepDef, run: WorkflowRun, instances: int
+    ) -> str | None:
+        """Take the lock the step's agent runs under; None when it stayed busy.
+
+        In a workflow with a ``concurrency_key`` the step takes a lock of its
+        own run, the way a sub-agent spawn does: runs for different keys then
+        run the agent at once (one run per key is the workflow's own lock),
+        and the agent's own lock stays with its cron, hook and chat runs.
+
+        Otherwise it takes a free instance lock of the agent, looking again
+        with backoff while every instance is busy, until the workflow's
+        deadline less :data:`AGENT_BUSY_DEADLINE_MARGIN_SECONDS`, with its
+        lane slot given back for the wait.
+        """
+        from robothor.engine.dedup import release, try_acquire, try_acquire_instance
+
+        wf = self._workflows.get(run.workflow_id)
+        if wf is not None and wf.concurrency_key:
+            own = f"wfrun:{run.id}:{step.id}:{step.agent_id}"
+            return own if await try_acquire(own) else None
+
+        deadline = workflow_budget.current_deadline()
+        until = (
+            time.monotonic() + deadline.remaining() - AGENT_BUSY_DEADLINE_MARGIN_SECONDS
+            if deadline is not None
+            else None
+        )
+        held = await try_acquire_instance(step.agent_id, instances)
+        if held is not None:
+            return held
+        # The run's lane slot is given back while it waits: the run holding
+        # the agent (a cron run takes the agent's lock before its slot) may be
+        # queued for that very slot.
+        from robothor.engine.lanes import lend_slot
+
+        pause = AGENT_INSTANCE_WAIT_SECONDS
+        try:
+            async with lend_slot():
+                while (held := await try_acquire_instance(step.agent_id, instances)) is None:
+                    left = None if until is None else until - time.monotonic()
+                    if left is not None and left <= 0:
+                        return None
+                    await asyncio.sleep(pause if left is None else min(pause, left))
+                    pause = min(pause * 2, AGENT_INSTANCE_MAX_WAIT_SECONDS)
+        except BaseException:
+            # Cancelled (the deadline, a stop) while queued for the slot again
+            # after taking the lock: the caller never sees the lock to free it.
+            if held is not None:
+                await release(held)
+            raise
+        return held
 
     def _workflow_guardrails(self, rate_limit_per_minute: int = 0) -> Any:
         """Baseline guardrails for workflow tool steps.
@@ -1679,6 +1997,247 @@ class WorkflowEngine:
 
     # ── Approval ───────────────────────────────────────────────────────
 
+    @property
+    def _unwritten(self) -> dict[str, WorkflowRun]:
+        """Runs that ended here whose end the database did not take, to write again."""
+        runs: dict[str, WorkflowRun] = self.__dict__.setdefault("_unwritten_ends", {})
+        return runs
+
+    def _record_end(self, run: WorkflowRun) -> None:
+        """Persist the run's end; one the database refused is written again on the next scan.
+
+        Not resumed: its steps ran, and a live engine never resumes its own runs.
+        """
+        if self._persist_run_end(run) is False and RESUME_KEY in run.context:
+            self._unwritten[run.id] = run
+        else:
+            self._unwritten.pop(run.id, None)
+
+    def _taken_over(self, run: WorkflowRun) -> WorkflowRun:
+        """Another engine claimed this run (this one looked dead to it): stop here."""
+        logger.warning(
+            "Workflow %s run %s was claimed by another engine: this one stops; the other "
+            "carries it on",
+            _sanitize(run.workflow_id),
+            run.id,
+        )
+        return run
+
+    def _close_cancelled(self, run: WorkflowRun) -> None:
+        """Record a run an engine stop cut off that does not resume as cancelled.
+
+        Without this finalizer the DB row stays 'running' forever (the 2026-08
+        diagnosis found 29 immortal orphans, oldest 171 days old).
+        """
+        run.status = RunStatus.CANCELLED
+        run.error_message = "Cancelled: engine shutdown mid-run"
+        run.completed_at = datetime.now(UTC)
+        if run.started_at:
+            run.duration_ms = int((run.completed_at - run.started_at).total_seconds() * 1000)
+        self._close_orphan_steps(run, run.error_message)
+        self._persist_run_end(run)
+        logger.warning(
+            "Workflow %s cancelled mid-run (engine shutdown), run=%s",
+            _sanitize(run.workflow_id),
+            run.id,
+        )
+
+    def _interrupted(self, run: WorkflowRun) -> bool:
+        """Whether a run cancelled mid-run is left to resume; says so when it is.
+
+        A hook or cron run that had started: its row stays ``running`` with
+        its context as of its last completed step, and the step in flight
+        stays ``running`` too, until an engine claims the run.
+        """
+        if run.status != RunStatus.RUNNING or not _resumable(run):
+            return False
+        logger.warning(
+            "Workflow %s interrupted mid-run (engine shutdown), run=%s: it resumes at the "
+            "next start from the first step that had not completed",
+            _sanitize(run.workflow_id),
+            run.id,
+        )
+        return True
+
+    async def resume_interrupted_runs(self) -> list[asyncio.Task[ResumeClaim]]:
+        """Resume this tenant's runs an engine stop or crash left behind.
+
+        Called at start and on the watchdog's tick (a replica that died leaves
+        runs a live one must pick up). A run is resumed only once no live
+        engine owns it. Returns the resumes started.
+        """
+        for run in list(self._unwritten.values()):
+            self._record_end(run)
+        store = self._resume_store
+        try:
+            await asyncio.to_thread(store.hold, self.owner)
+            found = await asyncio.to_thread(store.interrupted)
+        except Exception as e:
+            logger.warning("Interrupted workflow run scan failed: %s", _sanitize(e))
+            return []
+        return [
+            self._resume_task(run_id)
+            for run_id, _owner in found
+            if run_id not in self._live and run_id not in self._resuming
+        ]
+
+    async def resume_interrupted(self, run_id: str) -> ResumeClaim:
+        """Resume one interrupted run and wait for it; joins a resume already under way.
+
+        The outcome is ``resumed`` (``run`` is the run as it ended), or why it
+        was not: ``live``, ``finished``, ``unknown`` (:class:`ResumeClaim`),
+        ``error`` (the database could not be asked; try again).
+        """
+        # Shielded: a waiter that gives up (a backlog stopping) does not stop
+        # the run for the others; an engine stop cancels the task itself.
+        return await asyncio.shield(self._resume_task(run_id))
+
+    def _resume_task(self, run_id: str) -> asyncio.Task[ResumeClaim]:
+        task = self._resuming.get(run_id)
+        if task is None:
+            task = asyncio.create_task(
+                self._resume_interrupted(run_id), name=f"workflow-resume:{run_id}"
+            )
+            self._resuming[run_id] = task
+
+            def _done(t: asyncio.Task[ResumeClaim], run_id: str = run_id) -> None:
+                if self._resuming.get(run_id) is t:
+                    del self._resuming[run_id]
+
+            task.add_done_callback(_done)
+        return task
+
+    async def _resume_interrupted(self, run_id: str) -> ResumeClaim:
+        from robothor.engine.dedup import release
+
+        try:
+            claim = await asyncio.to_thread(self._resume_store.claim, run_id, self.owner)
+        except Exception as e:
+            logger.warning("Cannot claim interrupted run %s: %s", run_id, _sanitize(e))
+            return ResumeClaim(outcome="error")
+        if claim.outcome != "claimed" or claim.run is None:
+            return claim
+        run = claim.run
+        # Engine-driven, like a cron or hook run: the service identity.
+        run.user_id = f"service:workflow:{run.workflow_id}"
+        run.user_role = "service"
+        run.step_results = [
+            WorkflowStepResult(
+                step_id=r[0], step_type=WorkflowStepType(r[1]), status=WorkflowStepStatus(r[2])
+            )
+            for r in run.context.get(RESULTS_KEY) or []
+        ]
+        run.context.setdefault("steps", {})
+        run.context[IN_FLIGHT_STEP_KEY] = []
+        in_flight = [step_id for step_id, _ in claim.in_flight]
+        agent_steps = [step_id for step_id, kind in claim.in_flight if kind == "agent"]
+        if agent_steps:
+            reason = (
+                f"Cancelled: superseded by workflow resume of run {run.id}; "
+                "the step runs again as a new agent run"
+            )
+            try:
+                await asyncio.to_thread(
+                    self._resume_store.supersede_agent_runs, run, agent_steps, reason
+                )
+            except Exception as e:
+                logger.warning(
+                    "Could not close the interrupted agent runs of run %s: %s",
+                    run.id,
+                    _sanitize(e),
+                )
+
+        if not _resumable(run):
+            # Started by hand, an agent or a fleet schedule: its caller is gone
+            # and only that caller may start it again.
+            run.status = RunStatus.CANCELLED
+            run.error_message = (
+                f"Cancelled: engine restarted mid-run; {run.trigger_type or 'manual'} "
+                "runs are not resumed"
+            )
+            return ResumeClaim(outcome="resumed", run=self._finish_resumed(run))
+        cursor = run.context.get(CURSOR_KEY)
+        at = ", ".join(f"'{s}'" for s in in_flight) or f"'{cursor or 'start'}'"
+        wf = self._workflows.get(run.workflow_id)
+        if wf is None:
+            run.status = RunStatus.FAILED
+            run.error_message = (
+                f"Interrupted, and not resumed: workflow {run.workflow_id} is no longer loaded"
+            )
+            return ResumeClaim(outcome="resumed", run=self._finish_resumed(run))
+        if claim.resumes > MAX_WORKFLOW_RESUMES:
+            run.status = RunStatus.FAILED
+            run.error_message = (
+                f"Interrupted by an engine stop or crash {claim.resumes} times, with "
+                f"step(s) {at} in flight: the resume limit is {MAX_WORKFLOW_RESUMES}, "
+                "so the run is not resumed again"
+            )
+            logger.error("Workflow %s run %s: %s", _sanitize(wf.id), run.id, run.error_message)
+            return ResumeClaim(outcome="resumed", run=self._finish_resumed(run))
+
+        logger.info(
+            "Resuming interrupted workflow %s at step %s (run=%s, resume %d of %d)",
+            _sanitize(wf.id),
+            at,
+            run.id,
+            claim.resumes,
+            MAX_WORKFLOW_RESUMES,
+        )
+        # None: no step had completed, so the run starts again at its first.
+        start = cursor if cursor is not None else (wf.steps[0].id if wf.steps else "")
+        parallel = run.context.get(PARALLEL_KEY)
+        if isinstance(parallel, dict) and start and parallel.get("step") == start:
+            parallel["resumed"] = start
+        key = None
+        if wf.concurrency_key:
+            event_context = {k: v for k, v in run.context.items() if k != "steps"}
+            key = render_concurrency_key(wf.concurrency_key, {"steps": {}, **event_context})
+        dedup_key = _run_lock_key(wf, key)
+        self._live.add(run.id)
+        held = False
+        try:
+            # Its place: one run per workflow (or per key) at a time, as before.
+            if dedup_key is not None:
+                await self._wait_for_run_lock(dedup_key)
+                held = True
+            try:
+                async with run_slot(Lane.HOOKS if _overlaps(wf) else Lane.BACKGROUND):
+                    with workflow_budget.workflow_deadline(wf.id, wf.timeout_seconds):
+                        async with asyncio.timeout(wf.timeout_seconds):
+                            if start:  # "": every step had completed
+                                await self._execute_steps(run, wf, start_step_id=start)
+            except TimeoutError:
+                run.status = RunStatus.TIMEOUT
+                run.error_message = f"{self._timeout_message(run, wf)} (resumed)"
+                self._close_orphan_steps(run, run.error_message)
+            except asyncio.CancelledError:
+                self._interrupted(run)
+                raise
+            except RunTakenOver:
+                return ResumeClaim(outcome="live", run=self._taken_over(run))
+            except Exception as e:
+                run.status = RunStatus.FAILED
+                run.error_message = str(e)
+                logger.error("Resumed workflow %s failed: %s", _sanitize(wf.id), _sanitize(e))
+            if run.status == RunStatus.AWAITING_APPROVAL:
+                self._record_end(run)
+                return ResumeClaim(outcome="resumed", run=run)
+            return ResumeClaim(outcome="resumed", run=self._finish_resumed(run))
+        finally:
+            self._live.discard(run.id)
+            if held and dedup_key is not None:
+                await release(dedup_key)
+
+    @staticmethod
+    async def _wait_for_run_lock(key: str) -> None:
+        """Take a run lock, waiting while another run holds it."""
+        from robothor.engine.dedup import try_acquire
+
+        pause = 0.5
+        while not await try_acquire(key):
+            await asyncio.sleep(pause)
+            pause = min(pause * 2, 5.0)
+
     async def resume_run(self, run_id: str) -> WorkflowRun | None:
         """Re-enter a suspended run at the step that asked for approval.
 
@@ -1708,7 +2267,9 @@ class WorkflowEngine:
             run_id,
         )
         run.status = RunStatus.RUNNING
-        run.context.pop("_resume_step", None)
+        # The resume point stays in the context the steps persist until the
+        # run leaves this gate for good: an engine stop meanwhile leaves the
+        # run suspended at its gate, to be resumed there again.
 
         try:
             # A resumed run gets a fresh budget (the approval wait is not work),
@@ -1731,6 +2292,11 @@ class WorkflowEngine:
             self._persist_run_end(run)
             return run
 
+        run.context.pop("_resume_step", None)
+        return self._finish_resumed(run)
+
+    def _finish_resumed(self, run: WorkflowRun) -> WorkflowRun:
+        """Settle and record a resumed run that has stopped running."""
         run.completed_at = datetime.now(UTC)
         if run.started_at:
             # Wall-clock from the ORIGINAL start, which for an approved run
@@ -1742,7 +2308,7 @@ class WorkflowEngine:
             failed = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.FAILED)
             run.status = RunStatus.FAILED if failed > 0 else RunStatus.COMPLETED
 
-        self._persist_run_end(run)
+        self._record_end(run)
         logger.info(
             "Resumed workflow complete: %s status=%s",
             _sanitize(run.workflow_id),
@@ -2047,8 +2613,8 @@ class WorkflowEngine:
                 cur.execute(
                     """INSERT INTO workflow_runs
                        (id, tenant_id, workflow_id, trigger_type, trigger_detail,
-                        correlation_id, status, steps_total, started_at)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                        correlation_id, status, steps_total, started_at, context)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (
                         run.id,
                         run.tenant_id,
@@ -2059,6 +2625,9 @@ class WorkflowEngine:
                         run.status.value,
                         len(wf.steps),
                         run.started_at,
+                        # The event and the owner, from the start: a run that
+                        # dies in its first step resumes with them.
+                        _run_context_json(run),
                     ),
                 )
                 conn.commit()
@@ -2082,7 +2651,7 @@ class WorkflowEngine:
         except Exception as e:
             logger.warning("Failed to mark workflow run running: %s", e)
 
-    def _persist_run_end(self, run: WorkflowRun) -> None:
+    def _persist_run_end(self, run: WorkflowRun) -> bool:
         """Update workflow run with final status."""
         try:
             from robothor.db.connection import get_connection
@@ -2108,13 +2677,15 @@ class WorkflowEngine:
                         failed,
                         skipped,
                         run.error_message,
-                        json.dumps(run.context, default=str),
+                        _run_context_json(run),
                         run.id,
                     ),
                 )
                 conn.commit()
+            return True
         except Exception as e:
             logger.warning("Failed to persist workflow run end: %s", e)
+            return False
 
     def _persist_step_start(
         self, run: WorkflowRun, result: WorkflowStepResult, *, redispatch: bool = False
@@ -2223,6 +2794,7 @@ class WorkflowEngine:
         """
         if result.status == WorkflowStepStatus.FAILED:
             _log_step_failure(run, result)
+        taken = False
         try:
             from robothor.db.connection import get_connection
             from robothor.engine.guardrails import redact_secrets
@@ -2240,6 +2812,29 @@ class WorkflowEngine:
 
             with get_connection() as conn:
                 cur = conn.cursor()
+                # The run's context first, fenced on its owner: when another
+                # engine has claimed the run, nothing more of it is written
+                # here, and this engine stops (RunTakenOver). With the step's
+                # row, in one commit: what a resumed run reads back
+                # (completed steps' outputs, where to go on) is never behind
+                # the rows that say a step completed.
+                owner = (run.context.get(RESUME_KEY) or {}).get("owner", "")
+                cur.execute(
+                    "UPDATE workflow_runs SET context = %s WHERE id = %s "
+                    "AND (%s = '' OR context->'_resume'->>'owner' = %s)",
+                    (_run_context_json(run), run.id, owner, owner),
+                )
+                if not cur.rowcount and owner:
+                    # No row at all (the run's start write was lost) is not a
+                    # takeover: the step is written and the run goes on.
+                    cur.execute(
+                        "SELECT context->'_resume'->>'owner' FROM workflow_runs WHERE id = %s",
+                        (run.id,),
+                    )
+                    if cur.fetchone() is not None:
+                        conn.rollback()
+                        taken = True
+                        return
                 cur.execute(
                     """UPDATE workflow_run_steps
                        SET status = %s, agent_run_id = %s, tool_output = %s,
@@ -2291,6 +2886,9 @@ class WorkflowEngine:
                 conn.commit()
         except Exception as e:
             logger.warning("Failed to persist workflow step: %s", e)
+        finally:
+            if taken:
+                raise RunTakenOver(run.id)
 
 
 def _log_step_failure(run: WorkflowRun, result: WorkflowStepResult) -> None:
@@ -2315,3 +2913,42 @@ def _log_step_failure(run: WorkflowRun, result: WorkflowStepResult) -> None:
                 **scope_fields(run.tenant_id),
             ),
         )
+
+
+def _step_context(result: WorkflowStepResult) -> dict[str, Any]:
+    """A finished step as later steps' templates read it (``steps.<id>``)."""
+    return {
+        "status": result.status.value,
+        "output_text": result.output_text or "",
+        "tool_output": result.tool_output,
+        "condition_branch": result.condition_branch,
+        "agent_run_id": result.agent_run_id,
+    }
+
+
+def _result_from_context(step: WorkflowStepDef, entry: dict[str, Any]) -> WorkflowStepResult:
+    """A step's result rebuilt from its stored context entry (a resumed run)."""
+    return WorkflowStepResult(
+        step_id=step.id,
+        step_type=step.type,
+        status=WorkflowStepStatus(entry.get("status") or WorkflowStepStatus.COMPLETED.value),
+        output_text=entry.get("output_text") or None,
+        tool_output=entry.get("tool_output"),
+        condition_branch=entry.get("condition_branch"),
+        agent_run_id=entry.get("agent_run_id"),
+    )
+
+
+def _run_context_json(run: WorkflowRun) -> str:
+    """The run's context as stored in ``workflow_runs.context``."""
+    return json.dumps(_jsonb_safe(run.context), default=str)
+
+
+def _resumable(run: WorkflowRun) -> bool:
+    """Whether the run resumes after an interruption (a hook or cron run).
+
+    A marker without the flag was written before it existed, by a hook or
+    cron run: resumable.
+    """
+    marker = run.context.get(RESUME_KEY)
+    return isinstance(marker, dict) and marker.get("resumable", True) is not False

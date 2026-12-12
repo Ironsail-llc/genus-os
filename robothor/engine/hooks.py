@@ -1243,8 +1243,9 @@ class EventHooks:
         """Hand an event to the workflow's backlog, which runs it in turn.
 
         The event is the run's ``event`` context, so steps can template its
-        fields. A workflow that is neither ``concurrent`` nor
-        ``requeue_if_busy`` on this trigger keeps its old contract: an event
+        fields. A workflow that is neither ``concurrent``, keyed
+        (``concurrency_key``) nor ``requeue_if_busy`` on this trigger keeps
+        its old contract: an event
         that arrives while a run of it is in flight is dropped. Every other
         event waits in the backlog, in arrival order, for as long as the
         workflow is busy or the tool-call rate limit is full.
@@ -1268,6 +1269,7 @@ class EventHooks:
             return
         if (
             not wf.concurrent
+            and not wf.concurrency_key
             and not _requeues_when_busy(wf, stream, event_type)
             and is_running(f"workflow:{workflow_id}")
         ):

@@ -532,34 +532,9 @@ def _slow_second_step(b: Burst) -> asyncio.Event:
     return gate
 
 
-class TestAStartedRunIsNeverStartedAgain:
-    """Only a run that never started may be replayed: one cut off mid-run acted already."""
-
-    @pytest.mark.asyncio
-    async def test_a_run_cut_off_by_a_stop_is_not_run_again(self, engine_config, vt, caplog):
-        import logging
-
-        b = Burst(engine_config, vt, _two_steps())
-        gate = _slow_second_step(b)
-        await b.publish(2)
-        await vt.run_until(lambda: "evt-0:s2" in b.handled())
-
-        # The engine stops while evt-0 is in step 2; evt-1 has not started.
-        await b.hooks.backlog.stop(timeout=0)
-        gate.set()
-        b.hooks = b.new_hooks()
-        with caplog.at_level(logging.WARNING, logger="robothor.engine.workflow_backlog"):
-            await b.hooks.resume_workflow_backlog(b.redis)
-            await vt.run_until()
-
-        handled = b.handled()
-        assert handled.count("evt-0:s1") == 1  # its send is never made twice
-        assert handled.count("evt-0:s2") == 1
-        # The run that had not started is not lost: it runs, once, in full.
-        assert handled.count("evt-1:s1") == 1 and handled.count("evt-1:s2") == 1
-        closed = [r.getMessage() for r in caplog.records if "evt-0" in r.getMessage()]
-        assert closed and "order-flow" in closed[0]
-        assert await b.redis.xlen(b.hooks.backlog.key("order-flow")) == 0
+class TestAStartedRunIsNeverStartedTwice:
+    """A run another replica holds is not started again (a stopped run resumes:
+    ``test_workflow_resume``)."""
 
     @pytest.mark.asyncio
     async def test_a_new_leader_does_not_start_a_run_another_replica_holds(
