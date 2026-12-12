@@ -2619,7 +2619,8 @@ def update_task(
 
     Accepted: title, body, status, due_at, person_id, company_id,
               created_by_agent, assigned_to_agent, priority, tags,
-              parent_task_id, resolved_at, resolution, requires_human.
+              parent_task_id, resolved_at, resolution, requires_human,
+              follow_up_at (an explicit None clears it).
 
     When a status transition is requested:
     - Validates against VALID_TRANSITIONS
@@ -2657,6 +2658,10 @@ def update_task(
         if key in fields and fields[key] is not None:
             sets.append(f"{col} = %s")
             vals.append(fields[key])
+    # An explicit follow_up_at=None clears it (disarms task.due); every other
+    # None field means "leave alone".
+    if "follow_up_at" in fields and fields["follow_up_at"] is None:
+        sets.append("follow_up_at = NULL")
     # tags needs special handling (array type)
     if "tags" in fields and fields["tags"] is not None:
         sets.append("tags = %s")
@@ -3395,25 +3400,35 @@ def remove_goal_metric_target(
 
 
 def resurface_due_followups(tenant_id: str = DEFAULT_TENANT) -> list[str]:
-    """Clear follow_up_at on tasks whose snooze time has passed.
+    """Clear follow_up_at on tasks whose snooze time has passed, emitting ``task.due``.
 
     For each task where ``follow_up_at <= NOW()`` AND status is still
-    actionable (TODO/IN_PROGRESS/REVIEW), clear ``follow_up_at`` and write a
-    history row attributing the resurface to ``system:follow_up``. The task
-    then flows back into the normal thread pool / drain queue.
+    actionable (TODO/IN_PROGRESS/REVIEW), publish ``task.due`` on the ``crm``
+    stream, clear ``follow_up_at`` and write a history row attributing the
+    resurface to ``system:follow_up``. The task then flows back into the
+    normal thread pool / drain queue.
 
-    Called at the start of every scout beat and drain cycle.
+    The cleared column is the record that the event fired, so each
+    ``(task, follow_up_at)`` emits once, across ticks, replicas (the rows are
+    locked) and restarts; setting a new ``follow_up_at`` arms the task again.
+    A publish the bus did not take leaves that task, and every task after it
+    in this tick, armed for the next tick: one refused publish per tick.
 
-    Returns the list of task ids that were resurfaced (for the caller's
-    digest — scout includes them in its "Resurfaced from follow-up" line).
+    Called every minute by the daemon watchdog and at the start of every
+    scout beat and drain cycle.
+
+    Returns the list of task ids that were resurfaced.
     """
+    from robothor.events import bus
+
     resurfaced: list[str] = []
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             cur.execute(
                 """
-                SELECT id::text AS id, status, follow_up_at
+                SELECT id::text AS id, status, follow_up_at, tags, assigned_to_agent,
+                       person_id::text AS person_id, company_id::text AS company_id
                 FROM crm_tasks
                 WHERE tenant_id = %s
                   AND deleted_at IS NULL
@@ -3425,11 +3440,34 @@ def resurface_due_followups(tenant_id: str = DEFAULT_TENANT) -> list[str]:
                 (tenant_id,),
             )
             rows = cur.fetchall()
-            if not rows:
+            fired: list[dict[str, Any]] = []
+            for r in rows:
+                msg_id = bus.publish(
+                    "crm",
+                    "task.due",
+                    {
+                        "task_id": r["id"],
+                        "tags": list(r.get("tags") or []),
+                        "assigned_to_agent": r.get("assigned_to_agent"),
+                        "person_id": r.get("person_id"),
+                        "company_id": r.get("company_id"),
+                        "follow_up_at": r["follow_up_at"].isoformat(),
+                    },
+                    source="crm_dal",
+                    actor="system:follow_up",
+                    tenant_id=tenant_id,
+                )
+                if msg_id is None and bus.EVENT_BUS_ENABLED:
+                    # The bus refused it (Redis down): every later publish is
+                    # another connection attempt made under these row locks.
+                    # Stop here; the rest stay armed for the next tick.
+                    break
+                fired.append(r)
+            if not fired:
                 conn.commit()
                 return []
 
-            ids = [r["id"] for r in rows]
+            ids = [r["id"] for r in fired]
             # Clear follow_up_at in bulk. Cast to uuid[] so psycopg doesn't
             # compare uuid against text.
             cur.execute(
@@ -3443,7 +3481,7 @@ def resurface_due_followups(tenant_id: str = DEFAULT_TENANT) -> list[str]:
             # Record one history row per resurfaced task for provenance.
             # to_status is NOT NULL on crm_task_history — resurface isn't a
             # status change, so we echo the current status as both from/to.
-            for r in rows:
+            for r in fired:
                 _record_transition(
                     cur,
                     r["id"],

@@ -556,6 +556,10 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                         "default": "TODO",
                     },
                     "dueAt": {"type": "string", "description": "Due date (ISO 8601)"},
+                    "followUpAt": {
+                        "type": "string",
+                        "description": "ISO 8601 with timezone; emits task.due",
+                    },
                     "personId": {"type": "string", "description": "Person UUID to link"},
                     "companyId": {"type": "string", "description": "Company UUID to link"},
                     "assignedToAgent": {
@@ -652,6 +656,10 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "body": {"type": "string"},
                     "status": {"type": "string"},
                     "dueAt": {"type": "string"},
+                    "followUpAt": {
+                        "type": "string",
+                        "description": "ISO 8601 with timezone; emits task.due; null clears",
+                    },
                     "personId": {"type": "string"},
                     "companyId": {"type": "string"},
                     "assignedToAgent": {"type": "string", "description": "Reassign to agent"},
@@ -1415,8 +1423,13 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
 
     elif name == "create_task":
         from robothor.crm.dal import create_task
+        from robothor.crm.validation import parse_follow_up_at
 
+        follow_up_at, follow_up_error = parse_follow_up_at(arguments.get("followUpAt"))
+        if follow_up_error:
+            return {"error": follow_up_error}
         task_id = create_task(
+            follow_up_at=follow_up_at,
             title=arguments.get("title", ""),
             body=arguments.get("body"),
             status=arguments.get("status", "TODO"),
@@ -1491,6 +1504,13 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             for arg_key, dal_key in field_map.items()
             if arg_key in arguments
         }
+        if "followUpAt" in arguments:
+            from robothor.crm.validation import parse_follow_up_at
+
+            follow_up_at, follow_up_error = parse_follow_up_at(arguments["followUpAt"])
+            if follow_up_error:
+                return {"error": follow_up_error}
+            kwargs["follow_up_at"] = follow_up_at  # None clears it
         return {"success": update_task(tid, **kwargs), "id": tid}
 
     elif name == "delete_task":
