@@ -643,7 +643,7 @@ def _audit_outward_held(name: str, args: dict[str, Any], ctx: ToolContext) -> No
 
         details: dict[str, Any] = {"run_id": ctx.run_id, "mode": current_mode()}
         if name not in _DIGEST_ONLY_TOOLS and declared_target(name):
-            details["target"] = target_of(name, args)
+            details["target"] = target_of(name, args, agent_id=ctx.agent_id)
         details["args_digest"] = args_digest(args)
         get_event_writer().submit(
             log_event,
