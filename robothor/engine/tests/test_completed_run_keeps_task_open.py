@@ -264,9 +264,11 @@ def test_failed_run_handling_is_unchanged(store, status):
     _finalize(status=status)
 
     updates = [w["update"] for w in store["writes"] if "update" in w]
-    assert updates == [
-        {"status": "TODO", "tags": [AGENT, "failed", status.value], "tenant_id": "test-tenant"}
-    ]
+    # The outcome tags are merged into the task's own (task-tags-merged branch).
+    merged = list(
+        dict.fromkeys(["escalation", "case:42", "billing", AGENT, "failed", status.value])
+    )
+    assert updates == [{"status": "TODO", "tags": merged, "tenant_id": "test-tenant"}]
     assert _resolutions(store) == []
 
 
@@ -364,10 +366,6 @@ def test_follow_up_chain_keeps_one_open_task_for_the_case(store):
     assert _resolutions(store) == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a failed run still replaces the task's tags; passes once it merges them",
-)
 def test_case_tag_survives_a_failed_run_then_a_follow_up_run(store):
     _finalize(status=RunStatus.FAILED)
     store["status"] = "IN_PROGRESS"
