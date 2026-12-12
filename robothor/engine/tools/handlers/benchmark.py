@@ -260,6 +260,10 @@ _BENCHMARK_WITHHELD_READS: frozenset[str] = frozenset(
     # Live GitHub repository code search and file reads: a graded agent must
     # not read live repositories with the operator's token during a benchmark.
     | {"github_search_code", "github_read_file"}
+    # Reads classified read-only so they are never fenced as writes, and still
+    # withheld here as before: the REAL CRM task queue, and the instance's
+    # skills (never in the benchmark allow-list).
+    | {"list_agent_tasks", "list_tasks_summary", "skill_view"}
 )
 
 
