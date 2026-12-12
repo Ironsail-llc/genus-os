@@ -1,9 +1,9 @@
 """Refuse an outbound mail that performs an act a stored preference forbids.
 
-Why this exists (Plaid, 2026-12-10): a 0.95-confidence stored preference said
-Philip does not take vendor check-in or sales-warming meetings. A task's
-``next_action`` said "send the meeting times". The task text won, an offer went
-to msheppard@plaid.com at 16:34:22 ET, and a retraction followed at 16:37:39 ET.
+Why this exists: a 0.95-confidence stored preference said the operator does
+not take vendor check-in or sales-warming meetings. A task's ``next_action``
+said "send the meeting times". The task text won, an offer went out to the
+vendor at 16:34:22 ET, and a retraction followed at 16:37:39 ET.
 Nothing between the two looked at the preference store — the answer was already
 in memory and the send needed no new information.
 
@@ -16,7 +16,7 @@ the operator's wishes. The mail path never got one. This is that counterpart —
 the engine reads the stored rule itself.
 
 Deliberately narrow, because a guard that blocks legitimate mail is worse than
-no guard: agents start routing round it, which is exactly how the Plaid
+no guard: agents start routing round it, which is exactly how that first
 retraction ended up in a second, unguardable thread. It fires only when ALL of:
 
 1. the preference is a **negation** — a positive preference ("meets vendors

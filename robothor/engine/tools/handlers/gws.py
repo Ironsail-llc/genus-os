@@ -2463,10 +2463,10 @@ def _preference_refusal(
     The mail counterpart of ``_no_auto_refusal``, which reads
     ``crm_people.scheduling_policy`` before an invite goes out. The email path
     only ever had the operator's *memory* of the rule as a guard — WORKER.md
-    says "check memory before anything leaves the building", and on 2026-12-10 a
-    0.95-confidence preference saying Philip takes no vendor check-in meetings
-    sat in the store while a task's ``next_action`` ("send the meeting times")
-    drove an offer to msheppard@plaid.com. The retraction went out three minutes
+    says "check memory before anything leaves the building", and a
+    0.95-confidence preference saying the operator takes no vendor check-in
+    meetings sat in the store while a task's ``next_action`` ("send the meeting
+    times") drove an offer out to a vendor. The retraction went three minutes
     later. A prompt instruction lost to a longer prompt is not a guardrail.
 
     Falls open when the store is unreadable: a memory outage must not stop the
