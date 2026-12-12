@@ -70,6 +70,16 @@ class TestEngineTool:
         dal.assert_not_called()
         assert "error" in result
 
+    @pytest.mark.parametrize("bad", ["false", "true", 1, 0, ["x"]])
+    async def test_non_boolean_override_is_refused_before_the_dal(self, bad):
+        """The one guard on engine-owned tags: a string "false" must not turn it on."""
+        with patch("robothor.crm.dal.update_task") as dal:
+            result = await HANDLERS["update_task"](
+                {"id": TID, "tags": ["x"], "allowDroppingEngineTags": bad}, CTX
+            )
+        dal.assert_not_called()
+        assert "allowDroppingEngineTags" in result["error"]
+
     async def test_requires_human_is_judged_on_the_tags_after_the_edit(self):
         """addTags: [payment] on a task tagged [ci] lands a task tagged payment."""
         with (
@@ -134,6 +144,17 @@ class TestMcpTool:
             "tags": ["a", "escalation"],
             "kept_engine_tags": ["escalation"],
         }
+
+    async def test_mcp_refuses_a_non_boolean_override(self):
+        from robothor.api.mcp import handle_tool_call
+
+        with patch("robothor.crm.dal.update_task") as dal:
+            result = await handle_tool_call(
+                "update_task",
+                {"id": TID, "removeTags": ["escalation"], "allowDroppingEngineTags": "false"},
+            )
+        dal.assert_not_called()
+        assert "error" in result
 
     async def test_mcp_update_without_tags_is_unchanged(self):
         from robothor.api.mcp import handle_tool_call
