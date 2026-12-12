@@ -61,7 +61,6 @@ def _finalise(status: RunStatus) -> None:
     [
         (RunStatus.FAILED, ["failed"]),
         (RunStatus.TIMEOUT, ["failed", "timeout"]),
-        (RunStatus.CANCELLED, ["cancelled"]),
     ],
 )
 def test_unsuccessful_run_keeps_existing_tags_and_adds_its_own_once(
@@ -119,3 +118,37 @@ def test_unreadable_task_is_still_reopened_without_touching_tags(task_store, mon
     assert task_store["status"] == "TODO"
     assert task_store["tags"] == ORIGINAL
     assert all("tags" not in update for update in task_store["updates"])
+
+
+@pytest.mark.parametrize("current_status", ["IN_PROGRESS", "REVIEW", "DONE"])
+def test_cancelled_run_merges_its_tag_but_leaves_the_task_status_alone(
+    task_store, current_status
+):
+    """A cancel is a restart, an operator stop or a budget kill: not a re-open."""
+    task_store["status"] = current_status
+    _finalise(RunStatus.CANCELLED)
+
+    tags = task_store["tags"]
+    assert tags[: len(ORIGINAL)] == ORIGINAL
+    assert set(tags) == {*ORIGINAL, "worker", "cancelled"}
+    assert len(tags) == len(set(tags))
+    assert task_store["status"] == current_status
+    assert all("status" not in update for update in task_store["updates"])
+
+
+def test_a_second_cancelled_run_adds_nothing(task_store):
+    _finalise(RunStatus.CANCELLED)
+    after_first = list(task_store["tags"])
+    _finalise(RunStatus.CANCELLED)
+
+    assert task_store["tags"] == after_first
+
+
+def test_cancelled_run_on_an_unreadable_task_writes_nothing(task_store, monkeypatch):
+    def broken_read(*_: Any, **__: Any) -> None:
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr("robothor.crm.dal.get_task", broken_read)
+    _finalise(RunStatus.CANCELLED)
+
+    assert task_store["updates"] == []
