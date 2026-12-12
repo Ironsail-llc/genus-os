@@ -59,7 +59,11 @@ def store(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
                 row[key] = list(value) if key == "tags" else value
         return True
 
-    def resolve_task(task_id: str, resolution: str, **kw: Any) -> bool:
+    def resolve_task(task_id: str, resolution: str, **kw: Any) -> bool | dict[str, Any]:
+        # The DAL's contract: only an IN_PROGRESS or REVIEW task can be resolved.
+        if row["status"] not in ("IN_PROGRESS", "REVIEW"):
+            row["writes"].append({"refused": resolution})
+            return {"error": f"Cannot resolve from {row['status']}", "id": task_id}
         row["writes"].append({"resolve": resolution})
         row["status"] = "DONE"
         row["resolution"] = resolution
@@ -164,20 +168,12 @@ def test_future_follow_up_holds_in_every_verification_mode(store, monkeypatch, m
     assert _resolutions(store) == []
 
 
-# ── Status the agent set itself ──
+# ── A status write is not a hold: only a future follow-up is ──
 
 
-@pytest.mark.parametrize("status", ["TODO", "REVIEW", "review"])
-def test_agent_handing_the_task_back_keeps_it_open(store, status):
-    _finalize(steps=[_update_task_step({"id": TASK_ID, "status": status})])
-
-    assert store["status"] != "DONE"
-    assert _resolutions(store) == []
-
-
-@pytest.mark.parametrize("status", ["IN_PROGRESS", "in_progress"])
-def test_protocol_in_progress_alone_closes_the_task_as_today(store, status):
-    """The task protocol marks a task IN_PROGRESS before working it; that is no hold."""
+@pytest.mark.parametrize("status", ["TODO", "REVIEW", "IN_PROGRESS"])
+def test_status_write_without_a_follow_up_closes_the_task(store, status):
+    store["status"] = status  # what the agent's update_task wrote
     _finalize(steps=[_update_task_step({"id": TASK_ID, "status": status})])
 
     assert store["status"] == "DONE"
@@ -196,73 +192,51 @@ def test_in_progress_with_a_future_follow_up_keeps_the_task_open(store):
     assert _resolutions(store) == []
 
 
-def test_retry_after_a_failed_run_closes_when_the_agent_reopens_it(store):
-    """Failed run -> TODO; next run marks IN_PROGRESS per the protocol and finishes."""
-    _finalize(status=RunStatus.FAILED)
-    assert store["status"] == "TODO"
-    store["status"] = "IN_PROGRESS"  # the agent's protocol write, applied
+@pytest.mark.parametrize("now_value", [None, "past"])
+def test_follow_up_set_in_the_run_but_gone_by_finalize_closes(store, now_value):
+    """Set in the future during the run, then cleared or passed: the row decides."""
+    set_then = _iso(timedelta(hours=1))
+    store["followUpAt"] = None if now_value is None else _iso(-timedelta(seconds=1))
 
-    _finalize(steps=[_update_task_step({"id": TASK_ID, "status": "IN_PROGRESS"})])
+    _finalize(steps=[_update_task_step({"id": TASK_ID, "followUpAt": set_then})])
 
     assert store["status"] == "DONE"
-    assert _resolutions(store) == ["Run completed: Handled."]
 
 
-def test_status_set_through_the_tool_call_wrapper_counts(store):
-    step = RunStep(
-        step_type=StepType.TOOL_CALL,
-        tool_name="tool_call",
-        tool_input={
-            "name": "update_task",
-            "arguments": {"id": TASK_ID, "status": "REVIEW"},
-        },
-        tool_output={"success": True, "id": TASK_ID},
-    )
+# ── A task in TODO (assigned, due-started, or re-opened by a failed run) ──
 
-    _finalize(steps=[step])
 
+@pytest.mark.parametrize("mode", ["off", "observe", "alert", "enforce"])
+@pytest.mark.parametrize("trigger", [TriggerType.HOOK, TriggerType.EVENT])
+def test_untouched_todo_task_is_closed(store, monkeypatch, mode, trigger):
+    """The DAL resolves only IN_PROGRESS / REVIEW; the finalizer moves TODO first."""
+    monkeypatch.setattr("robothor.engine.feature_flags.run_verification_mode", lambda: mode)
+    store["status"] = "TODO"
+
+    _finalize(trigger=trigger)
+
+    assert store["status"] == "DONE"
+    assert len(_resolutions(store)) == 1
+
+
+def test_todo_task_with_a_future_follow_up_stays_todo(store):
+    store["status"] = "TODO"
+    store["followUpAt"] = _iso(timedelta(hours=1))
+
+    _finalize()
+
+    assert store["status"] == "TODO"
     assert _resolutions(store) == []
 
 
-def test_status_set_on_another_task_does_not_hold_this_one(store):
-    _finalize(steps=[_update_task_step({"id": "other-task", "status": "REVIEW"})])
+def test_retry_after_a_failed_run_closes_without_the_agent_touching_it(store):
+    _finalize(status=RunStatus.FAILED)
+    assert store["status"] == "TODO"
 
+    _finalize()
+
+    assert store["status"] == "DONE"
     assert _resolutions(store) == ["Run completed: Handled."]
-
-
-@pytest.mark.parametrize(
-    "output",
-    [
-        {"success": False, "id": TASK_ID},
-        {"success": {"error": "bad transition"}, "id": TASK_ID},
-        {"error": "denied"},
-    ],
-)
-def test_a_status_write_that_failed_does_not_hold_the_task(store, output):
-    _finalize(steps=[_update_task_step({"id": TASK_ID, "status": "REVIEW"}, output)])
-
-    assert _resolutions(store) == ["Run completed: Handled."]
-
-
-def test_an_update_without_a_status_does_not_hold_the_task(store):
-    _finalize(steps=[_update_task_step({"id": TASK_ID, "body": "notes"})])
-
-    assert _resolutions(store) == ["Run completed: Handled."]
-
-
-@pytest.mark.parametrize(
-    ("first", "last", "held"),
-    [("IN_PROGRESS", "REVIEW", True), ("REVIEW", "IN_PROGRESS", False)],
-)
-def test_the_last_status_the_agent_set_decides(store, first, last, held):
-    steps = [
-        _update_task_step({"id": TASK_ID, "status": first}),
-        _update_task_step({"id": TASK_ID, "status": last}),
-    ]
-
-    _finalize(steps=steps)
-
-    assert (_resolutions(store) == []) is held
 
 
 # ── The agent closed it itself ──
