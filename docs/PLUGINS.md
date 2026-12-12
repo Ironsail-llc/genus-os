@@ -353,6 +353,37 @@ transition writes `operation_audit`.
 [Operations ledger](OPERATIONS.md) has the statuses, the event's payload and a
 complete workflow.
 
+## A tool that acts outside the platform
+
+An agent in `shadow` mode ([Agent Builder](AGENT_BUILDER.md#shadow-mode))
+runs every tool except the ones that reach a person or write in an external
+system; a call to one of those is recorded on the run step, with its full
+arguments, and not executed. The engine knows its own such tools. Yours it
+knows only if you say so, in your `genus.tools` payload beside `read_only`,
+`effects` and `remote`:
+
+```python
+PLUGIN = {
+    "genus_contract_version": "1.0",
+    "handlers": {"acme_lookup": acme_lookup, "acme_send_sms": acme_send_sms},
+    "read_only": ["acme_lookup"],
+    "outward": ["acme_send_sms"],
+}
+```
+
+- List a tool that sends a message to a person (text, mail, chat, call) or
+  writes in a system outside the platform. Do not list a tool that only writes
+  the platform's own records (CRM, memory, knowledge): a shadow agent still
+  makes those.
+- Undeclared means not outward, so a send tool you leave out RUNS in shadow.
+  Declare every one.
+- The rules are `read_only`'s: a list of tool names, each one a tool your
+  plugin provides. A tool cannot be both read-only and outward: a name in both
+  lists refuses the plugin, as do a foreign name and anything that is not a
+  list.
+- A workflow `tool` step is not an agent and is not affected by any agent's
+  mode.
+
 ## A write tool's target and read-back
 
 When one of your write tools returns an unknown outcome (`outcome_unknown:

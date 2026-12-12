@@ -966,6 +966,8 @@ def step_succeeded(step: Any) -> bool:
             return False
         if output.get("success") is False:
             return False
+        if output.get("shadow") is True:  # recorded in shadow mode, never run
+            return False
     return True
 
 
