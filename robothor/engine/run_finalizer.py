@@ -836,7 +836,8 @@ class RunFinalizationMixin:
         happened".
 
         Ladder (``ROBOTHOR_RUN_VERIFICATION_ENABLED`` / ``_MODE``):
-          Known pending checklist items keep the task open in every mode.
+          A task the agent left open (pending checklist, a future follow-up,
+          a status it set) or closed itself is left as it is in every mode.
           Otherwise:
           - ``off`` / ``observe``: retain legacy completion behavior.
           - ``alert``: the close still happens, but the resolution is labelled
@@ -869,9 +870,9 @@ class RunFinalizationMixin:
             if run.status != RunStatus.COMPLETED:
                 return
 
-            from robothor.engine.task_completion import keep_pending_task_open
+            from robothor.engine.task_completion import keep_completed_task_open
 
-            if keep_pending_task_open(run):
+            if keep_completed_task_open(run):
                 return
             mode = run_verification_mode()
             if mode in ("off", "observe"):

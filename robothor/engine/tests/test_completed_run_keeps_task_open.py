@@ -348,9 +348,7 @@ def test_follow_up_chain_keeps_one_open_task_for_the_case(store):
     store["tags"] = ["escalation", "case:42", *store["tags"]]
     store["followUpAt"] = follow_up
     _finalize(
-        steps=[
-            _update_task_step({"id": TASK_ID, "status": "IN_PROGRESS", "followUpAt": follow_up})
-        ]
+        steps=[_update_task_step({"id": TASK_ID, "status": "IN_PROGRESS", "followUpAt": follow_up})]
     )
 
     assert store["status"] in ("TODO", "IN_PROGRESS", "REVIEW")  # open: a due sweep can pick it
