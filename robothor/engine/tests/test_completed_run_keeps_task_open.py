@@ -167,12 +167,45 @@ def test_future_follow_up_holds_in_every_verification_mode(store, monkeypatch, m
 # ── Status the agent set itself ──
 
 
-@pytest.mark.parametrize("status", ["IN_PROGRESS", "TODO", "REVIEW", "in_progress"])
-def test_agent_setting_a_status_other_than_done_keeps_the_task_open(store, status):
+@pytest.mark.parametrize("status", ["TODO", "REVIEW", "review"])
+def test_agent_handing_the_task_back_keeps_it_open(store, status):
     _finalize(steps=[_update_task_step({"id": TASK_ID, "status": status})])
 
     assert store["status"] != "DONE"
     assert _resolutions(store) == []
+
+
+@pytest.mark.parametrize("status", ["IN_PROGRESS", "in_progress"])
+def test_protocol_in_progress_alone_closes_the_task_as_today(store, status):
+    """The task protocol marks a task IN_PROGRESS before working it; that is no hold."""
+    _finalize(steps=[_update_task_step({"id": TASK_ID, "status": status})])
+
+    assert store["status"] == "DONE"
+    assert _resolutions(store) == ["Run completed: Handled."]
+
+
+def test_in_progress_with_a_future_follow_up_keeps_the_task_open(store):
+    follow_up = _iso(timedelta(hours=1))
+    store["followUpAt"] = follow_up
+
+    _finalize(
+        steps=[_update_task_step({"id": TASK_ID, "status": "IN_PROGRESS", "followUpAt": follow_up})]
+    )
+
+    assert store["status"] == "IN_PROGRESS"
+    assert _resolutions(store) == []
+
+
+def test_retry_after_a_failed_run_closes_when_the_agent_reopens_it(store):
+    """Failed run -> TODO; next run marks IN_PROGRESS per the protocol and finishes."""
+    _finalize(status=RunStatus.FAILED)
+    assert store["status"] == "TODO"
+    store["status"] = "IN_PROGRESS"  # the agent's protocol write, applied
+
+    _finalize(steps=[_update_task_step({"id": TASK_ID, "status": "IN_PROGRESS"})])
+
+    assert store["status"] == "DONE"
+    assert _resolutions(store) == ["Run completed: Handled."]
 
 
 def test_status_set_through_the_tool_call_wrapper_counts(store):
@@ -181,7 +214,7 @@ def test_status_set_through_the_tool_call_wrapper_counts(store):
         tool_name="tool_call",
         tool_input={
             "name": "update_task",
-            "arguments": {"id": TASK_ID, "status": "IN_PROGRESS"},
+            "arguments": {"id": TASK_ID, "status": "REVIEW"},
         },
         tool_output={"success": True, "id": TASK_ID},
     )
@@ -192,7 +225,7 @@ def test_status_set_through_the_tool_call_wrapper_counts(store):
 
 
 def test_status_set_on_another_task_does_not_hold_this_one(store):
-    _finalize(steps=[_update_task_step({"id": "other-task", "status": "IN_PROGRESS"})])
+    _finalize(steps=[_update_task_step({"id": "other-task", "status": "REVIEW"})])
 
     assert _resolutions(store) == ["Run completed: Handled."]
 
@@ -206,7 +239,7 @@ def test_status_set_on_another_task_does_not_hold_this_one(store):
     ],
 )
 def test_a_status_write_that_failed_does_not_hold_the_task(store, output):
-    _finalize(steps=[_update_task_step({"id": TASK_ID, "status": "IN_PROGRESS"}, output)])
+    _finalize(steps=[_update_task_step({"id": TASK_ID, "status": "REVIEW"}, output)])
 
     assert _resolutions(store) == ["Run completed: Handled."]
 
@@ -217,19 +250,19 @@ def test_an_update_without_a_status_does_not_hold_the_task(store):
     assert _resolutions(store) == ["Run completed: Handled."]
 
 
-def test_the_last_status_the_agent_set_decides(store):
+@pytest.mark.parametrize(
+    ("first", "last", "held"),
+    [("IN_PROGRESS", "REVIEW", True), ("REVIEW", "IN_PROGRESS", False)],
+)
+def test_the_last_status_the_agent_set_decides(store, first, last, held):
     steps = [
-        _update_task_step({"id": TASK_ID, "status": "IN_PROGRESS"}),
-        _update_task_step({"id": TASK_ID, "status": "DONE", "resolution": "x"}),
+        _update_task_step({"id": TASK_ID, "status": first}),
+        _update_task_step({"id": TASK_ID, "status": last}),
     ]
-    # The fake store applied the DONE write, so the row is closed by the agent.
-    store["status"] = "DONE"
-    store["resolution"] = "closed by the agent"
 
     _finalize(steps=steps)
 
-    assert store["resolution"] == "closed by the agent"
-    assert _resolutions(store) == []
+    assert (_resolutions(store) == []) is held
 
 
 # ── The agent closed it itself ──
@@ -269,7 +302,7 @@ def test_unreadable_task_closes_as_today(store, monkeypatch):
 
     monkeypatch.setattr("robothor.crm.dal.get_task", broken)
 
-    _finalize(steps=[_update_task_step({"id": TASK_ID, "status": "IN_PROGRESS"})])
+    _finalize(steps=[_update_task_step({"id": TASK_ID, "status": "REVIEW"})])
 
     assert _resolutions(store) == ["Run completed: Handled."]
 
@@ -338,14 +371,14 @@ def test_follow_up_chain_keeps_one_open_task_for_the_case(store):
     The pieces that start the agent when the time passes (``task.due``) and
     that look a case key up when it escalates again are not in this module;
     what they need from the finalizer is that the task is still open, still
-    carries its follow-up time and its ``case:`` tag, and is the only task.
+    carries its follow-up time, and is the only task. Whether its ``case:`` tag
+    survives the failed run is the failed branch's business: see the next test.
     """
     _finalize(status=RunStatus.FAILED)
     assert store["status"] == "TODO"
 
     follow_up = _iso(timedelta(minutes=30))
     store["status"] = "IN_PROGRESS"
-    store["tags"] = ["escalation", "case:42", *store["tags"]]
     store["followUpAt"] = follow_up
     _finalize(
         steps=[_update_task_step({"id": TASK_ID, "status": "IN_PROGRESS", "followUpAt": follow_up})]
@@ -353,6 +386,18 @@ def test_follow_up_chain_keeps_one_open_task_for_the_case(store):
 
     assert store["status"] in ("TODO", "IN_PROGRESS", "REVIEW")  # open: a due sweep can pick it
     assert store["followUpAt"] == follow_up
-    assert "case:42" in store["tags"]
     assert not {"failed", AGENT} & set(store["tags"])
     assert _resolutions(store) == []
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="a failed run still replaces the task's tags; passes once it merges them",
+)
+def test_case_tag_survives_a_failed_run_then_a_follow_up_run(store):
+    _finalize(status=RunStatus.FAILED)
+    store["status"] = "IN_PROGRESS"
+    store["followUpAt"] = _iso(timedelta(minutes=30))
+    _finalize()
+
+    assert "case:42" in store["tags"]
