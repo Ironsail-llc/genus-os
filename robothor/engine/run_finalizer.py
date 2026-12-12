@@ -836,8 +836,8 @@ class RunFinalizationMixin:
         happened".
 
         Ladder (``ROBOTHOR_RUN_VERIFICATION_ENABLED`` / ``_MODE``):
-          A task the agent left open (pending checklist, a future follow-up,
-          a status it set) or closed itself is left as it is in every mode.
+          A task with pending checklist items or a future follow-up stays
+          open, one the agent closed stays closed, in every mode.
           Otherwise:
           - ``off`` / ``observe``: retain legacy completion behavior.
           - ``alert``: the close still happens, but the resolution is labelled
@@ -854,10 +854,10 @@ class RunFinalizationMixin:
         if not run.task_id:
             return
         try:
-            from robothor.crm.dal import resolve_task as dal_resolve_task
             from robothor.crm.dal import update_task as dal_update_task
             from robothor.engine.feature_flags import run_verification_mode
             from robothor.engine.models import RunStatus
+            from robothor.engine.task_completion import close_run_task
 
             if run.status in (RunStatus.FAILED, RunStatus.TIMEOUT):
                 dal_update_task(
@@ -877,7 +877,7 @@ class RunFinalizationMixin:
             mode = run_verification_mode()
             if mode in ("off", "observe"):
                 # Optional verification remains gated after the pending-work check.
-                dal_resolve_task(
+                close_run_task(
                     run.task_id,
                     resolution=f"Run completed: {(run.output_text or '')[:200]}",
                     agent_id=run.agent_id,
@@ -924,7 +924,7 @@ class RunFinalizationMixin:
                 return
 
             prefix = resolution_prefix(status)
-            dal_resolve_task(
+            close_run_task(
                 run.task_id,
                 resolution=f"{prefix} Run completed: {(run.output_text or '')[:200]}",
                 agent_id=run.agent_id,

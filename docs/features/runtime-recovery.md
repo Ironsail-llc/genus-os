@@ -51,15 +51,17 @@ stays as the agent left it when:
 
 - the agent's checklist (`todo_write`) still has pending items; the next one
   becomes the task's next action;
-- the task has a follow-up time (`follow_up_at`) in the future, however it was
-  set: the agent is waiting, and the task comes back when the time passes;
-- the last status the agent set on that task with `update_task` during the
-  run hands it back (`TODO` or `REVIEW`). Setting `IN_PROGRESS` alone does not
-  hold the task: the task protocol sets it before working a task. An agent that
-  is waiting sets a follow-up time instead;
+- the task has a follow-up time (`follow_up_at`) still in the future when the
+  run ends, however it was set: the agent is waiting, and the task comes back
+  when the time passes;
 - the task is already `DONE` or `CANCELLED`: the agent's own resolution stands.
 
-If the task cannot be read, it is closed as before. A failed or timed-out run
+Nothing else holds it. A status the agent set (`TODO`, `REVIEW`,
+`IN_PROGRESS`) does not: an agent that is waiting sets a follow-up time, and a
+follow-up cleared or passed by the end of the run does not count. A task still
+in `TODO` (assigned, or re-opened by a failed run, and never touched) is moved
+to `IN_PROGRESS` and then closed, since only an `IN_PROGRESS` or `REVIEW` task
+can be resolved. If the task cannot be read, it is closed as before. A failed or timed-out run
 re-opens the task to `TODO` and replaces its tags with the agent id, `failed`
 and the run's status (so a `case:` key it carried is lost today). The next run on that task that completes removes those failure
 tags together (`failed`, `timeout`, `agent-failed`, and the completing agent's

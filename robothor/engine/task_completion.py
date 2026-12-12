@@ -6,18 +6,19 @@ A completed turn is not always completed task work. The task stays open when:
   task's next action);
 - the task row is already DONE or CANCELLED: the agent closed it itself, and
   its own resolution stands;
-- the task row has a follow-up time in the future: the agent is waiting and
-  the follow-up brings the task back;
-- the last status the agent wrote to this task with ``update_task`` during the
-  run hands it back (``TODO`` or ``REVIEW``). ``IN_PROGRESS`` alone is not a
-  hold: the task protocol sets it before working a task, and it is the status
-  a task must have to be resolved. An agent that is waiting sets a follow-up.
+- the task row has a follow-up time in the future at finalize time: the agent
+  is waiting and the follow-up brings the task back.
 
-The follow-up time is read from the task row at finalize time, so it counts
-however it was written. The status is read from the run's own tool calls: the
-row's status cannot tell the agent's choice from the runtime's (an auto-task
-starts IN_PROGRESS), and a write of the status the task already had leaves no
-history row.
+Nothing else holds the task open. A status the agent wrote (``TODO``,
+``REVIEW``, ``IN_PROGRESS``) is not a hold: without a future follow-up nothing
+would ever start the agent on that task again. The follow-up time is read from
+the task row, so it counts however it was written, and one that was cleared or
+has passed by finalize time does not count.
+
+Closing goes through :func:`close_run_task`, which moves a ``TODO`` task to
+``IN_PROGRESS`` first: the DAL resolves only ``IN_PROGRESS`` / ``REVIEW``
+tasks, so an assigned or re-opened task the run never touched used to stay
+``TODO`` with its resolve refused.
 
 A completed run also takes off the failure tags an earlier failed run left on
 the task. Every other tag stays.
@@ -44,10 +45,6 @@ logger = logging.getLogger(__name__)
 FAILURE_TAGS: frozenset[str] = frozenset({"failed", "timeout", "agent-failed"})
 
 _CLOSED_STATUSES = frozenset({"DONE", "CANCELLED"})
-
-#: Status writes that do not hold the task open: closing it, or the protocol's
-#: "working on it" before the work.
-_NOT_A_HOLD = frozenset({"DONE", "IN_PROGRESS"})
 
 
 def capture_pending_items(run: AgentRun, session: AgentSession | None) -> None:
@@ -93,7 +90,28 @@ def keep_completed_task_open(run: AgentRun) -> bool:
         return False
     if str(task.get("status") or "").upper() in _CLOSED_STATUSES:
         return True
-    return _follow_up_pending(task.get("followUpAt")) or _agent_left_open(run)
+    return _follow_up_pending(task.get("followUpAt"))
+
+
+def close_run_task(task_id: str, *, resolution: str, agent_id: str, tenant_id: str) -> Any:
+    """Resolve the run's task, moving it from ``TODO`` to ``IN_PROGRESS`` first."""
+    from robothor.crm import dal
+
+    try:
+        task = dal.get_task(task_id, tenant_id=tenant_id)
+    except Exception as e:  # noqa: BLE001 - fall through to the plain resolve
+        logger.warning("Could not read task before closing it: %s", sanitize_log(e))
+        task = None
+    if task is not None and str(task.get("status") or "").upper() == "TODO":
+        dal.update_task(task_id, status="IN_PROGRESS", changed_by="engine", tenant_id=tenant_id)
+    result = dal.resolve_task(
+        task_id, resolution=resolution, agent_id=agent_id, tenant_id=tenant_id
+    )
+    if isinstance(result, dict) and result.get("error"):
+        logger.warning(
+            "Run task %s was not closed: %s", sanitize_log(task_id), sanitize_log(result["error"])
+        )
+    return result
 
 
 def _read_task(run: AgentRun) -> dict[str, Any] | None:
@@ -140,27 +158,3 @@ def _follow_up_pending(value: Any) -> bool:
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)
     return when > datetime.now(UTC)
-
-
-def _agent_left_open(run: AgentRun) -> bool:
-    """True when the last status the agent wrote to this task hands it back."""
-    from robothor.engine.wrapped_call import inner_call
-
-    last: str | None = None
-    for step in run.steps:
-        if not step.tool_name:
-            continue
-        name, args = inner_call(step.tool_name, step.tool_input)
-        if name != "update_task" or str(args.get("id") or "") != run.task_id:
-            continue
-        if "status" not in args or not _succeeded(step.tool_output):
-            continue
-        last = str(args.get("status") or "").upper()
-    return last is not None and last not in _NOT_A_HOLD
-
-
-def _succeeded(output: Any) -> bool:
-    if not isinstance(output, dict) or "error" in output:
-        return False
-    ok = output.get("success")
-    return bool(ok) and not (isinstance(ok, dict) and "error" in ok)
