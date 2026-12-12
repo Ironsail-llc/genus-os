@@ -307,7 +307,23 @@ a requeued copy and the sweep below all take the same run key in Redis just
 before the run, and only one gets it. Identical hooks declared twice on one
 agent load as one hook. A run that does not complete is not retried at once.
 That includes one that failed, timed out or was cancelled, one reaped after an
-engine restart, and one left running with no live engine under it. The sweep below tries it again after 5
+engine restart, and one left running with no live engine under it.
+
+Who owns a running assignment decides whether it is still alive. Each engine
+has a boot id that is new at every start. While it runs, it keeps the Redis key
+`robothor:hooks:engine-alive:<boot id>` (90 s, refreshed every 30 s), and it
+deletes the key when it stops. Every claim records its owner's boot id.
+
+- **Owned by this engine:** the run's own row decides.
+- **Owned by another engine whose key exists (a live replica):** left alone, never taken over.
+- **Owned by an engine with no key:** dead now. Its run row is marked `cancelled` with a reason naming the
+  restart, and the attempt counts.
+
+So a restart is noticed at the sweep that runs at start. A crash, which leaves
+the key to lapse, is noticed at the sweep that follows 95 s later. If Redis
+cannot say whether an owner is alive, nothing is changed and the next sweep
+asks again. A claim still running after six hours is retried whatever its owner
+says. The sweep below tries it again after 5
 minutes, then after 15, so an assignment gets at most 3 runs. The attempt count
 is kept in Redis across restarts, and a completed run ends the cycle. After
 the third failure the task stays assigned, `agent-failed` is added to its tags

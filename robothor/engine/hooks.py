@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from typing import TYPE_CHECKING, Any
 
 import yaml
@@ -134,22 +135,25 @@ ASSIGNMENT_ENTRY_FIELD = "_assignment_entry"
 # under it) counts as failed.
 TASK_ASSIGNED_MAX_ATTEMPTS = 3
 TASK_ASSIGNED_RETRY_DELAYS = (300, 900, 2700)
-# Only a backstop: the sweep reads the run's own row first (see
-# _reconcile_running_assignment) and counts a run that ended, or that no live
-# engine owns, at once.
+# Only a backstop: the sweep decides a running assignment by its owner (see
+# _reconcile_running_assignment), at once.
 TASK_ASSIGNED_STALE_RUN_SECONDS = 6 * 3600
-# A claim younger than this with no run row yet is a run still starting.
-TASK_ASSIGNED_BOOT_SLACK_SECONDS = 60
 TASK_ASSIGNED_FAILED_TAG = "agent-failed"
-# The run key's value: ``<state>|<attempts>|<next eligible>|<started>``, the
-# state one of running, failed, done, exhausted, self. A claim is allowed when
-# no run key exists, or the last attempt failed and its pause is over (or a
-# run went stale), and fewer than the maximum attempts were made.
+# Each engine (one EventHooks) has a boot id, and keeps this key alive while it
+# runs, deleting it when it stops. A claim names its owner's boot id: an owner
+# that is not this engine and has no live key is gone, and its run with it.
+TASK_ASSIGNED_ALIVE_PREFIX = "robothor:hooks:engine-alive:"
+TASK_ASSIGNED_ALIVE_SECONDS = 90
+TASK_ASSIGNED_ALIVE_REFRESH_SECONDS = 30
+# The run key's value: ``<state>|<attempts>|<next eligible>|<started>[|<owner>]``,
+# the state one of running, failed, done, exhausted, self, nohook. A claim is
+# allowed when no run key exists, or the last attempt failed and its pause is
+# over (or a run went stale), and fewer than the maximum attempts were made.
 _CLAIM_ASSIGNMENT_RUN = (
     "local v = redis.call('get', KEYS[1]) local attempts = 0 "
     "local now = tonumber(ARGV[1]) "
     "if v then "
-    "local st, a, nx, started = string.match(v, '^([^|]*)|([^|]*)|([^|]*)|([^|]*)$') "
+    "local st, a, nx, started = string.match(v, '^([^|]*)|([^|]*)|([^|]*)|([^|]*)') "
     "attempts = tonumber(a) or 0 "
     "if st == 'failed' then if now < (tonumber(nx) or 0) then return nil end "
     "elseif st == 'running' then "
@@ -157,7 +161,8 @@ _CLAIM_ASSIGNMENT_RUN = (
     "else return nil end "
     "if attempts >= tonumber(ARGV[2]) then return nil end end "
     "attempts = attempts + 1 "
-    "redis.call('set', KEYS[1], 'running|' .. attempts .. '|0|' .. ARGV[1], 'EX', ARGV[4]) "
+    "redis.call('set', KEYS[1], 'running|' .. attempts .. '|0|' .. ARGV[1] .. '|' .. ARGV[5], "
+    "'EX', ARGV[4]) "
     "return attempts"
 )
 
@@ -166,15 +171,19 @@ def _now() -> float:
     return time.time()
 
 
-def _engine_started_at() -> float | None:
-    """When this engine's daemon started (``ROBOTHOR_DAEMON_START_TS``), as epoch seconds."""
-    from datetime import datetime
+def _end_orphan_run(tenant_id: str, run_id: str, reason: str) -> None:
+    """Mark a run its engine left behind as cancelled, if it is still ``running``."""
+    from datetime import UTC, datetime
 
-    stamp = os.environ.get("ROBOTHOR_DAEMON_START_TS", "")
-    try:
-        return datetime.fromisoformat(stamp).timestamp() if stamp else None
-    except ValueError:
-        return None
+    from robothor.db.connection import get_connection
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """UPDATE agent_runs SET status = 'cancelled', completed_at = %s, error_message = %s
+               WHERE id = %s AND tenant_id = %s AND status IN ('running', 'pending')""",
+            (datetime.now(UTC), reason, run_id, tenant_id),
+        )
+        conn.commit()
 
 
 def _assignment_run_row(
@@ -182,14 +191,14 @@ def _assignment_run_row(
 ) -> dict[str, Any] | None:
     """The agent's newest run for the task started at or after ``since``.
 
-    ``{status, started_at, completed_at}`` with the times as epoch seconds, or
+    ``{id, status, started_at, completed_at}`` with the times as epoch seconds, or
     None when there is none. A hook run records its task (``run_task_id``).
     """
     from robothor.db.connection import get_connection
 
     with get_connection() as conn, conn.cursor() as cur:
         cur.execute(
-            """SELECT status, started_at, completed_at FROM agent_runs
+            """SELECT id, status, started_at, completed_at FROM agent_runs
                WHERE tenant_id = %s AND agent_id = %s AND task_id = %s
                  AND started_at >= to_timestamp(%s)
                ORDER BY started_at DESC LIMIT 1""",
@@ -198,10 +207,13 @@ def _assignment_run_row(
         row = cur.fetchone()
     if not row:
         return None
-    status, started, completed = (
-        (row[k] for k in ("status", "started_at", "completed_at")) if isinstance(row, dict) else row
+    run_id, status, started, completed = (
+        (row[k] for k in ("id", "status", "started_at", "completed_at"))
+        if isinstance(row, dict)
+        else row
     )
     return {
+        "id": str(run_id),
         "status": str(status or ""),
         "started_at": started.timestamp() if started else None,
         "completed_at": completed.timestamp() if completed else None,
@@ -457,9 +469,7 @@ def _assignment_run_due(value: Any) -> bool:
     if value is None:
         return True
     text = value.decode() if isinstance(value, bytes) else str(value)
-    state, _, rest = text.partition("|")
-    attempts, _, rest = rest.partition("|")
-    next_at, _, started = rest.partition("|")
+    state, attempts, next_at, started = ([*text.split("|"), "", "", ""])[:4]
     try:
         if int(attempts or 0) >= TASK_ASSIGNED_MAX_ATTEMPTS:
             return False
@@ -563,6 +573,8 @@ class EventHooks:
         self._enqueue_order = asyncio.Lock()
         # The Redis client task.assigned runs claim their assignment in.
         self._redis: Any = None
+        # This engine's identity for the claims it takes; new at every start.
+        self.boot_id = uuid.uuid4().hex
 
     def _owns_event(self, decoded: dict[str, Any]) -> bool:
         """Whether this engine's tenant is the one the event belongs to.
@@ -1043,6 +1055,8 @@ class EventHooks:
         replayed = False
         next_check = 0.0
         next_sweep = 0.0
+        next_alive = 0.0
+        first_sweep = True
         refresher = asyncio.create_task(
             self._refresh_root_group_claim(r), name="hook-root-group-claim"
         )
@@ -1057,9 +1071,17 @@ class EventHooks:
                     await asyncio.wait_for(self._stop_event.wait(), GROUP_RIVAL_RECHECK_SECONDS)
                 next_check = 0.0
                 continue
+            if time.monotonic() >= next_alive:
+                next_alive = time.monotonic() + TASK_ASSIGNED_ALIVE_REFRESH_SECONDS
+                await self._mark_alive(r)
             if time.monotonic() >= next_sweep:
-                # At start, then every few minutes: assignments seen, never run.
-                next_sweep = time.monotonic() + TASK_ASSIGNED_SWEEP_SECONDS
+                # At start, again once a crashed engine's liveness key has
+                # lapsed, then every few minutes: assignments seen, not run,
+                # and runs whose engine is gone.
+                next_sweep = time.monotonic() + (
+                    TASK_ASSIGNED_ALIVE_SECONDS + 5 if first_sweep else TASK_ASSIGNED_SWEEP_SECONDS
+                )
+                first_sweep = False
                 get_task_registry().spawn(
                     self._sweep_assignments_safely(r), name="hook-task-assigned-sweep"
                 )
@@ -1100,6 +1122,7 @@ class EventHooks:
             await refresher
         await self._stop_in_flight()
         await self.stop_workflow_backlog()
+        await self.forget_alive(r)
         await r.aclose()
 
     async def _handle_event(
@@ -1320,6 +1343,7 @@ class EventHooks:
         key = self._assignment_run_key(decoded, agent_id)
         if key is None or redis_client is None:
             return 1
+        await self._mark_alive(redis_client)
         try:
             attempt = await redis_client.eval(
                 _CLAIM_ASSIGNMENT_RUN,
@@ -1329,6 +1353,7 @@ class EventHooks:
                 TASK_ASSIGNED_MAX_ATTEMPTS,
                 TASK_ASSIGNED_STALE_RUN_SECONDS,
                 TASK_ASSIGNED_SEEN_SECONDS,
+                self.boot_id,
             )
         except Exception as e:
             logger.warning("Could not claim the run of assignment %r: %s", key, e)
@@ -1407,18 +1432,29 @@ class EventHooks:
     async def _reconcile_running_assignment(
         self, state: str, task_id: str, assignee: str, entry: str, run_key: str
     ) -> Any:
-        """Bring a ``running`` assignment in line with its run's real state.
+        """Bring a ``running`` assignment in line with who owns it and how its run ended.
 
-        A run that ended other than completed (failed, timed out, cancelled,
-        reaped), one that no live engine owns (started before this engine
-        did), or a claim whose run never started before a restart counts as a
-        failed attempt now. A completed run ends the cycle. A run still
-        running under this engine is left alone. Returns the run key's state.
+        Owned by this engine: its run row decides. A run that ended other than
+        completed is a failed attempt, a completed one ends the cycle, a run
+        still running (or not yet started) is left alone. Owned by another
+        engine whose liveness key is in Redis (a live replica): left alone.
+        Owned by an engine with no liveness key (it stopped or died): the run
+        is dead now. If its row still says running it is marked cancelled,
+        naming the restart, and the attempt counts. When Redis cannot say
+        whether the owner is alive, nothing is changed. Returns the run key's
+        state.
         """
-        _, _, rest = state.partition("|")
-        attempts_text, _, rest = rest.partition("|")
-        started = float(rest.partition("|")[2] or 0)
-        attempt = int(attempts_text or 0)
+        fields = state.split("|")
+        attempt = int(fields[1] or 0) if len(fields) > 1 else 0
+        started = float(fields[3] or 0) if len(fields) > 3 else 0.0
+        owner = fields[4] if len(fields) > 4 else ""
+        if owner != self.boot_id:
+            try:
+                if owner and await self._redis.exists(f"{TASK_ASSIGNED_ALIVE_PREFIX}{owner}"):
+                    return state  # another live engine runs it
+            except Exception as e:
+                logger.warning("Could not tell whether engine %r is alive: %s", owner, e)
+                return state
         try:
             row = await asyncio.to_thread(
                 _assignment_run_row, self.config.tenant_id, assignee, task_id, started - 5
@@ -1426,31 +1462,51 @@ class EventHooks:
         except Exception as e:
             logger.warning("Could not read the run of task %r: %s", task_id, e)
             return state
-        boot = _engine_started_at()
-        before_boot = boot is not None and started < boot - TASK_ASSIGNED_BOOT_SLACK_SECONDS
         decoded = {
             "payload": json.dumps({"task_id": task_id, "assigned_to_agent": assignee}),
             ASSIGNMENT_ENTRY_FIELD: entry,
         }
-        if row is None:
-            if not before_boot:
-                return state  # still starting under this engine
-            ended: float | None = None
-        elif row["status"] == "completed":
+        live_states = ("running", "pending")
+        if row is not None and row["status"] == "completed":
             await self._finish_assignment_run(decoded, assignee, attempt, True)
             return await self._redis.get(run_key)
-        elif row["status"] in ("running", "pending"):
-            run_started = row.get("started_at") or started
-            if boot is None or run_started >= boot - TASK_ASSIGNED_BOOT_SLACK_SECONDS:
-                return state  # a live run of this engine
-            ended = None
-        else:
+        ended: float | None = None
+        if owner == self.boot_id:
+            if row is None or row["status"] in live_states:
+                return state  # this engine's run, still starting or running
+            ended = row.get("completed_at")
+        elif row is not None and row["status"] in live_states:
+            reason = (
+                f"Cancelled: the engine running it stopped (engine restart); "
+                f"task {task_id} is retried by the assignment sweep"
+            )
+            try:
+                await asyncio.to_thread(_end_orphan_run, self.config.tenant_id, row["id"], reason)
+            except Exception as e:
+                logger.warning("Could not end orphaned run %r: %s", row["id"], e)
+        elif row is not None:
             ended = row.get("completed_at")
         logger.info(
             "Task %r: %s's run ended without completing (attempt %d)", task_id, assignee, attempt
         )
         await self._finish_assignment_run(decoded, assignee, attempt, False, ended_at=ended)
         return await self._redis.get(run_key)
+
+    async def _mark_alive(self, redis_client: Any) -> None:
+        """Keep this engine's liveness key (its claims are not orphans while it is there)."""
+        if redis_client is None:
+            return
+        try:
+            await redis_client.set(
+                f"{TASK_ASSIGNED_ALIVE_PREFIX}{self.boot_id}", "1", ex=TASK_ASSIGNED_ALIVE_SECONDS
+            )
+        except Exception as e:
+            logger.warning("Could not refresh the engine liveness key: %s", e)
+
+    async def forget_alive(self, redis_client: Any) -> None:
+        """On stop: this engine's running claims are orphans from now on."""
+        with contextlib.suppress(Exception):
+            await redis_client.delete(f"{TASK_ASSIGNED_ALIVE_PREFIX}{self.boot_id}")
 
     async def _assignment_exhausted(
         self, decoded: dict[str, Any], agent_id: str, attempts: int
@@ -1508,6 +1564,7 @@ class EventHooks:
         if not hooked:
             return 0
         self._redis = redis_client
+        await self._mark_alive(redis_client)
         tenant = self.config.tenant_id
         prefix = f"{TASK_ASSIGNED_SEEN_PREFIX}{tenant}:"
         pending: list[tuple[str, dict[str, Any], dict[str, Any]]] = []

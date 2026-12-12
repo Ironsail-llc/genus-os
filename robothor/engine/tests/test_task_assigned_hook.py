@@ -49,11 +49,11 @@ class FakeRedis:
         from robothor.engine import hooks as hooks_module
 
         if script == hooks_module._CLAIM_ASSIGNMENT_RUN:
-            now, most, stale, _ttl = argv
+            now, most, stale, _ttl, owner = argv
             current = self.kv.get(key)
             attempts = 0
             if current is not None:
-                state, a, nxt, started = current.split("|")
+                state, a, nxt, started = current.split("|")[:4]
                 attempts = int(a or 0)
                 if state == "failed":
                     if now < float(nxt or 0):
@@ -66,7 +66,7 @@ class FakeRedis:
                 if attempts >= most:
                     return None
             attempts += 1
-            self.kv[key] = f"running|{attempts}|0|{now}"
+            self.kv[key] = f"running|{attempts}|0|{now}|{owner}"
             return attempts
         assignee, entry, _ttl = argv
         current = self.kv.get(key)
