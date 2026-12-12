@@ -85,9 +85,9 @@ class EffectSpec:
     #: runs off the event loop. Must answer ``unknown`` when it cannot tell.
     verify: Callable[[dict[str, Any]], effects.Verification] | None = None
     #: A reporting tool tells an agent or a person about work, and is never the
-    #: work itself, so an unknown outcome elsewhere in the same request or goal
-    #: does not hold it back. Its own identical-call and same-target fences
-    #: still hold. Core tools only: a plugin's declaration is ignored
+    #: work itself, so another tool's unknown outcome in the same request or
+    #: goal does not hold it back. Its own unknown calls on the same target
+    #: (the whole tool when it declares none) still do, in every scope. Core tools only: a plugin's declaration is ignored
     #: (is_reporting), since a plugin cannot loosen the fence for its own
     #: write by calling it a report.
     reporting: bool = False

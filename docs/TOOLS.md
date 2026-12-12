@@ -311,10 +311,12 @@ action it waits on (tool, target and time), and how that action is cleared.
 **What the agent can still do.** After an unknown outcome the agent can still
 report it. The reporting tools are `escalate_case` (hand the case to the
 manifest's `escalates_to` agent) and `send_notification` (tell an agent or a
-person). Telling someone about the write is not the write, so the "same
-request, goal or goal family" row does not hold them back. Their own fences
-still hold: the identical call, and the same tool on the same target, wait
-like any other write. Reads are never fenced. Only core tools are reporting
+person). Telling someone about another tool's write is not that write, so in
+the "same request, goal or goal family" row another tool's unknown write does
+not hold them back. Their own unknown calls still do, in every scope (request,
+goal and goal family). A repeat of the same report (the same case key for
+`escalate_case`; any `send_notification`, which names no target), however it is
+reworded, waits like any other write, as does the identical call. Reads are never fenced. Only core tools are reporting
 tools (`EffectSpec.reporting` in `robothor/engine/runtime/effect_tools.py`). A
 plugin cannot declare one of its own tools reporting, because calling its own
 write a report would let it slip past the fence.
