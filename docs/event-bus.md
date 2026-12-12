@@ -323,7 +323,12 @@ So a restart is noticed at the sweep that runs at start. A crash, which leaves
 the key to lapse, is noticed at the sweep that follows 95 s later. If Redis
 cannot say whether an owner is alive, nothing is changed and the next sweep
 asks again. A claim still running after six hours is retried whatever its owner
-says. The sweep below tries it again after 5
+says. With `ROBOTHOR_RESUME_IN_FLIGHT` on, a run resumed after a restart is a
+new row continuing the old one. The assignment follows it: a resumed run that
+is still running belongs to the engine that resumed it, and is not retried. A
+resume that has been charged but not started yet is waited for.
+
+The sweep below tries it again after 5
 minutes, then after 15, so an assignment gets at most 3 runs. The attempt count
 is kept in Redis across restarts, and a completed run ends the cycle. After
 the third failure the task stays assigned, `agent-failed` is added to its tags

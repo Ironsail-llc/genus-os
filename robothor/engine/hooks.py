@@ -189,34 +189,58 @@ def _end_orphan_run(tenant_id: str, run_id: str, reason: str) -> None:
 def _assignment_run_row(
     tenant_id: str, agent_id: str, task_id: str, since: float
 ) -> dict[str, Any] | None:
-    """The agent's newest run for the task started at or after ``since``.
+    """The run that holds the assignment now: the agent's newest run for the task
+    started at or after ``since``, followed through in-flight resume.
 
-    ``{id, status, started_at, completed_at}`` with the times as epoch seconds, or
-    None when there is none. A hook run records its task (``run_task_id``).
+    ``{id, status, started_at, completed_at, resumed, resume_pending}`` with the
+    times as epoch seconds, or None when there is none. A hook run records its
+    task (``run_task_id``); a run resumed after a restart is a new row naming
+    the one it continues (``runtime_context.resume_from_run_id``) and no task,
+    so the chain is followed to its newest link (``resumed``). A run whose
+    resume attempt was charged but whose resumed row does not exist yet is
+    ``resume_pending``.
     """
     from robothor.db.connection import get_connection
 
+    def _shape(row: Any) -> tuple[Any, ...]:
+        keys = ("id", "status", "started_at", "completed_at", "resume_attempts")
+        return tuple(row[k] for k in keys) if isinstance(row, dict) else tuple(row)
+
     with get_connection() as conn, conn.cursor() as cur:
         cur.execute(
-            """SELECT id, status, started_at, completed_at FROM agent_runs
+            """SELECT id, status, started_at, completed_at, resume_attempts FROM agent_runs
                WHERE tenant_id = %s AND agent_id = %s AND task_id = %s
                  AND started_at >= to_timestamp(%s)
                ORDER BY started_at DESC LIMIT 1""",
             (tenant_id, agent_id, task_id, since),
         )
         row = cur.fetchone()
-    if not row:
-        return None
-    run_id, status, started, completed = (
-        (row[k] for k in ("id", "status", "started_at", "completed_at"))
-        if isinstance(row, dict)
-        else row
-    )
+        if not row:
+            return None
+        run_id, status, started, completed, attempts = _shape(row)
+        resumed = False
+        for _ in range(8):  # a resume chain is a few links long (MAX_RESUME_ATTEMPTS)
+            cur.execute(
+                """SELECT id, status, started_at, completed_at, resume_attempts FROM agent_runs
+                   WHERE tenant_id = %s AND runtime_context->>'resume_from_run_id' = %s
+                   ORDER BY started_at DESC LIMIT 1""",
+                (tenant_id, str(run_id)),
+            )
+            nxt = cur.fetchone()
+            if not nxt:
+                break
+            run_id, status, started, completed, attempts = _shape(nxt)
+            resumed = True
+    from robothor.engine.resume import RESUMABLE_STATUSES, resume_enabled
+
+    pending = bool(resume_enabled() and status in RESUMABLE_STATUSES and (attempts or 0) > 0)
     return {
         "id": str(run_id),
         "status": str(status or ""),
         "started_at": started.timestamp() if started else None,
         "completed_at": completed.timestamp() if completed else None,
+        "resumed": resumed,
+        "resume_pending": pending,
     }
 
 
@@ -1467,6 +1491,13 @@ class EventHooks:
             ASSIGNMENT_ENTRY_FIELD: entry,
         }
         live_states = ("running", "pending")
+        if owner != self.boot_id and row is not None:
+            if row.get("resumed") and row["status"] in live_states:
+                # In-flight resume continued it under this engine: it is ours now.
+                await self._adopt_claim(run_key, state)
+                return await self._redis.get(run_key)
+            if row.get("resume_pending"):
+                return state  # the resume was charged; its run is starting
         if row is not None and row["status"] == "completed":
             await self._finish_assignment_run(decoded, assignee, attempt, True)
             return await self._redis.get(run_key)
@@ -1491,6 +1522,16 @@ class EventHooks:
         )
         await self._finish_assignment_run(decoded, assignee, attempt, False, ended_at=ended)
         return await self._redis.get(run_key)
+
+    async def _adopt_claim(self, run_key: str, state: str) -> None:
+        """Make this engine the owner of a claim whose run it now executes."""
+        fields = (state.split("|") + ["", "", "", ""])[:4]
+        try:
+            await self._redis.set(
+                run_key, "|".join([*fields, self.boot_id]), ex=TASK_ASSIGNED_SEEN_SECONDS
+            )
+        except Exception as e:
+            logger.warning("Could not adopt assignment claim %r: %s", run_key, e)
 
     async def _mark_alive(self, redis_client: Any) -> None:
         """Keep this engine's liveness key (its claims are not orphans while it is there)."""
