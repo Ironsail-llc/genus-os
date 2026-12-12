@@ -825,3 +825,102 @@ class TestACompletedRunClearsTheFailureTags:
         ):
             await _fire(hooks, _event("example-agent"), FakeRedis(), b"1-0")
         update.assert_not_called()
+
+
+class TestAResumedRunKeepsItsAssignment:
+    """With in-flight resume on, the run resumed after a restart is the assignment's run."""
+
+    T0 = 1_800_000_000.0
+
+    async def _orphaned_claim(self, redis, engine_config):
+        import asyncio
+
+        old = _hooks(engine_config, _trigger("example-agent"))
+        old.runner.execute = AsyncMock(side_effect=asyncio.CancelledError)
+        with patch("robothor.engine.hooks._now", return_value=self.T0):
+            with contextlib.suppress(asyncio.CancelledError):
+                await _fire(old, _event("example-agent"), redis, b"1-0")
+        await old.forget_alive(redis)
+
+    async def _sweep_at(self, hooks, redis, at, row):
+        ended = MagicMock()
+        with (
+            patch("robothor.engine.hooks._now", return_value=at),
+            patch("robothor.engine.hooks._assignment_run_row", return_value=row),
+            patch("robothor.engine.hooks._end_orphan_run", ended),
+        ):
+            await _sweep(hooks, redis, task=_task())
+        return ended
+
+    def _claim(self, redis):
+        return next(v for k, v in redis.kv.items() if "task-assigned-run:" in k)
+
+    @pytest.mark.asyncio
+    async def test_a_resumed_run_still_running_is_adopted_not_retried(self, engine_config):
+        redis = FakeRedis()
+        await self._orphaned_claim(redis, engine_config)
+        new = _hooks(engine_config, _trigger("example-agent"))
+        resumed = {
+            "id": "run-2",
+            "status": "running",
+            "started_at": self.T0 + 30,
+            "completed_at": None,
+            "resumed": True,
+        }
+        for later in (40, 400, 4000):
+            ended = await self._sweep_at(new, redis, self.T0 + later, resumed)
+            ended.assert_not_called()
+        assert _started(new) == []
+        assert self._claim(redis).endswith(f"|{new.boot_id}")
+
+    @pytest.mark.asyncio
+    async def test_a_resume_charged_but_not_started_yet_is_left_alone(self, engine_config):
+        redis = FakeRedis()
+        await self._orphaned_claim(redis, engine_config)
+        new = _hooks(engine_config, _trigger("example-agent"))
+        pending = {
+            "id": "run-1",
+            "status": "cancelled",
+            "started_at": self.T0,
+            "completed_at": self.T0 + 20,
+            "resume_pending": True,
+        }
+        ended = await self._sweep_at(new, redis, self.T0 + 30, pending)
+        await self._sweep_at(new, redis, self.T0 + 400, pending)
+        ended.assert_not_called()
+        assert _started(new) == []
+        assert self._claim(redis).startswith("running|1|")
+
+    @pytest.mark.asyncio
+    async def test_a_resumed_run_that_completes_ends_the_cycle(self, engine_config):
+        redis = FakeRedis()
+        await self._orphaned_claim(redis, engine_config)
+        new = _hooks(engine_config, _trigger("example-agent"))
+        done = {
+            "id": "run-2",
+            "status": "completed",
+            "started_at": self.T0 + 30,
+            "completed_at": self.T0 + 90,
+            "resumed": True,
+        }
+        await self._sweep_at(new, redis, self.T0 + 100, done)
+        await self._sweep_at(new, redis, self.T0 + 9000, None)
+        assert _started(new) == []
+        assert self._claim(redis).startswith("done|")
+
+    @pytest.mark.asyncio
+    async def test_a_resumed_run_that_fails_counts_the_attempt(self, engine_config):
+        redis = FakeRedis()
+        await self._orphaned_claim(redis, engine_config)
+        new = _hooks(engine_config, _trigger("example-agent"))
+        new.runner.execute = AsyncMock(return_value=_make_run("completed"))
+        failed = {
+            "id": "run-2",
+            "status": "failed",
+            "started_at": self.T0 + 30,
+            "completed_at": self.T0 + 90,
+            "resumed": True,
+        }
+        await self._sweep_at(new, redis, self.T0 + 100, failed)
+        await self._sweep_at(new, redis, self.T0 + 90 + 301, None)
+        assert _started(new) == ["example-agent"]
