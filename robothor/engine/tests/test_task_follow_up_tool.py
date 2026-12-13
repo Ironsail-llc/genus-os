@@ -190,3 +190,44 @@ def test_the_tool_schemas_carry_follow_up_at(tool):
     prop = schema["inputSchema"]["properties"]["followUpAt"]
     assert "task.due" in prop["description"]
     assert "ISO 8601" in prop["description"]
+
+
+def test_update_task_schema_accepts_null_for_follow_up_at():
+    from robothor.api.mcp import get_tool_definitions
+
+    schema = next(d for d in get_tool_definitions() if d["name"] == "update_task")
+    assert schema["inputSchema"]["properties"]["followUpAt"]["type"] == ["string", "null"]
+
+
+async def test_mcp_create_and_update_return_follow_up_at():
+    from robothor.api import mcp
+
+    with (
+        patch("robothor.crm.dal.create_task", return_value=TASK),
+        patch("robothor.crm.dal.update_task", return_value=True),
+    ):
+        created = await mcp.handle_tool_call(
+            "create_task", {"title": "Call back", "followUpAt": "2030-01-05T09:00:00Z"}
+        )
+        moved = await mcp.handle_tool_call(
+            "update_task", {"id": TASK, "followUpAt": "2030-01-06T09:00:00+00:00"}
+        )
+        cleared = await mcp.handle_tool_call("update_task", {"id": TASK, "followUpAt": None})
+    assert created["followUpAt"] == "2030-01-05T09:00:00+00:00"
+    assert moved["followUpAt"] == "2030-01-06T09:00:00+00:00"
+    assert cleared["followUpAt"] is None and "followUpAt" in cleared
+
+
+@pytest.mark.parametrize("outcome", [False, {"error": "Invalid transition"}])
+async def test_a_failed_update_does_not_echo_follow_up_at(outcome):
+    from robothor.api import mcp
+
+    with patch("robothor.crm.dal.update_task", return_value=outcome):
+        engine = await HANDLERS["update_task"](
+            {"id": TASK, "followUpAt": "2030-01-06T09:00:00Z"}, CTX
+        )
+        via_mcp = await mcp.handle_tool_call(
+            "update_task", {"id": TASK, "followUpAt": "2030-01-06T09:00:00Z"}
+        )
+    assert "followUpAt" not in engine
+    assert "followUpAt" not in via_mcp

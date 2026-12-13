@@ -263,3 +263,26 @@ def test_a_refused_publish_ends_the_tick_so_one_tick_tries_the_bus_once(tasks, b
 
     assert bus.call_count == 1
     assert all(tasks.get(f"task-{n}")["follow_up_at"] is not None for n in range(3))
+
+
+def test_the_due_rows_are_locked_skipping_rows_another_tick_holds(tasks, bus):
+    """Overlapping ticks do not queue behind each other's publish."""
+    seen: list[str] = []
+    real = tasks.connection
+
+    def recording() -> MagicMock:
+        conn = real()
+        cur = conn.cursor.return_value
+        inner = cur.execute.side_effect
+
+        def execute(sql: str, params: tuple[Any, ...] = ()) -> None:
+            seen.append(" ".join(sql.split()))
+            return inner(sql, params)
+
+        cur.execute.side_effect = execute
+        return conn
+
+    with patch.object(dal, "get_connection", side_effect=lambda *a, **k: recording()):
+        dal.resurface_due_followups("t1")
+    select = next(s for s in seen if s.startswith("SELECT"))
+    assert select.endswith("FOR UPDATE SKIP LOCKED")
