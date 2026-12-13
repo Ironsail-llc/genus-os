@@ -2,23 +2,26 @@
 
 A completed run used to close its task ("Run completed: ...") whatever the
 agent had done to it during the run. An agent that set a follow-up time on the
-task, or set its status itself, was overruled: the task was DONE, so it never
-came back when the follow-up time passed, and the next piece of work on the
-same case found no open task and started a second one.
+task was overruled: the task was DONE, so it never came back when the follow-up
+time passed, and the next piece of work on the same case found no open task and
+started a second one.
 
-The rule, read at finalize time:
+The rule, read once from the task row at finalize time:
 
-- the task row is already DONE or CANCELLED: the agent closed it; leave it.
+- the task row is already DONE or CANCELLED: the agent closed it; leave it,
+  and write nothing onto it.
+- the run is a sub-agent's: the task is its parent's; leave it.
+- the worker's checklist has pending items: leave it open, the next item
+  becomes its next action.
 - the task row has a follow-up time in the future: leave it open.
-- the agent called ``update_task`` on this task during the run with a status
-  other than DONE: leave it open.
-- otherwise close it exactly as before.
+- otherwise close it. A status the agent wrote is not a hold. A ``TODO`` task
+  is moved to ``IN_PROGRESS`` first, because the DAL resolves only
+  ``IN_PROGRESS`` / ``REVIEW``, unless the task requires a human.
 
 A completed run also takes off the failure tags an earlier failed run left
-(``failed``, ``agent-failed``, the agent's id, ``timeout``); every other tag
-stays.
+(``failed``, ``timeout``, ``cancelled``, ``agent-failed``, the agent's id);
+every other tag stays.
 """
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -45,12 +48,16 @@ def store(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "status": "IN_PROGRESS",
         "tags": ["escalation", "case:42", "billing"],
         "followUpAt": None,
+        "requiresHuman": False,
         "resolution": "",
         "writes": [],
+        "reads": 0,
     }
 
     def get_task(task_id: str, tenant_id: str = "default", **_: Any) -> dict[str, Any] | None:
-        return {k: v for k, v in row.items() if k != "writes"} if task_id == TASK_ID else None
+        row["reads"] += 1
+        hidden = ("writes", "reads")
+        return {k: v for k, v in row.items() if k not in hidden} if task_id == TASK_ID else None
 
     def update_task(task_id: str, **fields: Any) -> bool:
         row["writes"].append({"update": fields})
@@ -64,6 +71,9 @@ def store(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         if row["status"] not in ("IN_PROGRESS", "REVIEW"):
             row["writes"].append({"refused": resolution})
             return {"error": f"Cannot resolve from {row['status']}", "id": task_id}
+        if row["requiresHuman"]:
+            row["writes"].append({"refused": resolution})
+            return {"error": "Task requires human resolution", "id": task_id}
         row["writes"].append({"resolve": resolution})
         row["status"] = "DONE"
         row["resolution"] = resolution
@@ -93,6 +103,8 @@ def _finalize(
     status: RunStatus = RunStatus.COMPLETED,
     steps: list[RunStep] | None = None,
     trigger: TriggerType = TriggerType.HOOK,
+    parent_run_id: str | None = None,
+    pending: list[str] | None = None,
 ) -> AgentRun:
     run = AgentRun(
         agent_id=AGENT,
@@ -101,6 +113,8 @@ def _finalize(
         status=status,
         trigger_type=trigger,
         output_text="Handled.",
+        parent_run_id=parent_run_id,
+        pending_task_items=list(pending or []),
     )
     run.steps = list(steps or [])
     RunFinalizationMixin._update_task_for_run(run)
@@ -239,6 +253,41 @@ def test_retry_after_a_failed_run_closes_without_the_agent_touching_it(store):
     assert _resolutions(store) == ["Run completed: Handled."]
 
 
+def test_a_todo_task_that_requires_a_human_is_not_moved(store):
+    """The resolve is refused for it, so moving it would strand it IN_PROGRESS."""
+    store["status"] = "TODO"
+    store["requiresHuman"] = True
+
+    _finalize()
+
+    assert store["status"] == "TODO"
+    assert all("status" not in w.get("update", {}) for w in store["writes"])
+
+
+def test_the_task_is_read_once_per_closure(store):
+    store["tags"] = ["case:42", AGENT, "failed"]
+    store["status"] = "TODO"
+
+    _finalize()
+
+    assert store["reads"] == 1
+    assert store["status"] == "DONE"
+
+
+# ── A sub-agent run works on its parent's task ──
+
+
+@pytest.mark.parametrize("status", ["TODO", "IN_PROGRESS"])
+def test_a_sub_agent_run_does_not_close_its_parents_task(store, status):
+    store["status"] = status
+
+    _finalize(parent_run_id="parent-run-1", pending=["Check reply"])
+
+    assert store["status"] == status
+    assert _resolutions(store) == []
+    assert store["writes"] == []
+
+
 # ── The agent closed it itself ──
 
 
@@ -252,6 +301,16 @@ def test_a_task_the_agent_closed_stays_as_the_agent_left_it(store, closed):
     assert store["status"] == closed
     assert store["resolution"] == "agent's own words"
     assert _resolutions(store) == []
+
+
+@pytest.mark.parametrize("closed", ["DONE", "CANCELLED"])
+def test_a_closed_task_gets_no_next_action_from_a_pending_checklist(store, closed):
+    store["status"] = closed
+
+    _finalize(pending=["Check reply"])
+
+    assert not any("next_action" in w for w in store["writes"])
+    assert store["status"] == closed
 
 
 # ── Unchanged paths ──
@@ -301,7 +360,7 @@ def test_pending_checklist_still_keeps_the_task_open(store):
 
 # ── Failure tags cleared by a later completed run ──
 
-FAILURE_LEFTOVERS = [AGENT, "failed", "timeout", "agent-failed"]
+FAILURE_LEFTOVERS = [AGENT, "failed", "timeout", "cancelled", "agent-failed"]
 
 
 @pytest.mark.parametrize("trigger", [TriggerType.HOOK, TriggerType.EVENT])
