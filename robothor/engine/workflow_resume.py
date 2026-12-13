@@ -148,6 +148,9 @@ class ResumeStore:
         self.tenant_id = tenant_id
         self._held: connection | None = None
         self._owner = ""
+        # hold() runs in a worker thread (the scan) and on the loop (a run
+        # start, ensure_held): one at a time, so only one session is opened.
+        self._holding = threading.Lock()
         from robothor.engine.leader import ha_leader_enabled
 
         self._watch = OwnerWatch(OWNER_GRACE_SECONDS if ha_leader_enabled() else 0)
@@ -156,8 +159,14 @@ class ResumeStore:
         """Hold ``owner``'s liveness lock for as long as this process lives.
 
         Called again on every scan: a connection the database dropped is
-        replaced and the lock taken again.
+        replaced and the lock taken again. The owner token is unique to this
+        process, so the lock is taken with the non-blocking form: refused, it
+        is simply not held.
         """
+        with self._holding:
+            self._hold(owner)
+
+    def _hold(self, owner: str) -> None:
         if self._held is not None and self._owner == owner:
             try:
                 with self._held.cursor() as cur:
@@ -177,9 +186,14 @@ class ResumeStore:
             conn.autocommit = True
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT pg_advisory_lock(hashtextextended(%s, 0))",
+                    "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))",
                     (_lock_key(self.tenant_id, owner),),
                 )
+                taken = bool(cur.fetchone()[0])
+            if not taken:
+                conn.close()
+                logger.warning("Workflow owner lock unavailable: held by another session")
+                return
             self._held, self._owner = conn, owner
         except Exception as e:  # noqa: BLE001 - runs still execute; only HA resume needs it
             logger.warning("Workflow owner lock unavailable: %s", e)
@@ -190,9 +204,10 @@ class ResumeStore:
         Before a run is recorded as resumable: a process that never scans (a
         CLI run) would otherwise look dead to the daemon's scan and lose its run.
         """
-        if self._held is None or self._owner != owner:
-            self.hold(owner)
-        return self._held is not None and self._owner == owner
+        with self._holding:
+            if self._held is None or self._owner != owner:
+                self._hold(owner)
+            return self._held is not None and self._owner == owner
 
     def release(self) -> None:
         if self._held is not None:
