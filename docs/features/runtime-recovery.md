@@ -42,3 +42,36 @@ rollback leaves the additive runtime tables in place; do not delete effect or
 approval receipts to retry an action. The runtime drill helpers exercise populated
 upgrades, repeated migration application, daemon restarts, and interrupted goals
 against a private database. Generated logs and acceptance archives are not shipped.
+
+## The task a run was started for
+
+When a run started for a CRM task completes, the engine closes the task
+(`Run completed: …`) unless the agent left it open or closed it itself. The task
+stays as the agent left it when:
+
+- the task is already `DONE` or `CANCELLED`: the agent's own resolution stands,
+  and nothing more is written onto it;
+- the run is a sub-agent's: the task it carries is its parent's, and the
+  parent's run decides;
+- the agent's checklist (`todo_write`) still has pending items; the next one
+  becomes the task's next action;
+- the task has a follow-up time (`follow_up_at`) still in the future when the
+  run ends, however it was set: the agent is waiting, and the task comes back
+  when the time passes.
+
+Nothing else holds it. A status the agent set (`TODO`, `REVIEW`,
+`IN_PROGRESS`) does not: an agent that is waiting sets a follow-up time, and a
+follow-up cleared or passed by the end of the run does not count. A task still
+in `TODO` (assigned, or re-opened by a failed run, and never touched) is moved
+to `IN_PROGRESS` and then closed, since only an `IN_PROGRESS` or `REVIEW` task
+can be resolved. A `TODO` task that requires a human is not moved: the engine
+cannot resolve it, so it stays `TODO`. If the task cannot be read, it is closed
+as before.
+
+A failed or timed-out run re-opens the task to `TODO`; a failed, timed-out or
+cancelled run merges its outcome tags (the agent id and `failed`, `timeout` or
+`cancelled`) into the task's own tags. The next run on
+that task that completes removes those tags together (`failed`, `timeout`,
+`cancelled`, `agent-failed`, and the completing agent's id), whatever started
+it; every other tag, a `case:` key included, stays. A task with no failure tag
+is not rewritten.
