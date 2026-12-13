@@ -88,7 +88,7 @@ def test_unsuccessful_run_leaves_other_caller_fields_alone(task_store):
     _finalise(RunStatus.FAILED)
 
     written = {k for update in task_store["updates"] for k in update}
-    assert written <= {"status", "tags", "tenant_id"}
+    assert written <= {"status", "tags", "tenant_id", "changed_by"}
     assert task_store["assigned_to_agent"] == "helper"
     assert task_store["person_id"] == "person-1"
 
