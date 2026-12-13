@@ -270,6 +270,7 @@ def publish_toolset(
     promotes nothing, rather than from an allow-set full of writes.
     """
     from robothor.engine.capability_tier import set_run_tier
+    from robothor.engine.skills import set_agent_skills
     from robothor.engine.tools.dispatch import (
         set_advertised_toolset,
         set_agent_toolset,
@@ -295,12 +296,15 @@ def publish_toolset(
         advertised_token,
         set_run_tier(tier),
         promoted_token,
+        # The agent's manifest `skills:` list, for the skill tools (None: all).
+        set_agent_skills(getattr(agent_config, "skills", None)),
     )
 
 
 def withdraw_toolset(tokens: tuple[Any, ...]) -> None:
     """Undo :func:`publish_toolset`. Safe to call with anything it returned."""
     from robothor.engine.capability_tier import clear_run_tier
+    from robothor.engine.skills import clear_agent_skills
     from robothor.engine.tools.dispatch import (
         clear_advertised_toolset,
         clear_agent_toolset,
@@ -308,7 +312,8 @@ def withdraw_toolset(tokens: tuple[Any, ...]) -> None:
         clear_promotion_sink,
     )
 
-    defer_token, toolset_token, advertised_token, tier_token, promoted_token = tokens
+    defer_token, toolset_token, advertised_token, tier_token, promoted_token, skills_token = tokens
+    clear_agent_skills(skills_token)
     clear_promotion_sink(promoted_token)
     if advertised_token is not None:
         clear_advertised_toolset(advertised_token)

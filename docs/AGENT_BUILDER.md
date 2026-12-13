@@ -944,6 +944,33 @@ tools_allowed: [exec, read_file, write_file, search_memory, store_memory, list_m
 tools_allowed: [exec, read_file, write_file, web_fetch, create_message, log_interaction, list_my_tasks, update_task, resolve_task]
 ```
 
+### Skills per agent
+
+Skills are one library for the whole instance (the bundled `agents/skills/`
+plus the instance's `brain/skills/`). By default every agent that holds a skill
+tool (`invoke_skill`, `skill_view`, `list_skills`) sees all of them, less any
+whose `tools_required` it does not hold. A narrow agent usually needs two or
+three. Name them with a top-level `skills:` list:
+
+```yaml
+tools_allowed: [read_file, skill_view, invoke_skill, create_task]
+skills: [intake-triage, refund-policy]
+```
+
+| `skills:` | What the agent gets |
+|-----------|---------------------|
+| absent | every skill, exactly as before |
+| a list | only those skills: in the system prompt's catalogue, and in what `list_skills`, `skill_view` and `invoke_skill` answer for it. A skill outside the list answers *not found*, and the list of available skills it returns names only the listed ones |
+| `[]` | no skills: no catalogue, and every skill answers *not found* |
+
+The list narrows, it never grants: a listed skill whose `tools_required` the
+agent does not hold is still left out, and the agent still needs a skill tool.
+A listed skill's `depends_on` prerequisites are still prepended when it is
+invoked, listed or not. A name no skill on the instance answers to fails manifest
+check `S`, the same way an unknown name in `tools_allowed` fails check `D`.
+`skills:` limits what an agent sees; to carry skills inside an exported bundle,
+also name them under `requires.skills` (below).
+
 ---
 
 ## 8. Template Packaging
