@@ -301,6 +301,29 @@ class TestKeyedRuns:
         assert dedup.running_agents() == set()
 
     @pytest.mark.asyncio
+    async def test_a_persistent_session_agent_runs_one_key_at_a_time(self, engine_config):
+        # A persistent session is one conversation: two keys must not write it at once.
+        agent = _GatedAgent()
+        engine = _keyed_engine(engine_config, agent)
+        hooks, runs = _hooks(engine_config, engine)
+        load, deliver = _patch_agent(_agent_config(session_target="persistent"))
+        with load, deliver:
+            await _deliver(hooks, "a1", "A")
+            await _deliver(hooks, "b1", "B")
+            await _until(lambda: len(agent.started) == 1)
+            await asyncio.sleep(0.1)
+            assert len(agent.running) == 1  # the other key waits for the agent
+            assert dedup.is_running(AGENT)  # on the agent's own lock
+            agent.gate("a1").set()
+            agent.gate("b1").set()
+            await _until(lambda: len(runs) == 2)
+            await hooks.backlog.stop()
+
+        assert agent.peak == 1
+        assert [r.status for r in runs] == [RunStatus.COMPLETED] * 2
+        assert dedup.running_agents() == set()
+
+    @pytest.mark.asyncio
     async def test_the_same_key_runs_in_order_one_after_the_other(self, engine_config):
         agent = _GatedAgent()
         engine = _keyed_engine(engine_config, agent)
