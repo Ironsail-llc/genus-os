@@ -466,6 +466,27 @@ class TestALiveEngineNeverResumesItsOwnRuns:
         assert ledger.runs[run.id]["status"] == "completed"  # written on the next scan
         assert (tools.count("first"), tools.count("slow"), tools.count("last")) == (1, 1, 1)
 
+    @pytest.mark.asyncio
+    async def test_the_lost_end_is_written_again_off_the_event_loop(self, engine_config) -> None:
+        """The database write blocks: the watchdog's scan must not stall the loop with it."""
+        import threading
+
+        ledger, tools = Ledger(), Tools()
+        data = _three_tools()
+        engine = _engine(engine_config, ledger, tools, data)
+        ledger.failing_end_writes = 1
+        run = await engine.execute(data["id"], trigger_type="cron")
+        write, threads = engine._persist_run_end, []
+
+        def watched(run: WorkflowRun) -> bool:
+            threads.append(threading.current_thread())
+            return write(run)
+
+        engine._persist_run_end = watched
+        await _resume_all(engine)
+        assert ledger.runs[run.id]["status"] == "completed"
+        assert threads and threading.main_thread() not in threads
+
 
 class TestTakenOverRunStops:
     @pytest.mark.asyncio
