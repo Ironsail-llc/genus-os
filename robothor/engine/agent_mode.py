@@ -1,7 +1,7 @@
 """An agent's mode: whether it acts, only rehearses, or does not run.
 
-Every new agent should run beside today's work before it is trusted to act.
-One mechanism, in the core, for all of them:
+An agent can be rehearsed beside today's work before it acts. One optional
+mechanism, in the core:
 
 ``live``
     Today's behaviour, and the default when nothing is set.
@@ -21,8 +21,9 @@ One mechanism, in the core, for all of them:
 Where the mode comes from, last word first:
 
 1. ``.robothor/config.yaml`` in the workspace, under the agent's id, then
-   under ``_all`` -- the operator's runtime override layer, re-read when the
-   file changes. This is how a mode changes without a release.
+   under ``_all`` -- the operator's runtime override layer, read through the
+   config layer's project loader. This is how a mode changes without a
+   release. A file that cannot be read or parsed is ignored with a warning.
 2. The manifest's ``mode`` (after fleet defaults, environment overrides and
    ``when:`` clauses).
 
@@ -154,96 +155,43 @@ def mode_scoped(run: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]
     return scoped
 
 
-#: What :func:`_read_operator_file` returns for a file that exists but cannot
-#: be used: unreadable, not YAML, or not a mapping of agent ids to entries.
-_UNREADABLE = object()
+def operator_mode(agent_id: str, workspace: Path | str | None) -> str | None:
+    """The mode the operator's ``.robothor/config.yaml`` names for this agent, or None.
 
-
-def _read_operator_file(workspace: Path | str) -> Any:
-    """The operator's ``.robothor/config.yaml``, read from disk now.
-
-    Deliberately NOT the config layer's cached loader: that one is keyed on
-    the file's mtime, and on a host bind mount new content is visible while
-    ``st_mtime`` lags by over a minute (two edits in one tick look like none).
-    The mode is the only stop between an agent and the outside world, so a
-    switch must take effect on the next run. The file is tiny; it is read once
-    per run (:func:`enter_run_mode`).
-
-    Returns the mapping, ``None`` when there is no file, or :data:`_UNREADABLE`.
+    Read through the config layer's project loader, the one every other
+    project override comes from (cached on the file's mtime). A file it
+    cannot read or parse counts as empty, with a warning, so a typo leaves
+    every agent on its manifest's mode. The agent's own entry wins over
+    ``_all``; an entry without a ``mode``, or with a blank one, names nothing.
     """
-    path = Path(workspace) / ".robothor" / "config.yaml"
-    try:
-        text = path.read_text()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        logger.error("Operator config unreadable (%s); agents run in shadow", type(exc).__name__)
-        return _UNREADABLE
-    try:
-        import yaml
-
-        data = yaml.safe_load(text)
-    except Exception as exc:  # noqa: BLE001 - any parse failure is the same answer
-        logger.error("Operator config is not YAML (%s); agents run in shadow", type(exc).__name__)
-        return _UNREADABLE
-    if data is None:
-        return {}
-    if not isinstance(data, dict):
-        logger.error("Operator config is not a mapping; agents run in shadow")
-        return _UNREADABLE
-    return data
-
-
-def _operator_override(agent_id: str, workspace: Path | str | None) -> tuple[str | None, bool]:
-    """``(mode the operator file names or None, whether the file is unusable)``."""
     if not workspace:
-        return None, False
-    project = _read_operator_file(workspace)
-    if project is None:
-        return None, False
-    if project is _UNREADABLE:
-        return None, True
+        return None
+    from robothor.engine.config import _load_project_config
+
+    project = _load_project_config(Path(workspace))
+    if not isinstance(project, dict):
+        logger.warning("Operator config is not a mapping; it sets no agent mode")
+        return None
     for key in (agent_id, "_all"):
         entry = project.get(key)
-        if entry is None:
-            continue
-        if not isinstance(entry, dict):
-            logger.error("Operator config entry is not a mapping; this agent runs in shadow")
-            return None, True
-        if "mode" in entry:
-            return normalize_mode(entry["mode"]), False
-    return None, False
-
-
-def operator_mode(agent_id: str, workspace: Path | str | None) -> str | None:
-    """The mode the operator's ``.robothor/config.yaml`` names, or None.
-
-    The agent's own entry wins over ``_all``. Read fresh from disk (see
-    :func:`_read_operator_file`); an unusable file answers ``shadow``.
-    """
-    mode, unusable = _operator_override(agent_id, workspace)
-    return SHADOW if unusable else mode
+        if entry is not None and not isinstance(entry, dict):
+            logger.warning("Operator config entry %s is not a mapping; ignored", sanitize_log(key))
+        elif entry is not None and entry.get("mode") is not None:
+            return normalize_mode(entry["mode"])
+    return None
 
 
 def resolve_mode(config: AgentConfig, workspace: Path | str | None) -> str:
-    """This agent's own mode: the operator's override, else the manifest's.
-
-    An operator file that exists but cannot be used fails cautious, the rule
-    an unknown mode value already follows: the agent runs in ``shadow``, or
-    stays ``off`` if its manifest says so. It is never loosened to live.
-    """
-    manifest = normalize_mode(getattr(config, "mode", None))
-    mode, unusable = _operator_override(config.id, workspace)
-    if unusable:
-        return effective_mode(manifest, SHADOW)
-    return mode or manifest
+    """This agent's own mode: the operator's override, else the manifest's."""
+    return operator_mode(config.id, workspace) or normalize_mode(getattr(config, "mode", None))
 
 
 async def enter_run_mode(config: AgentConfig, workspace: Path | str | None) -> str:
     """Resolve and bind the mode of the run that is starting; return it.
 
-    Reads the override file off the event loop, then binds the result in THIS
-    task (a binding made inside ``to_thread`` would not come back).
+    Resolves off the event loop (the config layer stats the override file),
+    then binds the result in THIS task (a binding made inside ``to_thread``
+    would not come back).
     """
     own = await asyncio.to_thread(resolve_mode, config, workspace)
     mode = effective_mode(own, _CURRENT.get())
@@ -330,5 +278,9 @@ def reply_hold(mode: str, trigger_type: Any, user_role: str, user_id: str) -> st
 
 
 def reply_held(run: Any) -> bool:
-    """True for a run whose reply must not be sent (see :func:`reply_hold`)."""
-    return getattr(run, "delivery_status", None) == SHADOW_DELIVERY_STATUS
+    """True for a run whose reply must not be sent: a held shadow run (see
+    :func:`reply_hold`), or an ``off`` run, which has nothing to say."""
+    return getattr(run, "delivery_status", None) in (
+        SHADOW_DELIVERY_STATUS,
+        OFF_DELIVERY_STATUS,
+    )

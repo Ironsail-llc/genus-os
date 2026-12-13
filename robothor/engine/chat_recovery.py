@@ -29,7 +29,8 @@ def read_outcome(auth: AuthContext, session_key: str, client_id: str) -> dict[st
         conn.cursor(cursor_factory=RealDictCursor) as cur,
     ):
         cur.execute(
-            """SELECT id,agent_id,status,output_text,error_message,verified_status FROM agent_runs
+            """SELECT id,agent_id,status,output_text,error_message,verified_status,delivery_status
+               FROM agent_runs
                WHERE tenant_id=%s AND user_id=%s AND parent_run_id IS NULL
                  AND (correlation_id=%s::uuid OR runtime_context->>'request_id'=%s)
                ORDER BY started_at DESC LIMIT 2""",
