@@ -284,6 +284,10 @@ def _overlaps(wf: WorkflowDef) -> bool:
     return wf.concurrent or bool(wf.concurrency_key)
 
 
+class _AgentBusyError(Exception):
+    """A busy-agent wait reached the deadline margin (``_acquire_agent_instance``)."""
+
+
 def _retry_delay(attempt: int) -> int:
     """Backoff before retry ``attempt`` (0-based): 60s, then 300s thereafter."""
     if not _RETRY_BACKOFF_SECONDS:
@@ -1739,9 +1743,13 @@ class WorkflowEngine:
                 while not (held := await try_acquire(agent)):
                     left = None if until is None else until - time.monotonic()
                     if left is not None and left <= 0:
-                        return None
+                        # Out of the lend by an exception: the run does not
+                        # queue for its slot again with only the margin left.
+                        raise _AgentBusyError
                     await asyncio.sleep(pause if left is None else min(pause, left))
                     pause = min(pause * 2, AGENT_INSTANCE_MAX_WAIT_SECONDS)
+        except _AgentBusyError:
+            return None
         except BaseException:
             # Cancelled (the deadline, a stop) while queued for the slot again
             # after taking the lock: the caller never sees the lock to free it.

@@ -345,8 +345,11 @@ second, then at doubling intervals up to every 5 seconds, until the workflow's
 `timeout_seconds` is a second from spent. While it waits the run gives its
 execution-lane slot back and queues for one again once the agent is free, so
 the run it waits for (a cron run takes its agent's lock before its slot) is
-never stuck behind it. If the agent is still busy then, the
-step fails with "Agent <id> busy", and the step's `retry_count` and
+never stuck behind it; parallel branches of one run share its slot, which
+is taken back once the last waiting branch is done, and an agent run a branch
+starts meanwhile takes a slot of its own. If the agent is still busy then, the
+run does not queue for its slot again (agent runs it starts later take their
+own), and the step fails with "Agent <id> busy", and the step's `retry_count` and
 `on_failure` apply as for any other failure (`on_failure: skip` records it
 skipped with that reason). A step is never skipped silently because its agent
 was busy, and a run whose agent step did not run never reads completed.

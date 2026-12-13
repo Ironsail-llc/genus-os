@@ -84,9 +84,10 @@ class _Holder:
     def __init__(self, lane: Lane) -> None:
         self.lane = lane
         self.released = False
-        # Given back for a wait (lend_slot) and not taken again: the run's
-        # own release must not free a slot it no longer holds.
-        self.lent = False
+        # Waits that have given the slot back (lend_slot) and not taken it
+        # again. Above 0 the run holds no slot: work it starts takes a slot of
+        # its own, and the run's own release frees none.
+        self.lent = 0
 
 
 #: The slot held by the run this task belongs to, if any.
@@ -350,7 +351,7 @@ def get_lanes() -> ExecutionLanes:
 
 def _holds_a_slot() -> bool:
     holder = _HOLDING.get()
-    return holder is not None and not holder.released
+    return holder is not None and not holder.released and not holder.lent
 
 
 @asynccontextmanager
@@ -386,22 +387,27 @@ async def lend_slot() -> AsyncIterator[None]:
 
     For a run that waits on something another run holds: that run may itself
     be queued for a slot in this lane (a cron run takes its agent's lock, then
-    its slot), so a wait that kept the slot could stall both. A no-op when the
-    current run holds no slot. Cancelled while queued again, the run holds no
-    slot and its own release frees none.
+    its slot), so a wait that kept the slot could stall both. Parallel branches
+    of one run share its slot: it is given back by the first branch that
+    waits and taken again only when the last one is done. A no-op when the
+    current run holds no slot of its own.
+
+    Left by an exception (cancelled, or a wait that gave up), the run does not
+    queue for the slot again: it holds none for the rest of the run, any run
+    it starts takes its own, and its own release frees none.
     """
     holder = _HOLDING.get()
-    if holder is None or holder.released or holder.lent:
+    if holder is None or holder.released:
         yield
         return
     lanes = get_lanes()
-    lanes.release(holder.lane)
-    holder.lent = True
-    try:
-        yield
-    finally:
-        await lanes.acquire(holder.lane)
-        holder.lent = False
+    if not holder.lent:
+        lanes.release(holder.lane)
+    holder.lent += 1
+    yield
+    if holder.lent == 1:
+        await lanes.acquire(holder.lane)  # cancelled here: still lent, nothing held
+    holder.lent -= 1
 
 
 _P = ParamSpec("_P")
