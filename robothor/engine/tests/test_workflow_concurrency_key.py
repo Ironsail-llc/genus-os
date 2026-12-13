@@ -565,3 +565,100 @@ class TestKeyedStop:
         assert len(entries) == 1
         started = await redis.hget(hooks.backlog.started_key("example-intake"), entries[0][0])
         assert started is None
+
+
+class TestKeyedBacklogBounds:
+    @pytest.mark.asyncio
+    async def test_the_backlog_holds_a_bounded_number_of_entries_in_memory(
+        self, engine_config, monkeypatch
+    ):
+        from robothor.engine import workflow_backlog
+
+        monkeypatch.setattr(workflow_backlog, "MAX_CONCURRENT_RUNS", 2)
+        agent = _GatedAgent()
+        engine = _keyed_engine(engine_config, agent)
+        hooks, runs = _hooks(engine_config, engine)
+        load, deliver = _patch_agent(_agent_config())
+        with load, deliver:
+            for n in range(4):
+                await _deliver(hooks, f"a{n}", "A")
+            await _deliver(hooks, "none", None)  # no key: a chain of its own
+            await _until(lambda: agent.started == ["a0"])
+            await asyncio.sleep(0.1)
+            # Read from Redis no faster than the runs it may start: the rest
+            # wait there, not in this process.
+            assert len(hooks.backlog._inflight["example-intake"]) <= 2
+            assert len(hooks.backlog._runs["example-intake"]) <= 2
+            for n in range(4):
+                agent.gate(f"a{n}").set()
+            await _until(lambda: len(runs) == 5)
+            await hooks.backlog.stop()
+
+        assert agent.started == ["a0", "a1", "a2", "a3"]
+        assert hooks.backlog.stats("example-intake")[0] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_key_whose_run_raises_leaves_no_entry_stranded(
+        self, engine_config, monkeypatch
+    ):
+        from robothor.engine import workflow_backlog
+
+        monkeypatch.setattr(workflow_backlog, "ERROR_RETRY_SECONDS", 0.01)
+        agent = _GatedAgent()
+        for name in ("a1", "a2"):
+            agent.gate(name).set()
+        engine = _keyed_engine(engine_config, agent)
+        hooks, runs = _hooks(engine_config, engine)
+        release = asyncio.Event()
+        real_admit = hooks.backlog._admit
+        calls = 0
+
+        async def admit(wf: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await release.wait()  # a2 queues behind a1 meanwhile
+                raise RuntimeError("limiter unavailable")
+            return await real_admit(wf)
+
+        hooks.backlog._admit = admit  # type: ignore[method-assign]
+        load, deliver = _patch_agent(_agent_config())
+        with load, deliver:
+            await _deliver(hooks, "a1", "A")
+            await _deliver(hooks, "a2", "A")
+            await asyncio.sleep(0.05)
+            release.set()
+            await _until(lambda: len(runs) == 2)
+            await hooks.backlog.stop()
+
+        # Both entries ran, in arrival order, and nothing is left behind.
+        assert agent.started == ["a1", "a2"]
+        assert hooks.backlog.stats("example-intake")[0] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_key_held_by_a_direct_run_keeps_its_events_in_order(
+        self, engine_config, monkeypatch
+    ):
+        from robothor.engine import workflow_backlog
+
+        monkeypatch.setattr(workflow_backlog, "LOCK_WAIT_SECONDS", 0.01)
+        agent = _GatedAgent()
+        engine = _keyed_engine(engine_config, agent)
+        hooks, runs = _hooks(engine_config, engine)
+        load, deliver = _patch_agent(_agent_config())
+        assert await dedup.try_acquire("workflow:example-intake:key:A")  # a direct run
+        with load, deliver:
+            await _deliver(hooks, "a1", "A")
+            await _deliver(hooks, "a2", "A")
+            await asyncio.sleep(0.1)
+            assert agent.started == []  # waiting for the direct run, not dropped
+            await dedup.release("workflow:example-intake:key:A")
+            await _until(lambda: agent.started == ["a1"])
+            await asyncio.sleep(0.05)
+            assert agent.started == ["a1"]
+            agent.gate("a1").set()
+            agent.gate("a2").set()
+            await _until(lambda: len([r for r in runs if r.status != RunStatus.SKIPPED]) == 2)
+            await hooks.backlog.stop()
+
+        assert agent.started == ["a1", "a2"]
