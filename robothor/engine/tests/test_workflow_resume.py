@@ -1407,3 +1407,81 @@ class TestAnInterruptedManualRunIsClosed:
             daemon._cleanup_stale_workflow_runs("test-tenant")
         (sql,) = [s for s in executed if "UPDATE workflow_runs" in s]
         assert "resumable" in sql  # a run that will not resume is still reaped
+
+
+# ── The owner's liveness lock: one hold, never a blocking wait ──
+
+
+class TestOwnerLockHold:
+    def test_a_run_start_and_a_scan_holding_at_once_open_one_lock_and_never_wait(self, monkeypatch):
+        # A run start (ensure_held, on the loop) and the scan (hold, in a worker
+        # thread) both find no lock held yet. Two sessions asking for the same
+        # exclusive lock with the blocking form would leave one waiting forever.
+        import contextlib
+        import threading
+        import time as time_mod
+
+        import psycopg2
+
+        from robothor.db import connection as connection_mod
+        from robothor.engine.workflow_resume import ResumeStore
+
+        statements: list[str] = []
+        connects: list[int] = []
+
+        class _Cursor:
+            def __enter__(self) -> _Cursor:
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                return None
+
+            def execute(self, sql: str, _params: Any = None) -> None:
+                statements.append(sql)
+
+            def fetchone(self) -> tuple[bool]:
+                return (True,)
+
+        class _Conn:
+            autocommit = False
+
+            def cursor(self) -> _Cursor:
+                return _Cursor()
+
+            def close(self) -> None:
+                return None
+
+        def connect(*_args: Any, **_kwargs: Any) -> _Conn:
+            connects.append(1)
+            time_mod.sleep(0.05)  # connecting takes a moment: the window for the race
+            return _Conn()
+
+        @contextlib.contextmanager
+        def get_connection() -> Any:
+            yield MagicMock(dsn="dbname=example", info=MagicMock(password="x"))
+
+        monkeypatch.setattr(psycopg2, "connect", connect)
+        monkeypatch.setattr(connection_mod, "get_connection", get_connection)
+
+        store = ResumeStore("test-tenant")
+        start = threading.Barrier(2)
+        held: list[bool] = []
+
+        def scan() -> None:
+            start.wait()
+            store.hold("owner-1")
+
+        def run_start() -> None:
+            start.wait()
+            held.append(store.ensure_held("owner-1"))
+
+        threads = [threading.Thread(target=scan), threading.Thread(target=run_start)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+
+        assert held == [True]
+        assert len(connects) == 1
+        locks = [s for s in statements if "advisory_lock" in s]
+        assert locks and all("pg_try_advisory_lock(" in s for s in locks)
