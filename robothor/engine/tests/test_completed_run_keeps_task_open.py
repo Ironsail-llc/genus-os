@@ -22,6 +22,7 @@ A completed run also takes off the failure tags an earlier failed run left
 (``failed``, ``timeout``, ``cancelled``, ``agent-failed``, the agent's id);
 every other tag stays.
 """
+
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -217,7 +218,7 @@ def test_follow_up_set_in_the_run_but_gone_by_finalize_closes(store, now_value):
     assert store["status"] == "DONE"
 
 
-# ── A task in TODO (assigned, due-started, or re-opened by a failed run) ──
+# ── A task in TODO (assigned, or re-opened by a failed run) ──
 
 
 @pytest.mark.parametrize("mode", ["off", "observe", "alert", "enforce"])
@@ -356,6 +357,16 @@ def test_pending_checklist_still_keeps_the_task_open(store):
 
     assert _resolutions(store) == []
     assert any("next_action" in w for w in store["writes"])
+
+
+@pytest.mark.parametrize("status", [RunStatus.COMPLETED, RunStatus.FAILED])
+def test_a_run_without_a_task_id_touches_no_task(store, status):
+    """A run that carries no task (an event-started run, say) reads and writes nothing."""
+    run = AgentRun(agent_id=AGENT, tenant_id="test-tenant", status=status, output_text="x")
+    RunFinalizationMixin._update_task_for_run(run)
+
+    assert store["reads"] == 0
+    assert store["writes"] == []
 
 
 # ── Failure tags cleared by a later completed run ──
