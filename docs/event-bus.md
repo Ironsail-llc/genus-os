@@ -295,6 +295,56 @@ consumer name, so nothing is replayed at start, and a crashed replica's
 entries stay pending. `include_payload` and `requeue_if_busy` are documented
 with the other hook fields in `docs/agents/schema.yaml`.
 
+A hook (an agent's, or a workflow's `hook` trigger) can be narrowed to some
+events of its type with `match:`, a mapping of payload field to value. Every
+entry must equal the event's payload field exactly; a key may be a dotted path
+into nested objects (`order.site.region`). A list field such as `tags` matches
+when it holds the value, or every value of a list given as the value:
+`match: {tags: example-tag}`. A missing field, or a payload that is not JSON,
+does not match. Without `match` the hook fires on stream and event
+type alone.
+
+```yaml
+hooks:
+  - stream: platform
+    event_type: platform.order.created
+    match: {kind: renewal, order.site.region: north}
+```
+
+#### A task assigned to an agent starts it
+
+The CRM publishes `task.assigned` on the `crm` stream when a task is created
+with an agent, or its agent is set or changed later (not when another field
+changes). Its payload is `task_id`, `assigned_to_agent`, `tags`, `person_id`,
+`company_id` and `created_by_agent`; the envelope's `actor` is who assigned it.
+An agent that hooks it for itself is started with the task id in its message,
+followed by the event inside an `<untrusted_content>` boundary (as with
+`include_payload`):
+
+```yaml
+hooks:
+  - stream: crm
+    event_type: task.assigned
+    match: {assigned_to_agent: example-agent}
+    message: Work the task assigned to you.
+```
+
+The run is attached to the task (`agent_runs.task_id`). It starts once per
+assignment: a second event naming the same agent for the same task starts
+nothing (the task's latest assignment is kept in Redis for seven days). A
+restart replay of the same event, and a task reassigned away and back, do
+start it. An agent that assigns a task to itself is not started by it, and the
+runner's own auto-task (`auto_task: true`) publishes no assignment. When the
+agent is busy, or its circuit breaker is open, the event waits as with
+`requeue_if_busy`, whatever the hook says. A failed run is retried through the
+hook retry stream like any other hook. A waiting or retried copy reads the
+task again first, and runs only if the task is still open and still assigned
+to that agent. Identical hooks declared twice on one agent load as one hook.
+Other `crm` events, such as `task.due`, start their hooked agent like any hook.
+Set `include_payload: true` to give that run the event, task id included. The
+`escalate_case` tool ([Tools](TOOLS.md#escalation-escalate_case)) creates such
+a task for the manifest's `escalates_to` agent.
+
 A workflow with a `hook` trigger gets the event as its run's `event` context
 (`type`, `stream`, `delivery_id`, the parsed `payload`, and `id` for webhook
 events), so its steps

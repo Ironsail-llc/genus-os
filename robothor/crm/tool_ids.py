@@ -48,6 +48,7 @@ CRM_TOOLS: frozenset[str] = frozenset(
         "delete_note",
         "delete_person",
         "delete_task",
+        "escalate_case",
         "find_company_by_identifier",
         "find_person_by_identifier",
         "get_company",
