@@ -337,7 +337,8 @@ class ResumeStore:
             )
             superseded = [str(r[0]) for r in cur.fetchall()]
             # The agents they spawned, and theirs, died with them: cancelled
-            # with the same reason (the step runs again and spawns anew).
+            # with the same reason (the step runs again and spawns anew), also
+            # those a graceful stop had already left cancelled.
             descendants: list[str] = []
             if superseded:
                 cur.execute(
@@ -347,9 +348,10 @@ class ResumeStore:
                     "JOIN family f ON child.parent_run_id = f.id WHERE child.tenant_id = %s) "
                     "UPDATE agent_runs SET status = 'cancelled', error_message = %s, "
                     "completed_at = COALESCE(completed_at, NOW()) "
-                    "WHERE id IN (SELECT id FROM family) AND status IN ('pending', 'running') "
-                    "RETURNING id::text",
-                    (run.tenant_id, superseded, run.tenant_id, reason),
+                    "WHERE id IN (SELECT id FROM family) "
+                    "AND status IN ('pending', 'running', 'cancelled') "
+                    "AND COALESCE(error_message, '') <> %s RETURNING id::text",
+                    (run.tenant_id, superseded, run.tenant_id, reason, reason),
                 )
                 descendants = [str(r[0]) for r in cur.fetchall()]
             conn.commit()

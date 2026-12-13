@@ -301,17 +301,33 @@ def _resume_scan(tenant_id: str) -> list[ResumeCandidate]:
                 "WHERE a.tenant_id=agent_runs.tenant_id AND a.run_id=agent_runs.id)) "
                 "UNION SELECT child.id FROM agent_runs child "
                 "JOIN goal_family parent ON child.parent_run_id=parent.id "
+                "WHERE child.tenant_id=%s), "
+                # A workflow resumes its own agent steps, which spawn anew:
+                # their spawned runs are never agent-resumed, whichever
+                # resume runs first at start.
+                "workflow_family AS ("
+                "SELECT id FROM agent_runs WHERE tenant_id=%s AND trigger_type='workflow' "
+                "UNION SELECT child.id FROM agent_runs child "
+                "JOIN workflow_family parent ON child.parent_run_id=parent.id "
                 "WHERE child.tenant_id=%s) "
                 "SELECT id, agent_id, COALESCE(resume_attempts, 0), "
                 "COALESCE(error_message, ''), tenant_id, COALESCE(trigger_type, '') "
                 "FROM agent_runs "
                 "WHERE tenant_id = %s AND status = ANY(%s) "
                 "AND NOT EXISTS (SELECT 1 FROM goal_family g WHERE g.id=agent_runs.id) "
+                "AND NOT EXISTS (SELECT 1 FROM workflow_family w WHERE w.id=agent_runs.id) "
                 "AND NOT EXISTS (SELECT 1 FROM agent_runs resumed "
                 "WHERE resumed.tenant_id=agent_runs.tenant_id "
                 "AND resumed.runtime_context->>'resume_from_run_id'=agent_runs.id::text) "
                 "ORDER BY id",
-                (tenant_id, tenant_id, tenant_id, sorted(RESUMABLE_STATUSES)),
+                (
+                    tenant_id,
+                    tenant_id,
+                    tenant_id,
+                    tenant_id,
+                    tenant_id,
+                    sorted(RESUMABLE_STATUSES),
+                ),
             )
             rows = cur.fetchall()
         from robothor.engine.runtime.controls import stopped
