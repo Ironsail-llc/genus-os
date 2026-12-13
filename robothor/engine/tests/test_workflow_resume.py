@@ -515,6 +515,55 @@ class TestOwnerGrace:
         assert OWNER_GRACE_SECONDS >= 90  # longer than the owner's 60 s re-take
 
 
+class _AdvisoryLocks:
+    """Postgres session advisory locks: one exclusive holder, or any number of shared ones."""
+
+    def __init__(self) -> None:
+        self.exclusive: dict[str, object] = {}
+        self.shared: dict[str, list[object]] = {}
+        self.on_probe: Any = None
+
+    def cursor(self, session: object) -> Any:
+        locks = self
+
+        class Cursor:
+            def execute(self, sql: str, params: tuple[str]) -> None:
+                key = params[0]
+                held = key in locks.exclusive
+                if "pg_try_advisory_lock_shared" in sql:
+                    self.row = (not held,)
+                    if not held:
+                        locks.shared.setdefault(key, []).append(session)
+                elif "pg_try_advisory_lock" in sql:
+                    self.row = (not held and not locks.shared.get(key),)
+                    if self.row[0]:
+                        locks.exclusive[key] = session
+                elif "pg_advisory_unlock_shared" in sql:
+                    locks.shared[key].remove(session)
+                elif "pg_advisory_unlock" in sql:
+                    del locks.exclusive[key]
+                if locks.on_probe is not None and self.row == (True,) and "unlock" not in sql:
+                    probe, locks.on_probe = locks.on_probe, None
+                    probe()
+
+            def fetchone(self) -> tuple[bool]:
+                return self.row
+
+        return Cursor()
+
+
+class TestConcurrentProbesOfADeadOwner:
+    def test_two_probes_at_once_both_find_the_owner_dead(self) -> None:
+        """Parallel resumes probe the same dead owner: neither probe may hide it from the other."""
+        from robothor.engine.workflow_resume import ResumeStore
+
+        store, locks, seen = ResumeStore("test-tenant"), _AdvisoryLocks(), []
+        # While the first probe holds its probe lock, the second probes.
+        locks.on_probe = lambda: seen.append(store._owner_alive(locks.cursor("b"), "gone"))
+        seen.append(store._owner_alive(locks.cursor("a"), "gone"))
+        assert seen == [False, False]
+
+
 class TestFleetRunsAreNotResumed:
     @pytest.mark.asyncio
     async def test_a_managed_fleet_cron_run_is_cancelled_as_before(self, engine_config) -> None:
