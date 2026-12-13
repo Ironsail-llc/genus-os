@@ -506,6 +506,45 @@ class TestLendingASlot:
             assert self._active(pool) == 1
         assert self._active(pool) == 0
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("second_gives_up", [False, True])
+    async def test_a_branch_lending_while_another_takes_the_slot_back_leaks_nothing(
+        self, monkeypatch, second_gives_up
+    ):
+        pool = ExecutionLanes(background_limit=1)
+        monkeypatch.setattr(lanes, "_LANES", pool)
+        hog_started, hog_done = asyncio.Event(), asyncio.Event()
+        first_done, second_entered, second_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def first_branch() -> None:
+            async with lanes.lend_slot():
+                await first_done.wait()
+            # Back from the re-acquire, suspended while another run held the lane.
+
+        async def second_branch() -> None:
+            async with lanes.lend_slot():
+                second_entered.set()
+                await second_done.wait()
+                if second_gives_up:
+                    raise RuntimeError("gave up")
+
+        async with lanes.run_slot(Lane.BACKGROUND):
+            first = asyncio.ensure_future(first_branch())
+            await asyncio.sleep(0)
+            hog = asyncio.ensure_future(_hold(pool, Lane.BACKGROUND, hog_started, hog_done))
+            await asyncio.wait_for(hog_started.wait(), timeout=2)
+            first_done.set()
+            await asyncio.sleep(0.01)  # the first branch now queues for the slot again
+            second = asyncio.ensure_future(second_branch())
+            await asyncio.wait_for(second_entered.wait(), timeout=2)
+            hog_done.set()
+            await hog
+            await asyncio.wait_for(first, timeout=2)
+            assert self._active(pool) == 0  # the second branch still waits
+            second_done.set()
+            await asyncio.wait_for(asyncio.gather(second, return_exceptions=True), timeout=2)
+        assert self._active(pool) == 0
+
 
 class TestImportsStayLight:
     def test_lanes_and_workflow_import_without_a_database_driver(self):

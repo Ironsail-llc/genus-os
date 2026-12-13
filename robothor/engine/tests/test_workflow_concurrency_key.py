@@ -685,6 +685,43 @@ class TestKeyedBacklogBounds:
         assert hooks.backlog.stats("example-intake")[0] == 0
 
     @pytest.mark.asyncio
+    async def test_a_later_event_of_a_failed_key_runs_after_the_ones_handed_back(
+        self, engine_config, monkeypatch
+    ):
+        from robothor.engine import workflow_backlog
+
+        monkeypatch.setattr(workflow_backlog, "ERROR_RETRY_SECONDS", 0.01)
+        monkeypatch.setattr(workflow_backlog, "MAX_CONCURRENT_RUNS", 2)
+        agent = _GatedAgent()
+        for name in ("a1", "a2", "a3"):
+            agent.gate(name).set()
+        engine = _keyed_engine(engine_config, agent)
+        hooks, runs = _hooks(engine_config, engine)
+        release = asyncio.Event()
+        real_admit = hooks.backlog._admit
+        calls = 0
+
+        async def admit(wf: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await release.wait()
+                raise RuntimeError("limiter unavailable")
+            return await real_admit(wf)
+
+        hooks.backlog._admit = admit  # type: ignore[method-assign]
+        load, deliver = _patch_agent(_agent_config())
+        with load, deliver:
+            for name in ("a1", "a2", "a3"):  # a3 waits for room in memory
+                await _deliver(hooks, name, "A")
+            await asyncio.sleep(0.05)
+            release.set()
+            await _until(lambda: len(runs) == 3)
+            await hooks.backlog.stop()
+
+        assert agent.started == ["a1", "a2", "a3"]
+
+    @pytest.mark.asyncio
     async def test_a_key_held_by_a_direct_run_keeps_its_events_in_order(
         self, engine_config, monkeypatch
     ):
