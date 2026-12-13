@@ -2908,3 +2908,183 @@ class TestShadowTaskAssignment:
         assert not is_outward("create_task", {"title": "x"})
         assert not is_outward("create_task", {"assignedToAgent": ""})
         assert not is_outward("update_task", {"id": ASSIGNED_TASK, "status": "DONE"})
+
+
+# ── 29. auto_task and the task.assigned hook do not loop ──────────────
+
+
+AUTO_AGENT = "auto-agent"
+
+
+def _auto_config() -> Any:
+    from robothor.engine.models import AgentConfig
+
+    return AgentConfig(id=AUTO_AGENT, name="Auto", auto_task=True, model_primary="test/model")
+
+
+class TestAutoTaskDoesNotStartItself:
+    def test_the_engines_own_task_publishes_no_assignment(self, real_dispatch):
+        from robothor.crm.dal import create_task
+
+        task_id = create_task(
+            title="Auto: cron run",
+            status="IN_PROGRESS",
+            assigned_to_agent=AUTO_AGENT,
+            created_by_agent="engine",
+            tags=[AUTO_AGENT, "cron", "auto"],
+            tenant_id="test-tenant",
+            publish_assignment=False,
+        )
+        assert task_id
+        assert _events_of(real_dispatch, "task.created")
+        assert _events_of(real_dispatch, "task.assigned") == []
+
+    async def _execute(self, engine_config: Any, mock_litellm_response: Any, **kw: Any) -> Any:
+        from robothor.engine.models import TriggerType
+
+        runner = _real_runner(engine_config)
+        llm = AsyncMock(return_value=mock_litellm_response("Done."))
+        create_run, update_run, create_step = _db_free()
+        with (
+            create_run,
+            update_run,
+            create_step,
+            patch("litellm.acompletion", llm),
+            patch("robothor.crm.dal.create_task", return_value="auto-task-1") as create,
+        ):
+            run = await runner.execute(
+                AUTO_AGENT,
+                "Work it.",
+                agent_config=_auto_config(),
+                trigger_type=kw.pop("trigger_type", TriggerType.CRON),
+                **kw,
+            )
+        return run, create
+
+    @pytest.mark.asyncio
+    async def test_an_auto_task_run_files_its_task_without_an_assignment_event(
+        self, engine_config, mock_litellm_response
+    ):
+        run, create = await self._execute(engine_config, mock_litellm_response)
+        create.assert_called_once()
+        assert create.call_args.kwargs["publish_assignment"] is False
+        assert run.task_id == "auto-task-1"
+
+    @pytest.mark.asyncio
+    async def test_a_run_for_an_assigned_task_files_no_second_task(
+        self, engine_config, mock_litellm_response
+    ):
+        from robothor.engine.models import TriggerType
+
+        run, create = await self._execute(
+            engine_config,
+            mock_litellm_response,
+            trigger_type=TriggerType.HOOK,
+            run_task_id=ASSIGNED_TASK,
+        )
+        create.assert_not_called()
+        assert run.task_id == ASSIGNED_TASK
+
+
+# ── 30. an `off` agent's assignment waits quietly, then runs ───────────
+
+
+class TestOffAgentAssignmentWaits:
+    T0 = 1_800_000_000.0
+
+    @staticmethod
+    def _skipped_run() -> Any:
+        from robothor.engine import agent_mode
+        from robothor.engine.models import TriggerType
+
+        return agent_mode.not_run(AGENT, "Work it.", TriggerType.HOOK, "crm:task.assigned", "t")
+
+    @pytest.mark.asyncio
+    async def test_off_is_not_an_attempt_and_on_again_runs(self, engine_config):
+        from robothor.engine.tests.test_task_assigned_hook import (
+            FakeRedis,
+            _event,
+            _fire,
+            _hooks,
+            _make_run,
+            _started,
+            _sweep,
+            _task,
+            _trigger,
+        )
+
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        hooks.runner.execute = AsyncMock(side_effect=lambda **_kw: self._skipped_run())
+        redis = FakeRedis()
+        with (
+            patch("robothor.engine.hooks._now", return_value=self.T0),
+            patch("robothor.crm.dal.update_task") as update,
+            patch("robothor.engine.alerts.alert", new_callable=AsyncMock) as alert,
+        ):
+            await _fire(hooks, _event("example-agent"), redis, b"1-0")
+            for later in (301, 1300, 4000, 9000, 20000):
+                with patch("robothor.engine.hooks._now", return_value=self.T0 + later):
+                    await _sweep(hooks, redis, task=_task())
+        assert len(_started(hooks)) >= 4  # tried quietly while off
+        update.assert_not_called()  # no agent-failed tag
+        alert.assert_not_awaited()  # no page
+        claim = next(v for k, v in redis.kv.items() if "task-assigned-run:" in k)
+        assert not claim.startswith("exhausted")
+
+        # Switched back on: the next sweep runs it, and it completes.
+        hooks.runner.execute = AsyncMock(return_value=_make_run("completed"))
+        with patch("robothor.engine.hooks._now", return_value=self.T0 + 30000):
+            await _sweep(hooks, redis, task=_task())
+        assert len(_started(hooks)) == 1
+        claim = next(v for k, v in redis.kv.items() if "task-assigned-run:" in k)
+        assert claim.startswith("done|")
+
+
+# ── 31. a requeued assignment re-checks the task before it runs ────────
+
+
+class TestRequeuedAssignmentRechecksTheTask:
+    async def _requeued_copy(self, engine_config: Any, task: Any) -> Any:
+        from robothor.engine.tests.test_task_assigned_hook import (
+            FakeRedis,
+            _event,
+            _fire,
+            _hooks,
+            _trigger,
+        )
+
+        redis = FakeRedis()
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        registry = MagicMock()
+        await _fire(
+            hooks, _event("example-agent"), redis, b"1-0", busy={"example-agent"}, registry=registry
+        )
+        registry.spawn.call_args.args[0].close()
+        fields = {k.decode(): v.decode() for k, v in _event("example-agent").items()}
+        fields.update(_retry_agents="example-agent", _busy_requeue_count="1")
+        fields["_assignment_entry"] = "1-0"
+        copy = {k.encode(): v.encode() for k, v in fields.items()}
+        with patch("robothor.crm.dal.get_task", return_value=task):
+            await _fire(hooks, copy, redis, b"9-0")
+        return hooks
+
+    @pytest.mark.asyncio
+    async def test_reassigned_meanwhile_does_not_run(self, engine_config):
+        from robothor.engine.tests.test_task_assigned_hook import _started, _task
+
+        hooks = await self._requeued_copy(engine_config, _task(assignee="main"))
+        assert _started(hooks) == []
+
+    @pytest.mark.asyncio
+    async def test_closed_meanwhile_does_not_run(self, engine_config):
+        from robothor.engine.tests.test_task_assigned_hook import _started, _task
+
+        hooks = await self._requeued_copy(engine_config, _task(status="DONE"))
+        assert _started(hooks) == []
+
+    @pytest.mark.asyncio
+    async def test_still_assigned_runs(self, engine_config):
+        from robothor.engine.tests.test_task_assigned_hook import _started, _task
+
+        hooks = await self._requeued_copy(engine_config, _task())
+        assert _started(hooks) == ["example-agent"]
