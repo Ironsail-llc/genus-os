@@ -260,8 +260,9 @@ lands a moment after another waits for the run before it to finish. Every step m
 to run twice at once, since two events can be in the same step together. A
 concurrent workflow has no `agent` steps, only tool steps and the steps that
 route between them (condition, transform, parallel): an agent step runs one at
-a time per agent and is skipped while that agent is busy, so an overlapping run
-would drop it and still be recorded as completed.
+a time per agent, so a burst of overlapping runs would all wait on the one busy
+agent (see [Busy agents](#busy-agents) below). To run an agent per event at
+once, use a `concurrency_key` instead.
 The setting covers every run of the workflow, whichever trigger starts it, and
 the tool-call rate limit (below) still defers a run as usual. Its runs take a
 slot in the `hooks` execution lane, not the background lane, so a burst of
@@ -289,6 +290,72 @@ steps:
 
 An engine older than this setting ignores it and runs the workflow one run at
 a time, as before.
+
+##### One run per key: `concurrency_key`
+
+A workflow may set a top-level `concurrency_key`, a template rendered against
+the run's context like any step field, usually a field of the event:
+
+```yaml
+id: example-case-intake
+concurrency_key: "{{ event.payload.case_id }}"
+triggers:
+  - type: hook
+    stream: platform
+    event_type: platform.case.updated
+
+steps:
+  - id: handle
+    type: agent
+    agent_id: example-handler
+    message: "Handle case {{ event.payload.case_id }}"
+```
+
+At most one run per rendered key is in flight; runs for different keys run at
+the same time. An event whose key is busy waits in the workflow's backlog
+behind the earlier events of that key and runs after them, in arrival order;
+it is never dropped, and events for other keys that arrive after it are not
+held up by it. The engine holds at most 100 of a workflow's keyed events in
+memory, waiting or running; the rest wait in Redis. So a key with a deep
+backlog (100 or more events) can hold up other keys' later events until its
+own drain. Every event goes through the backlog, so `requeue_if_busy` is
+implied. At most 100 keys run at once, and the runs take slots in the `hooks`
+lane, so `ROBOTHOR_LANE_HOOKS_LIMIT` bounds them too. A cron or manual run of the
+workflow renders the key against its own context and takes the same per-key
+lock: while a run for that key is in flight it is skipped as "workflow already
+running", as an unkeyed workflow's would be.
+
+A key that does not render (the field is missing or empty, or the expression
+fails) fails the run with an error naming `concurrency_key`; the run is
+recorded and the event is not retried. It never falls back to a shared key.
+
+A keyed workflow may have `agent` steps. Each run's agent step runs under a
+lock of its own run, the way a sub-agent spawn does, so the same agent runs
+once per key at the same time; the agent's own single-instance lock stays with
+its cron, heartbeat, hook and chat runs, which are not held up by a keyed
+workflow's steps nor hold them up. This holds for an isolated agent
+(`schedule.session_target: isolated`, the default). A persistent session is one
+conversation, so a `persistent` agent's step takes the agent's own lock and
+waits for it like any busy agent ([Busy agents](#busy-agents)): such an agent
+serves one key at a time. `concurrency_key` cannot be combined with
+`concurrent: true` on a trigger: the workflow does not load.
+
+##### Busy agents
+
+In any workflow, an agent step whose agent is already running (a cron run, a
+chat, another workflow's step) waits for it: it looks again after half a
+second, then at doubling intervals up to every 5 seconds, until the workflow's
+`timeout_seconds` is a second from spent. While it waits the run gives its
+execution-lane slot back and queues for one again once the agent is free, so
+the run it waits for (a cron run takes its agent's lock before its slot) is
+never stuck behind it; parallel branches of one run share its slot, which
+is taken back once the last waiting branch is done, and an agent run a branch
+starts meanwhile takes a slot of its own. If the agent is still busy then, the
+run does not queue for its slot again (agent runs it starts later take their
+own), and the step fails with "Agent <id> busy", and the step's `retry_count` and
+`on_failure` apply as for any other failure (`on_failure: skip` records it
+skipped with that reason). A step is never skipped silently because its agent
+was busy, and a run whose agent step did not run never reads completed.
 
 The payload comes from outside: a tool that receives it validates what it
 is given.
