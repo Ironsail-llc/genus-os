@@ -2819,3 +2819,92 @@ class TestPluginCannotDeclareReporting:
         )
         assert result.failures and "refused" in result.failures[0].reason
         assert result.tools == {} and result.outward == set() and result.effects == {}
+
+
+# ── 28. a shadow agent cannot start another agent through a task assignee ──
+
+
+ASSIGNED_TASK = "00000000-0000-4000-8000-0000000000f1"
+
+
+def _events_of(publish: MagicMock, event_type: str) -> list[dict[str, Any]]:
+    return [c.kwargs for c in publish.call_args_list if c.kwargs.get("event_type") == event_type]
+
+
+class TestShadowTaskAssignment:
+    """Assigning a task to an agent starts that agent (``task.assigned``), so in
+    shadow an assigning ``create_task`` / ``update_task`` is held like
+    ``escalate_case``; the same tools without an agent assignee write as before."""
+
+    async def _call(self, name: str, args: dict[str, Any], mode: str) -> dict[str, Any]:
+        from robothor.engine.tools.dispatch import _execute_tool
+
+        with agent_mode.mode_scope(mode):
+            return await _execute_tool(
+                name,
+                args,
+                agent_id=AGENT,
+                tenant_id="test-tenant",
+                user_role="service",
+                run_id="lead-run-1",
+            )
+
+    @pytest.mark.asyncio
+    async def test_shadow_create_task_with_an_agent_assignee_is_held(
+        self, real_dispatch, monkeypatch
+    ):
+        writer = _HeldWriter()
+        monkeypatch.setattr("robothor.engine.event_writer.get_event_writer", lambda: writer)
+        with patch("robothor.crm.dal.create_task") as create:
+            held = await self._call(
+                "create_task", {"title": "Follow up", "assignedToAgent": TARGET}, agent_mode.SHADOW
+            )
+        assert held == agent_mode.shadow_result("create_task")
+        create.assert_not_called()
+        assert _events_of(real_dispatch, "task.assigned") == []
+        (row,) = writer.held()
+        assert row["action"] == "create_task"
+
+    @pytest.mark.asyncio
+    async def test_shadow_update_task_that_assigns_an_agent_is_held(
+        self, real_dispatch, monkeypatch
+    ):
+        writer = _HeldWriter()
+        monkeypatch.setattr("robothor.engine.event_writer.get_event_writer", lambda: writer)
+        with patch("robothor.crm.dal.update_task") as update:
+            held = await self._call(
+                "update_task", {"id": ASSIGNED_TASK, "assignedToAgent": TARGET}, agent_mode.SHADOW
+            )
+        assert held == agent_mode.shadow_result("update_task")
+        update.assert_not_called()
+        assert [r["action"] for r in writer.held()] == ["update_task"]
+
+    @pytest.mark.asyncio
+    async def test_shadow_task_writes_without_an_agent_assignee_still_write(self, real_dispatch):
+        created = await self._call("create_task", {"title": "A note to self"}, agent_mode.SHADOW)
+        assert "id" in created and "shadow" not in created, created
+        assert _events_of(real_dispatch, "task.created")
+        with patch("robothor.crm.dal.update_task", return_value=True) as update:
+            updated = await self._call(
+                "update_task", {"id": ASSIGNED_TASK, "status": "IN_PROGRESS"}, agent_mode.SHADOW
+            )
+        assert "shadow" not in updated and update.called
+        assert _events_of(real_dispatch, "task.assigned") == []
+
+    @pytest.mark.asyncio
+    async def test_live_assignment_is_unchanged(self, real_dispatch):
+        created = await self._call(
+            "create_task", {"title": "Follow up", "assignedToAgent": TARGET}, agent_mode.LIVE
+        )
+        assert "id" in created and "shadow" not in created, created
+        (event,) = _events_of(real_dispatch, "task.assigned")
+        assert event["payload"]["assigned_to_agent"] == TARGET
+
+    def test_the_decision_reads_the_arguments(self):
+        from robothor.engine.tools.outward import is_outward
+
+        assert is_outward("create_task", {"assignedToAgent": TARGET})
+        assert is_outward("update_task", {"id": ASSIGNED_TASK, "assignedToAgent": TARGET})
+        assert not is_outward("create_task", {"title": "x"})
+        assert not is_outward("create_task", {"assignedToAgent": ""})
+        assert not is_outward("update_task", {"id": ASSIGNED_TASK, "status": "DONE"})
