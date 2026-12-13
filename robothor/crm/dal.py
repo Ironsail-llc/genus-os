@@ -2612,15 +2612,6 @@ def list_tasks(
         return [task_to_dict(r) for r in cur.fetchall()]
 
 
-def _tag_list_error(name: str, value: Any) -> dict[str, Any] | None:
-    """An error when a tag argument is given but is not a list of strings."""
-    if value is None:
-        return None
-    if isinstance(value, list) and all(isinstance(t, str) for t in value):
-        return None
-    return {"error": f"{name} must be a list of strings"}
-
-
 def update_task(
     task_id: str,
     changed_by: str | None = None,
@@ -2652,13 +2643,15 @@ def update_task(
 
     Returns True on success, dict on transition with details, False if not found.
     """
+    from robothor.crm.task_tags import tag_list_error
+
     new_status = fields.get("status")
     for name, value in (
         ("tags", fields.get("tags")),
         ("add_tags", add_tags),
         ("remove_tags", remove_tags),
     ):
-        bad = _tag_list_error(name, value)
+        bad = tag_list_error(name, value)
         if bad is not None:
             return bad
     tag_edit = any(v is not None for v in (fields.get("tags"), add_tags, remove_tags))
