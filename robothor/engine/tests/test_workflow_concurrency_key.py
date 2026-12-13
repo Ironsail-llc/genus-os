@@ -18,27 +18,72 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from robothor.engine import dedup
 from robothor.engine import workflow as workflow_mod
 from robothor.engine.hooks import STREAM_PREFIX, EventHooks
-from robothor.engine.models import RunStatus, WorkflowStepStatus
-from robothor.engine.tests.test_workflow_parallel_agents import (
-    AGENT,
-    EVENT,
-    _agent_config,
-    _engine,
-    _hooks,
-    _patch_agent,
-    _plain,
-    _until,
-)
-from robothor.engine.workflow import parse_workflow
+from robothor.engine.models import AgentConfig, RunStatus, WorkflowStepStatus
+from robothor.engine.tests.test_workflow_burst_drain import FakeRedis, VirtualTime
+from robothor.engine.workflow import WorkflowEngine, parse_workflow
 
 STREAM = f"{STREAM_PREFIX}platform"
 KEY = "{{ event.payload.case_id }}"
+EVENT = "platform.message.created"
+AGENT = "example-agent"
+
+
+def _agent_config(session_target: str = "isolated") -> AgentConfig:
+    return AgentConfig(id=AGENT, name=AGENT, session_target=session_target)
+
+
+def _engine(engine_config: Any, agent: Any, *defs: dict[str, Any]) -> WorkflowEngine:
+    runner = MagicMock()
+    runner.execute = AsyncMock(side_effect=agent.execute)
+    engine = WorkflowEngine(engine_config, runner=runner)
+    for data in defs:
+        wf = parse_workflow(data)
+        engine._workflows[wf.id] = wf
+    engine._persist_run_start = MagicMock()  # type: ignore[method-assign]
+    engine._persist_run_end = MagicMock()  # type: ignore[method-assign]
+    engine._persist_step = MagicMock()  # type: ignore[method-assign]
+    engine._persist_step_start = MagicMock()  # type: ignore[method-assign]
+    return engine
+
+
+def _patch_agent(config: AgentConfig):
+    return (
+        patch(
+            "robothor.engine.config.load_agent_config_or_reason",
+            return_value=(config, ""),
+        ),
+        patch("robothor.engine.delivery.deliver", new=AsyncMock()),
+    )
+
+
+def _hooks(engine_config: Any, engine: WorkflowEngine) -> tuple[EventHooks, list[Any]]:
+    hooks = EventHooks(engine_config, MagicMock())
+    hooks.workflow_engine = engine
+    hooks.redis = FakeRedis(VirtualTime())  # type: ignore[attr-defined]
+    runs: list[Any] = []
+    real_execute = engine.execute
+
+    async def execute(*args: Any, **kwargs: Any) -> Any:
+        runs.append(await real_execute(*args, **kwargs))
+        return runs[-1]
+
+    engine.execute = execute  # type: ignore[method-assign]
+    return hooks, runs
+
+
+async def _until(predicate: Any, tries: int = 500) -> None:
+    for _ in range(tries):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("timed out")
 
 
 @pytest.fixture(autouse=True)
@@ -81,9 +126,7 @@ class _GatedAgent:
         return self.gates.setdefault(message, asyncio.Event())
 
     async def execute(self, **kwargs: Any) -> Any:
-        from unittest.mock import MagicMock
-
-        message = _plain(kwargs["message"])
+        message = kwargs["message"]
         self.started.append(message)
         self.running.add(message)
         self.peak = max(self.peak, len(self.running))
@@ -448,32 +491,6 @@ class TestWaitGivesUpItsLaneSlot:
         assert _step(run).status == WorkflowStepStatus.COMPLETED
         assert background_active() == 0  # every slot given back, none twice
 
-
-class TestKeyedStop:
-    @pytest.mark.asyncio
-    async def test_a_stop_starts_no_further_run_of_a_key(self, engine_config):
-        agent = _GatedAgent()
-        engine = _keyed_engine(engine_config, agent)
-        hooks, runs = _hooks(engine_config, engine)
-        load, deliver = _patch_agent(_agent_config())
-        with load, deliver:
-            await _deliver(hooks, "a1", "A")
-            await _deliver(hooks, "a2", "A")
-            await _until(lambda: agent.started == ["a1"])
-            stopping = asyncio.ensure_future(hooks.backlog.stop(timeout=1))
-            await asyncio.sleep(0.05)
-            agent.gate("a1").set()  # a1 ends inside the stop's grace window
-            await stopping
-
-        # a2 never started: it stays in the backlog, unclaimed, for the next start.
-        assert agent.started == ["a1"]
-        redis = hooks.redis  # type: ignore[attr-defined]
-        key = hooks.backlog.key("example-intake")
-        entries = await redis.xrange(key, min="-", max="+")
-        assert len(entries) == 1
-        started = await redis.hget(hooks.backlog.started_key("example-intake"), entries[0][0])
-        assert started is None
-
     @pytest.mark.asyncio
     async def test_a_deadline_while_queued_for_the_slot_again_releases_the_agent(
         self, engine_config, monkeypatch
@@ -523,3 +540,29 @@ class TestKeyedStop:
         assert agent.started == []
         assert not dedup.is_running(AGENT)
         assert int(lanes.get_lanes().snapshot()["background"]["active"]) == 0
+
+
+class TestKeyedStop:
+    @pytest.mark.asyncio
+    async def test_a_stop_starts_no_further_run_of_a_key(self, engine_config):
+        agent = _GatedAgent()
+        engine = _keyed_engine(engine_config, agent)
+        hooks, runs = _hooks(engine_config, engine)
+        load, deliver = _patch_agent(_agent_config())
+        with load, deliver:
+            await _deliver(hooks, "a1", "A")
+            await _deliver(hooks, "a2", "A")
+            await _until(lambda: agent.started == ["a1"])
+            stopping = asyncio.ensure_future(hooks.backlog.stop(timeout=1))
+            await asyncio.sleep(0.05)
+            agent.gate("a1").set()  # a1 ends inside the stop's grace window
+            await stopping
+
+        # a2 never started: it stays in the backlog, unclaimed, for the next start.
+        assert agent.started == ["a1"]
+        redis = hooks.redis  # type: ignore[attr-defined]
+        key = hooks.backlog.key("example-intake")
+        entries = await redis.xrange(key, min="-", max="+")
+        assert len(entries) == 1
+        started = await redis.hget(hooks.backlog.started_key("example-intake"), entries[0][0])
+        assert started is None
