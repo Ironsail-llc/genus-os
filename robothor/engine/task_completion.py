@@ -131,17 +131,17 @@ def _clear_failure_tags(run: AgentRun, task: dict[str, Any]) -> None:
     tags = list(task.get("tags") or [])
     if not run.task_id or not FAILURE_TAGS & set(tags):
         return
-    drop = FAILURE_TAGS | {run.agent_id}
-    kept = [t for t in tags if t not in drop]
     from robothor.constants import DEFAULT_TENANT
     from robothor.crm import dal
 
     try:
+        # Removed in the update's own locked write, so a tag edit made
+        # meanwhile is kept.
         dal.update_task(
             run.task_id,
             changed_by="engine",
             tenant_id=run.tenant_id or DEFAULT_TENANT,
-            tags=kept,
+            remove_tags=sorted(FAILURE_TAGS | {run.agent_id}),
         )
     except Exception as e:  # noqa: BLE001 - task bookkeeping must not fail a finished run
         logger.warning("Could not clear failure tags: %s", sanitize_log(e))

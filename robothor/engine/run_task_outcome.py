@@ -28,37 +28,37 @@ logger = logging.getLogger(__name__)
 def _outcome_tags(run: AgentRun) -> list[str]:
     if run.status == RunStatus.CANCELLED:
         return [run.agent_id, "cancelled"]
-    return [run.agent_id, "failed", run.status.value]
+    return list(dict.fromkeys([run.agent_id, "failed", run.status.value]))
 
 
-def _current_task(run: AgentRun) -> tuple[str | None, list[str] | None]:
-    """The task's status and tags, or (None, None) when the task cannot be read."""
+def _current_status(run: AgentRun) -> tuple[bool, str | None]:
+    """Whether the task could be read, and its status."""
     from robothor.crm.dal import get_task
 
     try:
         task = get_task(run.task_id, tenant_id=run.tenant_id) if run.task_id else None
     except Exception as e:  # noqa: BLE001 - recording the outcome must not fail the run
-        logger.warning("Could not read task tags for run outcome: %s", sanitize_log(e))
-        return None, None
+        logger.warning("Could not read task for run outcome: %s", sanitize_log(e))
+        return False, None
     if task is None:
-        return None, None
-    return task.get("status"), list(task.get("tags") or [])
+        return False, None
+    return True, task.get("status")
 
 
 def record_unsuccessful_run(run: AgentRun, update_task: Any) -> None:
     """Merge the outcome tags into the task; re-open it unless cancelled or DONE.
 
-    When the task cannot be read its tags are left untouched: a failed or
-    timed-out run still re-opens it, a cancelled run writes nothing. The
-    status write names the run's agent as ``changed_by``.
+    The tags are added in the same locked write that edits the task
+    (``add_tags``), so a tag edit made meanwhile is kept. When the task cannot
+    be read its tags are left untouched: a failed or timed-out run still
+    re-opens it, a cancelled run writes nothing. The write names the run's
+    agent as ``changed_by``.
     """
-    task_status, current = _current_task(run)
+    readable, task_status = _current_status(run)
     fields: dict[str, Any] = {}
     if run.status != RunStatus.CANCELLED and task_status != "DONE":
         fields["status"] = "TODO"
-    if current is not None:
-        merged = list(dict.fromkeys([*current, *_outcome_tags(run)]))
-        if merged != current:
-            fields["tags"] = merged
+    if readable:
+        fields["add_tags"] = _outcome_tags(run)
     if fields:
         update_task(run.task_id, changed_by=run.agent_id, tenant_id=run.tenant_id, **fields)

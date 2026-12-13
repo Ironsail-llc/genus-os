@@ -53,10 +53,21 @@ def store(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         return {k: v for k, v in row.items() if k != "writes"} if task_id == TASK_ID else None
 
     def update_task(task_id: str, **fields: Any) -> bool:
+        """Tags as the DAL edits them: ``tags`` / ``add_tags`` / ``remove_tags``."""
+        from robothor.crm.task_tags import apply_tag_edit
+
         row["writes"].append({"update": fields})
+        if any(fields.get(k) is not None for k in ("tags", "add_tags", "remove_tags")):
+            row["tags"] = apply_tag_edit(
+                row["tags"],
+                tags=fields.get("tags"),
+                add=fields.get("add_tags"),
+                remove=fields.get("remove_tags"),
+            ).tags
         for key, value in fields.items():
-            if key not in ("tenant_id", "changed_by") and value is not None:
-                row[key] = list(value) if key == "tags" else value
+            skip = ("tenant_id", "changed_by", "tags", "add_tags", "remove_tags")
+            if key not in skip and value is not None:
+                row[key] = value
         return True
 
     def resolve_task(task_id: str, resolution: str, **kw: Any) -> bool | dict[str, Any]:
@@ -264,13 +275,14 @@ def test_failed_run_handling_is_unchanged(store, status):
     _finalize(status=status)
 
     updates = [w["update"] for w in store["writes"] if "update" in w]
-    # The outcome tags are merged into the task's own, in order, once each.
-    merged = list(
-        dict.fromkeys(["escalation", "case:42", "billing", AGENT, "failed", status.value])
-    )
+    # The outcome tags are added in the update's own write, merged into the
+    # task's own in order, once each.
+    added = list(dict.fromkeys([AGENT, "failed", status.value]))
     assert updates == [
-        {"status": "TODO", "tags": merged, "changed_by": AGENT, "tenant_id": "test-tenant"}
+        {"status": "TODO", "add_tags": added, "changed_by": AGENT, "tenant_id": "test-tenant"}
     ]
+    merged = list(dict.fromkeys(["escalation", "case:42", "billing", *added]))
+    assert store["tags"] == merged
     assert _resolutions(store) == []
 
 

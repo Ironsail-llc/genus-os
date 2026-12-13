@@ -35,10 +35,19 @@ def task_store(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         return dict(store) if task_id == TASK_ID else None
 
     def update_task(task_id: str, **fields: Any) -> bool:
+        """Tags as the DAL edits them: ``tags`` / ``add_tags`` / ``remove_tags``."""
+        from robothor.crm.task_tags import apply_tag_edit
+
         store["updates"].append(fields)
-        for key, value in fields.items():
-            if key != "tenant_id" and value is not None:
-                store[key] = list(value) if key == "tags" else value
+        if any(fields.get(k) is not None for k in ("tags", "add_tags", "remove_tags")):
+            store["tags"] = apply_tag_edit(
+                store["tags"],
+                tags=fields.get("tags"),
+                add=fields.get("add_tags"),
+                remove=fields.get("remove_tags"),
+            ).tags
+        skip = ("tenant_id", "tags", "add_tags", "remove_tags")
+        store.update({k: v for k, v in fields.items() if k not in skip and v is not None})
         return True
 
     monkeypatch.setattr("robothor.crm.dal.get_task", get_task)
@@ -88,7 +97,7 @@ def test_unsuccessful_run_leaves_other_caller_fields_alone(task_store):
     _finalise(RunStatus.FAILED)
 
     written = {k for update in task_store["updates"] for k in update}
-    assert written <= {"status", "tags", "tenant_id", "changed_by"}
+    assert written <= {"status", "add_tags", "tenant_id", "changed_by"}
     assert task_store["assigned_to_agent"] == "helper"
     assert task_store["person_id"] == "person-1"
 
