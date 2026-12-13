@@ -329,6 +329,15 @@ hooks:
     message: Work the task assigned to you.
 ```
 
+A task the engine files for a run it is already making (an agent's
+`auto_task`) publishes no `task.assigned`, so it never starts that agent
+again, and a run started for an assigned task files no `auto_task` of its own.
+A requeued copy (the agent was busy) reads the task again first and does not
+run if the task was closed or given to another agent meanwhile. While the agent
+is switched `off` (shadow and off modes), an assignment does not spend its
+attempts and raises no alert: it waits, looked at again every 5 minutes, and
+starts once the agent is on.
+
 It is started exactly once per assignment. Duplicate events, a restart replay,
 a requeued copy and the sweep below all take the same run key in Redis just
 before the run, and only one gets it. Identical hooks declared twice on one

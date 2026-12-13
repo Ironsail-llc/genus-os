@@ -1068,7 +1068,8 @@ class AgentRunner(
                     )
 
                 # Auto-create CRM task if configured (skip for sub-agent runs)
-                if should_create_auto_task(agent_config, spawn_context):
+                # A run started for a task (seat_run_task) files no second one.
+                if should_create_auto_task(agent_config, spawn_context) and not session.run.task_id:
                     try:
                         from robothor.crm.dal import create_task as dal_create_task
 
@@ -1082,6 +1083,7 @@ class AgentRunner(
                                 priority="normal",
                                 tags=[agent_id, trigger_type.value, "auto"],
                                 tenant_id=self.config.tenant_id,
+                                publish_assignment=False,  # its own run: no task.assigned
                             ),
                         )
                         session.run.task_id = task_id if isinstance(task_id, str) else None

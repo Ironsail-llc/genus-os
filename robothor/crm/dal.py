@@ -2441,8 +2441,13 @@ def create_task(
     tenant_id: str = DEFAULT_TENANT,
     *,
     task_id: str | None = None,
+    publish_assignment: bool = True,
 ) -> str | dict[str, Any] | None:
     """Create a task. Returns task UUID, or ``{"error": reason}`` on validation failure.
+
+    ``publish_assignment=False`` files the task without ``crm:task.assigned``:
+    the engine's own record of a run it is already making (``auto_task``) is
+    not new work for the assignee's hook.
 
     ``follow_up_at`` (optional): when set in the future, the task is treated as
     snoozed — filtered out of the thread pool and drain queue. When the time
@@ -2570,7 +2575,7 @@ def create_task(
                 )
             except Exception:
                 logger.warning("Failed to publish task.created event", exc_info=True)
-            if assigned_to_agent:
+            if assigned_to_agent and publish_assignment:
                 _publish_task_assigned(
                     tenant_id,
                     actor=created_by_agent or "system",

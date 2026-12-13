@@ -139,6 +139,9 @@ TASK_ASSIGNED_RETRY_DELAYS = (300, 900, 2700)
 # _reconcile_running_assignment), at once.
 TASK_ASSIGNED_STALE_RUN_SECONDS = 6 * 3600
 TASK_ASSIGNED_FAILED_TAG = "agent-failed"
+#: An assignment whose agent is switched ``off`` is looked at again this much
+#: later, without spending an attempt, until the agent is on again.
+TASK_ASSIGNED_OFF_RECHECK_SECONDS = 300
 # Each engine (one EventHooks) has a boot id, and keeps this key alive while it
 # runs, deleting it when it stops. A claim names its owner's boot id: an owner
 # that is not this engine and has no live key is gone, and its run with it.
@@ -482,6 +485,16 @@ def _workflow_matches(wf: Any, stream: str, event_type: str, envelope: dict[str,
     ]
     return not on_event or any(
         payload_matches(getattr(t, "match", None), envelope) for t in on_event
+    )
+
+
+def _switched_off(run: Any) -> bool:
+    """Whether the runner skipped this run because the agent's mode is ``off``."""
+    from robothor.engine.agent_mode import OFF_DELIVERY_STATUS
+
+    return (
+        getattr(getattr(run, "status", None), "value", None) == "skipped"
+        and getattr(run, "delivery_status", None) == OFF_DELIVERY_STATUS
     )
 
 
@@ -1455,6 +1468,41 @@ class EventHooks:
         if completed:
             await self._clear_failure_tags(decoded, attempt)
 
+    async def _wait_while_off(self, decoded: dict[str, Any], agent_id: str, attempt: int) -> None:
+        """Give back the attempt an ``off`` agent's skipped run took.
+
+        No tag, no alert, no attempt spent: the sweep looks again later and
+        starts the assignment once the agent is on.
+        """
+        key = self._assignment_run_key(decoded, agent_id)
+        if key is None or self._redis is None:
+            return
+        state = f"failed|{attempt - 1}|{_now() + TASK_ASSIGNED_OFF_RECHECK_SECONDS}|0"
+        try:
+            await self._redis.set(key, state, ex=TASK_ASSIGNED_SEEN_SECONDS)
+        except Exception as e:
+            logger.warning("Could not keep assignment %r waiting: %s", key, e)
+
+    async def _assignment_still_open(self, decoded: dict[str, Any], agent_id: str) -> bool:
+        """Whether the task is still open and still this agent's (a requeued copy).
+
+        When it is not, the run key records that, so nothing runs it later. A
+        task that cannot be read is taken as still open, as before.
+        """
+        from robothor.crm.dal import get_task
+
+        task_id, _ = _assignment(decoded)
+        try:
+            task = await asyncio.to_thread(get_task, task_id, tenant_id=self.config.tenant_id)
+        except Exception as e:
+            logger.warning("Could not re-check task %r before its run: %s", task_id, e)
+            return True
+        if task and task.get("assignedToAgent") == agent_id and task.get("status") != "DONE":
+            return True
+        logger.info("Task %r moved on while %s was busy: no run", task_id, agent_id)
+        await self._mark_assignment_run(self._redis, decoded, agent_id, "moved")
+        return False
+
     async def _clear_failure_tags(self, decoded: dict[str, Any], attempt: int) -> None:
         """After failed attempts, a completed run takes off the tags they left.
 
@@ -1755,6 +1803,13 @@ class EventHooks:
                 # A run started for an assigned task records that task, and
                 # is the only run of that assignment.
                 task_kwargs: dict[str, Any] = {}
+                # A requeued copy: the task may have moved on while it waited.
+                if (
+                    assignment
+                    and RETRY_AGENTS_FIELD in decoded
+                    and not await self._assignment_still_open(decoded, agent_id)
+                ):
+                    return
                 if assignment:
                     attempt = await self._claim_assignment_run(self._redis, decoded, agent_id)
                     if attempt is None:
@@ -1787,7 +1842,10 @@ class EventHooks:
                     cost_usd=float(getattr(run, "total_cost_usd", 0.0) or 0.0),
                 )
 
-                if attempt is not None:
+                if attempt is not None and _switched_off(run):
+                    # Not an attempt: the assignment waits, quietly, for the agent.
+                    await self._wait_while_off(decoded, agent_id, attempt)
+                elif attempt is not None:
                     # The sweep tries an assignment again, later; never at once.
                     await self._finish_assignment_run(
                         decoded, agent_id, attempt, run.status.value == "completed"
