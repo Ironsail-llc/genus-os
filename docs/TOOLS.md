@@ -2829,8 +2829,7 @@ a task's tags: they apply to the tags the task carries now, so the rest stay.
 |----------|--------|
 | `addTags: [..]` | Appends each tag the task does not already carry |
 | `removeTags: [..]` | Removes the named tags, and only those |
-| `tags: [..]` | Replaces the task's tags with this list |
-| `allowDroppingEngineTags: true` | Lets `tags` / `removeTags` drop an engine-owned tag |
+| `tags: [..]` | Replaces the task's tags with this list, engine-owned tags kept |
 
 **Together** they apply in one order: `tags` (when sent) sets the base list,
 then `removeTags` removes from it, then `addTags` appends to it. A tag named in
@@ -2841,9 +2840,12 @@ lose each other's tags.
 
 **Engine-owned tags** are tags the engine reads back: `escalation` and any tag
 starting `case:` (how a repeat escalation finds the open task for its case).
-A task that carries one keeps it through `tags` and `removeTags` unless the call
-also sends `allowDroppingEngineTags: true`, which is for an operator or engine
-code that means to close the loop by hand. The set is defined once, in
+A task that carries one keeps it through an agent's `tags` and `removeTags`.
+Dropping one on purpose is for the operator or engine code that means to close
+the loop by hand: the bridge's `PATCH /api/tasks/{id}` takes
+`allowDroppingEngineTags: true`, and the DAL's `update_task` takes
+`allow_dropping_engine_tags=True`. The agent tool and the MCP server do not
+offer it. The set is defined once, in
 `robothor/crm/task_tags.py` (`ENGINE_OWNED_TAGS`, `ENGINE_OWNED_TAG_PREFIXES`);
 code that writes or matches those tags imports it from there.
 
@@ -2856,7 +2858,7 @@ engine-owned tags it kept that it would otherwise have dropped:
 
 A call without tag arguments returns `{"success": ..., "id": ...}` as before.
 A tag argument that is not a list of strings is refused before anything is
-written. The same arguments and result apply to the MCP server's
+written. The same tag arguments and result apply to the MCP server's
 `update_task` and to the bridge's `PATCH /api/tasks/{id}`.
 
 ---

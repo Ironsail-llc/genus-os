@@ -677,7 +677,6 @@ async def _update_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         "tags": "tags",
         "addTags": "add_tags",
         "removeTags": "remove_tags",
-        "allowDroppingEngineTags": "allow_dropping_engine_tags",
         "resolution": "resolution",
         "requiresHuman": "requires_human",
     }
@@ -706,16 +705,13 @@ async def _requires_human_update_denial(
     from robothor.crm.dal import get_task
     from robothor.crm.task_tags import apply_tag_edit
 
-    tags = kwargs.get("tags")
-    if tags is None or "add_tags" in kwargs or "remove_tags" in kwargs:
-        current = await asyncio.to_thread(get_task, tid, tenant_id=ctx.tenant_id)
-        tags = apply_tag_edit(
-            (current or {}).get("tags"),
-            tags=tags,
-            add=kwargs.get("add_tags"),
-            remove=kwargs.get("remove_tags"),
-            allow_dropping_engine_tags=bool(kwargs.get("allow_dropping_engine_tags")),
-        ).tags
+    current = await asyncio.to_thread(get_task, tid, tenant_id=ctx.tenant_id)
+    tags = apply_tag_edit(
+        (current or {}).get("tags"),
+        tags=kwargs.get("tags"),
+        add=kwargs.get("add_tags"),
+        remove=kwargs.get("remove_tags"),
+    ).tags
     return requires_human_denial(ctx, tags)
 
 

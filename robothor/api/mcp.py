@@ -659,11 +659,18 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Replaces all; prefer addTags/removeTags",
+                        "description": "Replaces all but escalation/case:*",
                     },
-                    "addTags": {"type": "array", "items": {"type": "string"}},
-                    "removeTags": {"type": "array", "items": {"type": "string"}},
-                    "allowDroppingEngineTags": {"type": "boolean"},
+                    "addTags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Tags to add",
+                    },
+                    "removeTags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Tags to remove",
+                    },
                     "resolution": {"type": "string", "description": "Resolution summary"},
                     "requiresHuman": {
                         "type": "boolean",
@@ -1488,7 +1495,6 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             "tags": "tags",
             "addTags": "add_tags",
             "removeTags": "remove_tags",
-            "allowDroppingEngineTags": "allow_dropping_engine_tags",
             "resolution": "resolution",
             "requiresHuman": "requires_human",
         }

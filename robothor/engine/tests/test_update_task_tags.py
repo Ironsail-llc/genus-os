@@ -125,7 +125,7 @@ class TestSchema:
         assert "remove" in props["removeTags"]["description"].lower()
         tags_doc = props["tags"]["description"].lower()
         assert "replaces" in tags_doc
-        assert "kept" in tags_doc
+        assert "escalation" in tags_doc
 
 
 class TestMcpTool:
