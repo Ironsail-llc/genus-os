@@ -313,6 +313,30 @@ class TestResolvePersonByIdentifier:
         assert again["deleted"] is True
         assert again["created"] is False
 
+    @pytest.mark.parametrize(
+        "retry",
+        [{"first_name": "A"}, {"email": "not-an-address"}, {}],
+        ids=["one-letter-name", "malformed-email", "no-name"],
+    )
+    def test_a_retry_finds_the_mapped_person_whatever_its_display_fields(
+        self, db_cursor, mock_get_connection, retry
+    ):
+        from robothor.crm.dal import resolve_person_by_identifier, upsert_person_by_identifier
+
+        ident = "7"  # one character: no good as a stand-in first name
+        system = _ext("sys")
+        made = upsert_person_by_identifier(system, ident, first_name="Alice")
+        again = resolve_person_by_identifier(system, ident, **retry)
+        assert again["id"] == made["id"]
+        assert again["created"] is False
+        assert again["person"]["name"]["firstName"] == "Alice"
+
+    def test_a_new_person_still_needs_valid_display_fields(self, db_cursor, mock_get_connection):
+        from robothor.crm.dal import resolve_person_by_identifier
+
+        with pytest.raises(ValueError):
+            resolve_person_by_identifier(_ext("sys"), _ext("user"), first_name="A")
+
     def test_tenants_resolve_separately(self, db_cursor, mock_get_connection, other_tenant):
         from robothor.crm.dal import resolve_person_by_identifier
 

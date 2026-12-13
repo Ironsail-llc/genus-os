@@ -223,13 +223,15 @@ class TestUnreadableRowsStillLapse:
         with pytest.raises(effects.EffectPendingError):
             effects.begin(_later(ctx), "worker", "main", "create_message", reworded)
 
-    def test_a_blank_outside_id_counts_as_none(self, effect_db, no_plugins):
-        # The DAL strips the id, so "  " writes an unreferenced message that
-        # the read-back cannot find: it must lapse like one.
+    @pytest.mark.parametrize("blank", ["  ", "\t\n", " \r\n "])
+    def test_a_blank_outside_id_counts_as_none(self, effect_db, no_plugins, blank):
+        # The DAL strips the id (Python's strip), so a whitespace-only id writes
+        # an unreferenced message that the read-back cannot find: it must lapse
+        # like one.
         from robothor.engine.runtime import effect_recovery
 
         ctx = context()
-        args = {"conversationId": 1, "content": "hello", "externalId": "  "}
+        args = {"conversationId": 1, "content": "hello", "externalId": blank}
         row = _uncertain(ctx, "create_message", args)
         _age(effect_db, row["id"])
         later = effects.begin(
@@ -249,6 +251,27 @@ class TestUnreadableRowsStillLapse:
         assert effect_recovery.reconcile_unverifiable(ctx.tenant_id) == 1
         assert effects.read(ctx, row["id"])["state"] == "finished"
         assert effects.read(ctx, referenced["id"])["state"] == "uncertain"
+
+    @pytest.mark.parametrize("external", [None, "\t\n"])
+    def test_the_running_sweep_leaves_an_unreadable_row_to_lapse(
+        self, effect_db, no_plugins, external
+    ):
+        # The daemon runs the read-back sweep on a timer. An unreadable row
+        # must keep its age through it, so the window and the expiry still fire.
+        from robothor.engine.runtime import effect_recovery
+
+        ctx = context()
+        args: dict[str, Any] = {"conversationId": 1, "content": "hello"}
+        if external is not None:
+            args["externalId"] = external
+        row = _uncertain(ctx, "create_message", args)
+        _age(effect_db, row["id"])
+        effect_tools.sweep(ctx.tenant_id)
+        later = effects.begin(
+            _later(ctx), "worker", "main", "create_message", {**args, "content": "x"}
+        )
+        assert later["state"] == "prepared"
+        assert effect_recovery.reconcile_unverifiable(ctx.tenant_id) == 1
 
     def test_a_row_from_before_the_declared_target_lapses(self, effect_db, no_plugins):
         # Written by the previous release: no target key, no outside id. It
