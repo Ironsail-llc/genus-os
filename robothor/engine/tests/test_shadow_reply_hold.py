@@ -438,7 +438,7 @@ async def test_an_off_agent_answers_nothing_on_a_channel(monkeypatch: pytest.Mon
 
 
 class _Cursor:
-    """Answers the run lookup with only the columns the query names."""
+    """Answers each run query with only the columns its last SELECT names."""
 
     def __init__(self, row: dict[str, Any]) -> None:
         self._row = row
@@ -451,8 +451,8 @@ class _Cursor:
         return None
 
     def execute(self, sql: str, _params: Any = None) -> None:
-        head = sql.split("FROM", 1)[0].replace("SELECT", "")
-        columns = [c.strip() for c in head.split(",")]
+        head = sql.rsplit("SELECT", 1)[1].split("FROM", 1)[0]
+        columns = [c.strip().split(" AS ")[-1].removeprefix("r.") for c in head.split(",")]
         self._rows = [{c: self._row.get(c) for c in columns}]
 
     def fetchall(self) -> list[dict[str, Any]]:
@@ -488,7 +488,6 @@ def test_the_chat_outcome_does_not_show_a_held_reply(monkeypatch, status, text):
     monkeypatch.setattr(chat_recovery, "get_connection", connection)
     monkeypatch.setattr(chat_recovery, "tenant_scope", lambda _t: nullcontext())
     monkeypatch.setattr(chat_recovery, "request_key", lambda *a: "req-1")
-    monkeypatch.setattr(chat_recovery, "continuation", lambda cur, root, auth: root)
     for name in ("family_calendar_receipts", "family_effect_receipts", "family_goal_receipts"):
         monkeypatch.setattr(chat_recovery, name, lambda *a: [])
     auth = SimpleNamespace(tenant_id="test-tenant", user_id="u-1")
