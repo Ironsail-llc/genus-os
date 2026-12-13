@@ -556,6 +556,10 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                         "default": "TODO",
                     },
                     "dueAt": {"type": "string", "description": "Due date (ISO 8601)"},
+                    "followUpAt": {
+                        "type": "string",
+                        "description": "ISO 8601 with timezone; emits task.due",
+                    },
                     "personId": {"type": "string", "description": "Person UUID to link"},
                     "companyId": {"type": "string", "description": "Company UUID to link"},
                     "assignedToAgent": {
@@ -652,6 +656,10 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "body": {"type": "string"},
                     "status": {"type": "string"},
                     "dueAt": {"type": "string"},
+                    "followUpAt": {
+                        "type": ["string", "null"],
+                        "description": "ISO 8601 with timezone; emits task.due; null clears",
+                    },
                     "personId": {"type": "string"},
                     "companyId": {"type": "string"},
                     "assignedToAgent": {"type": "string", "description": "Reassign to agent"},
@@ -1425,8 +1433,13 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
 
     elif name == "create_task":
         from robothor.crm.dal import create_task
+        from robothor.crm.validation import parse_follow_up_at
 
+        follow_up_at, follow_up_error = parse_follow_up_at(arguments.get("followUpAt"))
+        if follow_up_error:
+            return {"error": follow_up_error}
         task_id = create_task(
+            follow_up_at=follow_up_at,
             title=arguments.get("title", ""),
             body=arguments.get("body"),
             status=arguments.get("status", "TODO"),
@@ -1450,11 +1463,12 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
         # (mirror of crm/bridge/routers/notes_tasks.py).
         if isinstance(task_id, dict) and "error" in task_id:
             return task_id
-        return (
-            {"id": task_id, "title": arguments.get("title", "")}
-            if task_id
-            else {"error": "Failed to create task"}
-        )
+        if not task_id:
+            return {"error": "Failed to create task"}
+        created: dict[str, Any] = {"id": task_id, "title": arguments.get("title", "")}
+        if follow_up_at is not None:
+            created["followUpAt"] = follow_up_at.isoformat()
+        return created
 
     elif name == "get_task":
         from robothor.crm.dal import get_task
@@ -1508,7 +1522,21 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             for arg_key, dal_key in field_map.items()
             if arg_key in arguments
         }
-        return task_update_result(tid, update_task(tid, **kwargs))
+        from robothor.crm.validation import update_succeeded
+
+        if "followUpAt" in arguments:
+            from robothor.crm.validation import parse_follow_up_at
+
+            follow_up_at, follow_up_error = parse_follow_up_at(arguments["followUpAt"])
+            if follow_up_error:
+                return {"error": follow_up_error}
+            kwargs["follow_up_at"] = follow_up_at  # None clears it
+        ok = update_task(tid, **kwargs)
+        updated = task_update_result(tid, ok)
+        if "follow_up_at" in kwargs and update_succeeded(ok):
+            when = kwargs["follow_up_at"]
+            updated["followUpAt"] = when.isoformat() if when is not None else None
+        return updated
 
     elif name == "delete_task":
         from robothor.crm.dal import delete_task

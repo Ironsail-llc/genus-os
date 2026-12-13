@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from robothor.constants import SANDBOX_DENIAL_PREFIX
 from robothor.crm.tool_ids import id_argument_error
+from robothor.crm.validation import parse_follow_up_at, update_succeeded
 from robothor.engine.runtime.effects import EffectIdentityError
 
 if TYPE_CHECKING:
@@ -523,6 +524,10 @@ async def _create_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         if denial is not None:
             return denial
 
+    follow_up_at, follow_up_error = parse_follow_up_at(args.get("followUpAt"))
+    if follow_up_error:
+        return {"error": follow_up_error}
+
     # Server-side dedup: check for existing task with any known dedup key
     body_text = args.get("body") or ""
     dedup_keys = ["threadId", "conversationId", "eventId", "escalationId"]
@@ -569,16 +574,18 @@ async def _create_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         tags=args.get("tags"),
         parent_task_id=args.get("parentTaskId"),
         requires_human=args.get("requiresHuman", False),
+        follow_up_at=follow_up_at,
         tenant_id=ctx.tenant_id,
         **options,
     )
     if isinstance(task_id, dict):
         return task_id
-    return (
-        {"id": task_id, "title": args.get("title", "")}
-        if task_id
-        else {"error": "Failed to create task", "outcome_unknown": True, "retryable": False}
-    )
+    if not task_id:
+        return {"error": "Failed to create task", "outcome_unknown": True, "retryable": False}
+    result: dict[str, Any] = {"id": task_id, "title": args.get("title", "")}
+    if follow_up_at is not None:
+        result["followUpAt"] = follow_up_at.isoformat()
+    return result
 
 
 @_handler("get_task")
@@ -686,6 +693,11 @@ async def _update_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     bad = task_tag_args_error(args)
     if bad is not None:
         return bad
+    if "followUpAt" in args:
+        follow_up_at, follow_up_error = parse_follow_up_at(args["followUpAt"])
+        if follow_up_error:
+            return {"error": follow_up_error}
+        kwargs["follow_up_at"] = follow_up_at  # None clears it
     if kwargs.get("requires_human") and requires_human_tags(ctx.agent_id):
         denial = await _requires_human_update_denial(ctx, tid, kwargs)
         if denial is not None:
@@ -695,7 +707,12 @@ async def _update_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     ok = await asyncio.to_thread(
         update_task, tid, changed_by=changed_by, tenant_id=ctx.tenant_id, **kwargs
     )
-    return task_update_result(tid, ok)
+    result = task_update_result(tid, ok)
+    # Echo the stored time only when the update went through.
+    if "follow_up_at" in kwargs and update_succeeded(ok):
+        when = kwargs["follow_up_at"]
+        result["followUpAt"] = when.isoformat() if when is not None else None
+    return result
 
 
 async def _requires_human_update_denial(
