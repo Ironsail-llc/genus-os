@@ -585,6 +585,37 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                         "description": "If true, no automated process can resolve this task — only the operator/Helm can",
                         "default": False,
                     },
+                    "objective": {
+                        "type": "string",
+                        "description": (
+                            "Goal this task drives — shown to spawned children as the "
+                            "objective to pursue"
+                        ),
+                    },
+                    "nextAction": {
+                        "type": "string",
+                        "description": (
+                            "The single next step a future beat should take. Written by "
+                            "the forward planner or by a run that is handing off."
+                        ),
+                    },
+                    "nextActionAgent": {
+                        "type": "string",
+                        "description": "Agent expected to take `nextAction`",
+                    },
+                    "questionForOperator": {
+                        "type": "string",
+                        "description": (
+                            "Concrete question blocking progress — surfaced to the operator"
+                        ),
+                    },
+                    "followUpAt": {
+                        "type": "string",
+                        "description": (
+                            "ISO 8601 time to snooze until; the task stays hidden from the "
+                            "pool/queue until it passes"
+                        ),
+                    },
                 },
                 "required": ["title"],
             },
@@ -665,6 +696,37 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "requiresHuman": {
                         "type": "boolean",
                         "description": "If true, no automated process can resolve this task",
+                    },
+                    "objective": {
+                        "type": "string",
+                        "description": (
+                            "Goal this task drives — shown to spawned children as the "
+                            "objective to pursue"
+                        ),
+                    },
+                    "nextAction": {
+                        "type": "string",
+                        "description": (
+                            "The single next step a future beat should take. Written by "
+                            "the forward planner or by a run that is handing off."
+                        ),
+                    },
+                    "nextActionAgent": {
+                        "type": "string",
+                        "description": "Agent expected to take `nextAction`",
+                    },
+                    "questionForOperator": {
+                        "type": "string",
+                        "description": (
+                            "Concrete question blocking progress — surfaced to the operator"
+                        ),
+                    },
+                    "followUpAt": {
+                        "type": "string",
+                        "description": (
+                            "ISO 8601 time to snooze until; the task stays hidden from the "
+                            "pool/queue until it passes"
+                        ),
                     },
                 },
                 "required": ["id"],
@@ -1429,6 +1491,11 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             tags=arguments.get("tags"),
             parent_task_id=arguments.get("parentTaskId"),
             requires_human=arguments.get("requiresHuman", False),
+            objective=arguments.get("objective"),
+            next_action=arguments.get("nextAction"),
+            next_action_agent=arguments.get("nextActionAgent"),
+            question_for_operator=arguments.get("questionForOperator"),
+            follow_up_at=arguments.get("followUpAt"),
         )
         # Phase-1 contract: create_task returns {"error": reason} on
         # validation failure (e.g. malformed autonomy_budget). The dict is
@@ -1485,13 +1552,31 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             "tags": "tags",
             "resolution": "resolution",
             "requiresHuman": "requires_human",
+            # Planner-loop fields. These were absent from the schema and this map,
+            # so a caller writing nextAction got success:true and the step was
+            # dropped — the forward planner lost the handoff it had just written.
+            "objective": "objective",
+            "nextAction": "next_action",
+            "nextActionAgent": "next_action_agent",
+            "questionForOperator": "question_for_operator",
+            "followUpAt": "follow_up_at",
         }
         kwargs = {
             dal_key: arguments[arg_key]
             for arg_key, dal_key in field_map.items()
             if arg_key in arguments
         }
-        return {"success": update_task(tid, **kwargs), "id": tid}
+        result = {"success": update_task(tid, **kwargs), "id": tid}
+        # Never accept a field and quietly not apply it: an unrecognised argument
+        # is the exact shape of the bug above, so name it in the response.
+        ignored = sorted(k for k in arguments if k not in field_map)
+        if ignored:
+            result["ignored_args"] = ignored
+            result["warning"] = (
+                "These arguments are not writable by update_task and were not "
+                "applied: " + ", ".join(ignored)
+            )
+        return result
 
     elif name == "delete_task":
         from robothor.crm.dal import delete_task

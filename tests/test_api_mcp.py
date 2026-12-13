@@ -257,3 +257,131 @@ class TestIdValidation:
         """The guard keys off CRM id argument names, not every tool call."""
         result = await handle_tool_call("nonexistent_tool", {"id": "not-a-uuid"})
         assert "not a valid id" not in result.get("error", "")
+
+
+class TestTaskPlannerFieldParity:
+    """`update_task` accepted `nextAction` in name only — the field was absent
+    from both the inputSchema and the handler's field_map, so the argument was
+    dropped and the call still returned ``{"success": true}``.
+
+    That is the MCP-layer twin of the engine-registry defect guarded in
+    ``robothor/engine/tests/test_tool_registry_parity.py``, and it cost more than
+    a typo: the forward planner and every drain run write `nextAction` to hand a
+    task to the next beat. Silently discarding it means the handoff is lost while
+    the writer believes it landed, so a thread reads as "already planned" with no
+    step behind it. `next_action` and its four siblings were already supported by
+    ``crm.dal.update_task`` — only the tool surface was missing them.
+    """
+
+    PLANNER_FIELDS = [
+        "objective",
+        "nextAction",
+        "nextActionAgent",
+        "questionForOperator",
+        "followUpAt",
+    ]
+
+    def _schema(self, tool_name: str) -> dict:
+        tools = {t["name"]: t for t in get_tool_definitions()}
+        return tools[tool_name]["inputSchema"]["properties"]
+
+    def test_planner_fields_are_advertised(self):
+        for tool in ("create_task", "update_task"):
+            props = self._schema(tool)
+            for field in self.PLANNER_FIELDS:
+                assert field in props, f"{tool} schema does not advertise {field}"
+
+    def test_every_advertised_field_reaches_the_handler(self):
+        """Schema ↔ handler parity, computed not asserted.
+
+        A property the schema advertises but the handler never reads is exactly
+        the bug this class was written for; listing the fields by hand would have
+        let it through again, so this walks the advertised set instead.
+        """
+        import inspect
+
+        source = inspect.getsource(handle_tool_call)
+        for tool in ("create_task", "update_task"):
+            for field in self._schema(tool):
+                assert f'"{field}"' in source, f"{tool}.{field} is advertised but never read"
+
+    @pytest.mark.asyncio
+    async def test_update_task_passes_planner_fields_to_the_dal(self, monkeypatch):
+        import robothor.crm.dal as dal
+
+        captured: dict = {}
+
+        def fake_update_task(task_id, **fields):
+            captured.update(fields)
+            return True
+
+        monkeypatch.setattr(dal, "update_task", fake_update_task)
+
+        result = await handle_tool_call(
+            "update_task",
+            {
+                "id": "11111111-1111-4111-8111-111111111111",
+                "nextAction": "Chase the countersignature",
+                "nextActionAgent": "email-responder",
+                "questionForOperator": "Approve the $4k spend?",
+                "followUpAt": "2026-12-20T09:00:00-05:00",
+                "objective": "Close the pilot agreement",
+            },
+        )
+
+        assert result["success"] is True
+        assert "ignored_args" not in result
+        assert captured == {
+            "next_action": "Chase the countersignature",
+            "next_action_agent": "email-responder",
+            "question_for_operator": "Approve the $4k spend?",
+            "follow_up_at": "2026-12-20T09:00:00-05:00",
+            "objective": "Close the pilot agreement",
+        }
+
+    @pytest.mark.asyncio
+    async def test_create_task_passes_planner_fields_to_the_dal(self, monkeypatch):
+        import robothor.crm.dal as dal
+
+        captured: dict = {}
+
+        def fake_create_task(**kwargs):
+            captured.update(kwargs)
+            return "22222222-2222-4222-8222-222222222222"
+
+        monkeypatch.setattr(dal, "create_task", fake_create_task)
+
+        await handle_tool_call(
+            "create_task",
+            {
+                "title": "Thread seed",
+                "nextAction": "Draft the reply",
+                "questionForOperator": "Which mailbox?",
+                "followUpAt": "2026-12-20T09:00:00-05:00",
+            },
+        )
+
+        assert captured["next_action"] == "Draft the reply"
+        assert captured["question_for_operator"] == "Which mailbox?"
+        assert captured["follow_up_at"] == "2026-12-20T09:00:00-05:00"
+
+    @pytest.mark.asyncio
+    async def test_an_argument_that_was_not_applied_is_named(self, monkeypatch):
+        """The silent half of the bug is the half that must not come back.
+
+        A bare ``success: true`` for a write that dropped an argument is what let
+        this survive months. Anything update_task does not apply now has to be
+        listed in the response.
+        """
+        import robothor.crm.dal as dal
+
+        monkeypatch.setattr(dal, "update_task", lambda task_id, **f: True)
+
+        result = await handle_tool_call(
+            "update_task",
+            {"id": "11111111-1111-4111-8111-111111111111", "blockers": [{"why": "stuck"}]},
+        )
+
+        assert result["success"] is True
+        assert result["ignored_args"] == ["blockers"]
+        assert "blockers" in result["warning"]
