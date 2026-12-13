@@ -1,11 +1,11 @@
 """The ``update_task`` tool edits tags without replacing them.
 
 The tool (and its MCP twin) takes ``addTags`` / ``removeTags`` beside the full
-``tags`` list, and ``allowDroppingEngineTags`` to drop an engine-owned tag on
-purpose. The merge itself happens in the DAL (``robothor.crm.task_tags``); here
-the contract is the tool surface: arguments reach the DAL, scoped to the
-caller's tenant, and the result reports the task's tags and any engine-owned
-tag that was kept.
+``tags`` list. Dropping an engine-owned tag on purpose is for the operator and
+engine code (the DAL and the bridge), not an agent tool argument. The merge
+itself happens in the DAL (``robothor.crm.task_tags``); here the contract is
+the tool surface: arguments reach the DAL, scoped to the caller's tenant, and
+the result reports the task's tags and any engine-owned tag that was kept.
 """
 
 from __future__ import annotations
@@ -50,12 +50,13 @@ class TestEngineTool:
         assert result["kept_engine_tags"] == ["escalation"]
         assert result["tags"] == ["thread", "escalation"]
 
-    async def test_override_is_passed_through(self):
+    @pytest.mark.parametrize("override", [True, "true", 1])
+    async def test_an_agent_cannot_drop_engine_tags(self, override):
         with patch("robothor.crm.dal.update_task", return_value=_dal_result(["thread"])) as dal:
             await HANDLERS["update_task"](
-                {"id": TID, "tags": ["thread"], "allowDroppingEngineTags": True}, CTX
+                {"id": TID, "tags": ["thread"], "allowDroppingEngineTags": override}, CTX
             )
-        assert dal.call_args.kwargs["allow_dropping_engine_tags"] is True
+        assert "allow_dropping_engine_tags" not in dal.call_args.kwargs
 
     async def test_update_without_tags_is_unchanged(self):
         with patch("robothor.crm.dal.update_task", return_value=True) as dal:
@@ -70,16 +71,6 @@ class TestEngineTool:
         dal.assert_not_called()
         assert "error" in result
 
-    @pytest.mark.parametrize("bad", ["false", "true", 1, 0, ["x"]])
-    async def test_non_boolean_override_is_refused_before_the_dal(self, bad):
-        """The one guard on engine-owned tags: a string "false" must not turn it on."""
-        with patch("robothor.crm.dal.update_task") as dal:
-            result = await HANDLERS["update_task"](
-                {"id": TID, "tags": ["x"], "allowDroppingEngineTags": bad}, CTX
-            )
-        dal.assert_not_called()
-        assert "allowDroppingEngineTags" in result["error"]
-
     async def test_requires_human_is_judged_on_the_tags_after_the_edit(self):
         """addTags: [payment] on a task tagged [ci] lands a task tagged payment."""
         with (
@@ -91,6 +82,22 @@ class TestEngineTool:
                 {"id": TID, "requiresHuman": True, "addTags": ["payment"]}, CTX
             )
         assert "error" not in result
+
+    async def test_requires_human_with_a_full_tags_list_counts_the_kept_engine_tag(self):
+        """tags: [thread] on a task tagged [escalation] still lands escalation (the DAL keeps it)."""
+        with (
+            patch.object(crm_handlers, "requires_human_tags", return_value=("escalation",)),
+            patch("robothor.crm.dal.get_task", return_value={"id": TID, "tags": ["escalation"]}),
+            patch(
+                "robothor.crm.dal.update_task",
+                return_value=_dal_result(["thread", "escalation"], ["escalation"]),
+            ) as dal,
+        ):
+            result = await HANDLERS["update_task"](
+                {"id": TID, "requiresHuman": True, "tags": ["thread"]}, CTX
+            )
+        assert "error" not in result
+        dal.assert_called_once()
 
     async def test_requires_human_refused_when_remove_drops_the_reserved_tag(self):
         with (
@@ -113,8 +120,12 @@ class TestSchema:
         props = tool["inputSchema"]["properties"]
         assert props["addTags"]["type"] == "array"
         assert props["removeTags"]["type"] == "array"
-        assert props["allowDroppingEngineTags"]["type"] == "boolean"
-        assert "replaces" in props["tags"]["description"].lower()
+        assert "allowDroppingEngineTags" not in props
+        assert "add" in props["addTags"]["description"].lower()
+        assert "remove" in props["removeTags"]["description"].lower()
+        tags_doc = props["tags"]["description"].lower()
+        assert "replaces" in tags_doc
+        assert "kept" in tags_doc
 
 
 class TestMcpTool:
@@ -127,17 +138,12 @@ class TestMcpTool:
         ) as dal:
             result = await handle_tool_call(
                 "update_task",
-                {
-                    "id": TID,
-                    "addTags": ["a"],
-                    "removeTags": ["escalation"],
-                    "allowDroppingEngineTags": False,
-                },
+                {"id": TID, "addTags": ["a"], "removeTags": ["escalation"]},
             )
         kwargs = dal.call_args.kwargs
         assert kwargs["add_tags"] == ["a"]
         assert kwargs["remove_tags"] == ["escalation"]
-        assert kwargs["allow_dropping_engine_tags"] is False
+        assert "allow_dropping_engine_tags" not in kwargs
         assert result == {
             "success": True,
             "id": TID,
@@ -145,16 +151,15 @@ class TestMcpTool:
             "kept_engine_tags": ["escalation"],
         }
 
-    async def test_mcp_refuses_a_non_boolean_override(self):
+    async def test_mcp_does_not_pass_an_override(self):
         from robothor.api.mcp import handle_tool_call
 
-        with patch("robothor.crm.dal.update_task") as dal:
-            result = await handle_tool_call(
+        with patch("robothor.crm.dal.update_task", return_value=_dal_result(["a"])) as dal:
+            await handle_tool_call(
                 "update_task",
-                {"id": TID, "removeTags": ["escalation"], "allowDroppingEngineTags": "false"},
+                {"id": TID, "removeTags": ["escalation"], "allowDroppingEngineTags": True},
             )
-        dal.assert_not_called()
-        assert "error" in result
+        assert "allow_dropping_engine_tags" not in dal.call_args.kwargs
 
     async def test_mcp_update_without_tags_is_unchanged(self):
         from robothor.api.mcp import handle_tool_call
