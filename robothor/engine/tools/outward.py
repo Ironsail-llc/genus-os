@@ -42,6 +42,11 @@ _plugin_cache: tuple[int, frozenset[str]] | None = None
 
 _SHELL_TOOLS = frozenset({"exec", "execute_code"})
 
+#: Task writes that start an agent when they name one as the assignee: the
+#: CRM publishes ``task.assigned`` and the assignee's hook runs it in its own
+#: mode. Outward only with an agent assignee; otherwise an internal record.
+_ASSIGNING_TOOLS = frozenset({"create_task", "update_task"})
+
 #: Shell and Python sends that carry no HTTP verb, so the act/observe
 #: classifier (an advisory, biased toward "neither") does not see them: a push,
 #: a write through the code host's CLI, a remote shell or copy, mail, and a
@@ -176,6 +181,8 @@ def is_outward(name: str, args: dict[str, Any] | None) -> bool:
         return True
     if name in PENDING_OUTWARD_NAMES:
         return _registered(name)
+    if name in _ASSIGNING_TOOLS:
+        return bool(str((args or {}).get("assignedToAgent") or "").strip())
     if name in _SHELL_TOOLS:
         from robothor.engine.act_observe import CHANGE, classify
 

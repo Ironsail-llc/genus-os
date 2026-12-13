@@ -976,7 +976,9 @@ Outward means a message to a person or a write in an external system: the
 connected mail, calendar and chat sends, tracker and code-host writes,
 `git_push`, `make_call`, `send_file`, MCP and federated calls, a child
 tenant's write tools, `run_workflow`, `escalate_case` (it starts the
-escalation target), the browser and desktop input, any MCP
+escalation target), `create_task` or `update_task` that names an agent as
+the assignee (the assignment starts that agent), the browser and desktop
+input, any MCP
 adapter tool not declared read-only, every plugin tool its plugin declares
 `outward` ([Plugins](PLUGINS.md#a-tool-that-acts-outside-the-platform)), and
 an `exec`/`execute_code` command that sends: an HTTP write, `git push`, a
@@ -1013,8 +1015,9 @@ What shadow does not hold:
 - **Every shell send.** The shell rule recognizes the common ways a command
   sends; it is not a sandbox. A script that reaches the network some other way
   still runs, so give a shadow agent `exec` knowingly.
-- **What a live agent does next.** A task or notification a shadow agent
-  creates is an internal record; a live agent that picks it up acts on it.
+- **What a live agent does next.** A task with no agent assignee, or a
+  notification, that a shadow agent creates is an internal record; a live
+  agent that picks it up later acts on it.
 
 A shadowed call is recorded on the run step like any other tool call, under
 its own tool name, with its complete arguments (credentials redacted as
