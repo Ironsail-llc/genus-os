@@ -184,6 +184,16 @@ class ResumeStore:
         except Exception as e:  # noqa: BLE001 - runs still execute; only HA resume needs it
             logger.warning("Workflow owner lock unavailable: %s", e)
 
+    def ensure_held(self, owner: str) -> bool:
+        """Take ``owner``'s liveness lock if not held yet; whether it is held.
+
+        Before a run is recorded as resumable: a process that never scans (a
+        CLI run) would otherwise look dead to the daemon's scan and lose its run.
+        """
+        if self._held is None or self._owner != owner:
+            self.hold(owner)
+        return self._held is not None and self._owner == owner
+
     def release(self) -> None:
         if self._held is not None:
             with contextlib.suppress(Exception):  # closing is all that is left to do

@@ -610,6 +610,10 @@ class WorkflowEngine:
     def _resume_store(self, store: Any) -> None:
         self.__dict__["_resume_store_obj"] = store
 
+    def release_owner(self) -> None:
+        """Give up this process's liveness lock (the daemon, last thing on shutdown)."""
+        self._resume_store.release()
+
     @property
     def _rate_slots(self) -> dict[str, float]:
         """Run id -> the limiter slot its first tool call was given before the
@@ -1020,8 +1024,11 @@ class WorkflowEngine:
         # Its owner and resume count. A hook or cron run this engine does not
         # finish (a stop, a crash) resumes at the next start
         # (resume_interrupted); any other run left behind is closed there.
-        resumable = trigger_type in RESUMABLE_TRIGGERS and not fleet_run(trigger_detail)
-        run.context[RESUME_KEY] = {"owner": self.owner, "count": 0, "resumable": resumable}
+        # Only while this process holds its liveness lock: without it the run
+        # would look ownerless to another engine's scan while it still runs.
+        if self._resume_store.ensure_held(self.owner):
+            resumable = trigger_type in RESUMABLE_TRIGGERS and not fleet_run(trigger_detail)
+            run.context[RESUME_KEY] = {"owner": self.owner, "count": 0, "resumable": resumable}
         self._persist_run_start(run, wf)
         return run
 

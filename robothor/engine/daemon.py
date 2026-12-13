@@ -2009,11 +2009,11 @@ async def main() -> int:
 
     await _shutdown_mcp_pool()  # last: a later tool call would respawn a session
 
-    # Cancel remaining tasks
-    for task in pending:
+    for task in pending:  # the remaining tasks
         task.cancel()
 
     await asyncio.gather(*pending, return_exceptions=True)
+    workflow_engine.release_owner()  # its runs are left: another engine may take them
 
     # Last: the pooled HTTP clients (backing services, Ollama) outlive every
     # subsystem that might still be finishing a request.
