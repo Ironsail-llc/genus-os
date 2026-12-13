@@ -380,3 +380,117 @@ class TestTheModeIsReadable:
         assert _render_template("{{ steps.act.mode }}", run.context) == mode
         if mode == "off":
             assert run.context["steps"]["act"]["status"] == "failed"
+
+
+# ─── an agent switched off says nothing either ───────────────────────
+
+
+def _off_run(trigger: TriggerType = TriggerType.TELEGRAM) -> AgentRun:
+    return agent_mode.not_run(AGENT, "hello?", trigger, None, "test-tenant")
+
+
+async def test_an_off_agent_posts_nothing_to_telegram(monkeypatch: pytest.MonkeyPatch):
+    from robothor.engine import delivery
+    from robothor.engine.telegram_delivery import TelegramDeliveryMixin
+    from robothor.engine.telegram_progress import deliver_reply
+
+    send = AsyncMock(return_value=[object()])
+    run = _off_run()
+    assert run.error_message, "the off run carries its reason, for the run record"
+    sent = await deliver_reply(None, run, "12345", send)
+    send.assert_not_called()
+    assert sent == []
+
+    monkeypatch.setattr(delivery, "_persist_delivery_status", AsyncMock())
+    await TelegramDeliveryMixin()._record_interactive_delivery(run, sent)
+    assert run.delivery_status == agent_mode.OFF_DELIVERY_STATUS
+
+
+async def test_an_off_agent_answers_nothing_on_a_channel(monkeypatch: pytest.MonkeyPatch):
+    from robothor.engine import chat_store
+    from robothor.engine.channels import inbound
+    from robothor.engine.channels.access import AccessDecision
+
+    class _Session:
+        history: list[Any] = []
+
+    async def allow(*_a: Any, **_kw: Any) -> AccessDecision:
+        return AccessDecision(allowed=True)
+
+    saved = AsyncMock()
+    monkeypatch.setattr(inbound, "get_shared_session", lambda key: _Session())
+    monkeypatch.setattr(inbound.access, "evaluate", allow)
+    monkeypatch.setattr(chat_store, "save_exchange_async", saved)
+    runner = MagicMock()
+    runner.execute = AsyncMock(return_value=_off_run(TriggerType.CHANNEL))
+    result = await inbound.handle_message(
+        channel="teams",
+        native_id="29:bob",
+        text="anyone there?",
+        runner=runner,
+        tenant_id="test-tenant",
+        session_key="agent:main:teams:19:x",
+    )
+    assert result.reply == ""
+    assert result.reply != inbound.NO_OUTPUT_REPLY
+    assert result.kind == "held"
+    saved.assert_not_called()
+
+
+class _Cursor:
+    """Answers the run lookup with only the columns the query names."""
+
+    def __init__(self, row: dict[str, Any]) -> None:
+        self._row = row
+        self._rows: list[dict[str, Any]] = []
+
+    def __enter__(self) -> _Cursor:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        return None
+
+    def execute(self, sql: str, _params: Any = None) -> None:
+        head = sql.split("FROM", 1)[0].replace("SELECT", "")
+        columns = [c.strip() for c in head.split(",")]
+        self._rows = [{c: self._row.get(c) for c in columns}]
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return self._rows
+
+
+@pytest.mark.parametrize(
+    ("status", "text"),
+    [("shadow", "Hello Bob, your order shipped."), ("suppressed_off", "")],
+)
+def test_the_chat_outcome_does_not_show_a_held_reply(monkeypatch, status, text):
+    from contextlib import contextmanager, nullcontext
+    from types import SimpleNamespace
+
+    from robothor.engine import chat_recovery
+
+    row = {
+        "id": "run-1",
+        "agent_id": AGENT,
+        "status": "completed",
+        "output_text": text,
+        "error_message": None,
+        "verified_status": None,
+        "delivery_status": status,
+    }
+
+    @contextmanager
+    def connection() -> Any:
+        conn = MagicMock()
+        conn.cursor.return_value = _Cursor(row)
+        yield conn
+
+    monkeypatch.setattr(chat_recovery, "get_connection", connection)
+    monkeypatch.setattr(chat_recovery, "tenant_scope", lambda _t: nullcontext())
+    monkeypatch.setattr(chat_recovery, "request_key", lambda *a: "req-1")
+    monkeypatch.setattr(chat_recovery, "continuation", lambda cur, root, auth: root)
+    for name in ("family_calendar_receipts", "family_effect_receipts", "family_goal_receipts"):
+        monkeypatch.setattr(chat_recovery, name, lambda *a: [])
+    auth = SimpleNamespace(tenant_id="test-tenant", user_id="u-1")
+    outcome = chat_recovery.read_outcome(auth, "session", "client")
+    assert outcome["text"] == ""

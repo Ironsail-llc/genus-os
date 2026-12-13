@@ -1,6 +1,6 @@
 """An agent's mode: ``off``, ``shadow`` or ``live``.
 
-A new agent runs beside today's work before it is allowed to act. In
+An agent can be rehearsed beside today's work before it acts. In
 ``shadow`` it reasons and calls its tools as normal -- reads and internal
 records happen -- but any tool that acts OUTSIDE the platform (a message to a
 person, a write in an external system) is not executed: the call and its full
@@ -28,6 +28,7 @@ from robothor.engine import agent_mode
 from robothor.engine.models import AgentConfig, DeliveryMode, RunStatus
 from robothor.engine.runner import AgentRunner
 from robothor.engine.tools import outward
+from tests.platform_capabilities import needs_peer_credentials
 
 AGENT = "test-agent"
 
@@ -156,46 +157,23 @@ class TestClassification:
         assert not outward.is_outward("exec", {"command": "curl https://example.com/page"})
 
     @pytest.mark.parametrize(
-        "command",
+        ("tool", "args"),
         [
-            "git push origin feature-x",
-            "git -C repo push --force-with-lease",
-            "gh pr create --title t --body b",
-            "gh pr comment 12 --body done",
-            "gh issue create -t x -b y",
-            "gh api -X POST repos/o/r/issues",
-            "ssh host deploy.sh",
-            "scp report.pdf host:/tmp/",
-            "rsync -a out/ user@host:/srv/",
-            "sendmail bob@example.com < msg.txt",
-            "mail -s hi bob@example.com < msg.txt",
-            "somecli gmail send --to bob@example.com --body hi",
+            ("exec", {"command": "ls -la"}),
+            ("exec", {"command": "git status"}),
+            ("exec", {"command": "git stash push -m wip"}),
+            ("exec", {"command": "gh pr view 12"}),
+            ("exec", {"command": "cat a.txt"}),
+            (
+                "execute_code",
+                {"code": "import urllib.request as u\ndata = u.urlopen(u.Request(url)).read()"},
+            ),
         ],
     )
-    def test_a_shell_send_without_an_http_verb_is_outward(self, command):
-        assert outward.is_outward("exec", {"command": command}), command
-
-    @pytest.mark.parametrize(
-        "code",
-        [
-            "import smtplib\nsmtplib.SMTP('mail').sendmail('a', ['b'], 'hi')",
-            "import urllib.request as u\nu.urlopen(u.Request(url, data=b'x'))",
-            "from urllib.request import urlopen\nurlopen(url, data=body)",
-            'subprocess.run(["git", "push", "origin", "main"])',
-            "subprocess.run(['ssh', 'host', 'deploy.sh'])",
-            'subprocess.check_call(["gh", "pr", "create", "--title", "t"])',
-            'subprocess.run(["/usr/bin/scp", "out.pdf", "host:/tmp/"])',
-        ],
-    )
-    def test_a_python_send_is_outward(self, code):
-        assert outward.is_outward("execute_code", {"code": code}), code
-
-    @pytest.mark.parametrize(
-        "command",
-        ["ls -la", "git status", "git log --oneline", "gh pr view 12", "gh pr list", "cat a.txt"],
-    )
-    def test_a_local_or_read_shell_command_runs(self, command):
-        assert not outward.is_outward("exec", {"command": command}), command
+    def test_a_local_or_read_command_runs(self, tool, args):
+        """Only the act/observe classifier judges a shell call: a local command
+        or a fetch runs, whatever words it happens to contain."""
+        assert not outward.is_outward(tool, args), args
 
     def test_the_review_suite_that_posts_is_outward(self):
         from robothor.engine.tools.constants import OUTWARD_TOOLS
@@ -261,6 +239,31 @@ class TestClassification:
         }
         unclassified = EXTERNAL_SIDE_EFFECT_TOOLS - OUTWARD_TOOLS - not_outward
         assert not unclassified, f"classify these as outward or say why not: {sorted(unclassified)}"
+
+    def test_plugin_outward_names_come_from_the_load_that_registered_the_tools(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """One plugin load, with the built-in names reserved: the one that
+        registers the handlers. No second, unreserved load for the outward set."""
+        from robothor.engine.tools import dispatch
+        from robothor.plugins.loader import PluginSet
+
+        calls: list[set[str]] = []
+
+        def load(*, reserved_names: Any = None, **_kw: Any) -> PluginSet:
+            calls.append(set(reserved_names or ()))
+            loaded = PluginSet()
+            loaded.tools["probe_send"] = AsyncMock()
+            loaded.outward.add("probe_send")
+            return loaded
+
+        monkeypatch.setattr("robothor.plugins.load_plugins", load)
+        monkeypatch.setattr(dispatch, "_handler_map", None)
+        assert "probe_send" in outward.plugin_outward_tools()
+        assert "probe_send" in dispatch._get_handlers()
+        assert outward.plugin_outward_tools() == frozenset({"probe_send"})
+        assert len(calls) == 1
+        assert "exec" in calls[0], "the load must reserve the built-in names"
 
     def test_a_plugin_declared_tool_is_outward(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(outward, "plugin_outward_tools", lambda: frozenset({"probe_send"}))
@@ -364,46 +367,49 @@ class TestModeResolution:
         assert agent_mode.resolve_mode(_config("live"), tmp_path) == agent_mode.SHADOW
 
     @pytest.mark.parametrize(
-        ("before", "after"),
-        [("live", "shadow"), ("shadow", "live"), ("live", '"off"'), ("shadow", '"off"')],
+        "content",
+        [b"{{{ not yaml", b"- a\n- list\n", f"{AGENT}: shadow\n".encode(), b"\xff\xfe mode"],
+        ids=["not-yaml", "a-list", "entry-not-a-mapping", "not-utf8"],
     )
-    def test_an_edit_with_an_unchanged_mtime_is_seen(self, tmp_path: Path, before, after):
+    @pytest.mark.parametrize("manifest", ["live", "shadow", "off"])
+    def test_a_malformed_operator_file_is_ignored(self, tmp_path: Path, content, manifest):
+        """A typo in the operator file is warned about and leaves every agent on
+        its manifest's mode; it never moves the fleet."""
         cfg = tmp_path / ".robothor" / "config.yaml"
         cfg.parent.mkdir()
-        cfg.write_text(f"{AGENT}:\n  mode: {before}\n")
-        stamp = cfg.stat()
-        assert agent_mode.operator_mode(AGENT, tmp_path) == before
-        cfg.write_text(f"{AGENT}:\n  mode: {after}\n")
-        os.utime(cfg, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        assert cfg.stat().st_mtime_ns == stamp.st_mtime_ns
-        assert agent_mode.operator_mode(AGENT, tmp_path) == after.strip('"')
+        cfg.write_bytes(content)
+        assert agent_mode.resolve_mode(_config(manifest), tmp_path) == manifest
 
-    @pytest.mark.parametrize("content", ["{{{ not yaml", "- a\n- list\n", f"{AGENT}: shadow\n"])
-    def test_a_malformed_operator_file_fails_cautious(self, tmp_path: Path, content):
-        """The file exists, so the operator meant something; what cannot be read
-        runs in shadow, the documented cautious mode, and never loosens off."""
+    def test_an_unreadable_operator_file_is_ignored(self, tmp_path: Path):
         cfg = tmp_path / ".robothor" / "config.yaml"
         cfg.parent.mkdir()
-        cfg.write_text(content)
-        assert agent_mode.resolve_mode(_config("live"), tmp_path) == agent_mode.SHADOW
-        assert agent_mode.resolve_mode(_config("off"), tmp_path) == agent_mode.OFF
-
-    def test_an_unreadable_operator_file_fails_cautious(self, tmp_path: Path):
-        cfg = tmp_path / ".robothor" / "config.yaml"
-        cfg.parent.mkdir()
-        cfg.write_text(f"{AGENT}:\n  mode: live\n")
+        cfg.write_text(f"{AGENT}:\n  mode: shadow\n")
         cfg.chmod(0)
         try:
             if os.access(cfg, os.R_OK):
                 pytest.skip("running as a user that can read a mode-000 file")
-            assert agent_mode.resolve_mode(_config("live"), tmp_path) == agent_mode.SHADOW
+            assert agent_mode.resolve_mode(_config("live"), tmp_path) == agent_mode.LIVE
         finally:
             cfg.chmod(0o600)
 
-    def test_the_mode_never_comes_from_the_cached_project_layer(self, tmp_path: Path):
-        """The operator deletes a `live` entry, falling back to a `shadow`
-        manifest, at an unchanged mtime: the next run must be shadow, not live
-        for as long as the cached project layer lags."""
+    @pytest.mark.parametrize(
+        ("content", "manifest", "expected"),
+        [
+            (f"{AGENT}:\n  mode:\n", "shadow", "shadow"),
+            (f"{AGENT}:\n  mode:\n", "off", "off"),
+            (f"_all:\n  mode: off\n{AGENT}:\n  mode:\n", "live", "off"),
+        ],
+    )
+    def test_a_blank_mode_entry_overrides_nothing(
+        self, tmp_path: Path, content, manifest, expected
+    ):
+        cfg = tmp_path / ".robothor" / "config.yaml"
+        cfg.parent.mkdir()
+        cfg.write_text(content)
+        assert agent_mode.resolve_mode(_config(manifest), tmp_path) == expected
+
+    def test_the_project_layer_and_the_run_read_the_same_mode(self, tmp_path: Path):
+        """One reader: the config layer's project overrides, mode included."""
         from robothor.engine.config import load_agent_config
 
         manifests = tmp_path / "agents"
@@ -414,19 +420,11 @@ class TestModeResolution:
         cfg_file = tmp_path / ".robothor" / "config.yaml"
         cfg_file.parent.mkdir()
         cfg_file.write_text(f"{AGENT}:\n  mode: live\n  description: operator\n")
-        stamp = cfg_file.stat()
-
-        warm = load_agent_config(AGENT, manifests, workspace=tmp_path)  # cache is warm
-        assert warm is not None
-        assert warm.mode == agent_mode.SHADOW, "the project layer must not set the mode"
-        assert warm.description == "operator", "every other project key still applies"
-        assert agent_mode.resolve_mode(warm, tmp_path) == agent_mode.LIVE
-
-        cfg_file.write_text(f"{AGENT}:\n  description: operator\n")
-        os.utime(cfg_file, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        again = load_agent_config(AGENT, manifests, workspace=tmp_path)
-        assert again is not None
-        assert agent_mode.resolve_mode(again, tmp_path) == agent_mode.SHADOW
+        loaded = load_agent_config(AGENT, manifests, workspace=tmp_path)
+        assert loaded is not None
+        assert loaded.description == "operator"
+        assert loaded.mode == agent_mode.LIVE
+        assert agent_mode.resolve_mode(_config("shadow"), tmp_path) == agent_mode.LIVE
 
     def test_no_operator_file_leaves_the_manifest(self, tmp_path: Path):
         assert agent_mode.resolve_mode(_config("live"), tmp_path) == agent_mode.LIVE
@@ -550,39 +548,19 @@ class TestRunner:
         await _run(runner, _config("live"), [first, mock_litellm_response("ok")])
         assert handlers.ran == [], "the operator's shadow override was ignored"
 
-    async def test_a_switch_to_shadow_holds_the_very_next_run_even_with_the_same_mtime(
-        self, runner, handlers, mock_litellm_response, engine_config
+    async def test_the_mode_is_read_through_the_config_layer_once_per_run(
+        self, runner, mock_litellm_response, monkeypatch
     ):
-        """Reproduced on a host bind mount: new content is visible at once while
-        st_mtime lags, and two edits in one mtime tick look like none. The mode
-        is the only stop, so the next run must see the new content."""
-        cfg = Path(engine_config.workspace) / ".robothor" / "config.yaml"
-        cfg.parent.mkdir(exist_ok=True)
-        cfg.write_text(f"{AGENT}:\n  mode: live\n")
-        stamp = cfg.stat()
-        args = {"to": "bob"}
+        from robothor.engine import config as config_module
 
-        def turn() -> list[Any]:
-            first = mock_litellm_response(content=None, tool_calls=[_tool_call("probe_send", args)])
-            first.choices[0].message.content = None
-            return [first, mock_litellm_response("ok")]
-
-        await _run(runner, _config("shadow"), turn())
-        assert handlers.ran == [("probe_send", args)], "the operator's live entry was ignored"
-        cfg.write_text(f"{AGENT}:\n  mode: shadow\n")
-        os.utime(cfg, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        await _run(runner, _config("shadow"), turn())
-        assert handlers.ran == [("probe_send", args)], "a run after the switch to shadow ran live"
-
-    async def test_the_mode_is_read_once_per_run(self, runner, mock_litellm_response, monkeypatch):
         reads: list[Any] = []
-        real = agent_mode._read_operator_file
+        real = config_module._load_project_config
 
         def counting(workspace: Any) -> Any:
             reads.append(workspace)
             return real(workspace)
 
-        monkeypatch.setattr(agent_mode, "_read_operator_file", counting)
+        monkeypatch.setattr(config_module, "_load_project_config", counting)
         await _run(runner, _config("shadow"), [mock_litellm_response("done")])
         assert len(reads) == 1
 
@@ -592,6 +570,34 @@ class TestRunner:
         assert run.status == RunStatus.SKIPPED
         assert "Not run" in (run.error_message or "")
         assert "off" in (run.error_message or "")
+
+    async def test_an_off_run_is_no_failed_attempt_on_its_task(
+        self, runner, mock_litellm_response, monkeypatch
+    ):
+        """An assignment that reaches an agent switched off: no failure tag, no
+        task write, and a status no caller counts as a failure."""
+        from robothor.crm import dal
+        from robothor.engine.models import TriggerType
+        from robothor.engine.run_finalizer import _ERROR_STATUSES
+
+        writes = MagicMock()
+        monkeypatch.setattr(dal, "update_task", writes)
+        monkeypatch.setattr(dal, "resolve_task", writes)
+        llm = AsyncMock()
+        with patch("litellm.acompletion", llm):
+            run = await runner.execute(
+                AGENT,
+                "task assigned",
+                agent_config=_config("off"),
+                trigger_type=TriggerType.HOOK,
+                trigger_detail="crm:task.assigned",
+            )
+        assert llm.await_count == 0
+        assert run.status == RunStatus.SKIPPED
+        assert run.status not in _ERROR_STATUSES
+        assert run.agent_mode == agent_mode.OFF
+        assert not run.task_id
+        writes.assert_not_called()
 
     async def test_the_parent_mode_comes_back_after_a_nested_run(
         self, runner, mock_litellm_response
@@ -669,71 +675,53 @@ async def test_an_off_heartbeat_sends_no_status_ping(monkeypatch: pytest.MonkeyP
     sender.assert_not_called()
 
 
-# ─── outward tools named before they are registered ──────────────────
+# ─── a call proxied from execute_code meets the same gate ────────────
 
 
-class TestPendingOutwardTools:
-    """A core tool still on its way (another branch) can be classified now.
+@needs_peer_credentials
+async def test_a_call_proxied_from_execute_code_is_held_in_shadow(handlers):
+    """A snippet's tool calls reach dispatch through the RPC socket, in a task
+    the socket server starts. The run's mode must reach that task too."""
+    import asyncio
+    import shutil
+    import socket
+    import tempfile
 
-    It lives in ``PENDING_OUTWARD_NAMES``, not ``OUTWARD_TOOLS``, so the
-    "only registered tools" assertion keeps its meaning; once registered it
-    must move across, which the drift test below enforces.
-    """
+    from robothor.engine.code_exec_rpc import ToolRpcServer
 
-    def test_escalating_a_case_is_pending_outward(self):
-        from robothor.engine.tools.constants import PENDING_OUTWARD_NAMES
+    class _Proxy:
+        max_calls = 3
+        calls_made = 0
+        allowed = frozenset({"probe_send"})
 
-        assert "escalate_case" in PENDING_OUTWARD_NAMES
+        async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+            return await _call(name, args)
 
-    def test_a_pending_name_is_unregistered_or_already_moved(self):
-        from robothor.engine.tools.constants import OUTWARD_TOOLS, PENDING_OUTWARD_NAMES
-        from robothor.engine.tools.dispatch import builtin_handlers
+    def request(server: ToolRpcServer) -> dict[str, Any]:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(10)
+            sock.connect(str(server.socket_path))
+            payload = {"token": server.token, "op": "call", "name": "probe_send", "args": {}}
+            sock.sendall(json.dumps(payload).encode() + b"\n")
+            chunks = b""
+            while not chunks.endswith(b"\n"):
+                piece = sock.recv(65536)
+                if not piece:
+                    break
+                chunks += piece
+        return json.loads(chunks.decode())
 
-        registered = set(builtin_handlers())
-        stale = {n for n in PENDING_OUTWARD_NAMES if n in registered and n not in OUTWARD_TOOLS}
-        assert not stale, f"registered now: move {sorted(stale)} into OUTWARD_TOOLS"
-
-    def test_a_pending_name_is_never_read_only(self):
-        from robothor.engine.tools.constants import PENDING_OUTWARD_NAMES, READONLY_TOOLS
-
-        assert not PENDING_OUTWARD_NAMES & READONLY_TOOLS
-
-    async def test_an_unregistered_pending_name_is_harmless(self, handlers):
-        """Named but not registered: the call is an unknown tool, in shadow as
-        in live, never a shadow record of a tool that does not exist."""
-        for mode in (agent_mode.SHADOW, agent_mode.LIVE):
-            with agent_mode.mode_scope(mode):
-                result = await _call("escalate_case", {"reason": "x"})
-            assert "Unknown tool" in str(result.get("error")), (mode, result)
-            assert not result.get("shadow")
-
-    async def test_once_registered_it_is_held_in_shadow(self, handlers, monkeypatch):
-        from robothor.engine.tools import dispatch
-
-        ran: list[str] = []
-
-        async def escalate(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
-            ran.append("escalate_case")
-            return {"task_id": "t1"}
-
-        table = {**handlers.table(), "escalate_case": escalate}
-        monkeypatch.setattr(dispatch, "_get_handlers", lambda: table)
+    directory = Path(tempfile.mkdtemp(prefix="sh-"))
+    try:
         with agent_mode.mode_scope(agent_mode.SHADOW):
-            result = await _call("escalate_case", {"reason": "x"})
-        assert ran == []
-        assert result["shadow"] is True
-        with agent_mode.mode_scope(agent_mode.LIVE):
-            await _call("escalate_case", {"reason": "x"})
-        assert ran == ["escalate_case"]
-
-
-def test_the_shell_rule_is_linear_on_hostile_input():
-    """The recognizer reads text the model wrote; a pathological input must
-    not stall the event loop (a polynomial regular expression would)."""
-    import time
-
-    hostile = "\n" * 50_000 + "git" + " a" * 50_000
-    started = time.monotonic()
-    outward.is_outward("exec", {"command": hostile})
-    outward.is_outward("execute_code", {"code": "[" + "'" * 50_000})
-    assert time.monotonic() - started < 2.0
+            server = ToolRpcServer(directory=directory, proxy=_Proxy(), max_calls=3)
+            await server.start()
+            server.bind_to_session(os.getsid(0))
+        try:
+            reply = await asyncio.to_thread(request, server)
+        finally:
+            await server.aclose()
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+    assert handlers.ran == [], "a proxied outward call ran in shadow"
+    assert "shadow" in json.dumps(reply)
