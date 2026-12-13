@@ -86,6 +86,9 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     "robothor/engine/runtime/effects.py::operator_resolve": 1,
     "robothor/engine/runtime/effects.py::read": 1,
     "robothor/engine/runtime/effects.py::resolve": 1,
+    # The resumed workflow run's own tenant (run.tenant_id): its superseded
+    # agent runs' engine-internal calls.
+    "robothor/engine/runtime/effects.py::settle_engine_internal": 1,
     "robothor/engine/runtime/effects.py::unresolved": 1,
     "robothor/engine/runtime/note_recovery.py::sweep": 2,
     "robothor/engine/runtime/note_recovery.py::verify": 1,

@@ -202,6 +202,47 @@ under 64 KB. The parsed answer is
 data only: a key such as `approval_rejected` in it never stops the run, since
 only an `approval` step's decision can.
 
+#### When the engine stops mid-run
+
+A run started by a `hook` or `cron` trigger survives an engine stop or crash.
+The run records its context, every completed step's output and where it goes
+next with each step's row, so the next start (or, under HA, a live replica
+once the one running it is gone) carries on with the same run, from the first
+step that had not completed, with no opt-in:
+
+- a completed step never runs again; later steps read its stored output;
+- the step that was in flight runs again from its start (its old row is
+  closed as failed, `Interrupted: ...`); so does a `parallel` branch that had
+  not finished, while its finished siblings keep their results;
+- an `agent` step that was in flight runs as one new agent run; the
+  interrupted agent run, and any agent runs it spawned, are cancelled with a
+  reason naming the workflow resume,
+  and the agent resume (`ROBOTHOR_RESUME_IN_FLIGHT`) never also resumes them;
+- the run keeps its id and its place: a later event of the same workflow (or
+  of the same `concurrency_key`) still waits for it;
+- the resumed run gets a fresh `timeout_seconds`, and keeps its start time;
+- a run is resumed at most 3 times; interrupted once more, it fails with an
+  error naming the steps in flight, so a step that brings the engine down
+  cannot do so forever.
+
+A run started by hand or by an agent (`run_workflow`), or by a managed fleet
+schedule (admitted by its release, so only its schedule may start it), is
+closed as cancelled instead, as is a run still queued for its slot. A live
+engine never resumes its own runs; under HA another replica's runs are
+resumed only once its liveness lock has stayed free for two minutes, and an
+engine whose run was claimed elsewhere stops at its next step. A run suspended at an
+[approval](#asking-a-human-mid-workflow) resumes at its gate, as before.
+
+**Tool steps must be safe to repeat.** The step in flight at a stop may have
+done its work, or part of it, before the engine went down, and it runs again
+from its start. A tool a workflow calls must therefore give the same outcome
+when called twice with the same arguments: create through an idempotency key
+or an external id (`externalId: "ticket:{{ event.payload.id }}"`), look up
+before it writes, set a state rather than toggle it, and never send a message
+or charge a payment that a second call would repeat without such a key. A
+step that cannot be made safe belongs in an agent step, whose agent can check
+what was already done.
+
 #### Triggered by an event
 
 A `hook` trigger runs the workflow when a matching event lands on a stream,
@@ -219,14 +260,16 @@ workflow's backlog in Redis before the engine acknowledges it, and the backlog
 runs them one at a time in arrival order, however long the workflow stays busy.
 Nothing is retried on a timer and nothing is dead-lettered for waiting. A
 backlog survives a restart: the next start carries on from the oldest event
-still in it. Only an event whose run never started runs then. A run is marked
-started the moment it begins its first step, and a run cut off after that, by a
-stop or a crash, may already have acted (sent a message), so it is never
-started again: its event is closed with a warning naming the workflow and the
-event id, and whatever steps it had not finished do not run. Under HA every
-replica writes the events it reads to the backlog and only the leader runs it;
-the started mark is a claim, so a new leader never starts a run another replica
-holds. The drop for a busy workflow without `requeue_if_busy` is decided by the
+still in it. An event whose run never started runs then. A run is marked
+started the moment it begins its first step, naming the run; a run cut off
+after that, by a stop or a crash, is never started again from the beginning:
+it resumes, in its event's place, from the first step that had not completed
+([When the engine stops mid-run](#when-the-engine-stops-mid-run)), and the
+event leaves the backlog when it ends. An event an older engine marked (no run
+named) is closed with a warning naming the workflow and the event id. Under HA
+every replica writes the events it reads to the backlog and only the leader
+runs it; the started mark is a claim, so a new leader never starts a run
+another replica holds, and resumes it only once that replica is gone. The drop for a busy workflow without `requeue_if_busy` is decided by the
 replica that read the event, so under HA such an event read by another replica
 than the one running the workflow is kept rather than dropped. A backlog holds
 at most as many events as an event stream does (`EVENT_BUS_MAXLEN`, default
@@ -260,8 +303,9 @@ lands a moment after another waits for the run before it to finish. Every step m
 to run twice at once, since two events can be in the same step together. A
 concurrent workflow has no `agent` steps, only tool steps and the steps that
 route between them (condition, transform, parallel): an agent step runs one at
-a time per agent and is skipped while that agent is busy, so an overlapping run
-would drop it and still be recorded as completed.
+a time per agent, so a burst of overlapping runs would all wait on the one busy
+agent (see [Busy agents](#busy-agents) below). To run an agent per event at
+once, use a `concurrency_key` instead.
 The setting covers every run of the workflow, whichever trigger starts it, and
 the tool-call rate limit (below) still defers a run as usual. Its runs take a
 slot in the `hooks` execution lane, not the background lane, so a burst of
@@ -289,6 +333,72 @@ steps:
 
 An engine older than this setting ignores it and runs the workflow one run at
 a time, as before.
+
+##### One run per key: `concurrency_key`
+
+A workflow may set a top-level `concurrency_key`, a template rendered against
+the run's context like any step field, usually a field of the event:
+
+```yaml
+id: example-case-intake
+concurrency_key: "{{ event.payload.case_id }}"
+triggers:
+  - type: hook
+    stream: platform
+    event_type: platform.case.updated
+
+steps:
+  - id: handle
+    type: agent
+    agent_id: example-handler
+    message: "Handle case {{ event.payload.case_id }}"
+```
+
+At most one run per rendered key is in flight; runs for different keys run at
+the same time. An event whose key is busy waits in the workflow's backlog
+behind the earlier events of that key and runs after them, in arrival order;
+it is never dropped, and events for other keys that arrive after it are not
+held up by it. The engine holds at most 100 of a workflow's keyed events in
+memory, waiting or running; the rest wait in Redis. So a key with a deep
+backlog (100 or more events) can hold up other keys' later events until its
+own drain. Every event goes through the backlog, so `requeue_if_busy` is
+implied. At most 100 keys run at once, and the runs take slots in the `hooks`
+lane, so `ROBOTHOR_LANE_HOOKS_LIMIT` bounds them too. A cron or manual run of the
+workflow renders the key against its own context and takes the same per-key
+lock: while a run for that key is in flight it is skipped as "workflow already
+running", as an unkeyed workflow's would be.
+
+A key that does not render (the field is missing or empty, or the expression
+fails) fails the run with an error naming `concurrency_key`; the run is
+recorded and the event is not retried. It never falls back to a shared key.
+
+A keyed workflow may have `agent` steps. Each run's agent step runs under a
+lock of its own run, the way a sub-agent spawn does, so the same agent runs
+once per key at the same time; the agent's own single-instance lock stays with
+its cron, heartbeat, hook and chat runs, which are not held up by a keyed
+workflow's steps nor hold them up. This holds for an isolated agent
+(`schedule.session_target: isolated`, the default). A persistent session is one
+conversation, so a `persistent` agent's step takes the agent's own lock and
+waits for it like any busy agent ([Busy agents](#busy-agents)): such an agent
+serves one key at a time. `concurrency_key` cannot be combined with
+`concurrent: true` on a trigger: the workflow does not load.
+
+##### Busy agents
+
+In any workflow, an agent step whose agent is already running (a cron run, a
+chat, another workflow's step) waits for it: it looks again after half a
+second, then at doubling intervals up to every 5 seconds, until the workflow's
+`timeout_seconds` is a second from spent. While it waits the run gives its
+execution-lane slot back and queues for one again once the agent is free, so
+the run it waits for (a cron run takes its agent's lock before its slot) is
+never stuck behind it; parallel branches of one run share its slot, which
+is taken back once the last waiting branch is done, and an agent run a branch
+starts meanwhile takes a slot of its own. If the agent is still busy then, the
+run does not queue for its slot again (agent runs it starts later take their
+own), and the step fails with "Agent <id> busy", and the step's `retry_count` and
+`on_failure` apply as for any other failure (`on_failure: skip` records it
+skipped with that reason). A step is never skipped silently because its agent
+was busy, and a run whose agent step did not run never reads completed.
 
 The payload comes from outside: a tool that receives it validates what it
 is given.

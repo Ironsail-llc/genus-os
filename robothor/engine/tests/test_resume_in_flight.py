@@ -79,6 +79,21 @@ class TestChoosingWhatToResume:
         out = resumable([_c("no-cp", has_checkpoint=False), good, _c("spent", attempts=99)])
         assert [c.run_id for c in out] == ["keep"]
 
+    def test_a_spawned_run_a_workflow_resume_superseded_is_not(self):
+        """Its workflow step runs again and spawns anew: resuming it too would run it twice."""
+        superseded = ResumeCandidate(
+            run_id="child",
+            agent_id="a1",
+            resume_attempts=0,
+            has_checkpoint=True,
+            error_message=(
+                "Cancelled: superseded by workflow resume of run wr-1; "
+                "the step runs again as a new agent run"
+            ),
+            trigger_type="sub_agent",
+        )
+        assert resumable([superseded]) == []
+
     def test_an_empty_list_is_fine(self):
         assert resumable([]) == []
 
