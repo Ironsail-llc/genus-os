@@ -3435,7 +3435,7 @@ def resurface_due_followups(tenant_id: str = DEFAULT_TENANT) -> list[str]:
                   AND status IN ('TODO', 'IN_PROGRESS', 'REVIEW')
                   AND follow_up_at IS NOT NULL
                   AND follow_up_at <= NOW()
-                FOR UPDATE
+                FOR UPDATE SKIP LOCKED
                 """,
                 (tenant_id,),
             )

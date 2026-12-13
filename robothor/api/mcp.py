@@ -657,7 +657,7 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "status": {"type": "string"},
                     "dueAt": {"type": "string"},
                     "followUpAt": {
-                        "type": "string",
+                        "type": ["string", "null"],
                         "description": "ISO 8601 with timezone; emits task.due; null clears",
                     },
                     "personId": {"type": "string"},
@@ -1453,11 +1453,12 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
         # (mirror of crm/bridge/routers/notes_tasks.py).
         if isinstance(task_id, dict) and "error" in task_id:
             return task_id
-        return (
-            {"id": task_id, "title": arguments.get("title", "")}
-            if task_id
-            else {"error": "Failed to create task"}
-        )
+        if not task_id:
+            return {"error": "Failed to create task"}
+        created: dict[str, Any] = {"id": task_id, "title": arguments.get("title", "")}
+        if follow_up_at is not None:
+            created["followUpAt"] = follow_up_at.isoformat()
+        return created
 
     elif name == "get_task":
         from robothor.crm.dal import get_task
@@ -1504,6 +1505,8 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             for arg_key, dal_key in field_map.items()
             if arg_key in arguments
         }
+        from robothor.crm.validation import update_succeeded
+
         if "followUpAt" in arguments:
             from robothor.crm.validation import parse_follow_up_at
 
@@ -1511,7 +1514,12 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             if follow_up_error:
                 return {"error": follow_up_error}
             kwargs["follow_up_at"] = follow_up_at  # None clears it
-        return {"success": update_task(tid, **kwargs), "id": tid}
+        ok = update_task(tid, **kwargs)
+        updated: dict[str, Any] = {"success": ok, "id": tid}
+        if "follow_up_at" in kwargs and update_succeeded(ok):
+            when = kwargs["follow_up_at"]
+            updated["followUpAt"] = when.isoformat() if when is not None else None
+        return updated
 
     elif name == "delete_task":
         from robothor.crm.dal import delete_task

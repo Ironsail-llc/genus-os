@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from robothor.constants import SANDBOX_DENIAL_PREFIX
 from robothor.crm.tool_ids import id_argument_error
-from robothor.crm.validation import parse_follow_up_at
+from robothor.crm.validation import parse_follow_up_at, update_succeeded
 from robothor.engine.runtime.effects import EffectIdentityError
 
 if TYPE_CHECKING:
@@ -709,7 +709,8 @@ async def _update_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         update_task, tid, changed_by=changed_by, tenant_id=ctx.tenant_id, **kwargs
     )
     result: dict[str, Any] = {"success": ok, "id": tid}
-    if "follow_up_at" in kwargs:
+    # Echo the stored time only when the update went through.
+    if "follow_up_at" in kwargs and update_succeeded(ok):
         when = kwargs["follow_up_at"]
         result["followUpAt"] = when.isoformat() if when is not None else None
     return result

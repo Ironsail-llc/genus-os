@@ -256,3 +256,8 @@ def parse_follow_up_at(value: Any) -> tuple[datetime | None, str | None]:
     if when.tzinfo is None or when.utcoffset() is None:
         return None, error
     return when, None
+
+
+def update_succeeded(result: Any) -> bool:
+    """Whether ``dal.update_task`` wrote: ``True``, or a dict without an error."""
+    return result is True or (isinstance(result, dict) and "error" not in result)
