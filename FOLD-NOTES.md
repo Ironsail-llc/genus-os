@@ -57,7 +57,9 @@ named has the conflict, or the gap, and carries the change.
    `FAILURE_TAGS` gains `"cancelled"`, which the task-tags-merged branch writes
    for a cancelled run. `test_failed_run_handling_is_unchanged` expects the
    outcome tags merged into the task's own tags in order, without duplicates,
-   instead of replacing them, and `test_case_tag_survives_a_failed_run_then_a_follow_up_run`
+   instead of replacing them, with `changed_by` set to the run's agent (the
+   task-tags-merged branch passes it on the status write), and
+   `test_case_tag_survives_a_failed_run_then_a_follow_up_run`
    loses its strict `xfail` (it passes once tags merge). Carrier: whichever of
    `fix/gen-1281-task-tags-merged` and `fix/gen-1287-finalizer-open-task`
    merges second.
