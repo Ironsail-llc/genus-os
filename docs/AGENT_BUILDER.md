@@ -158,6 +158,50 @@ steps:
 Branches may be any step type except `condition`, `approval`, and nested
 `parallel` — flow control stays at the top level, enforced at load.
 
+#### Reading fields from an agent step's answer
+
+An `agent` step's answer is always in `steps.<id>.output_text`. When that
+answer is exactly one JSON object, the parsed object is also in
+`steps.<id>.tool_output`, so a later step reads a field directly instead of
+parsing the text itself:
+
+```yaml
+  - id: decide
+    type: agent
+    agent_id: triage-analyst
+    message: 'Reply with only {"action": "send" | "wait", "subject": "..."}'
+
+  - id: route
+    type: condition
+    input: "{{ steps.decide.tool_output.action }}"
+    branches:
+      - when: "value == 'send'"
+        goto: send
+      - otherwise: true
+        goto: done
+
+  - id: send
+    type: tool
+    tool_name: send_note
+    tool_args:
+      subject: "{{ steps.decide.tool_output.subject }}"
+```
+
+"Exactly one JSON object" means: once leading and trailing whitespace is
+removed, the answer is a single `{...}` object, or a single fenced code block
+(tagged `json` or untagged) that holds one. Anything else (prose, prose around
+the object, two objects or two blocks, an array, a number, a string, invalid
+JSON, an object holding `NaN` or `Infinity`) leaves `tool_output` unset, the step still completes, and a template
+reading `tool_output.<field>` renders empty. The object is stored on the run's
+step row under the same 64 KB cap as a tool step's output: above it the row
+holds a truncation marker (`_truncated`, `original_bytes`, `preview`). Within
+one uninterrupted run, later steps read the whole object; a run that resumes
+after an interruption reads the stored copy, so above the cap it gets the
+marker, not the object. Keep agent answers that later steps depend on well
+under 64 KB. The parsed answer is
+data only: a key such as `approval_rejected` in it never stops the run, since
+only an `approval` step's decision can.
+
 #### Triggered by an event
 
 A `hook` trigger runs the workflow when a matching event lands on a stream,
@@ -1060,6 +1104,33 @@ tools_allowed: [exec, read_file, write_file, search_memory, store_memory, list_m
 tools_allowed: [exec, read_file, write_file, web_fetch, create_message, log_interaction, list_my_tasks, update_task, resolve_task]
 ```
 
+### Skills per agent
+
+Skills are one library for the whole instance (the bundled `agents/skills/`
+plus the instance's `brain/skills/`). By default every agent that holds a skill
+tool (`invoke_skill`, `skill_view`, `list_skills`) sees all of them, less any
+whose `tools_required` it does not hold. A narrow agent usually needs two or
+three. Name them with a top-level `skills:` list:
+
+```yaml
+tools_allowed: [read_file, skill_view, invoke_skill, create_task]
+skills: [intake-triage, refund-policy]
+```
+
+| `skills:` | What the agent gets |
+|-----------|---------------------|
+| absent | every skill, exactly as before |
+| a list | only those skills: in the system prompt's catalogue, and in what `list_skills`, `skill_view` and `invoke_skill` answer for it. A skill outside the list answers *not found*, and the list of available skills it returns names only the listed ones |
+| `[]` | no skills: no catalogue, and every skill answers *not found* |
+
+The list narrows, it never grants: a listed skill whose `tools_required` the
+agent does not hold is still left out, and the agent still needs a skill tool.
+A listed skill's `depends_on` prerequisites are still prepended when it is
+invoked, listed or not. A name no skill on the instance answers to fails manifest
+check `S`, the same way an unknown name in `tools_allowed` fails check `D`.
+`skills:` limits what an agent sees; to carry skills inside an exported bundle,
+also name them under `requires.skills` (below).
+
 ---
 
 ## 8. Template Packaging
@@ -1382,8 +1453,11 @@ install-from-a-path or a URL is CLI-only.
 Agents returning machine-consumed objects can declare `model.response_format:
 json_object`. The runner requests JSON mode for both streaming and non-streaming
 calls, including model fallbacks, and asks for one final object without Markdown
-or trailing commentary. The default is `text`; concurrent agents keep their own
-format. Choose primary and fallback models that support the provider's JSON mode.
+or trailing commentary. OpenAI refuses JSON mode unless an input message names
+JSON (system text does not count), so when no user message contains the word the
+engine adds "Respond with a single JSON object." to the last one; the same
+applies to the planner, verifier, compaction and workflow LLM steps. The default
+is `text`; concurrent agents keep their own format. Choose primary and fallback models that support the provider's JSON mode.
 Tool calls remain available. JSON mode controls syntax, not business correctness:
 validate the result against the workflow's schema and evidence rules before
 accepting it. A truncated or unsupported response still fails validation.

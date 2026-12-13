@@ -358,6 +358,9 @@ class AgentConfig:
     # Always in a deferred run's advertised core, recent history or not. Cut to
     # what the agent may use, like the rest of the core.
     tools_eager: list[str] = field(default_factory=list)
+    #: The skills this agent may see and run (manifest ``skills:``). None: every
+    #: skill, as before; an empty tuple: none. Intersected with the tool filters.
+    skills: tuple[str, ...] | None = None
 
     # Credential tier (manifest key `v2.credentials`). "operator" lets this
     # agent use the vault tools; empty refuses them. Deliberately NOT the

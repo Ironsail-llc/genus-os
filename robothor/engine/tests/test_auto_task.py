@@ -117,13 +117,14 @@ class TestAutoTaskResolution:
             patch("robothor.engine.run_finalizer.update_run"),
             patch("robothor.engine.run_finalizer.create_steps_batch"),
             patch("robothor.crm.dal.update_task", mock_update),
+            patch("robothor.crm.dal.get_task", return_value={"tags": ["billing"]}),
         ):
             runner._persist_run_sync(run)
             mock_update.assert_called_once()
             call_kwargs = mock_update.call_args.kwargs
             assert call_kwargs["tenant_id"] == "default"
             assert call_kwargs["status"] == "TODO"
-            assert "failed" in call_kwargs["tags"]
+            assert call_kwargs["tags"] == ["billing", "test-agent", "failed"]
 
     def test_persist_run_no_task_id_skips_resolution(self, engine_config):
         from robothor.engine.runner import AgentRunner

@@ -1271,6 +1271,14 @@ def _workspace_review(manifest_text: str) -> list[str]:
     dests = sorted(
         _normalised(f.get("dest")) for f in listed("files") if isinstance(f, dict) and f.get("dest")
     )
+    # A `skills:` entry is a directory installed under brain/skills/<its name>.
+    skills = sorted(
+        f"brain/skills/{PurePosixPath(_normalised(s)).name}"
+        for s in listed("skills")
+        if isinstance(s, str)
+    )
+    if skills:
+        reasons.append(f"The manifest ships skills a model reads ({', '.join(skills)}).")
     by_kind = {
         "brain/": "writes brain/ files a model reads",
         "docs/hooks/": "writes docs/hooks/ files, which the engine executes (a `command` "
