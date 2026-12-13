@@ -88,7 +88,7 @@ def test_unsuccessful_run_leaves_other_caller_fields_alone(task_store):
     _finalise(RunStatus.FAILED)
 
     written = {k for update in task_store["updates"] for k in update}
-    assert written <= {"status", "tags", "tenant_id"}
+    assert written <= {"status", "tags", "tenant_id", "changed_by"}
     assert task_store["assigned_to_agent"] == "helper"
     assert task_store["person_id"] == "person-1"
 
@@ -150,3 +150,44 @@ def test_cancelled_run_on_an_unreadable_task_writes_nothing(task_store, monkeypa
     _finalise(RunStatus.CANCELLED)
 
     assert task_store["updates"] == []
+
+
+def test_timed_out_run_on_a_done_task_leaves_it_done_and_only_adds_tags(task_store):
+    """A late timeout must not re-open work that is already finished."""
+    task_store["status"] = "DONE"
+    _finalise(RunStatus.TIMEOUT)
+
+    assert task_store["status"] == "DONE"
+    assert all("status" not in update for update in task_store["updates"])
+    assert task_store["tags"] == [*ORIGINAL, "worker", "failed", "timeout"]
+
+
+def test_failed_run_reopens_an_in_progress_task_with_the_agent_as_changed_by(monkeypatch):
+    """The re-open goes through the real DAL and its history row names the agent."""
+    from unittest.mock import MagicMock
+
+    cur = MagicMock()
+    cur.fetchone.return_value = {"status": "IN_PROGRESS"}
+    cur.rowcount = 1
+    conn = MagicMock()
+    conn.cursor.return_value = cur
+    conn.__enter__ = MagicMock(return_value=conn)
+    conn.__exit__ = MagicMock(return_value=False)
+
+    monkeypatch.setattr(
+        "robothor.crm.dal.get_task",
+        lambda task_id, **_: {"id": task_id, "status": "IN_PROGRESS", "tags": list(ORIGINAL)},
+    )
+    monkeypatch.setattr("robothor.crm.dal.get_connection", lambda: conn)
+    monkeypatch.setattr("robothor.crm.dal._safe_audit", lambda *a, **k: None)
+    monkeypatch.setattr("robothor.crm.dal._publish_room_task", lambda *a, **k: None)
+
+    _finalise(RunStatus.FAILED)
+
+    updates = [c.args for c in cur.execute.call_args_list if "UPDATE crm_tasks" in c.args[0]]
+    assert updates and "TODO" in updates[0][1]
+    history = [c.args for c in cur.execute.call_args_list if "crm_task_history" in c.args[0]]
+    assert len(history) == 1
+    _id, task_id, from_status, to_status, changed_by, *_ = history[0][1]
+    assert (task_id, from_status, to_status) == (TASK_ID, "IN_PROGRESS", "TODO")
+    assert changed_by == "worker"
