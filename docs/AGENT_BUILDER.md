@@ -315,7 +315,10 @@ At most one run per rendered key is in flight; runs for different keys run at
 the same time. An event whose key is busy waits in the workflow's backlog
 behind the earlier events of that key and runs after them, in arrival order;
 it is never dropped, and events for other keys that arrive after it are not
-held up by it. Every event goes through the backlog, so `requeue_if_busy` is
+held up by it. The engine holds at most 100 of a workflow's keyed events in
+memory, waiting or running; the rest wait in Redis. So a key with a deep
+backlog (100 or more events) can hold up other keys' later events until its
+own drain. Every event goes through the backlog, so `requeue_if_busy` is
 implied. At most 100 keys run at once, and the runs take slots in the `hooks`
 lane, so `ROBOTHOR_LANE_HOOKS_LIMIT` bounds them too. A cron or manual run of the
 workflow renders the key against its own context and takes the same per-key
