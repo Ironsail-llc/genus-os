@@ -264,7 +264,7 @@ def test_failed_run_handling_is_unchanged(store, status):
     _finalize(status=status)
 
     updates = [w["update"] for w in store["writes"] if "update" in w]
-    # The outcome tags are merged into the task's own (task-tags-merged branch).
+    # The outcome tags are merged into the task's own, in order, once each.
     merged = list(
         dict.fromkeys(["escalation", "case:42", "billing", AGENT, "failed", status.value])
     )

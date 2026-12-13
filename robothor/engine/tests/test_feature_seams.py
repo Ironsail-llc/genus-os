@@ -1,4 +1,4 @@
-"""Fold-only: seams between branches that no single branch tested.
+"""Seams between features: behaviour that only shows when they run together.
 
 * a shadow agent's ``escalate_case`` is held by the dispatch gate (recorded,
   no task); a live one creates the task and ``crm:task.assigned`` fires;
@@ -1501,7 +1501,7 @@ class TestAssignmentRunsWithFinalizer:
         hooks = _hooks(engine_config, _trigger("example-agent"))
 
         async def failing_run(**kw: Any) -> Any:
-            # The runner's own finalizer: a failed run re-opens its task (GEN-1281).
+            # The runner's own finalizer: a failed run re-opens its task, tags merged.
             run = AgentRun(
                 agent_id=kw["agent_id"],
                 status=RunStatus.FAILED,
@@ -1707,7 +1707,7 @@ class TestInterruptedAssignmentAcrossRestart:
     T0 = 1_800_000_000.0
 
     def _store(self) -> tuple[dict[str, Any], Any, Any]:
-        """The task, edited the way update_task edits tags (gen-1283)."""
+        """The task, edited the way update_task edits tags (addTags / removeTags)."""
         from robothor.crm.task_tags import apply_tag_edit
         from robothor.engine.tests.test_task_assigned_hook import TASK_ID
 
@@ -1900,7 +1900,7 @@ class TestEscalationTagsSurviveTagEdits:
     def test_a_reassignment_with_a_tag_replace_publishes_the_kept_tags(
         self, real_dispatch, monkeypatch
     ):
-        """hook-payload-match x gen-1283: task.assigned carries the tags as written."""
+        """A reassignment with a tag edit: task.assigned carries the tags as written."""
         from robothor.crm import dal
 
         conn = self._conn(["escalation", "case:T-1"], assignee=AGENT)
@@ -2518,7 +2518,7 @@ class TestUntouchedTodoTaskCloses:
             assert row["status"] == "DONE"
 
 
-class TestFinalizerOnTheFold:
+class TestFinalizerSeams:
     @staticmethod
     def _finalize(crm: _Crm, tid: str, status: Any) -> None:
         from robothor.engine.models import AgentRun
@@ -2576,9 +2576,9 @@ class _SqlCursor:
         return None
 
 
-class TestReportingFenceOnTheFold:
+class TestReportingFenceSeams:
     def test_the_merged_fence_query_binds_reporting_in_its_place(self, monkeypatch):
-        """gen-1248's unreadable-row clause and the reporting flag share one query."""
+        """The unreadable-row clause and the reporting flag share one query."""
         from robothor.engine.runtime import effect_tools, effects
 
         cur = _SqlCursor()
