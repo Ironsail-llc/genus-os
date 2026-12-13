@@ -236,7 +236,10 @@ def unreadable_rows_sql() -> tuple[str, tuple[str, ...]]:
     """SQL (and its parameters) true for an effect row whose read-back has nothing to look up."""
     if not READBACK_NEEDS:
         return "FALSE", ()
-    parts = ["(tool_name = %s AND COALESCE(btrim(target->>%s), '') = '')"] * len(READBACK_NEEDS)
+    # btrim(text) alone strips only spaces; the DAL strips with Python's strip().
+    parts = ["(tool_name = %s AND COALESCE(btrim(target->>%s, E' \\t\\n\\r'), '') = '')"] * len(
+        READBACK_NEEDS
+    )
     params = tuple(v for pair in READBACK_NEEDS.items() for v in pair)
     return "(" + " OR ".join(parts) + ")", params
 
@@ -299,15 +302,19 @@ def sweep(tenant_id: str) -> int:
     if not tools:
         return 0
     settled = 0
+    # A row with nothing to look up is left to lapse: refreshing its
+    # updated_at below would keep its fence window and expiry from firing.
+    unreadable, unreadable_params = unreadable_rows_sql()
     try:
         from robothor.db.connection import tenant_scope
 
         with tenant_scope(tenant_id), effects.get_connection() as conn, conn.cursor() as cur:
             cur.execute(
-                """SELECT id,principal_id FROM agent_runtime_effects
+                f"""SELECT id,principal_id FROM agent_runtime_effects
                    WHERE tenant_id=%s AND state='uncertain' AND tool_name = ANY(%s)
-                   ORDER BY updated_at,id LIMIT 100""",
-                (tenant_id, tools),
+                   AND NOT {unreadable}
+                   ORDER BY updated_at,id LIMIT 100""",  # noqa: S608 - fixed SQL from unreadable_rows_sql
+                (tenant_id, tools, *unreadable_params),
             )
             rows = cur.fetchall()
         for identifier, principal_id in rows:

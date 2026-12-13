@@ -1368,7 +1368,9 @@ def upsert_person_by_identifier(
     valid, reason = validate_person_input(
         first_name, last_name or "", email.strip() if email else None
     )
-    if not valid:
+    # A find-or-create checks the display fields only when it creates: a
+    # retry for a person the id already maps to gets that person back.
+    if not valid and update_existing:
         raise ValueError(reason)
     if email is not None:
         email = normalize_email(email)
@@ -1391,6 +1393,8 @@ def upsert_person_by_identifier(
                 if found and found["person_id"]:
                     person_id = str(found["person_id"])
                     break
+                if not valid:
+                    raise ValueError(reason)
                 new_id = str(uuid.uuid4())
                 columns = {
                     "id": new_id,
