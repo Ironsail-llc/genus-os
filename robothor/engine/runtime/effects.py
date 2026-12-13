@@ -86,6 +86,13 @@ HOST_LOCAL_TOOLS: frozenset[str] = frozenset({"exec", "execute_code", "browser",
 # recorded under its own run, as any agent's is.
 ENGINE_INTERNAL_TOOLS: frozenset[str] = frozenset({"spawn_agent", "spawn_agents", "invoke_skill"})
 
+# Tools that report work rather than do it: escalate_case hands a case to the
+# caller's escalation agent, send_notification writes a note to another
+# agent's inbox. Another tool's unknown write in the same request or
+# goal does not hold one back (begin(), fence 2); its own unknown calls still
+# do. Core tools only, and a plugin cannot add one.
+REPORTING_TOOLS: frozenset[str] = frozenset({"escalate_case", "send_notification"})
+
 # How long an uncertain effect from a tool with no verifier fences a reworded
 # call of the same tool, on the same target, in a later request. Every other tool (mail, calendar,
 # CRM writes, messages) cannot be read back, so a "send that again" after a
@@ -270,7 +277,11 @@ def begin(
         #    any request, for as long as it is unresolved: never send twice;
         # 2. any uncertain write in this request, goal or goal family: a goal's
         #    family is reconciled by the goal machinery, and within one request
-        #    the agent must not route around an action it just lost track of;
+        #    the agent must not route around an action it just lost track of.
+        #    A reporting tool (REPORTING_TOOLS) is held here only by its OWN
+        #    uncertain rows on the same target (the whole tool when it declares
+        #    none), in every scope: reporting another tool's unknown write is
+        #    not that write, but a reworded repeat of the report is;
         # 3. across requests, the same tool on the same TARGET (what the write
         #    acts on; effect_tools.target_of), however it is worded: a reworded
         #    "send that again" must wait. Unbounded for tools a verifier settles,
@@ -288,7 +299,8 @@ def begin(
             f"""SELECT id,tool_name,target,fingerprint,goal_id,created_at
                FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
                AND (state IN ('prepared','dispatching','uncertain') AND fingerprint=%s
-                 OR state='uncertain' AND (request_id=%s OR goal_id=%s OR budget_id=%s
+                 OR state='uncertain' AND (((request_id=%s OR goal_id=%s OR budget_id=%s)
+                     AND (NOT %s OR (tool_name=%s AND (%s OR target_key IS NULL OR target_key=%s))))
                    OR (goal_id IS NULL AND budget_id IS NULL AND tool_name=%s AND NOT %s
                        AND (%s OR target_key IS NULL OR target_key=%s)
                        AND ((%s AND NOT {unreadable})
@@ -301,6 +313,10 @@ def begin(
                 context.request_id,
                 context.goal_id,
                 context.budget_id,
+                tool_name in REPORTING_TOOLS,
+                tool_name,
+                effect_tools.fences_whole_tool(tool_name),
+                key,
                 tool_name,
                 tool_name in HOST_LOCAL_TOOLS,
                 effect_tools.fences_whole_tool(tool_name),
