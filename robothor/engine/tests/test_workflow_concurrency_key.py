@@ -540,6 +540,55 @@ class TestWaitGivesUpItsLaneSlot:
         assert not dedup.is_running(AGENT)
         assert int(lanes.get_lanes().snapshot()["background"]["active"]) == 0
 
+    @pytest.mark.asyncio
+    async def test_giving_up_on_a_busy_agent_does_not_queue_for_the_slot_again(
+        self, engine_config, monkeypatch
+    ):
+        # Another run took the lent slot and keeps it. The step gives up at the
+        # deadline margin and fails as busy; it does not spend the margin
+        # queued for a slot and let the run time out instead.
+        from robothor.engine import lanes
+
+        monkeypatch.setattr(lanes, "_LANES", lanes.ExecutionLanes(background_limit=1))
+        agent = _GatedAgent()
+        engine = _engine(engine_config, agent, _definition(timeout_seconds=2) | {"triggers": []})
+        load, deliver = _patch_agent(_agent_config())
+        reached = asyncio.Event()
+        real_acquire = engine._acquire_agent_instance
+
+        async def acquire(*args: Any, **kwargs: Any) -> Any:
+            reached.set()
+            return await real_acquire(*args, **kwargs)
+
+        engine._acquire_agent_instance = acquire  # type: ignore[method-assign]
+        hog_has_slot = asyncio.Event()
+        hog_done = asyncio.Event()
+
+        async def hog() -> None:
+            async with lanes.run_slot(lanes.Lane.BACKGROUND):
+                hog_has_slot.set()
+                await hog_done.wait()
+
+        assert await dedup.try_acquire(AGENT)  # stays busy throughout
+        with load, deliver:
+            run_task = asyncio.ensure_future(
+                engine.execute(
+                    "example-intake",
+                    trigger_type="cron",
+                    initial_context={"event": {"id": "evt-1"}},
+                )
+            )
+            await asyncio.wait_for(reached.wait(), timeout=5)
+            hog_task = asyncio.ensure_future(hog())
+            await asyncio.wait_for(hog_has_slot.wait(), timeout=5)
+            run = await asyncio.wait_for(run_task, timeout=10)
+            hog_done.set()
+            await hog_task
+
+        assert _step(run).status == WorkflowStepStatus.FAILED
+        assert "busy" in (_step(run).error_message or "")
+        assert int(lanes.get_lanes().snapshot()["background"]["active"]) == 0
+
 
 class TestKeyedStop:
     @pytest.mark.asyncio
