@@ -197,6 +197,10 @@ class FakeStore:
     def hold(self, owner: str) -> None:
         self.ledger.alive.add(owner)
 
+    def ensure_held(self, owner: str) -> bool:
+        self.hold(owner)
+        return True
+
     def interrupted(self) -> list[tuple[str, str]]:
         return [
             (run_id, row["context"]["_resume"]["owner"])
@@ -603,6 +607,32 @@ class TestManualRunsAreNotResumed:
             await task
         (run_id,) = list(ledger.runs)
         assert ledger.runs[run_id]["status"] == "cancelled"
+
+
+class TestALiveCliRunIsNotTakenOver:
+    @pytest.mark.asyncio
+    async def test_the_daemon_scan_leaves_a_run_started_by_another_live_process(
+        self, engine_config
+    ) -> None:
+        """A one-off engine (a CLI run) never scans; its run is still live while it runs."""
+        ledger, tools = Ledger(), Tools()
+        data = _three_tools()
+        cli = _engine(engine_config, ledger, tools, data)
+        ledger.alive.discard(cli.owner)  # a fresh process: no lock taken yet
+        gate = tools.gate("slow")
+        task = asyncio.create_task(
+            cli.execute(data["id"], trigger_type="manual", user_id="alice", user_role="owner")
+        )
+        await _until(tools.entered["slow"].is_set)
+        (run_id,) = list(ledger.runs)
+
+        await _resume_all(_engine(engine_config, ledger, tools, data))  # the daemon's tick
+        assert ledger.runs[run_id]["status"] == "running"
+
+        gate.set()
+        run = await task
+        assert run.status == RunStatus.COMPLETED
+        assert ledger.runs[run_id]["status"] == "completed"
 
 
 class _Agent:
