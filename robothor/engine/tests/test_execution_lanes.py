@@ -457,6 +457,125 @@ class TestWorkThatOutlivesItsRun:
         assert seen == [Lane.BACKGROUND, None]
 
 
+class TestLendingASlot:
+    """A run waiting on another run gives its slot back (``lend_slot``)."""
+
+    @staticmethod
+    def _active(pool: ExecutionLanes) -> int:
+        return int(pool.snapshot()["background"]["active"])
+
+    @pytest.mark.asyncio
+    async def test_a_run_started_while_the_slot_is_lent_takes_a_slot_of_its_own(self, monkeypatch):
+        pool = ExecutionLanes(background_limit=2)
+        monkeypatch.setattr(lanes, "_LANES", pool)
+        async with lanes.run_slot(Lane.BACKGROUND):
+            async with lanes.lend_slot():
+                assert self._active(pool) == 0
+                # A sibling branch of the same run starts an agent run meanwhile.
+                async with lanes.run_slot(Lane.BACKGROUND):
+                    assert self._active(pool) == 1
+            assert self._active(pool) == 1
+        assert self._active(pool) == 0
+
+    @pytest.mark.asyncio
+    async def test_the_slot_is_taken_back_only_when_the_last_waiting_branch_is_done(
+        self, monkeypatch
+    ):
+        pool = ExecutionLanes(background_limit=1)
+        monkeypatch.setattr(lanes, "_LANES", pool)
+        first_done, second_done = asyncio.Event(), asyncio.Event()
+
+        async def wait_in_branch(done: asyncio.Event) -> None:
+            async with lanes.lend_slot():
+                await done.wait()
+
+        async with lanes.run_slot(Lane.BACKGROUND):
+            first = asyncio.ensure_future(wait_in_branch(first_done))
+            second = asyncio.ensure_future(wait_in_branch(second_done))
+            await asyncio.sleep(0)
+            assert self._active(pool) == 0
+            first_done.set()
+            await first
+            # The second branch still waits: the run must not hold the slot.
+            assert self._active(pool) == 0
+            second_done.set()
+            await second
+            assert self._active(pool) == 1
+        assert self._active(pool) == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("second_gives_up", [False, True])
+    async def test_a_branch_lending_while_another_takes_the_slot_back_leaks_nothing(
+        self, monkeypatch, second_gives_up
+    ):
+        pool = ExecutionLanes(background_limit=1)
+        monkeypatch.setattr(lanes, "_LANES", pool)
+        hog_started, hog_done = asyncio.Event(), asyncio.Event()
+        first_done, second_entered, second_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def first_branch() -> None:
+            async with lanes.lend_slot():
+                await first_done.wait()
+            # Back from the re-acquire, suspended while another run held the lane.
+
+        async def second_branch() -> None:
+            async with lanes.lend_slot():
+                second_entered.set()
+                await second_done.wait()
+                if second_gives_up:
+                    raise RuntimeError("gave up")
+
+        async with lanes.run_slot(Lane.BACKGROUND):
+            first = asyncio.ensure_future(first_branch())
+            await asyncio.sleep(0)
+            hog = asyncio.ensure_future(_hold(pool, Lane.BACKGROUND, hog_started, hog_done))
+            await asyncio.wait_for(hog_started.wait(), timeout=2)
+            first_done.set()
+            await asyncio.sleep(0.01)  # the first branch now queues for the slot again
+            second = asyncio.ensure_future(second_branch())
+            await asyncio.wait_for(second_entered.wait(), timeout=2)
+            hog_done.set()
+            await hog
+            await asyncio.wait_for(first, timeout=2)
+            assert self._active(pool) == 0  # the second branch still waits
+            second_done.set()
+            await asyncio.wait_for(asyncio.gather(second, return_exceptions=True), timeout=2)
+        assert self._active(pool) == 0
+
+    @pytest.mark.asyncio
+    async def test_a_branch_done_while_another_takes_the_slot_back_takes_no_second(
+        self, monkeypatch
+    ):
+        pool = ExecutionLanes(background_limit=1)
+        monkeypatch.setattr(lanes, "_LANES", pool)
+        hog_started, hog_done = asyncio.Event(), asyncio.Event()
+        first_done = asyncio.Event()
+
+        async def first_branch() -> None:
+            async with lanes.lend_slot():
+                await first_done.wait()
+
+        async def second_branch() -> None:
+            async with lanes.lend_slot():
+                await asyncio.sleep(0)
+
+        async with lanes.run_slot(Lane.BACKGROUND):
+            first = asyncio.ensure_future(first_branch())
+            await asyncio.sleep(0)
+            hog = asyncio.ensure_future(_hold(pool, Lane.BACKGROUND, hog_started, hog_done))
+            await asyncio.wait_for(hog_started.wait(), timeout=2)
+            first_done.set()
+            await asyncio.sleep(0.01)  # the first branch queues for the slot again
+            # The second branch lends and is done while the first is still queued:
+            # it leaves the taking back to the first, and does not queue too.
+            await asyncio.wait_for(second_branch(), timeout=1)
+            hog_done.set()
+            await hog
+            await asyncio.wait_for(first, timeout=2)
+            assert self._active(pool) == 1
+        assert self._active(pool) == 0
+
+
 # Each test gives a fresh interpreter up to 120 s to import the engine; pytest
 # must allow at least that, or a busy machine fails the test (test_suite_hygiene).
 @pytest.mark.timeout(150)

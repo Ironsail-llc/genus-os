@@ -8,7 +8,9 @@ import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 from robothor.constants import SANDBOX_DENIAL_PREFIX
+from robothor.crm.models import json_safe
 from robothor.crm.tool_ids import id_argument_error
+from robothor.crm.validation import parse_follow_up_at, update_succeeded
 from robothor.engine.runtime.effects import EffectIdentityError
 
 if TYPE_CHECKING:
@@ -51,6 +53,8 @@ _CRM_MUTATING_TOOLS: frozenset[str] = frozenset(
         "merge_contacts",
         "merge_companies",
         "set_affiliation",
+        "resolve_person_by_identifier",
+        "resolve_company_by_identifier",
         # Tasks.
         "create_task",
         "update_task",
@@ -61,6 +65,7 @@ _CRM_MUTATING_TOOLS: frozenset[str] = frozenset(
         # Operator-facing / conversational.
         "send_notification",
         "ack_notification",
+        "create_conversation",
         "create_message",
         "toggle_conversation_status",
     }
@@ -523,6 +528,10 @@ async def _create_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         if denial is not None:
             return denial
 
+    follow_up_at, follow_up_error = parse_follow_up_at(args.get("followUpAt"))
+    if follow_up_error:
+        return {"error": follow_up_error}
+
     # Server-side dedup: check for existing task with any known dedup key
     body_text = args.get("body") or ""
     dedup_keys = ["threadId", "conversationId", "eventId", "escalationId"]
@@ -569,16 +578,18 @@ async def _create_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         tags=args.get("tags"),
         parent_task_id=args.get("parentTaskId"),
         requires_human=args.get("requiresHuman", False),
+        follow_up_at=follow_up_at,
         tenant_id=ctx.tenant_id,
         **options,
     )
     if isinstance(task_id, dict):
         return task_id
-    return (
-        {"id": task_id, "title": args.get("title", "")}
-        if task_id
-        else {"error": "Failed to create task", "outcome_unknown": True, "retryable": False}
-    )
+    if not task_id:
+        return {"error": "Failed to create task", "outcome_unknown": True, "retryable": False}
+    result: dict[str, Any] = {"id": task_id, "title": args.get("title", "")}
+    if follow_up_at is not None:
+        result["followUpAt"] = follow_up_at.isoformat()
+    return result
 
 
 @_handler("get_task")
@@ -679,6 +690,11 @@ async def _update_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         "requiresHuman": "requires_human",
     }
     kwargs = {dal_key: args[k] for k, dal_key in field_map.items() if k in args and k != "id"}
+    if "followUpAt" in args:
+        follow_up_at, follow_up_error = parse_follow_up_at(args["followUpAt"])
+        if follow_up_error:
+            return {"error": follow_up_error}
+        kwargs["follow_up_at"] = follow_up_at  # None clears it
     if kwargs.get("requires_human") and requires_human_tags(ctx.agent_id):
         # Flipping an existing task onto a person: judge the tags the task
         # will carry after this call — the ones sent now, else its current ones.
@@ -696,7 +712,12 @@ async def _update_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     ok = await asyncio.to_thread(
         update_task, tid, changed_by=changed_by, tenant_id=ctx.tenant_id, **kwargs
     )
-    return {"success": ok, "id": tid}
+    result: dict[str, Any] = {"success": ok, "id": tid}
+    # Echo the stored time only when the update went through.
+    if "follow_up_at" in kwargs and update_succeeded(ok):
+        when = kwargs["follow_up_at"]
+        result["followUpAt"] = when.isoformat() if when is not None else None
+    return result
 
 
 @_handler("delete_task")
@@ -1191,6 +1212,8 @@ async def _list_messages(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
 @_handler("create_message")
 async def _create_message(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from robothor.crm.dal import send_message
+    from robothor.engine.feature_flags import data_scoping_mode
+    from robothor.identity.scope import scope_for_query
 
     msg_result = await asyncio.to_thread(
         send_message,
@@ -1198,9 +1221,54 @@ async def _create_message(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         content=args.get("content", ""),
         message_type=args.get("messageType", "outgoing"),
         private=args.get("private", False),
+        sender_type=args.get("senderType"),
+        sender_name=args.get("senderName"),
+        external_id=args.get("externalId"),
+        # The list_messages ownership rule: a restricted session writes (and
+        # reads back by outside id) only conversations it may see.
+        scope=scope_for_query(data_scoping_mode(), ctx.identity),
         tenant_id=ctx.tenant_id,
     )
-    return dict(msg_result) if msg_result else {"error": "Failed to create message"}
+    if not msg_result:
+        return {
+            "error": "Failed to create message — the conversation is not one this session "
+            "can see, or the write failed; use list_conversations to find a conversation id"
+        }
+    # The row carries datetimes; the engine stores the result as JSON.
+    return cast("dict[str, Any]", json_safe(dict(msg_result)))
+
+
+@_handler("create_conversation")
+async def _create_conversation(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Open a conversation keyed by an outside system's id (idempotent)."""
+    from robothor.crm.dal import open_conversation_by_reference
+    from robothor.engine.feature_flags import data_scoping_mode
+    from robothor.identity.scope import scope_for_query
+
+    person_id = _canonical_uuid((args.get("personId") or "").strip()) or None
+    company_id = (args.get("companyId") or "").strip() or None
+    # A conversation with no person, or another person's, is readable by
+    # sessions this one should not reach: a restricted caller in enforce mode
+    # opens conversations only for its own person.
+    scope = scope_for_query(data_scoping_mode(), ctx.identity)
+    if scope is not None and (person_id is None or person_id != scope.person_id):
+        return {"error": "this session may open conversations only for its own person"}
+    try:
+        opened = await asyncio.to_thread(
+            open_conversation_by_reference,
+            args.get("externalSystem") or "",
+            args.get("externalId") or "",
+            subject=args.get("subject") or "",
+            person_id=person_id,
+            company_id=company_id,
+            channel=(args.get("channel") or "").strip() or "agent",
+            scope=scope,
+            tenant_id=ctx.tenant_id,
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
+    # The engine stores the result as JSON: no datetimes.
+    return cast("dict[str, Any]", json_safe(opened))
 
 
 @_handler("toggle_conversation_status")
@@ -1426,6 +1494,58 @@ async def _find_person_by_identifier(args: dict[str, Any], ctx: ToolContext) -> 
         # so a restricted caller cannot even learn that the id exists.
         return {"found": False, "person": None}
     return result
+
+
+async def _resolve_by_identifier(
+    args: dict[str, Any], ctx: ToolContext, resolve: Callable[..., Any], **display: Any
+) -> dict[str, Any]:
+    from robothor.engine.feature_flags import data_scoping_mode
+    from robothor.identity.scope import scope_for_query
+
+    system = (args.get("system") or "").strip()
+    identifier = (args.get("identifier") or "").strip()
+    if not system or not identifier:
+        return {"error": "system and identifier are required"}
+    # A restricted session neither creates contacts nor learns whom an outside
+    # id maps to (find_person_by_identifier answers it "not found").
+    if scope_for_query(data_scoping_mode(), ctx.identity) is not None:
+        return {"error": "this session may not resolve contacts by outside id"}
+    try:
+        resolved = await asyncio.to_thread(
+            resolve, system, identifier, **display, tenant_id=ctx.tenant_id
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
+    # The engine stores the result as JSON: no datetimes.
+    return cast("dict[str, Any]", json_safe(resolved))
+
+
+@_handler("resolve_person_by_identifier")
+async def _resolve_person_by_identifier(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    from robothor.crm.dal import resolve_person_by_identifier
+
+    return await _resolve_by_identifier(
+        args,
+        ctx,
+        resolve_person_by_identifier,
+        first_name=args.get("firstName"),
+        last_name=args.get("lastName"),
+        email=args.get("email"),
+        phone=args.get("phone"),
+    )
+
+
+@_handler("resolve_company_by_identifier")
+async def _resolve_company_by_identifier(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    from robothor.crm.dal import resolve_company_by_identifier
+
+    return await _resolve_by_identifier(
+        args,
+        ctx,
+        resolve_company_by_identifier,
+        name=args.get("name"),
+        domain_name=args.get("domainName"),
+    )
 
 
 # ── Contact 360 — agent-facing holistic lookup ───────────────────────────

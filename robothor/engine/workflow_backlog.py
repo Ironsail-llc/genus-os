@@ -19,7 +19,13 @@ deletes the entry once the run has finished. So:
 
 A workflow whose trigger is ``concurrent`` has up to
 :data:`MAX_CONCURRENT_RUNS` runs in flight, started in arrival order; any
-other workflow runs its backlog one event at a time. Under HA every replica
+other workflow runs its backlog one event at a time, except a workflow with a
+``concurrency_key``: it runs one event per rendered key at a time and different
+keys at once (up to the same ceiling); an event whose key is busy waits behind
+the earlier events of that key, in arrival order, while later events of other
+keys go ahead of it, as long as fewer than :data:`MAX_CONCURRENT_RUNS` keyed
+entries are in memory (running or waiting behind their key); past that the
+drainer reads no further until one finishes. Under HA every replica
 may write to a backlog but only the leader runs it, so no event runs twice
 because two replicas drained it. A non-concurrent
 workflow without ``requeue_if_busy`` keeps its old contract: an event that
@@ -39,6 +45,7 @@ import logging
 import os
 import time
 import uuid
+from collections import deque
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine.models import RunStatus
@@ -183,6 +190,18 @@ class WorkflowBacklog:
         # Every replica may write to a backlog that another one drains, so
         # nothing here is counted locally.
         self._seen: dict[str, tuple[int, str | None]] = {}
+        # Keyed workflows: the entries waiting per rendered key, oldest first
+        # (the head is running), and how many more entries the drainer may
+        # take into memory: MAX_CONCURRENT_RUNS, running or waiting behind
+        # their key. The rest wait in Redis.
+        self._chains: dict[str, dict[str, deque[tuple[str, dict[str, str]]]]] = {}
+        self._admitted: dict[str, asyncio.Semaphore] = {}
+        # Workflows whose drainer reads from the oldest entry again: a key's
+        # chain ended with entries it had not run.
+        self._rewind: set[str] = set()
+        # Set by stop(): a keyed chain starts no further run, so an entry it
+        # had not started stays in Redis, unclaimed, for the next start.
+        self._stopping = False
 
     def bind(self, redis_client: Any) -> None:
         self._redis = redis_client
@@ -284,6 +303,7 @@ class WorkflowBacklog:
 
         Whatever has not finished stays in Redis for the next start.
         """
+        self._stopping = True
         drainers = list(self._drainers.values())
         for task in drainers:
             task.cancel()
@@ -301,6 +321,10 @@ class WorkflowBacklog:
         self._wake.clear()
         self._inflight.clear()
         self._seen.clear()
+        self._chains.clear()
+        self._admitted.clear()
+        self._rewind.clear()
+        self._stopping = False
 
     def _start(self, workflow_id: str) -> None:
         wake = self._wake.setdefault(workflow_id, asyncio.Event())
@@ -334,6 +358,9 @@ class WorkflowBacklog:
                 await asyncio.sleep(HA_RECHECK_SECONDS)
                 continue
             wake.clear()
+            if workflow_id in self._rewind:
+                self._rewind.discard(workflow_id)
+                cursor = "-"
             try:
                 entries = await self._redis.xrange(key, min=cursor, max="+", count=1)
             except Exception as e:
@@ -380,6 +407,19 @@ class WorkflowBacklog:
                     "Workflow %s is no longer loaded: its backlog waits in Redis", workflow_id
                 )
                 return
+            if wf.concurrency_key:
+                admitted = self._admitted.get(workflow_id)
+                if admitted is None:
+                    admitted = self._admitted[workflow_id] = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
+                await admitted.acquire()
+                if workflow_id in self._rewind:
+                    # A key's chain failed while this entry waited: its entries
+                    # come first, so read again from the oldest.
+                    admitted.release()
+                    continue
+                inflight.add(msg_id)
+                self._queue_by_key(wf, msg_id, fields)
+                continue
             if slots is None:
                 slots = asyncio.Semaphore(MAX_CONCURRENT_RUNS if wf.concurrent else 1)
             await slots.acquire()
@@ -411,6 +451,82 @@ class WorkflowBacklog:
             )
             runs.add(task)
             task.add_done_callback(_finished(runs, slots))
+
+    def _queue_by_key(self, wf: Any, msg_id: str, fields: dict[str, str]) -> None:
+        """Queue an entry of a keyed workflow behind the earlier entries of its key."""
+        from robothor.engine.workflow import render_concurrency_key
+
+        event = workflow_event(fields.get(STREAM_FIELD, ""), fields)
+        key = render_concurrency_key(wf.concurrency_key, {"steps": {}, "event": event})
+        # No key: the run fails as soon as it starts (WorkflowEngine.execute);
+        # it waits behind nothing and holds nothing up.
+        chain_key = key if key is not None else f"\0{msg_id}"
+        chains = self._chains.setdefault(wf.id, {})
+        queue = chains.get(chain_key)
+        if queue is not None:
+            queue.append((msg_id, fields))
+            return
+        queue = deque([(msg_id, fields)])
+        chains[chain_key] = queue
+        runs = self._runs.setdefault(wf.id, set())
+        task = asyncio.create_task(
+            self._run_key(wf, chain_key, queue), name=f"workflow-backlog-key:{wf.id}"
+        )
+        runs.add(task)
+        task.add_done_callback(runs.discard)
+
+    async def _run_key(self, wf: Any, key: str, queue: deque[tuple[str, dict[str, str]]]) -> None:
+        """Run one key's entries in arrival order; each frees its place in memory when done.
+
+        An entry leaves the queue only once its run has finished. Should a run
+        raise, the chain ends: the entries it had not finished are handed back
+        to the drainer, which reads them from Redis again (one whose run had
+        started is closed, never run twice).
+        """
+        from robothor.engine.fleet_breakers import check_workflow_breaker, release_breaker_probe
+
+        admitted = self._admitted[wf.id]
+        scope = f"workflow:{wf.id}"
+        try:
+            while queue and not self._stopping:
+                msg_id, fields = queue[0]
+                stopped = False
+                while check_workflow_breaker(
+                    scope, tenant_id=self.tenant_id, record_stop=not stopped
+                ):
+                    stopped = True
+                    await asyncio.sleep(ERROR_RETRY_SECONDS)
+                try:
+                    stamp = await self._admit(wf)
+                except BaseException:
+                    release_breaker_probe(scope)
+                    raise
+                await self._run(wf, msg_id, fields, stamp)
+                queue.popleft()
+                admitted.release()
+        except Exception as e:
+            logger.error(
+                "Workflow %s backlog run failed; its key's entries are read again: %s",
+                wf.id,
+                e,
+                exc_info=True,
+            )
+            await asyncio.sleep(ERROR_RETRY_SECONDS)
+        finally:
+            # Nothing awaits between the last popleft and here, so the drainer
+            # cannot have queued behind a chain that is ending.
+            chains = self._chains.get(wf.id, {})
+            if chains.get(key) is queue:
+                del chains[key]
+            inflight = self._inflight.get(wf.id, set())
+            for msg_id, _ in queue:
+                inflight.discard(msg_id)
+                admitted.release()
+            if queue and not self._stopping:
+                self._rewind.add(wf.id)
+                wake = self._wake.get(wf.id)
+                if wake is not None:
+                    wake.set()
 
     async def _admit(self, wf: Any) -> float | None:
         """Wait until the limiter admits the run's first call, then reserve that slot."""
