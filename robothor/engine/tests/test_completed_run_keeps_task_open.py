@@ -268,7 +268,9 @@ def test_failed_run_handling_is_unchanged(store, status):
     merged = list(
         dict.fromkeys(["escalation", "case:42", "billing", AGENT, "failed", status.value])
     )
-    assert updates == [{"status": "TODO", "tags": merged, "tenant_id": "test-tenant"}]
+    assert updates == [
+        {"status": "TODO", "tags": merged, "changed_by": AGENT, "tenant_id": "test-tenant"}
+    ]
     assert _resolutions(store) == []
 
 
