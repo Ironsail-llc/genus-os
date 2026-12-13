@@ -1170,6 +1170,10 @@ class ToolRegistry:
             # instance never deployed, and a headless browser, are not what an
             # agent that declared no tool list was asking for. See OPT_IN_TOOLS.
             names = [n for n in self._schemas if n not in OPT_IN_TOOLS]
+            # escalate_case hands work to the manifest's escalates_to: an agent
+            # that names none has nobody to hand it to.
+            if not getattr(config, "escalates_to", ""):
+                names = [n for n in names if n != "escalate_case"]
             # ...unless the manifest asked for one by name (`tools_opt_in`).
             names.extend(
                 n
