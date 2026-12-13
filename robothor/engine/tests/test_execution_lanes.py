@@ -545,6 +545,39 @@ class TestLendingASlot:
             await asyncio.wait_for(asyncio.gather(second, return_exceptions=True), timeout=2)
         assert self._active(pool) == 0
 
+    @pytest.mark.asyncio
+    async def test_a_branch_done_while_another_takes_the_slot_back_takes_no_second(
+        self, monkeypatch
+    ):
+        pool = ExecutionLanes(background_limit=1)
+        monkeypatch.setattr(lanes, "_LANES", pool)
+        hog_started, hog_done = asyncio.Event(), asyncio.Event()
+        first_done = asyncio.Event()
+
+        async def first_branch() -> None:
+            async with lanes.lend_slot():
+                await first_done.wait()
+
+        async def second_branch() -> None:
+            async with lanes.lend_slot():
+                await asyncio.sleep(0)
+
+        async with lanes.run_slot(Lane.BACKGROUND):
+            first = asyncio.ensure_future(first_branch())
+            await asyncio.sleep(0)
+            hog = asyncio.ensure_future(_hold(pool, Lane.BACKGROUND, hog_started, hog_done))
+            await asyncio.wait_for(hog_started.wait(), timeout=2)
+            first_done.set()
+            await asyncio.sleep(0.01)  # the first branch queues for the slot again
+            # The second branch lends and is done while the first is still queued:
+            # it leaves the taking back to the first, and does not queue too.
+            await asyncio.wait_for(second_branch(), timeout=1)
+            hog_done.set()
+            await hog
+            await asyncio.wait_for(first, timeout=2)
+            assert self._active(pool) == 1
+        assert self._active(pool) == 0
+
 
 class TestImportsStayLight:
     def test_lanes_and_workflow_import_without_a_database_driver(self):
