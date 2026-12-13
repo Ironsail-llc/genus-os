@@ -23,7 +23,9 @@ other workflow runs its backlog one event at a time, except a workflow with a
 ``concurrency_key``: it runs one event per rendered key at a time and different
 keys at once (up to the same ceiling); an event whose key is busy waits behind
 the earlier events of that key, in arrival order, while later events of other
-keys go ahead of it. Under HA every replica
+keys go ahead of it, as long as fewer than :data:`MAX_CONCURRENT_RUNS` keyed
+entries are in memory (running or waiting behind their key); past that the
+drainer reads no further until one finishes. Under HA every replica
 may write to a backlog but only the leader runs it, so no event runs twice
 because two replicas drained it. A non-concurrent
 workflow without ``requeue_if_busy`` keeps its old contract: an event that
@@ -410,6 +412,11 @@ class WorkflowBacklog:
                 if admitted is None:
                     admitted = self._admitted[workflow_id] = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
                 await admitted.acquire()
+                if workflow_id in self._rewind:
+                    # A key's chain failed while this entry waited: its entries
+                    # come first, so read again from the oldest.
+                    admitted.release()
+                    continue
                 inflight.add(msg_id)
                 self._queue_by_key(wf, msg_id, fields)
                 continue

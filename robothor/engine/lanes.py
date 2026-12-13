@@ -79,14 +79,16 @@ class _Holder:
     """The slot a run holds. Tasks the run creates copy a reference to it, and
     see ``released`` once the run ends, so leftover work stops riding on it."""
 
-    __slots__ = ("lane", "lent", "released")
+    __slots__ = ("lane", "lent", "owns", "released")
 
     def __init__(self, lane: Lane) -> None:
         self.lane = lane
         self.released = False
-        # Waits that have given the slot back (lend_slot) and not taken it
-        # again. Above 0 the run holds no slot: work it starts takes a slot of
-        # its own, and the run's own release frees none.
+        # Whether the run holds its slot now: not while it is lent for a wait
+        # (lend_slot), and never again once a wait gave up. Work the run starts
+        # while it holds none takes a slot of its own; its release frees none.
+        self.owns = True
+        # Branches of the run waiting with the slot lent.
         self.lent = 0
 
 
@@ -351,7 +353,7 @@ def get_lanes() -> ExecutionLanes:
 
 def _holds_a_slot() -> bool:
     holder = _HOLDING.get()
-    return holder is not None and not holder.released and not holder.lent
+    return holder is not None and not holder.released and holder.owns
 
 
 @asynccontextmanager
@@ -377,7 +379,7 @@ async def run_slot(lane: Lane) -> AsyncIterator[None]:
         mine.released = True
         _LANE.reset(current)
         _HOLDING.reset(held)
-        if not mine.lent:
+        if mine.owns:
             lanes.release(lane)
 
 
@@ -389,8 +391,8 @@ async def lend_slot() -> AsyncIterator[None]:
     be queued for a slot in this lane (a cron run takes its agent's lock, then
     its slot), so a wait that kept the slot could stall both. Parallel branches
     of one run share its slot: it is given back by the first branch that
-    waits and taken again only when the last one is done. A no-op when the
-    current run holds no slot of its own.
+    waits and taken again only when the last one is done. A no-op outside a
+    run's slot.
 
     Left by an exception (cancelled, or a wait that gave up), the run does not
     queue for the slot again: it holds none for the rest of the run, any run
@@ -401,13 +403,19 @@ async def lend_slot() -> AsyncIterator[None]:
         yield
         return
     lanes = get_lanes()
-    if not holder.lent:
+    if holder.owns:
+        holder.owns = False
         lanes.release(holder.lane)
     holder.lent += 1
     yield
-    if holder.lent == 1:
-        await lanes.acquire(holder.lane)  # cancelled here: still lent, nothing held
     holder.lent -= 1
+    if holder.lent:
+        return  # another branch still waits: the slot stays lent
+    await lanes.acquire(holder.lane)  # cancelled here: nothing held
+    if holder.lent:
+        lanes.release(holder.lane)  # a branch began waiting meanwhile
+    else:
+        holder.owns = True
 
 
 _P = ParamSpec("_P")
