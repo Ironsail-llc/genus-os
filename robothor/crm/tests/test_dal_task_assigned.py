@@ -54,6 +54,8 @@ class TestCreateTask:
         assert event["stream"] == "crm"
         assert event["actor"] == "intake"
         assert event["tenant_id"] == "test-tenant"
+        assignment = event["payload"].pop("assignment_id")
+        assert isinstance(assignment, str) and assignment
         assert event["payload"] == {
             "task_id": task_id,
             "assigned_to_agent": "example-agent",
@@ -103,6 +105,7 @@ class TestUpdateTask:
         assert len(events) == 1
         assert events[0]["actor"] == "main"
         assert events[0]["tenant_id"] == "test-tenant"
+        assert events[0]["payload"].pop("assignment_id")
         assert events[0]["payload"] == {
             "task_id": "t-1",
             "assigned_to_agent": "example-agent",

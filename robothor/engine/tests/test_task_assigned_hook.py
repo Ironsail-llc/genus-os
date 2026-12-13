@@ -66,9 +66,12 @@ def _hooks(engine_config, *triggers: dict[str, Any]) -> EventHooks:
     return hooks
 
 
-def _event(assignee: str, actor: str = "intake", task_id: str = TASK_ID, **extra) -> dict:
+def _event(
+    assignee: str, actor: str = "intake", task_id: str = TASK_ID, assignment: str = "a1", **extra
+) -> dict:
     payload = {
         "task_id": task_id,
+        "assignment_id": assignment,
         "assigned_to_agent": assignee,
         "tags": ["escalation"],
         "person_id": None,
@@ -149,6 +152,38 @@ class TestTaskAssignedStartsTheAgent:
         assert len(build_event_triggers(agents)["crm"]) == 1
 
 
+class TestAnObserverHookIsAnOrdinaryHook:
+    """Another agent hooked on task.assigned by tags is not given the task."""
+
+    @staticmethod
+    def _observer(**extra: Any) -> dict[str, Any]:
+        return {
+            "event_type": "task.assigned",
+            "agent_id": "observer",
+            "message": "An escalation was filed.",
+            "match": {"tags": "escalation"},
+            **extra,
+        }
+
+    @pytest.mark.asyncio
+    async def test_its_run_is_not_attached_to_the_task(self, engine_config):
+        hooks = _hooks(engine_config, _trigger("example-agent"), self._observer())
+        await _fire(hooks, _event("example-agent"), FakeRedis())
+        calls = {c.kwargs["agent_id"]: c.kwargs for c in hooks.runner.execute.await_args_list}
+        assert calls["example-agent"]["run_task_id"] == TASK_ID
+        assert "run_task_id" not in calls["observer"]
+        assert calls["observer"]["message"] == "An escalation was filed."
+
+    @pytest.mark.asyncio
+    async def test_a_busy_observer_is_dropped_like_any_hook(self, engine_config):
+        hooks = _hooks(engine_config, self._observer())
+        registry = MagicMock()
+        await _fire(
+            hooks, _event("example-agent"), FakeRedis(), busy={"observer"}, registry=registry
+        )
+        registry.spawn.assert_not_called()
+
+
 class TestOncePerAssignment:
     @pytest.mark.asyncio
     async def test_a_second_event_for_the_same_assignment_is_ignored(self, engine_config):
@@ -157,6 +192,15 @@ class TestOncePerAssignment:
         await _fire(hooks, _event("example-agent"), redis, b"1-0")
         await _fire(hooks, _event("example-agent"), redis, b"2-0")
         assert _started(hooks) == ["example-agent"]
+
+    @pytest.mark.asyncio
+    async def test_unassigned_and_assigned_back_to_the_same_agent_runs_again(self, engine_config):
+        """Unassigning publishes nothing; the assignment back is a new assignment."""
+        hooks = _hooks(engine_config, _trigger("example-agent"))
+        redis = FakeRedis()
+        await _fire(hooks, _event("example-agent", assignment="a1"), redis, b"1-0")
+        await _fire(hooks, _event("example-agent", assignment="a2"), redis, b"2-0")
+        assert _started(hooks) == ["example-agent", "example-agent"]
 
     @pytest.mark.asyncio
     async def test_a_restart_replay_of_the_same_entry_runs(self, engine_config):
@@ -170,9 +214,9 @@ class TestOncePerAssignment:
     async def test_reassigned_away_and_back_runs_again(self, engine_config):
         hooks = _hooks(engine_config, _trigger("example-agent"))
         redis = FakeRedis()
-        await _fire(hooks, _event("example-agent"), redis, b"1-0")
-        await _fire(hooks, _event("main"), redis, b"2-0")
-        await _fire(hooks, _event("example-agent"), redis, b"3-0")
+        await _fire(hooks, _event("example-agent", assignment="a1"), redis, b"1-0")
+        await _fire(hooks, _event("main", assignment="a2"), redis, b"2-0")
+        await _fire(hooks, _event("example-agent", assignment="a3"), redis, b"3-0")
         assert _started(hooks) == ["example-agent", "example-agent"]
 
 
@@ -254,3 +298,92 @@ class TestTheRunnersAutoTaskDoesNotRestartItsAgent:
             )
         create.assert_called_once()
         assert create.call_args.kwargs["publish_assigned"] is False
+
+
+class TestTheRunAttachedToItsTaskNeedsNoAutoTask:
+    @pytest.mark.asyncio
+    async def test_an_auto_task_agent_started_for_a_task_keeps_that_task(self, engine_config):
+        import asyncio
+
+        from robothor.engine.runner import AgentRunner
+        from robothor.engine.tests.test_budget_ends_the_run import (
+            _agent,
+            _every_other_layer_dead,
+            _response,
+        )
+
+        async def quick(**_kw):
+            return _response(content="done")
+
+        with patch("robothor.engine.runner.get_registry"):
+            runner = AgentRunner(engine_config)
+            runner.registry = MagicMock()
+            runner.registry.build_for_agent.return_value = []
+            runner.registry.get_tool_names.return_value = []
+        create = MagicMock(return_value="auto-task")
+        with _every_other_layer_dead(quick), patch("robothor.crm.dal.create_task", create):
+            run = await asyncio.wait_for(
+                runner.execute(
+                    "budgeted-agent",
+                    "work",
+                    agent_config=_agent(timeout_seconds=600, auto_task=True),
+                    run_task_id=TASK_ID,
+                ),
+                timeout=30,
+            )
+        create.assert_not_called()
+        assert run.task_id == TASK_ID
+
+
+class TestAHandedOffTaskIsLeftToItsNewOwner:
+    """The finalizer does not close or reopen a task the hooked run handed on."""
+
+    @staticmethod
+    def _run(status: str = "completed") -> Any:
+        from robothor.engine.models import AgentRun, RunStatus
+
+        run = AgentRun(agent_id="example-agent", tenant_id="test-tenant")
+        run.task_id = TASK_ID
+        run.trigger_detail = "crm:task.assigned"
+        run.status = RunStatus(status)
+        run.output_text = "done"
+        return run
+
+    @staticmethod
+    def _finalize(run, task):
+        from robothor.engine.run_finalizer import RunFinalizationMixin
+
+        with (
+            patch("robothor.crm.dal.get_task", return_value=task),
+            patch("robothor.crm.dal.resolve_task") as resolve,
+            patch("robothor.crm.dal.update_task") as update,
+            patch("robothor.engine.feature_flags.run_verification_mode", return_value="off"),
+        ):
+            RunFinalizationMixin._update_task_for_run(run)
+        return resolve, update
+
+    def test_a_task_handed_to_another_agent_is_not_closed(self):
+        resolve, _ = self._finalize(self._run(), _task(assignee="main", status="IN_PROGRESS"))
+        resolve.assert_not_called()
+
+    def test_a_task_handed_to_a_person_is_not_closed(self):
+        task = task_to_dict(
+            {
+                "id": TASK_ID,
+                "assigned_to_agent": "example-agent",
+                "status": "IN_PROGRESS",
+                "requires_human": True,
+            }
+        )
+        resolve, _ = self._finalize(self._run(), task)
+        resolve.assert_not_called()
+
+    def test_a_failed_run_does_not_reopen_a_handed_off_task(self):
+        _, update = self._finalize(
+            self._run("failed"), _task(assignee="main", status="IN_PROGRESS")
+        )
+        update.assert_not_called()
+
+    def test_a_task_still_its_own_is_closed_as_before(self):
+        resolve, _ = self._finalize(self._run(), _task(status="IN_PROGRESS"))
+        resolve.assert_called_once()
