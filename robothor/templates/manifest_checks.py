@@ -251,6 +251,34 @@ def check_tools_registered(manifest: dict[str, Any], registered: set[str]) -> Ch
     )
 
 
+def known_skill_names() -> set[str]:
+    """Every skill name this instance offers; empty when the catalogue cannot be read."""
+    try:
+        from robothor.engine.skills import load_skills
+
+        return set(load_skills())
+    except Exception as e:  # noqa: BLE001 - without a catalogue the check is skipped
+        logger.debug("Skill catalogue unavailable: %s", e)
+        return set()
+
+
+def check_skills_exist(manifest: dict[str, Any], known: set[str]) -> CheckResult:
+    """S. ``skills`` entries name skills this instance has, as D does for tools."""
+    result = CheckResult("S", "Skills exist")
+    listed = manifest.get("skills")
+    if not isinstance(listed, list) or not listed:
+        return result
+    if not known:
+        return result.skip("Skill catalogue not available")
+    unknown = [str(name) for name in listed if str(name) not in known]
+    if not unknown:
+        return result
+    return result.fail(
+        f"Unknown skills in skills: {unknown}",
+        faults=[f"unknown skill in skills: {name!r}" for name in unknown],
+    )
+
+
 def check_status_file_tools(manifest: dict[str, Any]) -> CheckResult:
     """E. Agents with status_file have file write tools."""
     result = CheckResult("E", "Status file tools")
@@ -439,7 +467,7 @@ def validate_agent(
     repo_root: Path | None = None,
     ci: bool = False,
 ) -> list[CheckResult]:
-    """Run all 13 checks (A-M) for a single agent.
+    """Run all 14 checks (A-M and S) for a single agent.
 
     Args:
         manifest: The agent manifest dict.
@@ -474,6 +502,7 @@ def validate_agent(
     checks.extend(
         [
             check_tools_registered(manifest, registered_tools),
+            check_skills_exist(manifest, known_skill_names()),
             check_status_file_tools(manifest),
             check_cron(manifest),
             check_relationships(manifest, all_manifests),
