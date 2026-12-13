@@ -321,9 +321,6 @@ def _eval_condition(expression: str, value: Any) -> bool:
         return False
 
 
-#: The most runs ``max_concurrent_runs`` may allow: the backlog's own ceiling.
-MAX_CONCURRENT_RUNS_LIMIT = 100
-
 #: How soon an agent step whose agent is busy first looks again; each later
 #: look waits twice as long, up to :data:`AGENT_INSTANCE_MAX_WAIT_SECONDS`.
 AGENT_INSTANCE_WAIT_SECONDS = 0.5
@@ -332,29 +329,6 @@ AGENT_INSTANCE_MAX_WAIT_SECONDS = 5.0
 #: Of the workflow's deadline, what a busy-agent wait leaves unspent, so the
 #: step fails as busy (and ``on_failure`` applies) before the run times out.
 AGENT_BUSY_DEADLINE_MARGIN_SECONDS = 1.0
-
-
-def _max_concurrent_runs(workflow_id: Any, trigger: dict[str, Any], keyed: bool = False) -> int:
-    """A trigger's ``max_concurrent_runs``: 0 when unset, else 1..100.
-
-    Only where runs overlap: a ``concurrent`` trigger, or a workflow with a
-    ``concurrency_key`` (``keyed``).
-    """
-    if "max_concurrent_runs" not in trigger:
-        return 0
-    limit = trigger["max_concurrent_runs"]
-    if type(limit) is not int or not 1 <= limit <= MAX_CONCURRENT_RUNS_LIMIT:
-        raise ValueError(
-            f"workflow {workflow_id!r}: max_concurrent_runs must be an integer from 1 to "
-            f"{MAX_CONCURRENT_RUNS_LIMIT}"
-        )
-    if not trigger.get("concurrent") and not keyed:
-        raise ValueError(
-            f"workflow {workflow_id!r}: max_concurrent_runs needs concurrent: true on the "
-            "same trigger or a concurrency_key (without either the workflow runs one event "
-            "at a time)"
-        )
-    return limit
 
 
 def _concurrency_key(data: dict[str, Any]) -> str:
@@ -408,7 +382,6 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             timezone=t.get("timezone", "America/New_York"),
             requeue_if_busy=bool(t.get("requeue_if_busy", False)),
             concurrent=bool(t.get("concurrent", False)),
-            max_concurrent_runs=_max_concurrent_runs(data.get("id"), t, bool(concurrency_key)),
         )
         for t in data.get("triggers", [])
     ]
@@ -423,8 +396,7 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
     if concurrency_key and any(t.concurrent for t in triggers):
         raise ValueError(
             f"workflow {data.get('id')!r}: concurrency_key cannot be combined with a "
-            "concurrent trigger (runs with different keys already overlap; use "
-            "max_concurrent_runs to bound them)"
+            "concurrent trigger (runs with different keys already overlap)"
         )
 
     def _parse_step(s: dict[str, Any], *, inside_parallel: bool = False) -> WorkflowStepDef:
@@ -525,22 +497,18 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
                 raise ValueError(f"duplicate step id {sid!r} in workflow {data.get('id')!r}")
             seen_ids.add(sid)
 
-    # An agent step waits for its agent's lock (_run_agent_step). In an
-    # unbounded concurrent workflow a burst would start every run at once and
-    # leave all but one waiting on that lock until they fail as busy. Bounded
-    # by max_concurrent_runs it may have them: the bound keeps a burst from
-    # starting more agent runs than the operator sized for. A workflow with a
-    # concurrency_key may always have them: each key's run holds its own lock.
-    bounded = any(t.max_concurrent_runs > 0 for t in triggers)
-    if any(t.concurrent for t in triggers) and not bounded:
+    # An agent step waits for its agent's lock (_run_agent_step). In a
+    # concurrent workflow a burst would start every run at once and leave all
+    # but one waiting on that lock until they fail as busy. A workflow with a
+    # concurrency_key may have them: each key's run holds its own lock.
+    if any(t.concurrent for t in triggers):
         for step in steps:
             for candidate in (step, *step.parallel_steps):
                 if candidate.type == WorkflowStepType.AGENT:
                     raise ValueError(
                         f"workflow {data.get('id')!r}: a concurrent workflow cannot have "
                         f"agent steps (step {candidate.id!r}); overlapping runs would wait on "
-                        "the busy agent. Set max_concurrent_runs on the trigger to run them "
-                        "in parallel, bounded, or a concurrency_key to run one per key"
+                        "the busy agent. Set a concurrency_key to run one per key instead"
                     )
 
     rate_limit = data.get("rate_limit_per_minute", 0)
@@ -1674,7 +1642,7 @@ class WorkflowEngine:
         # agent is waited for, never skipped: a skipped step would let the
         # run read completed with the agent's work not done.
         waited = time.monotonic()
-        held = await self._acquire_agent_instance(step, run, agent_config.parallel_instances)
+        held = await self._acquire_agent_instance(step, run)
         if held is None:
             result.status = WorkflowStepStatus.FAILED
             result.error_message = (
@@ -1724,9 +1692,7 @@ class WorkflowEngine:
         finally:
             await release(held)
 
-    async def _acquire_agent_instance(
-        self, step: WorkflowStepDef, run: WorkflowRun, instances: int
-    ) -> str | None:
+    async def _acquire_agent_instance(self, step: WorkflowStepDef, run: WorkflowRun) -> str | None:
         """Take the lock the step's agent runs under; None when it stayed busy.
 
         In a workflow with a ``concurrency_key`` the step takes a lock of its
@@ -1734,12 +1700,12 @@ class WorkflowEngine:
         run the agent at once (one run per key is the workflow's own lock),
         and the agent's own lock stays with its cron, hook and chat runs.
 
-        Otherwise it takes a free instance lock of the agent, looking again
-        with backoff while every instance is busy, until the workflow's
+        Otherwise it takes the agent's own lock, looking again with backoff
+        while the agent is busy, until the workflow's
         deadline less :data:`AGENT_BUSY_DEADLINE_MARGIN_SECONDS`, with its
         lane slot given back for the wait.
         """
-        from robothor.engine.dedup import release, try_acquire, try_acquire_instance
+        from robothor.engine.dedup import release, try_acquire
 
         wf = self._workflows.get(run.workflow_id)
         if wf is not None and wf.concurrency_key:
@@ -1752,18 +1718,19 @@ class WorkflowEngine:
             if deadline is not None
             else None
         )
-        held = await try_acquire_instance(step.agent_id, instances)
-        if held is not None:
-            return held
+        agent = step.agent_id
+        if await try_acquire(agent):
+            return agent
         # The run's lane slot is given back while it waits: the run holding
         # the agent (a cron run takes the agent's lock before its slot) may be
         # queued for that very slot.
         from robothor.engine.lanes import lend_slot
 
         pause = AGENT_INSTANCE_WAIT_SECONDS
+        held = False
         try:
             async with lend_slot():
-                while (held := await try_acquire_instance(step.agent_id, instances)) is None:
+                while not (held := await try_acquire(agent)):
                     left = None if until is None else until - time.monotonic()
                     if left is not None and left <= 0:
                         return None
@@ -1772,10 +1739,10 @@ class WorkflowEngine:
         except BaseException:
             # Cancelled (the deadline, a stop) while queued for the slot again
             # after taking the lock: the caller never sees the lock to free it.
-            if held is not None:
-                await release(held)
+            if held:
+                await release(agent)
             raise
-        return held
+        return agent
 
     def _workflow_guardrails(self, rate_limit_per_minute: int = 0) -> Any:
         """Baseline guardrails for workflow tool steps.

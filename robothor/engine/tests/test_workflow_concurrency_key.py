@@ -266,7 +266,6 @@ class TestParse:
     def test_it_conflicts_with_concurrent(self):
         data = _definition(concurrency_key=KEY)
         data["triggers"][0]["concurrent"] = True
-        data["triggers"][0]["max_concurrent_runs"] = 4
         with pytest.raises(ValueError, match="concurrency_key.*concurrent"):
             parse_workflow(data)
 
@@ -285,7 +284,7 @@ class TestKeyedRuns:
         agent = _GatedAgent()
         engine = _keyed_engine(engine_config, agent)
         hooks, runs = _hooks(engine_config, engine)
-        load, deliver = _patch_agent(_agent_config())  # one instance: no opt-in
+        load, deliver = _patch_agent(_agent_config())
         with load, deliver:
             await _deliver(hooks, "a1", "A")
             await _deliver(hooks, "b1", "B")
@@ -347,29 +346,6 @@ class TestKeyedRuns:
 
         assert agent.started.index("a1") < agent.started.index("a2")
         assert [r.status for r in runs] == [RunStatus.COMPLETED] * 4
-
-    @pytest.mark.asyncio
-    async def test_max_concurrent_runs_bounds_the_keys_in_flight(self, engine_config):
-        agent = _GatedAgent()
-        definition = _definition(concurrency_key=KEY)
-        definition["triggers"][0]["max_concurrent_runs"] = 2
-        engine = _engine(engine_config, agent, definition)
-        hooks, runs = _hooks(engine_config, engine)
-        load, deliver = _patch_agent(_agent_config())
-        with load, deliver:
-            for name in ("A", "B", "C"):
-                await _deliver(hooks, name.lower(), name)
-            await _until(lambda: agent.running == {"a", "b"})
-            await asyncio.sleep(0.05)
-            assert "c" not in agent.started
-            agent.gate("a").set()
-            await _until(lambda: "c" in agent.running)
-            agent.gate("b").set()
-            agent.gate("c").set()
-            await _until(lambda: len(runs) == 3)
-            await hooks.backlog.stop()
-
-        assert agent.peak == 2
 
     @pytest.mark.asyncio
     async def test_a_key_that_does_not_render_fails_the_run(self, engine_config):
