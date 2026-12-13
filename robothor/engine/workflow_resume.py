@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -90,14 +91,17 @@ class OwnerWatch:
         self.grace_seconds = grace_seconds
         self._clock = clock
         self._free_since: dict[str, float] = {}
+        # Claims probe from worker threads (asyncio.to_thread), several at once.
+        self._lock = threading.Lock()
 
     def dead(self, owner: str, *, lock_free: bool) -> bool:
-        if not lock_free:
-            self._free_since.pop(owner, None)
-            return False
-        now = self._clock()
-        first = self._free_since.setdefault(owner, now)
-        return now - first >= self.grace_seconds
+        with self._lock:
+            if not lock_free:
+                self._free_since.pop(owner, None)
+                return False
+            now = self._clock()
+            first = self._free_since.setdefault(owner, now)
+            return now - first >= self.grace_seconds
 
 
 def new_owner() -> str:
@@ -191,12 +195,16 @@ class ResumeStore:
             return [(str(r[0]), str(r[1])) for r in cur.fetchall()]
 
     def _owner_alive(self, cur: Any, owner: str) -> bool:
-        """Whether ``owner`` may still be running. Probing its lock takes and drops it."""
+        """Whether ``owner`` may still be running. Probing its lock takes and drops it.
+
+        Shared: the owner's own hold is exclusive, and two probes at once (parallel
+        resumes of one dead owner's runs) must not see each other as the owner.
+        """
         key = _lock_key(self.tenant_id, owner)
-        cur.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", (key,))
+        cur.execute("SELECT pg_try_advisory_lock_shared(hashtextextended(%s, 0))", (key,))
         free = bool(cur.fetchone()[0])
         if free:
-            cur.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (key,))
+            cur.execute("SELECT pg_advisory_unlock_shared(hashtextextended(%s, 0))", (key,))
         return not self._watch.dead(owner, lock_free=free)
 
     def claim(self, run_id: str, owner: str) -> ResumeClaim:
