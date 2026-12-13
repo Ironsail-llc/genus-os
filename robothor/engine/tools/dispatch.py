@@ -655,7 +655,9 @@ def _audit_outward_held(name: str, args: dict[str, Any], ctx: ToolContext) -> No
             details=details,
         )
     except Exception as exc:  # noqa: BLE001 - audit must never change the hold
-        logger.warning("Shadow hold of %s not audited: %s", name, type(exc).__name__)
+        from robothor.engine.sanitize import sanitize_log
+
+        logger.warning("Shadow hold of %s not audited: %s", sanitize_log(name), type(exc).__name__)
 
 
 def _audit_own_dry_run(
