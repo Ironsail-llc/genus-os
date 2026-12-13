@@ -1642,7 +1642,9 @@ class WorkflowEngine:
         # agent is waited for, never skipped: a skipped step would let the
         # run read completed with the agent's work not done.
         waited = time.monotonic()
-        held = await self._acquire_agent_instance(step, run)
+        held = await self._acquire_agent_instance(
+            step, run, isolated=agent_config.session_target == "isolated"
+        )
         if held is None:
             result.status = WorkflowStepStatus.FAILED
             result.error_message = (
@@ -1692,13 +1694,17 @@ class WorkflowEngine:
         finally:
             await release(held)
 
-    async def _acquire_agent_instance(self, step: WorkflowStepDef, run: WorkflowRun) -> str | None:
+    async def _acquire_agent_instance(
+        self, step: WorkflowStepDef, run: WorkflowRun, *, isolated: bool = True
+    ) -> str | None:
         """Take the lock the step's agent runs under; None when it stayed busy.
 
-        In a workflow with a ``concurrency_key`` the step takes a lock of its
-        own run, the way a sub-agent spawn does: runs for different keys then
-        run the agent at once (one run per key is the workflow's own lock),
-        and the agent's own lock stays with its cron, hook and chat runs.
+        In a workflow with a ``concurrency_key`` the step of an ``isolated``
+        agent takes a lock of its own run, the way a sub-agent spawn does: runs
+        for different keys then run the agent at once (one run per key is the
+        workflow's own lock), and the agent's own lock stays with its cron,
+        hook and chat runs. A persistent session is one conversation, so its
+        agent is never run for two keys at once.
 
         Otherwise it takes the agent's own lock, looking again with backoff
         while the agent is busy, until the workflow's
@@ -1708,7 +1714,7 @@ class WorkflowEngine:
         from robothor.engine.dedup import release, try_acquire
 
         wf = self._workflows.get(run.workflow_id)
-        if wf is not None and wf.concurrency_key:
+        if wf is not None and wf.concurrency_key and isolated:
             own = f"wfrun:{run.id}:{step.id}:{step.agent_id}"
             return own if await try_acquire(own) else None
 

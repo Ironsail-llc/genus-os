@@ -330,9 +330,11 @@ A keyed workflow may have `agent` steps. Each run's agent step runs under a
 lock of its own run, the way a sub-agent spawn does, so the same agent runs
 once per key at the same time; the agent's own single-instance lock stays with
 its cron, heartbeat, hook and chat runs, which are not held up by a keyed
-workflow's steps nor hold them up. The agent should therefore be isolated
-(`schedule.session_target: isolated`, the default): a persistent session would
-be written by several runs at once. `concurrency_key` cannot be combined with
+workflow's steps nor hold them up. This holds for an isolated agent
+(`schedule.session_target: isolated`, the default). A persistent session is one
+conversation, so a `persistent` agent's step takes the agent's own lock and
+waits for it like any busy agent ([Busy agents](#busy-agents)): such an agent
+serves one key at a time. `concurrency_key` cannot be combined with
 `concurrent: true` on a trigger: the workflow does not load.
 
 ##### Busy agents
