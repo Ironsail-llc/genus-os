@@ -63,6 +63,7 @@ from robothor.engine.workflow_resume import (  # noqa: E402
     RESULTS_KEY,
     RESUMABLE_TRIGGERS,
     RESUME_KEY,
+    SUPERSEDED_PREFIX,
     ResumeClaim,
     ResumeStore,
     RunTakenOver,
@@ -2121,10 +2122,7 @@ class WorkflowEngine:
         in_flight = [step_id for step_id, _ in claim.in_flight]
         agent_steps = [step_id for step_id, kind in claim.in_flight if kind == "agent"]
         if agent_steps:
-            reason = (
-                f"Cancelled: superseded by workflow resume of run {run.id}; "
-                "the step runs again as a new agent run"
-            )
+            reason = f"{SUPERSEDED_PREFIX}{run.id}; the step runs again as a new agent run"
             try:
                 await asyncio.to_thread(
                     self._resume_store.supersede_agent_runs, run, agent_steps, reason

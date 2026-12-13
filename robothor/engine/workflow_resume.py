@@ -74,6 +74,16 @@ INTERRUPTED_STEP_MESSAGE = (
 )
 
 
+#: How the error message of an agent run a workflow resume superseded begins.
+SUPERSEDED_PREFIX = "Cancelled: superseded by workflow resume of run "
+
+
+def superseded_by_workflow_resume(error_message: str | None) -> bool:
+    """Whether an agent run (or one it spawned) was cancelled because its workflow
+    step runs again: the agent resume must not run it as well."""
+    return (error_message or "").startswith(SUPERSEDED_PREFIX)
+
+
 def fleet_run(trigger_detail: str) -> bool:
     """A managed fleet schedule's run: admitted by its release and generation, so
     only its schedule may start it; a resume would run it unadmitted."""
@@ -275,7 +285,8 @@ class ResumeStore:
 
         Those steps run again as new agent runs; the interrupted ones, and the
         agent runs they spawned, are cancelled with ``reason`` and never resumed
-        on their own (the agent resume skips a workflow's agent runs).
+        on their own (the agent resume skips a workflow's agent runs, and any run
+        cancelled with a :data:`SUPERSEDED_PREFIX` reason).
         """
         if not step_ids:
             return 0
