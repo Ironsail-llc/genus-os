@@ -1136,12 +1136,11 @@ class EventHooks:
         """The task.assigned triggers that start a run.
 
         Never the agent that assigned the task to itself (the event's actor).
-        A first delivery records the task's assignment with SET NX: a second
-        event naming the same agent for the same task starts nothing, while a
-        restart replay of the same stream entry, and a task reassigned to
-        another agent, do. A retry or busy copy (addressed) re-reads the task
-        first and runs only if it is still open and still assigned to that
-        agent.
+        A first delivery records the assignment (its ``assignment_id``) with
+        SET NX: another copy of the same assignment starts nothing, while a
+        restart replay of the same stream entry does. A retry or busy copy
+        (addressed) re-reads the task first and runs only if it is still open
+        and still assigned to that agent.
         """
         actor = str(decoded.get("actor") or "")
         matched = [t for t in matched if t["agent_id"] != actor]
@@ -1162,23 +1161,19 @@ class EventHooks:
                 logger.info("Task %r is closed or no longer %r's: no run", task_id, assignee)
                 return []
             return matched
-        # Recorded for every first delivery, hooked or not, so a task that went
-        # to another agent and came back counts as a new assignment.
         entry = msg_id.decode() if isinstance(msg_id, bytes) else str(msg_id)
-        key = f"{TASK_ASSIGNED_SEEN_PREFIX}{self.config.tenant_id}:{task_id}"
-        value = f"{assignee}\n{entry}"
+        payload = _event_payload(decoded)
+        assignment = str(payload.get("assignment_id") or "") if isinstance(payload, dict) else ""
+        key = f"{TASK_ASSIGNED_SEEN_PREFIX}{self.config.tenant_id}:{task_id}:{assignment or entry}"
         try:
-            if await redis_client.set(key, value, nx=True, ex=TASK_ASSIGNED_SEEN_SECONDS):
+            if await redis_client.set(key, entry, nx=True, ex=TASK_ASSIGNED_SEEN_SECONDS):
                 return matched
             seen = await redis_client.get(key)
             if isinstance(seen, bytes):
                 seen = seen.decode()
-            seen_assignee, _, seen_entry = str(seen or "").partition("\n")
-            if seen_assignee == assignee and seen_entry != entry:
-                logger.info("Task %r already assigned to %r: no second run", task_id, assignee)
+            if seen != entry:
+                logger.info("Task %r: assignment already handled, no second run", task_id)
                 return []
-            if seen_assignee != assignee:
-                await redis_client.set(key, value, ex=TASK_ASSIGNED_SEEN_SECONDS)
         except Exception as e:
             logger.warning("Could not record the assignment of task %r: %s", task_id, e)
         return matched
@@ -1194,13 +1189,18 @@ class EventHooks:
     ) -> None:
         """Run one hook agent for one event, in that agent's lane and a fleet run slot."""
         agent_id = trigger["agent_id"]
+        # Only the assignee's run is the task's; another agent hooked on the
+        # event (by tags, say) runs as an ordinary hook.
+        own_task = (
+            _is_task_assigned(bare_stream, event_type) and _assignment(decoded)[1] == agent_id
+        )
         # Hook runs for one agent take turns, in the order they reach its lane;
         # other agents, workflows and streams go on without waiting for them.
         async with self._agent_lanes.setdefault(agent_id, asyncio.Lock()), self._agent_runs:
             # Dedup: skip if agent is already running (shared with scheduler)
             if not await try_acquire(agent_id):
                 # An assignment is never dropped: it waits for the agent.
-                if trigger.get("requeue_if_busy") or _is_task_assigned(bare_stream, event_type):
+                if trigger.get("requeue_if_busy") or own_task:
                     logger.info("Requeueing %s:%s — %s busy", bare_stream, event_type, agent_id)
                     busy_agents.append(agent_id)
                 else:
@@ -1227,7 +1227,7 @@ class EventHooks:
 
                 # Warmup is handled centrally by runner.execute()
                 task_kwargs: dict[str, Any] = {}
-                if _is_task_assigned(bare_stream, event_type):
+                if own_task:
                     # The run is attached to the task it was assigned.
                     message = _task_assigned_message(trigger, decoded)
                     task_id, _ = _assignment(decoded)

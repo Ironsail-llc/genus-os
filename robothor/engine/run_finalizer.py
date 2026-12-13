@@ -857,7 +857,10 @@ class RunFinalizationMixin:
             from robothor.crm.dal import update_task as dal_update_task
             from robothor.engine.feature_flags import run_verification_mode
             from robothor.engine.models import RunStatus
+            from robothor.engine.task_completion import handed_off
 
+            if handed_off(run):
+                return
             if run.status in _ERROR_STATUSES:
                 from robothor.engine.run_task_outcome import record_unsuccessful_run
 

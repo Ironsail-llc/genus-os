@@ -10,7 +10,7 @@ These streams carry system events:
 |--------|-----|--------|
 | Email | `robothor:events:email` | `email.new`, `email.classified`, `email.responded` |
 | Calendar | `robothor:events:calendar` | `calendar.new`, `calendar.modified`, `calendar.rescheduled`, `calendar.cancellation`, `calendar.conflict` |
-| CRM | `robothor:events:crm` | `crm.create`, `crm.update`, `crm.merge`, `crm.delete`, `task.created`, `task.resolved`, `task.due` — see [A task falls due](#a-task-falls-due-taskdue) |
+| CRM | `robothor:events:crm` | `crm.create`, `crm.update`, `crm.merge`, `crm.delete`, `task.created`, `task.resolved`, `task.due` — see [A task falls due](#a-task-falls-due-taskdue); `task.assigned` — see [A task assigned to an agent starts it](#a-task-assigned-to-an-agent-starts-it) |
 | Vision | `robothor:events:vision` | `vision.motion`, `vision.person`, `vision.unknown` |
 | Health | `robothor:events:health` | `health.check`, `health.alert`, `health.recovery` |
 | Agent | `robothor:events:agent` | `agent.started`, `agent.completed`, `agent.error` |
@@ -315,8 +315,9 @@ hooks:
 
 The CRM publishes `task.assigned` on the `crm` stream when a task is created
 with an agent, or its agent is set or changed later (not when another field
-changes). Its payload is `task_id`, `assigned_to_agent`, `tags`, `person_id`,
-`company_id` and `created_by_agent`; the envelope's `actor` is who assigned it.
+changes). Its payload is `task_id`, `assignment_id` (new for every
+assignment), `assigned_to_agent`, `tags`, `person_id`, `company_id` and
+`created_by_agent`; the envelope's `actor` is who assigned it.
 An agent that hooks it for itself is started with the task id in its message,
 followed by the event inside an `<untrusted_content>` boundary (as with
 `include_payload`):
@@ -329,21 +330,28 @@ hooks:
     message: Work the task assigned to you.
 ```
 
-The run is attached to the task (`agent_runs.task_id`). It starts once per
-assignment: a second event naming the same agent for the same task starts
-nothing (the task's latest assignment is kept in Redis for seven days). A
-restart replay of the same event, and a task reassigned away and back, do
-start it. An agent that assigns a task to itself is not started by it, and the
-runner's own auto-task (`auto_task: true`) publishes no assignment. When the
-agent is busy, or its circuit breaker is open, the event waits as with
-`requeue_if_busy`, whatever the hook says. A failed run is retried through the
-hook retry stream like any other hook. A waiting or retried copy reads the
-task again first, and runs only if the task is still open and still assigned
-to that agent. Identical hooks declared twice on one agent load as one hook.
-Other `crm` events, such as `task.due`, start their hooked agent like any hook.
-Set `include_payload: true` to give that run the event, task id included. The
-`escalate_case` tool ([Tools](TOOLS.md#escalation-escalate_case)) creates such
-a task for the manifest's `escalates_to` agent.
+The run is attached to the task (`agent_runs.task_id`), and an agent with
+`auto_task: true` files no task of its own for it. It starts once per
+assignment: another copy of the same assignment (the same `assignment_id`)
+starts nothing, while a restart replay of the same event does. Unassigned and
+assigned back, or reassigned away and back, is a new assignment and starts it.
+An agent that assigns a task to itself is not started by it. The runner's own
+auto-task publishes no assignment. When the agent is busy, or its circuit
+breaker is open, the event waits as with `requeue_if_busy`, whatever the hook
+says. A failed run is retried through the hook retry stream like any other
+hook. A waiting or retried copy reads the task again first, and runs only if
+the task is still open and still assigned to that agent. When the run ends, it
+neither closes nor reopens a task it handed on, to another agent or to a
+person (`requiresHuman`). Another agent hooked on `task.assigned` with some
+other `match` (`tags`, say) runs as an ordinary hook: its run is not attached
+to the task. Identical hooks declared twice on one agent load as one hook.
+
+A `task.due` hook (see [A task falls due](#a-task-falls-due-taskdue)) starts
+its agent like any hook, with the hook's own `message`. Set
+`include_payload: true` to append the event, including `task_id`,
+`assigned_to_agent` and `follow_up_at`, as data. That run is not attached to
+the task. The `escalate_case` tool ([Tools](TOOLS.md#escalation-escalate_case))
+creates a task for the manifest's `escalates_to` agent.
 
 A workflow with a `hook` trigger gets the event as its run's `event` context
 (`type`, `stream`, `delivery_id`, the parsed `payload`, and `id` for webhook

@@ -2813,6 +2813,9 @@ def _publish_task_assigned(
             event_type="task.assigned",
             payload={
                 "task_id": task_id,
+                # One id per assignment: the same assignment delivered twice is
+                # one run; unassigned and assigned back is a new one.
+                "assignment_id": str(uuid.uuid4()),
                 "assigned_to_agent": assigned_to_agent,
                 "tags": tags,
                 "person_id": person_id,
