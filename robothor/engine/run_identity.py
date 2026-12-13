@@ -302,6 +302,20 @@ async def resolve_run_identity_off_loop(identity: Any, **kwargs: Any) -> Any:
     return await asyncio.to_thread(resolve_run_identity, identity, **kwargs)
 
 
+def seat_run_task(run: Any, spawn_context: Any, run_task_id: str | None) -> None:
+    """Stamp the CRM task this run is advancing, so the agent_runs row carries it
+    from INSERT time: a sub-agent's parent task, else the task a hook started
+    the run for (``crm`` ``task.assigned`` or a task's own event).
+
+    Previously only the auto-task path set ``task_id`` (after a separate INSERT
+    and UPDATE), leaving every sub-agent run with a NULL ``task_id``.
+    """
+    if spawn_context and spawn_context.parent_task_id:
+        run.task_id = spawn_context.parent_task_id
+    elif run_task_id:
+        run.task_id = run_task_id
+
+
 def seat_session(
     session: Any,
     agent_config: Any,
