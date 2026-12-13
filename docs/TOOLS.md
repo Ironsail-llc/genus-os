@@ -362,13 +362,10 @@ mail, calendar and chat writes, tracker and code-host writes, `git_push`,
 `pr_review_work`, `make_call`, `send_file`, `mcp_call_tool`,
 `federation_trigger`, `org_tool_write`, `run_workflow`, `browser` and the
 desktop input tools (`OUTWARD_TOOLS` in `robothor/engine/tools/constants.py`).
-`escalate_case`, which files a task that starts the caller's escalation
-target, is listed in `PENDING_OUTWARD_NAMES` until it is registered; a name
-there counts only once a tool exists for it.
 Three more kinds count: a plugin tool its plugin declares `outward`, an MCP
 adapter tool its bundle did not declare read-only, and an `exec` or
-`execute_code` call that sends (an HTTP write, `git push`, a `gh` write,
-`ssh`/`scp`/`rsync`, a mail CLI, a Python request with a body). An
+`execute_code` call the act/observe classifier reads as a remote write (an
+HTTP POST/PUT/PATCH/DELETE, a body sent to a host). An
 agent in `shadow` mode records these calls instead of running them and gets a
 `{"shadow": true, "executed": false, ...}` result; every other tool runs as
 usual ([Agent Builder](AGENT_BUILDER.md#shadow-mode)). A new built-in tool

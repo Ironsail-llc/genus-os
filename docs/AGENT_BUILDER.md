@@ -782,8 +782,9 @@ required — it is just the impatient version of waiting.
 
 ### Shadow mode
 
-A new agent should run beside today's work before it acts. The top-level
-manifest key `mode` decides:
+Shadow mode is an optional way to watch what an agent would do before it acts,
+for instance while you try it beside today's work. It is not a required step:
+an agent with no `mode` is `live`. The top-level manifest key `mode` decides:
 
 | `mode` | What happens |
 | --- | --- |
@@ -794,14 +795,13 @@ manifest key `mode` decides:
 Outward means a message to a person or a write in an external system: the
 connected mail, calendar and chat sends, tracker and code-host writes,
 `git_push`, `make_call`, `send_file`, MCP and federated calls, a child
-tenant's write tools, `run_workflow`, `escalate_case` (it starts the
-escalation target), the browser and desktop input, any MCP
+tenant's write tools, `run_workflow`, the browser and desktop input, any MCP
 adapter tool not declared read-only, every plugin tool its plugin declares
 `outward` ([Plugins](PLUGINS.md#a-tool-that-acts-outside-the-platform)), and
-an `exec`/`execute_code` command that sends: an HTTP write, `git push`, a
-write through `gh`, `ssh`/`scp`/`rsync`, a mail CLI, or a Python request with
-a body. Reads, `web_fetch` and `web_search`, and messages between agents are
-not outward.
+an `exec`/`execute_code` call the act/observe classifier reads as a remote
+write (an HTTP POST/PUT/PATCH/DELETE, a body sent to a host). Reads,
+`web_fetch` and `web_search`, and messages between agents are not outward.
+A call a snippet makes through `execute_code` meets the same check.
 
 **The run's own reply is held too.** Nothing a shadow agent says reaches a
 person outside the platform. Its final text is kept on the run
@@ -829,9 +829,9 @@ What shadow does not hold:
   a service caller should not run a shadow agent through it.
 - **A messaging channel's "thinking" placeholder.** The channel may show it
   before the run starts; it carries nothing the agent wrote.
-- **Every shell send.** The shell rule recognizes the common ways a command
-  sends; it is not a sandbox. A script that reaches the network some other way
-  still runs, so give a shadow agent `exec` knowingly.
+- **Every shell send.** Only the act/observe classifier judges a shell call;
+  it is not a sandbox. A command that sends some other way (`git push`, `ssh`,
+  a mail CLI) still runs, so give a shadow agent `exec` knowingly.
 - **What a live agent does next.** A task or notification a shadow agent
   creates is an internal record; a live agent that picks it up acts on it.
 
@@ -849,13 +849,12 @@ is never verified. To list what an agent would have done, select its tool
 steps whose `tool_output` has `"shadow": true`.
 
 **Switching without a release.** The operator's `.robothor/config.yaml` in
-the workspace has the last word. It is read from disk at the start of every
-run, not from a cache, so a switch applies to the very next run even where the
-file's modification time lags (a host bind mount) or two edits land in one
-tick. The general config layering ignores `mode` in this file, so
-removing an agent's entry falls back to its manifest's mode on the next run too. A file that exists but cannot be read, is not YAML, or gives an agent a
-non-mapping entry fails cautious: the agent runs in `shadow`, or stays `"off"`
-if its manifest says so, and an error is logged.
+the workspace has the last word, read at the start of each run through the
+same project-override loader as every other key in that file (it reloads when
+the file's modification time changes). An entry with no `mode`, or a blank
+one, changes nothing. A file that cannot be read or is not YAML, and an entry
+that is not a mapping, are ignored with a warning: every agent keeps its
+manifest's mode.
 
 ```yaml
 my-agent:
@@ -895,6 +894,10 @@ steps:
 ```
 
 An `off` agent step still ends `failed` ("Not run"), and its `mode` is `off`.
+An `off` agent sends nothing anywhere: no delivery, no channel or Telegram
+reply (not even its "Not run" reason), and no chat API text. Its run ends
+`skipped`, which is not a failure: it touches no task and adds no failure
+tag.
 
 ### Step 5 (or instead of 1–4): the Helm's agent builder
 
