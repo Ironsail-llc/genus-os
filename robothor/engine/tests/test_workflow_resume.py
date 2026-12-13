@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import re
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -45,14 +44,6 @@ def _clean_locks(monkeypatch):
     dedup.clear()
     yield
     dedup.clear()
-
-
-_UNTRUSTED = re.compile(r"<untrusted_content[^>]*>(.*?)</untrusted_content>", re.DOTALL)
-
-
-def _plain(value: Any) -> Any:
-    """A rendered value with its untrusted-content wrappers taken off."""
-    return _UNTRUSTED.sub(r"\1", value) if isinstance(value, str) else value
 
 
 def _json(value: Any) -> Any:
@@ -275,7 +266,7 @@ class Tools:
         return self.gates[name]
 
     async def execute(self, name: str, args: dict[str, Any], **kw: Any) -> dict[str, Any]:
-        self.calls.append((name, {k: _plain(v) for k, v in args.items()}))
+        self.calls.append((name, dict(args)))
         if name in self.gates:
             self.entered[name].set()
             await self.gates[name].wait()
