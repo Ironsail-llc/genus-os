@@ -79,7 +79,7 @@ class _Holder:
     """The slot a run holds. Tasks the run creates copy a reference to it, and
     see ``released`` once the run ends, so leftover work stops riding on it."""
 
-    __slots__ = ("lane", "lent", "owns", "released")
+    __slots__ = ("lane", "lent", "owns", "released", "taking")
 
     def __init__(self, lane: Lane) -> None:
         self.lane = lane
@@ -88,8 +88,10 @@ class _Holder:
         # (lend_slot), and never again once a wait gave up. Work the run starts
         # while it holds none takes a slot of its own; its release frees none.
         self.owns = True
-        # Branches of the run waiting with the slot lent.
+        # Branches of the run waiting with the slot lent, and whether one is
+        # queued to take it back.
         self.lent = 0
+        self.taking = False
 
 
 #: The slot held by the run this task belongs to, if any.
@@ -409,9 +411,13 @@ async def lend_slot() -> AsyncIterator[None]:
     holder.lent += 1
     yield
     holder.lent -= 1
-    if holder.lent:
-        return  # another branch still waits: the slot stays lent
-    await lanes.acquire(holder.lane)  # cancelled here: nothing held
+    if holder.lent or holder.taking:
+        return  # another branch still waits, or is already taking the slot back
+    holder.taking = True
+    try:
+        await lanes.acquire(holder.lane)  # cancelled here: nothing held
+    finally:
+        holder.taking = False
     if holder.lent:
         lanes.release(holder.lane)  # a branch began waiting meanwhile
     else:
