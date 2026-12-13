@@ -2010,6 +2010,11 @@ class WorkflowEngine:
         else:
             self._unwritten.pop(run.id, None)
 
+    def _rewrite_ends(self) -> None:
+        """Write again the run ends the database refused (in a worker thread)."""
+        for run in list(self._unwritten.values()):
+            self._record_end(run)
+
     def _taken_over(self, run: WorkflowRun) -> WorkflowRun:
         """Another engine claimed this run (this one looked dead to it): stop here."""
         logger.warning(
@@ -2063,8 +2068,8 @@ class WorkflowEngine:
         runs a live one must pick up). A run is resumed only once no live
         engine owns it. Returns the resumes started.
         """
-        for run in list(self._unwritten.values()):
-            self._record_end(run)
+        if self._unwritten:
+            await asyncio.to_thread(self._rewrite_ends)
         store = self._resume_store
         try:
             await asyncio.to_thread(store.hold, self.owner)
