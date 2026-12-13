@@ -45,6 +45,7 @@ async def acompletion(*, model: str, **kwargs: Any) -> Any:
         _local_slot,
         apply_service_tier,
         drop_unsupported_sampling,
+        ensure_json_word,
     )
     from robothor.engine.provider_routing import apply_provider_order
     from robothor.engine.request_budget import RequestBudgetError, bounded_completion
@@ -60,6 +61,8 @@ async def acompletion(*, model: str, **kwargs: Any) -> Any:
     drop_unsupported_sampling(orig_model, kwargs)
     # The owning run's priority lane covers the calls around its loop too.
     apply_service_tier(orig_model, kwargs)
+    # A JSON-mode call must name JSON in a user message (see ensure_json_word).
+    ensure_json_word(kwargs)
     key = api_key_for_model(orig_model)
     if key and not kwargs.get("api_key"):
         kwargs["api_key"] = key

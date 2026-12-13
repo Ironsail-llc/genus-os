@@ -1225,8 +1225,10 @@ class WorkflowEngine:
             # no, and the run stopped doing what they declined — that is the
             # control working. Marking it FAILED would page them about their
             # own decision, which is how a useful prompt gets muted.
+            # Only an approval step can reject: another step's tool_output is
+            # data (a tool result, a parsed agent answer), never this signal.
             rejection = (result.tool_output or {}).get("approval_rejected")
-            if rejection:
+            if rejection and step.type == WorkflowStepType.APPROVAL:
                 run.status = RunStatus.CANCELLED
                 run.error_message = (
                     f"Step '{step.id}' rejected by {rejection.get('decided_by', 'operator')}"
@@ -1471,6 +1473,7 @@ class WorkflowEngine:
         from robothor.engine.config import load_agent_config_or_reason
         from robothor.engine.dedup import release, try_acquire
         from robothor.engine.delivery import deliver
+        from robothor.engine.json_utils import parse_sole_json_object
 
         # `_or_reason`: a refused manifest is a FAILED step with a reason the
         # run report can show, not a raise out of the workflow engine.
@@ -1514,6 +1517,11 @@ class WorkflowEngine:
 
             result.agent_run_id = agent_run.id
             result.output_text = agent_run.output_text
+            # An answer that is exactly one JSON object is also readable field
+            # by field: {{ steps.<id>.tool_output.<field> }}. Anything else
+            # leaves tool_output unset. Persisted under the step-output cap;
+            # NULs dropped so the run's JSONB context stays writable.
+            result.tool_output = _jsonb_safe(parse_sole_json_object(agent_run.output_text or ""))
 
             if agent_run.status.value == "completed":
                 result.status = WorkflowStepStatus.COMPLETED
