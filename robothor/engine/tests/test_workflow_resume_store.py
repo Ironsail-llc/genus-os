@@ -149,3 +149,62 @@ def test_the_reaper_skips_a_resumable_run_and_reaps_an_unmarked_one(dsn):
         with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM workflow_runs WHERE tenant_id=%s", (tenant,))
             cur.execute("DELETE FROM crm_tenants WHERE id=%s", (tenant,))
+
+
+def _graceful_family(dsn: str, tenant: str, run_id: str) -> tuple[str, str]:
+    """A workflow agent run and its spawned child, both left ``cancelled`` by a stop."""
+    agent_run, child = str(uuid4()), str(uuid4())
+    with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO agent_runs(id,tenant_id,agent_id,trigger_type,trigger_detail,"
+            "correlation_id,status,error_message) VALUES (%s,%s,'example-agent','workflow',"
+            "'workflow:example-flow:think',%s,'cancelled','Cancelled: engine shutting down')",
+            (agent_run, tenant, run_id),
+        )
+        cur.execute(
+            "INSERT INTO agent_runs(id,tenant_id,agent_id,trigger_type,parent_run_id,status,"
+            "error_message) VALUES (%s,%s,'example-worker','sub_agent',%s,'cancelled',"
+            "'Cancelled: engine shutting down')",
+            (child, tenant, agent_run),
+        )
+    return agent_run, child
+
+
+def _drop(dsn: str, tenant: str) -> None:
+    with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM agent_runs WHERE tenant_id=%s", (tenant,))
+        cur.execute("DELETE FROM workflow_runs WHERE tenant_id=%s", (tenant,))
+        cur.execute("DELETE FROM crm_tenants WHERE id=%s", (tenant,))
+
+
+def test_a_child_a_graceful_stop_cancelled_is_superseded_too(dsn):
+    from robothor.engine.workflow_resume import SUPERSEDED_PREFIX, ResumeStore
+
+    tenant, run_id = "resume-" + uuid4().hex, str(uuid4())
+    try:
+        _seed(dsn, tenant, run_id, "gone-" + uuid4().hex)
+        _, child = _graceful_family(dsn, tenant, run_id)
+        store = ResumeStore(tenant)
+        claim = store.claim(run_id, "me-" + uuid4().hex)
+        reason = f"{SUPERSEDED_PREFIX}{run_id}; the step runs again"
+        assert store.supersede_agent_runs(claim.run, ["think"], reason) == 1
+        with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+            cur.execute("SELECT status, error_message FROM agent_runs WHERE id=%s", (child,))
+            assert cur.fetchone() == ("cancelled", reason)
+        store.release()
+    finally:
+        _drop(dsn, tenant)
+
+
+def test_the_agent_resume_scan_skips_a_workflow_agent_runs_children(dsn):
+    # At start the agent resume scans before the workflow resume supersedes
+    # anything: a child of a workflow's agent run must not be resumed on its own.
+    from robothor.engine.daemon import _resume_scan
+
+    tenant, run_id = "resume-" + uuid4().hex, str(uuid4())
+    try:
+        _seed(dsn, tenant, run_id, "gone-" + uuid4().hex)
+        _, child = _graceful_family(dsn, tenant, run_id)
+        assert child not in [c.run_id for c in _resume_scan(tenant)]
+    finally:
+        _drop(dsn, tenant)
