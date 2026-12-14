@@ -866,7 +866,9 @@ an agent with no `mode` is `live`. The top-level manifest key `mode` decides:
 
 Outward means a message to a person or a write in an external system: the
 connected mail, calendar and chat sends, tracker and code-host writes,
-`git_push`, `make_call`, `send_file`, MCP and federated calls, a child
+`git_push`, `make_call`, `send_file`, `escalate_case`, a `create_task` or
+`update_task` call that names an agent in `assignedToAgent` (it starts that
+agent's run on the task), MCP and federated calls, a child
 tenant's write tools, `run_workflow`, the browser and desktop input, any MCP
 adapter tool not declared read-only, every plugin tool its plugin declares
 `outward` ([Plugins](PLUGINS.md#a-tool-that-acts-outside-the-platform)), and

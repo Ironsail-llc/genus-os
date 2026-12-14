@@ -789,6 +789,8 @@ OUTWARD_TOOLS: frozenset[str] = frozenset(
         # A person, reached directly.
         "make_call",
         "send_file",
+        # An escalation starts another agent on the case.
+        "escalate_case",
         # Another system's tools: an MCP server, a connected instance, a child
         # tenant's write tools. Each may itself send.
         "mcp_call_tool",

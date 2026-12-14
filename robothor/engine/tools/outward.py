@@ -12,6 +12,9 @@ external system? Four sources, one answer:
   read-only), and taken from the same load that registers its handlers.
 * An MCP adapter's tool that its bundle did not declare read-only: it runs in
   another system by definition.
+* ``create_task`` / ``update_task``, per call: naming an agent
+  (``assignedToAgent``) starts that agent's run on the task, so it is
+  outward; a task naming no agent is a platform record.
 * ``exec`` / ``execute_code``, per call, by the act/observe classifier: a
   remote write (an HTTP POST/PUT/PATCH/DELETE, a body sent to a host) is
   outward; a local command or a fetch runs. The classifier is not a sandbox:
@@ -31,6 +34,7 @@ from robothor.engine.tools.constants import OUTWARD_TOOLS
 __all__ = ["is_outward", "plugin_outward_tools"]
 
 _SHELL_TOOLS = frozenset({"exec", "execute_code"})
+_TASK_TOOLS = frozenset({"create_task", "update_task"})
 
 
 def plugin_outward_tools() -> frozenset[str]:
@@ -55,6 +59,8 @@ def is_outward(name: str, args: dict[str, Any] | None) -> bool:
     """True when this call would act outside the platform."""
     if name in OUTWARD_TOOLS or name in plugin_outward_tools():
         return True
+    if name in _TASK_TOOLS:
+        return bool(str((args or {}).get("assignedToAgent") or "").strip())
     if name in _SHELL_TOOLS:
         from robothor.engine.act_observe import CHANGE, classify
 
