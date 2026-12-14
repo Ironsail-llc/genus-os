@@ -571,6 +571,7 @@ class AgentRunner(
         on_complete: Callable[[AgentRun], Awaitable[None]] | None = None,
         typed_message: str | None = None,
         system_prompt_override: str | None = None,
+        run_task_id: str | None = None,
     ) -> AgentRun:
         """Execute an agent with the given message.
 
@@ -1008,6 +1009,9 @@ class AgentRunner(
         # leaving all sub-agent runs with NULL task_id — 0 of 44,611 rows.
         if spawn_context and spawn_context.parent_task_id:
             session.run.task_id = spawn_context.parent_task_id
+        elif run_task_id:
+            # The task a hook started this run for (crm task.assigned).
+            session.run.task_id = run_task_id
 
         # Watchdog was created and started before setup phase (see above).
         # Stall timeout is the primary protection — kills on inactivity, not
@@ -1071,7 +1075,8 @@ class AgentRunner(
                     )
 
                 # Auto-create CRM task if configured (skip for sub-agent runs)
-                if should_create_auto_task(agent_config, spawn_context):
+                # A run started for a task (run_task_id) already has one.
+                if should_create_auto_task(agent_config, spawn_context) and not run_task_id:
                     try:
                         from robothor.crm.dal import create_task as dal_create_task
 
@@ -1085,6 +1090,9 @@ class AgentRunner(
                                 priority="normal",
                                 tags=[agent_id, trigger_type.value, "auto"],
                                 tenant_id=self.config.tenant_id,
+                                # This run is the agent's work on it: starting
+                                # the agent again through task.assigned is not.
+                                publish_assigned=False,
                             ),
                         )
                         session.run.task_id = task_id if isinstance(task_id, str) else None
