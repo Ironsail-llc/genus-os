@@ -618,7 +618,6 @@ class AgentRunner(
         )
         if refusal is not None:
             return refusal
-        # off / shadow / live, and a child never less cautious (agent_mode.py).
         if (mode := await agent_mode.enter_run_mode(agent_config, self.config.workspace)) == "off":
             return agent_mode.not_run(
                 agent_id, message, trigger_type, trigger_detail, resolved_tenant
@@ -638,15 +637,8 @@ class AgentRunner(
             session.start("", message, [])
             return session.fail("Authentication identity required for interactive run")
         effective_user_id, effective_user_role = actor
-        hold = agent_mode.reply_hold(mode, trigger_type, effective_user_role, effective_user_id)
-        if hold == agent_mode.HOLD_ALL:  # shadow, outside the platform: nothing streams out
-            on_content = on_tool = on_status = on_stream_event = None
 
-        # ── Identity — who is this run's message addressed to? ────────────
-        # Precedence and its reasoning live in robothor/engine/run_identity.py:
-        # explicit kwarg > webchat DB resolution > legacy Telegram `|sender:`
-        # parse. A spawn_context-carried identity (sub-agent attribution only)
-        # is folded in further below, after spawn inheritance is resolved.
+        # Run identity precedence lives in robothor/engine/run_identity.py.
         effective_identity = await resolve_run_identity_off_loop(
             identity,
             agent_id=agent_id,
@@ -674,14 +666,12 @@ class AgentRunner(
 
         await attach_session(session)
         seat_session(session, agent_config, live_inbox, typed_message, actor, resume_from_run_id)
-        session.run.delivery_status = agent_mode.SHADOW_DELIVERY_STATUS if hold else None
-        session.run.agent_mode = mode
+        streams = (on_content, on_tool, on_status, on_stream_event)
+        on_content, on_tool, on_status, on_stream_event = agent_mode.apply_run_hold(
+            session, mode, trigger_type, actor, streams
+        )
 
-        # Benchmark sandbox marker — stamps the AgentRun (read by the tool
-        # wrappers) and the task-local run context (read by the memory write
-        # boundary; incident 2026-09-12: a write reaching the DAL passes no tool
-        # wrapper at all). Belt to the L1 allow-list suspenders in
-        # robothor/engine/tools/handlers/benchmark.py. See run_context.py.
+        # Benchmark sandbox marker — stamps AgentRun & task-local run context (see run_context.py).
         mark_benchmark_run(session, agent_config, agent_id)
         # Spawn inheritance, capability tier, Contact 360 linkage, session
         # identity and tenant access, in that order (run_attribution.py).

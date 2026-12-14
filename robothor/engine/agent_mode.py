@@ -284,3 +284,18 @@ def reply_held(run: Any) -> bool:
         SHADOW_DELIVERY_STATUS,
         OFF_DELIVERY_STATUS,
     )
+
+
+def apply_run_hold(
+    session: Any,
+    mode: str,
+    trigger_type: Any,
+    actor: tuple[str, str],
+    callbacks: tuple[Any, ...],
+) -> tuple[Any, ...]:
+    """Stamp mode/delivery status on ``session.run`` and silence streams if held."""
+    user_id, user_role = actor
+    hold = reply_hold(mode, trigger_type, user_role, user_id)
+    session.run.delivery_status = SHADOW_DELIVERY_STATUS if hold else None
+    session.run.agent_mode = mode
+    return (None,) * len(callbacks) if hold == HOLD_ALL else callbacks
