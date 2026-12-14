@@ -375,6 +375,25 @@ push gets what the tool's deadline leaves after its other steps (at most 70s;
 instead of being cancelled mid-flight. A deadline too short to push and verify
 refuses before sending anything and names `tool_timeout_seconds`.
 
+## Tools that act outside the platform
+
+Some tools reach a person or write in an external system: the connected
+mail, calendar and chat writes, tracker and code-host writes, `git_push`,
+`create_pull_request`, `claude_code_publish`, `pr_review_finalize`,
+`pr_review_work`, `make_call`, `send_file`, `escalate_case`, `mcp_call_tool`,
+`federation_trigger`, `org_tool_write`, `run_workflow`, `browser` and the
+desktop input tools (`OUTWARD_TOOLS` in `robothor/engine/tools/constants.py`).
+Four more kinds count: a `create_task` or `update_task` call that names an
+agent in `assignedToAgent` (it starts that agent's run on the task), a plugin
+tool its plugin declares `outward`, an MCP adapter tool its bundle did not
+declare read-only, and an `exec` or
+`execute_code` call the act/observe classifier reads as a remote write (an
+HTTP POST/PUT/PATCH/DELETE, a body sent to a host). An
+agent in `shadow` mode records these calls instead of running them and gets a
+`{"shadow": true, "executed": false, ...}` result; every other tool runs as
+usual ([Agent Builder](AGENT_BUILDER.md#shadow-mode)). A new built-in tool
+that sends or writes outside the platform belongs in that set.
+
 ## The catalogue
 
 ### Cases: `list_tasks` with `overdue` and `unowned`
@@ -2893,12 +2912,55 @@ silently dropping the flag, so the model acts on it:
 > (money or signature). This is yours to do: do it, or assign it to an agent
 > that can.
 
-`update_task` judges the tags the task will carry after the call: the `tags`
-sent in the same call, else the task's current tags. Clearing the flag is never
+`update_task` judges the tags the task will carry after the call: the task's
+current tags with this call's `tags`, `removeTags` and `addTags` applied (see
+[Editing a task's tags](#editing-a-tasks-tags)). Clearing the flag is never
 refused. Absent or empty = the platform default, no restriction. The floor is
 enforced in the engine's tool handlers, which every agent run crosses; the
 `robothor-memory` MCP server used by the operator's own Claude sessions has no
 authenticated agent identity and stays unrestricted.
+
+### Editing a task's tags
+
+`update_task` takes three tag arguments. Use `addTags` / `removeTags` to change
+a task's tags: they apply to the tags the task carries now, so the rest stay.
+`tags` is the full list and replaces them.
+
+| Argument | Effect |
+|----------|--------|
+| `addTags: [..]` | Appends each tag the task does not already carry |
+| `removeTags: [..]` | Removes the named tags, and only those |
+| `tags: [..]` | Replaces the task's tags with this list, engine-owned tags kept |
+
+**Together** they apply in one order: `tags` (when sent) sets the base list,
+then `removeTags` removes from it, then `addTags` appends to it. A tag named in
+both `removeTags` and `addTags` ends up present. Order is kept and no tag is
+listed twice; tags compare exactly, case included. The read and the write run
+in one transaction holding the task's row lock, so two concurrent edits do not
+lose each other's tags.
+
+**Engine-owned tags** are tags the engine reads back: `escalation` and any tag
+starting `case:` (how a repeat escalation finds the open task for its case).
+A task that carries one keeps it through an agent's `tags` and `removeTags`.
+Dropping one on purpose is for the operator or engine code that means to close
+the loop by hand: the bridge's `PATCH /api/tasks/{id}` takes
+`allowDroppingEngineTags: true`, and the DAL's `update_task` takes
+`allow_dropping_engine_tags=True`. The agent tool and the MCP server do not
+offer it. The set is defined once, in
+`robothor/crm/task_tags.py` (`ENGINE_OWNED_TAGS`, `ENGINE_OWNED_TAG_PREFIXES`);
+code that writes or matches those tags imports it from there.
+
+A call that touches tags returns the task's tags after the edit and the
+engine-owned tags it kept that it would otherwise have dropped:
+
+```json
+{"success": true, "id": "<task id>", "tags": ["thread", "escalation"], "kept_engine_tags": ["escalation"]}
+```
+
+A call without tag arguments returns `{"success": ..., "id": ...}` as before.
+A tag argument that is not a list of strings is refused before anything is
+written. The same tag arguments and result apply to the MCP server's
+`update_task` and to the bridge's `PATCH /api/tasks/{id}`.
 
 ---
 

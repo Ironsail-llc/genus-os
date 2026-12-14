@@ -448,8 +448,13 @@ def builtin_handlers() -> dict[str, Any]:
     return all_handlers
 
 
+#: Plugin tools their package declared outward, from the load below.
+_plugin_outward: frozenset[str] = frozenset()
+
+
 def _collect_handlers() -> dict[str, Any]:
     """Every tool the engine can dispatch: core's, then the plugins'."""
+    global _plugin_outward
     all_handlers = builtin_handlers()
 
     # Third-party tools, last and never over the top of ours. `reserved_names`
@@ -462,6 +467,7 @@ def _collect_handlers() -> dict[str, Any]:
     for failure in plugins.failures:
         logger.warning("Plugin %r not loaded: %s", failure.name, failure.reason)
     all_handlers.update(plugins.tools)
+    _plugin_outward = frozenset(plugins.outward)
     return all_handlers
 
 
@@ -481,6 +487,17 @@ def _get_handlers() -> dict[str, Any]:
         _handler_map = _collect_handlers()
         _handler_map_generation = current
     return _handler_map
+
+
+def plugin_outward_tools() -> frozenset[str]:
+    """Plugin tools their package declared outward, from the load that
+    registered them (built-in names reserved). Never raises."""
+    try:
+        _get_handlers()
+    except Exception as exc:  # noqa: BLE001 - one broken package is not an outage
+        logger.warning("plugin outward classification unavailable: %s", type(exc).__name__)
+        return frozenset()
+    return _plugin_outward
 
 
 #: An argument name looks like an identifier: short, no spaces. A KeyError on
@@ -873,6 +890,12 @@ async def _execute_tool(
         # Its own tenant: the same action as the call without `tenant`, so it
         # is reserved under the arguments the handler is given.
         args, crossing = crossing.args, None
+
+    # ── An agent in shadow mode: an outward call is recorded, not run ──
+    from robothor.engine.agent_mode import shadowed
+
+    if (held := shadowed(name, args, agent_id=agent_id)) is not None:
+        return held
 
     from robothor.engine.runtime.effect_dispatch import invoke
 
