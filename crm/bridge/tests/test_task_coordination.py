@@ -126,6 +126,30 @@ async def test_update_task_auto_resolved_at(test_client):
 
 
 @pytest.mark.asyncio
+async def test_update_task_tag_edits_reach_the_dal_and_are_reported(test_client):
+    """PATCH /api/tasks/{id} with addTags/removeTags edits the current tags."""
+    dal_result = {"success": True, "tags": ["a", "escalation"], "kept_engine_tags": ["escalation"]}
+    with patch("routers.notes_tasks.update_task", return_value=dal_result) as mock_update:
+        with patch("routers.notes_tasks.publish"):
+            r = await test_client.patch(
+                f"/api/tasks/{uuid.uuid4()}",
+                json={
+                    "addTags": ["a"],
+                    "removeTags": ["escalation"],
+                    "allowDroppingEngineTags": True,
+                },
+            )
+    assert r.status_code == 200
+    kwargs = mock_update.call_args.kwargs
+    assert kwargs["add_tags"] == ["a"]
+    assert kwargs["remove_tags"] == ["escalation"]
+    assert kwargs["allow_dropping_engine_tags"] is True
+    body = r.json()
+    assert body["tags"] == ["a", "escalation"]
+    assert body["kept_engine_tags"] == ["escalation"]
+
+
+@pytest.mark.asyncio
 async def test_update_task_not_found(test_client):
     """PATCH /api/tasks/{id} returns 404 when task doesn't exist."""
     with patch("routers.notes_tasks.update_task", return_value=False):

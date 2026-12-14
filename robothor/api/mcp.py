@@ -604,44 +604,28 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "list_tasks",
-            "description": "List tasks, optionally filtered by status, person, agent, tags, or priority.",
+            "description": "List tasks with optional filters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "status": {"type": "string", "description": "Filter by status"},
-                    "personId": {"type": "string", "description": "Filter by person UUID"},
-                    "assignedToAgent": {
-                        "type": "string",
-                        "description": "Filter by assigned agent",
-                    },
-                    "createdByAgent": {"type": "string", "description": "Filter by creating agent"},
-                    "priority": {"type": "string", "description": "Filter by priority"},
+                    "status": {"type": "string"},
+                    "personId": {"type": "string"},
+                    "assignedToAgent": {"type": "string"},
+                    "createdByAgent": {"type": "string"},
+                    "priority": {"type": "string"},
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Filter by tags (containment)",
+                        "description": "Containment filter",
                     },
-                    "excludeResolved": {"type": "boolean", "description": "Exclude resolved tasks"},
-                    "requiresHuman": {
-                        "type": "boolean",
-                        "description": "Filter by requires_human flag (true/false)",
-                    },
-                    "overdue": {
-                        "type": "boolean",
-                        "description": "Only open tasks past their due time",
-                    },
+                    "excludeResolved": {"type": "boolean"},
+                    "requiresHuman": {"type": "boolean"},
+                    "overdue": {"type": "boolean", "description": "Open tasks past due"},
                     "unowned": {
                         "type": "boolean",
-                        "description": (
-                            "Only open tasks no agent owns, or that wait on a person "
-                            "(requires_human)"
-                        ),
+                        "description": "Open tasks unowned or awaiting human",
                     },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Max results (default 50)",
-                        "default": 50,
-                    },
+                    "limit": {"type": "integer", "default": 50},
                 },
             },
         },
@@ -658,21 +642,31 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "dueAt": {"type": "string"},
                     "followUpAt": {
                         "type": ["string", "null"],
-                        "description": "ISO 8601 with timezone; emits task.due; null clears",
+                        "description": "ISO 8601 tz; emits task.due; null clears",
                     },
                     "personId": {"type": "string"},
                     "companyId": {"type": "string"},
-                    "assignedToAgent": {"type": "string", "description": "Reassign to agent"},
-                    "priority": {"type": "string", "description": "New priority"},
+                    "assignedToAgent": {"type": "string"},
+                    "priority": {"type": "string"},
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "New tags",
+                        "description": "Replaces all but escalation/case:*",
                     },
-                    "resolution": {"type": "string", "description": "Resolution summary"},
+                    "addTags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Add",
+                    },
+                    "removeTags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Remove",
+                    },
+                    "resolution": {"type": "string"},
                     "requiresHuman": {
                         "type": "boolean",
-                        "description": "If true, no automated process can resolve this task",
+                        "description": "Blocks automated resolve",
                     },
                 },
                 "required": ["id"],
@@ -680,39 +674,33 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "delete_task",
-            "description": "Delete a task from the CRM (soft delete).",
+            "description": "Soft-delete a CRM task.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"id": {"type": "string", "description": "Task UUID"}},
+                "properties": {"id": {"type": "string"}},
                 "required": ["id"],
             },
         },
         # CRM Task Coordination
         {
             "name": "resolve_task",
-            "description": "Mark a task as DONE with a resolution summary.",
+            "description": "Mark a task DONE with a resolution summary.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string", "description": "Task UUID"},
-                    "resolution": {
-                        "type": "string",
-                        "description": "What was done to complete the task",
-                    },
+                    "id": {"type": "string"},
+                    "resolution": {"type": "string"},
                 },
                 "required": ["id", "resolution"],
             },
         },
         {
             "name": "list_agent_tasks",
-            "description": "List tasks assigned to a specific agent, ordered by priority.",
+            "description": "List tasks for an agent, ordered by priority.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "agentId": {
-                        "type": "string",
-                        "description": "Agent ID to get tasks for",
-                    },
+                    "agentId": {"type": "string"},
                     "includeUnassigned": {
                         "type": "boolean",
                         "description": "Include unassigned tasks",
@@ -1510,9 +1498,16 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             "assignedToAgent": "assigned_to_agent",
             "priority": "priority",
             "tags": "tags",
+            "addTags": "add_tags",
+            "removeTags": "remove_tags",
             "resolution": "resolution",
             "requiresHuman": "requires_human",
         }
+        from robothor.crm.task_tags import task_tag_args_error, task_update_result
+
+        bad = task_tag_args_error(arguments)
+        if bad is not None:
+            return bad
         kwargs = {
             dal_key: arguments[arg_key]
             for arg_key, dal_key in field_map.items()
@@ -1528,7 +1523,7 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
                 return {"error": follow_up_error}
             kwargs["follow_up_at"] = follow_up_at  # None clears it
         ok = update_task(tid, **kwargs)
-        updated: dict[str, Any] = {"success": ok, "id": tid}
+        updated = task_update_result(tid, ok)
         if "follow_up_at" in kwargs and update_succeeded(ok):
             when = kwargs["follow_up_at"]
             updated["followUpAt"] = when.isoformat() if when is not None else None

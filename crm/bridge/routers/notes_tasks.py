@@ -251,6 +251,9 @@ def api_update_task(
         "assignedToAgent": "assigned_to_agent",
         "priority": "priority",
         "tags": "tags",
+        "addTags": "add_tags",
+        "removeTags": "remove_tags",
+        "allowDroppingEngineTags": "allow_dropping_engine_tags",
         "parentTaskId": "parent_task_id",
         "resolution": "resolution",
         "objective": "objective",
@@ -275,8 +278,10 @@ def api_update_task(
         return JSONResponse(result, status_code=422)
     if result:
         response = {"success": True, "id": task_id}
-        if isinstance(result, dict) and "warning" in result:
-            response["warning"] = result["warning"]
+        if isinstance(result, dict):
+            for key in ("warning", "tags", "kept_engine_tags"):
+                if key in result:
+                    response[key] = result[key]
         publish(
             "agent",
             "task.updated",

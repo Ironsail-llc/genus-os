@@ -80,6 +80,7 @@ class TestCreateTask:
 
 def _row(assignee):
     return {
+        "status": "TODO",
         "assigned_to_agent": assignee,
         "tags": ["desk"],
         "person_id": "p-1",
