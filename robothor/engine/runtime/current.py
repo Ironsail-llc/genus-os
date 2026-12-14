@@ -226,6 +226,8 @@ def run_identity(run: Any) -> dict[str, Any]:
         "budget_id": context.budget_id if context else (goal.attempt if goal else None),
         "deadline": context.deadline.isoformat() if context and context.deadline else None,
     }
+    if getattr(run, "agent_mode", ""):  # off / shadow / live (robothor/engine/agent_mode.py)
+        identity["mode"] = run.agent_mode
     if getattr(run, "capability_tier", ""):
         identity["capability_tier"] = {
             "tier": run.capability_tier,

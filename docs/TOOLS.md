@@ -375,6 +375,25 @@ push gets what the tool's deadline leaves after its other steps (at most 70s;
 instead of being cancelled mid-flight. A deadline too short to push and verify
 refuses before sending anything and names `tool_timeout_seconds`.
 
+## Tools that act outside the platform
+
+Some tools reach a person or write in an external system: the connected
+mail, calendar and chat writes, tracker and code-host writes, `git_push`,
+`create_pull_request`, `claude_code_publish`, `pr_review_finalize`,
+`pr_review_work`, `make_call`, `send_file`, `escalate_case`, `mcp_call_tool`,
+`federation_trigger`, `org_tool_write`, `run_workflow`, `browser` and the
+desktop input tools (`OUTWARD_TOOLS` in `robothor/engine/tools/constants.py`).
+Four more kinds count: a `create_task` or `update_task` call that names an
+agent in `assignedToAgent` (it starts that agent's run on the task), a plugin
+tool its plugin declares `outward`, an MCP adapter tool its bundle did not
+declare read-only, and an `exec` or
+`execute_code` call the act/observe classifier reads as a remote write (an
+HTTP POST/PUT/PATCH/DELETE, a body sent to a host). An
+agent in `shadow` mode records these calls instead of running them and gets a
+`{"shadow": true, "executed": false, ...}` result; every other tool runs as
+usual ([Agent Builder](AGENT_BUILDER.md#shadow-mode)). A new built-in tool
+that sends or writes outside the platform belongs in that set.
+
 ## The catalogue
 
 ### Cases: `list_tasks` with `overdue` and `unowned`
