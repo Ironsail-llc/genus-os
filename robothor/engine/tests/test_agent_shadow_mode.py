@@ -151,6 +151,21 @@ class TestClassification:
         ):
             assert not outward.is_outward(name, {}), name
 
+    def test_escalating_a_case_is_outward(self):
+        """An escalation starts another agent on a case: a shadow agent's is held."""
+        assert outward.is_outward("escalate_case", {"caseKey": "k-1"})
+
+    @pytest.mark.parametrize("tool", ["create_task", "update_task"])
+    def test_a_task_naming_an_agent_is_outward(self, tool):
+        """Naming an agent starts that agent's run on the task: held in shadow."""
+        assert outward.is_outward(tool, {"title": "t", "assignedToAgent": "helper"})
+
+    @pytest.mark.parametrize("tool", ["create_task", "update_task"])
+    @pytest.mark.parametrize("assignee", [None, "", "   "])
+    def test_a_task_naming_no_agent_is_a_record(self, tool, assignee):
+        args = {"title": "t"} if assignee is None else {"title": "t", "assignedToAgent": assignee}
+        assert not outward.is_outward(tool, args)
+
     def test_a_remote_write_from_the_shell_is_outward_a_local_command_is_not(self):
         assert outward.is_outward("exec", {"command": "curl -X POST https://api.example.com/x"})
         assert not outward.is_outward("exec", {"command": "ls -la"})
