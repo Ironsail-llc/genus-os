@@ -860,10 +860,13 @@ class RunFinalizationMixin:
             from robothor.engine.models import RunStatus
             from robothor.engine.task_completion import (
                 close_run_task,
+                handed_off,
                 keep_completed_task_open,
                 read_run_task,
             )
 
+            if handed_off(run):
+                return
             if run.status in _ERROR_STATUSES:
                 from robothor.engine.run_task_outcome import record_unsuccessful_run
 
