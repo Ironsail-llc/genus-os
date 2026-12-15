@@ -14,7 +14,7 @@ from typing import Any
 
 __all__ = ["REVIEW_OUTPUT_SCHEMA", "SEVERITIES", "review_output_schema", "validate_review_output"]
 
-SEVERITIES: tuple[str, ...] = ("blocker", "major", "minor", "nit")
+SEVERITIES: tuple[str, ...] = ("blocker", "major", "medium", "minor", "nit")
 _VERDICTS = ("APPROVE", "COMMENT", "REQUEST_CHANGES")
 _PRIOR_STATUSES = ("resolved", "accepted", "partially_resolved", "unresolved")
 

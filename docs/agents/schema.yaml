@@ -207,6 +207,16 @@ recommended:
       `tools_allowed`. An agent with an explicit `tools_allowed` names opt-in
       tools there instead. `tools_denied` still wins.
     example: ["claude_code_start", "claude_code_wait"]
+  skills:
+    type: list[string]
+    description: >
+      The skills this agent gets, by name. Absent: every skill on the instance,
+      as before. A list: the skill catalogue in the system prompt, and what
+      list_skills, skill_view and invoke_skill answer for this agent, are only
+      these (still filtered by the skill tools the agent holds and by each
+      skill's tools_required). An empty list: no skills. A name no skill on
+      the instance answers to fails the manifest checks, like an unknown tool.
+    example: ["intake-triage", "refund-policy"]
   tools_eager:
     type: list[string]
     default: []
@@ -266,6 +276,10 @@ optional:
     type: list[string]
   escalates_to:
     type: string
+    description: >-
+      Agent ID the escalate_case tool hands a case to: it creates a task
+      assigned to that agent, tagged escalation, with the case in its body.
+      Without it escalate_case returns an error.
   downstream_agents:
     type: list[string]
   teams:
@@ -315,7 +329,21 @@ optional:
           seconds and doubles every 10 tries up to a minute; up to 80 tries,
           about 50 minutes, on a budget separate from failed-run retries,
           then parked in the stream's dead-letter queue, which nothing drains
-          automatically. Default drops the event.
+          automatically. Default drops the event. A crm task.assigned hook
+          always waits like this: an assignment is never dropped.
+      match:
+        type: object
+        description: >-
+          Payload fields the event must carry, each with exactly this value;
+          every entry must match. A key may be a dotted path into nested
+          objects (order.site.region). A list field (tags) matches when it
+          holds the value, or every value of a list: match {tags: example-tag}.
+          Without it the hook fires on stream and
+          event type alone. A hook whose match is not a mapping is skipped.
+          The usual one: stream crm, event_type task.assigned, match
+          {assigned_to_agent: <this agent's id>} starts the agent once per
+          task assigned to it (never for a task it assigned to itself), with
+          the task id in its message and the event wrapped as untrusted data.
   streams:
     read:
       type: list[string]
@@ -362,6 +390,22 @@ optional:
       Declarative list of secret keys this agent depends on. Validated by
       validate_agents.py (check M) and cross-referenced by vault audit.
     example: ["OPENROUTER_API_KEY", "ROBOTHOR_TELEGRAM_BOT_TOKEN"]
+  mode:
+    type: string
+    enum: ["off", "shadow", "live"]
+    default: live
+    description: >
+      Whether the agent acts. `live` (the default) is ordinary behaviour.
+      `shadow` runs the agent as normal, with reads and internal records, but
+      any tool call that would act outside the platform (a message to a
+      person, a write in an external system) is recorded on the run step with
+      its full arguments and not executed; the model is told it was recorded
+      in shadow. `off` does not run the agent: a run or workflow step that
+      targets it ends `skipped` with "Not run". Write `"off"` quoted (a bare
+      off is read as false, which the loader also takes as off). An operator
+      overrides it without a release in `.robothor/config.yaml` under the
+      agent's id (or `_all`). A sub-agent is never less cautious than the run
+      that spawned it.
   role:
     type: string
     description: >

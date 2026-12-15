@@ -158,6 +158,50 @@ steps:
 Branches may be any step type except `condition`, `approval`, and nested
 `parallel` — flow control stays at the top level, enforced at load.
 
+#### Reading fields from an agent step's answer
+
+An `agent` step's answer is always in `steps.<id>.output_text`. When that
+answer is exactly one JSON object, the parsed object is also in
+`steps.<id>.tool_output`, so a later step reads a field directly instead of
+parsing the text itself:
+
+```yaml
+  - id: decide
+    type: agent
+    agent_id: triage-analyst
+    message: 'Reply with only {"action": "send" | "wait", "subject": "..."}'
+
+  - id: route
+    type: condition
+    input: "{{ steps.decide.tool_output.action }}"
+    branches:
+      - when: "value == 'send'"
+        goto: send
+      - otherwise: true
+        goto: done
+
+  - id: send
+    type: tool
+    tool_name: send_note
+    tool_args:
+      subject: "{{ steps.decide.tool_output.subject }}"
+```
+
+"Exactly one JSON object" means: once leading and trailing whitespace is
+removed, the answer is a single `{...}` object, or a single fenced code block
+(tagged `json` or untagged) that holds one. Anything else (prose, prose around
+the object, two objects or two blocks, an array, a number, a string, invalid
+JSON, an object holding `NaN` or `Infinity`) leaves `tool_output` unset, the step still completes, and a template
+reading `tool_output.<field>` renders empty. The object is stored on the run's
+step row under the same 64 KB cap as a tool step's output: above it the row
+holds a truncation marker (`_truncated`, `original_bytes`, `preview`). Within
+one uninterrupted run, later steps read the whole object; a run that resumes
+after an interruption reads the stored copy, so above the cap it gets the
+marker, not the object. Keep agent answers that later steps depend on well
+under 64 KB. The parsed answer is
+data only: a key such as `approval_rejected` in it never stops the run, since
+only an `approval` step's decision can.
+
 #### Triggered by an event
 
 A `hook` trigger runs the workflow when a matching event lands on a stream,
@@ -189,6 +233,11 @@ at most as many events as an event stream does (`EVENT_BUS_MAXLEN`, default
 10,000); past that, further events go to `<stream>:dlq`, with an error in the
 log.
 
+A trigger may add `match:`, payload fields the event must carry with those
+exact values (dotted paths allowed), to run the workflow for some events of
+the type only. A list field such as `tags` matches when it holds the value
+(`match: {tags: example-tag}`); see [Event Bus](event-bus.md#webhook-ingress).
+
 ```yaml
 id: order-events
 triggers:
@@ -216,8 +265,9 @@ lands a moment after another waits for the run before it to finish. Every step m
 to run twice at once, since two events can be in the same step together. A
 concurrent workflow has no `agent` steps, only tool steps and the steps that
 route between them (condition, transform, parallel): an agent step runs one at
-a time per agent and is skipped while that agent is busy, so an overlapping run
-would drop it and still be recorded as completed.
+a time per agent, so a burst of overlapping runs would all wait on the one busy
+agent (see [Busy agents](#busy-agents) below). To run an agent per event at
+once, use a `concurrency_key` instead.
 The setting covers every run of the workflow, whichever trigger starts it, and
 the tool-call rate limit (below) still defers a run as usual. Its runs take a
 slot in the `hooks` execution lane, not the background lane, so a burst of
@@ -245,6 +295,72 @@ steps:
 
 An engine older than this setting ignores it and runs the workflow one run at
 a time, as before.
+
+##### One run per key: `concurrency_key`
+
+A workflow may set a top-level `concurrency_key`, a template rendered against
+the run's context like any step field, usually a field of the event:
+
+```yaml
+id: example-case-intake
+concurrency_key: "{{ event.payload.case_id }}"
+triggers:
+  - type: hook
+    stream: platform
+    event_type: platform.case.updated
+
+steps:
+  - id: handle
+    type: agent
+    agent_id: example-handler
+    message: "Handle case {{ event.payload.case_id }}"
+```
+
+At most one run per rendered key is in flight; runs for different keys run at
+the same time. An event whose key is busy waits in the workflow's backlog
+behind the earlier events of that key and runs after them, in arrival order;
+it is never dropped, and events for other keys that arrive after it are not
+held up by it. The engine holds at most 100 of a workflow's keyed events in
+memory, waiting or running; the rest wait in Redis. So a key with a deep
+backlog (100 or more events) can hold up other keys' later events until its
+own drain. Every event goes through the backlog, so `requeue_if_busy` is
+implied. At most 100 keys run at once, and the runs take slots in the `hooks`
+lane, so `ROBOTHOR_LANE_HOOKS_LIMIT` bounds them too. A cron or manual run of the
+workflow renders the key against its own context and takes the same per-key
+lock: while a run for that key is in flight it is skipped as "workflow already
+running", as an unkeyed workflow's would be.
+
+A key that does not render (the field is missing or empty, or the expression
+fails) fails the run with an error naming `concurrency_key`; the run is
+recorded and the event is not retried. It never falls back to a shared key.
+
+A keyed workflow may have `agent` steps. Each run's agent step runs under a
+lock of its own run, the way a sub-agent spawn does, so the same agent runs
+once per key at the same time; the agent's own single-instance lock stays with
+its cron, heartbeat, hook and chat runs, which are not held up by a keyed
+workflow's steps nor hold them up. This holds for an isolated agent
+(`schedule.session_target: isolated`, the default). A persistent session is one
+conversation, so a `persistent` agent's step takes the agent's own lock and
+waits for it like any busy agent ([Busy agents](#busy-agents)): such an agent
+serves one key at a time. `concurrency_key` cannot be combined with
+`concurrent: true` on a trigger: the workflow does not load.
+
+##### Busy agents
+
+In any workflow, an agent step whose agent is already running (a cron run, a
+chat, another workflow's step) waits for it: it looks again after half a
+second, then at doubling intervals up to every 5 seconds, until the workflow's
+`timeout_seconds` is a second from spent. While it waits the run gives its
+execution-lane slot back and queues for one again once the agent is free, so
+the run it waits for (a cron run takes its agent's lock before its slot) is
+never stuck behind it; parallel branches of one run share its slot, which
+is taken back once the last waiting branch is done, and an agent run a branch
+starts meanwhile takes a slot of its own. If the agent is still busy then, the
+run does not queue for its slot again (agent runs it starts later take their
+own), and the step fails with "Agent <id> busy", and the step's `retry_count` and
+`on_failure` apply as for any other failure (`on_failure: skip` records it
+skipped with that reason). A step is never skipped silently because its agent
+was busy, and a run whose agent step did not run never reads completed.
 
 The payload comes from outside: a tool that receives it validates what it
 is given.
@@ -736,6 +852,127 @@ curl -XPOST localhost:18800/api/admin/scheduler/reconcile   # needs engine:contr
 The watchdog reconciles every five minutes anyway, so a restart is never
 required — it is just the impatient version of waiting.
 
+### Shadow mode
+
+Shadow mode is an optional way to watch what an agent would do before it acts,
+for instance while you try it beside today's work. It is not a required step:
+an agent with no `mode` is `live`. The top-level manifest key `mode` decides:
+
+| `mode` | What happens |
+| --- | --- |
+| `live` (default) | The agent runs and acts. |
+| `shadow` | The agent runs as normal: it reasons, reads, and makes internal records (CRM, memory, knowledge). A tool call that would act **outside** the platform is not executed. |
+| `"off"` | The agent does not run, and nothing is delivered for it. A run or workflow step that targets it ends with "Not run: agent '…' is switched off (mode: off)", never "completed". Quote it: a bare `off` is YAML for false (which the loader also reads as off). |
+
+Outward means a message to a person or a write in an external system: the
+connected mail, calendar and chat sends, tracker and code-host writes,
+`git_push`, `make_call`, `send_file`, `escalate_case`, a `create_task` or
+`update_task` call that names an agent in `assignedToAgent` (it starts that
+agent's run on the task), MCP and federated calls, a child
+tenant's write tools, `run_workflow`, the browser and desktop input, any MCP
+adapter tool not declared read-only, every plugin tool its plugin declares
+`outward` ([Plugins](PLUGINS.md#a-tool-that-acts-outside-the-platform)), and
+an `exec`/`execute_code` call the act/observe classifier reads as a remote
+write (an HTTP POST/PUT/PATCH/DELETE, a body sent to a host). Reads,
+`web_fetch` and `web_search`, and messages between agents are not outward.
+A call a snippet makes through `execute_code` meets the same check.
+
+**The run's own reply is held too.** Nothing a shadow agent says reaches a
+person outside the platform. Its final text is kept on the run
+(`agent_runs.output_text`) with `delivery_status = "shadow"`, and:
+
+- announce delivery sends nothing (any `delivery.channel`), and a heartbeat
+  sends no status ping;
+- on a messaging platform (Telegram, Slack, any plugin channel) the sender gets
+  no reply, no streamed text and no progress, and the turn is not saved to the
+  conversation's history;
+- a service caller on the chat API gets an empty final text and no stream.
+
+The one place the reply is shown: a signed-in member talking to the agent in
+the platform's own chat (the Helm, a `webchat` turn by a person rather than a
+service account). That person is inside the platform and is the one rehearsing
+the agent, so they see the run as it happens and its delivery status is the
+usual one.
+
+What shadow does not hold:
+
+- **Telegram's `/plan` and `/deep` commands.** These operator commands send
+  their result straight to the chat that gave them; use them on a shadow agent
+  only from the operator's own chat.
+- **The chat API's deep-reasoning endpoint.** It returns its result directly;
+  a service caller should not run a shadow agent through it.
+- **A messaging channel's "thinking" placeholder.** The channel may show it
+  before the run starts; it carries nothing the agent wrote.
+- **Every shell send.** Only the act/observe classifier judges a shell call;
+  it is not a sandbox. A command that sends some other way (`git push`, `ssh`,
+  a mail CLI) still runs, so give a shadow agent `exec` knowingly.
+- **What a live agent does next.** A task or notification a shadow agent
+  creates is an internal record; a live agent that picks it up acts on it.
+
+A shadowed call is recorded on the run step like any other tool call, under
+its own tool name, with its complete arguments (credentials redacted as
+always), and returns to the model:
+
+```json
+{"shadow": true, "recorded": true, "executed": false, "tool": "<name>",
+ "note": "Not executed: this agent is in shadow mode. ..."}
+```
+
+Run verification treats that step as not done, so an "I sent it" against it
+is never verified. To list what an agent would have done, select its tool
+steps whose `tool_output` has `"shadow": true`.
+
+**Switching without a release.** The operator's `.robothor/config.yaml` in
+the workspace has the last word, read at the start of each run through the
+same project-override loader as every other key in that file (it reloads when
+the file's modification time changes). An entry with no `mode`, or a blank
+one, changes nothing. A file that cannot be read or is not YAML, and an entry
+that is not a mapping, are ignored with a warning: every agent keeps its
+manifest's mode.
+
+```yaml
+my-agent:
+  mode: live      # promote it
+_all:
+  mode: shadow    # or hold every agent that has no entry of its own
+```
+
+An entry replaces the manifest's mode in either direction: `_all: {mode:
+shadow}` also starts an agent whose manifest says `"off"`, and `_all: {mode:
+live}` promotes every shadow manifest. Give such an agent its own entry.
+
+**Down the tree.** A run started inside a shadow run (a spawned sub-agent) is
+in shadow whatever its own mode says: shadow only widens, never narrows to
+live. A workflow `tool` step names no agent and is never shadowed; to rehearse
+a workflow, put its outward work in an agent step.
+
+**Reading the mode later.** Every run records the mode it actually ran in,
+after the operator file and the parent rule: `agent_runs.runtime_context->>'mode'`
+is `live`, `shadow` or `off`. An `off` agent leaves no run row; its workflow
+step carries the value instead. In a workflow, a later step reads an agent
+step's mode as `{{ steps.<step_id>.mode }}`, the same three values. For
+example, a closing `tool` step can pass it on so it does not act on a rehearsal:
+
+```yaml
+steps:
+  - id: draft
+    type: agent
+    agent_id: my-agent
+    message: "Answer the case"
+  - id: close
+    type: tool
+    tool_name: update_task
+    tool_args:
+      id: "{{ trigger.task_id }}"
+      resolution: "draft ran in {{ steps.draft.mode }} mode"
+```
+
+An `off` agent step still ends `failed` ("Not run"), and its `mode` is `off`.
+An `off` agent sends nothing anywhere: no delivery, no channel or Telegram
+reply (not even its "Not run" reason), and no chat API text. Its run ends
+`skipped`, which is not a failure: it touches no task and adds no failure
+tag.
+
 ### Step 5 (or instead of 1–4): the Helm's agent builder
 
 `/api/agent-manifests` is the same flow from the browser, with no ssh session
@@ -943,6 +1180,33 @@ tools_allowed: [exec, read_file, write_file, search_memory, store_memory, list_m
 ```yaml
 tools_allowed: [exec, read_file, write_file, web_fetch, create_message, log_interaction, list_my_tasks, update_task, resolve_task]
 ```
+
+### Skills per agent
+
+Skills are one library for the whole instance (the bundled `agents/skills/`
+plus the instance's `brain/skills/`). By default every agent that holds a skill
+tool (`invoke_skill`, `skill_view`, `list_skills`) sees all of them, less any
+whose `tools_required` it does not hold. A narrow agent usually needs two or
+three. Name them with a top-level `skills:` list:
+
+```yaml
+tools_allowed: [read_file, skill_view, invoke_skill, create_task]
+skills: [intake-triage, refund-policy]
+```
+
+| `skills:` | What the agent gets |
+|-----------|---------------------|
+| absent | every skill, exactly as before |
+| a list | only those skills: in the system prompt's catalogue, and in what `list_skills`, `skill_view` and `invoke_skill` answer for it. A skill outside the list answers *not found*, and the list of available skills it returns names only the listed ones |
+| `[]` | no skills: no catalogue, and every skill answers *not found* |
+
+The list narrows, it never grants: a listed skill whose `tools_required` the
+agent does not hold is still left out, and the agent still needs a skill tool.
+A listed skill's `depends_on` prerequisites are still prepended when it is
+invoked, listed or not. A name no skill on the instance answers to fails manifest
+check `S`, the same way an unknown name in `tools_allowed` fails check `D`.
+`skills:` limits what an agent sees; to carry skills inside an exported bundle,
+also name them under `requires.skills` (below).
 
 ---
 
@@ -1266,8 +1530,11 @@ install-from-a-path or a URL is CLI-only.
 Agents returning machine-consumed objects can declare `model.response_format:
 json_object`. The runner requests JSON mode for both streaming and non-streaming
 calls, including model fallbacks, and asks for one final object without Markdown
-or trailing commentary. The default is `text`; concurrent agents keep their own
-format. Choose primary and fallback models that support the provider's JSON mode.
+or trailing commentary. OpenAI refuses JSON mode unless an input message names
+JSON (system text does not count), so when no user message contains the word the
+engine adds "Respond with a single JSON object." to the last one; the same
+applies to the planner, verifier, compaction and workflow LLM steps. The default
+is `text`; concurrent agents keep their own format. Choose primary and fallback models that support the provider's JSON mode.
 Tool calls remain available. JSON mode controls syntax, not business correctness:
 validate the result against the workflow's schema and evidence rules before
 accepting it. A truncated or unsupported response still fails validation.

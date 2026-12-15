@@ -177,10 +177,17 @@ it — and recomputes the verdict (`robothor/pr_review/policy.py`):
   findings are tracked by the inline comment id GitHub gave each one, mapped
   by posting order, so two findings on one line never share an id;
 - `APPROVE` whenever nothing blocking remains, whatever the model proposed;
-- only `blocker` and `major` findings are posted. A `minor` or `nit` the model
-  returns anyway is dropped (logged, never posted or carried into the next
-  re-review), so a pull request never gets a new round of polish requests on
-  every push;
+- `blocker` and `major` findings are posted, each as an inline comment. Up to
+  three `medium` findings (a real defect that should not stop the merge on its
+  own: an unlikely edge case, a swallowed failure, a missing test for a new
+  branch) are posted in the review body under "Non-blocking (for awareness)".
+  A medium never changes the verdict, opens no thread and is not carried into
+  the next re-review; on a re-review one is raised only in the commits since
+  the last review. A fourth medium, and any `minor` or `nit` the model returns
+  anyway, is dropped (logged, never posted), so a pull request never gets a
+  new round of polish requests on every push. A team that keeps its own
+  guidelines file adds a `medium` definition to it to get them: without one
+  the reviewer reports none;
 - with `ROBOTHOR_PR_REVIEW_REQUIRE_TICKET=true`, a pull request with no ticket
   key in its title, branch, description or commit messages gets a blocking
   `[no-ticket]` finding.

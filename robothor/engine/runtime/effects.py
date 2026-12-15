@@ -51,7 +51,18 @@ class EffectScope(Protocol):
 # Tools whose uncertain effects a host-owned verifier can read back and settle
 # (task_recovery, note_recovery). Defined here, not in effect_recovery, because
 # begin() needs it and effect_recovery imports this module.
-READBACK_TOOLS: frozenset[str] = frozenset({"create_task", "create_note"})
+# The four CRM writes keyed by an outside reference read back by that
+# reference (crm_ref_recovery).
+READBACK_TOOLS: frozenset[str] = frozenset(
+    {
+        "create_task",
+        "create_note",
+        "create_message",
+        "create_conversation",
+        "resolve_person_by_identifier",
+        "resolve_company_by_identifier",
+    }
+)
 
 # Tools the agent drives directly and whose result it can usually check itself:
 # list the directory, read the file back, look at the page again. They are NOT
@@ -65,6 +76,22 @@ READBACK_TOOLS: frozenset[str] = frozenset({"create_task", "create_note"})
 # benchmark_sandbox.EXTERNAL_SIDE_EFFECT_TOOLS: that set is the benchmark's
 # deny-list and deliberately includes exec and file writes.
 HOST_LOCAL_TOOLS: frozenset[str] = frozenset({"exec", "execute_code", "browser", "write_file"})
+
+# Work inside the engine, not a write to an outside system: starting
+# sub-agents, and handing an agent a skill's text (invoke_skill, kept out of
+# the read-only table only so plan mode and the benchmark withhold it). Never
+# recorded as a fenced effect (effect_dispatch), so an engine stop inside the
+# call, or two runs of one workflow (one principal) making it at once, cannot
+# fence the principal's later calls. What a spawned agent sends outward is
+# recorded under its own run, as any agent's is.
+ENGINE_INTERNAL_TOOLS: frozenset[str] = frozenset({"spawn_agent", "spawn_agents", "invoke_skill"})
+
+# Tools that report work rather than do it: escalate_case hands a case to the
+# caller's escalation agent, send_notification writes a note to another
+# agent's inbox. Another tool's unknown write in the same request or
+# goal does not hold one back (begin(), fence 2); its own unknown calls still
+# do. Core tools only, and a plugin cannot add one.
+REPORTING_TOOLS: frozenset[str] = frozenset({"escalate_case", "send_notification"})
 
 # How long an uncertain effect from a tool with no verifier fences a reworded
 # call of the same tool, on the same target, in a later request. Every other tool (mail, calendar,
@@ -250,7 +277,11 @@ def begin(
         #    any request, for as long as it is unresolved: never send twice;
         # 2. any uncertain write in this request, goal or goal family: a goal's
         #    family is reconciled by the goal machinery, and within one request
-        #    the agent must not route around an action it just lost track of;
+        #    the agent must not route around an action it just lost track of.
+        #    A reporting tool (REPORTING_TOOLS) is held here only by its OWN
+        #    uncertain rows on the same target (the whole tool when it declares
+        #    none), in every scope: reporting another tool's unknown write is
+        #    not that write, but a reworded repeat of the report is;
         # 3. across requests, the same tool on the same TARGET (what the write
         #    acts on; effect_tools.target_of), however it is worded: a reworded
         #    "send that again" must wait. Unbounded for tools a verifier settles,
@@ -261,15 +292,20 @@ def begin(
         #    argument through. Every other tool, and any row with no target_key
         #    (recorded before targets were, or for a tool with no declared
         #    target), fences the whole tool, as all of them did before.
+        # A row of a verified tool that its read-back cannot look up (see
+        # effect_tools.READBACK_NEEDS) keeps the window like any unverifiable one.
+        unreadable, unreadable_params = effect_tools.unreadable_rows_sql()
         cur.execute(
-            """SELECT id,tool_name,target,fingerprint,goal_id,created_at
+            f"""SELECT id,tool_name,target,fingerprint,goal_id,created_at
                FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
                AND (state IN ('prepared','dispatching','uncertain') AND fingerprint=%s
-                 OR state='uncertain' AND (request_id=%s OR goal_id=%s OR budget_id=%s
+                 OR state='uncertain' AND (((request_id=%s OR goal_id=%s OR budget_id=%s)
+                     AND (NOT %s OR (tool_name=%s AND (%s OR target_key IS NULL OR target_key=%s))))
                    OR (goal_id IS NULL AND budget_id IS NULL AND tool_name=%s AND NOT %s
                        AND (%s OR target_key IS NULL OR target_key=%s)
-                       AND (%s OR updated_at > now() - %s::interval))))
-               ORDER BY created_at LIMIT 1""",
+                       AND ((%s AND NOT {unreadable})
+                            OR updated_at > now() - %s::interval))))
+               ORDER BY created_at LIMIT 1""",  # noqa: S608 - constant SQL fragment
             (
                 context.tenant_id,
                 context.principal_id,
@@ -277,11 +313,16 @@ def begin(
                 context.request_id,
                 context.goal_id,
                 context.budget_id,
+                tool_name in REPORTING_TOOLS,
+                tool_name,
+                effect_tools.fences_whole_tool(tool_name),
+                key,
                 tool_name,
                 tool_name in HOST_LOCAL_TOOLS,
                 effect_tools.fences_whole_tool(tool_name),
                 key,
                 effect_tools.has_verifier(tool_name),
+                *unreadable_params,
                 UNCERTAIN_FENCE_WINDOW,
             ),
         )

@@ -753,9 +753,12 @@ _CRM_WRITE_TOOLS = frozenset(
         "merge_people",
         "merge_contacts",
         "set_affiliation",
+        "resolve_person_by_identifier",
+        "resolve_company_by_identifier",
         "create_note",
         "update_note",
         "delete_note",
+        "create_conversation",
         "create_message",
         "record_resolution",
         "link_identity",
@@ -965,6 +968,8 @@ def step_succeeded(step: Any) -> bool:
         if output.get("error"):
             return False
         if output.get("success") is False:
+            return False
+        if output.get("shadow") is True:  # recorded in shadow mode, never run
             return False
     return True
 

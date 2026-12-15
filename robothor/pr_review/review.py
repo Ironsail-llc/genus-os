@@ -47,7 +47,13 @@ from robothor.pr_review.intake import (
     post_only,
     replies_pending,
 )
-from robothor.pr_review.policy import decide_verdict, extract_ticket_key, is_blocking
+from robothor.pr_review.policy import (
+    MAX_MEDIUM_POSTED,
+    decide_verdict,
+    extract_ticket_key,
+    is_blocking,
+    is_medium,
+)
 from robothor.pr_review.posting import decide_review
 from robothor.pr_review.prompt import (
     APPENDIX_PATHS,
@@ -974,9 +980,11 @@ async def _post(
         require_ticket=cfg.requires_ticket(row.repo),
         ticket_key=context.get("ticket"),
     )
-    # Only blocker and major findings are posted, whatever the model wrote:
-    # minors and nits drew a fresh round of churn on every push.
-    issues = [i for i in decision.issues if is_blocking(i)]
+    # Blocker and major findings are posted, and a few medium ones for
+    # awareness (in the body, never blocking). Minors and nits are dropped,
+    # whatever the model wrote: they drew a fresh round of churn on every push.
+    mediums = [i for i in decision.issues if is_medium(i)][:MAX_MEDIUM_POSTED]
+    issues = [i for i in decision.issues if is_blocking(i) or any(i is m for m in mediums)]
     if len(issues) < len(decision.issues):
         logger.info(
             "pr_review %s: dropped %d non-blocking findings",
@@ -1017,7 +1025,13 @@ async def _post(
         if posted.get("error"):
             return await _fail(cfg, store, chat, row, f"posting failed: {posted['error']}")
         ids = map_comment_ids(issues, posted)
-        recorded = [{**issue, "comment_id": cid} for issue, cid in zip(issues, ids, strict=True)]
+        # A medium is not carried into the next round: only blocking findings
+        # become previous findings a re-review must account for.
+        recorded = [
+            {**issue, "comment_id": cid}
+            for issue, cid in zip(issues, ids, strict=True)
+            if is_blocking(issue)
+        ]
         row.last_review = _record(
             "review",
             {

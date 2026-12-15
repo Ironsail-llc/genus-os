@@ -520,10 +520,12 @@ class TestALateAlbumMember:
 
         monkeypatch.setattr(ta, "ALBUM_WINDOW_SECONDS", 0.05, raising=True)
         gate = asyncio.Event()
+        routing = asyncio.Event()
         routed: list[list[str]] = []
 
         async def slow_route(chat_id, note, rows, user_info, message):
             # Hold the flush open exactly as a real enqueue or DB write would.
+            routing.set()
             await gate.wait()
             routed.append([Path(row["path"]).name for row in rows])
 
@@ -536,7 +538,10 @@ class TestALateAlbumMember:
 
         for uid in ("D01", "D02"):
             await bot.handle_file(message(photo=photo(uid=uid), media_group_id="GX"))
-        await asyncio.sleep(0.15)
+        # Two windows (intake, then album) plus keeping both files: wait for the
+        # flush to reach its route instead of guessing how long that takes.
+        async with asyncio.timeout(10):
+            await routing.wait()
         key = ("100200300", "GX")
         assert key not in bot._album_buffers, "the flush should hold its own copy by now"
 

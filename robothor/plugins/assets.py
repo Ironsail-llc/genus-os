@@ -522,6 +522,7 @@ def parse(manifest_text: str | None, base: Path) -> PluginAssets:
                 kind="workflow",
             )
         )
+    files.extend(_skill_files(base, _list(data, "skills")))
     for entry in _list(data, "files"):
         if not isinstance(entry, dict) or set(entry) - {"src", "dest", "mode"}:
             raise AssetError("Each `files:` entry is a mapping of src, dest and mode.")
@@ -584,6 +585,44 @@ def parse(manifest_text: str | None, base: Path) -> PluginAssets:
                 "brain/agents/<id> only for an agent it ships or declares a patch for."
             )
     return PluginAssets(agents=tuple(agents), files=tuple(files), patches=tuple(patches))
+
+
+#: Where a plugin's ``skills:`` land: the instance skills tree the engine reads
+#: by default (``robothor.engine.skills.instance_skills_dir``).
+SKILLS_DEST = "brain/skills"
+
+
+def _skill_files(base: Path, entries: list[Any]) -> list[FileDecl]:
+    """Each ``skills:`` entry, a directory holding ``SKILL.md``, as the files it installs.
+
+    Sugar over ``files:``: every regular file directly in the directory goes to
+    ``brain/skills/<directory name>/``, so the ledger, the ``brain/`` ownership
+    rules and ``remove`` treat a skill exactly as they treat any other file.
+    """
+    from robothor.engine.skills import validate_skill_name
+
+    out: list[FileDecl] = []
+    for src in entries:
+        directory = _source(base, src, want_dir=True)
+        name = directory.name
+        problem = validate_skill_name(name)
+        if problem:
+            raise AssetError(f"{src!r}: {problem}")
+        if not (directory / "SKILL.md").is_file() or (directory / "SKILL.md").is_symlink():
+            raise AssetError(f"{src!r} is a skill directory without a SKILL.md.")
+        for member in sorted(directory.iterdir()):
+            if member.is_symlink() or not member.is_file():
+                continue
+            relative = f"{str(src).rstrip('/')}/{member.name}"
+            out.append(
+                FileDecl(
+                    src=relative,
+                    dest=_check_dest_shape(f"{SKILLS_DEST}/{name}/{member.name}"),
+                    mode="overwrite",
+                    source=_source(base, relative),
+                )
+            )
+    return out
 
 
 def _check_dest_shape(dest: str) -> str:

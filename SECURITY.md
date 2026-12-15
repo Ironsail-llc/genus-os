@@ -67,7 +67,16 @@ advisory fails CI and release builds until it is remediated. If an advisory
 cannot be fixed immediately, its temporary, time-bounded disposition must be
 documented here and approved through security review, with an expiry date; an
 entry past its expiry date must be removed or renewed through the same review,
-never left in place. There are currently no such exceptions.
+never left in place.
+
+Current temporary dispositions:
+
+| Package | Advisories | Why it cannot be fixed now | Expires |
+|---------|-----------|----------------------------|---------|
+| `orjson` 3.12.0 | PYSEC-2026-4403, PYSEC-2026-4404, PYSEC-2026-4405, PYSEC-2026-4406 | Published 2026-12-08 and 2026-12-10 with no fixed release: the newest `orjson` (3.13.0) is still affected. The model client's HTTP transport imports it, so it cannot simply be dropped. The gate ignores only these four ids, so any other advisory still fails it. Raise the floor and delete this row as soon as a fixed release exists. | 2027-01-08 |
+
+The gate itself fails from the day after an entry's expiry date, whether or
+not the entry was removed.
 
 ## Scope
 

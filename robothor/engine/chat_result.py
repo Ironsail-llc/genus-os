@@ -8,6 +8,10 @@ from robothor.engine.models import RunStatus
 
 
 def result_text(run: Any) -> str:
+    from robothor.engine.agent_mode import reply_held
+
+    if reply_held(run):  # shadow: recorded on the run, shown to nobody
+        return ""
     if run.status in {RunStatus.FAILED, RunStatus.TIMEOUT, RunStatus.CANCELLED}:
         reason = run.error_message or "Completion was not verified."
         return f"[Run {run.status.value}: {reason}]"

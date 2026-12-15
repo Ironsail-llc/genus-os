@@ -143,6 +143,11 @@ class PluginSet:
     #: write tools acts on, and its read-back verifier. Absent means the
     #: engine derives the target and nothing can read the write back.
     effects: dict[str, Any] = field(default_factory=dict)
+    #: Tool names the providing plugin declared OUTWARD: they reach a person
+    #: or write in an external system, so an agent in ``shadow`` mode records
+    #: a call to one instead of running it (``robothor.engine.agent_mode``).
+    #: Absent means not outward; never one of the plugin's read-only tools.
+    outward: set[str] = field(default_factory=set)
     #: Tool name -> ``{access, attestations, notes, plugin}``: which of a
     #: plugin's OWN tools a parent tenant's agent may run in this tenant
     #: (``robothor.engine.remote_tools``). Absent means not remote: a plugin
@@ -603,6 +608,15 @@ def load_plugins(
                 continue
             declared_ro = set(raw)
 
+        declared_outward: set[str] = set()
+        if group == "genus.tools" and "outward" in payload:
+            parsed_outward = _outward_names(payload.get("outward"), set(contributions), declared_ro)
+            if isinstance(parsed_outward, str):
+                result.failures.append(PluginFailure(name, group, parsed_outward, distribution))
+                logger.warning("Plugin %r outward declaration refused: %s", name, parsed_outward)
+                continue
+            declared_outward = parsed_outward
+
         declared_effects: dict[str, Any] = {}
         if group == "genus.tools" and "effects" in payload:
             parsed = _effect_specs(payload.get("effects"), set(contributions))
@@ -644,12 +658,32 @@ def load_plugins(
         # All-or-nothing: validated above, applied here.
         target.update(contributions)
         result.read_only |= declared_ro
+        result.outward |= declared_outward
         result.effects.update(declared_effects)
         result.remote.update(declared_remote)
         result.loaded.append(ep)
         logger.info("Plugin %r loaded %d %s", name, len(contributions), _GROUPS[group])
 
     return result
+
+
+def _outward_names(raw: Any, provided: set[str], read_only: set[str]) -> set[str] | str:
+    """A plugin's ``outward`` declaration, validated; or why it is refused.
+
+    The ``read_only`` rule: a list of names, each a tool this plugin provides.
+    And one of its own: a tool with no side effect cannot act outside the
+    platform, so a name the plugin also declared read-only is a contradiction
+    refused rather than resolved either way.
+    """
+    if not isinstance(raw, list | tuple | set) or not all(isinstance(x, str) for x in raw):
+        return "outward must be a list of tool names — refused"
+    foreign = sorted(set(raw) - provided)
+    if foreign:
+        return f"outward names {foreign} are not provided by this plugin — refused"
+    both = sorted(set(raw) & read_only)
+    if both:
+        return f"outward names {both} are also declared read_only — refused"
+    return set(raw)
 
 
 _EFFECT_KEYS = frozenset({"target", "fence", "verify"})

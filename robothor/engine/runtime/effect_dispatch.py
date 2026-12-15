@@ -33,11 +33,13 @@ def _bypass(name: str, args: dict[str, Any], ctx: ToolContext) -> bool:
     # unresolved write, and journalling it as one fenced every later call of
     # that tool for the principal (claude_code_wait, 2026-10-05).
     # tool_call is bypassed whatever it wraps — its inner dispatch comes back
-    # through here under the inner tool's own name.
+    # through here under the inner tool's own name. Spawning is the engine's
+    # own orchestration (effects.ENGINE_INTERNAL_TOOLS).
     return (
         ctx.is_benchmark
         or is_read_only_call(name, args, READONLY_TOOLS)
         or name == "tool_call"
+        or name in effects.ENGINE_INTERNAL_TOOLS
         or name == "update_pursuit_goal"
         and args.get("action") in RECOVERY_BOOKKEEPING_ACTIONS
     )

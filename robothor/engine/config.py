@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 #: stream offsets an existing instance holds live under it.
 ROOT_EVENT_GROUP = "engine"
 
+from robothor.engine.agent_mode import normalize_mode  # noqa: E402
 from robothor.engine.manifest_schema import ManifestSchemaError  # noqa: E402
 from robothor.engine.sanitize import sanitize_log as _sanitize  # noqa: E402
 from robothor.engine.service_roles import resolve_service_role  # noqa: E402
@@ -495,7 +496,7 @@ def _delivery_fields(delivery: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_policy(manifest: dict[str, Any]) -> dict[str, Any]:
-    """The three manifest keys that say what an agent may reach.
+    """The manifest keys that say what an agent may reach.
 
     One function because they are one decision -- which tools, which not, and
     which credentials the tools' child processes may see -- and because
@@ -521,7 +522,20 @@ def _tool_policy(manifest: dict[str, Any]) -> dict[str, Any]:
         "secret_grants": [
             str(name).strip() for name in manifest.get("secrets", []) if str(name).strip()
         ],
+        "skills": _skill_list(manifest),
     }
+
+
+def _skill_list(manifest: dict[str, Any]) -> tuple[str, ...] | None:
+    """The manifest's ``skills:`` list; None when absent (every skill, as before).
+
+    An empty list is kept empty: the agent gets no skills.
+    """
+    raw = manifest.get("skills")
+    if raw is None:
+        return None
+    items = raw if isinstance(raw, list | tuple) else []
+    return tuple(dict.fromkeys(str(n).strip() for n in items if str(n).strip()))
 
 
 def _spawn_options(v2: dict[str, Any]) -> dict[str, Any]:
@@ -582,19 +596,30 @@ def _eager_tool_compression(v2: dict[str, Any]) -> Any:
     )
 
 
-def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
-    """Convert a YAML manifest dict to an AgentConfig."""
-    model = manifest.get("model", {})
-    schedule = manifest.get("schedule", {})
-    delivery = manifest.get("delivery", {})
-    streams = manifest.get("streams", {})
-    warmup = manifest.get("warmup", {})
+def _hook_match(hook: dict[str, Any]) -> dict[str, Any] | None:
+    """A hook's ``match`` mapping, ``{}`` when absent, None when it is not a mapping."""
+    raw = hook.get("match")
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return {str(k): v for k, v in raw.items()}
+    return None
 
-    # Parse hooks
+
+def _parse_hooks(manifest: dict[str, Any]) -> list[AgentHook]:
+    """The manifest's ``hooks``; malformed entries are logged and skipped."""
     raw_hooks = manifest.get("hooks", [])
     parsed_hooks: list[AgentHook] = []
     for h in raw_hooks:
-        if isinstance(h, dict) and h.get("stream") and h.get("event_type"):
+        if isinstance(h, dict) and _hook_match(h) is None:
+            # A hook that cannot be narrowed as written is dropped, not widened
+            # to every event of its type.
+            logger.warning(
+                "Hook in %s skipped: match must be a mapping of payload field to value: %s",
+                _sanitize(manifest.get("id", "?")),
+                _sanitize(h),
+            )
+        elif isinstance(h, dict) and h.get("stream") and h.get("event_type"):
             parsed_hooks.append(
                 AgentHook(
                     stream=h["stream"],
@@ -602,6 +627,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
                     message=h.get("message", ""),
                     include_payload=bool(h.get("include_payload", False)),
                     requeue_if_busy=bool(h.get("requeue_if_busy", False)),
+                    match=_hook_match(h) or {},
                 )
             )
         else:
@@ -614,6 +640,18 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
                 _sanitize(manifest.get("id", "?")),
                 _sanitize(h),
             )
+    return parsed_hooks
+
+
+def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
+    """Convert a YAML manifest dict to an AgentConfig."""
+    model = manifest.get("model", {})
+    schedule = manifest.get("schedule", {})
+    delivery = manifest.get("delivery", {})
+    streams = manifest.get("streams", {})
+    warmup = manifest.get("warmup", {})
+
+    parsed_hooks = _parse_hooks(manifest)
 
     # Parse heartbeat config
     raw_heartbeat = manifest.get("heartbeat", {})
@@ -714,6 +752,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         id=manifest["id"],
         name=manifest.get("name", manifest["id"]),
         description=manifest.get("description", ""),
+        mode=normalize_mode(manifest.get("mode")),
         model_primary=model.get("primary", ""),
         model_fallbacks=_with_last_resort(model.get("primary", ""), model.get("fallbacks", [])),
         model_compaction=str(model.get("compaction") or ""),
@@ -744,6 +783,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         instruction_file=manifest.get("instruction_file", ""),
         bootstrap_files=manifest.get("bootstrap_files", []),
         reports_to=manifest.get("reports_to", ""),
+        escalates_to=manifest.get("escalates_to") or "",
         department=manifest.get("department", ""),
         task_protocol=manifest.get("task_protocol", False),
         auto_task=manifest.get("auto_task", False),
@@ -1358,6 +1398,13 @@ def _merge_lifecycle_hooks(merged: dict[str, Any], defaults: dict[str, Any]) -> 
     v2["lifecycle_hooks"] = result
 
 
+def _without_blank_mode(entry: Any) -> Any:
+    """A project-layer entry without a blank ``mode:``, which overrides nothing."""
+    if isinstance(entry, dict) and "mode" in entry and entry["mode"] is None:
+        return {k: v for k, v in entry.items() if k != "mode"}
+    return entry
+
+
 def _merged_manifest(
     manifest_data: dict[str, Any],
     *,
@@ -1378,8 +1425,8 @@ def _merged_manifest(
     if workspace:
         project = _load_project_config(workspace)
         if project:
-            project_all = project.get("_all", {})
-            project_agent = project.get(agent_id, {})
+            project_all = _without_blank_mode(project.get("_all", {}))
+            project_agent = _without_blank_mode(project.get(agent_id, {}))
             if project_all:
                 merged = _deep_merge(merged, project_all)
             if project_agent:
@@ -1401,6 +1448,9 @@ def _merged_manifest(
 
     # Fleet-level lifecycle hooks (concatenate, not replace)
     _merge_lifecycle_hooks(merged, defaults or {})
+    # YAML reads a bare `mode: off` as false; it means "off" (agent_mode.py).
+    if merged.get("mode") is False:
+        merged["mode"] = "off"
     return merged
 
 
@@ -1709,7 +1759,7 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
     granted_tools = frozenset(get_registry().get_tool_names(config))
     interactive = config.delivery_mode != DeliveryMode.NONE or not config.cron_expr
     capabilities = capability_block(config)
-    skill_stamp = skill_catalog_fingerprint()
+    skill_stamp = (skill_catalog_fingerprint(), config.skills)
     stamp: tuple[Any, ...] = (max_mtime, skill_stamp, capabilities, granted_tools, interactive)
 
     cached = _prompt_cache.get(cache_key)
@@ -1776,7 +1826,9 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
         try:
             from robothor.engine.skills import build_skill_catalog
 
-            skill_section = build_skill_catalog(granted_tools=granted_tools)
+            skill_section = build_skill_catalog(
+                granted_tools=granted_tools, allowed_skills=config.skills
+            )
             if skill_section:
                 parts.append(skill_section)
                 total_chars += len(skill_section)
@@ -1812,7 +1864,7 @@ def _snapshot_prompt_body(config: AgentConfig) -> str:
     if capabilities:
         parts.append(capabilities)
     try:
-        catalog = build_skill_catalog(granted_tools=granted_tools)
+        catalog = build_skill_catalog(granted_tools=granted_tools, allowed_skills=config.skills)
         if catalog:
             parts.append(catalog)
     except Exception as exc:

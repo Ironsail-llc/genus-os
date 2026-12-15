@@ -2300,6 +2300,26 @@ async def _purge_expired_plugin_state(tenant_id: str) -> int:
     return int(purged)
 
 
+async def _emit_due_tasks(tenant_id: str) -> int:
+    """Resurface CRM tasks whose ``follow_up_at`` has passed, emitting ``task.due``.
+
+    One indexed query per call (the partial follow-up index). Each task emits
+    once per ``follow_up_at`` value; the database holds that state, so a task
+    that fell due while the engine was down fires on the first tick after
+    start. Never raises, like every other watchdog sweep.
+    """
+    try:
+        from robothor.crm.dal import resurface_due_followups
+
+        due = await asyncio.to_thread(resurface_due_followups, tenant_id)
+    except Exception as exc:  # noqa: BLE001 -- the next tick retries
+        logger.warning("Watchdog: task follow-up sweep failed: %s", exc)
+        return 0
+    if due:
+        logger.info("Watchdog: %d task(s) reached their follow-up time", len(due))
+    return len(due)
+
+
 async def _run_outage_detectors(tenant_id: str) -> None:
     """The slow, multi-day detectors the watchdog runs on its outage tick.
 
@@ -2533,8 +2553,10 @@ async def _watchdog(
         # nothing acts on leaves the run suspended forever — the "built,
         # merged, and not running" failure this platform keeps finding. Two
         # indexed scans; on a box with no pending approvals it is a no-op.
+        # Tasks whose follow_up_at passed emit task.due on the same minute.
         if tick_count % 2 == 0:
             await _drive_approvals_and_sweep(workflow_engine)
+            await _emit_due_tasks(config.tenant_id)
 
         # Expired plugin_state rows (every 120 ticks = 1 hour).
         if tick_count % 120 == 0:

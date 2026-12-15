@@ -67,6 +67,7 @@
             "enum": [
               "blocker",
               "major",
+              "medium",
               "minor",
               "nit"
             ]

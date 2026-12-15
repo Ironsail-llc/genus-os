@@ -30,11 +30,11 @@ logger = logging.getLogger(__name__)
 MANIFEST_NAME = "genus-plugin.yaml"
 
 #: Keys that declare WORKSPACE files the plugin ships (agents, workflows,
-#: manifest patches, other files), read by :mod:`robothor.plugins.assets`.
+#: manifest patches, skills, other files), read by :mod:`robothor.plugins.assets`.
 #: They are lists, but they name no contribution, so they are kept out of
 #: ``declared`` -- the loader's enforce comparison must see exactly what it
 #: saw before these keys existed.
-ASSET_KEYS = ("agents", "workflows", "patches", "files")
+ASSET_KEYS = ("agents", "workflows", "patches", "skills", "files")
 
 #: The optional mirror of a tool plugin's ``remote`` payload key: which of its
 #: tools a parent tenant's agent may run here, by access. A DICT, never a list,

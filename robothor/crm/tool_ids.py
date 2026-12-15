@@ -40,6 +40,7 @@ CRM_TOOLS: frozenset[str] = frozenset(
         "ack_notification",
         "approve_task",
         "create_company",
+        "create_conversation",
         "create_message",
         "create_note",
         "create_person",
@@ -48,6 +49,7 @@ CRM_TOOLS: frozenset[str] = frozenset(
         "delete_note",
         "delete_person",
         "delete_task",
+        "escalate_case",
         "find_company_by_identifier",
         "find_person_by_identifier",
         "get_company",
@@ -75,6 +77,8 @@ CRM_TOOLS: frozenset[str] = frozenset(
         "merge_contacts",
         "merge_people",
         "reject_task",
+        "resolve_company_by_identifier",
+        "resolve_person_by_identifier",
         "resolve_task",
         "search_records",
         "send_notification",
@@ -121,9 +125,13 @@ INT_ID_ARGS: frozenset[str] = frozenset({"conversationId"})
 #:   are not CRM tools and are proxied to the vision service rather than
 #:   bound to a uuid column here.
 #: * ``tenant_id`` — a tenant slug (``robothor-primary``), not a row id.
+#: * ``externalId`` — a ticket's or message's id in an OUTSIDE system
+#:   (``create_conversation``, ``create_message``), stored as text; any
+#:   shape the other system uses is valid.
 NOT_AN_ID: frozenset[str] = frozenset(
     {
         "agentId",
+        "externalId",
         "threadId",
         "eventId",
         "escalationId",

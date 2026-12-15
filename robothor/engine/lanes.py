@@ -79,11 +79,19 @@ class _Holder:
     """The slot a run holds. Tasks the run creates copy a reference to it, and
     see ``released`` once the run ends, so leftover work stops riding on it."""
 
-    __slots__ = ("lane", "released")
+    __slots__ = ("lane", "lent", "owns", "released", "taking")
 
     def __init__(self, lane: Lane) -> None:
         self.lane = lane
         self.released = False
+        # Whether the run holds its slot now: not while it is lent for a wait
+        # (lend_slot), and never again once a wait gave up. Work the run starts
+        # while it holds none takes a slot of its own; its release frees none.
+        self.owns = True
+        # Branches of the run waiting with the slot lent, and whether one is
+        # queued to take it back.
+        self.lent = 0
+        self.taking = False
 
 
 #: The slot held by the run this task belongs to, if any.
@@ -347,7 +355,7 @@ def get_lanes() -> ExecutionLanes:
 
 def _holds_a_slot() -> bool:
     holder = _HOLDING.get()
-    return holder is not None and not holder.released
+    return holder is not None and not holder.released and holder.owns
 
 
 @asynccontextmanager
@@ -363,15 +371,57 @@ async def run_slot(lane: Lane) -> AsyncIterator[None]:
     if _holds_a_slot():
         yield
         return
-    async with get_lanes().slot(lane):
-        mine = _Holder(lane)
-        held, current = _HOLDING.set(mine), _LANE.set(lane)
-        try:
-            yield
-        finally:
-            mine.released = True
-            _LANE.reset(current)
-            _HOLDING.reset(held)
+    lanes = get_lanes()
+    await lanes.acquire(lane)
+    mine = _Holder(lane)
+    held, current = _HOLDING.set(mine), _LANE.set(lane)
+    try:
+        yield
+    finally:
+        mine.released = True
+        _LANE.reset(current)
+        _HOLDING.reset(held)
+        if mine.owns:
+            lanes.release(lane)
+
+
+@asynccontextmanager
+async def lend_slot() -> AsyncIterator[None]:
+    """Give the current run's slot back for the enclosed wait, then queue for it again.
+
+    For a run that waits on something another run holds: that run may itself
+    be queued for a slot in this lane (a cron run takes its agent's lock, then
+    its slot), so a wait that kept the slot could stall both. Parallel branches
+    of one run share its slot: it is given back by the first branch that
+    waits and taken again only when the last one is done. A no-op outside a
+    run's slot.
+
+    Left by an exception (cancelled, or a wait that gave up), the run does not
+    queue for the slot again: it holds none for the rest of the run, any run
+    it starts takes its own, and its own release frees none.
+    """
+    holder = _HOLDING.get()
+    if holder is None or holder.released:
+        yield
+        return
+    lanes = get_lanes()
+    if holder.owns:
+        holder.owns = False
+        lanes.release(holder.lane)
+    holder.lent += 1
+    yield
+    holder.lent -= 1
+    if holder.lent or holder.taking:
+        return  # another branch still waits, or is already taking the slot back
+    holder.taking = True
+    try:
+        await lanes.acquire(holder.lane)  # cancelled here: nothing held
+    finally:
+        holder.taking = False
+    if holder.lent:
+        lanes.release(holder.lane)  # a branch began waiting meanwhile
+    else:
+        holder.owns = True
 
 
 _P = ParamSpec("_P")

@@ -465,6 +465,14 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         "web_fetch",
         "web_render",
         "web_search",
+        # Skills and procedures: reading one bumps only this instance's usage
+        # counter. Journalled as writes, concurrent runs of one workflow reading
+        # the same skill refused each other as "outcome unknown".
+        "skill_view",
+        "find_procedure",
+        # CRM task listings.
+        "list_agent_tasks",
+        "list_tasks_summary",
         # Memory read-only tools
         "search_memory",
         "get_entity",
@@ -752,5 +760,53 @@ CORE_TOOLS: frozenset[str] = frozenset(
         # operator is the run's delivery_mode, not a tool.
         # Waiting / polling
         "wait_seconds",
+    }
+)
+
+# Built-in tools that act OUTSIDE the platform: a message to a person, or a
+# write in an external system. An agent in `shadow` mode records a call to one
+# of these instead of running it (robothor/engine/agent_mode.py). Built from
+# the existing families wherever one exists, so a tool added to a family is
+# classified with it. Internal records (CRM, memory, knowledge, notifications
+# between agents) are not here: a shadow agent still makes them. `exec` and
+# `execute_code` are judged per call (robothor/engine/tools/outward.py), and a
+# plugin names its own outward tools in its `genus.tools` payload.
+OUTWARD_TOOLS: frozenset[str] = frozenset(
+    {
+        # Mail, calendar invitations and chat in the connected workspace.
+        *MAIL_WRITE_TOOLS,
+        *CALENDAR_WRITE_TOOLS,
+        *CHAT_SEND_TOOLS,
+        # Trackers and code hosts.
+        *JIRA_WRITE_TOOLS,
+        *GITHUB_REVIEW_WRITE_TOOLS,
+        "git_push",
+        "create_pull_request",
+        "claude_code_publish",
+        # The review suite's steps that post a review and announce it in chat.
+        "pr_review_finalize",
+        "pr_review_work",
+        # A person, reached directly.
+        "make_call",
+        "send_file",
+        # An escalation starts another agent on the case.
+        "escalate_case",
+        # Another system's tools: an MCP server, a connected instance, a child
+        # tenant's write tools. Each may itself send.
+        "mcp_call_tool",
+        "federation_trigger",
+        "org_tool_write",
+        # A workflow's tool steps belong to no agent and are not shadowed, so
+        # starting one from a shadow run would act through it.
+        *WORKFLOW_WRITE_TOOLS,
+        # A real browser and the host's keyboard and mouse can submit a form or
+        # type into any application.
+        "browser",
+        "desktop_click",
+        "desktop_double_click",
+        "desktop_right_click",
+        "desktop_drag",
+        "desktop_type",
+        "desktop_key",
     }
 )

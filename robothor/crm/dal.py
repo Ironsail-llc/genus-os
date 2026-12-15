@@ -1203,6 +1203,7 @@ def upsert_company_by_identifier(
     parent_company_id: str | None = None,
     fields: dict[str, Any] | None = None,
     restore: bool = False,
+    update_existing: bool = True,
     tenant_id: str = DEFAULT_TENANT,
 ) -> dict[str, Any]:
     """Create or update the company an outside system knows as ``identifier``.
@@ -1210,6 +1211,8 @@ def upsert_company_by_identifier(
     Returns ``{"id", "created", "updated", "deleted"}``. ``parent_company_id``
     of ``None`` leaves an existing parent as it is (``set_company_parent``
     clears one); ``fields`` takes the columns in ``COMPANY_UPSERT_FIELDS``.
+    ``update_existing=False`` makes it a find-or-create: a company the id
+    already maps to is returned as it is, and ``restore`` is ignored.
     """
     system = _required_text(system, "system")
     identifier = _required_text(identifier, "identifier")
@@ -1289,6 +1292,9 @@ def upsert_company_by_identifier(
             if row is None:
                 raise ValueError(f"identifier maps to company {company_id} outside this tenant")
             deleted = row["deleted_at"] is not None
+            if not update_existing:
+                conn.commit()
+                return {"id": company_id, "created": False, "updated": False, "deleted": deleted}
             if deleted and not restore:
                 conn.commit()
                 return {"id": company_id, "created": False, "updated": False, "deleted": True}
@@ -1340,6 +1346,7 @@ def upsert_person_by_identifier(
     phone: str | None = None,
     fields: dict[str, Any] | None = None,
     restore: bool = False,
+    update_existing: bool = True,
     tenant_id: str = DEFAULT_TENANT,
 ) -> dict[str, Any]:
     """Create or update the person an outside system knows as ``identifier``.
@@ -1347,6 +1354,8 @@ def upsert_person_by_identifier(
     The mapping lives in ``contact_identifiers`` with ``channel`` = ``system``.
     Returns ``{"id", "created", "updated", "deleted"}``. ``None`` for
     ``last_name``, ``email`` or ``phone`` leaves the stored value as it is.
+    ``update_existing=False`` makes it a find-or-create: a person the id
+    already maps to is returned as it is, and ``restore`` is ignored.
     """
     system = _required_text(system, "system")
     identifier = _required_text(identifier, "identifier")
@@ -1359,7 +1368,9 @@ def upsert_person_by_identifier(
     valid, reason = validate_person_input(
         first_name, last_name or "", email.strip() if email else None
     )
-    if not valid:
+    # A find-or-create checks the display fields only when it creates: a
+    # retry for a person the id already maps to gets that person back.
+    if not valid and update_existing:
         raise ValueError(reason)
     if email is not None:
         email = normalize_email(email)
@@ -1382,6 +1393,8 @@ def upsert_person_by_identifier(
                 if found and found["person_id"]:
                     person_id = str(found["person_id"])
                     break
+                if not valid:
+                    raise ValueError(reason)
                 new_id = str(uuid.uuid4())
                 columns = {
                     "id": new_id,
@@ -1446,6 +1459,9 @@ def upsert_person_by_identifier(
             if row is None:
                 raise ValueError(f"identifier maps to person {person_id} outside this tenant")
             deleted = row["deleted_at"] is not None
+            if not update_existing:
+                conn.commit()
+                return {"id": person_id, "created": False, "updated": False, "deleted": deleted}
             if deleted and not restore:
                 conn.commit()
                 return {"id": person_id, "created": False, "updated": False, "deleted": True}
@@ -1522,6 +1538,80 @@ def get_person_by_identifier(
         )
         row = cur.fetchone()
     return get_person(str(row["person_id"]), tenant_id) if row else None
+
+
+def resolve_person_by_identifier(
+    system: str,
+    identifier: str,
+    *,
+    first_name: str | None = None,
+    last_name: str | None = None,
+    email: str | None = None,
+    phone: str | None = None,
+    tenant_id: str = DEFAULT_TENANT,
+) -> dict[str, Any]:
+    """Find or create the person an outside system knows as ``identifier``.
+
+    Matched by ``(system, identifier)`` alone, never by name or email, so two
+    people who share a name stay two people. A person the id already maps to
+    is returned unchanged; otherwise one is created with the display fields
+    given (the identifier stands in for a missing first name). A mapped person
+    that was soft-deleted comes back with ``deleted: true`` and ``person:
+    None``; it is not restored.
+
+    Returns ``{"id", "created", "deleted", "person"}``.
+    """
+    identifier = _required_text(identifier, "identifier")
+    result = upsert_person_by_identifier(
+        system,
+        identifier,
+        first_name=(first_name or "").strip() or identifier,
+        last_name=last_name,
+        email=email or None,
+        phone=phone or None,
+        update_existing=False,
+        tenant_id=tenant_id,
+    )
+    person = None if result["deleted"] else get_person(result["id"], tenant_id)
+    return {
+        "id": result["id"],
+        "created": result["created"],
+        "deleted": result["deleted"],
+        "person": person,
+    }
+
+
+def resolve_company_by_identifier(
+    system: str,
+    identifier: str,
+    *,
+    name: str | None = None,
+    domain_name: str | None = None,
+    tenant_id: str = DEFAULT_TENANT,
+) -> dict[str, Any]:
+    """Find or create the company an outside system knows as ``identifier``.
+
+    The company counterpart of :func:`resolve_person_by_identifier`: matched
+    by ``(system, identifier)`` alone, an existing company returned unchanged,
+    a new one named ``name`` (or the identifier). Returns
+    ``{"id", "created", "deleted", "company"}``.
+    """
+    identifier = _required_text(identifier, "identifier")
+    result = upsert_company_by_identifier(
+        system,
+        identifier,
+        name=(name or "").strip() or identifier,
+        fields={"domain_name": domain_name} if domain_name else None,
+        update_existing=False,
+        tenant_id=tenant_id,
+    )
+    company = None if result["deleted"] else get_company(result["id"], tenant_id)
+    return {
+        "id": result["id"],
+        "created": result["created"],
+        "deleted": result["deleted"],
+        "company": company,
+    }
 
 
 def list_company_identifiers(
@@ -2355,8 +2445,13 @@ def create_task(
     tenant_id: str = DEFAULT_TENANT,
     *,
     task_id: str | None = None,
+    publish_assigned: bool = True,
 ) -> str | dict[str, Any] | None:
     """Create a task. Returns task UUID, or ``{"error": reason}`` on validation failure.
+
+    ``publish_assigned=False`` creates an assigned task without publishing
+    ``crm:task.assigned``: the runner's own auto-task (the run IS the agent's
+    work on it, so starting the agent again for it would be a second run).
 
     ``follow_up_at`` (optional): when set in the future, the task is treated as
     snoozed — filtered out of the thread pool and drain queue. When the time
@@ -2484,6 +2579,17 @@ def create_task(
                 )
             except Exception:
                 logger.warning("Failed to publish task.created event", exc_info=True)
+            if assigned_to_agent and publish_assigned:
+                _publish_task_assigned(
+                    tenant_id,
+                    actor=created_by_agent or "system",
+                    task_id=task_id,
+                    assigned_to_agent=assigned_to_agent,
+                    tags=tags or [],
+                    person_id=person_id,
+                    company_id=company_id,
+                    created_by_agent=created_by_agent,
+                )
             return task_id
         except Exception as e:
             conn.rollback()
@@ -2613,13 +2719,28 @@ def list_tasks(
 
 
 def update_task(
-    task_id: str, changed_by: str | None = None, tenant_id: str = DEFAULT_TENANT, **fields: Any
+    task_id: str,
+    changed_by: str | None = None,
+    tenant_id: str = DEFAULT_TENANT,
+    *,
+    add_tags: list[str] | None = None,
+    remove_tags: list[str] | None = None,
+    allow_dropping_engine_tags: bool = False,
+    **fields: Any,
 ) -> bool | dict[str, Any]:
     """Update a task.
 
     Accepted: title, body, status, due_at, person_id, company_id,
               created_by_agent, assigned_to_agent, priority, tags,
-              parent_task_id, resolved_at, resolution, requires_human.
+              parent_task_id, resolved_at, resolution, requires_human,
+              follow_up_at (an explicit None clears it).
+
+    Tags (``robothor.crm.task_tags``): ``tags`` replaces the base list, then
+    ``remove_tags`` removes and ``add_tags`` appends, all applied to the task's
+    current tags under a row lock in this one transaction. An engine-owned tag
+    the task carries is kept unless ``allow_dropping_engine_tags``. When any tag
+    argument is given, success returns ``{"success": True, "tags": [...],
+    "kept_engine_tags": [...]}``.
 
     When a status transition is requested:
     - Validates against VALID_TRANSITIONS
@@ -2629,7 +2750,18 @@ def update_task(
 
     Returns True on success, dict on transition with details, False if not found.
     """
+    from robothor.crm.task_tags import tag_list_error
+
     new_status = fields.get("status")
+    for name, value in (
+        ("tags", fields.get("tags")),
+        ("add_tags", add_tags),
+        ("remove_tags", remove_tags),
+    ):
+        bad = tag_list_error(name, value)
+        if bad is not None:
+            return bad
+    tag_edit = any(v is not None for v in (fields.get("tags"), add_tags, remove_tags))
 
     col_map = {
         "title": "title",
@@ -2657,10 +2789,10 @@ def update_task(
         if key in fields and fields[key] is not None:
             sets.append(f"{col} = %s")
             vals.append(fields[key])
-    # tags needs special handling (array type)
-    if "tags" in fields and fields["tags"] is not None:
-        sets.append("tags = %s")
-        vals.append(fields["tags"])
+    # An explicit follow_up_at=None clears it (disarms task.due); every other
+    # None field means "leave alone". Tags are written by the tag edit below.
+    if "follow_up_at" in fields and fields["follow_up_at"] is None:
+        sets.append("follow_up_at = NULL")
     # JSONB fields
     if "blockers" in fields and fields["blockers"] is not None:
         sets.append("blockers = %s::jsonb")
@@ -2671,37 +2803,66 @@ def update_task(
             return {"error": reason}
         sets.append("autonomy_budget = %s::jsonb")
         vals.append(json.dumps(fields["autonomy_budget"]))
-    if not sets:
+    if not sets and not tag_edit:
         return False
     sets.append("updated_at = NOW()")
     vals.extend([task_id, tenant_id])
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
-            # If status is changing, validate the transition
             current_status = None
             subtask_warning = None
-            if new_status:
+            # The task as it was, when this call sets its agent: a change of
+            # agent is published as task.assigned once the update commits.
+            before = None
+            if fields.get("assigned_to_agent") is not None:
                 cur.execute(
-                    "SELECT status FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                    "SELECT assigned_to_agent, tags, person_id, company_id, created_by_agent "
+                    "FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                    (task_id, tenant_id),
+                )
+                before = cur.fetchone()
+            edit = None
+            current_tags: list[str] = []
+            if new_status or tag_edit:
+                # One locked read: the status to validate a transition against,
+                # and the tags an edit applies to.
+                cur.execute(
+                    "SELECT status, tags FROM crm_tasks "
+                    "WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s FOR UPDATE",
                     (task_id, tenant_id),
                 )
                 row = cur.fetchone()
                 if not row:
+                    conn.rollback()  # release the row lock now, not at pool return
                     return False
                 current_status = row["status"]
-                if current_status != new_status:
-                    ok, reason = _validate_transition(
-                        current_status, new_status, fields.get("resolution")
-                    )
-                    if not ok:
-                        return {"error": reason, "from": current_status, "to": new_status}
-                    # Auto-set started_at on first move to IN_PROGRESS
-                    if new_status == "IN_PROGRESS":
-                        sets.insert(-1, "started_at = COALESCE(started_at, NOW())")
-                    # Check subtask completion (soft gate)
-                    if new_status in ("REVIEW", "DONE"):
-                        subtask_warning = _check_subtask_completion(cur, task_id)
+                current_tags = list(row.get("tags") or [])
+            if tag_edit:
+                from robothor.crm.task_tags import apply_tag_edit
+
+                edit = apply_tag_edit(
+                    current_tags,
+                    tags=fields.get("tags"),
+                    add=add_tags,
+                    remove=remove_tags,
+                    allow_dropping_engine_tags=allow_dropping_engine_tags,
+                )
+                sets.insert(-1, "tags = %s")
+                vals.insert(-2, edit.tags)
+            if new_status and current_status is not None and current_status != new_status:
+                ok, reason = _validate_transition(
+                    current_status, new_status, fields.get("resolution")
+                )
+                if not ok:
+                    conn.rollback()
+                    return {"error": reason, "from": current_status, "to": new_status}
+                # Auto-set started_at on first move to IN_PROGRESS
+                if new_status == "IN_PROGRESS":
+                    sets.insert(-1, "started_at = COALESCE(started_at, NOW())")
+                # Check subtask completion (soft gate)
+                if new_status in ("REVIEW", "DONE"):
+                    subtask_warning = _check_subtask_completion(cur, task_id)
 
             cur.execute(
                 f"UPDATE crm_tasks SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
@@ -2722,16 +2883,93 @@ def update_task(
                 )
             conn.commit()
             if ok_bool:
-                _safe_audit("update", "task", task_id, details={"fields": list(fields.keys())})
+                audited = list(fields.keys()) + ["tags"] * (
+                    edit is not None and "tags" not in fields
+                )
+                _safe_audit("update", "task", task_id, details={"fields": audited})
                 if new_status and current_status and current_status != new_status:
                     _publish_room_task(tenant_id, task_id)
+                # An agent named (not "", which unassigns) and different from before.
+                if (
+                    before
+                    and fields["assigned_to_agent"]
+                    and before["assigned_to_agent"] != fields["assigned_to_agent"]
+                ):
+                    _publish_task_assigned(
+                        tenant_id,
+                        actor=changed_by or "system",
+                        task_id=task_id,
+                        assigned_to_agent=fields["assigned_to_agent"],
+                        # The tags as written, engine-owned ones included.
+                        tags=(edit.tags if edit is not None else before["tags"]) or [],
+                        person_id=_coalesce(fields.get("person_id"), before["person_id"]),
+                        company_id=_coalesce(fields.get("company_id"), before["company_id"]),
+                        created_by_agent=_coalesce(
+                            fields.get("created_by_agent"), before["created_by_agent"]
+                        ),
+                    )
+                result: dict[str, Any] = {"success": True}
+                if edit is not None:
+                    result["tags"] = edit.tags
+                    result["kept_engine_tags"] = edit.kept_engine_tags
                 if subtask_warning:
-                    return {"success": True, "warning": subtask_warning}
+                    result["warning"] = subtask_warning
+                if len(result) > 1:
+                    return result
             return ok_bool
         except Exception as e:
             conn.rollback()
             logger.error("Failed to update task %s: %s", sanitize_log(task_id), e)
             return False
+
+
+def _coalesce(value: Any, fallback: Any) -> Any:
+    return fallback if value is None else value
+
+
+def _publish_task_assigned(
+    tenant_id: str,
+    *,
+    actor: str,
+    task_id: str,
+    assigned_to_agent: str,
+    tags: list[str],
+    person_id: str | None,
+    company_id: str | None,
+    created_by_agent: str | None,
+) -> None:
+    """Publish ``crm:task.assigned``: the task now belongs to ``assigned_to_agent``.
+
+    An agent whose manifest hooks this event with ``match:
+    {assigned_to_agent: <its id>}`` is started with the task id
+    (robothor.engine.hooks). ``actor`` is who assigned it, so an agent that
+    assigns a task to itself does not start itself.
+    """
+    try:
+        from robothor.events.bus import publish as publish_event
+
+        publish_event(
+            stream="crm",
+            event_type="task.assigned",
+            payload={
+                "task_id": task_id,
+                # One id per assignment: the same assignment delivered twice is
+                # one run; unassigned and assigned back is a new one.
+                "assignment_id": str(uuid.uuid4()),
+                "assigned_to_agent": assigned_to_agent,
+                "tags": tags,
+                "person_id": person_id,
+                "company_id": company_id,
+                "created_by_agent": created_by_agent,
+            },
+            source="crm_dal",
+            actor=actor,
+            tenant_id=tenant_id,
+        )
+    except Exception:
+        logger.warning(
+            "Failed to publish task.assigned for %s", sanitize_log(task_id), exc_info=True
+        )
 
 
 def _publish_room_task(tenant_id: str, task_id: str) -> None:
@@ -3395,41 +3633,74 @@ def remove_goal_metric_target(
 
 
 def resurface_due_followups(tenant_id: str = DEFAULT_TENANT) -> list[str]:
-    """Clear follow_up_at on tasks whose snooze time has passed.
+    """Clear follow_up_at on tasks whose snooze time has passed, emitting ``task.due``.
 
     For each task where ``follow_up_at <= NOW()`` AND status is still
-    actionable (TODO/IN_PROGRESS/REVIEW), clear ``follow_up_at`` and write a
-    history row attributing the resurface to ``system:follow_up``. The task
-    then flows back into the normal thread pool / drain queue.
+    actionable (TODO/IN_PROGRESS/REVIEW), publish ``task.due`` on the ``crm``
+    stream, clear ``follow_up_at`` and write a history row attributing the
+    resurface to ``system:follow_up``. The task then flows back into the
+    normal thread pool / drain queue.
 
-    Called at the start of every scout beat and drain cycle.
+    The cleared column is the record that the event fired, so each
+    ``(task, follow_up_at)`` emits once, across ticks, replicas (the rows are
+    locked) and restarts; setting a new ``follow_up_at`` arms the task again.
+    A publish the bus did not take leaves that task, and every task after it
+    in this tick, armed for the next tick: one refused publish per tick.
 
-    Returns the list of task ids that were resurfaced (for the caller's
-    digest — scout includes them in its "Resurfaced from follow-up" line).
+    Called every minute by the daemon watchdog and at the start of every
+    scout beat and drain cycle.
+
+    Returns the list of task ids that were resurfaced.
     """
+    from robothor.events import bus
+
     resurfaced: list[str] = []
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             cur.execute(
                 """
-                SELECT id::text AS id, status, follow_up_at
+                SELECT id::text AS id, status, follow_up_at, tags, assigned_to_agent,
+                       person_id::text AS person_id, company_id::text AS company_id
                 FROM crm_tasks
                 WHERE tenant_id = %s
                   AND deleted_at IS NULL
                   AND status IN ('TODO', 'IN_PROGRESS', 'REVIEW')
                   AND follow_up_at IS NOT NULL
                   AND follow_up_at <= NOW()
-                FOR UPDATE
+                FOR UPDATE SKIP LOCKED
                 """,
                 (tenant_id,),
             )
             rows = cur.fetchall()
-            if not rows:
+            fired: list[dict[str, Any]] = []
+            for r in rows:
+                msg_id = bus.publish(
+                    "crm",
+                    "task.due",
+                    {
+                        "task_id": r["id"],
+                        "tags": list(r.get("tags") or []),
+                        "assigned_to_agent": r.get("assigned_to_agent"),
+                        "person_id": r.get("person_id"),
+                        "company_id": r.get("company_id"),
+                        "follow_up_at": r["follow_up_at"].isoformat(),
+                    },
+                    source="crm_dal",
+                    actor="system:follow_up",
+                    tenant_id=tenant_id,
+                )
+                if msg_id is None and bus.EVENT_BUS_ENABLED:
+                    # The bus refused it (Redis down): every later publish is
+                    # another connection attempt made under these row locks.
+                    # Stop here; the rest stay armed for the next tick.
+                    break
+                fired.append(r)
+            if not fired:
                 conn.commit()
                 return []
 
-            ids = [r["id"] for r in rows]
+            ids = [r["id"] for r in fired]
             # Clear follow_up_at in bulk. Cast to uuid[] so psycopg doesn't
             # compare uuid against text.
             cur.execute(
@@ -3443,7 +3714,7 @@ def resurface_due_followups(tenant_id: str = DEFAULT_TENANT) -> list[str]:
             # Record one history row per resurfaced task for provenance.
             # to_status is NOT NULL on crm_task_history — resurface isn't a
             # status change, so we echo the current status as both from/to.
-            for r in rows:
+            for r in fired:
                 _record_transition(
                     cur,
                     r["id"],
@@ -4000,6 +4271,26 @@ def get_task_history(
 
 # ─── Conversations ───────────────────────────────────────────────────────
 
+# What a restricted session may see of crm_conversations: its own person's
+# rows, and org-general ones. A conversation with no person is org-general
+# only when it names no company either: a company's ticket is not the whole
+# tenant's.
+_CONVO_OWN_ROW_CLAUSE = (
+    " AND (c.person_id = %s OR (c.person_id IS NULL"
+    " AND NOT (COALESCE(c.additional_attributes, '{}'::jsonb) ? 'companyId')))"
+)
+
+
+def _conversation_visible(row: dict[str, Any], scope: DataScope | None) -> bool:
+    """Whether ``scope`` may see this conversation row (the clause above, in Python)."""
+    if scope is None or not scope.restricted:
+        return True
+    person = row.get("person_id")
+    if person is not None:
+        return str(person) == str(scope.person_id)
+    attrs = row.get("additional_attributes")
+    return not (isinstance(attrs, dict) and "companyId" in attrs)
+
 
 def list_conversations(
     status: str = "open",
@@ -4018,7 +4309,7 @@ def list_conversations(
     own_row_clause = ""
     params: tuple[Any, ...] = (status, tenant_id)
     if scope is not None and scope.restricted:
-        own_row_clause = " AND (c.person_id = %s OR c.person_id IS NULL)"
+        own_row_clause = _CONVO_OWN_ROW_CLAUSE
         params = (*params, scope.person_id)
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -4051,7 +4342,7 @@ def get_conversation(
     own_row_clause = ""
     params: tuple[Any, ...] = (conversation_id, tenant_id)
     if scope is not None and scope.restricted:
-        own_row_clause = " AND (c.person_id = %s OR c.person_id IS NULL)"
+        own_row_clause = _CONVO_OWN_ROW_CLAUSE
         params = (*params, scope.person_id)
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -4090,12 +4381,12 @@ def list_messages(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         if scope is not None and scope.restricted:
             cur.execute(
-                "SELECT person_id FROM crm_conversations WHERE id = %s AND tenant_id = %s",
+                "SELECT person_id, additional_attributes FROM crm_conversations "
+                "WHERE id = %s AND tenant_id = %s",
                 (conversation_id, tenant_id),
             )
             convo = cur.fetchone()
-            convo_person = convo["person_id"] if convo else None
-            if convo_person not in (None, scope.person_id):
+            if convo is not None and not _conversation_visible(convo, scope):
                 return {"error": "Access denied — conversation not linked to your record"}
         cur.execute(
             """
@@ -4114,11 +4405,53 @@ def send_message(
     message_type: str = "outgoing",
     private: bool = False,
     tenant_id: str = DEFAULT_TENANT,
+    *,
+    sender_type: str | None = None,
+    sender_name: str | None = None,
+    external_id: str | None = None,
+    scope: DataScope | None = None,
 ) -> dict[str, Any] | None:
-    """Create a message in a conversation."""
+    """Create a message in a conversation of this tenant.
+
+    ``message_type`` is the direction (``incoming`` / ``outgoing``);
+    ``sender_type`` and ``sender_name`` say who wrote it (an agent, the
+    contact). ``external_id`` is the message's id in the outside system: a
+    second call with the same id in the same conversation returns the first
+    message with ``created: False`` and writes nothing. The ids are kept on
+    the conversation (``additional_attributes.messageRefs``), whose row lock
+    serializes concurrent sends. Returns the message row plus ``created``,
+    or ``None`` when the conversation is not in this tenant, ``scope`` may not
+    see it (the ``list_messages`` rule), or the write fails.
+    """
+    external_id = (external_id or "").strip() or None
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
+            cur.execute(
+                "SELECT person_id, additional_attributes FROM crm_conversations "
+                "WHERE id = %s AND tenant_id = %s FOR UPDATE",
+                (conversation_id, tenant_id),
+            )
+            convo = cur.fetchone()
+            if convo is None or not _conversation_visible(convo, scope):
+                # Nothing written: commit only ends the transaction and its lock.
+                conn.commit()
+                logger.warning(
+                    "send_message: conversation %s not found or not visible to this session",
+                    sanitize_log(conversation_id),
+                )
+                return None
+            if external_id is not None:
+                refs = (convo.get("additional_attributes") or {}).get("messageRefs") or {}
+                if external_id in refs:
+                    cur.execute(
+                        "SELECT * FROM crm_messages WHERE id = %s AND tenant_id = %s",
+                        (refs[external_id], tenant_id),
+                    )
+                    existing = cur.fetchone()
+                    if existing:
+                        conn.commit()
+                        return {**dict(existing), "created": False}
             # `id` is deliberately NOT supplied: crm_messages.id is an INTEGER
             # with a sequence default. Passing str(uuid.uuid4()) raised on every
             # call, the exception was swallowed, and callers got HTTP 200 — the
@@ -4126,23 +4459,43 @@ def send_message(
             # bridge's own DAL (crm/bridge/crm_dal.py) has always omitted it.
             cur.execute(
                 """
-                INSERT INTO crm_messages (conversation_id, content, message_type, private, tenant_id)
-                VALUES (%s, %s, %s, %s, %s) RETURNING *
+                INSERT INTO crm_messages (conversation_id, content, message_type, private,
+                                          sender_type, sender_name, tenant_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *
             """,
-                (conversation_id, content, message_type, private, tenant_id),
+                (
+                    conversation_id,
+                    content,
+                    message_type,
+                    private,
+                    sender_type,
+                    sender_name,
+                    tenant_id,
+                ),
             )
             msg = cur.fetchone()
 
-            # Update conversation counters
+            # Update conversation counters, and record the outside id.
+            ref_patch = (
+                json.dumps({external_id: msg["id"]}) if msg and external_id is not None else "{}"
+            )
             cur.execute(
                 """
                 UPDATE crm_conversations
                 SET messages_count = messages_count + 1,
                     last_activity_at = NOW(),
-                    updated_at = NOW()
-                WHERE id = %s
+                    updated_at = NOW(),
+                    additional_attributes = CASE WHEN %s::jsonb = '{}'::jsonb
+                        THEN additional_attributes
+                        ELSE jsonb_set(
+                            COALESCE(additional_attributes, '{}'::jsonb),
+                            '{messageRefs}',
+                            COALESCE(additional_attributes->'messageRefs', '{}'::jsonb)
+                                || %s::jsonb)
+                        END
+                WHERE id = %s AND tenant_id = %s
             """,
-                (conversation_id,),
+                (ref_patch, ref_patch, conversation_id, tenant_id),
             )
             conn.commit()
             _safe_audit(
@@ -4151,7 +4504,7 @@ def send_message(
                 str(msg["id"]) if msg else None,
                 details={"conversation_id": conversation_id, "type": message_type},
             )
-            return dict(msg) if msg else None
+            return {**dict(msg), "created": True} if msg else None
         except Exception as e:
             conn.rollback()
             logger.error("Failed to send message: %s", e)
@@ -5343,6 +5696,149 @@ def create_conversation(
             conn.rollback()
             logger.error("Failed to create conversation: %s", e)
             return None
+
+
+def get_conversation_by_reference(
+    system: str, external_id: str, *, tenant_id: str = DEFAULT_TENANT
+) -> dict[str, Any] | None:
+    """The conversation ``open_conversation_by_reference`` made for this reference, or ``None``."""
+    ref = {"system": (system or "").strip(), "id": (external_id or "").strip()}
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT id FROM crm_conversations "
+            "WHERE tenant_id = %s AND additional_attributes->'externalRef' = %s::jsonb "
+            "ORDER BY id LIMIT 1",
+            (tenant_id, json.dumps(ref)),
+        )
+        row = cur.fetchone()
+    return get_conversation(int(row["id"]), tenant_id) if row else None
+
+
+def get_message_by_external_id(
+    conversation_id: int, external_id: str, *, tenant_id: str = DEFAULT_TENANT
+) -> dict[str, Any] | None:
+    """The message ``send_message`` recorded under this outside id, or ``None``."""
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT m.* FROM crm_conversations c "
+            "JOIN crm_messages m ON m.tenant_id = c.tenant_id "
+            "AND m.id = (c.additional_attributes->'messageRefs'->>%s)::int "
+            "WHERE c.id = %s AND c.tenant_id = %s",
+            ((external_id or "").strip(), conversation_id, tenant_id),
+        )
+        row = cur.fetchone()
+    return dict(row) if row else None
+
+
+class _ConversationRefusedError(Exception):
+    """A refusal raised after the transaction was already ended cleanly."""
+
+
+def open_conversation_by_reference(
+    system: str,
+    external_id: str,
+    *,
+    subject: str,
+    person_id: str | None = None,
+    company_id: str | None = None,
+    channel: str = "agent",
+    scope: DataScope | None = None,
+    tenant_id: str = DEFAULT_TENANT,
+) -> dict[str, Any]:
+    """Open the conversation an outside system knows as ``external_id``, once.
+
+    The reference ``(system, external_id)`` is idempotent per tenant: a second
+    call with it returns the conversation the first made, unchanged, with
+    ``created: False``. A conversation belongs to a person, a company or both,
+    each a live row of this tenant. ``channel`` is stored as the inbox name.
+
+    The reference, the subject and the company live in
+    ``crm_conversations.additional_attributes``; a transaction-scoped advisory
+    lock on the reference serializes concurrent opens, so two racing calls
+    make one row. Returns ``{"id", "created", "conversation"}``; refusals
+    raise ``ValueError``. With a restricted ``scope``, a reference that
+    already belongs to a conversation the session may not see is refused,
+    without saying whose it is.
+    """
+    system = _required_text(system, "system")
+    external_id = _required_text(external_id, "external_id")
+    subject = _required_text(subject, "subject")
+    channel = (channel or "").strip() or "agent"
+    person_id = (person_id or "").strip() or None
+    company_id = (company_id or "").strip() or None
+    if person_id is None and company_id is None:
+        raise ValueError("a conversation needs a person or a company")
+    ref = {"system": system, "id": external_id}
+
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        try:
+            if person_id is not None:
+                _require_row(cur, "crm_people", person_id, tenant_id, "person", share=True)
+            if company_id is not None:
+                _require_row(cur, "crm_companies", company_id, tenant_id, "company", share=True)
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (json.dumps(["crm_conversation_ref", tenant_id, system, external_id]),),
+            )
+            cur.execute(
+                "SELECT id, person_id, additional_attributes FROM crm_conversations "
+                "WHERE tenant_id = %s AND additional_attributes->'externalRef' = %s::jsonb "
+                "ORDER BY id LIMIT 1",
+                (tenant_id, json.dumps(ref)),
+            )
+            found = cur.fetchone()
+            if found and not _conversation_visible(found, scope):
+                # Nothing written yet: end the transaction (and the lock) cleanly.
+                conn.commit()
+                raise _ConversationRefusedError(
+                    "that outside reference belongs to a conversation this session cannot open"
+                )
+            if found:
+                conn.commit()
+                convo_id = int(found["id"])
+                created = False
+            else:
+                attributes: dict[str, Any] = {"externalRef": ref, "subject": subject}
+                if company_id is not None:
+                    attributes["companyId"] = company_id
+                cur.execute(
+                    """
+                    INSERT INTO crm_conversations
+                        (person_id, status, inbox_name, last_activity_at, tenant_id,
+                         additional_attributes)
+                    VALUES (%s, 'open', %s, NOW(), %s, %s::jsonb)
+                    RETURNING id
+                    """,
+                    (person_id, channel, tenant_id, json.dumps(attributes)),
+                )
+                convo_id = int(cur.fetchone()["id"])
+                conn.commit()
+                created = True
+                _safe_audit(
+                    "create",
+                    "conversation",
+                    str(convo_id),
+                    tenant_id=tenant_id,
+                    details={
+                        "person_id": person_id,
+                        "company_id": company_id,
+                        "inbox_name": channel,
+                        "system": system,
+                    },
+                )
+        except _ConversationRefusedError as refused:
+            raise ValueError(str(refused)) from None
+        except Exception:
+            conn.rollback()
+            raise
+    return {
+        "id": convo_id,
+        "created": created,
+        "conversation": get_conversation(convo_id, tenant_id, scope=scope),
+    }
 
 
 def get_timeline(identifier: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any]:
