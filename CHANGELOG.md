@@ -1,3 +1,14 @@
+## [1.153.0](https://github.com/Ironsail-llc/genus-os/compare/v1.152.0...v1.153.0) (2026-12-15)
+
+### Features
+
+* **crm:** update_task adds or removes tags and keeps engine-owned ones (GEN-1283) ([#1018](https://github.com/Ironsail-llc/genus-os/issues/1018)) ([ad62e0a](https://github.com/Ironsail-llc/genus-os/commit/ad62e0afb0142660b1e2f20702687ec7b494b9aa))
+* **engine:** agent shadow mode for outward tool calls (GEN-1246) ([#1005](https://github.com/Ironsail-llc/genus-os/issues/1005)) ([5e2e240](https://github.com/Ironsail-llc/genus-os/commit/5e2e240cd6353be20df18d1d6dcfdb2edbe37f3a))
+
+### Bug Fixes
+
+* **crm:** resolve a contact by the email on its own record ([#1000](https://github.com/Ironsail-llc/genus-os/issues/1000)) ([333cad0](https://github.com/Ironsail-llc/genus-os/commit/333cad0d9d69462ad56b026bd93c676922d5e79d))
+
 ## [1.152.0](https://github.com/Ironsail-llc/genus-os/compare/v1.151.0...v1.152.0) (2026-12-14)
 
 ### Features
