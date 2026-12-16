@@ -445,6 +445,29 @@ sessions use). The argument classification cannot drift: a test reads every
 `…Id` literal out of both modules and fails on any that is not classified as
 a uuid id, an integer id, or explicitly not an id.
 
+**Short ids** (`robothor/crm/short_ids.py`). Through the engine, a task,
+note, person or company id may also be a prefix of at least 8 hex characters
+(with dashes where a full id has them). If exactly one live record of that
+type in the tenant starts with it, the call acts on that record and the result
+carries `resolved_ids: {"<argument>": {"given": …, "used": "<full id>"}}`.
+The prefix is replaced before the call is admitted, so a short and a full id
+are the same action to the effect journal.
+
+- **Several matches, or none:** refused with `candidates` (at most five, each
+  with its full id, the shortest prefix that tells it apart, and its title),
+  from the same tenant only.
+- **A full-length id that does not exist** but whose first 8 characters match a
+  live record: refused naming that record, never replaced. The lookup runs only
+  after the call failed, so an id that exists costs nothing extra.
+- **Every refusal** says `applied: false, outcome_unknown: false`: nothing was
+  done, so nothing is fenced.
+- **Delete and merge tools** keep demanding the full id.
+- **Not covered:** conversations, whose ids are integers; a call into another
+  tenant; a session whose CRM reads are scoped.
+
+The lookup is a range scan on the primary key, so it stays cheap on a large
+tenant.
+
 ## Cases
 
 A **case** is any piece of open work an agent or the operator has to see
