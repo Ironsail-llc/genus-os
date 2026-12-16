@@ -140,3 +140,46 @@ class TestInsideAGoalAReportingToolKeepsItsOwnFence:
         assert _begin(later, REPORT, _notification())["state"] == "prepared"
         with pytest.raises(effects.EffectPendingError):
             _begin(later, "create_task", {"title": "do it again"})
+
+
+def _for_a_person(**over: Any) -> dict[str, Any]:
+    return {"title": "Please check rec-1", "requiresHuman": True, **over}
+
+
+class TestATaskForAPerson:
+    """Asking a person to look is a report, like the two reporting tools: no agent
+    starts on it, so it cannot route around the lost action. A task for an
+    agent can, and still waits."""
+
+    def test_another_tools_unknown_write_does_not_hold_it(self, effect_db) -> None:
+        ctx = context()
+        _uncertain(ctx, WRITE, _write())
+        assert _begin(ctx, "create_task", _for_a_person())["state"] == "prepared"
+
+    def test_nor_inside_a_goal(self, effect_db) -> None:
+        ctx = _goal(context())
+        _uncertain(ctx, WRITE, _write())
+        later = _goal(ctx, "attempt-2")
+        assert _begin(later, "create_task", _for_a_person())["state"] == "prepared"
+
+    @pytest.mark.parametrize(
+        "task",
+        [
+            {"title": "do it again"},
+            {"title": "do it again", "requiresHuman": False},
+            {"title": "do it again", "requiresHuman": "false"},
+            {"title": "do it again", "assignedToAgent": "example-agent"},
+            _for_a_person(assignedToAgent="example-agent"),
+        ],
+    )
+    def test_any_other_task_still_waits(self, effect_db, task) -> None:
+        ctx = context()
+        _uncertain(ctx, WRITE, _write())
+        with pytest.raises(effects.EffectPendingError):
+            _begin(ctx, "create_task", task)
+
+    def test_its_own_unknown_call_still_holds_it(self, effect_db) -> None:
+        ctx = context()
+        _uncertain(ctx, "create_task", _for_a_person())
+        with pytest.raises(effects.EffectPendingError):
+            _begin(ctx, "create_task", _for_a_person(title="Reworded"))

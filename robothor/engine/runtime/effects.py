@@ -93,6 +93,25 @@ ENGINE_INTERNAL_TOOLS: frozenset[str] = frozenset({"spawn_agent", "spawn_agents"
 # do. Core tools only, and a plugin cannot add one.
 REPORTING_TOOLS: frozenset[str] = frozenset({"escalate_case", "send_notification"})
 
+
+def is_report(tool_name: str, arguments: Any) -> bool:
+    """Whether this call reports work rather than does it (begin(), fence 2).
+
+    Besides REPORTING_TOOLS, a ``create_task`` that asks a person and names no
+    agent: nothing starts on it, so it cannot route around a lost action, and a
+    person must still hear of something urgent. A task for an agent starts that
+    agent, which could repeat the lost write, so it waits like any write.
+    """
+    if tool_name in REPORTING_TOOLS:
+        return True
+    return (
+        tool_name == "create_task"
+        and isinstance(arguments, dict)
+        and arguments.get("requiresHuman") is True
+        and not arguments.get("assignedToAgent")
+    )
+
+
 # How long an uncertain effect from a tool with no verifier fences a reworded
 # call of the same tool, on the same target, in a later request. Every other tool (mail, calendar,
 # CRM writes, messages) cannot be read back, so a "send that again" after a
@@ -278,7 +297,7 @@ def begin(
         # 2. any uncertain write in this request, goal or goal family: a goal's
         #    family is reconciled by the goal machinery, and within one request
         #    the agent must not route around an action it just lost track of.
-        #    A reporting tool (REPORTING_TOOLS) is held here only by its OWN
+        #    A report (is_report) is held here only by its OWN tool's
         #    uncertain rows on the same target (the whole tool when it declares
         #    none), in every scope: reporting another tool's unknown write is
         #    not that write, but a reworded repeat of the report is;
@@ -313,7 +332,7 @@ def begin(
                 context.request_id,
                 context.goal_id,
                 context.budget_id,
-                tool_name in REPORTING_TOOLS,
+                is_report(tool_name, arguments),
                 tool_name,
                 effect_tools.fences_whole_tool(tool_name),
                 key,
