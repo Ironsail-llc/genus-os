@@ -14,6 +14,14 @@ from robothor.engine.tests.test_runtime_effects import (  # noqa: F401
 from robothor.engine.tools import dispatch
 
 
+def keyed_write(effect_db, ctx, effect_id):  # noqa: F811
+    """What the DAL records before a host-keyed create: its write is locked."""
+    from robothor.db import effect_writes
+
+    with effect_db() as conn, conn.cursor() as cur:
+        assert effect_writes.mark_keyed(cur, ctx.tenant_id, effect_id)
+
+
 @pytest.mark.parametrize("case", ["missing", "foreign-tenant", "other-task"])
 def test_task_readback_settles_absence_once_no_write_is_open(effect_db, case):  # noqa: F811
     """No row with the reserved id, and no transaction of the original write
@@ -22,6 +30,7 @@ def test_task_readback_settles_absence_once_no_write_is_open(effect_db, case):  
     ctx = context()
     row = effects.begin(ctx, "worker", "main", "create_task", {"title": "Once"})
     effects.mark_dispatched(ctx, row["id"], "worker")
+    keyed_write(effect_db, ctx, row["id"])
     effects.finish(ctx, row["id"], "worker", uncertain=True)
     if case != "missing":
         with effect_db() as conn, conn.cursor() as cur:
@@ -35,6 +44,19 @@ def test_task_readback_settles_absence_once_no_write_is_open(effect_db, case):  
     assert task_recovery.recover(ctx, row["id"]) is None
     assert effects.read(ctx, row["id"])["state"] == "not_applied"
     effects.begin(ctx, "replacement", "main", "create_task", {"title": "Once"})
+
+
+def test_absence_is_not_settled_for_a_write_that_never_took_the_keyed_path(effect_db):  # noqa: F811
+    """A cross-tenant or adapter-routed create_task is journalled under the
+    same tool but writes elsewhere, with no lock: its absence proves nothing."""
+    ctx = context()
+    row = effects.begin(ctx, "worker", "main", "create_task", {"title": "Once"})
+    effects.mark_dispatched(ctx, row["id"], "worker")
+    effects.finish(ctx, row["id"], "worker", uncertain=True)
+    assert task_recovery.recover(ctx, row["id"]) is None
+    assert effects.read(ctx, row["id"])["state"] == "uncertain"
+    with pytest.raises(effects.EffectPendingError):
+        effects.begin(ctx, "replacement", "main", "create_task", {"title": "Once"})
 
 
 def test_a_created_then_deleted_task_settles_as_applied(effect_db):  # noqa: F811

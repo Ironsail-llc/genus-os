@@ -83,10 +83,23 @@ def _state(dsn: str, effect_id: str) -> str:
     return _rows(dsn, "SELECT state FROM agent_runtime_effects WHERE id=%s", effect_id)[0][0]
 
 
-def _uncertain(ctx: ExecutionContext, run: str, tool: str, args: dict) -> str:
-    """An attempt whose run ended without an answer: dispatched, then uncertain."""
+def _uncertain(
+    ctx: ExecutionContext, run: str, tool: str, args: dict, *, keyed: bool = True
+) -> str:
+    """An attempt whose run ended without an answer: dispatched, then uncertain.
+
+    ``keyed``: the engine's DAL path recorded that its write is keyed and
+    locked before the write began (what a cross-tenant or adapter-routed call
+    never does).
+    """
+    from robothor.db import effect_writes
+    from robothor.db.connection import get_connection, tenant_scope
+
     record = effects.begin(ctx, run, "main", tool, args)
     assert effects.mark_dispatched(ctx, record["id"], run)
+    if keyed:
+        with tenant_scope(ctx.tenant_id), get_connection() as conn, conn.cursor() as cur:
+            assert effect_writes.mark_keyed(cur, ctx.tenant_id, record["id"])
     assert effects.finish(ctx, record["id"], run, uncertain=True)
     return str(record["id"])
 
@@ -171,6 +184,30 @@ async def test_the_sweep_settles_a_missing_row_as_not_applied(dsn, tenant, tool,
     assert _state(dsn, effect_id) == "not_applied"
     created = await _create(_context(tenant), str(uuid4()), {**args, "title": "Next"}, tool)
     assert created.get("id") and not created.get("error"), created
+
+
+@pytest.mark.parametrize(
+    ("tool", "recovery"), [("create_task", task_recovery), ("create_note", note_recovery)]
+)
+def test_absence_is_not_settled_without_the_keyed_write_record(dsn, tenant, tool, recovery):
+    """A cross-tenant or adapter-routed call is journalled under the same tool
+    but writes elsewhere and takes no lock: a missing local row proves nothing."""
+    ctx = _context(tenant)
+    effect_id = _uncertain(
+        ctx, str(uuid4()), tool, {"title": "Elsewhere", "body": "x"}, keyed=False
+    )
+    recovery.sweep(tenant)
+    assert _state(dsn, effect_id) == "uncertain"
+
+
+def test_a_direct_create_task_failure_keeps_returning_none(dsn, tenant):
+    """Callers outside the engine test the result for truth."""
+    from robothor.crm import dal
+
+    assert dal.create_task(title="Refused", person_id=str(uuid4()), tenant_id=tenant) is None
+    assert (
+        dal.create_note(title="Refused", body="x", person_id=str(uuid4()), tenant_id=tenant) is None
+    )
 
 
 def test_a_write_arriving_after_settlement_is_refused(dsn, tenant):

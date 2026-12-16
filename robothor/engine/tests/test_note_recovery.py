@@ -12,6 +12,7 @@ from robothor.engine.tests.test_runtime_effects import (  # noqa: F401
     effect_db,
     private_database,
 )
+from robothor.engine.tests.test_task_recovery import keyed_write
 
 
 @pytest.fixture
@@ -34,6 +35,7 @@ def notes(effect_db):  # noqa: F811
 def test_absence_with_no_open_write_settles_not_applied(effect_db, notes, case):  # noqa: F811
     ctx = context()
     row = begin(ctx)
+    keyed_write(effect_db, ctx, row["id"])
     effects.finish(ctx, row["id"], "worker", uncertain=True)
     if case != "missing":
         owner = ctx if case != "other-tenant" else context()
@@ -42,6 +44,16 @@ def test_absence_with_no_open_write_settles_not_applied(effect_db, notes, case):
     assert note_recovery.recover(ctx, row["id"]) is None
     assert effects.read(ctx, row["id"])["state"] == "not_applied"
     begin(ctx, run="replacement")
+
+
+def test_absence_is_not_settled_for_a_write_that_never_took_the_keyed_path(effect_db, notes):  # noqa: F811
+    ctx = context()
+    row = begin(ctx)
+    effects.finish(ctx, row["id"], "worker", uncertain=True)
+    assert note_recovery.recover(ctx, row["id"]) is None
+    assert effects.read(ctx, row["id"])["state"] == "uncertain"
+    with pytest.raises(effects.EffectPendingError):
+        begin(ctx, run="replacement")
 
 
 def test_a_created_then_deleted_note_settles_as_applied(effect_db, notes):  # noqa: F811

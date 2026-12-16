@@ -918,30 +918,36 @@ class TestCreateTaskErrorOutcomeIsSettled:
             _FakePgError("23503", "crm_tasks_person_id_fkey")
         )
 
-        result = create_task(title="x", parent_task_id="abc")
-        assert "code" not in result
-        assert result["applied"] is False and result["outcome_unknown"] is False
+        assert create_task(title="x", parent_task_id="abc") is None
 
     @patch("robothor.crm.dal.get_connection")
-    def test_fk_violation_without_a_parent_is_not_reinterpreted(self, mock_get_conn):
+    def test_fk_violation_without_a_parent_is_unchanged(self, mock_get_conn):
         from robothor.crm.dal import create_task
 
         mock_get_conn.return_value = _failing_conn(
             _FakePgError("23503", "crm_tasks_parent_task_id_fkey")
         )
 
-        result = create_task(title="x")
-        assert "code" not in result
-        assert result["applied"] is False and result["outcome_unknown"] is False
+        assert create_task(title="x") is None
 
     @patch("robothor.crm.dal.get_connection")
-    def test_a_failure_before_commit_wrote_nothing(self, mock_get_conn):
+    def test_a_direct_failure_keeps_the_str_or_none_contract(self, mock_get_conn):
+        """Callers outside the engine (routines, the bridge) test the result
+        for truth: a failed insert must stay None for them."""
+        from robothor.crm.dal import create_task
+
+        mock_get_conn.return_value = _failing_conn(RuntimeError("connection reset"))
+
+        assert create_task(title="x", parent_task_id="abc") is None
+
+    @patch("robothor.crm.dal.get_connection")
+    def test_for_the_engine_a_failure_before_commit_wrote_nothing(self, mock_get_conn):
         """The statement failed and the transaction rolled back: not applied."""
         from robothor.crm.dal import create_task
 
         mock_get_conn.return_value = _failing_conn(RuntimeError("connection reset"))
 
-        result = create_task(title="x", parent_task_id="abc")
+        result = create_task(title="x", effect_id="11111111-1111-1111-1111-111111111111")
         assert result["error"].startswith("Failed to create task: nothing was written")
         assert result["applied"] is False and result["outcome_unknown"] is False
 
