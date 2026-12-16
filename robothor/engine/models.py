@@ -422,7 +422,9 @@ class AgentConfig:
     warmup_peer_agents: list[str] = field(default_factory=list)
 
     # LLM parameters
-    temperature: float = 0.3
+    # None: unset in the manifest, so the endpoint's default for the model
+    # applies, else the engine's (endpoints.request_temperature).
+    temperature: float | None = None
     max_iterations: int = 20  # soft check-in interval (not a hard cap)
     safety_cap: int = 0  # optional max iterations (0 = disabled unless manifest opts in)
     # Progress-based hang detector, off by default. See HeartbeatConfig

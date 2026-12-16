@@ -769,7 +769,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         journal_file=schedule.get("journal_file", ""),
         journal_checkpoint_interval=int(schedule.get("journal_checkpoint_interval", 5)),
         resume_on_start=bool(schedule.get("resume_on_start", False)),
-        temperature=float(model.get("temperature", 0.3)),
+        temperature=float(model["temperature"]) if model.get("temperature") is not None else None,
         session_target=schedule.get("session_target", "isolated"),
         catch_up=schedule.get("catch_up", "coalesce"),
         stale_after_minutes=int(schedule.get("stale_after_minutes", 120)),
