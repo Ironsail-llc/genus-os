@@ -38,12 +38,14 @@ def mark_keyed(cur: Any, tenant_id: str, effect_id: Any) -> bool:
 
     Committed on its own, so the read-back can tell this attempt from one
     journalled under the same tool but written elsewhere without the lock (a
-    cross-tenant or adapter-routed call), whose absence proves nothing. False
-    when the attempt is no longer being dispatched (already settled).
+    cross-tenant or adapter-routed call), whose absence proves nothing.
+    ``uncertain`` is still open: a run that ended before its worker got here
+    has made it so, and the write may still go ahead. False once the attempt
+    is settled.
     """
     cur.execute(
         """UPDATE agent_runtime_effects SET keyed_write=true
-           WHERE id=%s AND tenant_id=%s AND state='dispatching'""",
+           WHERE id=%s AND tenant_id=%s AND state IN ('dispatching','uncertain')""",
         (str(effect_id), tenant_id),
     )
     return bool(cur.rowcount == 1)
