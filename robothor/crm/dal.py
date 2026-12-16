@@ -2089,10 +2089,13 @@ def create_note(
     note_id: str | None = None,
     effect_id: str | None = None,
 ) -> str | dict[str, Any] | None:
-    """Create a note. Returns note UUID.
+    """Create a note. Returns note UUID, or ``None`` on failure.
 
-    Like ``create_task``: a failure before COMMIT returns a not-applied error
-    dict, ``None`` means the outcome is unknown (lost at or after COMMIT).
+    With ``effect_id`` (the engine's dispatch, which needs to tell them apart)
+    a failure before COMMIT returns a not-applied error dict instead, and
+    ``None`` means the outcome is unknown (lost at or after COMMIT). Without
+    it the result stays ``str | None``: callers outside the engine test it for
+    truth.
     """
     note_id = note_id or str(uuid.uuid4())
     committing = False
@@ -2132,7 +2135,7 @@ def create_note(
                 return None
             conn.rollback()
             logger.error("Failed to create note: %s", e)
-            return _not_written("note", e)
+            return _not_written("note", e) if effect_id else None
 
 
 def get_note(

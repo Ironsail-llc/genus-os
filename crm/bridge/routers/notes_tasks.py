@@ -67,7 +67,7 @@ def api_create_note(
     if not body.title:
         return JSONResponse({"error": "title required"}, status_code=400)
     note_id = create_note(body.title, body.body, body.personId, body.companyId, tenant_id=tenant_id)
-    if note_id and not isinstance(note_id, dict):
+    if note_id:
         return {"id": note_id, "title": body.title}
     return JSONResponse({"error": "failed to create note"}, status_code=500)
 

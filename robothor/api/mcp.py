@@ -1377,8 +1377,6 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             person_id=arguments.get("personId"),
             company_id=arguments.get("companyId"),
         )
-        if isinstance(note_id, dict):
-            return {"error": note_id["error"]}
         return (
             {"id": note_id, "title": arguments.get("title", "")}
             if note_id
