@@ -192,7 +192,9 @@ dev = [
     "pytest-timeout>=2.3",
     "pytest-cov>=5.0",
     "ruff==0.15.2",
-    "mypy>=1.13",
+    # Exact, like ruff: a new release adds findings, and an unpinned one fails
+    # every open pull request the day it ships.
+    "mypy==2.4.1",
     "types-requests>=2.31",
     "types-PyYAML>=6.0",
 ]
