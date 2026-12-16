@@ -117,7 +117,28 @@ def _handler(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
             bad_id = id_argument_error(_name, args)
             if bad_id is not None:
                 return bad_id
-            return cast("dict[str, Any]", await _fn(args, ctx))
+            result = cast("dict[str, Any]", await _fn(args, ctx))
+            failed = isinstance(result, dict) and (
+                bool(result.get("error")) or result.get("success") is False
+            )
+            if failed and "candidates" not in result:
+                # A full id with a made-up tail: name the record its first
+                # characters match instead of a bare "not found". Only after a
+                # failure, so an id that exists costs no extra query.
+                from robothor.crm.short_ids import name_missing
+                from robothor.engine.tools.dispatch import short_ids_restricted
+
+                if not short_ids_restricted(ctx):
+                    try:
+                        named = await asyncio.to_thread(name_missing, _name, args, ctx.tenant_id)
+                    except Exception:  # noqa: BLE001 - the original failure stands
+                        logger.debug(
+                            "short id lookup after a failed %s skipped", _name, exc_info=True
+                        )
+                        named = None
+                    if named is not None:
+                        return named
+            return result
 
         HANDLERS[name] = guarded
         return fn

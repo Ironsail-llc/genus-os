@@ -2438,6 +2438,16 @@ person, and `find_person_by_identifier` answers `found=false` for anyone else.
 Companies are not scoped. Plugins that sync an organization chart use the DAL upserts directly
 (`upsert_company_by_identifier`, `upsert_person_by_identifier`).
 
+### CRM record ids: full or a unique short id
+
+A CRM tool that takes a task, note, person or company id also accepts a short id: a prefix of at least 8 hex characters that names exactly one live record of that type in the tenant. The call then acts on that record, and the result's `resolved_ids` shows the full id it used.
+
+- **Several matches, or none:** refused, listing up to five `candidates` (full id, a prefix that tells them apart, title).
+- **A full id that does not exist** but whose first 8 characters match a record: refused, naming that record. It is never replaced.
+- **Refusals** report `applied: false` and fence nothing.
+- **Delete and merge tools** take only the full id.
+- **Conversation ids** are integers and stay as they are.
+
 ### The CRM as the record of an agent's work: `create_conversation`, `create_message`, `resolve_*_by_identifier`
 
 A ticket or thread in another system is a CRM conversation, the case is a note,
