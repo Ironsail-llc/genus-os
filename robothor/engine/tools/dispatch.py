@@ -885,7 +885,7 @@ async def _execute_tool(
                 short_ids.resolve, name, args, ctx.tenant_id
             )
         except Exception:  # noqa: BLE001 - unresolved, the id guard refuses it as before
-            logger.warning("short id lookup for %s failed", name, exc_info=True)
+            logger.warning("short id lookup failed; ids left as given", exc_info=True)
             resolved_ids, refused = {}, None
         if refused is not None:
             return refused
