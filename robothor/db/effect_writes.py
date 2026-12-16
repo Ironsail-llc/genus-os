@@ -5,6 +5,8 @@ reserved) and its read-back agree through the database, not through time:
 nothing bounds how long a worker thread's insert can take, so no age proves the
 write can no longer land.
 
+- Before the write begins, :func:`mark_keyed` records on the effect that it
+  takes this path; an attempt without that record is never settled by absence.
 - The write holds :func:`hold_write` for its whole transaction and calls
   :func:`claim_commit` last, just before COMMIT.
 - The read-back calls :func:`write_open` first and settles a missing row as not
@@ -29,6 +31,22 @@ from typing import Any
 def _write_key(effect_id: Any) -> int:
     digest = hashlib.sha256(("effect-write:" + str(effect_id)).encode()).digest()
     return int.from_bytes(digest[:8], "big", signed=True)
+
+
+def mark_keyed(cur: Any, tenant_id: str, effect_id: Any) -> bool:
+    """Record, before the write begins, that it is host-keyed and locked.
+
+    Committed on its own, so the read-back can tell this attempt from one
+    journalled under the same tool but written elsewhere without the lock (a
+    cross-tenant or adapter-routed call), whose absence proves nothing. False
+    when the attempt is no longer being dispatched (already settled).
+    """
+    cur.execute(
+        """UPDATE agent_runtime_effects SET keyed_write=true
+           WHERE id=%s AND tenant_id=%s AND state='dispatching'""",
+        (str(effect_id), tenant_id),
+    )
+    return bool(cur.rowcount == 1)
 
 
 def hold_write(cur: Any, effect_id: Any) -> None:

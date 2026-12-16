@@ -2098,6 +2098,10 @@ def create_note(
     truth.
     """
     note_id = note_id or str(uuid.uuid4())
+    if effect_id:
+        refused = _mark_keyed("note", tenant_id, effect_id)
+        if refused is not None:
+            return refused
     committing = False
     with get_connection() as conn:
         cur = conn.cursor()
@@ -2452,6 +2456,17 @@ def _not_written(kind: str, exc: BaseException | None = None) -> dict[str, Any]:
     }
 
 
+def _mark_keyed(kind: str, tenant_id: str, effect_id: str) -> dict[str, Any] | None:
+    """Commit the keyed-write record before the write; a refusal dict, or None to go on."""
+    try:
+        with get_connection() as conn:
+            marked = effect_writes.mark_keyed(conn.cursor(), tenant_id, effect_id)
+    except Exception as e:
+        logger.error("Failed to create %s: %s", kind, e)
+        return _not_written(kind, e)
+    return None if marked else _settled(kind)
+
+
 def _settled(kind: str) -> dict[str, Any]:
     """A late write of an attempt the read-back already settled as not applied."""
     return {
@@ -2502,10 +2517,12 @@ def create_task(
     ``autonomy_budget`` (optional): must validate against ``autonomy.validate_budget``.
     Malformed budgets return an error dict instead of silently degrading the planner.
 
-    A failure before COMMIT wrote nothing and returns a not-applied error dict;
-    ``None`` is kept for the one unknown case, a failure at or after COMMIT.
-    ``effect_id`` (the effect journal's reserved id) ties the write to its
-    read-back: see ``effects.hold_write``.
+    ``effect_id`` (the effect journal's reserved id; the engine's dispatch
+    only) ties the write to its read-back (``robothor.db.effect_writes``). With
+    it, a failure before COMMIT, which wrote nothing, returns a not-applied
+    error dict, and ``None`` means the one unknown case, a failure at or after
+    COMMIT. Without it a failed insert returns ``None``, as callers outside the
+    engine expect.
     """
     if autonomy_budget is not None:
         ok, reason = validate_budget(autonomy_budget)
@@ -2516,6 +2533,10 @@ def create_task(
     started = datetime.now(UTC) if status == "IN_PROGRESS" else None
     blockers_json = json.dumps(blockers or [])
     autonomy_json = json.dumps(autonomy_budget or {})
+    if effect_id:
+        refused = _mark_keyed("task", tenant_id, effect_id)
+        if refused is not None:
+            return refused
     committing = False
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -2658,9 +2679,11 @@ def create_task(
                 # forever behind an unresolvable outcome_unknown.
                 logger.error("Rejected task create (parent_task_id=%s): %s", parent_task_id, e)
                 return classified
-            # Failed before COMMIT: the transaction rolled back, nothing was written.
+            # Failed before COMMIT: the transaction rolled back, nothing was
+            # written. Only the engine (effect_id) is told so; other callers
+            # test the result for truth and keep getting None.
             logger.error("Failed to create task: %s", e)
-            return _not_written("task", e)
+            return _not_written("task", e) if effect_id else None
 
 
 def get_task(

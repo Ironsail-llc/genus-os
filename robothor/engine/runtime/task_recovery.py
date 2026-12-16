@@ -53,7 +53,9 @@ def verify(record: dict[str, Any]) -> effects.Verification:
     if row is None:
         # No row and no open write: it can no longer land (robothor.db.effect_writes).
         # A dedup receipt names a task this call did not create; leave it alone.
-        if writing or lookup:
+        # Only a write that recorded it is keyed and locked proves anything
+        # by its absence: a cross-tenant or adapter-routed call does not.
+        if writing or lookup or record.get("keyed_write") is not True:
             return effects.Verification("unknown")
         return effects.Verification("not_applied", True, "crm_tasks:" + identifier)
     return effects.Verification(
