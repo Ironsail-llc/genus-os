@@ -102,7 +102,9 @@ def test_readback_preserves_unresolved_or_foreign_effects(crm_records, case):
         else (replace(auth, user_id="foreign") if case == "foreign-user" else auth)
     )
     reconcile_record(str(row["id"]), caller)
-    expected = "uncertain" if case == "missing-record" else "dispatching"
+    # The run has ended and no task has the reserved id, with no write of it
+    # open: the create can no longer land, so the read-back settles it.
+    expected = "not_applied" if case == "missing-record" else "dispatching"
     assert effects.read(ctx, row["id"])["state"] == expected
 
 

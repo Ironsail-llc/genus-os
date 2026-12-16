@@ -918,25 +918,43 @@ class TestCreateTaskErrorOutcomeIsSettled:
             _FakePgError("23503", "crm_tasks_person_id_fkey")
         )
 
-        assert create_task(title="x", parent_task_id="abc") is None
+        result = create_task(title="x", parent_task_id="abc")
+        assert "code" not in result
+        assert result["applied"] is False and result["outcome_unknown"] is False
 
     @patch("robothor.crm.dal.get_connection")
-    def test_fk_violation_without_a_parent_is_unchanged(self, mock_get_conn):
+    def test_fk_violation_without_a_parent_is_not_reinterpreted(self, mock_get_conn):
         from robothor.crm.dal import create_task
 
         mock_get_conn.return_value = _failing_conn(
             _FakePgError("23503", "crm_tasks_parent_task_id_fkey")
         )
 
-        assert create_task(title="x") is None
+        result = create_task(title="x")
+        assert "code" not in result
+        assert result["applied"] is False and result["outcome_unknown"] is False
 
     @patch("robothor.crm.dal.get_connection")
-    def test_unrelated_failure_is_still_unknown(self, mock_get_conn):
+    def test_a_failure_before_commit_wrote_nothing(self, mock_get_conn):
+        """The statement failed and the transaction rolled back: not applied."""
         from robothor.crm.dal import create_task
 
         mock_get_conn.return_value = _failing_conn(RuntimeError("connection reset"))
 
-        assert create_task(title="x", parent_task_id="abc") is None
+        result = create_task(title="x", parent_task_id="abc")
+        assert result["error"].startswith("Failed to create task: nothing was written")
+        assert result["applied"] is False and result["outcome_unknown"] is False
+
+    @patch("robothor.crm.dal.get_connection")
+    def test_a_failure_at_commit_is_still_unknown(self, mock_get_conn):
+        from robothor.crm.dal import create_task
+
+        conn = _failing_conn(None)
+        conn.cursor.return_value.execute.side_effect = None
+        conn.commit.side_effect = RuntimeError("connection lost at commit")
+        mock_get_conn.return_value = conn
+
+        assert create_task(title="x") is None
 
     def test_classifier_ignores_errors_without_a_pgcode(self):
         from robothor.crm.dal import classify_create_task_error
