@@ -1,3 +1,9 @@
+## [1.154.0](https://github.com/Ironsail-llc/genus-os/compare/v1.153.1...v1.154.0) (2026-12-16)
+
+### Features
+
+* **engine:** per-model request defaults on an inference endpoint (GEN-1318) ([#1027](https://github.com/Ironsail-llc/genus-os/issues/1027)) ([f60c5a4](https://github.com/Ironsail-llc/genus-os/commit/f60c5a4c2171146a003bf08540c127cea69e2591))
+
 ## [1.153.1](https://github.com/Ironsail-llc/genus-os/compare/v1.153.0...v1.153.1) (2026-12-16)
 
 ### Bug Fixes
