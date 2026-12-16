@@ -335,6 +335,19 @@ An uncertain write is settled by:
   `externalId` has nothing to look up, so it is treated like any write that
   cannot be read back: fenced for 24 hours, then expired by the sweep. A read-back that finds the write applied or
   definitely not applied clears it; one that cannot tell leaves it.
+  `create_task` and `create_note` are looked up by the id reserved for the
+  call. A row with it, deleted or not, is applied. No row is not applied once
+  no transaction of the original write is still open: before it begins, the
+  write records on the call that it takes this path; it then holds a lock for
+  its whole transaction, and checks just before it commits that the call has
+  not been settled, rolling back if it has. So an insert still in flight is
+  never settled, and one that starts later cannot land. A call without that
+  record (a cross-tenant or adapter-routed one, which writes elsewhere) is
+  never settled by absence.
+- **The write itself.** A `create_task` or `create_note` whose statement fails
+  before its transaction commits reports `applied: false`: nothing was
+  written, so it settles at once and fences nothing. Only a failure at or after
+  commit (the connection lost while committing) is left uncertain.
 - **An operator.** `genus effects list` shows a tenant's unresolved writes
   (tool, target, when). Having checked the other system,
   `genus effects resolve <effect-id> --outcome applied|not-applied --reason "..."`

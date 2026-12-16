@@ -101,10 +101,16 @@ def test_a_task_naming_its_own_tenant_is_created(env, extra):
     assert result == {"ok": True}, result
     (call,) = env
     assert "tenant" not in call["args"]
-    assert call["options"] == {"task_id": "11111111-1111-1111-1111-111111111111"}
+    assert call["options"] == {
+        "task_id": "11111111-1111-1111-1111-111111111111",
+        "effect_id": "11111111-1111-1111-1111-111111111111",
+    }
 
 
 def test_a_task_without_a_tenant_argument_is_unchanged(env):
     assert _call({"title": "Follow up with Alice"}) == {"ok": True}
     (call,) = env
-    assert call["options"] == {"task_id": "11111111-1111-1111-1111-111111111111"}
+    assert call["options"] == {
+        "task_id": "11111111-1111-1111-1111-111111111111",
+        "effect_id": "11111111-1111-1111-1111-111111111111",
+    }

@@ -29,7 +29,9 @@ def effect_db(private_database, monkeypatch):  # noqa: F811
         cur.execute(migration.read_text())
         cur.execute(migration.read_text())
         cur.execute(migration.with_name("142_goal_effect_lookup.sql").read_text())
-        cur.execute(migration.with_name("168_runtime_effect_targets.sql").read_text())
+        # Every later column on the effect table (targets, keyed writes), in order.
+        for later in sorted(migration.parent.glob("*_runtime_effect_*.sql")):
+            cur.execute(later.read_text())
     monkeypatch.setattr(effects, "get_connection", connect)
     return connect
 

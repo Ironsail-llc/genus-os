@@ -350,6 +350,8 @@ async def _create_note(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         tenant_id=ctx.tenant_id,
         **options,
     )
+    if isinstance(note_id, dict):
+        return note_id
     return (
         {"id": note_id, "title": args.get("title", "")}
         if note_id
