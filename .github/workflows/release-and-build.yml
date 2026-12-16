@@ -491,6 +491,7 @@ jobs:
       )
     runs-on: ubuntu-24.04
     permissions:
+      id-token: write   # OIDC for the image cache (ADR 0005)
       contents: read
       packages: write       # GHCR push
     strategy:
@@ -509,7 +510,25 @@ jobs:
           ref: ${{ github.event_name == 'push' && needs.release.outputs.new_release_published == 'true' && format('v{0}', needs.release.outputs.new_release_version) || (github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha) }}
           fetch-depth: 0
 
+      - name: Log in to AWS for the image cache
+        id: image-cache-aws
+        continue-on-error: true  # no OIDC token on Dependabot runs: BuildKit falls back to docker.io
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ vars.IMAGE_PULL_ROLE }}
+          aws-region: us-east-1
+      - name: Log in to the image cache
+        id: image-cache
+        if: steps.image-cache-aws.outcome == 'success'
+        continue-on-error: true
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        # Docker Hub through our ECR pull-through cache (ADR 0005, aws-infrastucture).
+        with:
+          driver-opts: ${{ steps.image-cache.outcome == 'success' && format('image={0}/docker-hub/moby/buildkit:buildx-stable-1', vars.IMAGE_CACHE) || '' }}
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["${{ vars.IMAGE_CACHE }}/docker-hub"]
 
       - uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
         with:
@@ -646,6 +665,7 @@ jobs:
       && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
+      id-token: write   # OIDC for the image cache (ADR 0005)
       contents: write
       packages: read
     outputs:
@@ -657,7 +677,25 @@ jobs:
           ref: main
           fetch-depth: 0
 
+      - name: Log in to AWS for the image cache
+        id: image-cache-aws
+        continue-on-error: true  # no OIDC token on Dependabot runs: BuildKit falls back to docker.io
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ vars.IMAGE_PULL_ROLE }}
+          aws-region: us-east-1
+      - name: Log in to the image cache
+        id: image-cache
+        if: steps.image-cache-aws.outcome == 'success'
+        continue-on-error: true
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        # Docker Hub through our ECR pull-through cache (ADR 0005, aws-infrastucture).
+        with:
+          driver-opts: ${{ steps.image-cache.outcome == 'success' && format('image={0}/docker-hub/moby/buildkit:buildx-stable-1', vars.IMAGE_CACHE) || '' }}
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["${{ vars.IMAGE_CACHE }}/docker-hub"]
 
       - uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
         with:
