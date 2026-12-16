@@ -71,7 +71,7 @@ jobs:
       postgres:
         # pgvector, not stock postgres: infra/migrations/001_init.sql does
         # `CREATE EXTENSION vector` inside one transaction.
-        image: pgvector/pgvector:pg16
+        image: mirror.gcr.io/pgvector/pgvector:pg16 # public repo: no ARC, avoids Docker Hub (ADR 0005)
         env:
           POSTGRES_USER: robothor
           POSTGRES_PASSWORD: robothor
@@ -84,7 +84,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       redis:
-        image: redis:7-alpine
+        image: public.ecr.aws/docker/library/redis:7-alpine # public repo: no ARC, avoids Docker Hub (ADR 0005)
         ports:
           - 6379:6379
         options: >-
