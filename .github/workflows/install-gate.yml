@@ -298,6 +298,16 @@ jobs:
       ORCHESTRATOR_URL: http://127.0.0.1:9099
       DASHBOARD_URL: http://127.0.0.1:3004
     steps:
+      # Public repo: no is-runners. Hosted runners' Docker Hub login is rejected, so
+      # seed the stack's Docker Hub images from mirror.gcr.io under their docker.io
+      # names; compose then finds them locally (ADR 0005, aws-infrastucture).
+      - name: Seed Docker Hub images from a mirror
+        run: |
+          for i in pgvector/pgvector:pg16 library/redis:7-alpine ollama/ollama:latest \
+                   louislam/uptime-kuma:1 bluenviron/mediamtx:latest cloudflare/cloudflared:latest; do
+            docker pull -q "mirror.gcr.io/$i" && docker tag "mirror.gcr.io/$i" "docker.io/$i"
+          done
+
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -598,6 +608,16 @@ jobs:
       ORCHESTRATOR_URL: http://127.0.0.1:9099
       DASHBOARD_URL: http://127.0.0.1:3004
     steps:
+      # Public repo: no is-runners. Hosted runners' Docker Hub login is rejected, so
+      # seed the stack's Docker Hub images from mirror.gcr.io under their docker.io
+      # names; compose then finds them locally (ADR 0005, aws-infrastucture).
+      - name: Seed Docker Hub images from a mirror
+        run: |
+          for i in pgvector/pgvector:pg16 library/redis:7-alpine ollama/ollama:latest \
+                   louislam/uptime-kuma:1 bluenviron/mediamtx:latest cloudflare/cloudflared:latest; do
+            docker pull -q "mirror.gcr.io/$i" && docker tag "mirror.gcr.io/$i" "docker.io/$i"
+          done
+
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
