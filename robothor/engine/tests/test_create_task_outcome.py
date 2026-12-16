@@ -210,6 +210,35 @@ def test_a_direct_create_task_failure_keeps_returning_none(dsn, tenant):
     )
 
 
+@pytest.mark.parametrize("tool", ["create_task", "create_note"])
+def test_a_write_reaching_the_dal_after_its_run_ended_still_lands(dsn, tenant, tool):
+    """The run timed out and the sweep made the attempt uncertain before the
+    worker reached the DAL: the write still goes ahead and is confirmed, rather
+    than being refused and leaving an attempt nothing can settle."""
+    from robothor.crm import dal
+
+    ctx, run = _context(tenant), str(uuid4())
+    record = effects.begin(ctx, run, "main", tool, {"title": "Late worker", "body": "x"})
+    assert effects.mark_dispatched(ctx, record["id"], run)
+    with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE agent_runtime_effects SET state='uncertain' WHERE id=%s", (record["id"],)
+        )
+    effect_id = str(record["id"])
+    if tool == "create_task":
+        written = dal.create_task(
+            title="Late worker", tenant_id=tenant, task_id=effect_id, effect_id=effect_id
+        )
+        task_recovery.sweep(tenant)
+    else:
+        written = dal.create_note(
+            title="Late worker", body="x", tenant_id=tenant, note_id=effect_id, effect_id=effect_id
+        )
+        note_recovery.sweep(tenant)
+    assert written == effect_id, written
+    assert _state(dsn, effect_id) == "confirmed"
+
+
 def test_a_write_arriving_after_settlement_is_refused(dsn, tenant):
     from robothor.crm import dal
 
