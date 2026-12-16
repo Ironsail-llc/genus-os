@@ -58,6 +58,7 @@ from robothor.crm.validation import (
     validate_budget,
     validate_person_input,
 )
+from robothor.db import effect_writes
 from robothor.db.connection import get_connection as get_connection
 from robothor.goals.compat import task_gate
 from robothor.sanitize import sanitize_log
@@ -2086,12 +2087,20 @@ def create_note(
     tenant_id: str = DEFAULT_TENANT,
     *,
     note_id: str | None = None,
-) -> str | None:
-    """Create a note. Returns note UUID."""
+    effect_id: str | None = None,
+) -> str | dict[str, Any] | None:
+    """Create a note. Returns note UUID.
+
+    Like ``create_task``: a failure before COMMIT returns a not-applied error
+    dict, ``None`` means the outcome is unknown (lost at or after COMMIT).
+    """
     note_id = note_id or str(uuid.uuid4())
+    committing = False
     with get_connection() as conn:
         cur = conn.cursor()
         try:
+            if effect_id:
+                effect_writes.hold_write(cur, effect_id)
             cur.execute(
                 """
                 INSERT INTO crm_notes (id, title, body, person_id, company_id, tenant_id)
@@ -2110,13 +2119,20 @@ def create_note(
                     """,
                     (tenant_id, person_id, note_id, title, (body or "")[:200]),
                 )
+            if effect_id and not effect_writes.claim_commit(cur, tenant_id, effect_id):
+                conn.rollback()
+                return _settled("note")
+            committing = True
             conn.commit()
             _safe_audit("create", "note", note_id, details={"title": title})
             return note_id
         except Exception as e:
+            if committing:
+                logger.error("Note create outcome unknown (failed at or after commit): %s", e)
+                return None
             conn.rollback()
             logger.error("Failed to create note: %s", e)
-            return None
+            return _not_written("note", e)
 
 
 def get_note(
@@ -2422,6 +2438,27 @@ def classify_create_task_error(
     }
 
 
+def _not_written(kind: str, exc: BaseException | None = None) -> dict[str, Any]:
+    """The result of a create whose transaction never committed: nothing was written."""
+    reason = f" ({type(exc).__name__})" if exc is not None else ""
+    return {
+        "error": f"Failed to create {kind}: nothing was written{reason}",
+        "applied": False,
+        "outcome_unknown": False,
+        "retryable": False,
+    }
+
+
+def _settled(kind: str) -> dict[str, Any]:
+    """A late write of an attempt the read-back already settled as not applied."""
+    return {
+        "error": f"The {kind} was not created: this attempt was already recorded as not applied",
+        "applied": False,
+        "outcome_unknown": False,
+        "retryable": False,
+    }
+
+
 def create_task(
     title: str,
     body: str | None = None,
@@ -2446,6 +2483,7 @@ def create_task(
     *,
     task_id: str | None = None,
     publish_assigned: bool = True,
+    effect_id: str | None = None,
 ) -> str | dict[str, Any] | None:
     """Create a task. Returns task UUID, or ``{"error": reason}`` on validation failure.
 
@@ -2460,6 +2498,11 @@ def create_task(
 
     ``autonomy_budget`` (optional): must validate against ``autonomy.validate_budget``.
     Malformed budgets return an error dict instead of silently degrading the planner.
+
+    A failure before COMMIT wrote nothing and returns a not-applied error dict;
+    ``None`` is kept for the one unknown case, a failure at or after COMMIT.
+    ``effect_id`` (the effect journal's reserved id) ties the write to its
+    read-back: see ``effects.hold_write``.
     """
     if autonomy_budget is not None:
         ok, reason = validate_budget(autonomy_budget)
@@ -2470,10 +2513,14 @@ def create_task(
     started = datetime.now(UTC) if status == "IN_PROGRESS" else None
     blockers_json = json.dumps(blockers or [])
     autonomy_json = json.dumps(autonomy_budget or {})
+    committing = False
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             from robothor.goals.runtime import link_created_task, prepare_task
+
+            if effect_id:
+                effect_writes.hold_write(cur, effect_id)
 
             existing_goal_task = prepare_task(cur, tenant_id, title, body, assigned_to_agent)
             if existing_goal_task:
@@ -2545,6 +2592,10 @@ def create_task(
                         json.dumps({"status": status, "priority": priority}),
                     ),
                 )
+            if effect_id and not effect_writes.claim_commit(cur, tenant_id, effect_id):
+                conn.rollback()
+                return _settled("task")
+            committing = True
             conn.commit()
             _safe_audit(
                 "create",
@@ -2592,6 +2643,10 @@ def create_task(
                 )
             return task_id
         except Exception as e:
+            if committing:
+                # Lost at or after COMMIT: the task may exist. The read-back decides.
+                logger.error("Task create outcome unknown (failed at or after commit): %s", e)
+                return None
             conn.rollback()
             classified = classify_create_task_error(e, parent_task_id)
             if classified is not None:
@@ -2600,8 +2655,9 @@ def create_task(
                 # forever behind an unresolvable outcome_unknown.
                 logger.error("Rejected task create (parent_task_id=%s): %s", parent_task_id, e)
                 return classified
+            # Failed before COMMIT: the transaction rolled back, nothing was written.
             logger.error("Failed to create task: %s", e)
-            return None
+            return _not_written("task", e)
 
 
 def get_task(

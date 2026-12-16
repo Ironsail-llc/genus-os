@@ -424,6 +424,8 @@ def resolve(
     A not-applied verdict must be definitive: an eventually consistent missing
     resource, or an in-flight request, does not establish that no effect can occur.
     This is a host extension interface, not a tool or model-supplied callback.
+    For a host-keyed create, ``robothor.db.effect_writes`` is what makes a
+    missing row definitive.
     """
     record = read(context, effect_id)
     if not record or record["state"] != "uncertain":

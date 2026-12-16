@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from psycopg2.extras import RealDictCursor
 
+from robothor.db import effect_writes
 from robothor.db.connection import tenant_scope
 from robothor.engine.runtime import effects
 
@@ -33,25 +34,29 @@ def note_options(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         )
     # Host-only opt-in: synthetic or adapter tools with this name are not verifiers.
     record["_native_readback"] = True
-    return {"note_id": str(record["id"])}
+    return {"note_id": str(record["id"]), "effect_id": str(record["id"])}
 
 
 def verify(record: dict[str, Any]) -> effects.Verification:
     # The host reserved this UUID before the create handler ran. The model
     # cannot supply it as an argument or nominate a different existing note.
     with tenant_scope(record["tenant_id"]), effects.get_connection() as conn, conn.cursor() as cur:
+        # First, so no write of this attempt can start while the row is read.
+        writing = effect_writes.write_open(cur, record["id"])
+        # Deleted rows included: a note created and later deleted was applied.
         cur.execute(
-            "SELECT title FROM crm_notes WHERE tenant_id=%s AND id=%s AND deleted_at IS NULL",
+            "SELECT title FROM crm_notes WHERE tenant_id=%s AND id=%s",
             (record["tenant_id"], str(record["id"])),
         )
         row = cur.fetchone()
+    reference = "crm_notes:" + str(record["id"])
     if row is None:
-        return effects.Verification("unknown")
+        # No row and no open write: it can no longer land (robothor.db.effect_writes).
+        if writing:
+            return effects.Verification("unknown")
+        return effects.Verification("not_applied", True, reference)
     return effects.Verification(
-        "applied",
-        True,
-        "crm_notes:" + str(record["id"]),
-        {"id": str(record["id"]), "title": row[0]},
+        "applied", True, reference, {"id": str(record["id"]), "title": row[0]}
     )
 
 
@@ -89,8 +94,8 @@ def sweep(tenant_id: str) -> None:
         rows = cur.fetchall()
     for row in rows:
         recover(SimpleNamespace(tenant_id=tenant_id, principal_id=row["principal_id"]), row["id"])
-        # Rotate unresolved readbacks so a missing/deleted note cannot starve
-        # later records. This changes no verdict or compare-and-swap version.
+        # Rotate unresolved readbacks so one with a write still open cannot
+        # starve later records. This changes no verdict or compare-and-swap version.
         with tenant_scope(tenant_id), effects.get_connection() as conn, conn.cursor() as cur:
             cur.execute(
                 "UPDATE agent_runtime_effects SET updated_at=now() WHERE id=%s AND tenant_id=%s AND state='uncertain'",
