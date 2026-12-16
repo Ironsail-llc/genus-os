@@ -270,7 +270,7 @@ jobs:
           -v
 
   test-autonomy:
-    runs-on: is-runners  # services/docker pull Docker Hub through the in-cluster cache (ADR 0005)
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     services:
       postgres:
@@ -324,7 +324,7 @@ jobs:
   test-integration:
     # Real-PostgreSQL integration lane. Kept out of the default unit matrix,
     # but every integration contract is release-blocking here.
-    runs-on: is-runners  # services/docker pull Docker Hub through the in-cluster cache (ADR 0005)
+    runs-on: ubuntu-26.04
     services:
       postgres:
         # pgvector image (Postgres 16 + the `vector` extension): infra/001_init.sql
@@ -403,7 +403,7 @@ jobs:
     # webchat HTTP half runs nightly in install-gate.yml's compose job instead.
     # The comparison is against bench/turn/baselines/ci-inprocess.json, which
     # must be recorded on this runner class, not on a laptop.
-    runs-on: is-runners  # services/docker pull Docker Hub through the in-cluster cache (ADR 0005)
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     services:
       redis:
