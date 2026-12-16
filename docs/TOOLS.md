@@ -314,15 +314,18 @@ in another. A refusal says so plainly: the write was **not sent**, which earlier
 action it waits on (tool, target and time), and how that action is cleared.
 
 **What the agent can still do.** After an unknown outcome the agent can still
-report it: with `escalate_case` (hand the case to the manifest's
-`escalates_to` agent) or `send_notification` (a note in another agent's
-inbox). Reporting some other tool's write is not that write, so in the "same
-request, goal or goal family" row another tool's unknown write does not hold
-them back. Their own unknown calls still do, in every scope (request, goal and
-goal family): neither names a target, so any earlier unknown call of the same
-tool holds the next, however it is reworded, as does the identical call. Reads
-are never fenced. The reporting tools are a fixed core list (`REPORTING_TOOLS`
-in `robothor/engine/runtime/effects.py`); a plugin cannot add one.
+report it: with `escalate_case` (hand the case to the manifest's `escalates_to`
+agent), `send_notification` (a note in another agent's inbox) or a task for a
+person (`create_task` with `requiresHuman: true` and no `assignedToAgent`;
+nothing starts on it). A task for an agent still waits: that agent could repeat
+the lost write. Reporting some other tool's write is not that write, so in the
+"same request, goal or goal family" row another tool's unknown write does not
+hold them back. Their own unknown calls still do, in every scope (request, goal
+and goal family): neither names a target, so any earlier unknown call of the
+same tool holds the next, however it is reworded, as does the identical call.
+Reads are never fenced. The reporting tools are a fixed core list
+(`REPORTING_TOOLS` and `is_report` in `robothor/engine/runtime/effects.py`); a
+plugin cannot add one.
 
 An uncertain write is settled by:
 
