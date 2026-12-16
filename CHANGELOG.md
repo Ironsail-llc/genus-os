@@ -1,3 +1,9 @@
+## [1.153.1](https://github.com/Ironsail-llc/genus-os/compare/v1.153.0...v1.153.1) (2026-12-16)
+
+### Bug Fixes
+
+* **engine:** settle a create that certainly failed as not applied (GEN-1319) ([#1028](https://github.com/Ironsail-llc/genus-os/issues/1028)) ([2df13ad](https://github.com/Ironsail-llc/genus-os/commit/2df13ad7359fda9c851b15fd9f0fef2c4c7b028d))
+
 ## [1.153.0](https://github.com/Ironsail-llc/genus-os/compare/v1.152.0...v1.153.0) (2026-12-15)
 
 ### Features
