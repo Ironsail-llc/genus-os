@@ -1,3 +1,13 @@
+## [1.155.0](https://github.com/Ironsail-llc/genus-os/compare/v1.154.0...v1.155.0) (2026-12-16)
+
+### Features
+
+* **engine:** crm tools take a unique short record id (GEN-1321) ([#1029](https://github.com/Ironsail-llc/genus-os/issues/1029)) ([e5990c7](https://github.com/Ironsail-llc/genus-os/commit/e5990c717f11be5727133f8ef8046b45f838124c))
+
+### Bug Fixes
+
+* **engine:** an unknown write no longer holds a task for a person (GEN-1330) ([#1030](https://github.com/Ironsail-llc/genus-os/issues/1030)) ([6441ed6](https://github.com/Ironsail-llc/genus-os/commit/6441ed69a3b9b7b39be38dacb2f5f57195b6ee29)), closes [#1031](https://github.com/Ironsail-llc/genus-os/issues/1031)
+
 ## [1.154.0](https://github.com/Ironsail-llc/genus-os/compare/v1.153.1...v1.154.0) (2026-12-16)
 
 ### Features
