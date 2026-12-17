@@ -50,6 +50,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
+  id-token: write   # OIDC for the image cache (ADR 0005)
   contents: read
 
 env:
@@ -70,7 +71,7 @@ jobs:
       postgres:
         # pgvector, not stock postgres: infra/migrations/001_init.sql does
         # `CREATE EXTENSION vector` inside one transaction.
-        image: pgvector/pgvector:pg16
+        image: mirror.gcr.io/pgvector/pgvector:pg16 # public repo: no ARC, avoids Docker Hub (ADR 0005)
         env:
           POSTGRES_USER: robothor
           POSTGRES_PASSWORD: robothor
@@ -83,7 +84,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       redis:
-        image: redis:7-alpine
+        image: public.ecr.aws/docker/library/redis:7-alpine # public repo: no ARC, avoids Docker Hub (ADR 0005)
         ports:
           - 6379:6379
         options: >-
@@ -297,13 +298,41 @@ jobs:
       ORCHESTRATOR_URL: http://127.0.0.1:9099
       DASHBOARD_URL: http://127.0.0.1:3004
     steps:
+      # Public repo: no is-runners. Hosted runners' Docker Hub login is rejected, so
+      # seed the stack's Docker Hub images from mirror.gcr.io under their docker.io
+      # names; compose then finds them locally (ADR 0005, aws-infrastucture).
+      - name: Seed Docker Hub images from a mirror
+        run: |
+          for i in pgvector/pgvector:pg16 library/redis:7-alpine ollama/ollama:latest \
+                   louislam/uptime-kuma:1 bluenviron/mediamtx:latest cloudflare/cloudflared:latest; do
+            docker pull -q "mirror.gcr.io/$i" && docker tag "mirror.gcr.io/$i" "docker.io/$i"
+          done
+
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
+      - name: Log in to AWS for the image cache
+        id: image-cache-aws
+        continue-on-error: true  # no OIDC token on Dependabot runs: BuildKit falls back to docker.io
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ vars.IMAGE_PULL_ROLE }}
+          aws-region: us-east-1
+      - name: Log in to the image cache
+        id: image-cache
+        if: steps.image-cache-aws.outcome == 'success'
+        continue-on-error: true
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        # Docker Hub through our ECR pull-through cache (ADR 0005, aws-infrastucture).
+        with:
+          driver-opts: ${{ steps.image-cache.outcome == 'success' && format('image={0}/docker-hub/moby/buildkit:buildx-stable-1', vars.IMAGE_CACHE) || '' }}
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["${{ vars.IMAGE_CACHE }}/docker-hub"]
 
       - name: Install jq
         run: sudo apt-get update -qq && sudo apt-get install -y -qq jq
@@ -579,13 +608,41 @@ jobs:
       ORCHESTRATOR_URL: http://127.0.0.1:9099
       DASHBOARD_URL: http://127.0.0.1:3004
     steps:
+      # Public repo: no is-runners. Hosted runners' Docker Hub login is rejected, so
+      # seed the stack's Docker Hub images from mirror.gcr.io under their docker.io
+      # names; compose then finds them locally (ADR 0005, aws-infrastucture).
+      - name: Seed Docker Hub images from a mirror
+        run: |
+          for i in pgvector/pgvector:pg16 library/redis:7-alpine ollama/ollama:latest \
+                   louislam/uptime-kuma:1 bluenviron/mediamtx:latest cloudflare/cloudflared:latest; do
+            docker pull -q "mirror.gcr.io/$i" && docker tag "mirror.gcr.io/$i" "docker.io/$i"
+          done
+
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
+      - name: Log in to AWS for the image cache
+        id: image-cache-aws
+        continue-on-error: true  # no OIDC token on Dependabot runs: BuildKit falls back to docker.io
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ vars.IMAGE_PULL_ROLE }}
+          aws-region: us-east-1
+      - name: Log in to the image cache
+        id: image-cache
+        if: steps.image-cache-aws.outcome == 'success'
+        continue-on-error: true
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        # Docker Hub through our ECR pull-through cache (ADR 0005, aws-infrastucture).
+        with:
+          driver-opts: ${{ steps.image-cache.outcome == 'success' && format('image={0}/docker-hub/moby/buildkit:buildx-stable-1', vars.IMAGE_CACHE) || '' }}
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["${{ vars.IMAGE_CACHE }}/docker-hub"]
 
       - name: Install jq
         run: sudo apt-get update -qq && sudo apt-get install -y -qq jq
