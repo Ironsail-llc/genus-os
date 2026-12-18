@@ -22,6 +22,9 @@
 #
 # MARKERS
 #   last-local-dump       scripts/backup-ssd.sh
+#   usb-mirror            scripts/backup-ssd.sh   ("skipped <ts>" when the
+#                        encrypted volume was down and only the NVMe spool
+#                        took the dump -- the dump is safe, the mirror is not)
 #   last-offsite-ok       scripts/backup-offsite.sh   (a replication run;
 #                                                      verify-only runs upload
 #                                                      nothing and do not stamp)

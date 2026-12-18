@@ -94,6 +94,10 @@
 #   ROBOTHOR_VOLUME_GUARD_MAPPER           crypttab name of the container
 #                                          (default robothor-backup)
 #   ROBOTHOR_VOLUME_GUARD_HEAL             1 (default) to heal, 0 to page only
+#   ROBOTHOR_VOLUME_GUARD_DROP_WINDOW_HOURS  drop-rate window (default 24)
+#   ROBOTHOR_VOLUME_GUARD_DROP_RATE_THRESHOLD  disconnects in that window that
+#                                            make it page (default 2 — the
+#                                            runbook's own "failing bridge" rule)
 #   ROBOTHOR_VOLUME_GUARD_REPAGE_SECONDS   quiet period while still down
 #                                          (default 86400)
 #   ROBOTHOR_VOLUME_GUARD_CHECK_CMD        the volume probe (test seam)
@@ -185,6 +189,8 @@ CHECK_CMD="${ROBOTHOR_VOLUME_GUARD_CHECK_CMD:-/usr/bin/env bash ${SCRIPT_DIR}/ba
 ALERT_CMD="${ROBOTHOR_VOLUME_GUARD_ALERT_CMD:-/usr/bin/env bash ${SCRIPT_DIR}/send_failure_alert.sh}"
 HEAL="${ROBOTHOR_VOLUME_GUARD_HEAL:-1}"
 REPAGE_SECONDS="${ROBOTHOR_VOLUME_GUARD_REPAGE_SECONDS:-86400}"
+DROP_WINDOW_HOURS="${ROBOTHOR_VOLUME_GUARD_DROP_WINDOW_HOURS:-24}"
+DROP_THRESHOLD="${ROBOTHOR_VOLUME_GUARD_DROP_RATE_THRESHOLD:-2}"
 
 # Units that write to the volume. Lazy-unmounting under any of them corrupts
 # the backup, so any one of them `activating` defers the heal to the next tick.
@@ -768,6 +774,89 @@ busy_backup_unit() {
 }
 
 # ── Healthy ──────────────────────────────────────────────────────────────────
+# ── Drop rate: the failure this guard was structurally blind to ───────────────
+#
+# The guard asks "is the volume down?" every ten minutes. A drop that heals
+# inside ten minutes answers "healthy" at every single tick, so it is invisible
+# here — while the kernel logged the instant it happened. The numbers say this
+# was not hypothetical: on 2026-12-12 heal_count read 81 against a 2026-10-05
+# boot, which is 1.19 drops a day for sixty-eight straight days. This file's own
+# rule is that two drops in a day means a failing bridge or cable. That rule held
+# essentially every day for two months and nothing ever said so, because each
+# drop self-healed before the next tick and a drop that never looked down to a
+# ten-minute poll produces no page at all.
+#
+# So count what the kernel already recorded, for THIS device's port, over a
+# rolling window. Detection and healing were never the problem; the missing part
+# was anything that turns a hundred small events into one thing a human acts on.
+# A volume that answers healthy right now is not a volume that is trustworthy.
+
+# The USB port the backup device sits on, e.g. "4-1" — resolved from the mount
+# instead of hardcoded, because the port belongs to the box and not to the guard.
+# -s ascends to the device's SLAVES and -l keeps them flat. Both are required
+# and neither is decoration. The mount source is a dm-crypt node, so the
+# physical disk sits ABOVE it in the stack; plain `lsblk <dev>` only descends
+# to partitions, printed the crypt node alone, matched no "disk" row, and this
+# function returned 1 -- which made drop_rate_exceeded give up before counting
+# anything. A detector built to catch what the 10-minute poll cannot see had
+# never actually run. With -s alone lsblk prefixes names with tree glyphs, and
+# "└──sdb" is not a device udevadm resolves.
+
+usb_port_of_volume() {
+    local src name path port
+    src="$(findmnt -n -o SOURCE --target "$MOUNT" 2>/dev/null)" || return 1
+    [[ -n "$src" ]] || return 1
+    while read -r name; do
+        [[ -n "$name" ]] || continue
+        path="$(udevadm info -q path -n "/dev/$name" 2>/dev/null)" || continue
+        port="$(printf '%s\n' "$path" \
+            | grep -oE '/usb[0-9]+/[0-9]+(-[0-9]+)+' | tail -1 | sed 's|.*/||')"
+        if [[ -n "$port" ]]; then printf '%s\n' "$port"; return 0; fi
+    done < <(lsblk -n -o NAME,TYPE -s -l "$src" 2>/dev/null | awk '$2=="disk"{print $1}')
+    return 1
+}
+
+# Prints "<count> <port>" and returns 0 when the rate is at or over threshold.
+# Returns 0 silently when the journal cannot be read: a guard that pages because
+# its own telemetry went missing is the exact failure this file documents twice,
+# and "cannot see" must never be reported as "is falling off the bus".
+drop_rate_exceeded() {
+    local port since n
+    # Every diagnostic here goes to STDERR via err(), never log(). This
+    # function's STDOUT is its return value, and a log() line inside a
+    # "$(drop_rate_exceeded)" substitution lands in that value: the caller's
+    # "${drops%% *}" then parses "backup-volume-guard:" as the count.
+    journalctl -k -n 1 --no-pager >/dev/null 2>&1 || {
+        err "drop-rate check skipped: the kernel journal is not readable"
+        return 1
+    }
+    since="${DROP_WINDOW_HOURS} hours ago"
+
+    # An unresolved port SKIPS the check. Counting every "USB disconnect" in
+    # the kernel log instead would attribute a stranger's events to this drive:
+    # a monitor, a keyboard or a second enclosure dropping would page "replace
+    # the backup device", and a page that names the wrong hardware is worse than
+    # no page because the operator acts on the wrong device. This file already
+    # applies that rule to its own telemetry two functions up — "cannot see"
+    # must never be reported as "is falling off the bus" — and the port is the
+    # same kind of cannot-see. On this box the resolution works: the dm-crypt
+    # mount source ascends via `lsblk -s -l` to sdb and udevadm gives 4-1.
+    port="$(usb_port_of_volume)" || {
+        err "drop-rate check skipped: could not resolve the USB port behind ${MOUNT}"
+        return 1
+    }
+    n="$(journalctl -k --since "$since" --no-pager 2>/dev/null \
+        | grep -c "usb ${port}: USB disconnect")"
+    # Return status IS the answer: 0 with "<count> <port>" on stdout means
+    # exceeded, 1 means everything else. Every early exit used to be `return 0`,
+    # which made the caller's `if drops="$(drop_rate_exceeded)"` true on every
+    # single healthy tick — a guard that pages "replace the device" ten minutes
+    # forever, including on a healthy one.
+    [[ "$n" =~ ^[0-9]+$ ]] || return 1
+    (( n >= DROP_THRESHOLD )) || return 1
+    printf '%s %s\n' "$n" "$port"
+}
+
 probe_rc=0
 probe || probe_rc=$?
 
@@ -788,6 +877,40 @@ WAL offsite last OK: ${LAST_WAL_OFFSITE}"; then
     # kept — it counts drops since boot, and tmpfs is what resets it.
     state_clear down_since
     state_clear last_paged
+
+    # Healthy is when the drop-rate page has to fire: by the time the volume is
+    # actually down, the DOWN page already covers it.
+    if drops="$(drop_rate_exceeded)"; then
+        drop_n="${drops%% *}"
+        drop_port="${drops##* }"
+        rate_paged="$(state_read rate_paged)"
+        now_epoch="$(date +%s)"
+        if [[ -z "$rate_paged" || $(( now_epoch - rate_paged )) -ge "$REPAGE_SECONDS" ]]; then
+            state_write rate_paged "$now_epoch"
+            # A number, or the words that say there is no number. An empty
+            # substitution here reads as "zero drops", which is the opposite of
+            # what the page is for.
+            heals="$(state_read heal_count)"
+            [[ "$heals" =~ ^[0-9]+$ ]] || heals="unknown (state was not carried across the last reboot)"
+            log "WARN: ${drop_n} USB disconnects on ${drop_port} in ${DROP_WINDOW_HOURS}h"
+            if ! page "backup-volume-degrading" \
+"⚠️ backup volume is falling off the bus, not merely down.
+
+${drop_n} disconnects on ${drop_port} in the last ${DROP_WINDOW_HOURS}h (threshold ${DROP_THRESHOLD}).
+Heals since this boot: ${heals}
+The volume answers healthy right now — that is not the same as being trustworthy.
+Two drops in a day is this runbook's own definition of a failing bridge or cable,
+and the drop that pages here is the one that lands on top of a backup window.
+Replace the device. Runbook: BACKUP_VOLUME_GUARD.md"; then
+                exit 1
+            fi
+        fi
+    else
+        # Under threshold: drop the suppression so a repaired or replaced device
+        # is not shadowed by a page timestamp from when it was still failing.
+        state_clear rate_paged
+    fi
+
     log "volume healthy at ${MOUNT}"
     exit 0
 fi
