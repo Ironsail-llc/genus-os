@@ -569,6 +569,10 @@ jobs:
             # image is built from the release tag, so the version tags name it.
             type=sha,prefix=sha-,format=short
 
+      - name: OS patch date
+        id: os-patch-date
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
       - name: Build & push
         id: build
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
@@ -578,6 +582,7 @@ jobs:
           target: production
           # Only Dockerfile.python has claude-cli and codex-cli stages.
           build-args: |
+            OS_PATCH_DATE=${{ steps.os-patch-date.outputs.date }}
             ${{ matrix.image.name == 'python' && format('CLAUDE_CODE_VERSION={0}', env.CLAUDE_CODE_VERSION) || '' }}
             ${{ matrix.image.name == 'python' && format('CLAUDE_CODE_SHA256_AMD64={0}', env.CLAUDE_CODE_SHA256_AMD64) || '' }}
             ${{ matrix.image.name == 'python' && format('CLAUDE_CODE_SHA256_ARM64={0}', env.CLAUDE_CODE_SHA256_ARM64) || '' }}
