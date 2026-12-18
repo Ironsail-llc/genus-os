@@ -83,6 +83,39 @@ KNOWN_DRIFT: dict[str, str] = {
         "the bare id the provider reports back for openai/gpt-6.2-sol; the "
         "same row, so the same deliberate 272,000 as the entry above."
     ),
+    "ollama_chat/qwen4:35b-a3b": (
+        "registry 160,000 vs catalog 1,048,576 — DELIBERATE, same load-"
+        "bearing class as qwen3.8:27b above. 1,048,576 is the model card's "
+        "advertised maximum (Kiwi's upstream window), not what this host can "
+        "hold. The engine sends num_ctx to Ollama FROM this value and Ollama "
+        "pre-allocates KV cache on model load (NUM_PARALLEL=1 since the "
+        "2026-08-28 thermal revert) on a GB10 shared with every embedding "
+        "model on the box. Measured fit 2026-12-04: 160,000 tokens resident "
+        "and answering. It must stay above proactive_compaction_threshold "
+        "plus max output (104,192) or proactive compaction cannot fire "
+        "inside the window — 131,072 was already only a 26% margin. "
+        "Registry wins; the catalog figure is not attainable here."
+    ),
+    "openrouter/z-ai/glm-5": (
+        "registry 202,752 (198 x 1024) vs catalog 204,800 (200 x 1024). "
+        "DELIBERATE conservative pin, same class as glm-5.3-flash above: the "
+        "registry value sits 1% under the catalog window, so a request sized to "
+        "the registry can never be truncated by the serving route, and the gap "
+        "is inert because compaction fires far below both. Note the catalog "
+        "figure is litellm-version-dependent: 1.92.0 reported 202,752 (which "
+        "is why the registry says so); the pinned range (>=1.100.4) reports "
+        "204,800. The conservative number is the right one to pin either way."
+    ),
+    "openrouter/xiaomi/mimo-v2.5": (
+        "registry 1,048,576 (exact 2^20) vs catalog 1,050,000 (rounded). The "
+        "registry holds the exact binary window; the catalog rounds to a "
+        "marketing figure. The registry value is the more precise one and is "
+        "kept; the 0.14% difference is inert."
+    ),
+    "openrouter/xiaomi/mimo-v2.5-pro": (
+        "registry 1,048,576 (exact 2^20) vs catalog 1,050,000 (rounded) — "
+        "same reason as mimo-v2.5 above."
+    ),
 }
 
 

@@ -3730,9 +3730,19 @@ class CodingSettings(SettingsGroup):
     backend: str = declare(
         "claude_code",
         "ROBOTHOR_CODING_BACKEND",
-        "CLI backend for delegated coding and review jobs: `claude_code` (default) or "
-        "`codex` (the Codex CLI with ChatGPT subscription auth). A model prefixed with "
-        "`codex/` selects `codex` regardless of this setting.",
+        "CLI backend for delegated coding and review jobs: `claude_code` (default; "
+        "`claude` is accepted), `codex` (the Codex CLI with ChatGPT subscription auth) or "
+        "`agy` (the Antigravity CLI). A model prefixed with `codex/` selects `codex`, and "
+        "a `gemini-*` model selects `agy`, regardless of this setting; a job (or "
+        "ROBOTHOR_PR_REVIEW_BACKEND) that names its backend overrides both.",
+        restart_required=False,
+        since="unreleased",
+    )
+    agy_bin: str = declare(
+        "",
+        "ROBOTHOR_AGY_BIN",
+        "The Antigravity CLI (`agy`) binary a job runs when using the `agy` backend. "
+        "Empty looks for `agy` on PATH, then ~/.local/bin/agy.",
         restart_required=False,
         since="unreleased",
     )
@@ -4140,12 +4150,22 @@ class PrReviewSettings(SettingsGroup):
         restart_required=False,
         since="unreleased",
     )
+    review_backend: str = declare(
+        "",
+        "ROBOTHOR_PR_REVIEW_BACKEND",
+        "CLI backend for PR review jobs: `claude_code` (or `claude`), `codex`, `agy`, or "
+        "empty (inherits ROBOTHOR_CODING_BACKEND, or selects `agy` automatically for "
+        "`gemini-*` models and `codex` for `codex/` ones).",
+        restart_required=False,
+        since="unreleased",
+    )
     review_model: str = declare(
         "opus",
         "ROBOTHOR_PR_REVIEW_MODEL",
         "Model for review jobs. Under the default `claude_code` backend this is a Claude "
         "Code alias (default `opus`); under `ROBOTHOR_CODING_BACKEND=codex` (or with a "
-        "`codex/` prefix) it is a Codex CLI model id. Empty uses the backend's default. "
+        "`codex/` prefix) it is a Codex CLI model id, and under the `agy` backend an "
+        "Antigravity CLI model such as a `gemini-*` slug. Empty uses the backend's default. "
         "The model actually used is named in each review's footer.",
         restart_required=False,
         since="unreleased",

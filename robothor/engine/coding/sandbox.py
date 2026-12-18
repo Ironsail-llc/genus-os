@@ -53,6 +53,7 @@ from robothor.engine.coding.runner import MODES
 __all__ = [
     "JobPaths",
     "allowed_domains",
+    "build_agy_settings",
     "build_permissions",
     "build_sandbox_settings",
     "engine_unit_proc_problems",
@@ -63,8 +64,8 @@ __all__ = [
     "unwritable_login_paths",
 ]
 
-#: Under the service user's home: credentials of every kind, the Claude Code
-#: login, and the instance's own state.
+#: Under the service user's home: credentials of every kind, the Claude Code,
+#: Codex and Antigravity CLI logins, and the instance's own state.
 _HOME_SECRETS: tuple[str, ...] = (
     ".ssh",
     ".gnupg",
@@ -79,6 +80,7 @@ _HOME_SECRETS: tuple[str, ...] = (
     ".claude",
     ".claude.json",
     ".codex",
+    ".gemini",
     ".robothor",
     ".local/share/keyrings",
 )
@@ -353,6 +355,101 @@ def build_sandbox_settings(
             },
             "network": {"allowedDomains": domains},
         }
+    }
+
+
+#: Read-only git commands in Antigravity CLI ``action(target)`` permission syntax.
+_AGY_READ_ONLY_COMMANDS: tuple[str, ...] = (
+    "command(git diff)",
+    "command(git log)",
+    "command(git show)",
+    "command(git status)",
+    "command(git blame)",
+    "command(git rev-parse)",
+    "command(git merge-base)",
+    "command(git ls-files)",
+    "command(git branch --list)",
+)
+
+_AGY_READ_ONLY_COMMAND_DENY: tuple[str, ...] = (
+    r"command(regex:git\s+.*(--output|--ext-diff|--ext\b|--textconv|--no-index))",
+)
+
+_AGY_CODE_NEVER_COMMANDS: tuple[str, ...] = (
+    "command(git push)",
+    "command(gh pr create)",
+    "command(gh pr merge)",
+    "command(gh pr review)",
+    "command(gh pr comment)",
+    "command(gh api)",
+)
+
+
+def build_agy_settings(
+    mode: str,
+    paths: JobPaths,
+    *,
+    allowed_domains: tuple[str, ...] | list[str],
+    sandbox_enabled: bool = True,
+) -> dict[str, Any]:
+    """The ``--settings`` JSON object for one headless ``agy`` job.
+
+    Uses Antigravity CLI's unified permission engine (Deny > Ask > Allow) and
+    OS-level terminal sandbox:
+
+    * ``review`` / ``readonly``: ``write_file(*)`` is denied, every secret path
+      is denied via ``read_file(<path>)``, outbound URLs and MCP tools are
+      denied, and the linked repository's ``git_common_dir`` is granted
+      read-only so ``git diff``/``git log``/``git show`` work inside the
+      sandboxed worktree.
+    * ``code``: writes allowed only in the worktree and git commit paths
+      (never ``hooks/`` or ``config``), secret paths denied, network limited to
+      ``allowed_domains``.
+    """
+    if mode not in MODES:
+        raise ValueError(f"unknown mode {mode!r}")
+
+    secret_denies = [f"read_file({p})" for p in _job_secret_paths(paths)]
+    allow: list[str] = []
+    deny: list[str] = [*secret_denies, "mcp(*)"]
+
+    if paths.git_common_dir is not None:
+        allow.append(f"read_file({paths.git_common_dir})")
+
+    if mode == "code":
+        git_allow, git_deny = _git_write_paths(paths)
+        allow.append(f"write_file({paths.worktree})")
+        allow.extend(f"write_file({p})" for p in git_allow)
+        deny.extend(f"write_file({p})" for p in git_deny)
+        deny.extend(_AGY_CODE_NEVER_COMMANDS)
+        domains = [d for d in allowed_domains if d]
+        if domains:
+            allow.extend(f"read_url({d})" for d in domains)
+        else:
+            deny.extend(["read_url(*)", "execute_url(*)", "download_url(*)"])
+    else:
+        allow.extend(_AGY_READ_ONLY_COMMANDS)
+        deny.extend(
+            [
+                "write_file(*)",
+                "command(git push)",
+                "command(gh)",
+                *_AGY_READ_ONLY_COMMAND_DENY,
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)",
+            ]
+        )
+
+    return {
+        "agentMode": "",
+        "toolPermission": "proceed-in-sandbox" if sandbox_enabled else "request-review",
+        "enableTerminalSandbox": bool(sandbox_enabled),
+        "allowNonWorkspaceAccess": False,
+        "permissions": {
+            "allow": list(dict.fromkeys(allow)),
+            "deny": list(dict.fromkeys(deny)),
+        },
     }
 
 

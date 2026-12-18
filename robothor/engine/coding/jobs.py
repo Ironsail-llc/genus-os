@@ -52,6 +52,7 @@ from typing import Any, Protocol
 from robothor.engine.coding import env as coding_env
 from robothor.engine.coding import sandbox
 from robothor.engine.coding import worktree as wt
+from robothor.engine.coding.agy_runner import run_agy
 from robothor.engine.coding.codex_runner import (
     BACKENDS,
     CodexInvocation,
@@ -117,6 +118,19 @@ CODEX_READONLY_SYSTEM_PROMPT = (
     "your read-only shell commands (git diff, git show, git log, rg, sed, cat) to "
     "inspect files directly."
 )
+
+#: Read-only Antigravity CLI jobs: ``agy`` has no system-prompt flag, so this
+#: leads the first round's prompt instead.
+REVIEW_SYSTEM_PROMPT = (
+    "You are running headless as a read-only code review worker for Genus OS. No human "
+    "will answer questions: complete the review autonomously and return the requested "
+    "structured JSON output. Do not modify, create, or delete any files, do not run "
+    "tests or network commands, and work only inside the current repository."
+)
+
+#: Backends whose CLI reports no dollar cost: a round killed before its result
+#: is not charged the whole remaining budget, since none of it was metered.
+_UNMETERED_BACKENDS = frozenset({"codex", "agy"})
 
 
 class JobStatus(StrEnum):
@@ -654,12 +668,15 @@ def _default_github_token(agent_id: str, tenant_id: str) -> str | None:
 
 
 def _job_backend(job: CodingJob) -> str:
-    """Backend recorded on ``job`` (or inferred from ``codex/`` model prefix)."""
+    """Backend recorded on ``job`` (or inferred from its model's prefix)."""
     saved = str(job.result.get("backend") or "").strip().lower()
     if saved in BACKENDS:
         return saved
-    if str(job.model or "").strip().startswith("codex/"):
+    model = str(job.model or "").strip().lower()
+    if model.startswith("codex/"):
         return "codex"
+    if model.startswith("gemini-"):
+        return "agy"
     return "claude_code"
 
 
@@ -672,6 +689,7 @@ class CodingJobManager:
         store: JobStore,
         runner: Runner | None = None,
         codex_runner: Runner | None = None,
+        agy_runner: Runner | None = None,
         token_resolver: Callable[[str], str | None] | None = None,
         github_token_resolver: Callable[[str, str], str | None] | None = None,
         max_concurrent: int | None = None,
@@ -679,6 +697,7 @@ class CodingJobManager:
         self._store = store
         self._runner: Runner = runner or run_claude
         self._codex_runner: Runner = codex_runner or run_codex
+        self._agy_runner: Runner = agy_runner or run_agy
         self._token_resolver = token_resolver or coding_env.resolve_oauth_token
         self._github_token_resolver = github_token_resolver or _default_github_token
         self._max_concurrent = max(1, max_concurrent or _settings().max_concurrent)
@@ -703,6 +722,7 @@ class CodingJobManager:
         acceptance: Acceptance,
         mode: str = "code",
         model: str | None = None,
+        backend: str | None = None,
         max_budget_usd: float | None = None,
         max_rounds: int = DEFAULT_MAX_ROUNDS,
         base_ref: str = "HEAD",
@@ -759,6 +779,7 @@ class CodingJobManager:
                 "manifest `secrets:` and stored in the vault"
             )
 
+        backend = resolve_backend(model=model, backend=backend)
         job_id = str(uuid.uuid4())
         branch = f"genus/cc-{job_id[:8]}" if mode == "code" else None
         info = await wt.create_worktree(
@@ -768,9 +789,8 @@ class CodingJobManager:
             base_ref=base_ref or "HEAD",
         )
         budget = max_budget_usd if max_budget_usd is not None else _settings().max_budget_usd
-        backend = resolve_backend(model=model)
         effective_model = model or (
-            None if backend == "codex" else (_settings().claude_code_model.strip() or None)
+            (_settings().claude_code_model.strip() or None) if backend == "claude_code" else None
         )
         job = CodingJob(
             id=job_id,
@@ -1209,6 +1229,8 @@ class CodingJobManager:
         domains = sandbox.allowed_domains()
         paths = await self._job_paths(job)
 
+        if backend == "agy":
+            return await self._prepare_agy_runtime(job, paths, github, identity)
         if backend == "codex":
             if job.mode != "code" and not sandbox_req:
                 await self._finish(
@@ -1280,6 +1302,39 @@ class CodingJobManager:
             "settings": settings,
         }
 
+    async def _prepare_agy_runtime(
+        self,
+        job: CodingJob,
+        paths: sandbox.JobPaths,
+        github: str | None,
+        identity: tuple[str, str] | None,
+    ) -> dict[str, Any] | None:
+        """Credentials, environment and ``--settings`` for an Antigravity CLI job."""
+        if not coding_env.agy_host_login_present():
+            await self._finish(
+                job,
+                JobStatus.FAILED,
+                "No Antigravity CLI credential: the engine's user is not logged in to "
+                "Antigravity CLI on this host (run `agy` once and sign in, or set "
+                "GEMINI_API_KEY).",
+            )
+            return None
+        sandbox_on = sandbox.required()
+        return {
+            "env": coding_env.build_agy_env(
+                job_id=job.id, github_token=github, git_identity=identity
+            ),
+            "allowed_tools": (),
+            "disallowed_tools": (),
+            "settings": sandbox.build_agy_settings(
+                job.mode,
+                paths,
+                allowed_domains=sandbox.allowed_domains(),
+                sandbox_enabled=sandbox_on,
+            ),
+            "sandbox_req": sandbox_on,
+        }
+
     async def _invoke_round(
         self,
         job: CodingJob,
@@ -1291,7 +1346,7 @@ class CodingJobManager:
         remaining: float | None,
         round_timeout: float,
     ) -> ClaudeResult:
-        """Run one round on either the Codex CLI or Claude Code CLI backend."""
+        """Run one round on the Codex CLI, Antigravity CLI or Claude Code CLI backend."""
         if backend == "codex":
             codex_inv = CodexInvocation(
                 prompt=prompt,
@@ -1324,11 +1379,21 @@ class CodingJobManager:
             disallowed_tools=runtime["disallowed_tools"],
             max_turns=max_turns,
             max_budget_usd=remaining,
-            append_system_prompt=SYSTEM_PROMPT,
+            append_system_prompt=(
+                REVIEW_SYSTEM_PROMPT if backend == "agy" and job.mode != "code" else SYSTEM_PROMPT
+            ),
             json_schema=job.json_schema,
             resume_session_id=job.session_id,
             settings=runtime["settings"],
         )
+        if backend == "agy":
+            return await self._agy_runner(
+                inv,
+                env=runtime["env"],
+                timeout_s=round_timeout,
+                on_event=lambda e: self._on_event(job, e),
+                sandbox_enabled=runtime["sandbox_req"],
+            )
         return await self._runner(
             inv,
             env=runtime["env"],
@@ -1406,7 +1471,11 @@ class CodingJobManager:
             )
             job.session_id = result.session_id or job.session_id
             spent = float(result.total_cost_usd or 0.0)
-            if backend != "codex" and not result.got_result and remaining is not None:
+            if (
+                backend not in _UNMETERED_BACKENDS
+                and not result.got_result
+                and remaining is not None
+            ):
                 # Killed or crashed before Claude Code reported its cost: the
                 # round may have spent all it was allowed, so it is charged that.
                 spent = max(spent, remaining)
@@ -1442,7 +1511,7 @@ class CodingJobManager:
                 return
 
             if result.is_error and not job.session_id:
-                label = "codex" if backend == "codex" else "claude"
+                label = "claude" if backend == "claude_code" else backend
                 await self._finish(job, JobStatus.FAILED, f"{label} failed: {result.error_summary}")
                 return
 
