@@ -1,3 +1,10 @@
+## [1.155.1](https://github.com/Ironsail-llc/genus-os/compare/v1.155.0...v1.155.1) (2026-12-18)
+
+### Bug Fixes
+
+* **ci:** pull Docker Hub images through our ECR cache (ADR 0005) ([#1032](https://github.com/Ironsail-llc/genus-os/issues/1032)) ([46480c4](https://github.com/Ironsail-llc/genus-os/commit/46480c4240f905e986c94aace24f1d9c52ba6606))
+* **security:** daily OS patch layer in both images (Node Dec-2026 / container vulns) ([#1037](https://github.com/Ironsail-llc/genus-os/issues/1037)) ([1f4b771](https://github.com/Ironsail-llc/genus-os/commit/1f4b771b99b1f34036ad3d95178ddd98189dfa04))
+
 ## [1.155.0](https://github.com/Ironsail-llc/genus-os/compare/v1.154.0...v1.155.0) (2026-12-16)
 
 ### Features
