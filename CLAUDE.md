@@ -33,7 +33,7 @@ Code and tests cite these by number ("CLAUDE.md rule 1"), so never renumber; app
 7. Agent instructions never contain localhost URLs, because the engine's `web_fetch` blocks loopback; internal code and infra docs may use them.
 8. Behaviour changes are test-first: a failing test (a bug fix reproduces the bug), then the minimum code, then refactor, each its own commit (`test(…)`, `feat`/`fix(…)`, `refactor(…)`). Push after green, not after red, because CI runs the unit suite on every push. Typos, docs and config-only edits are exempt. Never delete or weaken a test to get green.
 9. Docs change in the same PR as the code (`docs/DOC_MAINTENANCE.md`).
-10. Engine internals are fully async; `asyncio.run()` belongs only in entry points (`daemon.py`, `cli.py`) and standalone scripts.
+10. Engine internals are fully async; `asyncio.run()` belongs only in entry points (`daemon.py`, `cli.py`) and standalone scripts, and no coroutine makes a blocking DB, file or HTTP call on the event loop (`robothor/engine/CLAUDE.md`).
 11. `brain/`, `docs/agents/*.yaml` and `docs/CRON_MAP.md` are instance data, gitignored, so agent configs survive platform upgrades.
 12. The operator is resolved with `robothor.crm.dal.get_owner_person(tenant_id)` (from `~/.robothor/owner.yaml` via `robothor.owner_config.load_owner_config()`), never by searching CRM people for a first name, because other contacts can share it. New instances copy `templates/owner.yaml.example`.
 
