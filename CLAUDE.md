@@ -14,7 +14,7 @@ python3 scripts/changelog_fragments.py lint
 cd app && pnpm lint && pnpm exec tsc --noEmit && pnpm test               # dashboard; Playwright for user flows
 ```
 
-Test markers, integration tests and the fresh-install gate: `CONTRIBUTING.md`.
+Run the checks that cover your change before pushing, because no hook runs mypy or the suite and CI reports only after the push. Test markers, integration tests and the fresh-install gate: `CONTRIBUTING.md`.
 
 ## This repository is public
 
@@ -24,7 +24,7 @@ Commit messages, PR bodies and release notes are published too, and the leak hoo
 
 Code and tests cite these by number ("CLAUDE.md rule 1"), so never renumber; append.
 
-1. Platform code never contains instance data (names, emails, domains, phone numbers, addresses, hardcoded tenant ids), because every instance and the public repo get it: use `DEFAULT_TENANT` from `robothor/constants.py` and generic fixtures (Alice, Bob, `agent@example.com`, `test-tenant`), and say "the operator", not a name.
+1. Platform code never contains instance data (names, emails, domains, phone numbers, addresses, hardcoded tenant ids), because every instance and the public repo get it: tenant-scoped code takes a `tenant_id` parameter defaulting to `DEFAULT_TENANT` from `robothor/constants.py` and generic fixtures (Alice, Bob, `agent@example.com`, `test-tenant`), and say "the operator", not a name.
 2. Paths come from `os.environ.get("ROBOTHOR_WORKSPACE", Path.home() / "robothor")`, never a hardcoded home, because each instance lives somewhere else.
 3. Secrets are never committed: they are SOPS-encrypted and decrypted to tmpfs at runtime, so read them with `os.getenv()` or `$VAR` (gitleaks enforces this).
 4. All agents run through `robothor/engine/`, and the YAML manifests in `docs/agents/` are the canonical agent config.
