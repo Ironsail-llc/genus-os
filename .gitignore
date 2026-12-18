@@ -208,9 +208,14 @@ brain/.aider.chat.history.md
 # Personal business data (brain/memory/ covered above)
 
 # Claude Code artifacts. .claude/rules/ is tracked: it is the shared agent
-# instruction set CLAUDE.md loads (settings and local state stay ignored).
+# instruction set CLAUDE.md loads; settings.json is the tracked deny-rules
+# exception (see below); settings.local.json stays ignored as per-machine state.
 **/.claude/*
 !/.claude/rules/
+# settings.json is the tracked exception: the deny rules are harness-level
+# guardrails and belong in the repo so they apply in every clone, not only on
+# the machine that configured them. settings.local.json stays ignored (per-machine).
+!/.claude/settings.json
 .plan
 robothor.db
 # The bridge's local SQLite scratch DB, same class as robothor.db above: it is
