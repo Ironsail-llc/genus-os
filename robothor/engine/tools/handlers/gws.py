@@ -2448,6 +2448,219 @@ _CALENDAR_EDITS: dict[str, Callable[..., dict[str, Any]]] = {
 }
 
 
+def _preference_refusal(
+    name: str,
+    *,
+    subject: str,
+    body: str,
+    recipients: list[str],
+    run_id: str = "",
+    tenant_id: str | None = None,
+    override: str = "",
+) -> dict[str, Any] | None:
+    """Refuse an outbound mail that performs an act a stored preference forbids.
+
+    The mail counterpart of ``_no_auto_refusal``, which reads
+    ``crm_people.scheduling_policy`` before an invite goes out. The email path
+    only ever had the operator's *memory* of the rule as a guard — WORKER.md
+    says "check memory before anything leaves the building", and a
+    0.95-confidence preference saying the operator takes no vendor check-in
+    meetings sat in the store while a task's ``next_action`` ("send the meeting
+    times") drove an offer out to a vendor. The retraction went three minutes
+    later. A prompt instruction lost to a longer prompt is not a guardrail.
+
+    Falls open when the store is unreadable: a memory outage must not stop the
+    fleet answering anybody. See robothor/engine/mail_preference_guard.py for the
+    five conditions that have to hold before this fires.
+    """
+    try:
+        from robothor.engine.mail_preference_guard import refusal as _pref_refusal
+
+        blocked = _pref_refusal(
+            subject=subject,
+            body=body,
+            recipients=[r for r in recipients if r],
+            override=override,
+            tenant_id=tenant_id,
+        )
+    except Exception:
+        logger.warning("outbound-mail preference guard errored; allowing send", exc_info=True)
+        return None
+    if blocked:
+        logger.warning(
+            "OUTBOUND MAIL REFUSED by preference guard tool=%s run=%s to=%s preference=%r",
+            name,
+            run_id,
+            ", ".join(recipients)[:300],
+            str(blocked.get("matched_preference", ""))[:200],
+        )
+    return blocked
+
+
+_CONTINUATION_RE = re.compile(r"^\s*(re|fwd|fw)\s*:\s*", re.IGNORECASE)
+
+
+def _answered_continuation(subject: str) -> str | None:
+    """Thread id when a "Re:" send re-opens a conversation we already answered.
+
+    The duplicate guard keys on the last message of a ``thread_id``. Correct, and
+    evadable: an agent holding a task that says "send it" against an instruction
+    that says "do not reply again" opens a NEW thread titled "Re: <same subject>"
+    and the guard, which only ever looks at thread_id, cannot see the
+    duplication. That is exactly what happened after the Plaid send — the
+    retraction went out as a fresh thread. Keying the same check on the
+    normalised subject closes the round-about and names the thread it found, so
+    the caller decides rather than routing round the guard.
+    """
+    import json as _json
+
+    if not _CONTINUATION_RE.match(subject or ""):
+        return None
+    norm = _CONTINUATION_RE.sub("", subject).strip()
+    if not norm:
+        return None
+    try:
+        listed = _mail().search(parse_query(f'subject:"{norm}" in:sent'), max_results=8)
+    except Exception:
+        logger.debug("continuation dedup search failed", exc_info=True)
+        return None
+    if not isinstance(listed, dict):
+        return None
+    for stub in [m for m in (listed.get("messages") or []) if isinstance(m, dict)][:3]:
+        tid = str(stub.get("threadId") or "")
+        if not tid:
+            continue
+        try:
+            data = _mail().get_thread(tid, fmt="metadata")
+            if isinstance(data, str):
+                data = _json.loads(data)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        msgs = data.get("messages") or []
+        if not msgs:
+            continue
+        last_from = ""
+        for h in msgs[-1].get("payload", {}).get("headers", []):
+            if h.get("name") == "From":
+                last_from = h.get("value", "")
+        if ROBOTHOR_EMAIL and ROBOTHOR_EMAIL in last_from.lower():
+            return tid
+    return None
+
+
+def _we_have_last_word(last_from: str, args: dict[str, Any]) -> dict[str, Any] | None:
+    """The duplicate guard, shared by both send paths.
+
+    MUST truthiness-check ROBOTHOR_EMAIL: an empty value is a substring of every
+    string, so a bare ``in`` would silently drop every reply the fleet ever sent.
+
+    ``force`` is the same escape hatch gws_calendar_create already honours, so an
+    operator-approved follow-up has one spelling rather than two.
+    """
+    if not (ROBOTHOR_EMAIL and ROBOTHOR_EMAIL in (last_from or "").lower()):
+        return None
+    if args.get("force"):
+        logger.warning("duplicate-reply guard overridden by force=true")
+        return None
+    return {
+        "status": "skipped",
+        "reason": "Already replied to this thread — last message is from robothor",
+        "hint": (
+            "We already have the last word here. If a second message is genuinely "
+            "owed — they asked something new, or the operator asked for a "
+            "follow-up — re-send with force=true. Do NOT open a new thread "
+            "titled 'Re: ...' to get round this; that is refused too."
+        ),
+    }
+
+
+def _thread_dedup(thread_id: str, args: dict[str, Any]) -> dict[str, Any] | None:
+    """Fetch a thread and apply the shared duplicate check to it."""
+    import json as _json
+
+    try:
+        data = _mail().get_thread(thread_id, fmt="metadata")
+        if isinstance(data, str):
+            data = _json.loads(data)
+        messages = (data or {}).get("messages") or []
+        if not messages:
+            return None
+        last_from = next(
+            (
+                h.get("value", "")
+                for h in messages[-1].get("payload", {}).get("headers", [])
+                if h.get("name") == "From"
+            ),
+            "",
+        )
+    except Exception:
+        logger.debug("Gmail send duplicate guard failed", exc_info=True)
+        return None
+    return _we_have_last_word(last_from, args)
+
+
+def _outbound_gate(
+    name: str,
+    args: dict[str, Any],
+    *,
+    subject: str,
+    body: str,
+    recipients: list[str],
+    last_from: str | None = None,
+    run_id: str = "",
+    tenant_id: str | None = None,
+) -> dict[str, Any] | None:
+    """What must be true before an outbound mail leaves: the preference the agent
+    may not have remembered, and the conversation this mail would repeat.
+
+    Ordered cheapest first — an in-memory dedup, then the preference store,
+    then a subject search that costs a Gmail round trip.
+    """
+    if last_from is not None:
+        dup = _we_have_last_word(last_from, args)
+        if dup is not None:
+            return dup
+
+    blocked = _preference_refusal(
+        name,
+        subject=subject,
+        body=body,
+        recipients=recipients,
+        run_id=run_id,
+        tenant_id=tenant_id,
+        override=str(args.get("preference_override") or ""),
+    )
+    if blocked is not None:
+        return blocked
+
+    # A "Re:" subject with no thread_id is a new thread wearing an old one. This
+    # was logged as a warning until 2026-12-12, when it became the documented way
+    # round the duplicate guard rather than an accident worth noting.
+    if not args.get("thread_id") and not args.get("force"):
+        reopened = _answered_continuation(subject)
+        if reopened:
+            logger.warning(
+                "gws_gmail_send blocked: 'Re:' subject re-opens answered thread %s",
+                reopened,
+            )
+            return {
+                "status": "skipped",
+                "reason": (
+                    "This would start a NEW thread repeating a conversation "
+                    f"already answered in thread {reopened}."
+                ),
+                "existing_thread_id": reopened,
+                "hint": (
+                    f"Reply inside thread {reopened} with gws_gmail_reply, or pass "
+                    "force=true when this really is a new message that only shares "
+                    "a subject line."
+                ),
+            }
+    return None
+
+
 def _handle_gws_tool(
     name: str, args: dict[str, Any], *, run_id: str = "", tenant_id: str | None = None
 ) -> dict[str, Any]:
@@ -2496,14 +2709,15 @@ def _handle_gws_tool(
             last_headers[h["name"]] = h["value"]
 
         # Duplicate guard: skip if last message is already from us.
-        # MUST truthiness-check — empty ROBOTHOR_EMAIL is a substring of
-        # every string, so a bare `in` check would drop every reply.
+        # Runs BEFORE recipient resolution on purpose. Recipient collection
+        # discards our own address, so on a thread where we hold the last word
+        # it can come back empty and return "No recipients found in thread" —
+        # an error that reads like a malformed thread and hides the real answer,
+        # which is "we already answered this". The guard must win that race.
         last_from = last_headers.get("From", "")
-        if ROBOTHOR_EMAIL and ROBOTHOR_EMAIL in last_from.lower():
-            return {
-                "status": "skipped",
-                "reason": "Already replied to this thread — last message is from robothor",
-            }
+        dup = _we_have_last_word(last_from, args)
+        if dup is not None:
+            return dup
 
         # Extract Message-ID for In-Reply-To / References
         message_id_header = last_headers.get("Message-ID", "")
@@ -2542,6 +2756,18 @@ def _handle_gws_tool(
         )
         if refusal is not None:
             return refusal
+        blocked = _outbound_gate(
+            name,
+            args,
+            subject=subject,
+            body=body,
+            recipients=[*to_addresses, *cc_addresses],
+            last_from=last_from,
+            run_id=run_id,
+            tenant_id=tenant_id,
+        )
+        if blocked is not None:
+            return blocked
 
         # Build MIME message with proper threading headers
         msg = MIMEText(body)
@@ -2579,38 +2805,24 @@ def _handle_gws_tool(
         if refusal is not None:
             return refusal
 
-        # Warn if this looks like a reply but has no thread_id
-        if not thread_id and subject.lower().startswith("re:"):
-            logger.warning(
-                "gws_gmail_send: subject starts with 'Re:' but no thread_id provided — "
-                "this will create a new thread. Use gws_gmail_reply instead. to=%s subject=%s",
-                to,
-                subject,
-            )
+        blocked = _outbound_gate(
+            name,
+            args,
+            subject=subject,
+            body=body,
+            recipients=_EMAIL_RE.findall(f"{to} {cc}"),
+            run_id=run_id,
+            tenant_id=tenant_id,
+        )
+        if blocked is not None:
+            return blocked
 
-        # Guard: prevent duplicate replies to the same thread
+        # Guard: prevent duplicate replies to the same thread. Same check the
+        # reply path uses, so one rule governs both.
         if thread_id:
-            try:
-                thread_data = _mail().get_thread(thread_id, fmt="metadata")
-                if isinstance(thread_data, str):
-                    thread_data = _json.loads(thread_data)
-                if isinstance(thread_data, dict):
-                    messages = thread_data.get("messages", [])
-                    if messages:
-                        last_msg = messages[-1]
-                        headers = {
-                            h["name"]: h["value"]
-                            for h in last_msg.get("payload", {}).get("headers", [])
-                            if h.get("name") == "From"
-                        }
-                        last_from = headers.get("From", "")
-                        if ROBOTHOR_EMAIL and ROBOTHOR_EMAIL in last_from.lower():
-                            return {
-                                "status": "skipped",
-                                "reason": "Already replied to this thread — last message is from robothor",
-                            }
-            except Exception:
-                logger.debug("Gmail send duplicate guard failed", exc_info=True)
+            dup = _thread_dedup(thread_id, args)
+            if dup is not None:
+                return dup
 
         content_type = args.get("content_type", "text")
         # Defensive: if the caller forgot content_type but the body is clearly HTML
