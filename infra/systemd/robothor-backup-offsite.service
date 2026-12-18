@@ -5,11 +5,13 @@
 Description=Robothor — offsite backup replication
 After=network-online.target
 Wants=network-online.target
-# The source dumps live on the encrypted backup volume. Persistent=true makes
-# the timer fire at boot, where this raced the mount and failed on "backup
-# source directory not found" (observed Aug 2/9/10/11/19) — while the failure
-# page itself died on boot-window DNS. Do not start before the mount exists.
-RequiresMountsFor=/mnt/robothor-backup
+# The source dumps now live on the NVMe spool, which is on the root filesystem
+# and is never not mounted — so no RequiresMountsFor= here. It used to say
+# /mnt/robothor-backup because the dumps were read off the USB, which meant a
+# bus drop stopped the OFFSITE copy too. That was the real exposure: the one
+# copy that survives the building was chained to the flakiest component in the
+# chain. Persistent=true still makes the timer fire at boot; there is no longer
+# a mount for it to race.
 OnFailure=robothor-alert@%n.service
 
 [Service]
@@ -29,5 +31,4 @@ EnvironmentFile=-/run/robothor/secrets.env
 # this unit — so it cannot deadlock on a fresh volume. It holds the dumps this
 # job replicates: if it is absent there is nothing to replicate and skipping is
 # the correct answer.
-ExecCondition=/opt/robothor/scripts/backup-volume-check.sh --ro /mnt/robothor-backup/robothor/db
 ExecStart=/usr/bin/bash /opt/robothor/scripts/backup-offsite.sh
