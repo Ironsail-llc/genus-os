@@ -72,6 +72,11 @@ WORKDIR /app
 # bundle bumps.
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 
+# Alpine security fixes published after the base was built; OS_PATCH_DATE (CI: the
+# build date) keeps the registry build cache from replaying a stale upgrade.
+ARG OS_PATCH_DATE=
+RUN apk upgrade --no-cache
+
 RUN addgroup -g 1001 -S nextjs && adduser -S -G nextjs -u 1001 nextjs
 
 COPY --from=builder --chown=nextjs:nextjs /app/public ./public

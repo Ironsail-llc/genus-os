@@ -33,6 +33,9 @@ ENV PYTHONUNBUFFERED=1 \
 # Security upgrades first: the slim base is a snapshot and its packages lag the
 # Debian security archive; the release scan blocks the push on any CRITICAL
 # CVE that has a fix, so every stage starts from a fully patched base.
+# OS_PATCH_DATE (CI: the build date) re-runs this layer at least daily; without it
+# the registry build cache replays a stale upgrade while the base tag is unchanged.
+ARG OS_PATCH_DATE=
 RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
         curl ca-certificates libpq5 \
