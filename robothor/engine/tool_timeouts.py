@@ -82,6 +82,12 @@ LONG_RUNNING_TOOLS = frozenset(
         # review half-posted (it resumes, but only on a retry).
         "pr_review_prepare",
         "pr_review_finalize",
+        # Every chunk of a document is one embedding call, made in turn.
+        # Measured 2026-12-19 on a CPU embedder: 3 to 4 s a chunk, and six at
+        # once took as long as six in turn. A 20-chunk document (about 40,000
+        # characters, a fifth of what the tool accepts) was cut off at 120 s;
+        # all 3 agent calls in 14 days failed that way.
+        "kb_upsert_document",
     }
 )
 
