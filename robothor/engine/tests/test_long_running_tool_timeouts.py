@@ -75,3 +75,17 @@ def test_ordinary_tools_are_unaffected() -> None:
 
     assert _resolve_tool_timeout("search_memory", 120) == 120
     assert _resolve_tool_timeout("search_memory", 0) == 0
+
+
+def test_a_knowledge_base_save_outlasts_the_default_cap() -> None:
+    """Every chunk of a document is one embedding call, made in turn.
+
+    On a CPU embedder a chunk takes 3 to 4 seconds, so a 20-chunk document
+    (about 40,000 characters, a fifth of what the tool accepts) needs more than
+    a minute on a quiet server and was cut off at the 120s default.
+    """
+    from robothor.engine.runner import _resolve_tool_timeout
+
+    assert _resolve_tool_timeout("kb_upsert_document", 120) >= 600
+    wrapped = {"name": "kb_upsert_document", "arguments": {}}
+    assert _resolve_tool_timeout("tool_call", 120, wrapped) >= 600
