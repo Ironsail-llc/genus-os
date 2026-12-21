@@ -211,6 +211,50 @@ describe("StandingInstructions", () => {
   });
 });
 
+describe("StandingInstructions — agents the file does not reach", () => {
+  it("says a pinned agent does not use them yet, instead of promising the next run", async () => {
+    await renderStanding({
+      [`GET ${BASE}`]: { body: { ...CURRENT, pinned: true } },
+      [`PUT ${BASE}`]: (body) => ({
+        body: { ...CURRENT, text: (body as { text: string }).text, pinned: true },
+      }),
+    });
+    const note = screen.getByTestId("standing-instructions-note");
+    expect(note).toHaveTextContent(/pinned release/i);
+    expect(note).not.toHaveTextContent(/next run/i);
+
+    fireEvent.change(screen.getByTestId("standing-instructions-text"), {
+      target: { value: "Copy Bob on every reply." },
+    });
+    fireEvent.click(screen.getByTestId("standing-instructions-save"));
+
+    const saved = await screen.findByTestId("standing-instructions-saved");
+    expect(saved).not.toHaveTextContent(/next run/i);
+  });
+
+  it("says when the file cannot be read and offers no save", async () => {
+    installFetch({
+      [`GET ${BASE}`]: {
+        body: {
+          id: "invoice-chaser",
+          text: "",
+          updated_at: null,
+          readable: false,
+          reason: "the folder holding it is a link the engine does not follow",
+          pinned: false,
+        },
+      },
+    });
+    render(<StandingInstructions agentId="invoice-chaser" />);
+
+    expect(await screen.findByTestId("standing-instructions-unreadable")).toHaveTextContent(
+      "a link the engine does not follow"
+    );
+    expect(screen.getByTestId("standing-instructions-text")).toBeDisabled();
+    expect(screen.getByTestId("standing-instructions-save")).toBeDisabled();
+  });
+});
+
 describe("AgentManifests — the edit panel", () => {
   const MANIFESTS = {
     agents: [

@@ -566,6 +566,37 @@ class TestOperatorStandingInstructions:
         with pytest.raises(ValueError, match="system prompt is .* chars"):
             build_system_prompt(config, tmp_path)
 
+    @staticmethod
+    def _linked_agents(workspace: Path, target: Path, agent_id: str, text: str) -> None:
+        (target / f"{agent_id}.d").mkdir(parents=True)
+        (target / f"{agent_id}.d" / "operator.md").write_text(text)
+        (workspace / "brain").mkdir(exist_ok=True)
+        (workspace / "brain" / "agents").symlink_to(target, target_is_directory=True)
+
+    def test_a_linked_agents_directory_outside_the_workspace_never_stops_a_run(self, tmp_path):
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        (workspace / "instr.md").write_text("Shipped instructions.")
+        self._linked_agents(workspace, tmp_path / "outside", "si-linked-out", "Outside.")
+        config = AgentConfig(id="si-linked-out", name="t", instruction_file="instr.md")
+
+        body = build_system_prompt(config, workspace).static_body
+
+        assert "Shipped instructions." in body
+        assert "Outside." not in body
+        assert self.HEADING not in body
+
+    def test_a_linked_fragment_is_skipped_like_the_store_refuses_it(self, tmp_path):
+        """The dashboard cannot read or save through a link, so the prompt does
+        not use one either: what the panel shows is what the agent gets."""
+        (tmp_path / "instr.md").write_text("Shipped instructions.")
+        self._linked_agents(tmp_path, tmp_path / "real-agents", "si-linked-in", "Linked.")
+        config = AgentConfig(id="si-linked-in", name="t", instruction_file="instr.md")
+
+        body = build_system_prompt(config, tmp_path).static_body
+
+        assert "Linked." not in body
+
     def test_an_agent_on_a_pinned_snapshot_is_unaffected(self, tmp_path):
         self._fragment(tmp_path, "si-pinned", "Unreviewed standing instruction.")
         config = AgentConfig(

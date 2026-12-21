@@ -161,3 +161,45 @@ def test_a_path_shaped_agent_id_is_refused(store, workspace):
         store.write_operator("../escape", "text", "alice")
 
     assert refused.value.status_code == 422
+
+
+def test_a_fleet_snapshot_names_the_agents_it_pins():
+    from robothor.templates.fleet_snapshot import FleetSnapshot
+
+    snapshot = FleetSnapshot(
+        release_id="release-1",
+        source_revision="",
+        platform_revision="",
+        _files=(),
+        _agents=("docs/agents/example-agent.yaml",),
+        _knowledge=(),
+        _metadata=b"{}",
+    )
+
+    assert snapshot.has_agent("example-agent")
+    assert not snapshot.has_agent("other-agent")
+
+
+def test_the_release_runtime_pins_only_agents_in_its_bound_release():
+    from types import SimpleNamespace
+
+    from robothor.engine.sales_runtime import NativeSalesRuntime
+
+    runtime = NativeSalesRuntime.__new__(NativeSalesRuntime)
+    runtime._snapshot = None
+    assert runtime.pins("example-agent") is False
+
+    runtime._snapshot = SimpleNamespace(has_agent=lambda agent_id: agent_id == "example-agent")
+    assert runtime.pins("example-agent") is True
+    assert runtime.pins("other-agent") is False
+
+
+def test_a_linked_agents_directory_reads_as_unreadable(store, workspace, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside")
+    (workspace / "brain" / "agents").symlink_to(outside, target_is_directory=True)
+
+    text, readable, reason = store.read_operator_state("example-agent")
+
+    assert (text, readable) == ("", False)
+    assert reason
+    assert str(outside) not in reason

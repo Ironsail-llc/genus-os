@@ -660,7 +660,7 @@ class TestOperatorStandingInstructions:
     def _fragment(workspace):
         return workspace / "brain" / "agents" / "demo-agent.d" / "operator.md"
 
-    def test_a_save_is_read_back_and_shown_with_the_agent(self, client, seeded, workspace):
+    def test_a_save_is_read_back(self, client, seeded, workspace):
         response = client.put(self.URL, json={"text": "Copy Bob on every reply.", "actor": "alice"})
 
         assert response.status_code == 200, response.text
@@ -670,13 +670,9 @@ class TestOperatorStandingInstructions:
         assert body["updated_at"]
         assert self._fragment(workspace).read_text() == "Copy Bob on every reply."
         assert client.get(self.URL).json()["text"] == "Copy Bob on every reply."
-        detail = client.get("/api/admin/agent-manifests/demo-agent").json()
-        assert detail["operator_instructions"] == "Copy Bob on every reply."
 
     def test_an_agent_without_any_reads_as_empty(self, client, seeded):
         assert client.get(self.URL).json()["text"] == ""
-        detail = client.get("/api/admin/agent-manifests/demo-agent").json()
-        assert detail["operator_instructions"] == ""
 
     def test_history_lists_each_save_with_its_actor(self, client, seeded):
         client.put(self.URL, json={"text": "First.", "actor": "alice"})
@@ -723,3 +719,86 @@ class TestOperatorStandingInstructions:
         assert response.status_code == 422
         assert "limit" in str(response.json()["detail"])
         assert not self._fragment(workspace).exists()
+
+
+class TestStandingInstructionsInALinkedWorkspace:
+    """A ``brain/agents`` that is a symbolic link is a deployment shape the
+    store will not write through. Reads must still answer; a save must refuse
+    with a sentence and write nothing anywhere."""
+
+    URL = "/api/admin/agent-manifests/demo-agent/operator-instructions"
+
+    @pytest.fixture
+    def linked(self, seeded, workspace, tmp_path_factory):
+        outside = tmp_path_factory.mktemp("outside-agents")
+        (outside / "demo-agent.d").mkdir()
+        (outside / "demo-agent.d" / "operator.md").write_text("Outside the workspace.")
+        (workspace / "brain" / "agents").symlink_to(outside, target_is_directory=True)
+        return outside
+
+    def test_the_agent_detail_still_answers(self, client, linked):
+        response = client.get("/api/admin/agent-manifests/demo-agent")
+
+        assert response.status_code == 200, response.text
+        assert "operator_instructions" not in response.json()
+
+    def test_the_fragment_read_answers_unreadable_rather_than_refusing(self, client, linked):
+        response = client.get(self.URL)
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["text"] == ""
+        assert body["readable"] is False
+        assert body["reason"]
+        assert str(linked) not in response.text
+        history = client.get(f"{self.URL}/history")
+        assert history.status_code == 200
+        assert history.json()["history"] == []
+
+    def test_a_save_is_refused_with_a_sentence_and_writes_nothing(self, client, linked):
+        before = {p: p.read_bytes() for p in linked.rglob("*") if p.is_file()}
+
+        response = client.put(self.URL, json={"text": "Copy Bob.", "actor": "alice"})
+
+        assert response.status_code == 422
+        assert "link" in str(response.json()["detail"])
+        assert str(linked) not in response.text
+        after = {p: p.read_bytes() for p in linked.rglob("*") if p.is_file()}
+        assert after == before
+
+    def test_a_readable_fragment_says_so(self, client, seeded):
+        body = client.get(self.URL).json()
+
+        assert body["readable"] is True
+
+
+class TestStandingInstructionsForAPinnedAgent:
+    """An agent running from a pinned fleet release does not read the file,
+    so the answer says so rather than promising the next run."""
+
+    URL = "/api/admin/agent-manifests/demo-agent/operator-instructions"
+
+    @staticmethod
+    def _scheduler(pinned: set[str]):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            reconcile=AsyncMock(),
+            sales_runtime=SimpleNamespace(pins=lambda agent_id: agent_id in pinned),
+        )
+
+    def test_a_pinned_agent_is_named_on_read_and_save(self, workspace, seeded, tools):
+        client = TestClient(_bare_app(self._scheduler({"demo-agent"}), runner=MagicMock()))
+
+        assert client.get(self.URL).json()["pinned"] is True
+        saved = client.put(self.URL, json={"text": "Copy Bob.", "actor": "alice"})
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["pinned"] is True
+
+    def test_an_agent_outside_the_release_is_not_pinned(self, workspace, seeded, tools):
+        client = TestClient(_bare_app(self._scheduler({"another-agent"}), runner=MagicMock()))
+
+        assert client.get(self.URL).json()["pinned"] is False
+
+    def test_no_release_runtime_is_not_pinned(self, client, seeded):
+        assert client.get(self.URL).json()["pinned"] is False
