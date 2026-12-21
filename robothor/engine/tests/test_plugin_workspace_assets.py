@@ -2254,7 +2254,8 @@ def test_install_upgrade_and_remove_leave_the_operators_instructions(ws, capsys)
     remove, byte for byte."""
     from robothor.plugins import assets
 
-    shipped = ws / "brain" / "agents" / "desk-monitor.d" / "operator.md"
+    shipped_id = yaml.safe_load(_SETUP)["agent_id"]
+    shipped = ws / "brain" / "agents" / f"{shipped_id}.d" / "operator.md"
     patched = ws / "brain" / "agents" / "main.d" / "operator.md"
     for path in (shipped, patched):
         path.parent.mkdir(parents=True)

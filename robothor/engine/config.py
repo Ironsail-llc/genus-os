@@ -1684,6 +1684,32 @@ _prompt_cache: dict[str, tuple[tuple[Any, ...], str]] = {}
 _warned_missing_prompt_files: set[tuple[str, str]] = set()
 
 
+#: The heading the operator's standing instructions are appended under.
+OPERATOR_HEADING = "## Standing instructions from the operator"
+
+
+def operator_fragment_path(agent_id: str, workspace: Path) -> Path:
+    """The operator's own fragment for an agent: ``brain/agents/<id>.d/operator.md``.
+
+    Beside the ``<id>.d/`` fragments plugins ship, and never one of theirs
+    (``robothor/plugins/assets.py`` refuses it as a destination), so a plugin
+    update cannot take it away. Edited in the dashboard; see
+    ``robothor/engine/operator_instructions.py``.
+    """
+    return workspace / "brain" / "agents" / f"{agent_id}.d" / "operator.md"
+
+
+def operator_section(text: str) -> str:
+    """The prompt section for *text*, or "" when there is nothing to add."""
+    text = text.strip()
+    return f"{OPERATOR_HEADING}\n\n{text}" if text else ""
+
+
+def _operator_fragment(config: AgentConfig, workspace: Path) -> Path | None:
+    path = operator_fragment_path(config.id, workspace).resolve()
+    return path if str(path).startswith(str(workspace.resolve())) else None
+
+
 def _warn_missing_prompt_file(agent_id: str, kind: str, rel_path: str) -> None:
     """Log a missing instruction or bootstrap file once per agent and path.
 
@@ -1744,6 +1770,9 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
         _bs_path = (workspace / _bs_file).resolve()
         if str(_bs_path).startswith(str(workspace_resolved)):
             source_files.append(_bs_path)
+    operator_path = _operator_fragment(config, workspace)
+    if operator_path is not None:
+        source_files.append(operator_path)
 
     # Check cache: if all files unchanged, reuse cached body
     cache_key = config.id
@@ -1808,6 +1837,13 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
             parts.append(content)
             total_chars += len(content)
 
+        # The operator's standing instructions: last, so they read as the last word.
+        if operator_path is not None and operator_path.is_file():
+            section = operator_section(operator_path.read_text())
+            if section:
+                parts.append(section)
+                total_chars += len(section)
+
         # Hard limit: fail loudly rather than silently losing instructions
         if total_chars > BOOTSTRAP_TOTAL_MAX_CHARS:
             raise ValueError(
@@ -1839,6 +1875,29 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
         _prompt_cache[cache_key] = (stamp, body)
 
     return _prompt_with_time(body, config.timezone)
+
+
+def bootstrap_chars_with_operator(config: AgentConfig, workspace: Path, text: str) -> int:
+    """What ``build_system_prompt`` would count against ``BOOTSTRAP_TOTAL_MAX_CHARS``
+    with *text* as the agent's standing instructions.
+
+    So a save that would stop the agent from running is refused when it is made,
+    rather than raised by the agent's next run.
+    """
+    from robothor.engine.prompts import behavioral_rules
+    from robothor.engine.tools.registry import get_registry
+
+    granted_tools = frozenset(get_registry().get_tool_names(config))
+    interactive = config.delivery_mode != DeliveryMode.NONE or not config.cron_expr
+    total = len(SECURITY_PREAMBLE) + len(
+        behavioral_rules(tools=granted_tools, interactive=interactive)
+    )
+    root = str(workspace.resolve())
+    for relative in [config.instruction_file, *config.bootstrap_files]:
+        path = (workspace / relative).resolve() if relative else None
+        if path is not None and str(path).startswith(root) and path.is_file():
+            total += len(path.read_text())
+    return total + len(operator_section(text))
 
 
 def _snapshot_prompt_body(config: AgentConfig) -> str:

@@ -36,6 +36,28 @@ otherwise neither be repaired nor disabled, and disable is the stop control. A
 pre-existing fault comes back in `pre_existing`, so "allowed through" never
 reads as "blessed".
 
+## Standing instructions
+
+An agent's instruction file is the one it ships with, and for an agent a plugin
+installed it is the plugin's: edit it in place and the next plugin update
+either overwrites your change or stops reaching the agent. So the agent panel
+shows it read-only, labelled as the instructions the agent ships with, and
+gives you a **Standing instructions** box beneath it for your own words.
+
+- They are kept per agent in `<workspace>/brain/agents/<id>.d/operator.md`.
+- The engine adds them to the agent's prompt after the instruction file and
+  every bootstrap file, under the heading "Standing instructions from the
+  operator", from the agent's next run. Saving an empty box removes the
+  section. An agent pinned to a fleet release keeps its pinned prompt.
+- They hold up to 20,000 characters, and a save that would take the agent's
+  whole prompt past the engine's limit is refused with the reason.
+- Every save is kept, fifty deep, with who saved it and when. History compares
+  any version with the current text, and Restore saves it again.
+- Plugin installs, updates and removals never touch them: a plugin that
+  declares that path is refused before anything is installed.
+- Owners and admins of the tenant may change them; each save is in the audit
+  log as `helm.agent_manifest.operator_instructions`, without the text.
+
 ## Manifests are the source of truth
 
 The browser is a convenience over files. What the engine runs is

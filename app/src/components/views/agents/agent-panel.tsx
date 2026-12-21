@@ -25,6 +25,8 @@ import {
 import { reconcileNote as readReconcile, warningsOf } from "@/lib/agents/reconcile";
 import { readBridgeReply } from "@/lib/bridge/read-reply";
 
+import { StandingInstructions } from "./standing-instructions";
+
 /**
  * The agent builder panel — three fields, and everything else behind Advanced.
  *
@@ -612,7 +614,7 @@ export function AgentPanel({ agentId, models, onClose, onSaved }: AgentPanelProp
 
       <div className={FIELD}>
         <label className={LABEL} htmlFor="agent-field-instructions">
-          Instructions
+          {editing ? "Instructions the agent ships with (read-only)" : "Instructions"}
         </label>
         <textarea
           id="agent-field-instructions"
@@ -626,12 +628,14 @@ export function AgentPanel({ agentId, models, onClose, onSaved }: AgentPanelProp
         {editing ? (
           <span className="text-[11px] text-muted-foreground" data-testid="agent-instructions-note">
             {detail?.manifest && typeof detail.manifest.instruction_file === "string"
-              ? `Read-only here. This is ${detail.manifest.instruction_file} in the workspace — edit it there.`
-              : "Read-only here. The instruction file is not editable through this API."}
+              ? `Read-only here. This is ${detail.manifest.instruction_file} in the workspace, and a plugin update may replace it. Add your own instructions below instead.`
+              : "Read-only here. Add your own instructions below instead."}
           </span>
         ) : null}
         <FieldErrors field="instructions" />
       </div>
+
+      {editing && agentId !== null ? <StandingInstructions agentId={agentId} /> : null}
 
       <div>
         <Button

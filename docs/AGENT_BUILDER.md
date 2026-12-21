@@ -1001,6 +1001,8 @@ unchanged, the validator's codes included.
 | `POST /api/agent-manifests/{id}/enable` \| `/disable` | Sets `schedule.enabled`. Disabling drops the cron, heartbeat and worker jobs on the next reconcile without retiring the agent |
 | `DELETE /api/agent-manifests/{id}` | Body `{"confirm": "<id>"}`. Moves the manifest to the instance's own `docs/agents/retired/` — nothing is unlinked, and the instruction file stays |
 | `POST /api/agent-manifests/{id}/run` | Fires one run now, through the same in-engine function as `POST /api/agents/{id}/trigger` (`robothor/engine/manual_trigger.py`) |
+| `GET` \| `PUT /api/agent-manifests/{id}/operator-instructions` | The agent's [standing instructions](#standing-instructions-from-the-operator). `PUT` body `{"text": "..."}` (plus `restored_from: <stamp>` for a restore); answers `{id, text, updated_at}` |
+| `GET /api/agent-manifests/{id}/operator-instructions/history` \| `/history/{stamp}` | The kept versions, newest first (`stamp`, `actor`, `at`, `chars`), and one version's text |
 
 Every write answers with a `reconcile` block, from a reconcile the engine runs
 in-process right after the write. `applied: false` (with an `error`, such as
@@ -1046,6 +1048,40 @@ Everything else in the document survives untouched, including keys the platform
 has never heard of — a hand-written `model.temperature` or a plugin's own
 `v2.*` key is not collateral for renaming an agent. List-valued paths REPLACE
 rather than union, so removing a fallback model or a tool actually removes it.
+
+#### Standing instructions from the operator
+
+An agent's instruction file is the one it ships with, and for an agent a
+plugin installed it is the plugin's: editing it in place stops it receiving
+the plugin's updates. So the agent panel shows it read-only, and beneath it a
+**Standing instructions** box for the operator's own words.
+
+* **Where they live.** `brain/agents/<id>.d/operator.md` in the instance
+  workspace, one file per agent. Saving an empty box writes an empty file.
+* **Where they sit in the prompt.** After the security preamble, the
+  behavioural rules, the instruction file and every `bootstrap_files` entry,
+  under the heading "Standing instructions from the operator"; the capability
+  block and the skill catalogue follow as before. An empty or missing file
+  adds nothing. An agent running from a pinned fleet release keeps its pinned
+  prompt and does not read the file.
+* **When they apply.** From the agent's next run: the prompt cache checks the
+  file's modification time, so no restart or reconcile is needed.
+* **Limits.** At most 20,000 characters, and a save is refused (`422`) if it
+  would push the agent's prompt past the engine's total limit
+  (`BOOTSTRAP_TOTAL_MAX_CHARS`), which would otherwise stop the agent at its
+  next run.
+* **History.** Every save is kept, fifty deep, in
+  `brain/agents/<id>.d/.history/` with who saved it and when; a version
+  edited on disk outside the dashboard is kept before a save replaces it.
+  The panel's History list compares any version with the current text, and
+  Restore saves that version again as a normal save.
+* **Plugins never touch them.** A plugin may not declare
+  `brain/agents/<id>.d/operator.md` as a `files:` destination (install
+  refuses it before pip runs), and installing, upgrading or removing a plugin
+  leaves the file as it is.
+* **Who may change them.** A tenant owner or admin, like every other route
+  here. Each save is audited as `helm.agent_manifest.operator_instructions`
+  with the character count, never the text.
 
 **Turning an agent off.** `schedule.enabled: false` is the switch:
 
