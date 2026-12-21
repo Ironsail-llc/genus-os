@@ -960,9 +960,9 @@ class ProviderSettings(SettingsGroup):
     vision_remote_model: str = declare(
         "",
         "ROBOTHOR_VISION_REMOTE_MODEL",
-        "Vision-capable provider model `analyze_image` sends images to, "
-        "instead of the local Ollama VLM (ROBOTHOR_VISION_MODEL). Set it "
-        "where there is no local vision model -- a container, a cloud "
+        "Vision-capable provider model `analyze_image` sends images to, and "
+        "`analyze_pdf` sends scanned pages to, instead of the local Ollama "
+        "VLM (ROBOTHOR_VISION_MODEL). Set it where there is no local vision model -- a container, a cloud "
         "deployment, the benchmark sandbox. The model must be DECLARED "
         "`accepts_images=True` in the engine's model registry -- a model the "
         "registry declares text-only AND a model it has never heard of are "

@@ -19,8 +19,10 @@ Design rules that keep this from becoming the very thing it replaces:
   supporting steps in the trace is a LOW score, not a high one.
 - **Operator-anchored.** When a real operator verdict exists (a 👍/👎/😡 reaction
   or an interrupt — captured in Phase 2), it clamps the inferred satisfaction.
-- **Separate model.** The judge runs on a different model tier than the judged
-  agent, so an agent can never grade itself.
+- **Separate model.** The judge should run on a different model than the judged
+  agent, so an agent does not grade itself: set ``models.tiers.reasoning``. An
+  instance with no review tier judges on its fleet's own model, where that
+  separation cannot be honored.
 
 The module splits cleanly into pure functions (``assemble_evidence_bundle``,
 ``render_bundle_prompt``, ``parse_judgment``, ``clamp_operator_satisfaction``) that
@@ -41,8 +43,8 @@ from robothor.engine.json_utils import parse_llm_json, strip_llm_wrappers
 
 logger = logging.getLogger(__name__)
 
-# Cheap-but-strong, and DIFFERENT from the agents it grades (no self-grading).
-# Matches buddy_critic.DEFAULT_REVIEW_MODEL.
+# Only for an instance that configures no model at all; see
+# model_tiers.resolve_review_model. Matches buddy_critic.DEFAULT_REVIEW_MODEL.
 JUDGE_MODEL = "openrouter/anthropic/claude-sonnet-4.6"
 
 # The agent_reviews dimension this module owns. goals.py reads exactly this.
@@ -553,13 +555,12 @@ def _default_manifest_dir() -> Any:
 
 
 def _resolve_judge_model(model: str | None = None) -> str:
-    """Resolve the judge model: explicit > models.tiers.reasoning/standard > JUDGE_MODEL."""
+    """Resolve the judge model: explicit > review tier > fleet chain > JUDGE_MODEL."""
     if model:
         return model
-    from robothor.engine.model_tiers import fleet_model_tiers
+    from robothor.engine.model_tiers import resolve_review_model
 
-    tiers = fleet_model_tiers(_default_manifest_dir())
-    return tiers.reasoning or tiers.standard or JUDGE_MODEL
+    return resolve_review_model(JUDGE_MODEL, manifest_dir=_default_manifest_dir())
 
 
 def judge_chain(model: str | None = None) -> list[str]:
