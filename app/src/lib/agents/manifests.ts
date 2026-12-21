@@ -490,6 +490,11 @@ export interface StandingInstructionsDoc {
   id: string;
   text: string;
   updated_at: string | null;
+  /** False when the engine cannot read the file; `reason` says why. */
+  readable?: boolean;
+  reason?: string;
+  /** The agent runs from a pinned fleet release, which does not read the file. */
+  pinned?: boolean;
 }
 
 /** One kept version, from `.../operator-instructions/history`. */

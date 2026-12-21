@@ -1706,8 +1706,23 @@ def operator_section(text: str) -> str:
 
 
 def _operator_fragment(config: AgentConfig, workspace: Path) -> Path | None:
-    path = operator_fragment_path(config.id, workspace).resolve()
-    return path if str(path).startswith(str(workspace.resolve())) else None
+    """The fragment's path, or None where the store would not read it either.
+
+    A path through a symbolic link is skipped, inside the workspace or out:
+    the dashboard refuses to read or save through one, so what the operator
+    sees there is what the agent gets.
+    """
+    path = operator_fragment_path(config.id, workspace.resolve())
+    return path if os.path.realpath(path) == str(path) else None
+
+
+def _operator_text(path: Path) -> str:
+    """The fragment's text; an unreadable file adds nothing rather than stop a run."""
+    try:
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
+    except (OSError, UnicodeDecodeError) as error:
+        logger.warning("Standing instructions unreadable: %s", type(error).__name__)
+        return ""
 
 
 def _warn_missing_prompt_file(agent_id: str, kind: str, rel_path: str) -> None:
@@ -1838,8 +1853,8 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
             total_chars += len(content)
 
         # The operator's standing instructions: last, so they read as the last word.
-        if operator_path is not None and operator_path.is_file():
-            section = operator_section(operator_path.read_text())
+        if operator_path is not None:
+            section = operator_section(_operator_text(operator_path))
             if section:
                 parts.append(section)
                 total_chars += len(section)

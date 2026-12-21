@@ -1001,7 +1001,7 @@ unchanged, the validator's codes included.
 | `POST /api/agent-manifests/{id}/enable` \| `/disable` | Sets `schedule.enabled`. Disabling drops the cron, heartbeat and worker jobs on the next reconcile without retiring the agent |
 | `DELETE /api/agent-manifests/{id}` | Body `{"confirm": "<id>"}`. Moves the manifest to the instance's own `docs/agents/retired/` — nothing is unlinked, and the instruction file stays |
 | `POST /api/agent-manifests/{id}/run` | Fires one run now, through the same in-engine function as `POST /api/agents/{id}/trigger` (`robothor/engine/manual_trigger.py`) |
-| `GET` \| `PUT /api/agent-manifests/{id}/operator-instructions` | The agent's [standing instructions](#standing-instructions-from-the-operator). `PUT` body `{"text": "..."}` (plus `restored_from: <stamp>` for a restore); answers `{id, text, updated_at}` |
+| `GET` \| `PUT /api/agent-manifests/{id}/operator-instructions` | The agent's [standing instructions](#standing-instructions-from-the-operator). `PUT` body `{"text": "..."}` (plus `restored_from: <stamp>` for a restore); answers `{id, text, updated_at, pinned}`; the read adds `readable` and `reason`, and answers `readable: false` rather than an error when the file cannot be read |
 | `GET /api/agent-manifests/{id}/operator-instructions/history` \| `/history/{stamp}` | The kept versions, newest first (`stamp`, `actor`, `at`, `chars`), and one version's text |
 
 Every write answers with a `reconcile` block, from a reconcile the engine runs
@@ -1063,7 +1063,14 @@ the plugin's updates. So the agent panel shows it read-only, and beneath it a
   under the heading "Standing instructions from the operator"; the capability
   block and the skill catalogue follow as before. An empty or missing file
   adds nothing. An agent running from a pinned fleet release keeps its pinned
-  prompt and does not read the file.
+  prompt and does not read the file; the routes answer `pinned: true` for it
+  and the panel says so instead of promising the next run.
+* **Symbolic links.** Where any part of `brain/agents/<id>.d/` is reached
+  through a symbolic link, the engine neither reads nor writes the file: the
+  agent runs without the section, the read answers `readable: false` with the
+  reason, and a save is refused with a `422` naming it, as instruction-file
+  writes and plugin installs already refuse to write through a link. Make the
+  directory a real one inside the workspace to use them.
 * **When they apply.** From the agent's next run: the prompt cache checks the
   file's modification time, so no restart or reconcile is needed.
 * **Limits.** At most 20,000 characters, and a save is refused (`422`) if it

@@ -72,9 +72,23 @@ def operator_relpath(agent_id: str) -> str:
     return f"brain/agents/{agent_id}.d/operator.md"
 
 
+#: Why a fragment cannot be read or saved where its path goes through a link.
+#: ``safety.workspace_path`` refuses any symbolic link on the way, as the
+#: instruction-file writes and plugin installs do; the sentence names no path.
+LINKED = (
+    "the path to this agent's standing instructions (brain/agents/<id>.d) goes "
+    "through a symbolic link, which the engine does not read or write through; "
+    "make it a real directory inside the workspace to use them"
+)
+
+
 def operator_path(agent_id: object) -> Path:
     """The fragment, inside the workspace's ``brain/``, for a validated id."""
-    return store.instruction_path(operator_relpath(store.safe_id(agent_id)))
+    relative = operator_relpath(store.safe_id(agent_id))
+    try:
+        return store.instruction_path(relative)
+    except ManifestError as error:
+        raise ManifestError(422, LINKED) from error
 
 
 def _history_dir(agent_id: str) -> Path:
@@ -103,11 +117,27 @@ def read_operator(agent_id: object) -> str:
     return path.read_text(encoding="utf-8") if path.is_file() else ""
 
 
+def read_operator_state(agent_id: object) -> tuple[str, bool, str]:
+    """``(text, readable, reason)``. A read never refuses, as
+    ``manifest_store.read_instructions`` never does: an unreadable fragment is
+    an empty one, with the reason for the panel to show."""
+    try:
+        return read_operator(agent_id), True, ""
+    except ManifestError as error:
+        return "", False, str(error.detail)
+    except (OSError, UnicodeDecodeError) as error:
+        logger.warning("Standing instructions unreadable: %s", type(error).__name__)
+        return "", False, "the file could not be read"
+
+
 def updated_at(agent_id: object) -> str | None:
-    path = operator_path(agent_id)
-    if not path.is_file():
+    try:
+        path = operator_path(agent_id)
+        if not path.is_file():
+            return None
+        return datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat()
+    except (ManifestError, OSError):
         return None
-    return datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat()
 
 
 def _meta(path: Path) -> dict[str, Any]:
@@ -130,10 +160,13 @@ def _versions(agent_id: str) -> list[Path]:
 def operator_history(agent_id: object) -> list[dict[str, Any]]:
     """Every kept version, newest first: stamp, who saved it, when, its size."""
     agent_id = store.safe_id(agent_id)
-    return [
-        {"stamp": path.stem, **_meta(path), "chars": len(path.read_text(encoding="utf-8"))}
-        for path in _versions(agent_id)
-    ]
+    try:
+        return [
+            {"stamp": path.stem, **_meta(path), "chars": len(path.read_text(encoding="utf-8"))}
+            for path in _versions(agent_id)
+        ]
+    except (ManifestError, OSError, UnicodeDecodeError):
+        return []
 
 
 def read_operator_version(agent_id: object, stamp: object) -> dict[str, Any]:
@@ -221,23 +254,40 @@ def check_prompt_limit(agent_id: str, text: str) -> None:
         )
 
 
+def pinned(scheduler: Any, agent_id: str) -> bool:
+    """Whether the agent runs from a pinned fleet release, which never reads
+    the fragment (``build_system_prompt`` serves the release's own prompt)."""
+    from robothor.engine.admin_scheduler import resolve_scheduler
+
+    runtime = getattr(resolve_scheduler(scheduler), "sales_runtime", None)
+    pins = getattr(runtime, "pins", None)
+    try:
+        return callable(pins) and pins(agent_id) is True
+    except Exception:  # noqa: BLE001 — a status line, never a refusal
+        return False
+
+
 # ─── Routes ──────────────────────────────────────────────────────────
 
 
-async def _save(agent_id: str, body: OperatorWriteRequest) -> dict[str, Any]:
+async def _save(agent_id: str, body: OperatorWriteRequest, scheduler: Any) -> dict[str, Any]:
     agent_id, _ = await asyncio.to_thread(store.require_manifest, agent_id)
     if len(body.text) <= OPERATOR_MAX_CHARS:
         await asyncio.to_thread(check_prompt_limit, agent_id, body.text)
-    return await asyncio.to_thread(write_operator, agent_id, body.text, body.actor)
+    saved = await asyncio.to_thread(write_operator, agent_id, body.text, body.actor)
+    return {**saved, "pinned": pinned(scheduler, agent_id)}
 
 
-async def _current(agent_id: str) -> dict[str, Any]:
+async def _current(agent_id: str, scheduler: Any) -> dict[str, Any]:
     agent_id, _ = await asyncio.to_thread(store.require_manifest, agent_id)
-    text = await asyncio.to_thread(read_operator, agent_id)
+    text, readable, reason = await asyncio.to_thread(read_operator_state, agent_id)
     return {
         "id": agent_id,
         "text": text,
         "updated_at": await asyncio.to_thread(updated_at, agent_id),
+        "readable": readable,
+        "reason": reason,
+        "pinned": pinned(scheduler, agent_id),
     }
 
 
@@ -251,7 +301,7 @@ async def _version(agent_id: str, stamp: str) -> dict[str, Any]:
     return await asyncio.to_thread(read_operator_version, agent_id, stamp)
 
 
-def add_routes(router: APIRouter) -> None:
+def add_routes(router: APIRouter, scheduler: Any = None) -> None:
     """Mount the four routes on the agent builder's ``/api/admin`` router."""
     from fastapi import HTTPException
 
@@ -264,13 +314,13 @@ def add_routes(router: APIRouter) -> None:
 
     @router.get("/{agent_id}/operator-instructions")
     async def get_operator_instructions(agent_id: str) -> dict[str, Any]:
-        return await _answer(_current(agent_id))
+        return await _answer(_current(agent_id, scheduler))
 
     @router.put("/{agent_id}/operator-instructions")
     async def put_operator_instructions(
         agent_id: str, body: OperatorWriteRequest
     ) -> dict[str, Any]:
-        return await _answer(_save(agent_id, body))
+        return await _answer(_save(agent_id, body, scheduler))
 
     @router.get("/{agent_id}/operator-instructions/history")
     async def operator_instructions_history(agent_id: str) -> dict[str, Any]:

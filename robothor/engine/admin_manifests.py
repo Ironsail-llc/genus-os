@@ -156,7 +156,6 @@ async def get_one(agent_id: str) -> dict[str, Any]:
         "manifest": document,
         "yaml": text,
         "instructions": await asyncio.to_thread(store.read_instructions, document),
-        "operator_instructions": await asyncio.to_thread(standing.read_operator, agent_id),
         "validation": await _validate(document),
     }
 
@@ -341,5 +340,5 @@ def register(app: FastAPI, scheduler: Any = None, runner: Any = None) -> None:
         scan = await asyncio.to_thread(store.scan)
         return {"manifests": list(scan.manifests), "broken": _broken(scan)}
 
-    standing.add_routes(router)
+    standing.add_routes(router, scheduler)
     app.include_router(router)

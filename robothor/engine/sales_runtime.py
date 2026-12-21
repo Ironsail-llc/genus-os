@@ -96,6 +96,10 @@ class NativeSalesRuntime:
         # re-arms this to True.
         self._managed: bool | None = None
 
+    def pins(self, agent_id: str) -> bool:
+        """Whether *agent_id* runs from the bound release, not the live files."""
+        return self._snapshot is not None and bool(self._snapshot.has_agent(agent_id))
+
     def _state(self) -> dict[str, Any]:
         # One database snapshot, rather than mixing settings from before a
         # concurrent commit with the absence of its pending row afterwards.

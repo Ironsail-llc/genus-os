@@ -48,7 +48,12 @@ gives you a **Standing instructions** box beneath it for your own words.
 - The engine adds them to the agent's prompt after the instruction file and
   every bootstrap file, under the heading "Standing instructions from the
   operator", from the agent's next run. Saving an empty box removes the
-  section. An agent pinned to a fleet release keeps its pinned prompt.
+  section. An agent pinned to a fleet release keeps its pinned prompt, and
+  the panel says so instead of promising the next run.
+- If the instance folder `<workspace>/brain/agents` (or the agent's `<id>.d` folder) is a symbolic link, the
+  engine does not read or write through it: the agent runs without them, and
+  the panel says why and offers no save. Make it a real directory inside the
+  workspace to use them.
 - They hold up to 20,000 characters, and a save that would take the agent's
   whole prompt past the engine's limit is refused with the reason.
 - Every save is kept, fifty deep, with who saved it and when. History compares

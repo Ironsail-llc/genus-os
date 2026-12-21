@@ -115,7 +115,8 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
       setSaved(doc);
       setText(doc.text ?? next);
       setCompared(null);
-      setNotice(restoredFrom ? "Restored. The agent uses it from its next run." : "Saved. The agent uses it from its next run.");
+      const done = restoredFrom ? "Restored." : "Saved.";
+      setNotice(doc.pinned ? done : `${done} The agent uses it from its next run.`);
       if (historyOpen) void loadHistory();
     } catch {
       setError("The dashboard could not reach the bridge to save.");
@@ -147,6 +148,7 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
 
   const tooLong = text.length > STANDING_MAX_CHARS;
   const changed = saved !== null && text !== saved.text;
+  const unreadable = saved !== null && saved.readable === false;
 
   return (
     <div className="flex flex-col gap-1" data-testid="standing-instructions">
@@ -154,15 +156,21 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
         Standing instructions
       </label>
       <span className="text-[11px] text-muted-foreground" data-testid="standing-instructions-note">
-        Your own instructions for this agent, added after the ones it ships with. Plugin updates
-        never change them. A change applies from the agent&apos;s next run.
+        {saved?.pinned
+          ? "Your own instructions for this agent. It runs a pinned release, which does not read them: they are kept, and apply once the agent no longer runs from that release."
+          : "Your own instructions for this agent, added after the ones it ships with. Plugin updates never change them. A change applies from the agent's next run."}
       </span>
+      {unreadable ? (
+        <p className="text-xs text-destructive" data-testid="standing-instructions-unreadable">
+          {`They cannot be read or saved here: ${saved?.reason || "the engine could not read the file"}.`}
+        </p>
+      ) : null}
       <textarea
         id="standing-instructions-text"
         data-testid="standing-instructions-text"
         className={TEXTAREA}
         value={text}
-        disabled={saved === null}
+        disabled={saved === null || unreadable}
         placeholder="For example: copy the team lead on every reply."
         onChange={(event) => {
           setText(event.target.value);
@@ -173,7 +181,7 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
         <Button
           size="xs"
           data-testid="standing-instructions-save"
-          disabled={busy || !changed || tooLong}
+          disabled={busy || !changed || tooLong || unreadable}
           onClick={() => void save(text)}
         >
           {busy ? <Loader2 aria-hidden className="animate-spin" /> : null}
