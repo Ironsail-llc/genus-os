@@ -642,3 +642,84 @@ class TestTheRawScan:
             assert _get(own).status_code == 200
         finally:
             tokens.reset_signing_key_cache()
+
+
+# ─── The operator's standing instructions ────────────────────────────
+
+
+class TestOperatorStandingInstructions:
+    """``/api/admin/agent-manifests/{id}/operator-instructions``.
+
+    The operator's own fragment for an agent, beside the instruction file the
+    agent ships with rather than in it, so a plugin update never takes it away.
+    """
+
+    URL = "/api/admin/agent-manifests/demo-agent/operator-instructions"
+
+    @staticmethod
+    def _fragment(workspace):
+        return workspace / "brain" / "agents" / "demo-agent.d" / "operator.md"
+
+    def test_a_save_is_read_back_and_shown_with_the_agent(self, client, seeded, workspace):
+        response = client.put(self.URL, json={"text": "Copy Bob on every reply.", "actor": "alice"})
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["id"] == "demo-agent"
+        assert body["text"] == "Copy Bob on every reply."
+        assert body["updated_at"]
+        assert self._fragment(workspace).read_text() == "Copy Bob on every reply."
+        assert client.get(self.URL).json()["text"] == "Copy Bob on every reply."
+        detail = client.get("/api/admin/agent-manifests/demo-agent").json()
+        assert detail["operator_instructions"] == "Copy Bob on every reply."
+
+    def test_an_agent_without_any_reads_as_empty(self, client, seeded):
+        assert client.get(self.URL).json()["text"] == ""
+        detail = client.get("/api/admin/agent-manifests/demo-agent").json()
+        assert detail["operator_instructions"] == ""
+
+    def test_history_lists_each_save_with_its_actor(self, client, seeded):
+        client.put(self.URL, json={"text": "First.", "actor": "alice"})
+        client.put(self.URL, json={"text": "Second.", "actor": "bob"})
+
+        history = client.get(f"{self.URL}/history").json()["history"]
+
+        assert [entry["actor"] for entry in history] == ["bob", "alice"]
+        older = client.get(f"{self.URL}/history/{history[1]['stamp']}").json()
+        assert older["text"] == "First."
+
+    def test_an_unknown_stamp_is_a_404_and_a_bad_one_a_422(self, client, seeded):
+        assert client.get(f"{self.URL}/history/20260101T000000.000000Z").status_code == 404
+        assert client.get(f"{self.URL}/history/not-a-stamp").status_code == 422
+
+    def test_more_than_the_limit_is_a_422(self, client, seeded, workspace):
+        from robothor.engine.operator_instructions import OPERATOR_MAX_CHARS
+
+        response = client.put(
+            self.URL, json={"text": "x" * (OPERATOR_MAX_CHARS + 1), "actor": "alice"}
+        )
+
+        assert response.status_code == 422
+        assert not self._fragment(workspace).exists()
+
+    def test_an_absent_agent_is_a_404(self, client, workspace):
+        response = client.put(
+            "/api/admin/agent-manifests/nobody/operator-instructions",
+            json={"text": "Anything.", "actor": "alice"},
+        )
+
+        assert response.status_code == 404
+        assert not (workspace / "brain" / "agents" / "nobody.d").exists()
+
+    def test_a_save_that_would_break_the_prompt_limit_is_refused(self, client, seeded, workspace):
+        from robothor.engine.config import BOOTSTRAP_TOTAL_MAX_CHARS
+
+        (workspace / "brain" / "DEMO_AGENT.md").write_text(
+            "i" * (BOOTSTRAP_TOTAL_MAX_CHARS - 2_000)
+        )
+
+        response = client.put(self.URL, json={"text": "o" * 10_000, "actor": "alice"})
+
+        assert response.status_code == 422
+        assert "limit" in str(response.json()["detail"])
+        assert not self._fragment(workspace).exists()

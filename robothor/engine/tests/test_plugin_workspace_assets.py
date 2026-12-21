@@ -2226,3 +2226,51 @@ def test_an_upgrade_that_drops_the_whole_patch_keeps_the_last_allowlist_item(ws,
     assert _main(ws)["tools_allowed"] == ["alpha_probe"]
     assert "tools_allowed" in out and "every tool" in out
     assert "was left as it is" not in out
+
+
+# ---------------------------------------------------------------------------
+# the operator's standing instructions are never a plugin's to write
+# ---------------------------------------------------------------------------
+
+
+def test_a_plugin_may_not_write_the_operators_standing_instructions(ws, capsys) -> None:
+    """``brain/agents/<id>.d/operator.md`` is the operator's, edited in the
+    dashboard: a plugin that patches the agent still may not ship it."""
+    plugin = _fragment_plugin(
+        "  - src: extra/fragment.md\n    dest: brain/agents/main.d/operator.md\n"
+        "    mode: if_missing\n",
+        "install:\n  append:\n    bootstrap_files: [brain/agents/main.d/alpha-plugin.md]\n",
+    )
+    pip = installer._run_pip
+    assert _install(ws, **plugin) == 2
+    assert "reserved for the operator" in capsys.readouterr().err
+    assert pip.calls == []
+    assert not (ws / "brain" / "agents" / "main.d").exists()
+
+
+def test_install_upgrade_and_remove_leave_the_operators_instructions(ws, capsys) -> None:
+    """Through the real installer: an agent the plugin ships and one it
+    patches each keep the operator's fragment across install, upgrade and
+    remove, byte for byte."""
+    from robothor.plugins import assets
+
+    shipped = ws / "brain" / "agents" / "desk-monitor.d" / "operator.md"
+    patched = ws / "brain" / "agents" / "main.d" / "operator.md"
+    for path in (shipped, patched):
+        path.parent.mkdir(parents=True)
+        path.write_text("Copy Bob on every reply.\n")
+
+    assert _install(ws) == 0, capsys.readouterr().err
+    assert _install(ws, version="1.1.0", description="Watches the desk, better") == 0
+    assert cmd_plugin(_args("remove", name=DIST)) == 0, capsys.readouterr().err
+    fragment = "brain/agents/main.d/alpha-plugin.md"
+    plugin = _fragment_plugin(
+        f"  - src: extra/fragment.md\n    dest: {fragment}\n",
+        f"install:\n  append:\n    bootstrap_files: [{fragment}]\n",
+    )
+    assert _install(ws, **plugin) == 0, capsys.readouterr().err
+    assets.retire(_ALPHA)
+
+    for path in (shipped, patched):
+        assert path.read_text() == "Copy Bob on every reply.\n"
+        assert not list(path.parent.glob("operator.md.pre-*"))

@@ -17,6 +17,7 @@ import {
   deriveAgentId,
   fieldForIssue,
   fieldForPath,
+  lineDiff,
   nextRunText,
 } from "../manifests";
 
@@ -299,5 +300,22 @@ describe("DEPARTMENTS", () => {
       "system",
       "custom",
     ]);
+  });
+});
+
+describe("lineDiff", () => {
+  it("marks the lines a version would remove and add, keeping the shared ones", () => {
+    expect(lineDiff("Keep this.\nOld line.\nEnd.", "Keep this.\nNew line.\nEnd.")).toEqual([
+      { kind: "same", text: "Keep this." },
+      { kind: "removed", text: "Old line." },
+      { kind: "added", text: "New line." },
+      { kind: "same", text: "End." },
+    ]);
+  });
+
+  it("treats an empty side as no lines at all", () => {
+    expect(lineDiff("", "Only line.")).toEqual([{ kind: "added", text: "Only line." }]);
+    expect(lineDiff("Only line.", "")).toEqual([{ kind: "removed", text: "Only line." }]);
+    expect(lineDiff("", "")).toEqual([]);
   });
 });

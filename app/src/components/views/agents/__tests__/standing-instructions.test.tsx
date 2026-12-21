@@ -1,0 +1,273 @@
+/**
+ * The operator's standing instructions for one agent, against the shapes the
+ * bridge's `/api/agent-manifests/{id}/operator-instructions` routes return.
+ *
+ * What these hold down:
+ *
+ * * the text loads, counts its characters against the engine's limit, and
+ *   says the change applies from the agent's next run;
+ * * Save sends only `{text}` — the bridge names the operator, not the browser;
+ * * a refusal from the engine is shown as its own sentence;
+ * * History names who saved each version and when, shows what restoring it
+ *   would change, and Restore is a normal save of that version's text;
+ * * in the agent panel the shipped instructions are labelled read-only and the
+ *   standing instructions sit beside them.
+ */
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { AgentManifests } from "../agent-manifests";
+import { StandingInstructions } from "../standing-instructions";
+
+const BASE = "/api/bridge/api/agent-manifests/invoice-chaser/operator-instructions";
+
+const CURRENT = {
+  id: "invoice-chaser",
+  text: "Copy Bob on every reply.\nSign off as the team.",
+  updated_at: "2026-12-01T10:00:00+00:00",
+};
+
+const HISTORY = {
+  history: [
+    {
+      stamp: "20261201T100000.000000Z",
+      actor: "alice",
+      at: "2026-12-01T10:00:00+00:00",
+      chars: CURRENT.text.length,
+    },
+    {
+      stamp: "20261120T090000.000000Z",
+      actor: "bob",
+      at: "2026-11-20T09:00:00+00:00",
+      chars: 31,
+    },
+  ],
+};
+
+const OLDER = {
+  stamp: "20261120T090000.000000Z",
+  actor: "bob",
+  at: "2026-11-20T09:00:00+00:00",
+  text: "Copy Bob on every reply.\nNever chase on a Friday.",
+};
+
+interface Reply {
+  status?: number;
+  body: unknown;
+}
+
+type Route = Reply | ((body: unknown) => Reply);
+
+interface Call {
+  url: string;
+  method: string;
+  body: Record<string, unknown> | undefined;
+}
+
+const calls: Call[] = [];
+
+function installFetch(routes: Record<string, Route> = {}) {
+  const table: Record<string, Route> = {
+    [`GET ${BASE}`]: { body: CURRENT },
+    [`GET ${BASE}/history`]: { body: HISTORY },
+    [`GET ${BASE}/history/${OLDER.stamp}`]: { body: OLDER },
+    ...routes,
+  };
+  const mock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+    calls.push({ url, method, body });
+    const route = table[`${method} ${url}`];
+    if (!route) {
+      return {
+        ok: false,
+        status: 404,
+        json: async () => ({ detail: `no route for ${method} ${url}` }),
+      } as Response;
+    }
+    const reply = typeof route === "function" ? route(body) : route;
+    const status = reply.status ?? 200;
+    return { ok: status < 400, status, json: async () => reply.body } as Response;
+  });
+  vi.stubGlobal("fetch", mock);
+  return mock;
+}
+
+afterEach(() => {
+  calls.length = 0;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function renderStanding(routes: Record<string, Route> = {}) {
+  installFetch(routes);
+  render(<StandingInstructions agentId="invoice-chaser" />);
+  await waitFor(() =>
+    expect(screen.getByTestId("standing-instructions-text")).toHaveValue(CURRENT.text)
+  );
+}
+
+function puts(): Call[] {
+  return calls.filter((call) => call.method === "PUT" && call.url === BASE);
+}
+
+describe("StandingInstructions", () => {
+  it("loads the text, counts it against the limit and says when it applies", async () => {
+    await renderStanding();
+    expect(screen.getByTestId("standing-instructions-count")).toHaveTextContent(
+      `${CURRENT.text.length} / 20,000`
+    );
+    expect(screen.getByTestId("standing-instructions-note")).toHaveTextContent(
+      /next run/i
+    );
+  });
+
+  it("offers Save only once the text has changed", async () => {
+    await renderStanding();
+    expect(screen.getByTestId("standing-instructions-save")).toBeDisabled();
+    fireEvent.change(screen.getByTestId("standing-instructions-text"), {
+      target: { value: "Copy Bob on every reply." },
+    });
+    expect(screen.getByTestId("standing-instructions-save")).toBeEnabled();
+  });
+
+  it("saves the text alone and says it was saved", async () => {
+    await renderStanding({
+      [`PUT ${BASE}`]: (body) => ({
+        body: { ...CURRENT, text: (body as { text: string }).text },
+      }),
+    });
+    fireEvent.change(screen.getByTestId("standing-instructions-text"), {
+      target: { value: "Copy Bob on every reply." },
+    });
+    fireEvent.click(screen.getByTestId("standing-instructions-save"));
+
+    await screen.findByTestId("standing-instructions-saved");
+    expect(puts()).toHaveLength(1);
+    expect(puts()[0].body).toEqual({ text: "Copy Bob on every reply." });
+  });
+
+  it("will not save more than the limit", async () => {
+    await renderStanding();
+    fireEvent.change(screen.getByTestId("standing-instructions-text"), {
+      target: { value: "x".repeat(20_001) },
+    });
+    expect(screen.getByTestId("standing-instructions-save")).toBeDisabled();
+    expect(screen.getByTestId("standing-instructions-count")).toHaveTextContent(
+      "20,001 / 20,000"
+    );
+  });
+
+  it("shows the engine's own sentence when it refuses a save", async () => {
+    const refusal =
+      "these standing instructions would make the agent's prompt too long for the engine's limit";
+    await renderStanding({ [`PUT ${BASE}`]: { status: 422, body: { detail: refusal } } });
+    fireEvent.change(screen.getByTestId("standing-instructions-text"), {
+      target: { value: "Longer." },
+    });
+    fireEvent.click(screen.getByTestId("standing-instructions-save"));
+
+    expect(await screen.findByTestId("standing-instructions-error")).toHaveTextContent(refusal);
+  });
+
+  it("lists who saved each version and when", async () => {
+    await renderStanding();
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+
+    const rows = await screen.findAllByTestId(/^standing-instructions-version-/);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent("alice");
+    expect(rows[1]).toHaveTextContent("bob");
+    expect(rows[1]).toHaveTextContent(/2026/);
+  });
+
+  it("shows what restoring a version would change, then restores it as a save", async () => {
+    await renderStanding({
+      [`PUT ${BASE}`]: (body) => ({
+        body: { ...CURRENT, text: (body as { text: string }).text },
+      }),
+    });
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const row = await screen.findByTestId(`standing-instructions-version-${OLDER.stamp}`);
+    fireEvent.click(within(row).getByRole("button", { name: /compare/i }));
+
+    const diff = await screen.findByTestId("standing-instructions-diff");
+    expect(within(diff).getByText("Never chase on a Friday.")).toHaveAttribute(
+      "data-kind",
+      "added"
+    );
+    expect(within(diff).getByText("Sign off as the team.")).toHaveAttribute(
+      "data-kind",
+      "removed"
+    );
+
+    fireEvent.click(screen.getByTestId("standing-instructions-restore"));
+    await waitFor(() => expect(puts()).toHaveLength(1));
+    expect(puts()[0].body).toEqual({ text: OLDER.text, restored_from: OLDER.stamp });
+    await waitFor(() =>
+      expect(screen.getByTestId("standing-instructions-text")).toHaveValue(OLDER.text)
+    );
+  });
+});
+
+describe("AgentManifests — the edit panel", () => {
+  const MANIFESTS = {
+    agents: [
+      {
+        id: "invoice-chaser",
+        name: "Invoice Chaser",
+        description: "Chases unpaid invoices.",
+        version: "2026-09-01",
+        department: "crm",
+        cron: "",
+        timezone: "",
+        enabled: true,
+        delivery: "none",
+        model: "",
+      },
+    ],
+    broken: [],
+    count: 1,
+  };
+  const DETAIL = {
+    manifest: {
+      id: "invoice-chaser",
+      name: "Invoice Chaser",
+      instruction_file: "brain/agents/invoice-chaser.md",
+    },
+    yaml: "id: invoice-chaser\n",
+    instructions: "Chase every invoice past thirty days.",
+    operator_instructions: CURRENT.text,
+    validation: { ok: true, errors: [], warnings: [] },
+  };
+
+  it("labels the shipped instructions read-only and puts the standing ones beside them", async () => {
+    installFetch({
+      "GET /api/bridge/api/agent-manifests": { body: MANIFESTS },
+      "GET /api/bridge/api/models": { body: { models: [] } },
+      "GET /api/bridge/api/agent-manifests/invoice-chaser": { body: DETAIL },
+    });
+    render(<AgentManifests role="owner" roleLoading={false} />);
+    fireEvent.click(await screen.findByTestId("agent-open-invoice-chaser"));
+
+    expect(await screen.findByText(/instructions the agent ships with/i)).toBeInTheDocument();
+    expect(screen.getByTestId("agent-field-instructions")).toHaveAttribute("readonly");
+    await waitFor(() =>
+      expect(screen.getByTestId("standing-instructions-text")).toHaveValue(CURRENT.text)
+    );
+  });
+
+  it("offers no standing instructions while creating an agent", async () => {
+    installFetch({
+      "GET /api/bridge/api/agent-manifests": { body: MANIFESTS },
+      "GET /api/bridge/api/models": { body: { models: [] } },
+    });
+    render(<AgentManifests role="owner" roleLoading={false} />);
+    await screen.findByTestId("agent-row-invoice-chaser");
+    fireEvent.click(screen.getByTestId("agent-new"));
+    await screen.findByTestId("agent-panel");
+
+    expect(screen.queryByTestId("standing-instructions")).not.toBeInTheDocument();
+  });
+});

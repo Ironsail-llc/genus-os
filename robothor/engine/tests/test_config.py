@@ -488,6 +488,101 @@ class TestBuildSystemPrompt:
         assert "UTC offset:" in prompt
 
 
+class TestOperatorStandingInstructions:
+    """The operator's own fragment, ``brain/agents/<id>.d/operator.md``.
+
+    It is the operator's, not the plugin's: an edit reaches the next run
+    without touching the instruction file the agent ships with, and it sits
+    after every file the manifest names, so it reads as the last word.
+    """
+
+    HEADING = "Standing instructions from the operator"
+
+    @staticmethod
+    def _fragment(workspace: Path, agent_id: str, text: str) -> Path:
+        from robothor.engine.config import operator_fragment_path
+
+        path = operator_fragment_path(agent_id, workspace)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def test_the_fragment_lives_beside_the_agents_own_fragments(self, tmp_path):
+        from robothor.engine.config import operator_fragment_path
+
+        assert operator_fragment_path("example-agent", tmp_path) == (
+            tmp_path / "brain" / "agents" / "example-agent.d" / "operator.md"
+        )
+
+    def test_it_comes_after_the_bootstrap_files_under_a_fixed_heading(self, tmp_path):
+        (tmp_path / "instr.md").write_text("Shipped instructions.")
+        (tmp_path / "shared.md").write_text("Shared context.")
+        self._fragment(tmp_path, "si-order", "Copy Bob on every reply.")
+        config = AgentConfig(
+            id="si-order",
+            name="t",
+            instruction_file="instr.md",
+            bootstrap_files=["shared.md"],
+        )
+
+        body = build_system_prompt(config, tmp_path).static_body
+
+        assert body.index("Shipped instructions.") < body.index("Shared context.")
+        assert body.index("Shared context.") < body.index(self.HEADING)
+        assert body.index(self.HEADING) < body.index("Copy Bob on every reply.")
+
+    def test_an_edit_reaches_the_next_prompt(self, tmp_path):
+        import os
+
+        (tmp_path / "instr.md").write_text("Shipped instructions.")
+        path = self._fragment(tmp_path, "si-edit", "First version.")
+        config = AgentConfig(id="si-edit", name="t", instruction_file="instr.md")
+        assert "First version." in build_system_prompt(config, tmp_path).static_body
+
+        path.write_text("Second version.")
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+
+        body = build_system_prompt(config, tmp_path).static_body
+        assert "Second version." in body
+        assert "First version." not in body
+
+    def test_an_empty_or_missing_fragment_adds_nothing(self, tmp_path):
+        (tmp_path / "instr.md").write_text("Shipped instructions.")
+        missing = AgentConfig(id="si-missing", name="t", instruction_file="instr.md")
+        assert self.HEADING not in build_system_prompt(missing, tmp_path).static_body
+
+        self._fragment(tmp_path, "si-empty", "  \n\n")
+        empty = AgentConfig(id="si-empty", name="t", instruction_file="instr.md")
+        assert self.HEADING not in build_system_prompt(empty, tmp_path).static_body
+
+    def test_it_counts_toward_the_total_limit(self, tmp_path):
+        import pytest
+
+        (tmp_path / "instr.md").write_text("i" * (BOOTSTRAP_TOTAL_MAX_CHARS - 1_000))
+        self._fragment(tmp_path, "si-limit", "o" * 5_000)
+        config = AgentConfig(id="si-limit", name="t", instruction_file="instr.md")
+
+        with pytest.raises(ValueError, match="system prompt is .* chars"):
+            build_system_prompt(config, tmp_path)
+
+    def test_an_agent_on_a_pinned_snapshot_is_unaffected(self, tmp_path):
+        self._fragment(tmp_path, "si-pinned", "Unreviewed standing instruction.")
+        config = AgentConfig(
+            id="si-pinned",
+            name="t",
+            instruction_file="brain/WORKER.md",
+            fleet_release_id="release-1",
+            knowledge_snapshot=(("brain/WORKER.md", "Pinned knowledge."),),
+        )
+
+        body = build_system_prompt(config, tmp_path).static_body
+
+        assert "Pinned knowledge." in body
+        assert "Unreviewed standing instruction." not in body
+        assert self.HEADING not in body
+
+
 class TestResolveEnvVars:
     def test_expands_string(self, monkeypatch):
         monkeypatch.setenv("MY_VAR", "hello")
