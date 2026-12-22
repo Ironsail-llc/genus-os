@@ -36,6 +36,10 @@ EVENT = "platform.case.updated"
 GROUP = "engine"
 AGENT = "example-agent"
 
+#: The fake database's lease: an owner's run is taken over only once its last
+#: beat is this old (as ``workflow_resume.LEASE_STALE_SECONDS``).
+LEASE_SECONDS = 180.0
+
 
 @pytest.fixture(autouse=True)
 def _clean_locks(monkeypatch):
@@ -64,6 +68,14 @@ class Ledger:
         self.alive: set[str] = set()
         self.failing_end_writes = 0
         self.failing_start_writes = 0
+        #: The database clock, in seconds: what a run's lease beat records.
+        self.now = 0.0
+
+    def _beat(self, context: dict[str, Any]) -> dict[str, Any]:
+        """A run's context as written: its lease beat set when it records an owner."""
+        if isinstance(context.get("_resume"), dict):
+            context["_resume"]["beat"] = self.now
+        return context
 
     # ── the engine's own writes ──
 
@@ -81,7 +93,7 @@ class Ledger:
                 "trigger_detail": run.trigger_detail,
                 "correlation_id": run.correlation_id,
                 "status": run.status.value,
-                "context": _json(run.context),
+                "context": ledger._beat(_json(run.context)),
                 "started_at": run.started_at,
                 "error_message": None,
             }
@@ -143,9 +155,11 @@ class Ledger:
                         "error_message": result.error_message,
                     }
                 )
-            # The step's row and the run's context land together.
+            # The step's row and the run's context land together; a step
+            # written while the engine stops does not renew the lease.
             if run_row is not None:
-                run_row["context"] = _json(run.context)
+                context = _json(run.context)
+                run_row["context"] = context if engine.stopped else ledger._beat(context)
 
         def close(run: WorkflowRun, status: Any, message: str, step_id: str = "") -> None:
             for row in ledger.steps:
@@ -167,7 +181,13 @@ class Ledger:
         return engine
 
     def crash(self, engine: WorkflowEngine) -> None:
+        """The engine is gone: its lock is free and, by the next look, its lease lapsed."""
         self.alive.discard(engine.owner)
+        for row in self.runs.values():
+            marker = row["context"].get("_resume")
+            owned = isinstance(marker, dict) and marker.get("owner") == engine.owner
+            if owned and "beat" in marker:
+                marker["beat"] = self.now - LEASE_SECONDS - 1
 
     def snapshot(self) -> dict[str, Any]:
         return copy.deepcopy(
@@ -193,13 +213,39 @@ class FakeStore:
     def __init__(self, ledger: Ledger, tenant_id: str) -> None:
         self.ledger = ledger
         self.tenant_id = tenant_id
+        self.owner = ""
 
     def hold(self, owner: str) -> None:
+        self.owner = owner
         self.ledger.alive.add(owner)
 
     def ensure_held(self, owner: str) -> bool:
         self.hold(owner)
         return True
+
+    def release(self) -> None:
+        self.ledger.alive.discard(self.owner)
+
+    def beat(self, owner: str, run_ids: list[str]) -> list[str]:
+        """Renew ``owner``'s lease on its runs; the ones another owner has claimed."""
+        others = []
+        for run_id in run_ids:
+            row = self.ledger.runs.get(run_id)
+            marker = (row or {}).get("context", {}).get("_resume")
+            if not isinstance(marker, dict):
+                continue
+            if marker.get("owner") == owner:
+                marker["beat"] = self.ledger.now
+            elif marker.get("owner"):
+                others.append(run_id)
+        return others
+
+    def expire(self, owner: str) -> None:
+        """A graceful stop: ``owner``'s runs carry no lease, so a restart takes them at once."""
+        for row in self.ledger.runs.values():
+            marker = row["context"].get("_resume")
+            if isinstance(marker, dict) and marker.get("owner") == owner:
+                marker.pop("beat", None)
 
     def interrupted(self) -> list[tuple[str, str]]:
         return [
@@ -219,10 +265,17 @@ class FakeStore:
         if row["status"] not in ("running", "pending"):
             return ResumeClaim(outcome="finished")
         held_by = row["context"]["_resume"]["owner"]
-        if held_by == owner or held_by in self.ledger.alive:
+        beat = row["context"]["_resume"].get("beat")
+        leased = beat is not None and self.ledger.now - beat < LEASE_SECONDS
+        if held_by == owner or held_by in self.ledger.alive or leased:
             return ResumeClaim(outcome="live")
         count = int(row["context"]["_resume"].get("count", 0)) + 1
-        row["context"]["_resume"] = {**row["context"]["_resume"], "owner": owner, "count": count}
+        row["context"]["_resume"] = {
+            **row["context"]["_resume"],
+            "owner": owner,
+            "count": count,
+            "beat": self.ledger.now,
+        }
         row["status"] = "running"
         in_flight = []
         for step in self.ledger.steps:
@@ -1691,3 +1744,176 @@ class TestAStoppedEngineStartsNoResume:
         assert tools.count("slow") == 1
         assert ledger.runs[run_id]["status"] == "running"
         assert ledger.runs[run_id]["context"]["_resume"]["count"] == 0  # not claimed
+
+
+# ── Another engine's run is taken over only once its owner's lease has lapsed ──
+
+
+class _ClaimDb:
+    """The database ``ResumeStore.claim`` reads: one run row, its owner's lock, its clock."""
+
+    def __init__(self, context: dict[str, Any], *, lock_free: bool, now: float) -> None:
+        self.context = context
+        self.lock_free = lock_free
+        self.now = now
+        self.rows: list[Any] = []
+        self.updated: list[str] = []
+
+    def __call__(self) -> Any:
+        import contextlib
+
+        return contextlib.nullcontext(self)
+
+    def cursor(self) -> _ClaimDb:
+        return self
+
+    def execute(self, sql: str, params: Any = None) -> None:
+        if "FOR UPDATE" in sql:
+            row = ("example-flow", "test-tenant", "cron", "cron:x", None, "running")
+            self.rows = [(*row, json.dumps(self.context), datetime.now(UTC), self.now)]
+        elif "pg_try_advisory_lock_shared" in sql:
+            self.rows = [(self.lock_free,)]
+        elif sql.startswith("UPDATE workflow_runs"):
+            self.updated.append(params[0])
+            self.rows = []
+        else:
+            self.rows = []
+
+    def fetchone(self) -> Any:
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self) -> list[Any]:
+        return self.rows
+
+    def commit(self) -> None:
+        pass
+
+    def rollback(self) -> None:
+        pass
+
+
+class TestTheLease:
+    def _claim(self, monkeypatch: Any, marker: dict[str, Any], *, lock_free: bool) -> Any:
+        from robothor.db import connection as connection_mod
+        from robothor.engine.workflow_resume import ResumeStore
+
+        db = _ClaimDb({"steps": {}, "_resume": marker}, lock_free=lock_free, now=10_000.0)
+        monkeypatch.setattr(connection_mod, "get_connection", db)
+        return ResumeStore("test-tenant").claim("run-1", "owner-b"), db
+
+    def test_a_free_lock_with_a_fresh_lease_is_a_live_owner(self, monkeypatch) -> None:
+        marker = {"owner": "owner-a", "count": 0, "beat": 10_000.0 - 30}
+        claim, db = self._claim(monkeypatch, marker, lock_free=True)
+        assert claim.outcome == "live"
+        assert db.updated == []
+
+    def test_a_free_lock_with_a_lapsed_lease_is_a_dead_owner(self, monkeypatch) -> None:
+        from robothor.engine.workflow_resume import LEASE_STALE_SECONDS
+
+        marker = {"owner": "owner-a", "count": 0, "beat": 10_000.0 - LEASE_STALE_SECONDS - 1}
+        claim, db = self._claim(monkeypatch, marker, lock_free=True)
+        assert claim.outcome == "claimed"
+        stored = json.loads(db.updated[0])["_resume"]
+        assert (stored["owner"], stored["beat"]) == ("owner-b", 10_000.0)  # its own lease now
+
+    def test_a_run_written_before_leases_is_taken_on_a_free_lock_as_before(
+        self, monkeypatch
+    ) -> None:
+        claim, _ = self._claim(monkeypatch, {"owner": "owner-a", "count": 0}, lock_free=True)
+        assert claim.outcome == "claimed"
+
+    def test_a_held_lock_is_a_live_owner_whatever_the_lease(self, monkeypatch) -> None:
+        marker = {"owner": "owner-a", "count": 0, "beat": 0.0}
+        claim, _ = self._claim(monkeypatch, marker, lock_free=False)
+        assert claim.outcome == "live"
+
+    def test_the_lease_outlasts_several_scans(self) -> None:
+        from robothor.engine.workflow_resume import LEASE_STALE_SECONDS, SCAN_SECONDS
+
+        assert LEASE_STALE_SECONDS >= 3 * SCAN_SECONDS
+
+
+class TestAnOwnerThatLostItsLock:
+    @pytest.mark.asyncio
+    async def test_it_stops_a_run_another_engine_took_over(self, engine_config) -> None:
+        ledger, tools = Ledger(), Tools()
+        data = _three_tools()
+        first = _engine(engine_config, ledger, tools, data)
+        gate = tools.gate("slow")
+        task = asyncio.create_task(first.execute(data["id"], trigger_type="cron"))
+        try:
+            await _until(tools.entered["slow"].is_set)
+            (run_id,) = list(ledger.runs)
+            # Its lock lost (a dropped connection) and no scan since: the lease lapsed.
+            ledger.alive.discard(first.owner)
+            ledger.now += LEASE_SECONDS + 1
+
+            second = _engine(engine_config, ledger, tools, data)
+            resumes = await second.resume_interrupted_runs()
+            marker = ledger.runs[run_id]["context"]["_resume"]
+            await _until(lambda: marker is not ledger.runs[run_id]["context"]["_resume"])
+            assert ledger.runs[run_id]["context"]["_resume"]["owner"] == second.owner
+
+            await first.resume_interrupted_runs()  # takes its lock back, finds the run gone
+            run = await asyncio.wait_for(task, timeout=2)  # stopped, not left running on
+            assert run.status != RunStatus.COMPLETED
+        finally:
+            gate.set()
+        await asyncio.gather(*resumes)
+        assert ledger.runs[run_id]["status"] == "completed"
+        assert tools.count("slow") == 2  # the step in flight runs again under its new owner
+        assert tools.count("last") == 1  # only the engine that took it over goes on
+        assert ledger.runs[run_id]["context"]["_resume"]["owner"] == second.owner
+
+    @pytest.mark.asyncio
+    async def test_a_live_owner_scanning_keeps_its_run(self, engine_config) -> None:
+        ledger, tools = Ledger(), Tools()
+        data = _three_tools()
+        first = _engine(engine_config, ledger, tools, data)
+        gate = tools.gate("slow")
+        task = asyncio.create_task(first.execute(data["id"], trigger_type="cron"))
+        await _until(tools.entered["slow"].is_set)
+        (run_id,) = list(ledger.runs)
+        ledger.alive.discard(first.owner)  # lock lost, but it still scans
+        for _ in range(4):
+            ledger.now += LEASE_SECONDS / 3
+            ledger.alive.discard(first.owner)  # the lock keeps failing
+            await first.resume_interrupted_runs()
+            ledger.alive.discard(first.owner)
+
+        second = _engine(engine_config, ledger, tools, data)
+        resumes = await second.resume_interrupted_runs()
+        try:
+            claims = await asyncio.wait_for(asyncio.gather(*resumes), timeout=2)
+        finally:
+            gate.set()
+        assert [c.outcome for c in claims] == ["live"]
+        run = await task
+        assert run.status == RunStatus.COMPLETED
+        assert tools.count("slow") == 1  # never run twice
+        assert ledger.runs[run_id]["context"]["_resume"]["owner"] == first.owner
+
+
+class TestAPlainRestartResumesAtOnce:
+    @pytest.mark.asyncio
+    async def test_a_gracefully_stopped_engines_run_needs_no_lease_wait(
+        self, engine_config
+    ) -> None:
+        ledger, tools = Ledger(), Tools()
+        data = _three_tools()
+        first = _engine(engine_config, ledger, tools, data)
+        tools.gate("slow")
+        task = asyncio.create_task(first.execute(data["id"], trigger_type="cron"))
+        await _until(tools.entered["slow"].is_set)
+        (run_id,) = list(ledger.runs)
+        # The daemon's shutdown: the engine stops, its runs are cancelled, its lock goes.
+        await first.stop()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        first.release_owner()
+        tools.gates.pop("slow").set()
+
+        await _resume_all(_engine(engine_config, ledger, tools, data))  # no clock advance
+        assert ledger.runs[run_id]["status"] == "completed"
+        assert (tools.count("first"), tools.count("slow"), tools.count("last")) == (1, 2, 1)
