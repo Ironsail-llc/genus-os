@@ -79,8 +79,9 @@ HOST_LOCAL_TOOLS: frozenset[str] = frozenset({"exec", "execute_code", "browser",
 
 # Work inside the engine, not a write to an outside system: starting
 # sub-agents, handing an agent a skill's text (invoke_skill, kept out of
-# the read-only table only so plan mode and the benchmark withhold it), and
-# saving an agent's standing instructions, which refuses a repeat by itself. Never
+# the read-only table only so plan mode and the benchmark withhold it),
+# saving an agent's standing instructions, which refuses a repeat by itself, and
+# pausing or rescheduling a workflow, which a repeat leaves as it is. Never
 # recorded as a fenced effect (effect_dispatch), so an engine stop inside the
 # call, or two runs of one workflow (one principal) making it at once, cannot
 # fence the principal's later calls. What a spawned agent sends outward is
@@ -92,6 +93,9 @@ ENGINE_INTERNAL_TOOLS: frozenset[str] = frozenset(
         "invoke_skill",
         "update_agent_instructions",
         "restore_agent_instructions",
+        "pause_workflow",
+        "resume_workflow",
+        "reschedule_workflow",
     }
 )
 

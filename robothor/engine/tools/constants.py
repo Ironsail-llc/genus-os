@@ -320,8 +320,9 @@ ROOM_TOOLS = frozenset(
     }
 )
 
-# Tools that change how an agent behaves, for an owner or admin who asks in the
-# chat (robothor/engine/operator_access.py; each handler asks that rule first).
+# Tools that change how an agent or a workflow behaves, for an owner or admin who
+# asks in the chat (robothor/engine/operator_access.py; each handler asks that
+# rule first).
 # The main agent has them and no other agent can: naming one in a manifest adds
 # nothing (registry._get_filtered_names).
 OPERATOR_ACCESS_TOOLS = frozenset(
@@ -330,6 +331,10 @@ OPERATOR_ACCESS_TOOLS = frozenset(
         "read_agent_instructions",
         "update_agent_instructions",
         "restore_agent_instructions",
+        # A workflow's pause and schedule (handlers/workflow_control.py).
+        "pause_workflow",
+        "resume_workflow",
+        "reschedule_workflow",
     }
 )
 

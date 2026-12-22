@@ -117,6 +117,12 @@ _SPECS: tuple[_Spec, ...] = (
         ("read_agent_instructions", "update_agent_instructions", "restore_agent_instructions"),
         True,
     ),
+    _Spec(
+        "workflow_control",
+        "pause, resume and reschedule a workflow",
+        ("pause_workflow", "resume_workflow", "reschedule_workflow"),
+        True,
+    ),
 )
 
 
@@ -234,7 +240,7 @@ def assess(granted: Iterable[str], facts: Facts) -> list[Capability]:
             )
         if spec.key == "vault_set" and facts.credential_tier != "operator":
             note = "only in an owner or admin's own chat with you"
-        if spec.key == "agent_instructions":
+        if spec.key in {"agent_instructions", "workflow_control"}:
             note = "only when an owner or admin asks for it in their own chat with you"
         out.append(Capability(spec.key, spec.label, True, have, note=note))
     return out

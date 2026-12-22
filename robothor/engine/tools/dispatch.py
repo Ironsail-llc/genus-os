@@ -381,6 +381,7 @@ def builtin_handlers() -> dict[str, Any]:
         voice,
         web,
         web_render,
+        workflow_control,
         workflows,
     )
 
@@ -437,6 +438,7 @@ def builtin_handlers() -> dict[str, Any]:
         attachments,
         claude_code,
         pr_review,
+        workflow_control,
         workflows,
         plugins,
         org,
