@@ -2,10 +2,10 @@
 
 A workflow's file belongs to the instance or to a plugin, and a plugin update
 replaces it. So what an admin set is kept beside it, in the instance's
-``brain/workflows/<id>.pause.json`` and ``<id>.schedule.json``, which no plugin
-and no file tool of an agent may write. They are read when the workflows load
-and hold from the moment they are saved; neither a restart nor an update undoes
-them. ``robothor.engine.workflow_schedule`` puts a schedule in force.
+``brain/workflows/<id>.pause.json`` and ``<id>.schedule.json``. They are read
+when the workflows load and hold from the moment they are saved; neither a
+restart nor an update undoes them. ``robothor.engine.workflow_schedule`` puts a
+schedule in force.
 
 Under HA the change may have been made through another replica, so each one reads
 the files again before it relies on them.

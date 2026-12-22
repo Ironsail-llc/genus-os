@@ -768,8 +768,9 @@ class WorkflowEngine:
         (``robothor.engine.workflow_backlog``) passes it. A run that does not
         start leaves the slot with the caller, to release.
 
-        A paused workflow starts no run, whoever asks: the answer is an
-        unrecorded ``skipped`` run marked ``paused``, with the reason. A run in
+        A paused workflow starts no run, whoever asks: the answer is a
+        ``skipped`` run marked ``paused``, with the reason. It is in the run list
+        only if the pause came while it waited for its lane slot. A run in
         progress is not touched, and neither is one that waits for an approval.
 
         ``on_start`` is awaited once the run holds its lane slot, right before

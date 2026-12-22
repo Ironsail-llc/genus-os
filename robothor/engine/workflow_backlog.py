@@ -109,6 +109,8 @@ MOVE_SYNC_SECONDS = 2.0
 # The source stream and event type travel with the entry.
 STREAM_FIELD = "_backlog_stream"
 TYPE_FIELD = "_backlog_event_type"
+# When an event of a pause arrived: its entry's id only says when it was moved here.
+ARRIVED_FIELD = "_backlog_arrived_at"
 
 # Retry bookkeeping an older engine put on a requeued copy; not part of the event.
 _INTERNAL_FIELDS = frozenset(
@@ -250,9 +252,24 @@ class WorkflowBacklog:
         return self.key(workflow_id) + ":started"
 
     async def _claim(self, workflow_id: str, msg_id: str) -> bool:
-        """Mark the entry's run as started, unless someone already did. Atomic."""
+        """Mark the entry's run as started. False: another engine did, or has run
+        the entry and removed it with its marker. Atomic.
+
+        The marker may be this engine's from a try whose answer was lost; that
+        one counts, or nobody would ever run the event.
+        """
+        started = self.started_key(workflow_id)
         token = json.dumps({"by": self._owner, "at": round(time.time(), 3)})
-        return bool(await self._redis.hsetnx(self.started_key(workflow_id), msg_id, token))
+        async with self._redis.pipeline(transaction=True) as pipe:
+            pipe.hsetnx(started, msg_id, token)
+            pipe.hget(started, msg_id)
+            pipe.xrange(self.key(workflow_id), min=msg_id, max=msg_id, count=1)
+            _, marker, entry = await pipe.execute()
+        if self._owner not in _text(marker):
+            return False
+        if not entry:
+            await self._redis.hdel(started, msg_id)
+        return bool(entry)
 
     async def _close(self, workflow_id: str, msg_id: str, fields: dict[str, str], by: str) -> None:
         """Remove an entry whose run started earlier without starting it again."""
@@ -397,7 +414,7 @@ class WorkflowBacklog:
             new = [e for e, until in zip(events, known, strict=True) if until is None]
             pipe.multi()
             for event in new:
-                pipe.xadd(self.key(workflow_id), event.fields)
+                pipe.xadd(self.key(workflow_id), {**event.fields, ARRIVED_FIELD: str(event.at)})
                 pipe.zadd(taken, {event.source: math.inf})
             await pipe.execute()
         if new:
@@ -863,9 +880,11 @@ def waiting_events(
                 )
                 count -= sum(1 for known in taken if known is not None)
             count += depth - running
-            for raw_id, _ in client.xrange(key, min="-", max="+", count=running + 1):
+            for raw_id, raw in client.xrange(key, min="-", max="+", count=running + 1):
                 if _text(raw_id) not in started:
-                    since = min(since, int(_text(raw_id).split("-", 1)[0]) / 1000)
+                    fields = {_text(k): _text(v) for k, v in raw.items()}
+                    written = int(_text(raw_id).split("-", 1)[0]) / 1000
+                    since = min(since, float(fields.get(ARRIVED_FIELD, written)))
                     break
         if count > 0:
             out[workflow_id] = (count, since)
