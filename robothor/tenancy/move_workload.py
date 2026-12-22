@@ -143,6 +143,10 @@ REFUSED_IF_PRESENT: dict[str, tuple[str, str]] = {
         "a room of the workload is linked to CRM tasks, which stay in the source "
         "tenant's CRM; unlink them (or archive and duplicate the room) first",
     ),
+    "workflow_waiting_events": (
+        "workflow_id = ANY(%(workflows)s::text[])",
+        "events wait for a paused workflow of the workload; resume it and let them run first",
+    ),
 }
 
 _CRM = "a CRM record of the tenant, not of one workload; it stays with the tenant's CRM"

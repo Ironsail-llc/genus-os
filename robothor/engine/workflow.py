@@ -57,6 +57,7 @@ if TYPE_CHECKING:
 from robothor.engine import workflow_budget  # noqa: E402
 from robothor.engine.lanes import Lane, run_slot  # noqa: E402
 from robothor.engine.sanitize import sanitize_log as _sanitize  # noqa: E402
+from robothor.engine.workflow_edits import WorkflowEdits  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -575,6 +576,8 @@ class WorkflowEngine:
         self.config: EngineConfig = config
         self.runner: AgentRunner = runner
         self._workflows: dict[str, WorkflowDef] = {}
+        #: What an admin set: which workflows are paused.
+        self.edits = WorkflowEdits(config.workspace)
         self._consecutive_failures: dict[tuple[str, str], int] = {}
         self._last_failure_page_at: dict[tuple[str, str], float] = {}
 
@@ -586,7 +589,8 @@ class WorkflowEngine:
         return slots
 
     def load_workflows(self, workflow_dir: Path) -> int:
-        """Load all workflow YAML files from a directory."""
+        """Load all workflow YAML files from a directory, and what an admin set for them."""
+        self.edits.load()
         if not workflow_dir.is_dir():
             logger.warning("Workflow directory not found: %s", workflow_dir)
             return 0
@@ -753,6 +757,10 @@ class WorkflowEngine:
         (``robothor.engine.workflow_backlog``) passes it. A run that does not
         start leaves the slot with the caller, to release.
 
+        A paused workflow starts no run, whoever asks: the answer is an
+        unrecorded ``skipped`` run marked ``paused``, with the reason. A run in
+        progress is not touched, and neither is one that waits for an approval.
+
         ``on_start`` is awaited once the run holds its lane slot, right before
         its first step. Returning False means the run must not start (another
         engine already started this event's run): it ends ``skipped`` with no
@@ -778,6 +786,24 @@ class WorkflowEngine:
         if isinstance(identity, WorkflowRun):
             return identity
         effective_user_id, effective_user_role = identity
+
+        if (paused := await self.edits.pause_of(workflow_id)) is not None:
+            logger.info(
+                "Workflow %s is paused, not started (trigger=%s)",
+                _sanitize(workflow_id),
+                _sanitize(trigger_type),
+            )
+            return WorkflowRun(
+                workflow_id=workflow_id,
+                tenant_id=self.config.tenant_id,
+                user_id=effective_user_id,
+                user_role=effective_user_role,
+                trigger_type=trigger_type,
+                trigger_detail=trigger_detail,
+                status=RunStatus.SKIPPED,
+                error_message=paused.why(),
+                paused=True,
+            )
 
         key = render_concurrency_key(wf.concurrency_key, {"steps": {}, **(initial_context or {})})
         if wf.concurrency_key and key is None:
@@ -828,7 +854,12 @@ class WorkflowEngine:
                 # The lane slot before the clock: queue time is not run time. A
                 # concurrent or keyed workflow's runs overlap by design: their own lane.
                 async with run_slot(Lane.HOOKS if _overlaps(wf) else Lane.BACKGROUND):
-                    if on_start is not None and not await on_start():
+                    if (paused := await self.edits.pause_of(workflow_id)) is not None:
+                        # Paused while the run waited for its slot.
+                        run.status = RunStatus.SKIPPED
+                        run.error_message = paused.why()
+                        run.paused = True
+                    elif on_start is not None and not await on_start():
                         run.status = RunStatus.SKIPPED
                         run.error_message = "Skipped: this event's run was already started"
                     else:

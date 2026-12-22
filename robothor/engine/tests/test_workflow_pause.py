@@ -544,6 +544,21 @@ async def test_a_database_error_while_the_events_go_back_loses_and_repeats_none(
     assert kept.rows == []
 
 
+async def test_redis_losing_its_last_second_loses_no_event_that_went_back(instance, vt):
+    """Redis writes to its disk once a second; a crash takes back what came after."""
+    b = instance()
+    await b.pause()
+    await b.publish(3)
+    await vt.settle()
+    await b.resume()
+    await vt.settle()
+    assert await b.redis.xlen(workflow_backlog.backlog_key(b.config.tenant_id, WF)) == 3
+    b.redis.streams.clear()
+    b.redis.scores.clear()
+    await vt.run_until()
+    assert b.handled() == _expected(3)
+
+
 async def test_an_event_redis_refuses_waits_when_the_pause_comes_first(instance, vt):
     """Redis refused the write, so its run is started directly, and finds the workflow paused."""
     b = instance()

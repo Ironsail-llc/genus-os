@@ -25,6 +25,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redis.exceptions import WatchError
 
 from robothor.engine import dedup
 from robothor.engine.guardrails import DEFAULT_RATE_LIMIT
@@ -191,6 +192,9 @@ class FakeRedis:
     async def zscore(self, key: str, member: Any) -> float | None:
         return self.scores.get(key, {}).get(self._b(member))
 
+    async def zmscore(self, key: str, members: list[Any]) -> list[float | None]:
+        return [await self.zscore(key, m) for m in members]
+
     async def zremrangebyscore(self, key: str, low: Any, high: Any) -> int:
         held = self.scores.get(key, {})
         gone = [m for m, s in held.items() if float(low) <= s <= float(high)]
@@ -211,11 +215,14 @@ class FakeRedis:
 
 
 class FakePipeline:
-    """MULTI/EXEC: the commands queue up, and all of them happen at ``execute``."""
+    """MULTI/EXEC: the commands queue up, and all of them happen at ``execute``,
+    or none when a key watched since has changed (sorted sets only)."""
 
     def __init__(self, redis: FakeRedis) -> None:
         self._redis = redis
         self._queued: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self._watched: dict[str, dict[bytes, float]] = {}
+        self._direct = False  # between watch() and multi() a command answers at once
 
     async def __aenter__(self) -> FakePipeline:
         return self
@@ -223,7 +230,17 @@ class FakePipeline:
     async def __aexit__(self, *exc: Any) -> None:
         self._queued.clear()
 
+    async def watch(self, *keys: str) -> None:
+        self._watched = {k: dict(self._redis.scores.get(k, {})) for k in keys}
+        self._direct = True
+
+    def multi(self) -> None:
+        self._direct = False
+
     def __getattr__(self, name: str) -> Any:
+        if self._direct:
+            return getattr(self._redis, name)
+
         def queue(*args: Any, **kwargs: Any) -> FakePipeline:
             self._queued.append((name, args, kwargs))
             return self
@@ -232,6 +249,9 @@ class FakePipeline:
 
     async def execute(self) -> list[Any]:
         queued, self._queued = self._queued, []
+        for key, seen in self._watched.items():
+            if self._redis.scores.get(key, {}) != seen:
+                raise WatchError("a watched key changed")
         return [await getattr(self._redis, name)(*a, **kw) for name, a, kw in queued]
 
 

@@ -1066,3 +1066,5 @@ class WorkflowRun:
     #: Deferred before it was recorded: the tool-call rate limit would have
     #: blocked its first step. Never persisted.
     rate_limited: bool = False
+    #: Not started because the workflow is paused. Never persisted.
+    paused: bool = False

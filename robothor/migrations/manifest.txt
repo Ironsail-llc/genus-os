@@ -210,3 +210,4 @@ crm/195_memory_facts_superseded_by_index.sql
 crm/196_crm_affiliations.sql
 crm/197_crm_find_tools_read_only.sql
 crm/198_runtime_effect_keyed_write.sql
+crm/200_workflow_pause.sql

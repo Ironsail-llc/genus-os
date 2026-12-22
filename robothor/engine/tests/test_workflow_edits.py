@@ -86,9 +86,9 @@ class TestPause:
         assert _restarted(again).paused(WF) is None
 
     async def test_a_waiter_goes_on_when_the_workflow_is_resumed(self, edits):
-        await edits.running(WF)  # not paused: at once
+        await edits.wait_while_paused(WF)  # not paused: at once
         await edits.pause(WF, ALICE)
-        waiting = [asyncio.create_task(edits.running(WF)) for _ in range(3)]
+        waiting = [asyncio.create_task(edits.wait_while_paused(WF)) for _ in range(3)]
         await asyncio.sleep(0.05)
         assert not any(t.done() for t in waiting)
         await edits.resume(WF, ALICE)
@@ -159,7 +159,7 @@ class TestMoreThanOneReplica:
         monkeypatch.setattr("robothor.engine.workflow_edits.HA_RECHECK_SECONDS", 0.02)
         other = _restarted(edits)
         await edits.pause(WF, ALICE)
-        waiting = asyncio.create_task(other.running(WF))
+        waiting = asyncio.create_task(other.wait_while_paused(WF))
         await asyncio.sleep(0.1)
         assert not waiting.done()
         await edits.resume(WF, ALICE)

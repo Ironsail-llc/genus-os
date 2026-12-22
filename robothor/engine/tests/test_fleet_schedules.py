@@ -25,11 +25,11 @@ def snapshot(release="a", name="sales-work"):
 
 
 @pytest.fixture
-async def runtime():
+async def runtime(tmp_path):
     from robothor.engine.fleet_schedules import FleetSchedules
     from robothor.engine.scheduler import CronScheduler
 
-    config = SimpleNamespace(tenant_id="test-tenant", default_timezone="UTC")
+    config = SimpleNamespace(tenant_id="test-tenant", default_timezone="UTC", workspace=tmp_path)
     engine = WorkflowEngine(config, None)
     engine.execute = AsyncMock()
     native = CronScheduler(config, None, workflow_engine=engine)
