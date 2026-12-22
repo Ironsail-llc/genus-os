@@ -84,8 +84,15 @@ async def _exec(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     refused = exec_reads_secret(command, cwd=getattr(ctx, "workspace", "") or None)
     if refused:
         return {"error": refused}
-    # Nor may it write what the engine imports: the plugin directory and the
-    # plugin lockfile (robothor/engine/plugin_paths.py).
+    # Nor may it write an agent's standing instructions. Off the loop: it
+    # follows links.
+    from robothor.engine.operator_paths import command_refusal
+
+    workspace = getattr(ctx, "workspace", "") or None
+    if denied := await asyncio.to_thread(command_refusal, command, cwd=workspace):
+        return denied
+    # Nor what the engine imports: the plugin directory and the plugin lockfile
+    # (robothor/engine/plugin_paths.py).
     from robothor.engine.plugin_paths import exec_writes_managed
 
     refused = exec_writes_managed(command, cwd=getattr(ctx, "workspace", "") or None)
@@ -582,6 +589,7 @@ async def _write_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from pathlib import Path
 
     def _run() -> dict[str, Any]:
+        from robothor.engine.operator_paths import path_refusal
         from robothor.engine.plugin_paths import REFUSAL, is_managed_path
         from robothor.engine.secret_paths import _expanduser
 
@@ -592,6 +600,8 @@ async def _write_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         # agent: code there runs inside the engine (robothor/engine/plugin_paths.py).
         if is_managed_path(path):
             return {"error": REFUSAL}
+        if denied := path_refusal(path):
+            return denied
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(args.get("content", ""))

@@ -24,7 +24,9 @@ WEBCHAT_ACCT_MISSING = "22222222-2222-2222-2222-222222222222"
 
 
 @pytest.fixture(autouse=True)
-def _clear_identity_cache():
+def _clear_identity_cache(monkeypatch):
+    # A tenant with none above it. Switching in: test_resolve_acting_tenant.py.
+    monkeypatch.setattr(resolvers, "homes_above", lambda here: [])
     resolvers.clear_cache()
     yield
     resolvers.clear_cache()

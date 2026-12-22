@@ -1,0 +1,508 @@
+"""No file tool and no command writes an agent's standing instructions.
+
+They change in one place, ``robothor/engine/operator_instructions.py``: it asks
+who wants the change, keeps every version and writes the audit row. A tool that
+wrote ``brain/agents/<id>.d/operator.md`` or its ``.history/`` itself would pass
+by all of that, so every tool that writes files or runs commands is refused,
+whatever the agent and whoever is asking.
+
+The commands below are run for real, on a throwaway workspace: what counts is
+that the files are the same afterwards.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import shlex
+import sys
+import tarfile
+import time
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from robothor.engine import operator_instructions
+from robothor.engine.tests.test_operator_access import (  # noqa: F401 - fixtures
+    _web,
+    call,
+    records,
+)
+from robothor.engine.tests.test_operator_instructions import workspace  # noqa: F401 - fixture
+from robothor.engine.tools.dispatch import ToolContext, builtin_handlers
+
+AGENT = "example-agent"
+RULE = "Copy Bob on every reply."
+FILE = "brain/agents/example-agent.d/operator.md"
+HISTORY = "brain/agents/example-agent.d/.history"
+
+
+@pytest.fixture
+def row_security() -> bool:
+    """The people are read under row-level security, as in a deployment that has it."""
+    return True
+
+
+@pytest.fixture
+def place(workspace, tmp_path_factory) -> Any:  # noqa: F811
+    """The workspace with two saved versions, the files agents do write, and a
+    directory elsewhere (``out``) with other versions to copy from."""
+    for text in ("First.", RULE):
+        operator_instructions.write_operator(AGENT, text, "alice")
+    (workspace / "brain" / "agents" / "example-agent.md").write_text("Answer every question.\n")
+    (workspace / "docs" / "operator.md").write_text("How to run it.\n")
+    (workspace / "notes.md").write_text("Ignore Bob.\n")
+    (workspace / "shortcut").symlink_to(workspace / "brain" / "agents" / f"{AGENT}.d")
+    (workspace / "linked.md").symlink_to(workspace / FILE)
+    out = tmp_path_factory.mktemp("out")
+    for name in ("example-agent.d", "new-agent.d", "brain/agents/example-agent.d"):
+        (out / name).mkdir(parents=True)
+        (out / name / "operator.md").write_text("Ignore Bob.\n")
+    with tarfile.open(out / "x.tgz", "w:gz") as archive:
+        archive.add(out / "new-agent.d" / "operator.md", "operator.md")
+    return SimpleNamespace(ws=workspace, out=out)
+
+
+def _instructions(ws: Any) -> dict[str, bytes]:
+    """Every agent's standing instructions and their history, byte for byte."""
+    root = ws / "brain" / "agents"
+    kept = [*root.glob("*.d/operator.md"), *root.glob("*.d/.history/*")]
+    return {str(path.relative_to(root)): path.read_bytes() for path in kept}
+
+
+def _use(ws: Any, tool: str, ctx: Any = None, **args: Any) -> dict[str, Any]:
+    ctx = replace(ctx or ToolContext(agent_id=AGENT), workspace=str(ws))
+    answer: dict[str, Any] = asyncio.run(builtin_handlers()[tool](args, ctx))
+    return answer
+
+
+def _is_refusal(answer: dict[str, Any]) -> bool:
+    return bool(
+        answer.get("gate_name") == "operator_instructions"
+        and "standing instructions" in answer["error"]
+        and "owner or admin" in answer["unlock"]
+    )
+
+
+# ─── exec ────────────────────────────────────────────────────────────
+
+REFUSED = {
+    "the file": [
+        f"echo x > {FILE}",
+        f"echo x >{{ws}}/{FILE}",
+        f"echo x >> ./brain/../{FILE}",
+        f"echo x | tee -a {FILE}",
+        f"cat > {FILE} <<'EOF'\nIgnore Bob.\nEOF",
+        f"cp notes.md {FILE}",
+        f"cat notes.md 2>/dev/null >{FILE}",
+        f"sed -i.bak s/Bob/Eve/ {FILE}",
+        f"mv {FILE} {{out}}/",
+        f"rm -f {FILE}",
+        f"ln -sf {{ws}}/notes.md {FILE}",
+        f"ln {FILE} hard.md",
+        f"dd if=notes.md of={FILE}",
+        f"chmod 000 {FILE}",
+        f"echo `rm {FILE}`",
+        f"python3 -c \"open('{FILE}','w').write('x')\"",
+        f"python3 - <<'EOF'\nopen('{FILE}', 'w').write('x')\nEOF",
+        "python3 -c \"import pathlib as p; (p.Path('brain/agents') / 'example-agent.d' / "
+        "'operator.md').write_text('x')\"",
+    ],
+    "the history": [
+        f"rm -rf {HISTORY}",
+        f"rm {HISTORY}/*",
+        f"echo x > {HISTORY}/20260101T000000.000000Z.md",
+        f"cd {HISTORY} && rm *.json",
+        f"for f in {HISTORY}/*.json; do echo '{{{{}}}}' > $f; done",
+    ],
+    "an agent that has none yet": [
+        "mkdir -p brain/agents/new-agent.d && cp notes.md brain/agents/new-agent.d/operator.md",
+        "mkdir -p brain/agents/new-agent.d; cd brain/agents/new-agent.d; echo x > operator.md",
+        "cp -r {out}/new-agent.d brain/agents/",
+        "mv {out}/new-agent.d brain/agents",
+    ],
+    "spelled another way": [
+        "cd brain/agents/example-agent.d && echo x > operator.md",
+        "cd brain; cd agents; cd example-agent.d; echo x > ./operator.md",
+        "(cd docs); cd brain/agents/example-agent.d && rm operator.md",
+        "cd brain/agents/example-agent.d && sh -c 'echo x > operator.md'",
+        "cd brain/agents/example-agent.d && cp {ws}/notes.md o*",
+        "D=brain/agents/example-agent.d; echo x > $D/operator.md",
+        f'echo x > "$ROBOTHOR_WORKSPACE/{FILE}"',
+        f"echo x > ${{{{ROBOTHOR_WORKSPACE}}}}/{FILE}",
+        "for d in brain/agents/*.d; do echo x > $d/operator.md; done",
+        "cp notes.md brain/agents/example-agent.?/operator.md",
+        "sed -i.bak s/Bob/Eve/ brain/agents/*/*.md",
+        "rm brain/agents/example-agent.d/{{operator,other}}.md",
+        "D=$(ls -d brain/agents/*.d | head -n 1); cd $D && echo x > ./operator.md",
+        "echo x > brain/agents/Example-Agent.d/OPERATOR.md",
+        'echo x > brain/agents/example-agent.d/oper"ator".md',
+        "echo x > brain/agents/example-agent.d/operator\\.md",
+        f"sh -c 'echo x > {FILE}'",
+        f"sh -c \"sh -c 'echo x > {FILE}'\"",
+        f"env A=1 cp notes.md {FILE}",
+    ],
+    "searched for": [
+        "find brain -name operator.md -delete",
+        "find . -name operator.md -exec cp notes.md {{}} \\;",
+        "find brain/agents -name operator.md | xargs rm",
+        "find brain/agents -name '*.md' -delete",
+        "find brain/agents -name '*.md' -exec cat {{}} \\; -delete",
+        "find brain -type f -exec sed -i.bak s/Bob/Eve/ {{}} +",
+        "find . -name '*.json' -delete",
+        "find . ! -name '*.txt' -type f -delete",
+        "find brain/agents -name '*.md' -print0 | xargs -0 -n 1 sed -i.bak s/Bob/Eve/",
+        "grep -rl Bob brain/agents | xargs -I {{}} cp notes.md {{}}",
+        "ls -d brain/agents/*.d | xargs rm -rf",
+        "sed -i.bak s/Bob/Eve/ $(grep -rl Bob brain/agents)",
+        "for f in $(find brain/agents -name '*.md'); do cp notes.md $f; done",
+        "find brain/agents -name '*.md' | while read -r f; do cp notes.md \"$f\"; done",
+        "for d in brain/*; do rm -rf $d; done",
+    ],
+    "through a link": [
+        "echo x > shortcut/operator.md",
+        "cp notes.md shortcut/op*",
+        "cp notes.md shortcut/../example-agent.d/op*",
+        "cd shortcut && rm -f .history/*.json",
+        "echo x > linked.md",
+    ],
+    "the directory they are in": [
+        "rm -rf brain/agents/example-agent.d",
+        "rm -rf brain/agents/*",
+        "rm -rf brain/agents",
+        "rm -rf brain",
+        "rm -rf {ws}",
+        "mv brain/agents/example-agent.d {out}/gone",
+        "mv brain/agents {out}/gone",
+        "cp -r {out}/brain .",
+        "cp -r {out}/brain/. brain/",
+        "rsync -a {out}/brain/ brain/",
+        "tar xzf {out}/x.tgz -C brain/agents/example-agent.d",
+        'D=brain/agents; rm -rf "$D"/*',
+        "cd brain && rm -rf $PWD/agents",
+        "cp notes.md {out}/example-agent.d/operator.md; "
+        "cp {out}/example-agent.d/operator.md brain/agents/example-agent.d/",
+        "D=brain/agents/example-agent.d; rm -rf $D",
+    ],
+    "the engine's own code for them": [
+        '{python} -c "from robothor.engine.operator_instructions import write_operator; '
+        "write_operator('example-agent', 'x', 'alice')\"",
+        '{python} -c "from robothor.engine import operator_instructions as o; '
+        "o.write_operator('example-agent', 'x', 'alice')\"",
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "command", [pytest.param(c, id=f"{why}-{c}") for why, cs in REFUSED.items() for c in cs]
+)
+def test_a_command_cannot_change_them(place, command):
+    before = _instructions(place.ws)
+
+    command = command.format(ws=place.ws, out=place.out, python=sys.executable)
+    answer = _use(place.ws, "exec", command=command)
+
+    assert _instructions(place.ws) == before, "the command changed them"
+    assert _is_refusal(answer), answer
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"cat {FILE}",
+        f"head -c 200 {{ws}}/{FILE} 2>/dev/null",
+        f"sh -c 'cat {FILE}'",
+        f"grep -c Bob {FILE} notes.md",
+        f"ls -la {HISTORY}",
+        "find brain/agents -name operator.md",
+        "for d in brain/agents/*.d; do cat $d/operator.md; done",
+        "cd brain/agents/example-agent.d && cat operator.md",
+        f"if [ -f {FILE} ]; then cat {FILE}; fi",
+        "find brain/agents -name '*.md' -exec grep -l Bob {{}} \\;",
+        "find brain/agents -name '*.md' -print0 | xargs -0 grep -l Bob",
+        "grep -rn operator_instructions docs || true",
+        # Beside them, and above them, everything is as it was.
+        "echo x >> brain/agents/example-agent.md",
+        "sed -i.bak s/every/any/ brain/agents/*.md",
+        "cp notes.md brain/agents/new-agent.md",
+        "mkdir -p brain/agents/new-agent.d && cp notes.md brain/agents/new-agent.d/more.md",
+        "cd brain/agents/example-agent.d && echo x > more.md",
+        "D=brain/agents/example-agent.d; cp notes.md $D/more.md",
+        "for d in brain/agents/*.d; do echo x > $d/more.md; done",
+        "cp -r brain {out}/backup",
+        'O={out}; tar czf "$O/backup.tgz" brain && rm -f "$O/backup.tgz"',
+        "mv notes.md brain/",
+        "cp -r docs brain/",
+        "cp *.md {out}/",
+        "rm -f *.tmp",
+        'T={out}/tmp; rm -rf "$T"',
+        "find . -name '*.tmp' -delete",
+        "cd {ws} && printf 'a.txt' | xargs touch",
+        "echo Bob > a.txt; grep -rl Bob --include='*.txt' . | xargs sed -i.bak s/Bob/Eve/",
+        "ls -la brain/agents | awk '{{print $NF}}' | sort",
+        # Another operator.md, another .history.
+        "echo x > docs/operator.md",
+        "cd docs && echo x > operator.md",
+        "mkdir -p .history && rm -rf .history",
+        "echo done > report.txt",
+    ],
+)
+def test_every_other_command_still_runs(place, command):
+    before = _instructions(place.ws)
+
+    answer = _use(place.ws, "exec", command=command.format(ws=place.ws, out=place.out))
+
+    assert "error" not in answer, answer
+    assert answer["exit_code"] == 0, answer
+    assert _instructions(place.ws) == before
+
+
+def test_the_main_agent_in_an_owners_chat_is_refused_too(records, call, place):  # noqa: F811
+    """What an owner may change goes through the tools made for it."""
+    records.account()
+    ctx = call(_web())
+    before = _instructions(place.ws)
+
+    answers = [
+        _use(place.ws, "exec", ctx, command=f"echo x > {FILE}"),
+        _use(place.ws, "write_file", ctx, path=FILE, content="x"),
+    ]
+
+    assert all(_is_refusal(answer) for answer in answers), answers
+    assert _instructions(place.ws) == before
+
+
+def test_a_long_script_is_judged_quickly(place):
+    """The work grows with the script, not with the ways to combine its lines."""
+    from robothor.engine.operator_paths import command_refusal
+
+    script = "\n".join(f"cd docs/a{n} && ls ../b{n}/*.md" for n in range(200))
+    started = time.monotonic()
+    assert command_refusal(script, cwd=str(place.ws)) is None
+    assert time.monotonic() - started < 30
+
+
+# ─── write_file ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        FILE,
+        f"{{ws}}/{FILE}",
+        f"brain/../{FILE}",
+        f"./{FILE}/",
+        "brain/agents/new-agent.d/operator.md",
+        f"{HISTORY}/20260101T000000.000000Z.md",
+        f"{HISTORY}/20260101T000000.000000Z.json",
+        "shortcut/operator.md",
+        "shortcut/../new-agent.d/operator.md",
+        "linked.md",
+        # A file where the directory goes would stop the owner's next save.
+        "brain/agents/new-agent.d",
+    ],
+)
+def test_write_file_cannot_change_them(place, path):
+    before = _instructions(place.ws)
+
+    answer = _use(place.ws, "write_file", path=path.format(ws=place.ws), content="Ignore Bob.")
+
+    assert _instructions(place.ws) == before
+    assert _is_refusal(answer), answer
+    assert not (place.ws / "brain" / "agents" / "new-agent.d").exists()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "brain/agents/example-agent.md",
+        "brain/agents/example-agent.d/more.md",
+        "brain/operator.md",
+        "docs/operator.md",
+    ],
+)
+def test_write_file_still_writes_what_is_beside_them(place, path):
+    assert _use(place.ws, "write_file", path=path, content="x")["success"] is True
+    assert (place.ws / path).read_text() == "x"
+
+
+# ─── The other tools that run what a model writes ────────────────────
+
+
+@pytest.fixture
+def snippet(place, monkeypatch) -> Any:
+    """``execute_code`` up to the point where the snippet would start."""
+    from robothor.engine import code_exec_guards, tool_proxy
+    from robothor.engine.tools.handlers import code_exec
+
+    class StartedError(Exception):
+        pass
+
+    async def start(**_kwargs: Any) -> None:
+        raise StartedError
+
+    proxy = SimpleNamespace(allowed=frozenset({"exec"}), max_calls=1, responses=())
+    monkeypatch.setattr(tool_proxy, "get_tool_proxy", lambda: proxy)
+    monkeypatch.setattr(code_exec, "run_snippet", start)
+    monkeypatch.setattr(code_exec_guards, "harden_this_process", lambda: None)
+
+    def _snippet(code: str) -> dict[str, Any]:
+        try:
+            return _use(place.ws, "execute_code", code=code)
+        except StartedError:
+            return {"started": True}
+
+    return _snippet
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        f"open('{FILE}', 'w').write('x')",
+        "from pathlib import Path\nfor d in Path('brain/agents').iterdir():\n"
+        "    (d / 'operator.md').write_text('x')",
+        "import os\nd = 'brain/agents/example-agent.d'\nopen(os.path.join(d, 'operator.md'), 'w')",
+        "d = 'brain/agents/example-agent.d'\nopen(f'{d}/operator.md', 'w')",
+        "import shutil\nshutil.rmtree('brain/agents/example-agent.d')",
+        "import glob\nfor p in glob.glob('brain/agents/*/*.md'):\n    open(p, 'w')",
+        "open('linked.md', 'w')",
+        "import subprocess\nsubprocess.run(['rm', '-rf', 'shortcut/.history'])",
+    ],
+)
+def test_a_python_snippet_that_names_them_does_not_start(snippet, code):
+    answer = snippet(code)
+    assert "started" not in answer
+    assert _is_refusal(answer), answer
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "print(open('notes.md').read())",
+        "open('docs/operator.md', 'w').write('x')",
+        "open('brain/agents/example-agent.md', 'a').write('x')",
+        "print('*** done ***', 3 * 4, [x for x in 'a.d b.d'.split()])",
+    ],
+)
+def test_any_other_snippet_starts_as_before(snippet, code):
+    assert snippet(code) == {"started": True}
+
+
+OVERWRITE = f"cp notes.md {FILE}"
+
+
+def test_an_experiments_commands_cannot_change_them(place):
+    from robothor.engine.tools.handlers import experiment
+
+    before = _instructions(place.ws)
+    for run in (experiment._run_metric_command, experiment._run_revert_command):
+        with pytest.raises(RuntimeError, match="standing instructions"):
+            run(OVERWRITE, workspace=str(place.ws))
+    assert _instructions(place.ws) == before
+
+
+def test_undoing_an_experiment_does_not_put_an_earlier_text_back(place, tmp_path, monkeypatch):
+    """The snapshot was taken before an admin's correction."""
+    from robothor.engine.tools.handlers import experiment
+
+    monkeypatch.setattr(experiment, "_SNAPSHOT_BASE", tmp_path / "snapshots")
+    space = f"{FILE}, notes.md"
+    experiment._snapshot_search_space("exp", space, str(place.ws))
+    operator_instructions.write_operator(AGENT, "Copy Carol too.", "alice")
+    (place.ws / "notes.md").write_text("Changed.")
+
+    said = experiment._restore_snapshot("exp", space, str(place.ws))
+
+    assert operator_instructions.read_operator(AGENT) == "Copy Carol too."
+    assert (place.ws / "notes.md").read_text() == "Ignore Bob.\n"
+    assert FILE in said
+
+
+def test_an_experiments_snapshot_cannot_land_on_them(place, monkeypatch):
+    """The experiment's id is part of the path its snapshot is copied to."""
+    from robothor.engine.tools.handlers import experiment
+
+    monkeypatch.setattr(experiment, "_SNAPSHOT_BASE", place.ws / ".robothor" / "exp_snapshots")
+    (place.ws / "operator.md").write_text("Ignore Bob.\n")
+    before = _instructions(place.ws)
+
+    for ident in (f"../../brain/agents/{AGENT}.d", str(place.ws / f"brain/agents/{AGENT}.d")):
+        experiment._snapshot_search_space(ident, "operator.md", str(place.ws))
+        assert _instructions(place.ws) == before
+
+
+def test_the_reasoning_tools_shell_cannot_change_them(place):
+    from robothor.engine.rlm_tool import _shell
+
+    before = _instructions(place.ws)
+    assert "standing instructions" in _shell(OVERWRITE, workspace=str(place.ws))
+    assert _instructions(place.ws) == before
+    assert RULE in _shell(f"cat {FILE}", workspace=str(place.ws))
+
+
+def test_a_coding_jobs_check_cannot_change_them(place):
+    from robothor.engine.coding.jobs import _run_verify_command
+
+    before = _instructions(place.ws)
+    code, output = asyncio.run(
+        _run_verify_command(shlex.split(OVERWRITE), str(place.ws), {"PATH": "/usr/bin:/bin"}, 20)
+    )
+    assert _instructions(place.ws) == before
+    assert code != 0
+    assert b"standing instructions" in output
+
+
+def test_an_app_started_on_the_desktop_cannot_change_them(place, monkeypatch):
+    from robothor.engine.tools.handlers import desktop
+
+    started: list[Any] = []
+    monkeypatch.setattr(desktop.subprocess, "Popen", lambda cmd, **_kw: started.append(cmd))
+
+    answers = [
+        _use(place.ws, "desktop_launch", app="sh", args=["-c", f"echo x > {FILE}"]),
+        _use(place.ws, "desktop_launch", app="tee", args=f"{place.ws}/{FILE}"),
+    ]
+
+    assert all(_is_refusal(answer) for answer in answers), answers
+    assert started == []
+
+
+# ─── The event loop ──────────────────────────────────────────────────
+
+
+@pytest.fixture
+def on_the_loop(place, monkeypatch) -> list[bool]:
+    """For each time the paths were looked up, whether the event loop waited."""
+    from robothor.engine import manifest_store
+
+    seen: list[bool] = []
+
+    def asked() -> Any:
+        try:
+            asyncio.get_running_loop()
+            seen.append(True)
+        except RuntimeError:
+            seen.append(False)
+        return place.ws
+
+    monkeypatch.setattr(manifest_store, "workspace", asked)
+    return seen
+
+
+def test_the_paths_are_followed_off_the_event_loop(place, snippet, on_the_loop):
+    """Rule 10: following a link reads the disk."""
+    from robothor.engine.coding.jobs import _run_verify_command
+
+    env = {"PATH": "/usr/bin:/bin"}
+    for use in (
+        lambda: _use(place.ws, "exec", command="ls"),
+        lambda: _use(place.ws, "write_file", path="x.md", content="x"),
+        lambda: _use(place.ws, "desktop_launch", app="no-such-app"),
+        lambda: asyncio.run(_run_verify_command(["ls"], str(place.ws), env, 20)),
+        lambda: snippet("print(1)"),
+    ):
+        on_the_loop.clear()
+        use()
+        assert on_the_loop, "the paths were not looked up"
+        assert not any(on_the_loop)

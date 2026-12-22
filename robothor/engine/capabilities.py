@@ -111,6 +111,12 @@ _SPECS: tuple[_Spec, ...] = (
     _Spec("spawn", "start other agents", ("spawn_agent", "spawn_agents")),
     _Spec("vault_set", "store a credential in the vault", ("vault_set",)),
     _Spec("send_mail", "send and reply to email", (MAIL_SEND_TOOL, MAIL_REPLY_TOOL)),
+    _Spec(
+        "agent_instructions",
+        "correct how an agent behaves, through its standing instructions",
+        ("read_agent_instructions", "update_agent_instructions", "restore_agent_instructions"),
+        True,
+    ),
 )
 
 
@@ -228,6 +234,8 @@ def assess(granted: Iterable[str], facts: Facts) -> list[Capability]:
             )
         if spec.key == "vault_set" and facts.credential_tier != "operator":
             note = "only in an owner or admin's own chat with you"
+        if spec.key == "agent_instructions":
+            note = "only when an owner or admin asks for it in their own chat with you"
         out.append(Capability(spec.key, spec.label, True, have, note=note))
     return out
 

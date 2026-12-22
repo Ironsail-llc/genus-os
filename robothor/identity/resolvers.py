@@ -21,13 +21,14 @@ from __future__ import annotations
 import logging
 import time
 import uuid as _uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
 from robothor.auth.accounts import get_account_by_id
-from robothor.db.connection import get_connection
+from robothor.auth.acting import homes_above
+from robothor.db.connection import get_connection, tenant_scope
 from robothor.engine.permissions import resolve_accessible_tenants
 from robothor.engine.users import forget_user, lookup_user
 from robothor.identity.context import IdentityContext
@@ -110,6 +111,19 @@ def clear_cache() -> None:
     _cache.clear()
 
 
+def _account_above(identifier: str, tenant_id: str) -> dict[str, Any] | None:
+    """The account of somebody who switched into ``tenant_id`` from above it.
+
+    Under row-level security an account is seen only by a connection bound to
+    the company it lives in, so each one above is asked for it.
+    """
+    for home in homes_above(tenant_id):
+        with tenant_scope(home):
+            if account := get_account_by_id(identifier):
+                return account
+    return None
+
+
 def _resolve_webchat(identifier: str, tenant_id: str) -> IdentityContext | None:
     """webchat identifier = ``user_accounts.id``. DB-verified: always True.
 
@@ -127,7 +141,7 @@ def _resolve_webchat(identifier: str, tenant_id: str) -> IdentityContext | None:
         )
         return None
 
-    account = get_account_by_id(identifier)
+    account = get_account_by_id(identifier) or _account_above(identifier, tenant_id)
     if not account:
         return None
     if account.get("status") != "active":

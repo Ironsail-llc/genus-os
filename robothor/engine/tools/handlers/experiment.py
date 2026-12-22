@@ -182,6 +182,15 @@ def _resolve_path(path: str, workspace: str) -> Path:
     return p
 
 
+def _refuse_operators_files(command: str, workspace: str | None) -> None:
+    """Raise for a command that may change an agent's standing instructions
+    (``robothor/engine/operator_paths.py``)."""
+    from robothor.engine.operator_paths import command_refusal
+
+    if refused := command_refusal(command, cwd=workspace):
+        raise RuntimeError(refused["error"])
+
+
 def _run_revert_command(command: str, *, workspace: str | None) -> subprocess.CompletedProcess[str]:
     """Run an experiment's revert command, scrubbed.
 
@@ -191,6 +200,7 @@ def _run_revert_command(command: str, *, workspace: str | None) -> subprocess.Co
     """
     from robothor.engine.exec_env import build_exec_env
 
+    _refuse_operators_files(command, workspace)
     return subprocess.run(
         command,
         shell=True,
@@ -214,6 +224,7 @@ def _run_metric_command(command: str, workspace: str) -> str:
     from robothor.engine.exec_env import build_exec_env
 
     cwd = workspace or os.environ.get("ROBOTHOR_WORKSPACE", str(Path.home() / "robothor"))
+    _refuse_operators_files(command, cwd)
     result = subprocess.run(
         command,
         shell=True,
@@ -297,14 +308,16 @@ def _snapshot_search_space(experiment_id: str, search_space: str, workspace: str
     if not files:
         return None
 
+    from robothor.engine.operator_paths import path_refusal
+
     snap_dir = _SNAPSHOT_BASE / experiment_id
     snap_dir.mkdir(parents=True, exist_ok=True)
 
     ws = Path(workspace)
     for rel_path in files:
         src = ws / rel_path
-        if src.exists():
-            dst = snap_dir / rel_path
+        dst = snap_dir / rel_path  # the id is the caller's, so this can be anywhere
+        if src.exists() and not path_refusal(dst):
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
@@ -325,12 +338,17 @@ def _restore_snapshot(experiment_id: str, search_space: str, workspace: str) -> 
     if not snap_dir.exists():
         return f"Snapshot dir not found: {snap_dir}. Cannot restore."
 
+    from robothor.engine.operator_paths import path_refusal
+
     ws = Path(workspace)
     restored = []
     skipped = []
+    kept = []
     for rel_path in files:
         src = snap_dir / rel_path
-        if src.exists():
+        if path_refusal(ws / rel_path):
+            kept.append(rel_path)
+        elif src.exists():
             dst = ws / rel_path
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
@@ -343,6 +361,8 @@ def _restore_snapshot(experiment_id: str, search_space: str, workspace: str) -> 
         parts.append(f"Restored: {', '.join(restored)}")
     if skipped:
         parts.append(f"No snapshot for: {', '.join(skipped)}")
+    if kept:
+        parts.append(f"Left alone, an agent's standing instructions: {', '.join(kept)}")
     return "; ".join(parts) if parts else "Nothing restored."
 
 

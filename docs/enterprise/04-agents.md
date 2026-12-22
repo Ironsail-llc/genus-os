@@ -44,6 +44,11 @@ either overwrites your change or stops reaching the agent. So the agent panel
 shows it read-only, labelled as the instructions the agent ships with, and
 gives you a **Standing instructions** box beneath it for your own words.
 
+You can also correct an agent without opening its panel: tell the main agent in
+the chat what the agent did wrong. It looks at that run, rewrites the standing
+instructions and says what it changed. If the change was wrong, ask for the
+earlier text back or press Restore in the panel's History.
+
 - They are kept per agent in `<workspace>/brain/agents/<id>.d/operator.md`.
 - The engine adds them to the agent's prompt after the instruction file and
   every bootstrap file, under the heading "Standing instructions from the
@@ -56,12 +61,16 @@ gives you a **Standing instructions** box beneath it for your own words.
   workspace to use them.
 - They hold up to 20,000 characters, and a save that would take the agent's
   whole prompt past the engine's limit is refused with the reason.
-- Every save is kept, fifty deep, with who saved it and when. History compares
-  any version with the current text, and Restore saves it again.
+- Every save is kept, fifty deep, with who saved it and when. History shows the
+  person's name and compares any version with the current text, and Restore
+  saves it again.
 - Plugin installs, updates and removals never touch them: a plugin that
-  declares that path is refused before anything is installed.
-- Owners and admins of the tenant may change them; each save is in the audit
-  log as `helm.agent_manifest.operator_instructions`, without the text.
+  declares that path is refused before anything is installed. An agent's file
+  tools and commands are refused them too.
+- Owners and admins of the tenant may change them, on the page or by asking the
+  main agent in their own chat; a member who asks is refused with the reason.
+  Each save is in the audit log as
+  `helm.agent_manifest.operator_instructions`, without the text.
 
 ## Manifests are the source of truth
 

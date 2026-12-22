@@ -16,6 +16,7 @@ import pytest
 from robothor.engine import operator_access, session_registry, users
 from robothor.engine.models import TriggerType
 from robothor.engine.session import AgentSession
+from robothor.engine.tests.test_operator_access import own_chat
 from robothor.engine.tools.dispatch import ToolContext, run_execute_kwargs
 from robothor.identity import resolve_identity, resolvers
 
@@ -59,7 +60,7 @@ def ask(tenant: str) -> Any:
     live: list[AgentSession] = []
 
     def _ask(channel: str, native: str, trigger: TriggerType) -> ToolContext:
-        session = AgentSession("main", trigger, None, tenant_id=tenant)
+        session = AgentSession("main", trigger, own_chat(trigger, native), tenant_id=tenant)
         session.identity = resolve_identity(channel, native, tenant)
         assert session.identity is not None
         session.run.user_id = native

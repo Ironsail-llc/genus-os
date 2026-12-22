@@ -1083,6 +1083,18 @@ plugin installed it is the plugin's: editing it in place stops it receiving
 the plugin's updates. So the agent panel shows it read-only, and beneath it a
 **Standing instructions** box for the operator's own words.
 
+There are two ways to correct an agent, and both change the same text:
+
+* **On the page.** Open the agent's panel, change the text in the box and save.
+* **In the chat.** Tell the main agent what the agent did wrong, in your own
+  words: "the reporter sent the summary before the numbers were in; it should
+  wait for them". The main agent looks at that run, reads the text there is,
+  rewrites it as a whole, saves it and says what it changed. To undo a change,
+  ask it to put the earlier text back. Its tools are described in
+  [TOOLS.md](TOOLS.md#correcting-an-agent-read_agent_instructions-update_agent_instructions-restore_agent_instructions).
+
+What holds for both:
+
 * **Where they live.** `brain/agents/<id>.d/operator.md` in the instance
   workspace, one file per agent. Saving an empty box writes an empty file.
 * **Where they sit in the prompt.** After the security preamble, the
@@ -1103,21 +1115,35 @@ the plugin's updates. So the agent panel shows it read-only, and beneath it a
 * **Limits.** At most 20,000 characters, and a save is refused (`422`) if it
   would push the agent's prompt past the engine's total limit
   (`BOOTSTRAP_TOTAL_MAX_CHARS`), which would otherwise stop the agent at its
-  next run.
+  next run. Over 4,000 characters the main agent saves the text and says that it
+  is long: the agent reads all of it on every run and follows a short text better.
+* **Two people at once.** The main agent's save is refused when somebody changed
+  the text after it read it; it then reads the text again and makes the change
+  in that one. The page has no such check: it saves what is in the box.
 * **History.** Every save is kept, fifty deep, in
-  `brain/agents/<id>.d/.history/` with who saved it and when; a version
-  edited on disk outside the dashboard is kept before a save replaces it.
-  Like the file itself, the history is never read or written through a
-  symbolic link. The panel's History list compares any version with the current text, and
+  `brain/agents/<id>.d/.history/` with who saved it and when, and the reason
+  for one made in the chat; a version edited on disk outside the dashboard and
+  the chat is kept before a save replaces it. Like the file itself, the history
+  is never read or written through a symbolic link. The panel's History list
+  shows the person's name and compares any version with the current text, and
   Restore saves that version again as a normal save.
 * **Plugins never touch them.** A plugin may not declare
   `brain/agents/<id>.d/operator.md` or anything under
   `brain/agents/<id>.d/.history/` as a `files:` destination (install
   refuses it before pip runs), and installing, upgrading or removing a plugin
   leaves the file as it is.
-* **Who may change them.** A tenant owner or admin, like every other route
-  here. Each save is audited as `helm.agent_manifest.operator_instructions`
-  with the character count, never the text.
+* **Agents cannot write them.** `write_file`, `exec` and the other tools that
+  write files or run commands are refused the file and its history, for every
+  agent and whoever asks; reading them is allowed. What a command is judged by,
+  and what that does not see, is in
+  [TOOLS.md](TOOLS.md#correcting-an-agent-read_agent_instructions-update_agent_instructions-restore_agent_instructions).
+* **Who may change them.** A tenant owner or admin: on the page, like every
+  other route here, and in the chat only while the main agent answers a message
+  they sent it themselves, in the dashboard's chat, on Telegram or in the IDE. A
+  member, another agent, a sub-agent, a schedule, a webhook, a workflow and a
+  benchmark are refused with the reason. Each save is audited as
+  `helm.agent_manifest.operator_instructions` with the character count, never
+  the text.
 
 **Turning an agent off.** `schedule.enabled: false` is the switch:
 

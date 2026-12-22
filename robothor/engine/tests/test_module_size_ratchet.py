@@ -438,7 +438,9 @@ CAPS = {
     # The merge and the summary live in code_exec_spawns.py; what is here is
     # the second loader call, the branch, and the reasons.
     # 366 -> 365: re-measured after the catch-up fold (flag paths removed).
-    "robothor/engine/tools/handlers/code_exec.py": 365,
+    # 365 -> 370: a snippet that names an agent's standing instructions does not
+    # start. operator_paths.py decides; what is here is the question, off the loop.
+    "robothor/engine/tools/handlers/code_exec.py": 370,
     # 103 -> 150: `recorded_http_calls`, the loader that re-bounds what a
     # process the snippet controlled wrote, and the `http_calls` field on the
     # result — requests without bodies, for the model and for the ledger.
@@ -754,8 +756,10 @@ CAPS = {
     # The operator's standing instructions per agent (file, history, routes),
     # bounded from the day it lands. 281 -> 331 in review: reads that answer
     # "unreadable" instead of refusing, and the pinned-release status. 331 ->
-    # 344: every history path checked for links like the fragment itself.
-    "robothor/engine/operator_instructions.py": 344,
+    # 344: every history path checked for links like the fragment itself. 344 ->
+    # 376: the main agent saves here too, so a save can say which text it was
+    # written from and why, and the page and the chat share one checked `save`.
+    "robothor/engine/operator_instructions.py": 376,
     # The fleet listing's cached scan, out of manifest_store so the store stays
     # under its cap: it only knows whether the manifest files changed.
     "robothor/engine/manifest_listing.py": 93,

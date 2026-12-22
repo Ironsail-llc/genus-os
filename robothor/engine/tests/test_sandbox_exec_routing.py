@@ -96,7 +96,7 @@ class TestExecRoutesThroughTheSandbox:
         sb = _Broken(mode=SandboxMode.DOCKER, container_id="dead", run_id="r3")
         token = sandbox_var.set(sb)
         try:
-            result = await _exec_handler()({"command": "rm -rf /"}, _FakeCtx())
+            result = await _exec_handler()({"command": "rm -rf /srv/data"}, _FakeCtx())
         finally:
             sandbox_var.reset(token)
 

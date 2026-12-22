@@ -648,6 +648,18 @@ TOOL_HINTS: dict[str, ToolHint] = {
     "org_tool_write": ToolHint(
         keywords=("tenant", "child", "connector", "integration", "remote", "write", "change"),
     ),
+    # ── How an agent behaves ──────────────────────────────────────────
+    # An owner says what an agent did wrong, not "standing instructions". Not
+    # "correct", "wrong" or "change": a contact or a task can be those too.
+    "read_agent_instructions": ToolHint(
+        keywords=("behavior", "behaviour", "behave", "prompt"),
+    ),
+    "update_agent_instructions": ToolHint(
+        keywords=("behavior", "behaviour", "behave", "prompt", "rule", "mistake", "teach"),
+    ),
+    "restore_agent_instructions": ToolHint(
+        keywords=("undo", "revert", "earlier"),
+    ),
 }
 
 
