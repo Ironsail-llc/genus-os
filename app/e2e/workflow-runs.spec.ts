@@ -112,6 +112,9 @@ async function setupMocks(page: Page) {
       },
     ])
   );
+  await page.route("**/api/bridge/api/workflows/state", (route) =>
+    json(route, { workflows: [], you: "" })
+  );
   await page.route(`**/api/bridge/api/workflows/${WORKFLOW_ID}/runs`, (route) =>
     json(route, [RUN])
   );
