@@ -490,6 +490,10 @@ export interface StandingInstructionsDoc {
   id: string;
   text: string;
   updated_at: string | null;
+  /** Which text this is. A save sends back the one it was written from. */
+  read_stamp: string;
+  /** Who wrote it and when: the newest row of the history. Not in the PUT's answer. */
+  last_change?: StandingVersion | null;
   /** False when the engine cannot read the file; `reason` says why. */
   readable?: boolean;
   reason?: string;

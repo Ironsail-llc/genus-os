@@ -758,8 +758,9 @@ CAPS = {
     # 344: every history path checked for links like the fragment itself. 344 ->
     # 376: the main agent saves here too, so a save can say which text it was
     # written from and why, and the page and the chat share one checked `save`.
-    # 376 -> 399: the empty text before the first save is a version too.
-    "robothor/engine/operator_instructions.py": 399,
+    # 376 -> 414: the empty text before the first save is a version too, and the
+    # page's save says which text it was written from, as the chat's does.
+    "robothor/engine/operator_instructions.py": 414,
     # The fleet listing's cached scan, out of manifest_store so the store stays
     # under its cap: it only knows whether the manifest files changed.
     "robothor/engine/manifest_listing.py": 93,

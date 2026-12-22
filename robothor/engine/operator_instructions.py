@@ -60,16 +60,19 @@ _SAVING = threading.Lock()
 
 
 class OperatorTextRequest(BaseModel):
-    """What the browser sends: the text, and the version it restores, if any."""
+    """What the browser sends: the text, the ``read_stamp`` of the one it was
+    written from, and the version it restores, if any."""
 
     text: str
+    read_stamp: str = ""
     restored_from: str | None = None
 
 
 class OperatorWriteRequest(BaseModel):
-    """What the engine is sent: the text and the operator the bridge names."""
+    """What the engine is sent: the same, and the operator the bridge names."""
 
     text: str
+    read_stamp: str = ""
     actor: str = ""
 
 
@@ -288,7 +291,12 @@ def write_operator(
         except OSError as error:
             raise store._unwritable(error) from error
         _record(agent_id, text, actor, _now(), reason)
-    return {"id": agent_id, "text": text, "updated_at": updated_at(agent_id)}
+    return {
+        "id": agent_id,
+        "text": text,
+        "read_stamp": read_stamp(text),
+        "updated_at": updated_at(agent_id),
+    }
 
 
 def check_prompt_limit(agent_id: str, text: str) -> None:
@@ -341,16 +349,23 @@ def pinned(scheduler: Any, agent_id: str) -> bool:
 
 
 async def _save(agent_id: str, body: OperatorWriteRequest, scheduler: Any) -> dict[str, Any]:
-    saved = await asyncio.to_thread(save, agent_id, body.text, body.actor)
+    # Without a stamp it is refused too: the page would overwrite what it never read.
+    saved = await asyncio.to_thread(
+        save, agent_id, body.text, body.actor, written_from=body.read_stamp
+    )
     return {**saved, "pinned": pinned(scheduler, saved["id"])}
 
 
 async def _current(agent_id: str, scheduler: Any) -> dict[str, Any]:
     agent_id, _ = await asyncio.to_thread(store.require_manifest, agent_id)
     text, readable, reason = await asyncio.to_thread(read_operator_state, agent_id)
+    newest = (await asyncio.to_thread(operator_history, agent_id))[:1]
+    last_change = next(iter(await asyncio.to_thread(operator_access.named, newest)), None)
     return {
         "id": agent_id,
         "text": text,
+        "read_stamp": read_stamp(text),
+        "last_change": last_change,
         "updated_at": await asyncio.to_thread(updated_at, agent_id),
         "readable": readable,
         "reason": reason,
