@@ -280,6 +280,20 @@ async def test_paused_again_before_the_waiting_events_are_done(instance, vt):
     assert b.handled() == _expected(205)
 
 
+async def test_what_still_waits_after_the_resume_shows_when_it_arrived(instance, vt):
+    b = instance(_definition(rate_limit_per_minute=10))
+    await b.pause()
+    await b.publish(60)
+    await vt.run_until()
+    vt.now += 3 * DAY
+    await b.resume()
+    await vt.run_until(lambda: len(b.calls) >= 10, limit=4 * DAY)
+    assert b.waiting() == (50, START)
+    await b.pause()
+    await vt.settle()
+    assert b.waiting() == (50, START)
+
+
 async def test_an_event_that_arrives_after_the_resume_runs_after_those_waiting(instance, vt):
     b = instance(_definition(rate_limit_per_minute=10))
     await b.pause()
@@ -624,10 +638,11 @@ async def test_another_workflow_runs_as_before(instance, vt):
 
 
 @pytest.fixture
-def replicas(instance, monkeypatch) -> Any:
+def replicas(instance, monkeypatch, request) -> Any:
     """``(leader, other)``: two engines over the same files, table and Redis."""
     monkeypatch.setenv("ROBOTHOR_HA_LEADER_ENABLED", "1")
-    leader, other = instance(), instance()
+    data = _definition(**getattr(request, "param", {}))
+    leader, other = instance(data), instance(data)
     other.redis, other.calls = leader.redis, leader.calls
     other.hooks = other.new_hooks()
     leader.hooks.backlog._leader = lambda: True
@@ -656,6 +671,33 @@ async def test_a_pause_taken_on_another_replica_holds_on_the_leader(replicas, vt
     await leader.hooks.backlog.stop()
     await other.hooks.backlog.stop()
     assert leader.handled() == _expected(6)
+
+
+@pytest.mark.parametrize(
+    "replicas",
+    [{}, {"concurrency_key": "{{ event.id }}"}],
+    ids=["one at a time", "a key per event"],
+    indirect=True,
+)
+async def test_each_event_runs_once_when_the_lead_moves_during_a_pause(replicas, vt):
+    """Both have read the events that were queued before it, and wait with them."""
+    first, second = replicas
+    lead = [first]
+    for replica in replicas:
+        replica.hooks.backlog._leader = lambda me=replica: lead[0] is me
+        await replica.hooks.resume_workflow_backlog(replica.redis)
+    count = DEFAULT_RATE_LIMIT + 3
+    await first.publish(count)
+    await vt.run_until(lambda: len(first.calls) >= DEFAULT_RATE_LIMIT)
+    await first.pause()
+    await vt.run_until(lambda: vt.now - START > 120)
+    lead[0] = second
+    await vt.run_until(lambda: vt.now - START > 180)
+    await second.resume()
+    await vt.run_until(lambda: vt.now - START > 600)
+    for replica in replicas:
+        await replica.hooks.backlog.stop()
+    assert first.handled() == _expected(count)
 
 
 async def test_a_schedule_on_one_replica_honours_a_pause_taken_on_another(replicas):

@@ -519,6 +519,23 @@ class TestHighAvailability:
 
 class TestRedisTrouble:
     @pytest.mark.asyncio
+    async def test_an_event_whose_claim_got_no_answer_still_runs(self, engine_config, vt):
+        """Redis had marked it as started when the connection broke."""
+        b = Burst(engine_config, vt, _definition())
+        real, tries = b.redis.hsetnx, itertools.count()
+
+        async def answer_lost(*args: Any) -> int:
+            won = await real(*args)
+            if next(tries) == 0:
+                raise ConnectionError("connection reset by peer")
+            return won
+
+        b.redis.hsetnx = answer_lost  # type: ignore[method-assign]
+        await b.publish(3)
+        await vt.run_until()
+        assert b.handled() == _expected(3)
+
+    @pytest.mark.asyncio
     async def test_a_redis_error_mid_drain_neither_stalls_nor_repeats(self, engine_config, vt):
         b = Burst(engine_config, vt, _definition())
         await b.publish(90)
