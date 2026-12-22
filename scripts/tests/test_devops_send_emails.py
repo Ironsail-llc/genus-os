@@ -152,3 +152,16 @@ def test_another_week_is_sent_as_usual(run_dir, monkeypatch):
     assert mod.main(_args(run_dir)) == 0
     assert mod.main(["--week-start", "2026-05-18", "--runs-dir", str(run_dir)]) == 0
     assert sent == [["alice@example.com"], ["alice@example.com"]]
+
+
+def test_a_to_dry_run_neither_blocks_nor_is_blocked_by_the_real_send(run_dir, monkeypatch):
+    mod = _load()
+    sent = []
+    monkeypatch.setenv("DEVOPS_REPORT_RECIPIENTS", "alice@example.com")
+    monkeypatch.setattr(mod, "_send_html", lambda to, s, h: sent.append(to) or {})
+    assert mod.main(_args(run_dir, "--to", "alice@example.com")) == 0  # dry run
+    assert mod.main(_args(run_dir)) == 0  # the week's real send still goes
+    assert mod.main(_args(run_dir, "--to", "alice@example.com")) == 0  # a deliberate re-send
+    assert mod.main(_args(run_dir)) == 0  # the real send is not repeated
+    assert sent == [["alice@example.com"]] * 3
+    assert json.loads((run_dir / "2026-05-11" / "sent.json").read_text()) == ["alice@example.com"]
