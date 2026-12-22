@@ -86,6 +86,21 @@ def _scanned_pdf(tmp_path: Path, pages: int = 1) -> None:
     scans[0].save(tmp_path / "doc.pdf", save_all=True, append_images=scans[1:])
 
 
+def _spoil_scans(tmp_path: Path, *numbers: int) -> None:
+    """Overwrite the image stream on the given pages with bytes no decoder reads."""
+    import pypdf
+    from pypdf.generic import NameObject
+
+    writer = pypdf.PdfWriter(clone_from=str(tmp_path / "doc.pdf"))
+    for number in numbers:
+        xobjects = writer.pages[number - 1]["/Resources"]["/XObject"]
+        for ref in xobjects.values():
+            scan = ref.get_object()
+            scan[NameObject("/Filter")] = NameObject("/DCTDecode")
+            scan._data = b"not a jpeg " * 40
+    writer.write(str(tmp_path / "doc.pdf"))
+
+
 async def _analyze(tmp_path: Path, **args: Any) -> dict[str, Any]:
     ctx = ToolContext(workspace=str(tmp_path))
     return await pdf.HANDLERS["analyze_pdf"]({"path": "doc.pdf", **args}, ctx)
@@ -209,6 +224,34 @@ class TestAScannedPdf:
 
         assert "second page" in out["ai_analysis"]
         assert "provider hiccup" in out["ai_analysis"]
+
+    async def test_a_page_that_cannot_be_decoded_does_not_lose_the_others(
+        self, tmp_path, provider, monkeypatch
+    ):
+        monkeypatch.setenv("ROBOTHOR_VISION_REMOTE_MODEL", VISION_MODEL)
+        _scanned_pdf(tmp_path, pages=3)
+        _spoil_scans(tmp_path, 2)
+
+        out = await _analyze(tmp_path)
+
+        assert "error" not in out
+        assert len(provider.calls) == 2
+        assert "[Page 1]\nan answer" in out["ai_analysis"]
+        assert "[Page 2]\n(not read: " in out["ai_analysis"]
+        assert "[Page 3]\nan answer" in out["ai_analysis"]
+
+    async def test_when_no_page_can_be_decoded_the_error_blames_the_file_not_the_model(
+        self, tmp_path, provider, monkeypatch
+    ):
+        monkeypatch.setenv("ROBOTHOR_VISION_REMOTE_MODEL", VISION_MODEL)
+        _scanned_pdf(tmp_path, pages=2)
+        _spoil_scans(tmp_path, 1, 2)
+
+        out = await _analyze(tmp_path)
+
+        assert provider.calls == []
+        assert out["pages_analyzed"] == 0
+        assert "could not be decoded" in out["error"]
 
     async def test_uses_the_local_vision_model_when_that_is_what_is_configured(
         self, tmp_path, provider, monkeypatch
