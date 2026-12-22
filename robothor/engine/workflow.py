@@ -58,7 +58,6 @@ if TYPE_CHECKING:
 from robothor.engine import workflow_budget  # noqa: E402
 from robothor.engine.lanes import Lane, run_slot  # noqa: E402
 from robothor.engine.sanitize import sanitize_log as _sanitize  # noqa: E402
-from robothor.engine.workflow_edits import WorkflowEdits  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -573,11 +572,13 @@ class WorkflowEngine:
     """Executes declarative multi-step workflows."""
 
     def __init__(self, config: EngineConfig, runner: AgentRunner) -> None:
+        # Not at the top: CI checks manifests with PyYAML alone installed.
+        from robothor.engine.workflow_edits import WorkflowEdits
 
         self.config: EngineConfig = config
         self.runner: AgentRunner = runner
         self._workflows: dict[str, WorkflowDef] = {}
-        #: What an admin set: which workflows are paused.
+        #: What an admin set: which workflows are paused, and their schedules.
         self.edits = WorkflowEdits(config.workspace)
         self._consecutive_failures: dict[tuple[str, str], int] = {}
         self._last_failure_page_at: dict[tuple[str, str], float] = {}
