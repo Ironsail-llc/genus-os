@@ -82,17 +82,23 @@ LINKED = (
 )
 
 
-def operator_path(agent_id: object) -> Path:
-    """The fragment, inside the workspace's ``brain/``, for a validated id."""
-    relative = operator_relpath(store.safe_id(agent_id))
+def _contained(relative: str) -> Path:
+    """*relative* inside the workspace's ``brain/``, refused through any link."""
     try:
         return store.instruction_path(relative)
     except ManifestError as error:
         raise ManifestError(422, LINKED) from error
 
 
-def _history_dir(agent_id: str) -> Path:
-    return operator_path(agent_id).parent / _HISTORY
+def operator_path(agent_id: object) -> Path:
+    """The fragment, inside the workspace's ``brain/``, for a validated id."""
+    return _contained(operator_relpath(store.safe_id(agent_id)))
+
+
+def _history_path(agent_id: str, name: str = "") -> Path:
+    """The history directory, or one file in it, checked like the fragment."""
+    directory = f"brain/agents/{agent_id}.d/{_HISTORY}"
+    return _contained(f"{directory}/{name}" if name else directory)
 
 
 def safe_stamp(stamp: object) -> str:
@@ -140,20 +146,22 @@ def updated_at(agent_id: object) -> str | None:
         return None
 
 
-def _meta(path: Path) -> dict[str, Any]:
+def _meta(agent_id: str, stamp: str) -> dict[str, Any]:
     try:
-        data = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(_history_path(agent_id, f"{stamp}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, ManifestError):
         return {"actor": "", "at": ""}
     return {"actor": str(data.get("actor") or ""), "at": str(data.get("at") or "")}
 
 
 def _versions(agent_id: str) -> list[Path]:
     """Saved versions, newest first."""
-    directory = _history_dir(agent_id)
+    directory = _history_path(agent_id)
     if not directory.is_dir():
         return []
-    found = [path for path in directory.glob("*.md") if _STAMP.match(path.stem)]
+    found = [
+        path for path in directory.glob("*.md") if _STAMP.match(path.stem) and not path.is_symlink()
+    ]
     return sorted(found, key=lambda path: path.stem, reverse=True)
 
 
@@ -162,7 +170,11 @@ def operator_history(agent_id: object) -> list[dict[str, Any]]:
     agent_id = store.safe_id(agent_id)
     try:
         return [
-            {"stamp": path.stem, **_meta(path), "chars": len(path.read_text(encoding="utf-8"))}
+            {
+                "stamp": path.stem,
+                **_meta(agent_id, path.stem),
+                "chars": len(path.read_text(encoding="utf-8")),
+            }
             for path in _versions(agent_id)
         ]
     except (ManifestError, OSError, UnicodeDecodeError):
@@ -172,10 +184,10 @@ def operator_history(agent_id: object) -> list[dict[str, Any]]:
 def read_operator_version(agent_id: object, stamp: object) -> dict[str, Any]:
     agent_id = store.safe_id(agent_id)
     stamp = safe_stamp(stamp)
-    path = _history_dir(agent_id) / f"{stamp}.md"
+    path = _history_path(agent_id, f"{stamp}.md")
     if not path.is_file():
         raise ManifestError(404, "no such version")
-    return {"stamp": stamp, **_meta(path), "text": path.read_text(encoding="utf-8")}
+    return {"stamp": stamp, **_meta(agent_id, stamp), "text": path.read_text(encoding="utf-8")}
 
 
 # ─── Writing ─────────────────────────────────────────────────────────
@@ -185,12 +197,11 @@ def _record(agent_id: str, text: str, actor: str, moment: datetime) -> None:
     """Keep one version in the ring. Best-effort: losing a history entry is a
     smaller harm than refusing the save the operator asked for."""
     try:
-        directory = _history_dir(agent_id)
-        directory.mkdir(parents=True, exist_ok=True)
+        _history_path(agent_id).mkdir(parents=True, exist_ok=True)
         stamp = _stamp(moment)
-        (directory / f"{stamp}.md").write_text(text, encoding="utf-8")
+        _history_path(agent_id, f"{stamp}.md").write_text(text, encoding="utf-8")
         meta = {"actor": actor, "at": moment.isoformat()}
-        (directory / f"{stamp}.json").write_text(json.dumps(meta), encoding="utf-8")
+        _history_path(agent_id, f"{stamp}.json").write_text(json.dumps(meta), encoding="utf-8")
         for stale in _versions(agent_id)[OPERATOR_HISTORY_DEPTH:]:
             stale.unlink(missing_ok=True)
             stale.with_suffix(".json").unlink(missing_ok=True)
@@ -217,9 +228,11 @@ def write_operator(agent_id: object, text: str, actor: str) -> dict[str, Any]:
         )
     path = operator_path(agent_id)
     if path.is_file():
-        current = path.read_text(encoding="utf-8")
+        # Undecodable bytes are kept as replacement characters, not a 500: the
+        # history stays text, and the save the operator asked for goes ahead.
+        current = path.read_text(encoding="utf-8", errors="replace")
         newest = _versions(agent_id)[:1]
-        if not newest or newest[0].read_text(encoding="utf-8") != current:
+        if not newest or newest[0].read_text(encoding="utf-8", errors="replace") != current:
             # Edited outside the dashboard (or saved before history existed).
             moment = datetime.fromtimestamp(path.stat().st_mtime, UTC)
             _record(agent_id, current, "", moment)

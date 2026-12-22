@@ -281,9 +281,7 @@ def test_a_save_over_a_file_that_is_not_text_succeeds(store, workspace):
     assert store.operator_history("example-agent")[0]["actor"] == "alice"
 
 
-def test_the_prompt_limit_check_survives_an_instruction_file_that_is_not_text(
-    store, workspace
-):
+def test_the_prompt_limit_check_survives_an_instruction_file_that_is_not_text(store, workspace):
     (workspace / "docs" / "agents" / "example-agent.yaml").write_text(
         yaml.safe_dump(
             {

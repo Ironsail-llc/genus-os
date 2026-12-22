@@ -1791,10 +1791,14 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
 
     # Check cache: if all files unchanged, reuse cached body
     cache_key = config.id
-    max_mtime = 0.0
+    # Every file's own mtime, not the newest one: a file deleted, or restored
+    # with an older mtime, behind a newer one must still miss the cache.
+    mtimes: list[int | None] = []
     for fp in source_files:
-        with contextlib.suppress(OSError):
-            max_mtime = max(max_mtime, fp.stat().st_mtime)
+        try:
+            mtimes.append(fp.stat().st_mtime_ns)
+        except OSError:
+            mtimes.append(None)
 
     from robothor.engine.capabilities import capability_block
     from robothor.engine.skills import skill_catalog_fingerprint
@@ -1804,7 +1808,7 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
     interactive = config.delivery_mode != DeliveryMode.NONE or not config.cron_expr
     capabilities = capability_block(config)
     skill_stamp = (skill_catalog_fingerprint(), config.skills)
-    stamp: tuple[Any, ...] = (max_mtime, skill_stamp, capabilities, granted_tools, interactive)
+    stamp: tuple[Any, ...] = (tuple(mtimes), skill_stamp, capabilities, granted_tools, interactive)
 
     cached = _prompt_cache.get(cache_key)
     if cached and cached[0] == stamp:
@@ -1911,7 +1915,7 @@ def bootstrap_chars_with_operator(config: AgentConfig, workspace: Path, text: st
     for relative in [config.instruction_file, *config.bootstrap_files]:
         path = (workspace / relative).resolve() if relative else None
         if path is not None and str(path).startswith(root) and path.is_file():
-            total += len(path.read_text())
+            total += len(path.read_text(errors="replace"))
     return total + len(operator_section(text))
 
 

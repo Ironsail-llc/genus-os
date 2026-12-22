@@ -1080,10 +1080,12 @@ the plugin's updates. So the agent panel shows it read-only, and beneath it a
 * **History.** Every save is kept, fifty deep, in
   `brain/agents/<id>.d/.history/` with who saved it and when; a version
   edited on disk outside the dashboard is kept before a save replaces it.
-  The panel's History list compares any version with the current text, and
+  Like the file itself, the history is never read or written through a
+  symbolic link. The panel's History list compares any version with the current text, and
   Restore saves that version again as a normal save.
 * **Plugins never touch them.** A plugin may not declare
-  `brain/agents/<id>.d/operator.md` as a `files:` destination (install
+  `brain/agents/<id>.d/operator.md` or anything under
+  `brain/agents/<id>.d/.history/` as a `files:` destination (install
   refuses it before pip runs), and installing, upgrading or removing a plugin
   leaves the file as it is.
 * **Who may change them.** A tenant owner or admin, like every other route

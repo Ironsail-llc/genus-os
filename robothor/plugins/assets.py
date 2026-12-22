@@ -626,14 +626,14 @@ def _skill_files(base: Path, entries: list[Any]) -> list[FileDecl]:
 
 
 def _is_operator_fragment(parsed: str) -> bool:
-    """``brain/agents/<id>.d/operator.md``: the operator's, never a plugin's
-    (``robothor.engine.config.operator_fragment_path``)."""
+    """``brain/agents/<id>.d/operator.md`` and its ``.history/``: the
+    operator's, never a plugin's (``robothor.engine.config.operator_fragment_path``)."""
     parts = pathlib.PurePosixPath(parsed).parts
     return (
-        len(parts) == 4
+        len(parts) >= 4
         and parts[:2] == ("brain", "agents")
         and parts[2].endswith(".d")
-        and parts[3] == "operator.md"
+        and (parts[3:] == ("operator.md",) or parts[3] == ".history")
     )
 
 
