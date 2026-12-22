@@ -30,11 +30,8 @@ ROBOTHOR_WORKSPACE
 00000000-0000-0000-0000-000000000000
 11111111-2222-3333-4444-555555555555
 
-# Operational email addresses used in scripts (not test data)
-support@impetusrx.com
-robothor@ironsail.ai
+# The chart's published maintainer address (helm/genus-os/Chart.yaml)
 platform@ironsail.ai
-impetusrx.com
 
 # Package-manager metadata syntax (not an email address)
 pnpm@10.34.5
