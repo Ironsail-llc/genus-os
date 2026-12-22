@@ -1485,3 +1485,42 @@ class TestOwnerLockHold:
         assert len(connects) == 1
         locks = [s for s in statements if "advisory_lock" in s]
         assert locks and all("pg_try_advisory_lock(" in s for s in locks)
+
+
+class TestStopCancelsResumes:
+    @pytest.mark.asyncio
+    async def test_a_resumed_run_in_flight_is_left_running_for_the_next_start(
+        self, engine_config
+    ) -> None:
+        ledger, tools = Ledger(), Tools()
+        data = _three_tools()
+        data["steps"][1]["on_failure"] = "abort"
+        run_id, _ = await _interrupt_in_s2(engine_config, ledger, tools, data, crash=False)
+
+        engine = _engine(engine_config, ledger, tools, data)
+        tools.gate("slow")
+        tasks = await engine.resume_interrupted_runs()
+        await _until(tools.entered["slow"].is_set)
+
+        await engine.stop()
+
+        assert tasks and all(t.done() and t.cancelled() for t in tasks)
+        assert not engine._resuming
+        # Stopped, not finished: the next start resumes it again.
+        assert ledger.runs[run_id]["status"] == "running"
+        assert tools.count("last") == 0
+
+
+class TestDaemonStopsWorkflowResumes:
+    def test_the_daemon_stops_the_workflow_engine_before_the_pool_and_the_owner_lock(
+        self,
+    ) -> None:
+        import inspect
+
+        from robothor.engine import daemon
+
+        src = inspect.getsource(daemon.main)
+        stop_at = src.index("await workflow_engine.stop()")
+        assert src.index("await hooks.stop()") < stop_at
+        assert stop_at < src.index("await _shutdown_mcp_pool()")
+        assert stop_at < src.index("workflow_engine.release_owner()")
