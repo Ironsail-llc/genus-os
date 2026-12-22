@@ -308,14 +308,16 @@ def _snapshot_search_space(experiment_id: str, search_space: str, workspace: str
     if not files:
         return None
 
+    from robothor.engine.operator_paths import path_refusal
+
     snap_dir = _SNAPSHOT_BASE / experiment_id
     snap_dir.mkdir(parents=True, exist_ok=True)
 
     ws = Path(workspace)
     for rel_path in files:
         src = ws / rel_path
-        if src.exists():
-            dst = snap_dir / rel_path
+        dst = snap_dir / rel_path  # the id is the caller's, so this can be anywhere
+        if src.exists() and not path_refusal(dst):
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
