@@ -47,18 +47,19 @@ def _cursor(tenant_id: str, *, read_only: bool = False) -> Iterator[Any]:
         yield cur
 
 
-def keep(tenant_id: str, event: Waiting) -> None:
-    """Keep the event. One kept already, read off its stream again, stays as it is."""
+def keep(tenant_id: str, events: list[Waiting]) -> None:
+    """Keep the events, in their order. One kept already, read off its stream again,
+    stays as it is."""
     # The fields as ASCII JSON in a TEXT column: a payload may hold a NUL, which
     # neither JSONB nor TEXT takes as it is.
-    fields = json.dumps(event.fields)
+    rows = [(tenant_id, e.workflow_id, e.source, json.dumps(e.fields), e.at) for e in events]
     with _cursor(tenant_id) as cur:
-        cur.execute(
+        cur.executemany(
             "INSERT INTO workflow_waiting_events "
             "(tenant_id, workflow_id, source, fields, arrived_at) "
             "VALUES (%s, %s, %s, %s, to_timestamp(%s)) "
             "ON CONFLICT (tenant_id, workflow_id, source) DO NOTHING",
-            (tenant_id, event.workflow_id, event.source, fields, event.at),
+            rows,
         )
 
 

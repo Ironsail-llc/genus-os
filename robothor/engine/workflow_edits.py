@@ -153,6 +153,10 @@ class WorkflowEdits:
         state = self.state(workflow_id)
         return state.paused is not None or state.resumed is not None
 
+    def once_paused(self) -> list[str]:
+        """Every workflow that was ever paused, also one that is not loaded any more."""
+        return [workflow_id for workflow_id in self._states if self.ever_paused(workflow_id)]
+
     def schedule(self, workflow_id: str) -> Schedule | None:
         """The schedule an admin set, or None: the workflow's own is in force."""
         return self.state(workflow_id).schedule

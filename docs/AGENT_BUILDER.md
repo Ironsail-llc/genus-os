@@ -442,8 +442,14 @@ after a restart and after a newer version of the file.
   that waits for an approval. The workflow's events are kept in the database
   (`workflow_waiting_events`), without a limit, before the engine acknowledges
   them; this also holds for a workflow that otherwise drops events while it is
-  busy. Those already in its backlog in Redis stay there. On resume the backlog
-  runs on, then the kept events go back to it, oldest first.
+  busy. While the database does not answer they are put aside in Redis
+  (`robothor:workflow:aside:<tenant>:<workflow>`) and written to it afterwards.
+  Those already in its backlog in Redis stay there. On resume the backlog runs
+  on, then the kept events go back to it, oldest first.
+* **Changed by an update while paused.** The waiting events still run after the
+  resume when the new version of the file has no `hook` trigger any more. When
+  the workflow is gone or has another id, they are kept, and a warning in the
+  engine's log says at every start how many wait for which id.
 * **Another schedule.** It takes the place of every `cron` trigger in the file;
   the other triggers stay. A workflow without a `cron` trigger cannot be given
   one, and one whose schedule the deployment sets cannot be given another.

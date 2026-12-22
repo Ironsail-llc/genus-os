@@ -35,7 +35,9 @@ While an admin has a workflow paused (``robothor.engine.workflow_edits``) no run
 of it starts. Entries in the backlog stay there, and every event that arrives is
 kept in the database (:meth:`WorkflowBacklog.keep`), where no limit applies.
 After the resume the backlog runs first, then the kept events move into it,
-oldest first; until none is left, a new event is kept behind them.
+oldest first; until none is left, a new event is kept behind them. While the
+database is away a kept event is put aside in Redis instead, so that nobody
+waits for the database, and is written to it before any later one is.
 
 :meth:`WorkflowBacklog.stats` gives each workflow's depth and the age of its
 oldest entry; the deferral summary line and the doctor's ``deferred_runs``
@@ -64,11 +66,16 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import Callable
 
     from robothor.engine.deferrals import DeferredRuns
+    from robothor.engine.workflow_edits import Mark
 
 logger = logging.getLogger(__name__)
 
 #: Redis key prefix; the tenant and the workflow id complete the key.
 KEY_PREFIX = "robothor:workflow:backlog:"
+
+#: The same for the stream of events put aside. It is not a backlog: what is in
+#: it goes into the database before it runs.
+ASIDE_PREFIX = "robothor:workflow:aside:"
 
 #: Entries one workflow's backlog holds: no more than an event stream holds
 #: (``EVENT_BUS_MAXLEN``), the budget Redis's memory is sized for. Each entry
@@ -101,6 +108,9 @@ STOP_DRAIN_SECONDS = 20
 #: read off its stream twice runs once.
 TAKEN_SECONDS = 2 * 3600
 
+#: How long the database gets to answer before an event is put aside.
+DATABASE_SECONDS = 5.0
+
 #: Kept events moved into the backlog at once, and how long Redis then gets to
 #: have them on its disk (it syncs every second) before the database forgets them.
 MOVE_EVENTS = 100
@@ -111,6 +121,8 @@ STREAM_FIELD = "_backlog_stream"
 TYPE_FIELD = "_backlog_event_type"
 # When an event of a pause arrived: its entry's id only says when it was moved here.
 ARRIVED_FIELD = "_backlog_arrived_at"
+# Which event it is (``Waiting.source``), for one that was put aside.
+SOURCE_FIELD = "_backlog_source"
 
 # Retry bookkeeping an older engine put on a requeued copy; not part of the event.
 _INTERNAL_FIELDS = frozenset(
@@ -145,6 +157,10 @@ def backlog_key(tenant_id: str, workflow_id: str) -> str:
     return f"{KEY_PREFIX}{tenant_id}:{workflow_id}"
 
 
+def _aside_key(tenant_id: str, workflow_id: str) -> str:
+    return f"{ASIDE_PREFIX}{tenant_id}:{workflow_id}"
+
+
 def _taken_key(tenant_id: str, workflow_id: str) -> str:
     """The sorted set of events a backlog has taken: source -> known until (epoch)."""
     return backlog_key(tenant_id, workflow_id) + ":taken"
@@ -152,6 +168,10 @@ def _taken_key(tenant_id: str, workflow_id: str) -> str:
 
 def _text(v: Any) -> str:
     return v.decode() if isinstance(v, bytes) else str(v)
+
+
+def _texts(raw: dict[Any, Any]) -> dict[str, str]:
+    return {_text(k): _text(v) for k, v in raw.items()}
 
 
 def entry_age(msg_id: str, now: float) -> float:
@@ -240,6 +260,13 @@ class WorkflowBacklog:
         self._stopping = False
         # Runs waiting for a paused workflow; stop() does not wait for them.
         self._parked: set[asyncio.Task[Any]] = set()
+        # The resume since which none of a workflow's kept events was left: until
+        # the next pause its events need no look at the database.
+        self._caught_up: dict[str, Mark | None] = {}
+        # Calls of the database that got no answer yet, and when it may be asked
+        # again after one that failed.
+        self._unanswered: set[asyncio.Future[Any]] = set()
+        self._ask_again = 0.0
 
     def bind(self, redis_client: Any) -> None:
         self._redis = redis_client
@@ -362,39 +389,99 @@ class WorkflowBacklog:
         envelope: dict[str, Any],
         source: str = "",
     ) -> bool:
-        """Keep the event in the database if the workflow is paused, or if events
-        of a pause are still there for it to run behind. False: it goes the usual way.
+        """Keep the event if the workflow is paused, or if events of a pause are
+        still there for it to run behind. False: it goes the usual way.
 
-        Returns once the event is safe, however long the database is away: the
-        caller acknowledges it only then.
+        It is kept in the database, or put aside in Redis while that is away.
+        Returns once the event is safe in one of them: the caller acknowledges
+        it only then.
         """
         if self._redis is None:
             self._redis = redis_client
         edits = self._engine().edits
         event = _entry(wf.id, stream, event_type, envelope, source or uuid.uuid4().hex)
         while True:
-            paused = await edits.pause_of(wf.id) is not None
-            if not paused and not edits.ever_paused(wf.id):
-                return False
+            state = await edits.refresh(wf.id)
+            if state.paused is None and state.resumed == self._caught_up.get(wf.id):
+                return False  # never paused, or nothing is left of it
             try:
-                if not paused and not await self._kept(wf.id, 1):
+                await self._write_down(wf.id)
+                if state.paused is None and not await self._kept(wf.id, 1):
+                    # Not noted while another replica may be keeping one, or a
+                    # write that was given up may still get through.
+                    if not _ha() and not self._unanswered:
+                        self._caught_up[wf.id] = state.resumed
                     return False
                 if not await self._taken(wf.id, source):
-                    await asyncio.to_thread(workflow_waiting.keep, self.tenant_id, event)
-                    self._start(wf.id)
-                return True
+                    await self._database(workflow_waiting.keep, [event])
             except Exception as e:
-                logger.error(
-                    "Workflow %s: an event has to wait and could not be kept, retrying in %ds: %s",
+                logger.warning(
+                    "Workflow %s: the database did not take an event that has to wait: %r",
                     wf.id,
-                    int(ERROR_RETRY_SECONDS),
                     e,
                 )
-            await asyncio.sleep(ERROR_RETRY_SECONDS)
+                try:
+                    await self._put_aside(event)
+                except Exception as error:
+                    logger.error(
+                        "Workflow %s: an event has to wait and could not be kept, "
+                        "retrying in %ds: %r",
+                        wf.id,
+                        int(ERROR_RETRY_SECONDS),
+                        error,
+                    )
+                    await asyncio.sleep(ERROR_RETRY_SECONDS)
+                    continue
+            self._caught_up.pop(wf.id, None)
+            self._start(wf.id)
+            return True
+
+    async def _database(self, call: Callable[..., Any], *args: Any) -> Any:
+        """A call of ``workflow_waiting``, given up when it gets no answer.
+
+        After one that failed the database is left alone for a moment: every
+        event of the engine waits behind the one that asks.
+        """
+        if time.monotonic() < self._ask_again:
+            raise ConnectionError("the database did not answer a moment ago")
+        asked = asyncio.ensure_future(asyncio.to_thread(call, self.tenant_id, *args))
+        self._unanswered.add(asked)
+        asked.add_done_callback(self._unanswered.discard)
+        try:
+            async with asyncio.timeout(DATABASE_SECONDS):
+                return await asyncio.shield(asked)  # its thread goes on in any case
+        except Exception:
+            self._ask_again = time.monotonic() + ERROR_RETRY_SECONDS
+            raise
 
     async def _kept(self, workflow_id: str, limit: int) -> list[Waiting]:
         """The oldest events of a pause that are still in the database."""
-        return await asyncio.to_thread(workflow_waiting.oldest, self.tenant_id, workflow_id, limit)
+        found: list[Waiting] = await self._database(workflow_waiting.oldest, workflow_id, limit)
+        return found
+
+    async def _put_aside(self, event: Waiting) -> None:
+        key = _aside_key(self.tenant_id, event.workflow_id)
+        if int(await self._redis.xlen(key) or 0) >= MAX_BACKLOG:
+            raise OverflowError("as many events are put aside as Redis has room for")
+        own = {SOURCE_FIELD: event.source, ARRIVED_FIELD: str(event.at)}
+        await self._redis.xadd(key, {**event.fields, **own})
+
+    async def _write_down(self, workflow_id: str) -> None:
+        """Move what was put aside into the database, oldest first.
+
+        An event leaves Redis once the database has it. Should it get there
+        twice (two replicas, or an answer that was lost), its ``source`` makes
+        it one row, and one that has run meanwhile is found taken.
+        """
+        key = _aside_key(self.tenant_id, workflow_id)
+        while entries := await self._redis.xrange(key, count=MOVE_EVENTS):
+            events = []
+            for _, raw in entries:
+                fields = _texts(raw)
+                source, at = fields.pop(SOURCE_FIELD), float(fields.pop(ARRIVED_FIELD))
+                events.append(Waiting(workflow_id, source, fields, at))
+            await self._database(workflow_waiting.keep, events)
+            await self._redis.xdel(key, *(msg_id for msg_id, _ in entries))
 
     async def _move_kept(self, workflow_id: str) -> bool:
         """Move the oldest kept events to the backlog, which has been read to its end.
@@ -404,6 +491,7 @@ class WorkflowBacklog:
         that, or another replica took over, the event is found taken and is not
         moved twice.
         """
+        await self._write_down(workflow_id)
         events = await self._kept(workflow_id, MOVE_EVENTS)
         if not events:
             return False
@@ -421,7 +509,7 @@ class WorkflowBacklog:
             await asyncio.sleep(MOVE_SYNC_SECONDS)
             if None in await self._redis.zmscore(taken, sources):
                 return True  # Redis went down and lost them: they are moved again
-        await asyncio.to_thread(workflow_waiting.remove, self.tenant_id, [e.id for e in events])
+        await self._database(workflow_waiting.remove, [e.id for e in events])
         await self._redis.zadd(taken, dict.fromkeys(sources, time.time() + TAKEN_SECONDS))
         return True
 
@@ -445,6 +533,29 @@ class WorkflowBacklog:
             # Under HA the leader may be another replica's writes away.
             if depth or _ha():
                 self._start(workflow_id)
+        await self._name_the_gone()
+
+    async def _name_the_gone(self) -> None:
+        """Warn of a workflow that an update removed or renamed while events wait for it."""
+        engine = self._engine()
+        gone = [i for i in engine.edits.once_paused() if engine.get_workflow(i) is None]
+        if not gone:
+            return
+        try:
+            kept = await self._database(workflow_waiting.counts)
+            for workflow_id in gone:
+                waiting, _ = kept.get(workflow_id, (0, 0.0))
+                for key in (self.key(workflow_id), _aside_key(self.tenant_id, workflow_id)):
+                    waiting += int(await self._redis.xlen(key) or 0)
+                if waiting:
+                    logger.warning(
+                        "Workflow %s was paused and is no longer there; %d events wait for it "
+                        "and run once a workflow with that id is loaded and resumed",
+                        workflow_id,
+                        waiting,
+                    )
+        except Exception as e:
+            logger.warning("Not known whether events wait for %s: %r", ", ".join(gone), e)
 
     async def stop(self, timeout: float = STOP_DRAIN_SECONDS) -> None:
         """Stop starting runs; give those in flight ``timeout`` seconds, then cancel them.
@@ -474,6 +585,7 @@ class WorkflowBacklog:
         self._chains.clear()
         self._admitted.clear()
         self._rewind.clear()
+        self._caught_up.clear()
         self._stopping = False
 
     def _start(self, workflow_id: str) -> None:
@@ -525,10 +637,12 @@ class WorkflowBacklog:
             if not entries:
                 try:
                     edits = self._engine().edits
-                    if await edits.pause_of(workflow_id) is not None:
+                    state = await edits.refresh(workflow_id)
+                    if state.paused is not None:
                         await edits.wait_while_paused(workflow_id)
                         continue  # days may have passed: look again at everything
-                    if edits.ever_paused(workflow_id) and await self._move_kept(workflow_id):
+                    left = state.resumed != self._caught_up.get(workflow_id)
+                    if left and await self._move_kept(workflow_id):
                         continue
                 except Exception as e:
                     logger.warning(
@@ -550,7 +664,7 @@ class WorkflowBacklog:
             before, cursor = cursor, "(" + msg_id
             if msg_id in inflight:
                 continue  # started here already, still running or not yet removed
-            fields = {_text(k): _text(v) for k, v in raw.items()}
+            fields = _texts(raw)
             try:
                 started = await self._redis.hget(self.started_key(workflow_id), msg_id)
                 if started is not None:
@@ -867,6 +981,10 @@ def waiting_events(
     out: dict[str, tuple[int, float]] = {}
     for workflow_id in workflow_ids:
         count, since = kept.get(workflow_id, (0, math.inf))
+        aside = _aside_key(tenant_id, workflow_id)
+        for _, raw in client.xrange(aside, count=1):
+            count += int(client.xlen(aside))
+            since = min(since, float(_texts(raw)[ARRIVED_FIELD]))
         key = backlog_key(tenant_id, workflow_id)
         depth = int(client.xlen(key) or 0)
         if depth:
@@ -882,7 +1000,7 @@ def waiting_events(
             count += depth - running
             for raw_id, raw in client.xrange(key, min="-", max="+", count=running + 1):
                 if _text(raw_id) not in started:
-                    fields = {_text(k): _text(v) for k, v in raw.items()}
+                    fields = _texts(raw)
                     written = int(_text(raw_id).split("-", 1)[0]) / 1000
                     since = min(since, float(fields.get(ARRIVED_FIELD, written)))
                     break
