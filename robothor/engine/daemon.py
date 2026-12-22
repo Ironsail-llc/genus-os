@@ -2007,6 +2007,7 @@ async def main() -> int:
 
     await scheduler.stop()
     await hooks.stop()
+    await workflow_engine.stop()  # resumed runs stay running, for the next start
     if bot is not None:
         await bot.stop(polling_stop_timeout=POLLING_STOP_TIMEOUT_SECONDS)
     if slack_bot is not None:

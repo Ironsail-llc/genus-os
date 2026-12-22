@@ -631,6 +631,16 @@ class WorkflowEngine:
         """Give up this process's liveness lock (the daemon, last thing on shutdown)."""
         self._resume_store.release()
 
+    async def stop(self) -> None:
+        """Cancel the resumes under way and wait for them (the daemon, on shutdown).
+
+        A cancelled resume leaves its run ``running``, to be resumed at the next start.
+        """
+        tasks = list(self._resuming.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     @property
     def _rate_slots(self) -> dict[str, float]:
         """Run id -> the limiter slot its first tool call was given before the
