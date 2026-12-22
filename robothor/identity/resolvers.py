@@ -29,7 +29,7 @@ from psycopg2.extras import RealDictCursor
 from robothor.auth.accounts import get_account_by_id
 from robothor.db.connection import get_connection
 from robothor.engine.permissions import resolve_accessible_tenants
-from robothor.engine.users import lookup_user
+from robothor.engine.users import forget_user, lookup_user
 from robothor.identity.context import IdentityContext
 
 if TYPE_CHECKING:
@@ -54,6 +54,7 @@ def resolve_identity(
     tenant_id: str,
     *,
     negative_ttl_seconds: float | None = None,
+    fresh: bool = False,
 ) -> IdentityContext | None:
     """Resolve a channel-native identifier to an ``IdentityContext``.
 
@@ -66,6 +67,11 @@ def resolve_identity(
     identity that no longer exists, and that is what
     ``/api/admin/identities/reload`` is for.
 
+    ``fresh`` reads the record as it is now, past this cache and the Telegram
+    lookup's own, for a caller about to decide an authority on it. What it
+    finds replaces the cached answer. A miss is not remembered: it may be a
+    read that failed, and would hide the person from their next message.
+
     Returns ``None`` for an identifier with no matching account/user/binding
     row, or if resolution fails for any reason — never raises. A channel with
     no dedicated resolver is no longer a special case: it falls to
@@ -73,12 +79,16 @@ def resolve_identity(
     and returns ``None`` when there is nothing there.
     """
     cache_key = (channel, identifier, tenant_id)
+    if fresh:
+        _cache.pop(cache_key, None)
+        if channel == "telegram":
+            forget_user(identifier, tenant_id)
     cached = _cache.get(cache_key)
     if cached is not None:
         value, expires_at = cached
         if time.monotonic() < expires_at:
             return value
-        del _cache[cache_key]
+        _cache.pop(cache_key, None)
 
     try:
         result = resolver_for(channel)(identifier, tenant_id)
@@ -86,6 +96,8 @@ def resolve_identity(
         logger.exception("resolve_identity: resolver for channel %r failed", channel)
         result = None
 
+    if result is None and fresh:
+        return None
     ttl = _CACHE_TTL_SECONDS
     if result is None and negative_ttl_seconds is not None:
         ttl = min(ttl, max(0.0, negative_ttl_seconds))
