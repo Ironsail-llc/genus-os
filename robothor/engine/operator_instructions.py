@@ -26,7 +26,7 @@ import json
 import logging
 import re
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
@@ -164,12 +164,17 @@ def _meta(agent_id: str, stamp: str) -> dict[str, Any]:
         data = json.loads(_history_path(agent_id, f"{stamp}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, ManifestError):
         data = {}
-    return {key: str(data.get(key) or "") for key in ("actor", "at", "reason")}
+    said: dict[str, Any] = {key: str(data.get(key) or "") for key in ("actor", "at", "reason")}
+    said["nothing_yet"] = data.get("nothing_yet") is True
+    return said
 
 
 def _versions(agent_id: str) -> list[Path]:
-    """Saved versions, newest first."""
-    directory = _history_path(agent_id)
+    """Saved versions, newest first. None through a link, which is not followed."""
+    try:
+        directory = _history_path(agent_id)
+    except ManifestError:
+        return []
     if not directory.is_dir():
         return []
     found = [
@@ -179,7 +184,10 @@ def _versions(agent_id: str) -> list[Path]:
 
 
 def operator_history(agent_id: object) -> list[dict[str, Any]]:
-    """Every kept version, newest first: stamp, who saved it, when, why, its size."""
+    """Every kept version, newest first: stamp, who saved it, when, why, its size.
+
+    ``nothing_yet`` marks the empty one that stands for before the first save.
+    """
     agent_id = store.safe_id(agent_id)
     try:
         return [
@@ -206,14 +214,24 @@ def read_operator_version(agent_id: object, stamp: object) -> dict[str, Any]:
 # ─── Writing ─────────────────────────────────────────────────────────
 
 
-def _record(agent_id: str, text: str, actor: str, moment: datetime, reason: str = "") -> None:
+def _record(
+    agent_id: str,
+    text: str,
+    actor: str,
+    moment: datetime,
+    reason: str = "",
+    *,
+    nothing_yet: bool = False,
+) -> None:
     """Keep one version in the ring. Best-effort: losing a history entry is a
     smaller harm than refusing the save the operator asked for."""
     try:
         _history_path(agent_id).mkdir(parents=True, exist_ok=True)
         stamp = _stamp(moment)
         _history_path(agent_id, f"{stamp}.md").write_text(text, encoding="utf-8")
-        meta = {"actor": actor, "at": moment.isoformat(), "reason": reason}
+        meta: dict[str, Any] = {"actor": actor, "at": moment.isoformat(), "reason": reason}
+        if nothing_yet:
+            meta["nothing_yet"] = True
         _history_path(agent_id, f"{stamp}.json").write_text(json.dumps(meta), encoding="utf-8")
         for stale in _versions(agent_id)[OPERATOR_HISTORY_DEPTH:]:
             stale.unlink(missing_ok=True)
@@ -247,19 +265,24 @@ def write_operator(
     with _SAVING:
         # Undecodable bytes are kept as replacement characters, not a 500: the
         # history stays text, and the save the operator asked for goes ahead.
-        current = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
-        if written_from is not None and written_from != read_stamp(current or ""):
+        exists = path.is_file()
+        current = path.read_text(encoding="utf-8", errors="replace") if exists else ""
+        if written_from is not None and written_from != read_stamp(current):
             raise ManifestError(
                 409,
                 "these standing instructions changed since they were read: read them again "
                 "(read_agent_instructions) and make the change in that text",
             )
-        if current is not None:
-            newest = _versions(agent_id)[:1]
-            if not newest or newest[0].read_text(encoding="utf-8", errors="replace") != current:
-                # Edited outside the dashboard (or saved before history existed).
-                moment = datetime.fromtimestamp(path.stat().st_mtime, UTC)
-                _record(agent_id, current, "", moment)
+        newest = _versions(agent_id)[:1]
+        if not newest or newest[0].read_text(encoding="utf-8", errors="replace") != current:
+            # Edited outside the dashboard (or saved before history existed). With
+            # no file it is the empty text, so that the first save can be undone.
+            moment = (
+                datetime.fromtimestamp(path.stat().st_mtime, UTC)
+                if exists
+                else _now() - timedelta(microseconds=1)
+            )
+            _record(agent_id, current, "", moment, nothing_yet=not (exists or newest))
         try:
             store.write_atomically(path, text)
         except OSError as error:

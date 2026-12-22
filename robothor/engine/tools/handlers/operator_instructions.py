@@ -41,6 +41,7 @@ RECENT_VERSIONS = 10
 
 _PANEL = "the agent's panel in the dashboard, under Standing instructions"
 _BY_HAND = "edited outside the dashboard and the chat"
+_NOBODY = "nobody: there was nothing yet"
 
 #: What the page says of the same agent (``standing-instructions.tsx``).
 _PINNED = (
@@ -84,7 +85,7 @@ def _read(args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:
     listed = [
         {
             "version": row["stamp"],
-            "saved_by": row["actor"] or _BY_HAND,
+            "saved_by": _NOBODY if row["nothing_yet"] else row["actor"] or _BY_HAND,
             "saved_at": row["at"],
             "characters": row["chars"],
             "reason": row["reason"],

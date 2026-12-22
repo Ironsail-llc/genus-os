@@ -39,6 +39,11 @@ function when(iso: string | null | undefined): string {
     : date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
+function savedBy(version: StandingVersion): string {
+  if (version.nothing_yet) return "Nothing yet";
+  return version.actor || "Edited outside the dashboard";
+}
+
 interface Compared {
   stamp: string;
   text: string;
@@ -238,7 +243,7 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
                   className="flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
                   <span className="text-foreground">
-                    {`${version.actor || "Edited outside the dashboard"} · ${when(version.at)}`}
+                    {`${savedBy(version)} · ${when(version.at)}`}
                     <span className="text-muted-foreground">{` · ${NUMBER.format(version.chars)} characters`}</span>
                   </span>
                   <Button variant="outline" size="xs" onClick={() => void compare(version.stamp)}>

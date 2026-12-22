@@ -503,6 +503,8 @@ export interface StandingVersion {
   actor: string;
   at: string;
   chars: number;
+  /** The empty text from before the first save, which nobody wrote. */
+  nothing_yet?: boolean;
 }
 
 export interface DiffLine {
