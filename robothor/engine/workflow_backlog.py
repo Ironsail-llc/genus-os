@@ -160,11 +160,16 @@ def workflow_event(stream: str, envelope: dict[str, Any]) -> dict[str, Any]:
 def _finished(
     runs: set[asyncio.Task[None]], slots: asyncio.Semaphore
 ) -> Callable[[asyncio.Task[None]], None]:
-    """The done callback of one backlog run: forget it and free its slot."""
+    """The done callback of one backlog run: forget it and free its slot.
+
+    A cancelled run keeps its slot: only an engine stop cancels one, and the
+    next event must not start ahead of the run the stop left to resume.
+    """
 
     def done(task: asyncio.Task[None]) -> None:
         runs.discard(task)
-        slots.release()
+        if not task.cancelled():
+            slots.release()
 
     return done
 
