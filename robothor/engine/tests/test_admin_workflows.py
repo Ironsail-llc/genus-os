@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import quote
@@ -145,6 +146,7 @@ async def _row(app: Any, workflow_id: str) -> dict[str, Any]:
 
 
 AS_ALICE = {"requested_by": ALICE}
+PAUSED = "This workflow is paused. Resume it to run it."
 #: What the row gives for the shipped schedule, and a change of it gives back.
 SHIPPED = {"written_from": "0 6 * * * America/New_York"}
 CHANGES: list[tuple[str, str, dict[str, Any]]] = [
@@ -181,6 +183,17 @@ class TestOverview:
         await _call(app, "GET", BASE)
         await probe.settle()
         probe.assert_loop_free()
+
+    async def test_names_that_are_not_read_in_time_are_left_out(self, app, monkeypatch):
+        await _call(app, "POST", f"{BASE}/order-flow/pause", AS_ALICE)
+        monkeypatch.setattr("robothor.engine.workflow_control._READ_SECONDS", 0.05)
+        monkeypatch.setattr(
+            "robothor.engine.workflow_control.named", lambda rows: time.sleep(1) or rows
+        )
+        asked = time.monotonic()
+        paused = (await _row(app, "order-flow"))["paused"]
+        assert time.monotonic() - asked < 0.9
+        assert (paused["by"], paused["by_name"]) == (ALICE, "")
 
 
 class TestPause:
@@ -256,6 +269,17 @@ class TestRunNow:
         assert answer.json()["status"] == "completed", answer.text
         assert len(set(callers)) == 1
 
+    async def test_a_step_that_names_the_event_finds_it_empty(self, app):
+        """Not the text of its template: that is what the tool would work on."""
+        step = {"id": "s", "type": "tool", "tool_name": "find_order"}
+        step["tool_args"] = {"number": "{{ event.payload.number }}"}
+        trigger = FLOWS["order-flow"]
+        data = {"id": "order-flow", "triggers": [trigger], "steps": [step]}
+        app.engine._workflows["order-flow"] = parse_workflow(data)
+        app.engine.runner.registry.execute = AsyncMock(return_value={"error": "no number"})
+        await _call(app, "POST", f"{BASE}/order-flow/run", AS_ALICE)
+        assert app.engine.runner.registry.execute.await_args.args == ("find_order", {"number": ""})
+
     async def test_a_long_run_is_answered_before_it_ends(self, app, monkeypatch):
         monkeypatch.setattr("robothor.engine.workflow_control.START_GRACE_SECONDS", 0.05)
         go_on = asyncio.Event()
@@ -272,8 +296,7 @@ class TestRunNow:
     async def test_a_paused_workflow_says_why_it_does_not_run(self, app):
         await _call(app, "POST", f"{BASE}/order-flow/pause", AS_ALICE)
         answer = await _call(app, "POST", f"{BASE}/order-flow/run", AS_ALICE)
-        assert answer.status_code == 409
-        assert "paused" in answer.json()["detail"]
+        assert (answer.status_code, answer.json()) == (409, {"detail": PAUSED})
 
     async def test_a_workflow_that_is_running_says_so(self, app):
         app.engine.execute = AsyncMock(
@@ -297,14 +320,14 @@ class TestTheEngineSOwnRoutes:
         (cron,) = by_id["nightly-report"]["triggers"]
         assert (cron["cron"], cron["timezone"]) == ("30 14 * * *", "Europe/London")
         assert by_id["nightly-report"]["paused"] is None
-        assert by_id["order-flow"]["paused"].startswith("This workflow is paused (since ")
+        assert by_id["order-flow"]["paused"] == PAUSED
 
     async def test_execute_does_not_say_started_while_paused(self, app, monkeypatch):
         execute = AsyncMock()
         monkeypatch.setattr(app.engine, "execute", execute)
         await _call(app, "POST", f"{BASE}/order-flow/pause", AS_ALICE)
         answer = (await _call(app, "POST", "/api/workflows/order-flow/execute")).json()
-        assert answer["error"].startswith("This workflow is paused (since ")
+        assert answer["error"] == PAUSED
         execute.assert_not_called()
 
         await _call(app, "POST", f"{BASE}/order-flow/resume", AS_ALICE)

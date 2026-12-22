@@ -30,6 +30,33 @@ def test_workflow_run_detail_query_valid(db_conn, monkeypatch):
     )
 
 
+def test_a_run_that_never_got_a_place_is_listed_where_it_belongs(db_conn, monkeypatch):
+    """One that failed at once, or still waits for a free place, has no start time."""
+
+    @contextmanager
+    def _fake():
+        yield db_conn
+
+    monkeypatch.setattr(workflows, "get_connection", _fake)
+    tenant = "test-tenant-not-started"
+    with db_conn.cursor() as cur:
+        cur.execute("INSERT INTO crm_tenants (id, display_name) VALUES (%s, %s)", (tenant, "Test"))
+        for minutes_ago in range(25, 0, -1):
+            cur.execute(
+                "INSERT INTO workflow_runs (tenant_id, workflow_id, trigger_type, status, "
+                "started_at, created_at) VALUES (%s, 'order-flow', 'hook', 'completed', "
+                "now() - %s * interval '1 minute', now() - %s * interval '1 minute')",
+                (tenant, minutes_ago, minutes_ago),
+            )
+        cur.execute(
+            "INSERT INTO workflow_runs (tenant_id, workflow_id, trigger_type, status) "
+            "VALUES (%s, 'order-flow', 'manual', 'failed')",
+            (tenant,),
+        )
+    listed = workflows._workflow_runs("order-flow", 20, tenant)
+    assert [r["status"] for r in listed] == ["failed"] + ["completed"] * 19
+
+
 def test_a_run_started_by_hand_names_the_person(db_conn, monkeypatch):
     """``trigger_detail`` holds the account; the list and the detail give its name."""
 

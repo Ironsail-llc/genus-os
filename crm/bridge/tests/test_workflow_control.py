@@ -121,12 +121,20 @@ class TestAChange:
         assert answer.status_code == 403
         assert engine.calls == []
 
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            (409, {"detail": "This workflow is paused. Resume it to run it."}),
+            # An admin a minute ago: the token still says so, the account does not.
+            (403, {"detail": "only an owner or admin can do this"}),
+        ],
+    )
     def test_a_refusal_keeps_its_reason_and_is_not_audited(
-        self, engine, audit, method, action, body, event, details
+        self, engine, audit, method, action, body, event, details, refusal
     ):
-        engine.answer = (409, {"detail": "This workflow is paused. Resume it to run it."})
+        engine.answer = refusal
         answer = _client().request(method, f"{URL}/{action}", json=body)
-        assert (answer.status_code, answer.json()) == engine.answer
+        assert (answer.status_code, answer.json()) == refusal
         audit.assert_not_called()
 
     def test_a_lost_answer_is_audited_as_an_error(
