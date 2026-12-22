@@ -61,11 +61,12 @@ class Kept:
             self.fail -= 1
             raise ConnectionError("the database is unreachable")
 
-    def keep(self, tenant_id: str, event: workflow_waiting.Waiting) -> None:
+    def keep(self, tenant_id: str, events: list[workflow_waiting.Waiting]) -> None:
         self._answer()
-        held = {(r.workflow_id, r.source) for r in self.rows}
-        if (event.workflow_id, event.source) not in held:
-            self.rows.append(dataclasses.replace(event, id=next(self._ids)))
+        for event in events:
+            held = {(r.workflow_id, r.source) for r in self.rows}
+            if (event.workflow_id, event.source) not in held:
+                self.rows.append(dataclasses.replace(event, id=next(self._ids)))
 
     def oldest(
         self, tenant_id: str, workflow_id: str, limit: int
@@ -571,17 +572,19 @@ async def test_events_wait_in_redis_while_the_database_is_away(instance, vt, kep
     await b.publish(2)
     await vt.settle()
     kept.fail = math.inf
-    await b.publish(3, start=2)
+    await b.publish(250, start=2)
     await vt.settle()
-    assert len(b.redis.acked) == 5, "safe, although the database takes nothing"
+    assert len(b.redis.acked) == 252, "safe, although the database takes nothing"
     kept.fail = 0
-    assert b.waiting() == (5, START)
-    await b.publish(2, start=5)
+    assert b.waiting() == (252, START)
+    vt.now += 60
+    await b.publish(2, start=252)
     await vt.run_until()
-    assert b.waiting() == (7, START)
+    assert b.waiting() == (254, START)
+    assert len(kept.rows) == 254, "where a pause has no limit"
     await b.resume()
     await vt.run_until()
-    assert b.handled() == _expected(7)
+    assert b.handled() == _expected(254)
     assert b.waiting() == (0, None)
 
 
@@ -645,25 +648,71 @@ async def test_once_nothing_is_left_of_a_pause_it_runs_without_the_database(inst
     assert b.handled() == _expected(7), "and the next pause is noticed"
 
 
-async def test_a_database_that_hangs_holds_an_event_up_for_a_moment_only(instance, vt, monkeypatch):
+@contextlib.contextmanager
+def _first_write_hangs(answered: asyncio.Event) -> Any:
+    """The first write to the table gets through only once ``answered`` is set. As in
+    a thread, giving it up does not stop it. Yields the writes that were asked for."""
+    asked: list[Any] = []
+
+    async def to_thread(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        first = fn is workflow_waiting.keep and not asked
+        if fn is workflow_waiting.keep:
+            asked.append(args)
+
+        async def work() -> Any:
+            if first:
+                await answered.wait()
+            return fn(*args, **kwargs)
+
+        return await asyncio.shield(asyncio.ensure_future(work()))
+
+    with (
+        patch.object(workflow_backlog, "DATABASE_SECONDS", 0.01, create=True),
+        patch("asyncio.to_thread", new=to_thread),
+    ):
+        yield asked
+
+
+async def test_a_database_that_hangs_holds_events_up_once_and_not_each_of_them(instance, vt):
     b = instance()
     await b.pause()
-    monkeypatch.setattr(workflow_backlog, "DATABASE_SECONDS", 0.01, raising=False)
-
-    async def hangs(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
-        if fn is workflow_waiting.keep:
-            await asyncio.get_running_loop().create_future()
-        return fn(*args, **kwargs)
-
-    with patch("asyncio.to_thread", new=hangs):
-        await b.publish(1)
+    with _first_write_hangs(asyncio.Event()) as asked:
+        await b.publish(20)
         await vt.settle()
         await _real_sleep(0.05)
         await vt.settle()
-        assert len(b.redis.acked) == 1
-    await b.resume()
+        assert len(b.redis.acked) == 20
+        assert len(asked) == 1
+        await b.resume()
+        await vt.run_until()
+    assert b.handled() == _expected(20)
+
+
+async def test_a_write_that_gets_through_after_its_event_has_run_does_not_run_it_again(
+    instance, vt
+):
+    b = instance()
+    await b.pause()
+    answered = asyncio.Event()
+    with _first_write_hangs(answered):
+        await b.publish(1)
+        await vt.settle()
+        await _real_sleep(0.05)
+        await b.resume()
+        for n in (1, 2):
+            await b.publish(1, start=n)
+            await vt.run_until()
+        assert b.handled() == _expected(3)
+        answered.set()
+        await vt.settle()
+    await b.publish(1, start=3)
     await vt.run_until()
-    assert b.handled() == _expected(1)
+    assert b.waiting() == (0, None)
+    vt.now += DAY
+    await b.pause()
+    await b.resume()
+    await vt.run_until(limit=2 * DAY)
+    assert b.handled() == _expected(4)
 
 
 async def test_an_event_the_database_took_without_saying_so_runs_once(
@@ -672,8 +721,8 @@ async def test_an_event_the_database_took_without_saying_so_runs_once(
     b = instance()
     await b.pause()
 
-    def broken(tenant_id: str, event: workflow_waiting.Waiting) -> None:
-        kept.keep(tenant_id, event)
+    def broken(tenant_id: str, events: list[workflow_waiting.Waiting]) -> None:
+        kept.keep(tenant_id, events)
         raise ConnectionError("the connection broke before the answer")
 
     monkeypatch.setattr(workflow_waiting, "keep", broken)
