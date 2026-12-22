@@ -660,8 +660,13 @@ class TestOperatorStandingInstructions:
     def _fragment(workspace):
         return workspace / "brain" / "agents" / "demo-agent.d" / "operator.md"
 
+    def _save(self, client, text, actor="alice"):
+        """As the page does: read it, then send back which text was read."""
+        read = client.get(self.URL).json()["read_stamp"]
+        return client.put(self.URL, json={"text": text, "actor": actor, "read_stamp": read})
+
     def test_a_save_is_read_back(self, client, seeded, workspace):
-        response = client.put(self.URL, json={"text": "Copy Bob on every reply.", "actor": "alice"})
+        response = self._save(client, "Copy Bob on every reply.")
 
         assert response.status_code == 200, response.text
         body = response.json()
@@ -675,8 +680,8 @@ class TestOperatorStandingInstructions:
         assert client.get(self.URL).json()["text"] == ""
 
     def test_history_lists_each_save_with_its_actor(self, client, seeded):
-        client.put(self.URL, json={"text": "First.", "actor": "alice"})
-        client.put(self.URL, json={"text": "Second.", "actor": "bob"})
+        self._save(client, "First.", "alice")
+        self._save(client, "Second.", "bob")
 
         history = client.get(f"{self.URL}/history").json()["history"]
 
@@ -685,6 +690,60 @@ class TestOperatorStandingInstructions:
         older = client.get(f"{self.URL}/history/{history[1]['stamp']}").json()
         assert older["text"] == "First."
 
+    def test_the_first_save_is_undone_by_restoring_the_empty_text_before_it(
+        self, client, seeded, workspace
+    ):
+        self._save(client, "First.")
+        before = client.get(f"{self.URL}/history").json()["history"][1]
+        text = client.get(f"{self.URL}/history/{before['stamp']}").json()["text"]
+
+        assert self._save(client, text).status_code == 200
+
+        assert client.get(self.URL).json()["text"] == ""
+        assert self._fragment(workspace).read_text() == ""
+
+    def test_a_save_is_refused_when_somebody_saved_since_the_page_read_it(
+        self, client, seeded, workspace
+    ):
+        """The panel was open while the main agent corrected the agent in the chat."""
+        from robothor.engine import operator_instructions
+
+        self._save(client, "Before.")
+        opened = client.get(self.URL).json()
+        operator_instructions.write_operator("demo-agent", "From the chat.", "bob", reason="Why.")
+        mine = {"text": "From the page.", "actor": "alice", "read_stamp": opened["read_stamp"]}
+
+        refused = client.put(self.URL, json=mine)
+
+        assert refused.status_code == 409
+        assert "changed since they were read" in refused.json()["detail"]
+        assert self._fragment(workspace).read_text() == "From the chat."
+        # The page says who and when, and saves over it once that was read.
+        now = client.get(self.URL).json()
+        assert (now["text"], now["last_change"]["actor"]) == ("From the chat.", "bob")
+        assert now["last_change"]["at"]
+        assert self._save(client, "From the page.").status_code == 200
+
+    def test_a_save_that_does_not_say_which_text_it_read_is_refused(
+        self, client, seeded, workspace
+    ):
+        """A page left open from before it sent that would overwrite unseen."""
+        self._save(client, "Before.")
+
+        refused = client.put(self.URL, json={"text": "After.", "actor": "alice"})
+
+        assert refused.status_code == 409
+        assert self._fragment(workspace).read_text() == "Before."
+
+    def test_the_answer_to_a_save_is_what_the_next_one_is_written_from(self, client, seeded):
+        saved = self._save(client, "First.").json()
+
+        again = {"text": "Second.", "actor": "alice", "read_stamp": saved["read_stamp"]}
+        assert client.put(self.URL, json=again).status_code == 200
+
+    def test_an_agent_nobody_corrected_has_no_last_change(self, client, seeded):
+        assert client.get(self.URL).json()["last_change"] is None
+
     def test_an_unknown_stamp_is_a_404_and_a_bad_one_a_422(self, client, seeded):
         assert client.get(f"{self.URL}/history/20260101T000000.000000Z").status_code == 404
         assert client.get(f"{self.URL}/history/not-a-stamp").status_code == 422
@@ -692,9 +751,7 @@ class TestOperatorStandingInstructions:
     def test_more_than_the_limit_is_a_422(self, client, seeded, workspace):
         from robothor.engine.operator_instructions import OPERATOR_MAX_CHARS
 
-        response = client.put(
-            self.URL, json={"text": "x" * (OPERATOR_MAX_CHARS + 1), "actor": "alice"}
-        )
+        response = self._save(client, "x" * (OPERATOR_MAX_CHARS + 1))
 
         assert response.status_code == 422
         assert not self._fragment(workspace).exists()
@@ -715,7 +772,7 @@ class TestOperatorStandingInstructions:
             "i" * (BOOTSTRAP_TOTAL_MAX_CHARS - 2_000)
         )
 
-        response = client.put(self.URL, json={"text": "o" * 10_000, "actor": "alice"})
+        response = self._save(client, "o" * 10_000)
 
         assert response.status_code == 422
         assert "limit" in str(response.json()["detail"])
@@ -791,8 +848,12 @@ class TestStandingInstructionsForAPinnedAgent:
     def test_a_pinned_agent_is_named_on_read_and_save(self, workspace, seeded, tools):
         client = TestClient(_bare_app(self._scheduler({"demo-agent"}), runner=MagicMock()))
 
-        assert client.get(self.URL).json()["pinned"] is True
-        saved = client.put(self.URL, json={"text": "Copy Bob.", "actor": "alice"})
+        read = client.get(self.URL).json()
+        assert read["pinned"] is True
+        saved = client.put(
+            self.URL,
+            json={"text": "Copy Bob.", "actor": "alice", "read_stamp": read["read_stamp"]},
+        )
         assert saved.status_code == 200, saved.text
         assert saved.json()["pinned"] is True
 
