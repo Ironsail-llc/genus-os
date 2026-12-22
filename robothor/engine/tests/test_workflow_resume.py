@@ -1649,6 +1649,29 @@ class TestStopKeepsTheBacklogInOrder:
         assert await redis.xlen(hooks.backlog.key("example-flow")) == 2
 
 
+class TestAnOperatorStopFreesTheSlot:
+    @pytest.mark.asyncio
+    async def test_a_run_cancelled_while_the_engine_runs_lets_the_next_event_start(
+        self, engine_config
+    ) -> None:
+        ledger, tools = Ledger(), Tools()
+        data = _three_tools(trigger="hook")
+        redis = FakeRedis(VirtualTime())
+        engine = _engine(engine_config, ledger, tools, data)
+        hooks = _hooks(engine_config, engine, redis)
+        gate = tools.gate("slow")
+        await _publish(hooks, redis, 2)
+        await _until(tools.entered["slow"].is_set)
+        assert tools.count("first") == 1
+
+        # An operator stop cancels the task the run's agent call runs in.
+        (run_task,) = hooks.backlog._runs["example-flow"]
+        run_task.cancel()
+        gate.set()
+        await _until(lambda: tools.count("first") == 2)  # the next event starts
+        await hooks.backlog.stop()
+
+
 class TestAStoppedEngineStartsNoResume:
     @pytest.mark.asyncio
     async def test_a_scan_or_a_backlog_resume_after_the_stop_starts_nothing(
