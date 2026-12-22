@@ -102,6 +102,7 @@ class FakeRedis:
         self.hashes: dict[str, dict[str, int]] = {}
         self.ttls: dict[str, int] = {}
         self.maps: dict[str, dict[bytes, bytes]] = {}
+        self.scores: dict[str, dict[bytes, float]] = {}
         self.acked: list[bytes] = []
         self._seq = itertools.count()
         self.on_retry: Any = None  # the consumer reading an engine's retry stream
@@ -179,6 +180,27 @@ class FakeRedis:
         held = self.maps.get(key, {})
         return sum(1 for f in fields if held.pop(self._b(f), None) is not None)
 
+    async def hkeys(self, key: str) -> list[bytes]:
+        return list(self.maps.get(key, {}))
+
+    # Sorted sets (the events a backlog has taken).
+    async def zadd(self, key: str, scores: dict[Any, float]) -> int:
+        self.scores.setdefault(key, {}).update({self._b(m): s for m, s in scores.items()})
+        return len(scores)
+
+    async def zscore(self, key: str, member: Any) -> float | None:
+        return self.scores.get(key, {}).get(self._b(member))
+
+    async def zremrangebyscore(self, key: str, low: Any, high: Any) -> int:
+        held = self.scores.get(key, {})
+        gone = [m for m, s in held.items() if float(low) <= s <= float(high)]
+        for member in gone:
+            del held[member]
+        return len(gone)
+
+    def pipeline(self, transaction: bool = True) -> FakePipeline:
+        return FakePipeline(self)
+
     async def scan_iter(self, match: str = "*", **kw: Any) -> Any:
         prefix = match.rstrip("*")
         for key in [k for k in self.streams if k.startswith(prefix)]:
@@ -186,6 +208,31 @@ class FakeRedis:
 
     def dlq(self) -> int:
         return len(self.streams.get(f"{STREAM}:dlq", []))
+
+
+class FakePipeline:
+    """MULTI/EXEC: the commands queue up, and all of them happen at ``execute``."""
+
+    def __init__(self, redis: FakeRedis) -> None:
+        self._redis = redis
+        self._queued: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    async def __aenter__(self) -> FakePipeline:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        self._queued.clear()
+
+    def __getattr__(self, name: str) -> Any:
+        def queue(*args: Any, **kwargs: Any) -> FakePipeline:
+            self._queued.append((name, args, kwargs))
+            return self
+
+        return queue
+
+    async def execute(self) -> list[Any]:
+        queued, self._queued = self._queued, []
+        return [await getattr(self._redis, name)(*a, **kw) for name, a, kw in queued]
 
 
 def _definition(**extra: Any) -> dict[str, Any]:
