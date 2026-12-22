@@ -16,6 +16,7 @@ import contextlib
 import ipaddress
 import json
 import logging
+import re
 import threading
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -711,6 +712,27 @@ def _is_loopback_url(url: str) -> bool:
         return False
 
 
+#: GPT-5.4 and later on litellm's ``openai`` route. Not ``responses/<model>``: that name asks
+#: for ``/v1/responses``.
+_GPT_5_4_OR_LATER = re.compile(r"(openai/(?!responses/)(.+/)?)?gpt-(5\.([4-9]|\d\d)|[6-9])")
+
+#: OpenAI's own API and Azure's. Both serve ``/v1/responses``.
+_RESPONSES_HOSTS = ("api.openai.com", "openai.azure.com", "services.ai.azure.com")
+
+
+def _belongs_on_chat_completions(wire_model: str, base_url: str) -> bool:
+    """A GPT-5.4-or-later call to an address that is not OpenAI's or Azure's.
+
+    litellm moves such a call to ``/v1/responses`` once it carries function tools and a
+    thinking level, whatever the address. OpenAI wants it there; any other endpoint is
+    declared as a chat completions server and answers 404.
+    """
+    host = (urlparse(base_url).hostname or "").lower()
+    if not host or any(host == own or host.endswith(f".{own}") for own in _RESPONSES_HOSTS):
+        return False
+    return _GPT_5_4_OR_LATER.match(wire_model) is not None
+
+
 def _effort_string(*, reduced: bool = False) -> str:
     if reduced:
         return "low"
@@ -906,6 +928,12 @@ def apply_endpoint_kwargs(
             if block.get("thinking") and spec.protocol is EndpointProtocol.ANTHROPIC:
                 block["temperature"] = 1.0
             kwargs.update(block)
+
+    if kwargs.get("reasoning_effort") and _belongs_on_chat_completions(wire_model, spec.base_url):
+        # litellm's own switch for a call that must keep its path.
+        kwargs["_skip_responses_api_bridge"] = True
+        # These models refuse a temperature beside a level, see ``drop_unsupported_sampling``.
+        kwargs.pop("temperature", None)
     return kwargs
 
 

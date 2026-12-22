@@ -84,6 +84,13 @@ When dispatching `endpoint/<id>/<model>`:
   - `ollama` -> `reasoning_effort` (for `ollama_chat/` thinking models)
   - `anthropic` -> native `thinking` block (`budget_tokens`) with `temperature: 1.0`
   - `none` -> strips all thinking/reasoning parameters
+- GPT-5.4 and later stay on `/v1/chat/completions` when the endpoint has an
+  address of its own. With tools and a `reasoning_effort`, LiteLLM would call
+  `/v1/responses` instead. They are sent no `temperature`, which they refuse
+  beside a `reasoning_effort`. On the hosts of OpenAI and Azure they still go to
+  `/v1/responses`, because OpenAI requires it. If your endpoint passes calls on
+  to OpenAI unchanged, list the model as `responses/<model>` to have it called
+  there too.
 - Credentials resolve through `KeyPool` via `api_key_env` (supporting `_2`, `_3`
   spare key rotation). When a custom `base_url` is configured without
   `api_key_env` on `openai`/`anthropic`/`gemini` — or on `litellm` for a keyed
