@@ -21,7 +21,7 @@ _os.environ["ROBOTHOR_DEFAULT_TENANT"] = "default"
 
 # Which part of the suite this process runs (see pytest_collection_modifyitems).
 # Taken out of the environment so a pytest that a test starts runs whole.
-_TEST_PART = _os.environ.pop("GENUS_TEST_PART", None)
+_TEST_PART = _os.environ.pop("CI_TEST_PART", None)
 
 # Pin the event bus to a test Redis namespace before any robothor import
 # resolves it. The platform default is PRODUCTION (db 0), so a plain `pytest`
@@ -67,7 +67,7 @@ with contextlib.suppress(Exception):
 
 
 def pytest_collection_modifyitems(config, items) -> None:
-    """Keep one part of the suite when ``GENUS_TEST_PART`` is ``n/total``.
+    """Keep one part of the suite when ``CI_TEST_PART`` is ``n/total``.
 
     CI runs the parts on separate machines. The part comes from the test's name
     without its parameters, so every machine agrees on it and a parameter whose
@@ -77,7 +77,7 @@ def pytest_collection_modifyitems(config, items) -> None:
         return
     number, _, total = _TEST_PART.partition("/")
     if not (number.isdigit() and total.isdigit() and 1 <= int(number) <= int(total)):
-        raise pytest.UsageError(f"GENUS_TEST_PART must be n/total, got {_TEST_PART!r}")
+        raise pytest.UsageError(f"CI_TEST_PART must be n/total, got {_TEST_PART!r}")
     keep, drop = [], []
     for item in items:
         name = item.nodeid.split("[", 1)[0]

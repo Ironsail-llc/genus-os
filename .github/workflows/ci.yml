@@ -205,7 +205,7 @@ jobs:
 
   # The unit suite, split across machines: whole, it took an hour, and one
   # failure cost another. conftest.py picks each part's tests from
-  # GENUS_TEST_PART; `test` below is the check branch protection requires.
+  # CI_TEST_PART; `test` below is the check branch protection requires.
   test-part:
     runs-on: ubuntu-26.04
     strategy:
@@ -260,7 +260,7 @@ jobs:
       # reproduces locally with the same `-p randomly --randomly-seed=N`.
       - name: Run this part of the Python unit suite
         env:
-          GENUS_TEST_PART: ${{ matrix.part }}/8
+          CI_TEST_PART: ${{ matrix.part }}/8
           COVERAGE_FILE: coverage-part-${{ matrix.part }}
         run: >-
           pytest tests/ robothor/
@@ -270,14 +270,14 @@ jobs:
           --cov=robothor
           --cov-report=
           -v
-      # Only a part that passed uploads, so `test` can count them.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: coverage-${{ matrix.python-version }}-${{ matrix.part }}
           path: coverage-part-${{ matrix.part }}
           if-no-files-found: error
           overwrite: true
-          retention-days: 3
+          # As long as someone may still press "Re-run failed jobs".
+          retention-days: 14
 
   # Required by branch protection as `test (3.12)`. It runs even when a part
   # failed, because GitHub counts a skipped required check as passed.
@@ -289,9 +289,17 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
-    env:
-      PARTS: 8
     steps:
+      # The jobs' own result, not a count of uploads: an upload left from an
+      # earlier attempt would stand in for a part that has since failed.
+      - name: Every part passed
+        env:
+          RESULT: ${{ needs.test-part.result }}
+        run: |
+          if [ "$RESULT" != success ]; then
+            echo "::error::A part of the unit suite failed ($RESULT). Open the failed test-part jobs."
+            exit 1
+          fi
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
@@ -301,18 +309,11 @@ jobs:
           pattern: coverage-${{ matrix.python-version }}-*
           path: parts
           merge-multiple: true
-      - name: Every part passed
-        run: |
-          passed=$(find parts -type f -name 'coverage-part-*' 2>/dev/null | wc -l)
-          if [ "$passed" -ne "$PARTS" ]; then
-            echo "::error::$passed of $PARTS parts passed. Open the failed test-part jobs for Python ${{ matrix.python-version }}."
-            exit 1
-          fi
       - name: Coverage of the whole suite
         run: |
           version=$(sed -n '/^name = "coverage"$/{n;s/version = "\(.*\)"/\1/p;}' uv.lock)
           pip install "coverage==$version"
-          coverage combine parts
+          coverage combine parts/coverage-part-*
           coverage report --skip-covered --show-missing --fail-under=60
 
   test-autonomy:
