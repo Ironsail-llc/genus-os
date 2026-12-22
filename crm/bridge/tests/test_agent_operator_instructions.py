@@ -9,6 +9,8 @@ What is held down here:
   operator as ``actor`` — never an actor the browser supplied;
 * the audit event carries identifiers only (the character count, a restored
   stamp), never the text;
+* the save says which text it was written from, so the engine can refuse one
+  that would overwrite somebody else's;
 * a hostile id or stamp is refused before it becomes part of an engine URL.
 
 The engine is the real one, served in-process against ``tmp_path``
@@ -63,6 +65,12 @@ def _fragment(workspace: Path) -> Path:
     return workspace / "brain" / "agents" / "demo-agent.d" / "operator.md"
 
 
+def _save(client, text: str, **more):
+    """As the page does: read it, then send back which text was read."""
+    read = client.get(URL).json()["read_stamp"]
+    return client.put(URL, json={"text": text, "read_stamp": read, **more})
+
+
 def test_every_route_calls_the_tenant_admin_gate_including_the_gets():
     import inspect
 
@@ -92,7 +100,7 @@ def test_a_service_token_cannot_save(controls_client_as_service, workspace, fake
 
 
 def test_a_save_is_forwarded_and_written_by_the_engine(client, workspace, fake_engine):
-    response = client.put(URL, json={"text": TEXT})
+    response = _save(client, TEXT)
 
     assert response.status_code == 200, response.text
     assert response.json()["text"] == TEXT
@@ -104,7 +112,7 @@ def test_a_save_is_forwarded_and_written_by_the_engine(client, workspace, fake_e
 
 
 def test_the_actor_is_the_signed_in_operator_not_the_browsers_claim(client, workspace, fake_engine):
-    assert client.put(URL, json={"text": TEXT, "actor": "mallory"}).status_code == 200
+    assert _save(client, TEXT, actor="mallory").status_code == 200
 
     history = client.get(f"{URL}/history").json()["history"]
 
@@ -112,8 +120,8 @@ def test_the_actor_is_the_signed_in_operator_not_the_browsers_claim(client, work
 
 
 def test_history_and_one_version_are_forwarded(client, workspace, fake_engine):
-    client.put(URL, json={"text": "First."})
-    client.put(URL, json={"text": "Second."})
+    _save(client, "First.")
+    _save(client, "Second.")
 
     history = client.get(f"{URL}/history").json()["history"]
     older = client.get(f"{URL}/history/{history[1]['stamp']}")
@@ -124,7 +132,7 @@ def test_history_and_one_version_are_forwarded(client, workspace, fake_engine):
 
 def test_the_save_is_audited_with_identifiers_only(client, workspace, fake_engine):
     with patch("routers.agent_operator_instructions.audited") as audit:
-        assert client.put(URL, json={"text": TEXT}).status_code == 200
+        assert _save(client, TEXT).status_code == 200
 
     assert audit.call_args.args[1] == EVENT
     assert audit.call_args.kwargs["action"] == "demo-agent"
@@ -133,20 +141,43 @@ def test_the_save_is_audited_with_identifiers_only(client, workspace, fake_engin
 
 
 def test_a_restore_names_the_version_it_restored(client, workspace, fake_engine):
-    client.put(URL, json={"text": "First."})
-    client.put(URL, json={"text": "Second."})
+    _save(client, "First.")
+    _save(client, "Second.")
     stamp = client.get(f"{URL}/history").json()["history"][1]["stamp"]
 
     with patch("routers.agent_operator_instructions.audited") as audit:
-        response = client.put(URL, json={"text": "First.", "restored_from": stamp})
+        response = _save(client, "First.", restored_from=stamp)
 
     assert response.status_code == 200, response.text
     assert audit.call_args.kwargs["restored_from"] == stamp
 
 
+@pytest.mark.parametrize("restored", [False, True])
+def test_a_save_does_not_overwrite_what_somebody_saved_meanwhile(
+    client, workspace, fake_engine, restored
+):
+    """Nor does a restore: both are the text of a page that is out of date."""
+    from robothor.engine import operator_instructions
+
+    _save(client, "First.")
+    more = {"read_stamp": client.get(URL).json()["read_stamp"]}
+    if restored:
+        more["restored_from"] = client.get(f"{URL}/history").json()["history"][1]["stamp"]
+    operator_instructions.write_operator("demo-agent", "From the chat.", "bob")
+
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        response = client.put(URL, json={"text": "", **more})
+
+    assert response.status_code == 409
+    assert "changed since they were read" in response.json()["detail"]
+    audit.assert_not_called()
+    assert _fragment(workspace).read_text() == "From the chat."
+    assert client.get(URL).json()["last_change"]["actor"] == "bob"
+
+
 def test_a_refused_save_is_the_engines_own_answer_and_not_audited(client, workspace, fake_engine):
     with patch("routers.agent_operator_instructions.audited") as audit:
-        response = client.put(URL, json={"text": "x" * 20_001})
+        response = _save(client, "x" * 20_001)
 
     assert response.status_code == 422
     audit.assert_not_called()

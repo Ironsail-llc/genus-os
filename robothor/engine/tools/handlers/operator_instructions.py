@@ -6,9 +6,8 @@ history, its limits and its audit event are the dashboard's
 (:mod:`robothor.engine.operator_instructions`); who may is
 :func:`robothor.engine.operator_access.refusal`, asked before anything else.
 
-A model writes the whole text back, so two rules are its own: a save says which
-text it was written from, and a text it would be shown with a part blanked out
-is not given to it.
+A model writes the whole text back, so a text it would be shown with a part
+blanked out is not given to it. A save or a restore says which read it goes by.
 """
 
 from __future__ import annotations
@@ -40,7 +39,8 @@ LONG_TEXT_CHARS = 4_000
 RECENT_VERSIONS = 10
 
 _PANEL = "the agent's panel in the dashboard, under Standing instructions"
-_BY_HAND = "edited outside the dashboard and the chat"
+_OUTSIDE = "changed outside Genus"
+_NOBODY = "nobody: there was nothing yet"
 
 #: What the page says of the same agent (``standing-instructions.tsx``).
 _PINNED = (
@@ -84,18 +84,14 @@ def _read(args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:
     listed = [
         {
             "version": row["stamp"],
-            "saved_by": row["actor"] or _BY_HAND,
+            "saved_by": _NOBODY if row["nothing_yet"] else row["actor"] or _OUTSIDE,
             "saved_at": row["at"],
             "characters": row["chars"],
             "reason": row["reason"],
         }
         for row in versions
     ]
-    if listed and _version_text(agent_id, listed[0]["version"]) == text:
-        last = listed.pop(0)
-    else:
-        moment = instructions.updated_at(agent_id)
-        last = {"saved_by": _BY_HAND if moment else None, "saved_at": moment}
+    last = listed[0] if listed else {"saved_by": None, "saved_at": None}
     answer = {
         "agent_id": agent_id,
         "text": text,
@@ -103,7 +99,7 @@ def _read(args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:
         "saved_by": last["saved_by"],
         "saved_at": last["saved_at"],
         "read_stamp": instructions.read_stamp(text),
-        "earlier_versions": listed[:RECENT_VERSIONS],
+        "earlier_versions": listed[1 : RECENT_VERSIONS + 1],
     }
     if instructions.pinned(None, agent_id):
         answer["note"] = _PINNED
@@ -123,13 +119,7 @@ def _update(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         raise ManifestError(
             422, "`reason` is one sentence: what the agent did wrong and what this changes."
         )
-    return _save(
-        ctx,
-        args.get("agent_id"),
-        text,
-        reason=reason.strip(),
-        written_from=str(args.get("read_stamp") or ""),
-    )
+    return _save(ctx, args, text, reason=reason.strip())
 
 
 @_tool("restore_agent_instructions")
@@ -143,17 +133,18 @@ def _restore(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             "That version is the text in force now, so nothing would be undone. Take one of "
             "the earlier_versions that read_agent_instructions lists.",
         )
-    saved = _save(ctx, agent_id, text, reason=f"Restored version {version}.", restored_from=version)
+    saved = _save(ctx, args, text, reason=f"Restored version {version}.", restored_from=version)
     return {**saved, "text": text}
 
 
 def _whole_text(agent_id: str) -> str:
+    from robothor.engine.guardrails import redact_secrets
     from robothor.secrets.redaction import redact_result_text
 
     text, readable, reason = instructions.read_operator_state(agent_id)
     if not readable:
         raise ManifestError(422, f"This agent's standing instructions cannot be read: {reason}.")
-    if redact_result_text(text) != text:
+    if redact_result_text(text) != text or redact_secrets(text) != text:
         raise ManifestError(
             422,
             "These standing instructions hold something that looks like a password or a key, "
@@ -169,18 +160,18 @@ def _version_text(agent_id: str, version: object) -> str:
 
 def _save(
     ctx: ToolContext,
-    agent_id: object,
+    args: dict[str, Any],
     text: str,
     *,
     reason: str,
-    written_from: str | None = None,
     restored_from: object = None,
 ) -> dict[str, Any]:
-    agent_id, _ = require_manifest(agent_id)
+    agent_id, _ = require_manifest(args.get("agent_id"))
     if instructions.pinned(None, agent_id):
         raise ManifestError(409, f"Nothing was saved. {_PINNED}")
     actor = operator_access.actor(ctx)
-    instructions.save(agent_id, text, actor, reason=reason, written_from=written_from)
+    read_stamp = str(args.get("read_stamp") or "")
+    instructions.save(agent_id, text, actor, reason=reason, written_from=read_stamp)
     details = {"agent_id": agent_id, "chars": len(text), "run_id": ctx.run_id}
     if restored_from is not None:
         details["restored_from"] = restored_from

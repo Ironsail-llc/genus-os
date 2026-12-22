@@ -6,10 +6,15 @@
  *
  * * the text loads, counts its characters against the engine's limit, and
  *   says the change applies from the agent's next run;
- * * Save sends only `{text}` — the bridge names the operator, not the browser;
+ * * Save sends the text and which one it was written from, and nobody's name:
+ *   the bridge names the operator, not the browser;
  * * a refusal from the engine is shown as its own sentence;
+ * * when somebody else saved while the panel was open, what was typed stays,
+ *   and the page says who it was and offers their text;
  * * History names who saved each version and when, shows what restoring it
  *   would change, and Restore is a normal save of that version's text;
+ * * a text nobody saved here is said to be changed outside Genus, before any
+ *   save, and never carries the last person's name;
  * * in the agent panel the shipped instructions are labelled read-only and the
  *   standing instructions sit beside them.
  */
@@ -25,6 +30,7 @@ const CURRENT = {
   id: "invoice-chaser",
   text: "Copy Bob on every reply.\nSign off as the team.",
   updated_at: "2026-12-01T10:00:00+00:00",
+  read_stamp: "a1b2c3d4e5f6",
 };
 
 const HISTORY = {
@@ -132,7 +138,7 @@ describe("StandingInstructions", () => {
     expect(screen.getByTestId("standing-instructions-save")).toBeEnabled();
   });
 
-  it("saves the text alone and says it was saved", async () => {
+  it("saves the text with the one it was written from, and says it was saved", async () => {
     await renderStanding({
       [`PUT ${BASE}`]: (body) => ({
         body: { ...CURRENT, text: (body as { text: string }).text },
@@ -145,7 +151,126 @@ describe("StandingInstructions", () => {
 
     await screen.findByTestId("standing-instructions-saved");
     expect(puts()).toHaveLength(1);
-    expect(puts()[0].body).toEqual({ text: "Copy Bob on every reply." });
+    expect(puts()[0].body).toEqual({
+      text: "Copy Bob on every reply.",
+      read_stamp: CURRENT.read_stamp,
+    });
+  });
+
+  it("writes the next save from the text the last one left", async () => {
+    await renderStanding({
+      [`PUT ${BASE}`]: (body) => {
+        const { text } = body as { text: string };
+        return { body: { ...CURRENT, text, read_stamp: `after ${text}` } };
+      },
+    });
+    for (const value of ["First.", "Second."]) {
+      fireEvent.change(screen.getByTestId("standing-instructions-text"), { target: { value } });
+      fireEvent.click(screen.getByTestId("standing-instructions-save"));
+      await screen.findByTestId("standing-instructions-saved");
+    }
+    expect(puts().map((call) => call.body?.read_stamp)).toEqual([
+      CURRENT.read_stamp,
+      "after First.",
+    ]);
+  });
+
+  /** The panel is open; then `actor` saves something else. */
+  function savedMeanwhile(actor: string): Record<string, Route> {
+    const theirs = {
+      ...CURRENT,
+      text: "Never chase on a Friday.",
+      read_stamp: "f6e5d4c3b2a1",
+      updated_at: "2026-12-02T15:30:00+00:00",
+      last_change: {
+        stamp: "20261202T153000.000000Z",
+        actor,
+        at: "2026-12-02T15:30:00+00:00",
+        chars: 24,
+      },
+    };
+    let opened = false;
+    return {
+      [`GET ${BASE}`]: () => {
+        const body = opened ? theirs : CURRENT;
+        opened = true;
+        return { body };
+      },
+      [`PUT ${BASE}`]: (body) => {
+        const { text, read_stamp } = body as { text: string; read_stamp: string };
+        return read_stamp === theirs.read_stamp
+          ? { body: { ...theirs, text, read_stamp: "0123456789ab", last_change: undefined } }
+          : { status: 409, body: { detail: "these standing instructions changed" } };
+      },
+    };
+  }
+
+  it("keeps what was typed when somebody saved meanwhile, says who and shows their text", async () => {
+    await renderStanding(savedMeanwhile("Carol"));
+    fireEvent.change(screen.getByTestId("standing-instructions-text"), {
+      target: { value: "Mine." },
+    });
+    fireEvent.click(screen.getByTestId("standing-instructions-save"));
+
+    const said = await screen.findByTestId("standing-instructions-changed");
+    expect(said).toHaveTextContent(/Carol changed .*2026/);
+    expect(said).toHaveTextContent(/nothing was saved/i);
+    expect(screen.queryByTestId("standing-instructions-saved")).not.toBeInTheDocument();
+    expect(screen.getByTestId("standing-instructions-text")).toHaveValue("Mine.");
+    expect(screen.queryByText("Never chase on a Friday.")).not.toBeInTheDocument();
+
+    // Pressed again without looking, it still does not take Carol's text away.
+    fireEvent.click(screen.getByTestId("standing-instructions-save"));
+    await waitFor(() => expect(puts()).toHaveLength(2));
+    expect(puts()[1].body?.read_stamp).toBe(CURRENT.read_stamp);
+
+    fireEvent.click(await screen.findByTestId("standing-instructions-show-new"));
+    expect(screen.getByTestId("standing-instructions-newer")).toHaveTextContent(
+      "Never chase on a Friday."
+    );
+    expect(screen.getByTestId("standing-instructions-text")).toHaveValue("Mine.");
+
+    // Seen, it can be written over: History keeps it.
+    fireEvent.click(screen.getByTestId("standing-instructions-save"));
+    await screen.findByTestId("standing-instructions-saved");
+    expect(puts()[2].body).toEqual({ text: "Mine.", read_stamp: "f6e5d4c3b2a1" });
+    expect(screen.queryByTestId("standing-instructions-changed")).not.toBeInTheDocument();
+  });
+
+  it("does not restore over what somebody saved meanwhile either", async () => {
+    await renderStanding(savedMeanwhile("Carol"));
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const row = await screen.findByTestId(`standing-instructions-version-${OLDER.stamp}`);
+    fireEvent.click(within(row).getByRole("button", { name: /compare/i }));
+    fireEvent.click(await screen.findByTestId("standing-instructions-restore"));
+
+    expect(await screen.findByTestId("standing-instructions-changed")).toHaveTextContent("Carol");
+    expect(screen.getByTestId("standing-instructions-text")).toHaveValue(CURRENT.text);
+
+    // Nothing was typed, so the box takes the new text, and what a restore would change follows.
+    fireEvent.click(screen.getByTestId("standing-instructions-show-new"));
+    expect(screen.getByTestId("standing-instructions-text")).toHaveValue(
+      "Never chase on a Friday."
+    );
+    expect(screen.getByTestId("standing-instructions-diff")).not.toHaveTextContent(
+      "Sign off as the team."
+    );
+    fireEvent.click(screen.getByTestId("standing-instructions-restore"));
+    await waitFor(() =>
+      expect(screen.getByTestId("standing-instructions-text")).toHaveValue(OLDER.text)
+    );
+  });
+
+  it("names nobody when the text was changed outside Genus meanwhile", async () => {
+    await renderStanding(savedMeanwhile(""));
+    fireEvent.change(screen.getByTestId("standing-instructions-text"), {
+      target: { value: "Mine." },
+    });
+    fireEvent.click(screen.getByTestId("standing-instructions-save"));
+
+    expect(await screen.findByTestId("standing-instructions-changed")).toHaveTextContent(
+      /changed outside Genus/i
+    );
   });
 
   it("will not save more than the limit", async () => {
@@ -182,6 +307,95 @@ describe("StandingInstructions", () => {
     expect(rows[1]).toHaveTextContent(/2026/);
   });
 
+  it("says there was nothing yet before the first save, and restores to that", async () => {
+    const before = {
+      stamp: "20261101T080000.000000Z",
+      actor: "",
+      at: "2026-11-01T08:00:00+00:00",
+      nothing_yet: true,
+    };
+    const byHand = { ...before, stamp: "20261110T080000.000000Z", nothing_yet: false };
+    await renderStanding({
+      [`GET ${BASE}/history`]: {
+        body: {
+          history: [
+            ...HISTORY.history,
+            { ...byHand, chars: 12 },
+            { ...before, chars: 0 },
+          ],
+        },
+      },
+      [`GET ${BASE}/history/${before.stamp}`]: { body: { ...before, text: "" } },
+      [`PUT ${BASE}`]: (body) => ({
+        body: { ...CURRENT, text: (body as { text: string }).text },
+      }),
+    });
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+
+    const row = await screen.findByTestId(`standing-instructions-version-${before.stamp}`);
+    expect(row).toHaveTextContent(/^Nothing yet/);
+    expect(row).not.toHaveTextContent(/edited/i);
+    expect(
+      screen.getByTestId(`standing-instructions-version-${byHand.stamp}`)
+    ).toHaveTextContent(/^Changed outside Genus/);
+
+    fireEvent.click(within(row).getByRole("button", { name: /compare/i }));
+    await screen.findByTestId("standing-instructions-diff");
+    fireEvent.click(screen.getByTestId("standing-instructions-restore"));
+    await waitFor(() =>
+      expect(screen.getByTestId("standing-instructions-text")).toHaveValue("")
+    );
+    expect(puts()[0].body).toMatchObject({ text: "", restored_from: before.stamp });
+  });
+
+  it("says so when the text in force was changed outside Genus, before any save", async () => {
+    const outside = {
+      stamp: "",
+      actor: "",
+      at: "2026-12-05T12:00:00+00:00",
+      chars: CURRENT.text.length,
+    };
+    await renderStanding({
+      [`GET ${BASE}`]: {
+        body: { ...CURRENT, updated_at: outside.at, last_change: outside },
+      },
+      [`GET ${BASE}/history`]: { body: { history: [outside, ...HISTORY.history] } },
+    });
+    const panel = screen.getByTestId("standing-instructions");
+    expect(panel).toHaveTextContent(/Changed outside Genus .*2026/);
+    expect(panel).not.toHaveTextContent(/last saved/i);
+
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const row = await screen.findByTestId("standing-instructions-version-now");
+    expect(row).toHaveTextContent(/^Changed outside Genus · .*2026/);
+    // It is what is in the box: there is nothing to compare or restore it from.
+    expect(within(row).queryByRole("button")).not.toBeInTheDocument();
+    expect(screen.getAllByTestId(/^standing-instructions-version-/)).toHaveLength(3);
+  });
+
+  it("names nobody and no time for a text that was removed outside Genus", async () => {
+    const removed = { stamp: "", actor: "", at: "", chars: 0 };
+    await renderStanding({
+      [`GET ${BASE}`]: { body: { ...CURRENT, updated_at: null, last_change: removed } },
+      [`GET ${BASE}/history`]: { body: { history: [removed, ...HISTORY.history] } },
+    });
+    expect(screen.getByTestId("standing-instructions")).toHaveTextContent("Changed outside Genus");
+
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    expect(await screen.findByTestId("standing-instructions-version-now")).toHaveTextContent(
+      /^Changed outside Genus · 0 characters/
+    );
+  });
+
+  it("says who saved last when the text is somebody's", async () => {
+    await renderStanding({
+      [`GET ${BASE}`]: { body: { ...CURRENT, last_change: HISTORY.history[0] } },
+    });
+    const panel = screen.getByTestId("standing-instructions");
+    expect(panel).toHaveTextContent(/Last saved .*2026/);
+    expect(panel).not.toHaveTextContent(/outside/i);
+  });
+
   it("shows what restoring a version would change, then restores it as a save", async () => {
     await renderStanding({
       [`PUT ${BASE}`]: (body) => ({
@@ -204,7 +418,11 @@ describe("StandingInstructions", () => {
 
     fireEvent.click(screen.getByTestId("standing-instructions-restore"));
     await waitFor(() => expect(puts()).toHaveLength(1));
-    expect(puts()[0].body).toEqual({ text: OLDER.text, restored_from: OLDER.stamp });
+    expect(puts()[0].body).toEqual({
+      text: OLDER.text,
+      restored_from: OLDER.stamp,
+      read_stamp: CURRENT.read_stamp,
+    });
     await waitFor(() =>
       expect(screen.getByTestId("standing-instructions-text")).toHaveValue(OLDER.text)
     );
