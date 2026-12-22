@@ -209,7 +209,8 @@ models:
 
 Engine subsystems resolve models in order **explicit override → configured tier → caller fallback**:
 - **Planner, replanner, verifier (`v2.verification_model`), compaction (`model.compaction`), LiteLLM memory generation, and lightweight workflow `llm`/`classify` steps** default to `models.tiers.fast`. (`RouteConfig.model_tier` and `resolve_route_model()` expose an opt-in helper for callers that want tier-based routing on simple turns without changing default main-loop models.)
-- **Judge and buddy critic** resolve `models.tiers.reasoning` (or `models.tiers.standard`) before falling back to their built-in defaults.
+- **Judge and buddy critic** resolve `models.tiers.reasoning` (or `models.tiers.standard`), then the first model of the fleet's own chain (`model.primary`, else `ROBOTHOR_LAST_RESORT_MODEL`). Their built-in default is an outside model and applies only when the instance configures none of these. A grader should differ from the agent it grades, and a review tier is how you arrange that: without one, agents on the fleet default are graded by their own model.
+- **`analyze_pdf`** names no model: a question about a PDF's text walks the fleet's chain, and scanned pages go to the instance's [vision model](TOOLS.md#pdfs-analyze_pdf).
 - **Prefix-cache preservation**: plan-mode, deep-plan, and execution-mode preambles are delivered in the `developer` (`ENGINE_CONTEXT_ROLE`) turn instead of mutating the static `system` message, and background review forks reuse the parent session's cached system prompt via `system_prompt_override`.
 
 Changing the fleet default is decided by a matched benchmark through the real

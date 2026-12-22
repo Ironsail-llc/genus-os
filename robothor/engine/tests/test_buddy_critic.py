@@ -475,6 +475,8 @@ class TestReviewModelFromManifest:
             encoding="utf-8",
         )
         monkeypatch.setattr(bc, "AGENTS_DIR", agents_dir)
+        monkeypatch.setenv("ROBOTHOR_MANIFEST_DIR", str(agents_dir))
+        monkeypatch.delenv("ROBOTHOR_LAST_RESORT_MODEL", raising=False)
         bc._review_model_cache = None
         yield
         bc._review_model_cache = None

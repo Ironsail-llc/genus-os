@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -112,6 +113,16 @@ async def test_caption_on_later_album_member_protects_the_entire_batch(bot, secu
     bot._enqueue_message.assert_not_called()
 
 
+async def _until(happened: Callable[[], object], seconds: float = 20) -> None:
+    """Wait for ``happened``; on a loaded machine no fixed sleep is long enough.
+
+    Returns at the deadline too, so the caller's own assertion says what is missing.
+    """
+    deadline = asyncio.get_running_loop().time() + seconds
+    while not happened() and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.02)
+
+
 class TestAnOrdinaryAlbumSurvivesOneBadMember:
     """Every media group now detours through ``secure_intake.collect_album``.
 
@@ -160,7 +171,7 @@ class TestAnOrdinaryAlbumSurvivesOneBadMember:
         messages = self._album(bot, monkeypatch, failing_uid="AgACalb1")
         for msg in messages:
             await bot.handle_file(msg)
-        await asyncio.sleep(0.4)
+        await _until(lambda: bot._enqueue_message.await_count)
 
         _, rows = enqueued(bot)
         assert len(rows) == 3, f"one bad member ate the rest of the album: {rows}"
@@ -173,7 +184,11 @@ class TestAnOrdinaryAlbumSurvivesOneBadMember:
         with caplog.at_level("WARNING"):
             for msg in messages:
                 await bot.handle_file(msg)
-            await asyncio.sleep(0.4)
+            await _until(
+                lambda: (
+                    caplog.records and "could" in str([m.answer.call_args_list for m in messages])
+                )
+            )
 
         answers = " ".join(str(msg.answer.call_args_list) for msg in messages)
         assert "couldn't" in answers or "could not" in answers, (

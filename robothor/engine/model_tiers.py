@@ -136,3 +136,25 @@ def resolve_compaction_model(
         explicit=str(getattr(agent_config, "model_compaction", "") or ""),
         fallback="",
     )
+
+
+def resolve_review_model(fallback: str, *, manifest_dir: Path | str | None = None) -> str:
+    """Resolve the model that grades other agents' runs (judge, buddy critic).
+
+    ``models.tiers.reasoning``, then ``standard``, then the first model of the
+    fleet's own chain (which ends in the instance's last-resort model), and
+    ``fallback`` only when the instance configures nothing at all: run traces
+    must not reach a provider the operator never named.
+
+    A grader should differ from the agent it grades. The two tiers are how an
+    operator arranges that. Without one the grader is usually the very model
+    under review, because the fleet names no other, and grades should be read
+    with that in mind.
+    """
+    from robothor.engine.config import fleet_model_chain
+
+    tiers = fleet_model_tiers(manifest_dir)
+    if tiers.reasoning or tiers.standard:
+        return tiers.reasoning or tiers.standard
+    chain = fleet_model_chain(manifest_dir)
+    return chain[0] if chain else fallback
