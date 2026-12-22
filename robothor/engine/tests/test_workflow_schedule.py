@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
@@ -17,8 +18,10 @@ from robothor.engine.manifest_store import ManifestError
 from robothor.engine.models import RunStatus
 from robothor.engine.scheduler import CronScheduler
 from robothor.engine.workflow import WorkflowEngine
+from robothor.goals.controller import GoalController
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 WF = "nightly-report"
@@ -66,18 +69,26 @@ async def _fire(cron: CronScheduler, workflow_id: str = WF) -> None:
     await job.func(*job.args)
 
 
+async def _until(done: Callable[[], bool]) -> None:
+    async with asyncio.timeout(20):
+        while not done():
+            await asyncio.sleep(0.01)
+
+
 @pytest.fixture
 async def cron(tmp_path):
     _ship(tmp_path, SHIPPED)
     started = await _start(tmp_path)
     yield started
-    started.scheduler.shutdown(wait=False)
+    if started.scheduler.running:
+        started.scheduler.shutdown(wait=False)
 
 
 @pytest.fixture
 def ha(monkeypatch):
     """Two replicas share a workspace; this one is the leader unless a test says otherwise."""
     monkeypatch.setenv("ROBOTHOR_HA_LEADER_ENABLED", "1")
+    monkeypatch.setattr(schedules, "HA_RECHECK_SECONDS", 0.02)
     elector = MagicMock(is_leader=MagicMock(return_value=True))
     monkeypatch.setattr(leader, "_elector", elector)
     return elector
@@ -180,19 +191,71 @@ class TestRefused:
             await schedules.reschedule(None, WF, "0 7 * * *", "UTC", ALICE)
         assert refused.value.status_code == 503
 
+    async def test_going_back_to_a_schedule_that_cannot_run(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("robothor.engine.alerts.alert", AsyncMock())
+        _ship(tmp_path, {**SHIPPED, "cron": "not a cron"})
+        cron = await _start(tmp_path)
+        await schedules.reschedule(cron, WF, "30 14 * * *", "UTC", ALICE)
+        with pytest.raises(ManifestError) as refused:
+            await schedules.use_shipped(cron, WF)
+        assert refused.value.status_code == 422
+        assert _fires(cron) == [("14:30", "UTC")]
+        assert _fires(await _start(tmp_path)) == [("14:30", "UTC")]
+
 
 @pytest.mark.asyncio
 class TestMoreThanOneReplica:
     async def test_the_leader_follows_a_schedule_set_on_another_replica(self, ha, cron, tmp_path):
         other = await _start(tmp_path)
+        following = schedules.start_following(cron)
         await schedules.reschedule(other, WF, "30 14 * * *", "UTC", ALICE)
-        assert _fires(cron) == [("06:00", "America/New_York")]
-        follow = cron.scheduler.get_job(schedules.FOLLOW_JOB)
-        await follow.func(*follow.args)
-        assert _fires(cron) == [("14:30", "UTC")]
+        await _until(lambda: _fires(cron) == [("14:30", "UTC")])
         await schedules.use_shipped(other, WF)
-        await follow.func(*follow.args)
-        assert _fires(cron) == [("06:00", "America/New_York")]
+        await _until(lambda: _fires(cron) == [("06:00", "America/New_York")])
+        following.cancel()
+
+    async def test_a_workflow_whose_file_has_a_broken_schedule_holds_up_no_other(
+        self, ha, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr("robothor.engine.alerts.alert", AsyncMock())
+        names = [f"flow-{n}" for n in range(6)]
+        for name in names:
+            _ship(tmp_path, SHIPPED, workflow_id=name)
+        _ship(tmp_path, {**SHIPPED, "cron": "not a cron"}, workflow_id="broken-flow")
+        cron, other = await _start(tmp_path), await _start(tmp_path)
+        for name in names:
+            await schedules.reschedule(other, name, "30 14 * * *", "UTC", ALICE)
+        following = schedules.start_following(cron)
+        await _until(lambda: all(_fires(cron, n) == [("14:30", "UTC")] for n in names))
+        following.cancel()
+
+    async def test_it_goes_on_following_after_a_read_that_failed(
+        self, ha, cron, tmp_path, monkeypatch
+    ):
+        other = await _start(tmp_path)
+        edits, reload = cron.workflow_engine.edits, cron.workflow_engine.edits.reload
+        monkeypatch.setattr(edits, "reload", AsyncMock(side_effect=[OSError("gone"), None]))
+        following = schedules.start_following(cron)
+        await schedules.reschedule(other, WF, "30 14 * * *", "UTC", ALICE)
+        await _until(lambda: edits.reload.await_count == 2)
+        monkeypatch.setattr(edits, "reload", reload)
+        await _until(lambda: _fires(cron) == [("14:30", "UTC")])
+        following.cancel()
+
+    async def test_it_follows_from_the_scheduler_s_start_to_its_stop(self, ha, cron, tmp_path):
+        other = await _start(tmp_path)
+        cron.scheduler.shutdown(wait=False)
+        with (
+            patch("robothor.engine.scheduler.delete_stale_schedules", return_value=[]),
+            patch.object(GoalController, "serve", AsyncMock()),
+        ):
+            running = asyncio.create_task(cron.start())
+            await _until(lambda: _fires(cron) == [("06:00", "America/New_York")])
+            await schedules.reschedule(other, WF, "30 14 * * *", "UTC", ALICE)
+            await _until(lambda: _fires(cron) == [("14:30", "UTC")])
+            await cron.stop()
+            running.cancel()
+        assert cron._follow_task.done()
 
     async def test_the_old_time_starts_nothing_once_another_replica_changed_it(
         self, ha, cron, tmp_path
@@ -211,4 +274,4 @@ class TestMoreThanOneReplica:
         cron.workflow_engine.execute.assert_not_awaited()
 
     async def test_one_replica_has_nobody_to_follow(self, cron):
-        assert cron.scheduler.get_job(schedules.FOLLOW_JOB) is None
+        assert schedules.start_following(cron) is None

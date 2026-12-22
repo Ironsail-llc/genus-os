@@ -29,6 +29,7 @@ import math
 import operator as _op
 import re
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -712,12 +713,22 @@ class WorkflowEngine:
                     break
         return matches
 
+    def triggers(self, wf: WorkflowDef) -> list[WorkflowTriggerDef]:
+        """The workflow's triggers in force: a schedule an admin set takes the
+        place of the one in its file."""
+        crons = [t for t in wf.triggers if t.type == "cron" and t.cron]
+        own = self.edits.schedule(wf.id)
+        if own is None or not crons:
+            return wf.triggers
+        others = [t for t in wf.triggers if t.type != "cron"]
+        return [*others, replace(crons[0], cron=own.cron, timezone=own.timezone)]
+
     def get_workflows_for_cron(self) -> list[tuple[WorkflowDef, WorkflowTriggerDef]]:
         """Find workflows with cron triggers, returning (workflow, trigger) pairs."""
         return [
             (wf, trigger)
             for wf in self._workflows.values()
-            for trigger in wf.triggers
+            for trigger in self.triggers(wf)
             if trigger.type == "cron" and trigger.cron
         ]
 

@@ -706,7 +706,8 @@ CAPS = {
     # corrects a cap set hours earlier in the same PR, not a long-standing one,
     # and is still 16 lines below where this module started.
     # 1610 -> 1558: re-measured after the catch-up fold (flag paths removed).
-    "robothor/engine/scheduler.py": 1558,
+    # 1558 -> 1537: a workflow's job is made in workflow_schedule.py.
+    "robothor/engine/scheduler.py": 1537,
     # The job-set derivation reconcile and start() now share. Bounded from the
     # day it lands: this is the module that would otherwise absorb every
     # scheduling concern that does not fit in scheduler.py's cap.
