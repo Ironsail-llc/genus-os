@@ -6,6 +6,7 @@ import {
   ChangedMeanwhile,
   CharacterCount,
   Comparison,
+  DiscardButton,
   VersionHistory,
 } from "@/components/business/kept-text";
 import { Button } from "@/components/ui/button";
@@ -81,7 +82,6 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
   }
 
   const tooLong = text.length > STANDING_MAX_CHARS;
-  const changed = saved !== null && text !== saved.text;
   const unreadable = saved !== null && saved.readable === false;
   const last = saved?.last_change;
   const outside = Boolean(last && !last.actor && !last.nothing_yet);
@@ -114,12 +114,13 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
         <Button
           size="xs"
           data-testid="standing-instructions-save"
-          disabled={busy || !changed || tooLong || unreadable}
+          disabled={busy || !kept.unsaved || tooLong || unreadable}
           onClick={() => save(text)}
         >
           {busy ? <Loader2 aria-hidden className="animate-spin" /> : null}
           Save
         </Button>
+        <DiscardButton kept={kept} />
         <CharacterCount text={text} limit={STANDING_MAX_CHARS} testId={`${ID}-count`} />
         {outside || saved?.updated_at ? (
           <span className="text-[11px] text-muted-foreground">
@@ -167,7 +168,7 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
           <Comparison
             testId={ID}
             intro="What restoring this version would change in the current text:"
-            before={text}
+            before={saved?.text ?? ""}
             after={compared.text}
             action="Restore this version"
             busy={busy}

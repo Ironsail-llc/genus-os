@@ -5,8 +5,11 @@
  * It lives below one address: GET reads the text in force, `/history` lists its
  * versions and `/history/{stamp}` reads one. A change sends the `read_stamp` of
  * the text it was made from, and one that would replace somebody else's is
- * refused with a 409. The box then keeps what was typed, and `newer` is what
- * the other person saved.
+ * refused with a 409. `newer` is then what the other person saved.
+ *
+ * What was typed is never lost: the box takes another text only while it holds
+ * the one in force or the one that was just saved. Discarding is a button of its
+ * own, and can be undone.
  *
  * What the text is for, and what the page says about it, is the caller's.
  */
@@ -59,6 +62,8 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
 ) {
   const [saved, setSaved] = useState<Doc | null>(null);
   const [text, setText] = useState("");
+  /** What was typed, once it was taken out of the box by hand. */
+  const [discarded, setDiscarded] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -88,7 +93,18 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
     else setError(failed);
   }
 
+  const unsaved = saved !== null && text !== saved.text;
+
   async function change({ method, path = "", body, text: next, done }: TextChange<Doc>) {
+    const inForce = (doc: Doc) => {
+      setSaved(doc);
+      if (!unsaved || text === next) setText((now) => (now === text ? doc.text : now));
+      setDiscarded(null);
+      setCompared(null);
+      setNewer(null);
+      setNotice(done(doc));
+      if (historyOpen) void loadHistory();
+    };
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -101,7 +117,10 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
       if (res.status === 409) {
         const now = await fetch(url);
         if (now.ok) {
-          setNewer((await now.json()) as Doc);
+          const doc = (await now.json()) as Doc;
+          // This very change, made before: only the answer to it was lost.
+          if (doc.text === next) return inForce(doc);
+          setNewer(doc);
           if (historyOpen) void loadHistory();
           return;
         }
@@ -110,13 +129,7 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
         setError(await readBridgeReply(res));
         return;
       }
-      const doc = (await res.json()) as Doc;
-      setSaved(doc);
-      setText(doc.text ?? next);
-      setCompared(null);
-      setNewer(null);
-      setNotice(done(doc));
-      if (historyOpen) void loadHistory();
+      inForce((await res.json()) as Doc);
     } catch {
       setError("The dashboard could not reach the bridge to save.");
     } finally {
@@ -126,7 +139,7 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
 
   /** Once it was shown, a save may replace it. A box nobody typed in takes it. */
   function showNewer(doc: Doc) {
-    if (text === saved?.text) setText(doc.text);
+    if (!unsaved) setText(doc.text);
     setSaved(doc);
   }
 
@@ -147,9 +160,20 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
       setText(next);
       setNotice(null);
     },
+    unsaved,
+    discarded,
+    discard: () => {
+      setDiscarded(text);
+      setText(saved?.text ?? "");
+      setNotice(null);
+    },
+    putBack: () => {
+      setText(discarded ?? "");
+      setDiscarded(null);
+    },
     busy,
     error,
-    notice,
+    notice: notice && unsaved ? `${notice} What you typed is still in the box, not saved.` : notice,
     change,
     newer,
     showNewer,

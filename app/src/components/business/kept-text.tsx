@@ -36,6 +36,20 @@ export function CharacterCount({
   );
 }
 
+/** Takes what was typed out of the box, and puts it back when pressed again. */
+export function DiscardButton({
+  kept: { unsaved, discarded, discard, putBack },
+}: {
+  kept: { unsaved: boolean; discarded: string | null; discard: () => void; putBack: () => void };
+}) {
+  if (!unsaved && discarded === null) return null;
+  return (
+    <Button variant="ghost" size="xs" onClick={unsaved ? discard : putBack}>
+      {unsaved ? "Discard changes" : "Put the changes back"}
+    </Button>
+  );
+}
+
 /** What going from `before` to `after` changes, line by line. */
 export function LineDiff({
   before,
