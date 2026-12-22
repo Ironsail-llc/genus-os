@@ -11,6 +11,11 @@ Recipients, first match wins:
      are an email string, ``{"email": ...}``, or ``{"name", "person_id"}``
      resolved through the CRM (crm_people.email, then contact_identifiers).
 
+Each address sent the report is recorded in ``sent.json`` in the week's run
+directory, after the send succeeds; a later run for the same week (a resumed
+workflow step) sends only to addresses not recorded there. ``--to`` neither
+reads nor writes it: it always sends, and is how to re-send on purpose.
+
 Exit 1 when any recipient cannot be resolved (the resolvable ones are still
 sent the report, and the unresolved ones are listed), when there are no
 recipients, or when the send fails.
@@ -175,11 +180,22 @@ def main(argv: list[str] | None = None) -> int:
         print("no deliverable recipients", file=sys.stderr)
         return 1
 
+    sent_path = run / "sent.json"
+    # --to always sends and is not the week's send: it neither reads nor writes the record.
+    already = json.loads(sent_path.read_text()) if sent_path.exists() and not args.to else []
+    done = {a.lower() for a in already}
+    pending = [a for a in addresses if a.lower() not in done]
+    if not pending:
+        print(f"Already sent '{subject}' this week to: {', '.join(addresses)}")
+        return 1 if unresolved else 0
     try:
-        _send_html(addresses, subject, html_path.read_text())
+        _send_html(pending, subject, html_path.read_text())
     except Exception as e:  # noqa: BLE001
         print(f"send failed: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
+    if not args.to:
+        sent_path.write_text(json.dumps([*already, *pending]))
+    addresses = pending
     print(f"Sent '{subject}' to {len(addresses)} recipient(s): {', '.join(addresses)}")
     return 1 if unresolved else 0
 

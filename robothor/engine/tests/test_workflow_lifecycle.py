@@ -96,6 +96,8 @@ def _dedup_patches():
 class TestCancelledRunFinalized:
     @pytest.mark.asyncio
     async def test_cancel_mid_execute_persists_cancelled_status(self, engine_config) -> None:
+        """A run no restart resumes (manual) is closed; hook and cron runs resume
+        (``test_workflow_resume``)."""
         engine = _make_engine(engine_config, [_agent_step()])
 
         async def _hang(run: WorkflowRun, wf: WorkflowDef) -> None:
@@ -105,7 +107,11 @@ class TestCancelledRunFinalized:
 
         acquire, release = _dedup_patches()
         with acquire, release:
-            task = asyncio.create_task(engine.execute("test-wf", "cron", "shutdown-test"))
+            task = asyncio.create_task(
+                engine.execute(
+                    "test-wf", "manual", "shutdown-test", user_id="alice", user_role="owner"
+                )
+            )
             await asyncio.sleep(0.05)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):

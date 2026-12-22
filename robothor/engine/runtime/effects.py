@@ -516,6 +516,31 @@ def _release(context: EffectScope, effect_id: Any, *, source: str, actor: str, n
         return bool(cur.rowcount == 1)
 
 
+def settle_engine_internal(tenant_id: str, run_ids: list[str], *, note: str) -> int:
+    """Settle as not applied the engine-internal calls superseded agent runs left open.
+
+    For runs whose work is redone elsewhere (a workflow resume runs the step
+    again as a new agent run): a spawn they left prepared, in flight or
+    uncertain sent nothing outward. Real outward writes are left as they are.
+    """
+    if not run_ids:
+        return 0
+    with tenant_scope(tenant_id), get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """UPDATE agent_runtime_effects SET state='not_applied', resolution=%s,
+               version=version+1,updated_at=now()
+               WHERE tenant_id=%s AND run_id = ANY(%s) AND tool_name = ANY(%s)
+               AND state IN ('prepared','dispatching','uncertain')""",
+            (
+                Json({"source": "superseded", "verified": False, "actor": "engine", "note": note}),
+                tenant_id,
+                list(run_ids),
+                sorted(ENGINE_INTERNAL_TOOLS),
+            ),
+        )
+        return int(cur.rowcount or 0)
+
+
 def unresolved(tenant_id: str, limit: int = 100) -> list[dict[str, Any]]:
     """One tenant's unresolved effects, oldest first, for an operator. Reads only."""
     with (

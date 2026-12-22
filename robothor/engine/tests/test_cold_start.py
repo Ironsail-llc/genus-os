@@ -220,6 +220,9 @@ def harness(monkeypatch: pytest.MonkeyPatch, fleet: Path) -> Iterator[_Harness]:
         def load_workflows(self, *_args: Any) -> int:
             return 0
 
+        async def resume_interrupted_runs(self) -> list[Any]:
+            return []
+
     class FakeElector:
         run = staticmethod(_forever)
         stop = staticmethod(_noop)

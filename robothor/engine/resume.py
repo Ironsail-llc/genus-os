@@ -64,6 +64,10 @@ class ResumeCandidate:
     #: not every `cancelled` run is a restart casualty (see `resumable`).
     error_message: str = ""
     tenant_id: str = ""
+    #: How the run was started. A workflow's agent run is never resumed here:
+    #: the workflow resumes (``WorkflowEngine.resume_interrupted``) and runs
+    #: that step again as a new agent run, so resuming it too would run twice.
+    trigger_type: str = ""
 
 
 def resume_enabled() -> bool:
@@ -88,6 +92,7 @@ def resumable(candidates: list[ResumeCandidate]) -> list[ResumeCandidate]:
     others being recovered.
     """
     from robothor.engine.analytics import is_workflow_budget_cancellation
+    from robothor.engine.workflow_resume import superseded_by_workflow_resume
 
     keep: list[ResumeCandidate] = []
     for c in candidates:
@@ -98,6 +103,12 @@ def resumable(candidates: list[ResumeCandidate]) -> list[ResumeCandidate]:
         # — and the next thing that agent does is spend the budget that was
         # exhausted in the first place. `cancelled` became resumable to catch
         # graceful restarts; this rides in on that and must not.
+        if c.trigger_type == "workflow":
+            logger.info("Run %s belongs to a workflow, which resumes it — not resuming", c.run_id)
+            continue
+        if superseded_by_workflow_resume(c.error_message):
+            logger.info("Run %s was superseded by a workflow resume — not resuming", c.run_id)
+            continue
         if is_workflow_budget_cancellation(c.error_message):
             logger.info("Run %s was abandoned by its workflow's budget — not resuming", c.run_id)
             continue

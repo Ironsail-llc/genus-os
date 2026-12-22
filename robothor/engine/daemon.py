@@ -301,16 +301,33 @@ def _resume_scan(tenant_id: str) -> list[ResumeCandidate]:
                 "WHERE a.tenant_id=agent_runs.tenant_id AND a.run_id=agent_runs.id)) "
                 "UNION SELECT child.id FROM agent_runs child "
                 "JOIN goal_family parent ON child.parent_run_id=parent.id "
+                "WHERE child.tenant_id=%s), "
+                # A workflow resumes its own agent steps, which spawn anew:
+                # their spawned runs are never agent-resumed, whichever
+                # resume runs first at start.
+                "workflow_family AS ("
+                "SELECT id FROM agent_runs WHERE tenant_id=%s AND trigger_type='workflow' "
+                "UNION SELECT child.id FROM agent_runs child "
+                "JOIN workflow_family parent ON child.parent_run_id=parent.id "
                 "WHERE child.tenant_id=%s) "
                 "SELECT id, agent_id, COALESCE(resume_attempts, 0), "
-                "COALESCE(error_message, ''), tenant_id FROM agent_runs "
+                "COALESCE(error_message, ''), tenant_id, COALESCE(trigger_type, '') "
+                "FROM agent_runs "
                 "WHERE tenant_id = %s AND status = ANY(%s) "
                 "AND NOT EXISTS (SELECT 1 FROM goal_family g WHERE g.id=agent_runs.id) "
+                "AND NOT EXISTS (SELECT 1 FROM workflow_family w WHERE w.id=agent_runs.id) "
                 "AND NOT EXISTS (SELECT 1 FROM agent_runs resumed "
                 "WHERE resumed.tenant_id=agent_runs.tenant_id "
                 "AND resumed.runtime_context->>'resume_from_run_id'=agent_runs.id::text) "
                 "ORDER BY id",
-                (tenant_id, tenant_id, tenant_id, sorted(RESUMABLE_STATUSES)),
+                (
+                    tenant_id,
+                    tenant_id,
+                    tenant_id,
+                    tenant_id,
+                    tenant_id,
+                    sorted(RESUMABLE_STATUSES),
+                ),
             )
             rows = cur.fetchall()
         from robothor.engine.runtime.controls import stopped
@@ -330,6 +347,7 @@ def _resume_scan(tenant_id: str) -> list[ResumeCandidate]:
             has_checkpoint=bool(CheckpointManager.load_latest(str(r[0]), tenant_id=str(r[4]))),
             error_message=str(r[3] or "") if len(r) > 3 else "",
             tenant_id=str(r[4]),
+            trigger_type=str(r[5] or "") if len(r) > 5 else "",
         )
         for r in rows
     ]
@@ -511,6 +529,10 @@ def _cleanup_stale_workflow_runs(tenant_id: str | None = None) -> int:
             cur = conn.cursor()
             # A run queued for its lane slot is 'pending' with no start time;
             # an engine that died while it waited leaves that row behind too.
+            # A running hook or cron run that records an owner (`_resume`,
+            # not marked `resumable: false`) is not stuck: the workflow engine
+            # resumes it once its owner is gone, or fails it. Any other run
+            # left running is reaped here, as before.
             cur.execute(
                 "UPDATE workflow_runs SET status='timeout', "
                 "completed_at=NOW(), "
@@ -519,7 +541,9 @@ def _cleanup_stale_workflow_runs(tenant_id: str | None = None) -> int:
                 "THEN 'Reaped: engine restarted while queued' "
                 "ELSE 'Reaped: engine restarted mid-run' END "
                 "WHERE tenant_id=%s AND ("
-                "(status='running' AND started_at < NOW() - INTERVAL '2 hours') "
+                "(status='running' AND started_at < NOW() - INTERVAL '2 hours' "
+                "AND NOT COALESCE(context ? '_resume' "
+                "AND context->'_resume'->>'resumable' IS DISTINCT FROM 'false', false)) "
                 "OR (status='pending' AND started_at IS NULL "
                 "AND created_at < NOW() - INTERVAL '2 hours'))",
                 (tenant_id,),
@@ -1839,7 +1863,7 @@ async def main() -> int:
     # Agent tools (list_workflows, run_workflow, workflow_runs) reach the engine here.
     set_workflow_engine(workflow_engine)
     wf_count = workflow_engine.load_workflows(config.workflow_dir)
-    logger.info("Loaded %d workflows", wf_count)
+    _workflows_loaded(workflow_engine, wf_count)
 
     bot = TelegramBot(config, runner) if config.bot_token else None
     if bot is None:
@@ -1979,7 +2003,7 @@ async def main() -> int:
 
     await get_event_writer().shutdown(timeout=EVENT_WRITER_FLUSH_TIMEOUT_SECONDS)
 
-    await _stop_coding_jobs()  # unmarked, so the next start resumes them
+    await asyncio.gather(_stop_coding_jobs(), workflow_engine.stop())  # the next start resumes
 
     await scheduler.stop()
     await hooks.stop()
@@ -2001,11 +2025,11 @@ async def main() -> int:
 
     await _shutdown_mcp_pool()  # last: a later tool call would respawn a session
 
-    # Cancel remaining tasks
-    for task in pending:
+    for task in pending:  # the remaining tasks
         task.cancel()
 
     await asyncio.gather(*pending, return_exceptions=True)
+    workflow_engine.release_owner()  # its runs are left: another engine may take them
 
     # Last: the pooled HTTP clients (backing services, Ollama) outlive every
     # subsystem that might still be finishing a request.
@@ -2217,6 +2241,20 @@ def _log_reconcile(outcome: ReconcileResult) -> None:
         )
 
 
+def _workflows_loaded(workflow_engine: WorkflowEngine, count: int) -> None:
+    """Say how many workflows loaded, and resume the runs a stop or crash cut off.
+
+    Hook and cron runs carry on, as the same runs, from the first step that had
+    not completed; the watchdog looks again for runs a dead replica left.
+    """
+    from robothor.engine.task_registry import get_task_registry
+
+    logger.info("Loaded %d workflows", count)
+    get_task_registry().spawn(
+        workflow_engine.resume_interrupted_runs(), name="workflow-resume-interrupted"
+    )
+
+
 async def _drive_approvals_and_sweep(workflow_engine: WorkflowEngine | None) -> None:
     """One watchdog tick's worth of human-in-the-loop housekeeping.
 
@@ -2234,6 +2272,9 @@ async def _drive_approvals_and_sweep(workflow_engine: WorkflowEngine | None) -> 
             await workflow_engine.drive_approvals()
         except Exception as e:  # noqa: BLE001 — never take the loop down
             logger.warning("Watchdog: approval driver failed: %s", e)
+        # Runs another replica left when it died: resumed here once its owner
+        # is gone. Started, not awaited; a no-op when nothing was cut off.
+        await workflow_engine.resume_interrupted_runs()
 
     swept = await _sweep_stale_questions()
     if swept["prompts"] or swept["questions"]:
