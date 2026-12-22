@@ -9,7 +9,9 @@ people who are not an admin, and the admins who are not one any more.
 
 The calls are built the way the engine builds them (``run_execute_kwargs`` from
 a registered session), and the people are rows behind the real resolvers, so
-the caches between a session and its records are the real ones.
+the caches between a session and its records are the real ones. Every test runs
+with row-level security off and on: with it on, a connection sees the people of
+the tenant it is bound to and nobody else.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from typing import Any
 
 import pytest
 
+from robothor.db.connection import effective_tenant, tenant_scope
 from robothor.engine import live_control, operator_access, session_registry, users
 from robothor.engine.interrupt_api import steer_session
 from robothor.engine.models import TriggerType
@@ -41,13 +44,26 @@ CHATS = {TriggerType.WEBCHAT, TriggerType.TELEGRAM, TriggerType.IDE}
 
 
 class Records:
-    """``user_accounts`` and ``tenant_users``."""
+    """``user_accounts``, ``tenant_users`` and the tree of tenants."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, row_security: bool = False) -> None:
         self.accounts: dict[str, dict[str, Any]] = {}
         self.telegram: dict[tuple[str, str], dict[str, Any]] = {}
         self.children: dict[str, list[str]] = {}
+        self.row_security = row_security
         self.down = False
+
+    def seen(self, tenant: str) -> bool:
+        """Whether a connection taken now shows the rows of ``tenant``."""
+        return not self.row_security or tenant == effective_tenant()
+
+    def above(self, tenant: str) -> list[str]:
+        """``tenant`` and the ones above it, nearest first."""
+        parents = {child: parent for parent, below in self.children.items() for child in below}
+        chain = [tenant]
+        while chain[-1] in parents:
+            chain.append(parents[chain[-1]])
+        return chain
 
     def account(self, user_id: str = ALICE, role: str = "admin", **fields: Any) -> dict[str, Any]:
         row = {
@@ -88,9 +104,12 @@ class _Cursor:
         return self.rows
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
-        accounts = list(self.records.accounts.values())
-        telegram = self.records.telegram
-        if "ANY(" in sql:  # the people a history names
+        seen = self.records.seen
+        accounts = [a for a in self.records.accounts.values() if seen(a["tenant_id"])]
+        telegram = {key: u for key, u in self.records.telegram.items() if seen(key[1])}
+        if "WITH RECURSIVE up" in sql:  # a tenant and those above it
+            self.rows = [{"id": tenant} for tenant in self.records.above(params[0])]
+        elif "ANY(" in sql:  # the people a history names
             ids = params[0]
             self.rows = [
                 (a["id"], a["display_name"] or a["email"]) for a in accounts if a["id"] in ids
@@ -98,7 +117,7 @@ class _Cursor:
             self.rows += [
                 (u["user_id"], u["display_name"])
                 for (_, tenant), u in telegram.items()
-                if tenant == HERE and u["user_id"] in ids
+                if "FROM tenant_users" in sql and tenant == params[2] and u["user_id"] in ids
             ]
         elif "FROM tenant_users" in sql:
             user = telegram.get(tuple(params))
@@ -120,10 +139,17 @@ class _Cursor:
             raise AssertionError(f"unexpected query: {sql}")
 
 
+@pytest.fixture(params=[False, True], ids=["plain", "row-security"])
+def row_security(request: pytest.FixtureRequest) -> bool:
+    """Both ways here; a module that borrows ``records`` says which one it runs."""
+    return bool(request.param)
+
+
 @pytest.fixture(autouse=True)
-def records(monkeypatch: pytest.MonkeyPatch) -> Any:
-    rows = Records()
+def records(row_security: bool, monkeypatch: pytest.MonkeyPatch) -> Any:
+    rows = Records(row_security=row_security)
     for module in (
+        "db.connection",
         "engine.users",
         "identity.resolvers",
         "auth.accounts",
@@ -181,14 +207,16 @@ def call() -> Any:
 
 def _web(user_id: str = ALICE, tenant: str = HERE) -> IdentityContext:
     """The signed-in person, as webchat resolves them when the turn starts."""
-    identity = resolve_identity("webchat", user_id, tenant)
+    with tenant_scope(tenant):
+        identity = resolve_identity("webchat", user_id, tenant)
     assert identity is not None
     return identity
 
 
 def _telegram(tenant: str = HERE) -> IdentityContext:
     """A registered sender, as the Telegram channel builds them."""
-    info = users.lookup_user(ALICE_TELEGRAM, tenant_id=tenant)
+    with tenant_scope(tenant):
+        info = users.lookup_user(ALICE_TELEGRAM, tenant_id=tenant)
     assert info is not None
     return IdentityContext(
         tenant_id=tenant,
@@ -542,6 +570,18 @@ def test_the_history_shows_names_for_the_ids_it_keeps(records):
         (row["stamp"], row["chars"]) for row in history
     ]
     assert history[0]["actor"] == ALICE
+
+
+def test_the_history_names_somebody_who_switched_in_from_above(records):
+    """Their account lives in the parent. Nobody else's there is looked at: a
+    Telegram user's id is only their tenant's own."""
+    records.children[PARENT] = [HERE]
+    records.account(tenant_id=PARENT)
+    records.account(BOB, tenant_id=ELSEWHERE, display_name="Bob")
+    records.telegram_user(tenant=PARENT, display_name="Carol", user_id="tu-carol")
+    names = operator_access.named([{"actor": ALICE}, {"actor": BOB}, {"actor": "tu-carol"}])
+    seen_elsewhere = BOB if records.row_security else "Bob"
+    assert [row["actor"] for row in names] == ["Alice", seen_elsewhere, "tu-carol"]
 
 
 def test_the_history_shows_the_ids_when_the_names_cannot_be_read(records):

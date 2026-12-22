@@ -54,6 +54,12 @@ RULE = "Copy Bob on every reply."
 WHY = "It answered without copying Bob."
 
 
+@pytest.fixture
+def row_security() -> bool:
+    """The people are read under row-level security, as in a deployment that has it."""
+    return True
+
+
 @pytest.fixture(autouse=True)
 def audit(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     """The audit rows written, as the arguments of ``log_event``."""

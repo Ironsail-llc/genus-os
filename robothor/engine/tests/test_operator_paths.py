@@ -39,6 +39,12 @@ HISTORY = "brain/agents/example-agent.d/.history"
 
 
 @pytest.fixture
+def row_security() -> bool:
+    """The people are read under row-level security, as in a deployment that has it."""
+    return True
+
+
+@pytest.fixture
 def place(workspace, tmp_path_factory) -> Any:  # noqa: F811
     """The workspace with two saved versions, the files agents do write, and a
     directory elsewhere (``out``) with other versions to copy from."""
