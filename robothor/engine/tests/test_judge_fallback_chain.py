@@ -121,8 +121,12 @@ class TestLlmCallWalksAChain:
 
 class TestJudgeReachesTheOfflineTier:
     @pytest.mark.asyncio
-    async def test_judge_falls_back_instead_of_abstaining(self, monkeypatch):
+    async def test_judge_falls_back_instead_of_abstaining(self, tmp_path, monkeypatch):
         """The incident: the primary is capped, the local tier is answering."""
+        (tmp_path / "_defaults.yaml").write_text(
+            "models:\n  tiers:\n    reasoning: openrouter/example/grader\n", encoding="utf-8"
+        )
+        monkeypatch.setenv("ROBOTHOR_MANIFEST_DIR", str(tmp_path))
         monkeypatch.setenv("ROBOTHOR_LAST_RESORT_MODEL", "ollama_chat/local")
         seen: list[str] = []
 

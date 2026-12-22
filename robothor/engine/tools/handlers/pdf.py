@@ -1,7 +1,15 @@
-"""PDF analysis tool handler."""
+"""PDF analysis tool handler.
+
+Names no model: a document goes only to the models this instance configures.
+A question over extracted text walks the fleet's chain; a scanned page goes to
+the vision backend ``analyze_image`` uses.
+"""
 
 from __future__ import annotations
 
+import asyncio
+import io
+import time
 from typing import TYPE_CHECKING, Any
 
 # Dial through the credential pool. A direct litellm call lets the SDK
@@ -9,11 +17,20 @@ from typing import TYPE_CHECKING, Any
 # this path kept hammering a credential the pool had already retired and
 # could not rotate to a spare. No-op for unpooled providers.
 from robothor.engine.pooled_completion import acompletion as pooled_acompletion
+from robothor.engine.vision_fallback import remote_answer, resolve_backend, safe_backend_message
 
 if TYPE_CHECKING:
     from robothor.engine.tools.dispatch import ToolContext
 
 HANDLERS: dict[str, Any] = {}
+
+#: Time for all the model work of one call: the whole chain for a question,
+#: all pages together for a scan. Inside the default 120 s tool timeout, so a
+#: slow model still leaves the agent a result with the extracted text.
+MODEL_BUDGET_SECONDS = 90.0
+
+#: Scanned pages one call sends to the vision model.
+MAX_SCANNED_PAGES = 3
 
 
 def _parse_page_range(spec: str | None, total: int, max_pages: int = 10) -> list[int]:
@@ -35,6 +52,174 @@ def _parse_page_range(spec: str | None, total: int, max_pages: int = 10) -> list
                 indices.add(i)
 
     return sorted(indices)[:max_pages]
+
+
+async def _ask_about_text(text: str, query: str) -> str:
+    """The first answer from the fleet's model chain. Raises when there is none."""
+    from robothor.engine.llm_client import fleet_model_chain, short_answer_kwargs
+    from robothor.engine.runtime.deadlines import RuntimeDeadlineError
+    from robothor.engine.runtime.provider_budget import DurableStopError
+
+    # Reads the manifest directory: off the loop.
+    chain = await asyncio.to_thread(fleet_model_chain)
+    if not chain:
+        raise RuntimeError(
+            "no model is configured to answer the question. Set the fleet's default "
+            "model or ROBOTHOR_LAST_RESORT_MODEL."
+        )
+    messages = [
+        {
+            "role": "system",
+            "content": "Answer the question based on the PDF content provided.",
+        },
+        {"role": "user", "content": f"PDF Content:\n{text}\n\nQuestion: {query}"},
+    ]
+    # An equal share each, but at least a third: on a long chain a slow, healthy
+    # primary matters more than the tail getting a turn.
+    share = max(MODEL_BUDGET_SECONDS / len(chain), MODEL_BUDGET_SECONDS / 3)
+    deadline = time.monotonic() + MODEL_BUDGET_SECONDS
+    failure = ""
+    for model in chain:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            async with asyncio.timeout(min(share, remaining)):
+                response = await pooled_acompletion(
+                    model=model,
+                    messages=messages,
+                    temperature=0.1,
+                    **short_answer_kwargs(model, 2000),
+                )
+            answer = str(response.choices[0].message.content or "").strip()
+        except (DurableStopError, RuntimeDeadlineError):
+            # The run was told to stop; the next model is not a way round that.
+            raise
+        except Exception as e:  # noqa: BLE001 - the next model is the point
+            failure = f"{model} failed ({type(e).__name__}: {safe_backend_message(e)})"
+            continue
+        if answer:
+            return answer
+        failure = f"{model} returned nothing"
+    raise RuntimeError(failure)
+
+
+def _page_jpeg(page: Any) -> bytes | None:
+    """The first real image on ``page`` as a JPEG, or None when it has none.
+
+    Decoded and re-encoded, because a PDF stores raw samples and formats no
+    provider reads, and a strict one refuses bytes that are not the type the
+    request names.
+    """
+    from PIL import Image
+
+    from robothor.engine.tools.handlers.images import MAX_DIMENSION
+
+    embedded = next((x for x in page.images if len(x.data) > 100), None)
+    if embedded is None:
+        return None
+    with Image.open(io.BytesIO(embedded.data)) as img:
+        scan = img.convert("RGB")
+    scan.thumbnail((MAX_DIMENSION, MAX_DIMENSION))
+    buf = io.BytesIO()
+    scan.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def _scanned_page_images(
+    reader: Any, page_indices: list[int]
+) -> list[tuple[int, bytes | Exception]]:
+    """``(page number, JPEG)`` for each scanned page, up to ``MAX_SCANNED_PAGES``.
+
+    A page whose image cannot be decoded carries the exception instead, so it
+    is reported in its place and the readable pages are still read. Blocking:
+    run in a thread.
+    """
+    import PIL.Image  # noqa: F401 - a missing Pillow is the caller's ImportError, not a bad page
+
+    found: list[tuple[int, bytes | Exception]] = []
+    readable = 0
+    for i in page_indices[:5]:
+        try:
+            jpeg = _page_jpeg(reader.pages[i])
+        except Exception as e:  # noqa: BLE001 - decoders raise many types on a bad stream
+            found.append((i + 1, e))
+            continue
+        if jpeg is None:
+            continue
+        found.append((i + 1, jpeg))
+        readable += 1
+        if readable == MAX_SCANNED_PAGES:
+            break
+    return found
+
+
+async def _read_scanned_pages(
+    pages: list[tuple[int, bytes | Exception]], question: str
+) -> dict[str, Any]:
+    """What the instance's vision model reads on each page, or an ``error``.
+
+    One call per page, together, each answer under its page number. A page that
+    failed says so in place; only when every page failed is the result an error.
+    """
+    undecoded = [data for _, data in pages if isinstance(data, Exception)]
+    if len(undecoded) == len(pages):
+        why = f"{type(undecoded[0]).__name__}: {safe_backend_message(undecoded[0])}"
+        return {"error": f"The scanned pages in this PDF could not be decoded ({why})."}
+    backend, refusal = resolve_backend()
+    if backend is None:
+        return {"error": refusal}
+
+    async def look(data: bytes | Exception) -> tuple[str, int, float]:
+        if isinstance(data, Exception):
+            raise data
+        async with asyncio.timeout(MODEL_BUDGET_SECONDS):
+            if backend.kind == "remote":
+                return await remote_answer(
+                    backend, data, "image/jpeg", question, "high", MODEL_BUDGET_SECONDS
+                )
+            from robothor.engine.tools.handlers.images import describe_image_bytes
+
+            text = await describe_image_bytes(data, question, timeout=MODEL_BUDGET_SECONDS)
+            return text, 0, 0.0
+
+    looks = await asyncio.gather(*(look(data) for _, data in pages), return_exceptions=True)
+    sections: list[str] = []
+    failures: list[str] = []
+    tokens, cost = 0, 0.0
+    for (number, _), outcome in zip(pages, looks, strict=True):
+        if isinstance(outcome, BaseException):
+            why = f"{type(outcome).__name__}: {safe_backend_message(outcome)}"
+            failures.append(why)
+            sections.append(f"[Page {number}]\n(not read: {why})")
+            continue
+        sections.append(f"[Page {number}]\n{outcome[0]}")
+        tokens += outcome[1]
+        cost += outcome[2]
+    if len(failures) == len(pages):
+        error = (
+            f"Vision analysis failed: the {backend.kind} vision model "
+            f"({backend.model}) could not read the pages ({failures[0]})."
+        )
+        if backend.note:
+            error += f" Note: {backend.note}"
+        elif backend.kind == "local":
+            # ROBOTHOR_VISION_MODEL has a default, so an instance that set
+            # neither lands here rather than on the refusal above.
+            error += (
+                " An instance with no local vision model needs ROBOTHOR_VISION_REMOTE_MODEL set."
+            )
+        return {"error": error}
+
+    result: dict[str, Any] = {"ai_analysis": "\n\n".join(sections), "model": backend.model}
+    if backend.note:
+        result["note"] = backend.note
+    if tokens:
+        result["tokens"] = tokens
+    if cost:
+        # The runner adds a tool result's `cost_usd` to the run total.
+        result["cost_usd"] = round(cost, 6)
+    return result
 
 
 async def _handle_analyze_pdf(
@@ -74,8 +259,6 @@ async def _handle_analyze_pdf(
         return {"error": f"PDF exceeds {max_pdf_size // (1024 * 1024)}MB limit"}
 
     try:
-        import io
-
         import pypdf
 
         raw_bytes = resolved.read_bytes()
@@ -104,22 +287,7 @@ async def _handle_analyze_pdf(
             try:
                 # litellm is imported by pooled_acompletion; an ImportError
                 # still lands in this same handler.
-                response = await pooled_acompletion(
-                    model="gemini/gemini-2.5-flash",
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": "Answer the question based on the PDF content provided.",
-                        },
-                        {
-                            "role": "user",
-                            "content": f"PDF Content:\n{text_content}\n\nQuestion: {query}",
-                        },
-                    ],
-                    temperature=0.1,
-                    max_tokens=2000,
-                )
-                ai_answer = response.choices[0].message.content
+                ai_answer = await _ask_about_text(text_content, str(query))
                 return {
                     "pages_analyzed": len(page_indices),
                     "page_count": total_pages,
@@ -131,59 +299,25 @@ async def _handle_analyze_pdf(
                     "pages_analyzed": len(page_indices),
                     "page_count": total_pages,
                     "text_content": text_content[:8000],
-                    "ai_analysis_error": str(e),
+                    "ai_analysis_error": safe_backend_message(e),
                 }
 
         # Slow path: image-based PDF
         try:
-            import base64
-
-            images_b64 = []
-            for i in page_indices[:5]:
-                page = reader.pages[i]
-                if "/XObject" in (page.get("/Resources") or {}):
-                    # pypdf types a subscript as PdfObject; the resources
-                    # entry is a dictionary at runtime.
-                    resources: Any = page["/Resources"]
-                    xobjects = resources["/XObject"].get_object()
-                    for obj_name in xobjects:
-                        xobj = xobjects[obj_name].get_object()
-                        if xobj["/Subtype"] == "/Image":
-                            data = xobj.get_data()
-                            if len(data) > 100:
-                                images_b64.append(base64.b64encode(data).decode())
-                                break
-
-            if not images_b64:
+            page_images = await asyncio.to_thread(_scanned_page_images, reader, page_indices)
+            if not page_images:
                 return {
                     "pages_analyzed": len(page_indices),
                     "page_count": total_pages,
                     "text_content": "[No extractable text or images found in this PDF]",
                 }
 
-            content: list[dict[str, Any]] = []
-            for idx, img_b64 in enumerate(images_b64[:3]):
-                content.append({"type": "text", "text": f"Page {page_indices[idx] + 1}:"})
-                content.append(
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{img_b64}"},
-                    }
-                )
-
-            prompt = query or "Extract and describe all text and content from these PDF pages."
-            content.append({"type": "text", "text": prompt})
-
-            response = await pooled_acompletion(
-                model="gemini/gemini-2.5-flash",
-                messages=[{"role": "user", "content": content}],
-                temperature=0.1,
-                max_tokens=4000,
-            )
+            prompt = query or "Extract and describe all text and content from this PDF page."
+            read = await _read_scanned_pages(page_images, str(prompt))
             return {
-                "pages_analyzed": len(page_indices),
+                "pages_analyzed": 0 if "error" in read else len(page_indices),
                 "page_count": total_pages,
-                "ai_analysis": response.choices[0].message.content,
+                **read,
             }
 
         except ImportError:

@@ -1,3 +1,13 @@
+## [1.155.2](https://github.com/Ironsail-llc/genus-os/compare/v1.155.1...v1.155.2) (2026-12-22)
+
+### Bug Fixes
+
+* **engine:** run opus jobs on Claude Opus 5.6 (GEN-1404) ([#1042](https://github.com/Ironsail-llc/genus-os/issues/1042)) ([bcb010e](https://github.com/Ironsail-llc/genus-os/commit/bcb010eb7738c5c51f026aecfc7ce7e6224bfee5)), closes [#1039](https://github.com/Ironsail-llc/genus-os/issues/1039)
+
+### Documentation
+
+* **claude:** cut the agent instruction files to what the code cannot show (GEN-1360) ([#1034](https://github.com/Ironsail-llc/genus-os/issues/1034)) ([330d7b3](https://github.com/Ironsail-llc/genus-os/commit/330d7b395d09ff44f26740a5586e995ad3a863a7))
+
 ## [1.155.1](https://github.com/Ironsail-llc/genus-os/compare/v1.155.0...v1.155.1) (2026-12-18)
 
 ### Bug Fixes

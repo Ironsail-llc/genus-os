@@ -1172,6 +1172,11 @@ runs the chain above. `ROBOTHOR_WEB_SEARCH_BROWSER_FALLBACK=off` disables the *i
 browser fallback (it drives a headed browser on the operator's display); an
 explicit `provider="browser"` still runs.
 
+`perplexity` is an outside AI service: the query leaves the instance for it.
+It is never part of the automatic chain, runs only when an agent names it, and
+needs `PERPLEXITY_API_KEY`; without that key no request is sent and the result
+says the credential is missing.
+
 ## Budgets and stops
 
 The fleet hourly cost cap (`ROBOTHOR_HOURLY_COST_CAP_USD`, 5.0) reports and

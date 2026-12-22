@@ -41,11 +41,11 @@ logger = logging.getLogger(__name__)
 AGENTS_DIR = Path(__file__).resolve().parent.parent.parent / "docs" / "agents"
 JOURNAL_DIR = Path(__file__).resolve().parent.parent.parent / "brain" / "journals" / "buddy"
 
-# Fallback review model if buddy.yaml can't be loaded. Sonnet 4.6 because
-# mimo-v2-pro returned empty bodies on live tests and grounded critique is
-# the whole point. The *real* source of truth is the `model.primary` field
-# in docs/agents/buddy.yaml (root CLAUDE.md rule 6) — `_get_review_model`
-# reads that and falls back here only if parsing fails.
+# Fallback review model if buddy.yaml can't be loaded and the instance
+# configures no other model. Sonnet 4.6 because mimo-v2-pro returned empty
+# bodies on live tests and grounded critique is the whole point. The *real*
+# source of truth is the `model.primary` field in docs/agents/buddy.yaml (root
+# CLAUDE.md rule 6), then the fleet's own models (`_fallback_review_model`).
 DEFAULT_REVIEW_MODEL = "openrouter/anthropic/claude-sonnet-4.6"
 REVIEW_MAX_TOKENS = 400
 REVIEW_TIMEOUT_S = 25
@@ -68,19 +68,23 @@ def review_chain(model: str | None = None) -> list[str]:
 
 
 def _fallback_review_model() -> str:
-    """Resolve fallback review model from fleet tiers before hardcoded default."""
-    from robothor.engine.model_tiers import fleet_model_tiers
+    """Resolve the review model from the fleet's models before the hardcoded default.
 
-    tiers = fleet_model_tiers(AGENTS_DIR)
-    return tiers.reasoning or tiers.standard or DEFAULT_REVIEW_MODEL
+    ``AGENTS_DIR`` sits beside the installed package. An instance that keeps its
+    manifests elsewhere has no defaults there, so its own directory is read.
+    """
+    from robothor.engine.model_tiers import resolve_review_model
+
+    directory = AGENTS_DIR if (AGENTS_DIR / "_defaults.yaml").exists() else None
+    return resolve_review_model(DEFAULT_REVIEW_MODEL, manifest_dir=directory)
 
 
 def _get_review_model() -> str:
     """Return buddy's `model.primary` from the manifest.
 
     Cached by buddy.yaml's mtime — a manifest edit invalidates the cache on
-    the next call. Falls back to fleet reasoning/standard tier, then
-    DEFAULT_REVIEW_MODEL if the manifest is missing, unparseable, or declares
+    the next call. Falls back to the fleet's reasoning/standard tier, its own
+    chain, then DEFAULT_REVIEW_MODEL if the manifest is missing, unparseable, or declares
     no primary model.
     """
     global _review_model_cache

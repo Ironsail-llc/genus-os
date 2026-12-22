@@ -384,6 +384,8 @@ class TestSitesBehindABroadExcept:
         (broken_fleet / "buddy.yaml").write_text(BROKEN.replace("bob", "buddy"))
         monkeypatch.setattr(buddy_critic, "AGENTS_DIR", broken_fleet)
         monkeypatch.setattr(buddy_critic, "_review_model_cache", None)
+        monkeypatch.setenv("ROBOTHOR_MANIFEST_DIR", str(broken_fleet))
+        monkeypatch.delenv("ROBOTHOR_LAST_RESORT_MODEL", raising=False)
 
         with caplog.at_level(logging.ERROR):
             assert buddy_critic._get_review_model() == buddy_critic.DEFAULT_REVIEW_MODEL

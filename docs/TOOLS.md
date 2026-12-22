@@ -1330,6 +1330,21 @@ those bytes now leave the box for a provider, where they previously stopped at
 the on-box Ollama. A relative path is joined to the workspace, not to whatever
 the process has as its working directory.
 
+### PDFs: `analyze_pdf`
+
+Reads a PDF in the workspace and optionally answers a `query` about it. Use it
+for a document; use `view_image` or `analyze_image` for image files. No model is
+named in the platform, so a document reaches only models the instance configures:
+
+| The PDF has… | What happens |
+|---|---|
+| Text, no `query` | The text comes back. No model is called. |
+| Text and a `query` | The fleet's model chain is asked in order (`model.primary`, `model.fallbacks`, `ROBOTHOR_LAST_RESORT_MODEL`); the first answer is `ai_analysis`. With no model configured, or when all fail, the text still comes back, with the reason in `ai_analysis_error`. |
+| Only images (a scan) | Up to three pages go to the vision model `analyze_image` uses (`ROBOTHOR_VISION_REMOTE_MODEL`, else `ROBOTHOR_VISION_MODEL`), one call per page, each answer under its page number. When neither can answer, the result is an `error` that names the setting to fix. |
+
+The model work in one call is limited to 90 seconds. `model`, `tokens` and
+`cost_usd` are reported for scanned pages as they are for `analyze_image`.
+
 ### Several calls in one turn
 
 A model turn may carry more than one tool call, and the engine runs the
