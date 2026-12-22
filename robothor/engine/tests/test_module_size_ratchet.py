@@ -753,8 +753,10 @@ CAPS = {
     # The operator's standing instructions per agent (file, history, routes),
     # bounded from the day it lands. 281 -> 331 in review: reads that answer
     # "unreadable" instead of refusing, and the pinned-release status. 331 ->
-    # 344: every history path checked for links like the fragment itself.
-    "robothor/engine/operator_instructions.py": 344,
+    # 344: every history path checked for links like the fragment itself. 344 ->
+    # 376: the main agent saves here too, so a save can say which text it was
+    # written from and why, and the page and the chat share one checked `save`.
+    "robothor/engine/operator_instructions.py": 376,
     # The fleet listing's cached scan, out of manifest_store so the store stays
     # under its cap: it only knows whether the manifest files changed.
     "robothor/engine/manifest_listing.py": 93,
