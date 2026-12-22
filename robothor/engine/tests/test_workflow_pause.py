@@ -82,11 +82,6 @@ class Kept:
         return out
 
 
-async def _inline(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
-    """``asyncio.to_thread`` on the virtual clock, which no real thread is on."""
-    return fn(*args, **kwargs)
-
-
 class SyncRedis:
     """The fake Redis as a synchronous client sees it (its coroutines never wait)."""
 
@@ -117,8 +112,7 @@ def kept(monkeypatch: pytest.MonkeyPatch) -> Kept:
 
 
 @pytest.fixture
-def vt(kept: Kept, monkeypatch: pytest.MonkeyPatch) -> Any:
-    monkeypatch.setattr("asyncio.to_thread", _inline)
+def vt(kept: Kept) -> Any:
     with virtual_time() as clock:
         yield clock
 

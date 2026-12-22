@@ -331,6 +331,11 @@ class Burst:
         return [ref for ref, _ in self.calls]
 
 
+async def _inline(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+    """``asyncio.to_thread`` on the virtual clock, which no real thread is on."""
+    return fn(*args, **kwargs)
+
+
 @contextlib.contextmanager
 def virtual_time() -> Any:
     """Every sleep, the limiter's clock and the backlog's clock on one virtual clock."""
@@ -338,6 +343,7 @@ def virtual_time() -> Any:
     fake_time = SimpleNamespace(monotonic=clock.monotonic, time=clock.time)
     with contextlib.ExitStack() as stack:
         stack.enter_context(patch("asyncio.sleep", new=clock.sleep))
+        stack.enter_context(patch("asyncio.to_thread", new=_inline))
         stack.enter_context(patch("robothor.engine.guardrails.time", fake_time))
         with contextlib.suppress(ImportError):
             importlib.import_module("robothor.engine.workflow_backlog")
