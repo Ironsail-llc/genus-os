@@ -19,6 +19,10 @@ import pytest
 
 _os.environ["ROBOTHOR_DEFAULT_TENANT"] = "default"
 
+# Which part of the suite this process runs (see pytest_collection_modifyitems).
+# Taken out of the environment so a pytest that a test starts runs whole.
+_TEST_PART = _os.environ.pop("GENUS_TEST_PART", None)
+
 # Pin the event bus to a test Redis namespace before any robothor import
 # resolves it. The platform default is PRODUCTION (db 0), so a plain `pytest`
 # run used to XADD synthetic events onto live streams that the engine consumes
@@ -39,6 +43,7 @@ _os.environ.setdefault("ROBOTHOR_DB_NAME", "robothor_test")
 
 import contextlib  # noqa: E402
 import uuid  # noqa: E402
+import zlib  # noqa: E402
 
 # Bridge tests are run from crm/bridge/ as their own rootdir; the tests
 # package isn't on their sys.path. Integration fixtures are optional there,
@@ -59,6 +64,27 @@ with contextlib.suppress(Exception):
         redis_url,
         scratch_db,
     )
+
+
+def pytest_collection_modifyitems(config, items) -> None:
+    """Keep one part of the suite when ``GENUS_TEST_PART`` is ``n/total``.
+
+    CI runs the parts on separate machines. The part comes from the test's name
+    without its parameters, so every machine agrees on it and a parameter whose
+    text varies between processes cannot make a test fall between two parts.
+    """
+    if not _TEST_PART:
+        return
+    number, _, total = _TEST_PART.partition("/")
+    if not (number.isdigit() and total.isdigit() and 1 <= int(number) <= int(total)):
+        raise pytest.UsageError(f"GENUS_TEST_PART must be n/total, got {_TEST_PART!r}")
+    keep, drop = [], []
+    for item in items:
+        name = item.nodeid.split("[", 1)[0]
+        mine = zlib.crc32(name.encode()) % int(total) == int(number) - 1
+        (keep if mine else drop).append(item)
+    config.hook.pytest_deselected(items=drop)
+    items[:] = keep
 
 
 @pytest.fixture
