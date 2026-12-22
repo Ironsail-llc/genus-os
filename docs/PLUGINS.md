@@ -1236,6 +1236,10 @@ retired as a removal would. A patch is re-applied from the new `install:`
 section; a key an older release set and the new one does not mention stays
 until the plugin is removed.
 
+What an admin set for one of the plugin's workflows, a pause or another
+schedule, is not in the workflow's file and stays through an upgrade; see
+[Agents](enterprise/04-agents.md#pausing-running-and-rescheduling-a-workflow).
+
 The first time a plugin overwrites a file it did not create — a `files:`
 destination, an agent it patches — the original is kept beside it as `<file>.pre-<distribution>`. Only
 once, only when the content actually changes, and an existing backup is never
