@@ -166,7 +166,9 @@ blocks the report.
   resolved. The recipients that were resolved still get the report. Each
   address is recorded in the week's `sent.json` once the send succeeds, and a
   later run for the same week (a workflow step run again after a restart) sends
-  only to addresses not recorded there.
+  only to addresses not recorded there. `--to` always sends and neither reads
+  nor writes `sent.json`: a dry run to yourself does not count as the week's
+  send, and `--to` is how to re-send the report on purpose.
 - **Telegram.** The shipped workflow does not post to Telegram: the
   operator's chat is a conversation with the main agent, which reads
   `$DEVOPS_RUNS_DIR/latest/report.json` and mentions what matters in its next
