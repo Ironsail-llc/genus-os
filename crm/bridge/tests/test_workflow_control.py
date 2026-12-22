@@ -24,7 +24,8 @@ ALICE = "11111111-1111-4111-8111-111111111111"
 CAROL = "33333333-3333-4333-8333-333333333333"
 URL = "/api/workflows/order-flow"
 ENGINE_URL = "/api/admin/workflows/order-flow"
-SCHEDULE = {"cron": "30 14 * * *", "timezone": "Europe/London"}
+SHIPPED = {"written_from": "0 6 * * * America/New_York"}
+SCHEDULE = {"cron": "30 14 * * *", "timezone": "Europe/London", **SHIPPED}
 
 #: method, what follows the workflow's address, its body, the audited event and its details
 CHANGES: list[tuple[str, str, dict[str, str], str, dict[str, str]]] = [
@@ -32,7 +33,7 @@ CHANGES: list[tuple[str, str, dict[str, str], str, dict[str, str]]] = [
     ("POST", "resume", {}, "workflow.resume", {}),
     ("POST", "run", {}, "workflow.run", {"run_id": "run-1"}),
     ("PUT", "schedule", SCHEDULE, "workflow.reschedule", SCHEDULE),
-    ("DELETE", "schedule", {}, "workflow.use_shipped_schedule", {}),
+    ("DELETE", "schedule", SHIPPED, "workflow.use_shipped_schedule", SHIPPED),
 ]
 
 
@@ -145,6 +146,13 @@ class TestAChange:
             answer = _client().request(method, url, json=body)
             assert answer.status_code in (404, 405, 422), (name, answer.status_code)
         assert engine.calls == []
+
+
+def test_a_new_schedule_says_which_one_it_was_made_from(engine):
+    body = {"cron": "30 14 * * *", "timezone": "Europe/London"}
+    assert _client().put(f"{URL}/schedule", json=body).status_code == 422
+    assert _client().delete(f"{URL}/schedule").status_code == 422
+    assert engine.calls == []
 
 
 class TestWhatIsSet:

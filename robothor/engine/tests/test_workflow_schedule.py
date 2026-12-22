@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 WF = "nightly-report"
 ALICE = "11111111-1111-4111-8111-111111111111"
+BOB = "22222222-2222-4222-8222-222222222222"
 SHIPPED = {"type": "cron", "cron": "0 6 * * *", "timezone": "America/New_York"}
 
 
@@ -201,6 +202,48 @@ class TestRefused:
         assert refused.value.status_code == 422
         assert _fires(cron) == [("14:30", "UTC")]
         assert _fires(await _start(tmp_path)) == [("14:30", "UTC")]
+
+
+@pytest.mark.asyncio
+class TestTwoPeopleAtOnce:
+    """A change says which schedule it was made from, and never undoes another unseen."""
+
+    async def test_a_change_made_from_a_schedule_that_is_gone(self, cron):
+        opened = schedules.stamp(schedules.shipped(cron.workflow_engine.get_workflow(WF)))
+        await schedules.reschedule(cron, WF, "30 14 * * *", "UTC", ALICE, written_from=opened)
+        for late in (
+            schedules.reschedule(cron, WF, "0 7 * * *", "UTC", BOB, written_from=opened),
+            schedules.use_shipped(cron, WF, written_from=opened),
+        ):
+            with pytest.raises(ManifestError) as refused:
+                await late
+            assert refused.value.status_code == 409
+            assert "30 14 * * * (UTC)" in str(refused.value.detail), "it says what it is now"
+        assert _fires(cron) == [("14:30", "UTC")]
+        now = schedules.stamp(cron.workflow_engine.edits.schedule(WF))
+        await schedules.use_shipped(cron, WF, written_from=now)
+        assert _fires(cron) == [("06:00", "America/New_York")]
+
+    async def test_of_two_saves_from_the_same_read_one_is_kept(self, cron, tmp_path):
+        opened = schedules.stamp(schedules.shipped(cron.workflow_engine.get_workflow(WF)))
+        saved, refused = await asyncio.gather(
+            schedules.reschedule(cron, WF, "0 7 * * *", "UTC", ALICE, written_from=opened),
+            schedules.reschedule(cron, WF, "0 8 * * *", "UTC", BOB, written_from=opened),
+            return_exceptions=True,
+        )
+        assert (saved.cron, saved.by) == ("0 7 * * *", ALICE)
+        assert isinstance(refused, ManifestError)
+        assert refused.status_code == 409
+        assert _fires(cron) == [("07:00", "UTC")]
+        assert _fires(await _start(tmp_path)) == [("07:00", "UTC")]
+
+    async def test_a_change_made_on_another_replica_meanwhile(self, ha, cron, tmp_path):
+        other = await _start(tmp_path)
+        opened = schedules.stamp(schedules.shipped(cron.workflow_engine.get_workflow(WF)))
+        await schedules.reschedule(other, WF, "30 14 * * *", "UTC", ALICE)
+        with pytest.raises(ManifestError) as refused:
+            await schedules.reschedule(cron, WF, "0 7 * * *", "UTC", BOB, written_from=opened)
+        assert refused.value.status_code == 409
 
 
 @pytest.mark.asyncio

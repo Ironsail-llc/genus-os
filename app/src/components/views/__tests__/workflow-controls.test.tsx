@@ -19,6 +19,11 @@ const ORDERS = "order-flow"; // runs on events
 
 const BY_ALICE = { by: ALICE, by_name: "Alice", at: NOW };
 const SHIPPED = { cron: "0 6 * * *", timezone: "America/New_York" };
+const stamped = (s: { cron: string; timezone: string }) => ({
+  cron: s.cron,
+  timezone: s.timezone,
+  stamp: `${s.cron} ${s.timezone}`,
+});
 
 function state(id: string, over: Partial<WorkflowState> = {}): WorkflowState {
   return {
@@ -30,7 +35,7 @@ function state(id: string, over: Partial<WorkflowState> = {}): WorkflowState {
     schedule:
       id === REPORT
         ? {
-            ...SHIPPED,
+            ...stamped(SHIPPED),
             next_run: "2026-06-16T10:00:00+00:00",
             managed: false,
             set: null,
@@ -95,7 +100,11 @@ function mockBridge({
     }
     if (action === "schedule") {
       const set = method === "PUT";
-      row.schedule = { ...row.schedule!, ...(set ? body : SHIPPED), set: set ? BY_ALICE : null };
+      const now = row.schedule!;
+      if (body.written_from !== now.stamp) {
+        return reply({ detail: `the schedule is now ${now.cron} (${now.timezone})` }, 409);
+      }
+      row.schedule = { ...now, ...stamped(set ? body : SHIPPED), set: set ? BY_ALICE : null };
     }
     return reply(row);
   });
@@ -277,10 +286,44 @@ describe("the schedule", () => {
       {
         method: "PUT",
         path: `/${REPORT}/schedule`,
-        body: { cron: "30 14 * * *", timezone: "Europe/London" },
+        body: {
+          cron: "30 14 * * *",
+          timezone: "Europe/London",
+          written_from: "0 6 * * * America/New_York",
+        },
       },
-      { method: "DELETE", path: `/${REPORT}/schedule`, body: undefined },
+      {
+        method: "DELETE",
+        path: `/${REPORT}/schedule`,
+        body: { written_from: "30 14 * * * Europe/London" },
+      },
     ]);
+  });
+
+  it("is not saved over one that somebody else set while the form was open", async () => {
+    const bridge = mockBridge();
+    const { rerender } = render(<WorkflowsSection visible canWrite refreshed={0} />);
+    const row = await rowOf(REPORT);
+    fireEvent.click(button(row, "Schedule"));
+    fireEvent.change(within(row).getByLabelText(/^Cron/), { target: { value: "0 7 * * *" } });
+
+    const held = bridge.held.get(REPORT)!;
+    const bobs = stamped({ cron: "0 9 * * *", timezone: "UTC" });
+    held.schedule = { ...held.schedule!, ...bobs, set: { by: BOB, by_name: "Bob", at: NOW } };
+    rerender(<WorkflowsSection visible canWrite refreshed={1} />);
+    await waitFor(() => expect(row.textContent).toContain("Set by Bob"));
+
+    fireEvent.click(button(row, "Save schedule"));
+    expect(await within(row).findByText("the schedule is now 0 9 * * * (UTC)")).toBeTruthy();
+    expect(row.textContent).toContain("Set by Bob");
+
+    fireEvent.click(button(row, "Schedule"));
+    fireEvent.click(button(row, "Schedule"));
+    const cron = within(row).getByLabelText(/^Cron/) as HTMLInputElement;
+    expect(cron.value).toBe("0 9 * * *");
+    fireEvent.change(cron, { target: { value: "0 7 * * *" } });
+    fireEvent.click(button(row, "Save schedule"));
+    await waitFor(() => expect(row.textContent).toContain("Set by you"));
   });
 
   it("does not send one the scheduler would refuse, and keeps the form on a refusal", async () => {

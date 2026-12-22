@@ -12,6 +12,11 @@ const ALICE = "11111111-1111-4111-8111-111111111111";
 const ORDERS = "order-flow";
 const REPORT = "nightly-report";
 const SHIPPED = { cron: "0 6 * * *", timezone: "America/New_York" };
+const stamped = (s: { cron: string; timezone: string }) => ({
+  cron: s.cron,
+  timezone: s.timezone,
+  stamp: `${s.cron} ${s.timezone}`,
+});
 
 function json(route: Route, body: unknown, status = 200) {
   return route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
@@ -22,7 +27,7 @@ const byAlice = () => ({ by: ALICE, by_name: "Alice", at: new Date().toISOString
 function engine() {
   const none = { paused: null, resumed: null, waiting: { count: 0, since: null } };
   const schedule = {
-    ...SHIPPED,
+    ...stamped(SHIPPED),
     next_run: "2099-01-01T11:00:00+00:00",
     managed: false,
     set: null,
@@ -97,9 +102,14 @@ async function setupMocks(page: Page, role = "owner") {
     }
     if (action === "schedule") {
       const set = method === "PUT";
+      const body = route.request().postDataJSON();
+      const now = row.schedule as ReturnType<typeof stamped>;
+      if (body.written_from !== now.stamp) {
+        return json(route, { detail: `the schedule is now ${now.cron} (${now.timezone})` }, 409);
+      }
       row.schedule = {
         ...schedule,
-        ...(set ? route.request().postDataJSON() : {}),
+        ...stamped(set ? body : SHIPPED),
         set: set ? byAlice() : null,
       };
     }

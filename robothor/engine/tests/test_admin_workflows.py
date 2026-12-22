@@ -145,12 +145,14 @@ async def _row(app: Any, workflow_id: str) -> dict[str, Any]:
 
 
 AS_ALICE = {"requested_by": ALICE}
+#: What the row gives for the shipped schedule, and a change of it gives back.
+SHIPPED = {"written_from": "0 6 * * * America/New_York"}
 CHANGES: list[tuple[str, str, dict[str, Any]]] = [
     ("POST", "pause", {}),
     ("POST", "resume", {}),
     ("POST", "run", {}),
-    ("PUT", "schedule", {"cron": "30 14 * * *", "timezone": "UTC"}),
-    ("DELETE", "schedule", {}),
+    ("PUT", "schedule", {"cron": "30 14 * * *", "timezone": "UTC", **SHIPPED}),
+    ("DELETE", "schedule", SHIPPED),
 ]
 
 
@@ -330,7 +332,7 @@ class TestTheEngineSOwnRoutes:
 
 class TestSchedule:
     async def test_another_schedule_and_back(self, app):
-        body = {**AS_ALICE, "cron": "30 14 * * *", "timezone": "Europe/London"}
+        body = {**AS_ALICE, **SHIPPED, "cron": "30 14 * * *", "timezone": "Europe/London"}
         answer = await _call(app, "PUT", f"{BASE}/nightly-report/schedule", body)
         assert answer.status_code == 200, answer.text
         schedule = (await _row(app, "nightly-report"))["schedule"]
@@ -340,13 +342,28 @@ class TestSchedule:
         assert (schedule["set"]["by"], schedule["set"]["by_name"]) == (ALICE, "Alice")
         assert schedule["shipped"] == {"cron": "0 6 * * *", "timezone": "America/New_York"}
 
-        answer = await _call(app, "DELETE", f"{BASE}/nightly-report/schedule", AS_ALICE)
+        body = {**AS_ALICE, "written_from": schedule["stamp"]}
+        answer = await _call(app, "DELETE", f"{BASE}/nightly-report/schedule", body)
         assert answer.status_code == 200
         schedule = (await _row(app, "nightly-report"))["schedule"]
         assert (schedule["cron"], schedule["set"]) == ("0 6 * * *", None)
+        assert schedule["stamp"] == SHIPPED["written_from"]
+
+    async def test_a_schedule_somebody_changed_meanwhile_is_not_overwritten(self, app):
+        path = f"{BASE}/nightly-report/schedule"
+        body = {**AS_ALICE, "cron": "0 7 * * *", "timezone": "UTC"}
+        assert (await _call(app, "PUT", path, body)).status_code == 422, "it must say from which"
+        assert (await _call(app, "DELETE", path, AS_ALICE)).status_code == 422
+        first = await _call(app, "PUT", path, {**body, **SHIPPED})
+        assert first.status_code == 200, first.text
+        for method, late in (("PUT", {**body, "cron": "0 8 * * *"}), ("DELETE", AS_ALICE)):
+            answer = await _call(app, method, path, {**late, **SHIPPED})
+            assert answer.status_code == 409
+            assert "0 7 * * * (UTC)" in answer.json()["detail"]
+        assert (await _row(app, "nightly-report"))["schedule"]["cron"] == "0 7 * * *"
 
     async def test_a_refusal_carries_its_reason(self, app):
-        body = {**AS_ALICE, "cron": "0 25 * * *", "timezone": "UTC"}
+        body = {**AS_ALICE, **SHIPPED, "cron": "0 25 * * *", "timezone": "UTC"}
         answer = await _call(app, "PUT", f"{BASE}/nightly-report/schedule", body)
         assert answer.status_code == 422
         assert "25" in answer.json()["detail"]
