@@ -104,44 +104,75 @@ async def _ask_about_text(text: str, query: str) -> str:
     raise RuntimeError(failure)
 
 
-def _scanned_page_images(reader: Any, page_indices: list[int]) -> list[tuple[int, bytes]]:
-    """``(page number, JPEG)`` for the first image on each scanned page.
+def _page_jpeg(page: Any) -> bytes | None:
+    """The first real image on ``page`` as a JPEG, or None when it has none.
 
     Decoded and re-encoded, because a PDF stores raw samples and formats no
     provider reads, and a strict one refuses bytes that are not the type the
-    request names. Blocking: run in a thread.
+    request names.
     """
     from PIL import Image
 
     from robothor.engine.tools.handlers.images import MAX_DIMENSION
 
-    found: list[tuple[int, bytes]] = []
+    embedded = next((x for x in page.images if len(x.data) > 100), None)
+    if embedded is None:
+        return None
+    with Image.open(io.BytesIO(embedded.data)) as img:
+        scan = img.convert("RGB")
+    scan.thumbnail((MAX_DIMENSION, MAX_DIMENSION))
+    buf = io.BytesIO()
+    scan.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def _scanned_page_images(
+    reader: Any, page_indices: list[int]
+) -> list[tuple[int, bytes | Exception]]:
+    """``(page number, JPEG)`` for each scanned page, up to ``MAX_SCANNED_PAGES``.
+
+    A page whose image cannot be decoded carries the exception instead, so it
+    is reported in its place and the readable pages are still read. Blocking:
+    run in a thread.
+    """
+    import PIL.Image  # noqa: F401 - a missing Pillow is the caller's ImportError, not a bad page
+
+    found: list[tuple[int, bytes | Exception]] = []
+    readable = 0
     for i in page_indices[:5]:
-        embedded = next((x for x in reader.pages[i].images if len(x.data) > 100), None)
-        if embedded is None:
+        try:
+            jpeg = _page_jpeg(reader.pages[i])
+        except Exception as e:  # noqa: BLE001 - decoders raise many types on a bad stream
+            found.append((i + 1, e))
             continue
-        with Image.open(io.BytesIO(embedded.data)) as img:
-            page = img.convert("RGB")
-        page.thumbnail((MAX_DIMENSION, MAX_DIMENSION))
-        buf = io.BytesIO()
-        page.save(buf, format="JPEG", quality=90)
-        found.append((i + 1, buf.getvalue()))
-        if len(found) == MAX_SCANNED_PAGES:
+        if jpeg is None:
+            continue
+        found.append((i + 1, jpeg))
+        readable += 1
+        if readable == MAX_SCANNED_PAGES:
             break
     return found
 
 
-async def _read_scanned_pages(pages: list[tuple[int, bytes]], question: str) -> dict[str, Any]:
+async def _read_scanned_pages(
+    pages: list[tuple[int, bytes | Exception]], question: str
+) -> dict[str, Any]:
     """What the instance's vision model reads on each page, or an ``error``.
 
     One call per page, together, each answer under its page number. A page that
     failed says so in place; only when every page failed is the result an error.
     """
+    undecoded = [data for _, data in pages if isinstance(data, Exception)]
+    if len(undecoded) == len(pages):
+        why = f"{type(undecoded[0]).__name__}: {safe_backend_message(undecoded[0])}"
+        return {"error": f"The scanned pages in this PDF could not be decoded ({why})."}
     backend, refusal = resolve_backend()
     if backend is None:
         return {"error": refusal}
 
-    async def look(data: bytes) -> tuple[str, int, float]:
+    async def look(data: bytes | Exception) -> tuple[str, int, float]:
+        if isinstance(data, Exception):
+            raise data
         async with asyncio.timeout(MODEL_BUDGET_SECONDS):
             if backend.kind == "remote":
                 return await remote_answer(
