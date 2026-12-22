@@ -93,18 +93,12 @@ dependencies = [
     # an assistant that cannot open the PDF, Word document, spreadsheet or deck
     # the operator sent is missing a basic capability. Each is imported lazily
     # and a missing one degrades to a message naming the package.
-    "pypdf>=6.0",
+    # Floor at 7.2.0, the first release carrying the fix for CVE-2026-150312
+    # (a crafted PDF exhausts memory); PDFs come from whoever sends one.
+    "pypdf>=7.2.0",
     "python-docx>=1.1",
     "openpyxl>=3.1",
     "python-pptx>=1.0",
-    # litellm's aiohttp transport imports orjson and does not declare it.
-    # The host venv happens to run a litellm new enough not to need it, so
-    # this only ever bit the CONTAINER: the production image resolved 1.92.0
-    # and every OpenRouter call died with "No module named 'orjson'" — an
-    # image that builds, starts, passes a health check, and cannot make a
-    # single LLM call. Found 2026-08-24 running the WildClawBench harness,
-    # which was the first thing to exercise the shipped image end to end.
-    "orjson>=3.10",
     # 3.29 is the first with Bot API 10.1 sendRichMessage (native tables).
     "aiogram>=3.29,<4",
     # Markdown → Telegram HTML (robothor/engine/telegram_format.py).
