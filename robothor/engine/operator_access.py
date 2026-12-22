@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from robothor.db.connection import get_connection
+from robothor.db.connection import get_connection, tenant_scope
 
 if TYPE_CHECKING:
     from robothor.engine.models import AgentRun
@@ -37,6 +37,15 @@ _ADMINS = frozenset({"owner", "admin"})
 #: a plugin channel: a sender there is never recorded as more than a member. Any
 #: other is refused too, so a new one is admitted on purpose or not at all.
 _CHATS = frozenset({"webchat", "telegram", "ide"})
+
+_ACCOUNT_NAMES = (
+    "SELECT id::TEXT, COALESCE(NULLIF(display_name, ''), email::TEXT) "
+    "FROM user_accounts WHERE id::TEXT = ANY(%s)"
+)
+_TELEGRAM_NAMES = (
+    "SELECT user_id, display_name FROM tenant_users "
+    "WHERE user_id = ANY(%s) AND tenant_id = %s AND display_name <> ''"
+)
 
 _NOT_MAIN = "Only the main agent can do this, when an owner or admin asks for it in the chat."
 _NOT_CHAT = (
@@ -85,30 +94,33 @@ def actor(ctx: ToolContext) -> str:
 def named(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """``history`` with each ``actor`` id replaced by that person's name.
 
-    An id nobody here has any more stays as it is, and so does all of it when
-    the names cannot be read.
+    An id nobody has any more stays as it is, and so does one whose name cannot
+    be read. An account that is not here is looked for in the companies above:
+    it may be somebody who switched in from there.
     """
+    from robothor.auth.acting import homes_above
     from robothor.engine.deferrals import process_tenant_id
 
-    ids = sorted({row["actor"] for row in history if row["actor"]})
-    if not ids:
-        return history
+    here = process_tenant_id()
+    ids = {row["actor"] for row in history if row["actor"]}
+    names: dict[str, str] = {}
     try:
-        with get_connection() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT id::TEXT, COALESCE(NULLIF(display_name, ''), email::TEXT) "
-                "FROM user_accounts WHERE id::TEXT = ANY(%s) "
-                "UNION ALL "
-                "SELECT user_id, display_name FROM tenant_users "
-                "WHERE user_id = ANY(%s) AND tenant_id = %s AND display_name <> ''",
-                (ids, ids, process_tenant_id()),
-            )
-            names = dict(cur.fetchall())
+        if ids:
+            everyone = f"{_ACCOUNT_NAMES} UNION ALL {_TELEGRAM_NAMES}"
+            names = _read_names(everyone, list(ids), list(ids), here)
+        for home in homes_above(here) if ids - names.keys() else ():
+            with tenant_scope(home):
+                names |= _read_names(_ACCOUNT_NAMES, list(ids - names.keys()))
     except Exception:
         logger.exception("Could not read who changed an agent; its history shows ids")
-        return history
     return [{**row, "actor": names.get(row["actor"], row["actor"])} for row in history]
+
+
+def _read_names(sql: str, *params: Any) -> dict[str, str]:
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        return dict(cur.fetchall())
 
 
 def _answers_a_message(ctx: ToolContext, run: AgentRun) -> bool:
