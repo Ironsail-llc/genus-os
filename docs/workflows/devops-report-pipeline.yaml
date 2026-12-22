@@ -31,11 +31,11 @@ steps:
     tool_name: exec
     tool_timeout_seconds: 300
     tool_args:
-      # Project list is instance config; inlined here (workflow YAML is instance
-      # territory) so scripts/ stays platform-clean.
+      # Made-up project keys. Yours go in your instance's copy of this file,
+      # as do the repositories in the next step.
       command: >-
         cd ~/robothor &&
-        DEVOPS_JIRA_PROJECTS='RD,VE,I1'
+        DEVOPS_JIRA_PROJECTS='APP,OPS'
         venv/bin/python scripts/devops_collect_jira.py
       timeout: 300
     on_failure: skip
@@ -51,7 +51,7 @@ steps:
     tool_args:
       command: >-
         cd ~/robothor &&
-        DEVOPS_GITHUB_REPOS='ironsail-llc/impetus-one,ironsail-llc/ec-valhalla-mso,ironsail-llc/ec-valhalla-vitality-storefront,ironsail-llc/genus-os,ironsail-llc/aws-infrastucture,ironsail-llc/ecommerce-operator,ironsail-llc/watchtower,ironsail-llc/genus-helpdesk,ironsail-llc/impetus-ecommerce'
+        DEVOPS_GITHUB_REPOS='example-org/web-app,example-org/api,example-org/infrastructure'
         venv/bin/python scripts/devops_collect_github.py
       timeout: 900
     on_failure: skip

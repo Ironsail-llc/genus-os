@@ -24,7 +24,7 @@ The one distinction that decides where everything lives.
 |---|---|---|
 | What it is | The engine, the tools, the migrations, the Helm dashboard | Your identity, your agents, your memory, your credentials |
 | Where | The `genusos` package and the container images | Your workspace directory and your database |
-| Who owns it | Ironsail, under MIT | You |
+| Who owns it | The Genus OS contributors, under MIT | You |
 | Survives an upgrade | Replaced by it | Untouched by it |
 
 Agent manifests, instruction files and the operator's own record are instance

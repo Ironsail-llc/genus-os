@@ -9,9 +9,9 @@
 # 2026-05-28 FIX: Added [BENCHMARK SANDBOX] markers to all queue-zero prompts.
 # Root cause: auto-agent spawns sub-agents with full main toolset (incl.
 # gws_gmail_reply, exec). Sub-agents were searching Gmail for threads matching
-# the prompt and sending REAL replies to REAL contacts (Samantha, April
-# Rainwater) every morning at 06:10 AM. The sandbox marker instructs the
-# sub-agent to draft-only, never send.
+# the prompt and sending REAL replies to REAL contacts every morning at
+# 06:10 AM. The sandbox marker instructs the sub-agent to draft-only, never
+# send.
 
 id: main-harness
 agent_id: main
