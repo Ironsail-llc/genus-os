@@ -20,6 +20,11 @@ concurrency:
 jobs:
   security:
     runs-on: ubuntu-26.04
+    env:
+      # What the dependency audits compare with, to tell a flaw this change adds
+      # from one newly published for a version already on main. A push to main
+      # compares with itself: only the deadline applies.
+      ADVISORY_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD' }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -51,16 +56,15 @@ jobs:
           node-version: 24
           cache: "npm"
           cache-dependency-path: package-lock.json
-      # npm audit gate: named-allowlist policy, not a blanket exception. A
-      # high/critical advisory must either be absent or have its GHSA id
-      # explicitly tracked -- id, package, and a reviewed reason -- in
-      # .npm-audit-allowlist.json (see scripts/check_npm_audit.py). Any
-      # advisory NOT named in that tracked file still fails the gate,
-      # including new advisories in an already-allowlisted package.
+      # npm audit gate (scripts/check_npm_audit.py). A high/critical advisory
+      # fails at once if this change adds the flawed version, and after its
+      # deadline if main already has it (SECURITY.md). One that cannot be fixed
+      # by then is tracked by GHSA id, with a reviewed reason, in
+      # .npm-audit-allowlist.json.
       - name: Audit release-tooling lock
         run: |
           npm audit --package-lock-only --audit-level=high --json > /tmp/npm-audit.json || true
-          python3 scripts/check_npm_audit.py /tmp/npm-audit.json
+          python3 scripts/check_npm_audit.py /tmp/npm-audit.json --base "$ADVISORY_BASE"
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
@@ -81,8 +85,8 @@ jobs:
             --output-file /tmp/requirements.txt
           uv pip install --system -r /tmp/requirements.txt
           uv pip install --system --no-deps -e .
-      # No standing advisory exceptions: a newly reported dependency issue
-      # must fail the gate and receive an explicit, reviewed remediation.
+      # No standing advisory exceptions: a flaw this change adds fails here, and
+      # a newly published one fails after its deadline (SECURITY.md).
       # The id ignored below is the temporary, dated disposition listed in
       # SECURITY.md ("Dependency Advisory Policy"). The date check makes the
       # gate fail again the day after it expires, so it cannot be left in place.
@@ -93,7 +97,10 @@ jobs:
             echo "::error::The pillow advisory disposition expired on $expires: remove it or renew it through review (SECURITY.md)."
             exit 1
           fi
-          pip-audit --ignore-vuln CVE-2026-137940
+          # Exits 1 on any finding; the check below decides, and it fails on a
+          # missing or unreadable report.
+          pip-audit --ignore-vuln CVE-2026-137940 --format json --output /tmp/pip-audit.json || true
+          python scripts/check_pip_audit.py /tmp/pip-audit.json --base "$ADVISORY_BASE"
       # Documentation gates, siblings of the instance-data gate above. Two
       # things fix their position in this job. They need the package
       # importable -- check_doc_commands parses each quoted command with the
