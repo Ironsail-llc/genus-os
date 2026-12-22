@@ -3369,7 +3369,6 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
     schemas.update(_contact_360_schemas())
 
     schemas.update(_VAULT_SCHEMAS | _CONFIG_SCHEMAS | _PLUGIN_SCHEMAS | _ORG_SCHEMAS)
-    schemas.update(_OPERATOR_ACCESS_SCHEMAS)
 
     # ── Knowledge Vault (verbatim memory store; RIP 12) ──
     # Distinct from the secrets vault above. Stores reference data the agent
@@ -6240,7 +6239,7 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
         },
     }
 
-    schemas.update(_HUMAN_IN_THE_LOOP_SCHEMAS)
+    schemas.update(_HUMAN_IN_THE_LOOP_SCHEMAS | _OPERATOR_ACCESS_SCHEMAS)
     schemas.update(_ROOM_EDITION_SCHEMAS | _ROOM_RUN_SCHEMAS | _ROOM_PERIOD_SCHEMAS)
     schemas.update(_TEAM_SCRATCHPAD_SCHEMAS)
 
