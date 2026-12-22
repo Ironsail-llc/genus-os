@@ -1525,3 +1525,96 @@ class TestDaemonStopsWorkflowResumes:
         stop_at = src.index("workflow_engine.stop())")
         assert stop_at < src.index("await _shutdown_mcp_pool()")
         assert stop_at < src.index("workflow_engine.release_owner()")
+
+
+class _LedgerDb:
+    """``get_connection`` over the ledger, for ``_load_suspended_run``'s two reads."""
+
+    def __init__(self, ledger: Ledger) -> None:
+        self.ledger = ledger
+        self.rows: list[tuple[Any, ...]] = []
+
+    def __call__(self) -> Any:
+        import contextlib
+
+        return contextlib.nullcontext(self)
+
+    def cursor(self) -> _LedgerDb:
+        return self
+
+    def execute(self, sql: str, params: tuple[Any, ...]) -> None:
+        (run_id,) = params
+        if "FROM workflow_runs" in sql:
+            r = self.ledger.runs[run_id]
+            self.rows = [
+                (
+                    r["workflow_id"],
+                    r["tenant_id"],
+                    r["trigger_type"],
+                    r["trigger_detail"],
+                    r["correlation_id"],
+                    r["status"],
+                    copy.deepcopy(r["context"]),
+                    r["started_at"],
+                )
+            ]
+        else:
+            self.rows = [
+                (s["step_id"], s["step_type"], s["status"])
+                for s in self.ledger.steps
+                if s["run_id"] == run_id
+            ]
+
+    def fetchone(self) -> Any:
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return self.rows
+
+
+class TestInterruptedBeforeItsGate:
+    @pytest.mark.asyncio
+    async def test_an_approved_run_whose_step_was_rerun_completes(
+        self, engine_config, monkeypatch
+    ) -> None:
+        from robothor.db import connection as connection_mod
+        from robothor.engine.models import WorkflowStepStatus
+
+        ledger, tools = Ledger(), Tools()
+        data = {
+            "id": "example-gated",
+            "triggers": [{"type": "cron", "cron": "0 * * * *"}],
+            "steps": [
+                {"id": "s1", "type": "tool", "tool_name": "first", "tool_args": {}},
+                {"id": "s2", "type": "tool", "tool_name": "slow", "tool_args": {}},
+                {"id": "gate", "type": "approval", "prompt": "ok?"},
+                {"id": "s4", "type": "tool", "tool_name": "last", "tool_args": {}},
+            ],
+        }
+        run_id, _ = await _interrupt_in_s2(engine_config, ledger, tools, data, crash=False)
+
+        engine = _engine(engine_config, ledger, tools, data)
+        asked: list[str] = []
+
+        async def approval(step: Any, run: Any, result: Any) -> None:
+            asked.append(step.id)
+            result.status = (
+                WorkflowStepStatus.WAITING if len(asked) == 1 else WorkflowStepStatus.COMPLETED
+            )
+
+        engine._run_approval_step = approval  # type: ignore[method-assign]
+        failures: list[Any] = []
+        engine._notify_run_failure = failures.append  # type: ignore[method-assign]
+        await _resume_all(engine)
+        assert ledger.runs[run_id]["status"] == "awaiting_approval"
+        # The interrupted s2 row was closed as failed; its rerun completed.
+        assert [r["status"] for r in ledger.rows(run_id, "s2")] == ["failed", "completed"]
+
+        monkeypatch.setattr(connection_mod, "get_connection", _LedgerDb(ledger))
+        resumed = await engine.resume_run(run_id)
+
+        assert resumed is not None
+        assert resumed.status == RunStatus.COMPLETED
+        assert ledger.runs[run_id]["status"] == "completed"
+        assert failures == []
+        assert tools.count("last") == 1
