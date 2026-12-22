@@ -429,6 +429,38 @@ describe("StandingInstructions", () => {
   });
 });
 
+describe("StandingInstructions — what was typed and not saved", () => {
+  it("stays through a restore, which is shown as a change of the text in force", async () => {
+    await renderStanding({
+      [`PUT ${BASE}`]: (body) => ({
+        body: { ...CURRENT, text: (body as { text: string }).text },
+      }),
+    });
+    fireEvent.change(screen.getByTestId("standing-instructions-text"), {
+      target: { value: "Mine." },
+    });
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const row = await screen.findByTestId(`standing-instructions-version-${OLDER.stamp}`);
+    fireEvent.click(within(row).getByRole("button", { name: /compare/i }));
+    const diff = await screen.findByTestId("standing-instructions-diff");
+    expect(diff).not.toHaveTextContent("Mine.");
+    expect(diff).toHaveTextContent("Sign off as the team.");
+
+    fireEvent.click(screen.getByTestId("standing-instructions-restore"));
+    expect(await screen.findByTestId("standing-instructions-saved")).toHaveTextContent(
+      /^Restored\. .*still in the box/
+    );
+    const box = screen.getByTestId("standing-instructions-text");
+    expect(box).toHaveValue("Mine.");
+
+    // The way to the restored text, and back.
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(box).toHaveValue(OLDER.text);
+    fireEvent.click(screen.getByRole("button", { name: "Put the changes back" }));
+    expect(box).toHaveValue("Mine.");
+  });
+});
+
 describe("StandingInstructions — agents the file does not reach", () => {
   it("says a pinned agent does not use them yet, instead of promising the next run", async () => {
     await renderStanding({
