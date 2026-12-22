@@ -87,10 +87,14 @@ When dispatching `endpoint/<id>/<model>`:
 - GPT-5.4 and later stay on `/v1/chat/completions` when the endpoint has an
   address of its own. With tools and a `reasoning_effort`, LiteLLM would call
   `/v1/responses` instead. They are sent no `temperature`, which they refuse
-  beside a `reasoning_effort`. On the hosts of OpenAI and Azure they still go to
-  `/v1/responses`, because OpenAI requires it. If your endpoint passes calls on
-  to OpenAI unchanged, list the model as `responses/<model>` to have it called
-  there too.
+  beside a `reasoning_effort`.
+- OpenAI and Azure want those calls on `/v1/responses`, so there they still go to
+  that path. The engine knows the two by host, subdomains included:
+  `api.openai.com`; `openai.azure.com`, `cognitiveservices.azure.com` and
+  `services.ai.azure.com`, and the same three under `azure.us`; and the regional
+  `api.cognitive.microsoft.com` and `api.cognitive.microsoft.us`. If your
+  endpoint passes calls on to OpenAI or Azure unchanged, list the model as
+  `responses/<model>` to have it called on `/v1/responses` too.
 - Credentials resolve through `KeyPool` via `api_key_env` (supporting `_2`, `_3`
   spare key rotation). When a custom `base_url` is configured without
   `api_key_env` on `openai`/`anthropic`/`gemini` — or on `litellm` for a keyed

@@ -716,16 +716,28 @@ def _is_loopback_url(url: str) -> bool:
 #: for ``/v1/responses``.
 _GPT_5_4_OR_LATER = re.compile(r"(openai/(?!responses/)(.+/)?)?gpt-(5\.([4-9]|\d\d)|[6-9])")
 
-#: OpenAI's own API and Azure's. Both serve ``/v1/responses``.
-_RESPONSES_HOSTS = ("api.openai.com", "openai.azure.com", "services.ai.azure.com")
+#: OpenAI's own API and Azure OpenAI's: commercial, US government, and by region. Both want
+#: tools beside a level on ``/v1/responses``. Not all of ``azure.com``: a gateway on a virtual
+#: machine there answers at ``<name>.<region>.cloudapp.azure.com``.
+_RESPONSES_HOSTS = (
+    "api.openai.com",
+    "openai.azure.com",
+    "cognitiveservices.azure.com",
+    "services.ai.azure.com",
+    "openai.azure.us",
+    "cognitiveservices.azure.us",
+    "services.ai.azure.us",
+    "api.cognitive.microsoft.com",
+    "api.cognitive.microsoft.us",
+)
 
 
 def _belongs_on_chat_completions(wire_model: str, base_url: str) -> bool:
     """A GPT-5.4-or-later call to an address that is not OpenAI's or Azure's.
 
     litellm moves such a call to ``/v1/responses`` once it carries function tools and a
-    thinking level, whatever the address. OpenAI wants it there; any other endpoint is
-    declared as a chat completions server and answers 404.
+    thinking level, whatever the address. OpenAI and Azure want it there; any other endpoint
+    is declared as a chat completions server and answers 404.
     """
     host = (urlparse(base_url).hostname or "").lower()
     if not host or any(host == own or host.endswith(f".{own}") for own in _RESPONSES_HOSTS):
