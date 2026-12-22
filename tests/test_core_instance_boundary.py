@@ -19,6 +19,7 @@ test failure; removing one means deleting its line here.
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 HANDLERS = Path(__file__).resolve().parents[1] / "robothor" / "engine" / "tools" / "handlers"
@@ -156,6 +157,18 @@ def _platform_files() -> list[Path]:
                 continue
             files.append(path)
     return files
+
+
+def test_an_instances_own_files_are_not_read(tmp_path, monkeypatch):
+    """An instance keeps its own agents in ``docs/agents``, untracked."""
+    agents = tmp_path / "docs" / "agents"
+    agents.mkdir(parents=True)
+    (agents / "shipped.yaml").write_text("id: shipped\n")
+    (agents / "own.yaml").write_text("id: own\n")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "docs/agents/shipped.yaml"], cwd=tmp_path, check=True)
+    monkeypatch.setattr(f"{__name__}._REPO_ROOT", tmp_path)
+    assert [path.name for path in _platform_files()] == ["shipped.yaml"]
 
 
 def _vendor_hits() -> list[str]:
