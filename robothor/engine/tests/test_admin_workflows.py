@@ -73,6 +73,23 @@ def waiting(monkeypatch):
     return found
 
 
+async def running(workspace: Path, tenant: str = TENANT) -> CronScheduler:
+    """An engine with both workflows and its scheduler, as after a start."""
+    shipped = workspace / "docs" / "workflows"
+    shipped.mkdir(parents=True)
+    for workflow_id, trigger in FLOWS.items():
+        steps = [{"id": "s", "type": "noop"}]
+        text = yaml.safe_dump({"id": workflow_id, "triggers": [trigger], "steps": steps})
+        (shipped / f"{workflow_id}.yaml").write_text(text)
+    config = EngineConfig(workspace=workspace, manifest_dir=workspace, tenant_id=tenant)
+    engine = WorkflowEngine(config, runner=MagicMock())
+    engine.load_workflows(shipped)
+    cron = CronScheduler(config, MagicMock(), workflow_engine=engine)
+    await cron._register_workflow_cron_jobs()
+    cron.scheduler.start(paused=True)
+    return cron
+
+
 @pytest.fixture
 async def app(tmp_path: Path, monkeypatch, accounts, waiting):
     monkeypatch.delenv("GENUS_INSECURE_DEV_MODE", raising=False)
@@ -85,18 +102,8 @@ async def app(tmp_path: Path, monkeypatch, accounts, waiting):
         "robothor.engine.workflow_control.named",
         lambda rows: [{**r, "actor": names.get(r["actor"], r["actor"])} for r in rows],
     )
-    shipped = tmp_path / "docs" / "workflows"
-    shipped.mkdir(parents=True)
-    for workflow_id, trigger in FLOWS.items():
-        steps = [{"id": "s", "type": "noop"}]
-        text = yaml.safe_dump({"id": workflow_id, "triggers": [trigger], "steps": steps})
-        (shipped / f"{workflow_id}.yaml").write_text(text)
-    config = EngineConfig(workspace=tmp_path, manifest_dir=tmp_path, tenant_id=TENANT)
-    engine = WorkflowEngine(config, runner=MagicMock())
-    engine.load_workflows(shipped)
-    cron = CronScheduler(config, MagicMock(), workflow_engine=engine)
-    await cron._register_workflow_cron_jobs()
-    cron.scheduler.start(paused=True)
+    cron = await running(tmp_path)
+    config, engine = cron.config, cron.workflow_engine
     from robothor.engine.health import create_health_app
 
     with (
