@@ -82,8 +82,8 @@ def test_the_grandfather_list_does_not_go_stale():
 # also leaves prose: dead schema headers, fixture tool names, example URLs,
 # flag-manifest soak notes. That residue is how a vendor walks back in --
 # someone greps for the name, finds it still in core, and concludes the
-# integration is supported. This gate reads every file under the platform
-# roots and fails on the name itself.
+# integration is supported. This gate reads every tracked file under the
+# platform roots and fails on the name itself.
 
 #: Platform roots. Everything here ships to every instance, so nothing here
 #: may name one operator's vendors. The rest of ``docs/`` and ``scripts/`` are
@@ -109,19 +109,6 @@ PLATFORM_ROOTS = (
     "docs/agents",
 )
 
-#: Directories never worth reading -- build output and vendored dependencies.
-SKIP_DIRS = frozenset(
-    {
-        "__pycache__",
-        ".next",
-        ".venv",
-        "build",
-        "dist",
-        "node_modules",
-        "test-results",
-    }
-)
-
 #: The vendor names, as case-insensitive regexes.
 #:
 #: ``apollo`` and ``impetus`` are bare substrings -- neither is a fragment of
@@ -145,18 +132,15 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _platform_files() -> list[Path]:
-    files: list[Path] = []
-    for root in PLATFORM_ROOTS:
-        base = _REPO_ROOT / root
-        if not base.is_dir():
-            continue
-        for path in base.rglob("*"):
-            if path.is_symlink() or not path.is_file():
-                continue
-            if SKIP_DIRS & set(path.relative_to(_REPO_ROOT).parts):
-                continue
-            files.append(path)
-    return files
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z", "--", *PLATFORM_ROOTS],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=_REPO_ROOT,
+    ).stdout.split("\0")
+    paths = [_REPO_ROOT / rel for rel in tracked if rel]
+    return [path for path in paths if path.is_file() and not path.is_symlink()]
 
 
 def test_an_instances_own_files_are_not_read(tmp_path, monkeypatch):
