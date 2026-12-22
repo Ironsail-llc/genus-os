@@ -254,7 +254,7 @@ and USD budget caps do not apply), review jobs require sandboxing
 (`ROBOTHOR_CODING_SANDBOX=off` is refused), and network egress stays disabled.
 The coding job records the model that actually ran, and the review footer names
 it with the effort and the guidelines' hash, e.g. `Automated review ·
-claude-opus-5-5 · effort high · guidelines 42a69406da62`.
+claude-opus-5-6 · effort high · guidelines 42a69406da62`.
 
 **What the review job may do.** It runs in its own read-only worktree at the
 pull request's head with Read, Grep, Glob and read-only `git`, and no network
