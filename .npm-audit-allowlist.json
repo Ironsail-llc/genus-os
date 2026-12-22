@@ -208,5 +208,11 @@
     "package": "tar",
     "reason": "Bundled inside the npm CLI package (node_modules/npm/node_modules/tar 7.5.22, dep of @semantic-release/npm — release tooling, not product runtime); the lockfile cannot change a bundled copy and no published npm bundles a patched tar yet — remove when a published npm ships a patched bundle",
     "added": "2026-12-11"
+  },
+  {
+    "id": "GHSA-fc4x-77cm-c82f",
+    "package": "promzard",
+    "reason": "context property names reach generated code; the only copy is bundled inside the npm CLI package (node_modules/npm/node_modules/promzard 3.0.1, dep of @semantic-release/npm — release tooling, not product runtime) and only `npm init` loads it, which no workflow or script here runs; the advisory covers every published promzard (<= 4.0.0) and npm 12.2.3 still bundles 4.0.0 — remove when a published npm ships a patched bundle",
+    "added": "2026-12-22"
   }
 ]
