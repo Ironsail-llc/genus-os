@@ -1618,3 +1618,32 @@ class TestInterruptedBeforeItsGate:
         assert ledger.runs[run_id]["status"] == "completed"
         assert failures == []
         assert tools.count("last") == 1
+
+
+class TestStopKeepsTheBacklogInOrder:
+    @pytest.mark.asyncio
+    async def test_a_resume_the_stop_cancels_does_not_let_the_next_event_start(
+        self, engine_config
+    ) -> None:
+        ledger, tools = Ledger(), Tools()
+        data = _three_tools(trigger="hook")
+        redis = FakeRedis(VirtualTime())
+        first = _engine(engine_config, ledger, tools, data)
+        hooks = _hooks(engine_config, first, redis)
+        tools.gate("slow")
+        await _publish(hooks, redis, 2)
+        await _until(tools.entered["slow"].is_set)
+        await hooks.backlog.stop(timeout=0)
+        ledger.crash(first)
+
+        second = _engine(engine_config, ledger, tools, data)
+        hooks = _hooks(engine_config, second, redis)
+        tools.gate("slow")
+        await hooks.resume_workflow_backlog(redis)
+        await _until(tools.entered["slow"].is_set)
+        await second.stop()
+        await asyncio.sleep(0.2)  # the drainer's turn, were the slot free
+
+        assert tools.count("first") == 1  # the next event waits behind the interrupted one
+        await hooks.backlog.stop(timeout=0)
+        assert await redis.xlen(hooks.backlog.key("example-flow")) == 2
