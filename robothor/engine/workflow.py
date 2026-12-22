@@ -2402,14 +2402,16 @@ class WorkflowEngine:
         )
         # Prior results are reloaded for their STATUS only — the finalizer
         # counts them, and a resumed run that forgot its earlier failures
-        # would report itself completed.
+        # would report itself completed. The run's own record first: a step
+        # row an interruption closed as failed was run again since. Older
+        # runs carry no record, so their rows stand in.
         run.step_results = [
             WorkflowStepResult(
                 step_id=s[0],
                 step_type=WorkflowStepType(s[1]),
                 status=WorkflowStepStatus(s[2]),
             )
-            for s in prior
+            for s in context.get(RESULTS_KEY) or prior
         ]
         return run, resume_step_id
 
