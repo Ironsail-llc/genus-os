@@ -47,7 +47,12 @@ against a private database. Generated logs and acceptance archives are not shipp
 
 A workflow run started by a hook or cron trigger survives an engine stop or crash. After
 the restart it resumes as the same run, from the first step that had not completed. A
-live replica also resumes it once the replica that was running it is gone. Completed
+live replica also resumes it once the replica that was running it is gone: its owner
+renews a lease on the run at every step and about every minute, and another replica
+takes the run over only once that lease has lapsed (three minutes) and the owner's lock
+is free. After a graceful stop the lease is dropped, so a restart resumes at once; after
+a crash, resuming waits for the lease to lapse. An owner that finds another replica took
+its run stops it. Completed
 steps keep their stored output and never run again. The step that was in flight runs
 again from its start, so a workflow's tool steps must be safe to repeat: a second call
 with the same arguments must give the same outcome. An agent step that was in flight

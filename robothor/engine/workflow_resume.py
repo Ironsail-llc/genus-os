@@ -9,10 +9,16 @@ not completed (``WorkflowEngine.resume_interrupted``).
 
 Owner liveness is a Postgres session advisory lock each engine holds on a
 connection of its own for as long as the process lives (:meth:`ResumeStore.hold`):
-the lock goes when the process does, gracefully or not, and a run whose
-owner's lock is free has no live owner. The claim is one transaction over the
-run's row, so two engines (the start-up scan and the hook backlog, or two
-replicas) never both resume a run.
+the lock goes when the process does, gracefully or not. A free lock alone is
+not proof, though: a live engine loses it for a while when its connection
+drops. So each run also carries a lease (``beat`` in :data:`RESUME_KEY`, the
+database's clock), renewed by its owner at every step and every scan, and
+another engine takes a run over only once its owner's lock is free and its
+lease has lapsed (:data:`LEASE_STALE_SECONDS`). A run written before leases
+existed is taken on a free lock, as before; an engine stopping gracefully
+drops its runs' leases, so a restart resumes them at once. The claim is one
+transaction over the run's row, so two engines (the start-up scan and the
+hook backlog, or two replicas) never both resume a run.
 
 Every function here is synchronous; the engine calls them through
 ``asyncio.to_thread``.
@@ -61,6 +67,21 @@ RESUMABLE_TRIGGERS = frozenset({"hook", "cron"})
 #: restart, a dropped connection) and takes it back on its next scan, every
 #: 60 s; a free lock alone is not proof that it died.
 OWNER_GRACE_SECONDS = 120
+
+#: How often a live engine scans (the watchdog's resume tick) and so renews
+#: the lease on each of its runs.
+SCAN_SECONDS = 60
+
+#: How old a run's lease must be before another engine may take the run over:
+#: several missed scans, so a slow tick or a database blip is not a death.
+LEASE_STALE_SECONDS = 3 * SCAN_SECONDS
+
+#: SQL for a run context written by its owner (one ``%s``, the context JSON),
+#: with its lease renewed on the database's clock. A context with no
+#: :data:`RESUME_KEY` is written unchanged.
+LEASED_CONTEXT_SQL = (
+    "jsonb_set(%s::jsonb, '{_resume,beat}', to_jsonb(EXTRACT(EPOCH FROM now())::float8))"
+)
 
 
 class RunTakenOver(Exception):  # noqa: N818 - a state, not an error
@@ -215,6 +236,52 @@ class ResumeStore:
                 self._held.close()
         self._held = None
 
+    def beat(self, owner: str, run_ids: list[str]) -> list[str]:
+        """Renew ``owner``'s lease on its runs among ``run_ids``; the ones another owner took.
+
+        Called at every scan, before anything is claimed. A run with no row
+        (its start write was lost) or no owner is neither.
+        """
+        if not run_ids:
+            return []
+        from robothor.db.connection import get_connection
+
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE workflow_runs SET context = jsonb_set(context, '{_resume,beat}', "
+                "to_jsonb(EXTRACT(EPOCH FROM now())::float8)) "
+                "WHERE tenant_id = %s AND id::text = ANY(%s) "
+                "AND status IN ('running', 'pending') AND context->'_resume'->>'owner' = %s",
+                (self.tenant_id, list(run_ids), owner),
+            )
+            cur.execute(
+                "SELECT id::text FROM workflow_runs WHERE tenant_id = %s AND id::text = ANY(%s) "
+                "AND COALESCE(context->'_resume'->>'owner', '') NOT IN ('', %s)",
+                (self.tenant_id, list(run_ids), owner),
+            )
+            others = [str(r[0]) for r in cur.fetchall()]
+            conn.commit()
+        return others
+
+    def expire(self, owner: str) -> None:
+        """Drop the lease of ``owner``'s unfinished runs: it is stopping, gracefully.
+
+        Its lock goes with the process, so the next start (or a live replica)
+        takes them at once instead of waiting for the lease to lapse.
+        """
+        from robothor.db.connection import get_connection
+
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE workflow_runs SET context = context #- '{_resume,beat}' "
+                "WHERE tenant_id = %s AND status IN ('running', 'pending') "
+                "AND context->'_resume'->>'owner' = %s",
+                (self.tenant_id, owner),
+            )
+            conn.commit()
+
     def interrupted(self) -> list[tuple[str, str]]:
         """Runs of this tenant left ``running`` that record an owner: (run id, owner)."""
         from robothor.db.connection import get_connection
@@ -247,9 +314,9 @@ class ResumeStore:
 
         A run ``owner`` itself holds is never claimed: a live engine does not
         resume its own runs (it may be stopping; it may have lost only a
-        write). A run another owner holds is claimed only once that owner is gone
-        (:class:`OwnerWatch`). The steps left ``running`` are closed in the
-        same transaction.
+        write). A run another owner holds is claimed only once that owner is gone:
+        its lock free (:class:`OwnerWatch`) and its lease, if the run has one,
+        lapsed. The steps left ``running`` are closed in the same transaction.
         """
         from robothor.db.connection import get_connection
 
@@ -257,7 +324,8 @@ class ResumeStore:
             cur = conn.cursor()
             cur.execute(
                 "SELECT workflow_id, tenant_id, trigger_type, trigger_detail, correlation_id, "
-                "status, context, started_at FROM workflow_runs "
+                "status, context, started_at, EXTRACT(EPOCH FROM now())::float8 "
+                "FROM workflow_runs "
                 "WHERE id = %s AND tenant_id = %s FOR UPDATE",
                 (run_id, self.tenant_id),
             )
@@ -273,12 +341,15 @@ class ResumeStore:
                 conn.rollback()
                 return ResumeClaim(outcome="finished")
             held_by = str(marker.get("owner") or "")
-            if held_by == owner or (held_by and self._owner_alive(cur, held_by)):
+            now = float(row[8])
+            beat = marker.get("beat")
+            leased = isinstance(beat, (int, float)) and now - beat < LEASE_STALE_SECONDS
+            if held_by == owner or (held_by and (self._owner_alive(cur, held_by) or leased)):
                 conn.rollback()
                 return ResumeClaim(outcome="live")
 
             resumes = int(marker.get("count") or 0) + 1
-            context[RESUME_KEY] = {**marker, "owner": owner, "count": resumes}
+            context[RESUME_KEY] = {**marker, "owner": owner, "count": resumes, "beat": now}
             cur.execute(
                 "UPDATE workflow_runs SET status = 'running', context = %s WHERE id = %s",
                 (json.dumps(context, default=str), run_id),

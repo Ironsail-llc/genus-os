@@ -59,6 +59,7 @@ from robothor.engine.lanes import Lane, run_slot  # noqa: E402
 from robothor.engine.sanitize import sanitize_log as _sanitize  # noqa: E402
 from robothor.engine.workflow_resume import (  # noqa: E402
     CURSOR_KEY,
+    LEASED_CONTEXT_SQL,
     PARALLEL_KEY,
     RESULTS_KEY,
     RESUMABLE_TRIGGERS,
@@ -604,10 +605,16 @@ class WorkflowEngine:
         return owner
 
     @property
-    def _live(self) -> set[str]:
-        """Ids of the runs this engine is executing now."""
-        live: set[str] = self.__dict__.setdefault("_live_runs", set())
+    def _live(self) -> dict[str, asyncio.Task[Any] | None]:
+        """Ids of the runs this engine is executing now -> the task running each."""
+        live: dict[str, asyncio.Task[Any] | None] = self.__dict__.setdefault("_live_runs", {})
         return live
+
+    @property
+    def _taken(self) -> set[str]:
+        """Ids of live runs another engine has claimed, being stopped here."""
+        taken: set[str] = self.__dict__.setdefault("_taken_runs", set())
+        return taken
 
     @property
     def _resuming(self) -> dict[str, asyncio.Task[Any]]:
@@ -647,6 +654,11 @@ class WorkflowEngine:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            # Its runs are left to the next start, which takes them at once.
+            await asyncio.to_thread(self._resume_store.expire, self.owner)
+        except Exception as e:
+            logger.warning("Could not drop the workflow run leases: %s", _sanitize(e))
 
     @property
     def _rate_slots(self) -> dict[str, float]:
@@ -886,7 +898,7 @@ class WorkflowEngine:
             context=initial_context,
             rate_slot=rate_slot,
         )
-        self._live.add(run.id)
+        self._live[run.id] = asyncio.current_task()
         logger.info(
             "Workflow started: %s (trigger=%s, run=%s)",
             _sanitize(workflow_id),
@@ -913,6 +925,8 @@ class WorkflowEngine:
                 self._close_orphan_steps(run, run.error_message)
                 logger.warning("Workflow %s timed out", _sanitize(workflow_id))
             except asyncio.CancelledError:
+                if self._taken_cancel(run):
+                    return self._taken_over(run)
                 # Engine shutdown/restart cancelled this task mid-run.
                 if not self._interrupted(run):
                     self._close_cancelled(run)
@@ -973,7 +987,7 @@ class WorkflowEngine:
             # A slot the first call never took (the run ended first) stays
             # counted: the run was admitted on it.
             self._rate_slots.pop(run.id, None)
-            self._live.discard(run.id)
+            self._live.pop(run.id, None)
             if dedup_key is not None:
                 await release(dedup_key)
 
@@ -2110,15 +2124,41 @@ class WorkflowEngine:
         store = self._resume_store
         try:
             await asyncio.to_thread(store.hold, self.owner)
+            # Its own runs' leases first, so no engine takes a run this one runs.
+            taken = await asyncio.to_thread(store.beat, self.owner, list(self._live))
             found = await asyncio.to_thread(store.interrupted)
         except Exception as e:
             logger.warning("Interrupted workflow run scan failed: %s", _sanitize(e))
             return []
+        for run_id in taken:
+            self._stop_taken(run_id)
         return [
             self._resume_task(run_id)
             for run_id, _owner in found
             if run_id not in self._live and run_id not in self._resuming
         ]
+
+    def _stop_taken(self, run_id: str) -> None:
+        """Stop a run of this engine that another engine claimed (this one looked dead)."""
+        task = self._live.get(run_id)
+        if task is None or task.done() or run_id in self._taken:
+            return
+        logger.warning(
+            "Workflow run %s was claimed by another engine while this one ran it: stopping it",
+            run_id,
+        )
+        self._taken.add(run_id)
+        task.cancel()
+
+    def _taken_cancel(self, run: WorkflowRun) -> bool:
+        """Whether a cancellation is _stop_taken's; if so, it is absorbed here."""
+        if run.id not in self._taken:
+            return False
+        self._taken.discard(run.id)
+        task = asyncio.current_task()
+        if task is not None:
+            task.uncancel()
+        return True
 
     async def resume_interrupted(self, run_id: str) -> ResumeClaim:
         """Resume one interrupted run and wait for it; joins a resume already under way.
@@ -2232,7 +2272,7 @@ class WorkflowEngine:
             event_context = {k: v for k, v in run.context.items() if k != "steps"}
             key = render_concurrency_key(wf.concurrency_key, {"steps": {}, **event_context})
         dedup_key = _run_lock_key(wf, key)
-        self._live.add(run.id)
+        self._live[run.id] = asyncio.current_task()
         held = False
         try:
             # Its place: one run per workflow (or per key) at a time, as before.
@@ -2250,6 +2290,8 @@ class WorkflowEngine:
                 run.error_message = f"{self._timeout_message(run, wf)} (resumed)"
                 self._close_orphan_steps(run, run.error_message)
             except asyncio.CancelledError:
+                if self._taken_cancel(run):
+                    return ResumeClaim(outcome="live", run=self._taken_over(run))
                 self._interrupted(run)
                 raise
             except RunTakenOver:
@@ -2263,7 +2305,7 @@ class WorkflowEngine:
                 return ResumeClaim(outcome="resumed", run=run)
             return ResumeClaim(outcome="resumed", run=self._finish_resumed(run))
         finally:
-            self._live.discard(run.id)
+            self._live.pop(run.id, None)
             if held and dedup_key is not None:
                 await release(dedup_key)
 
@@ -2652,10 +2694,10 @@ class WorkflowEngine:
             with get_connection() as conn:
                 cur = conn.cursor()
                 cur.execute(
-                    """INSERT INTO workflow_runs
+                    f"""INSERT INTO workflow_runs
                        (id, tenant_id, workflow_id, trigger_type, trigger_detail,
                         correlation_id, status, steps_total, started_at, context)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, {LEASED_CONTEXT_SQL})""",
                     (
                         run.id,
                         run.tenant_id,
@@ -2860,8 +2902,10 @@ class WorkflowEngine:
                 # (completed steps' outputs, where to go on) is never behind
                 # the rows that say a step completed.
                 owner = (run.context.get(RESUME_KEY) or {}).get("owner", "")
+                # Its lease renewed with it, unless this engine is stopping.
+                context_sql = "%s::jsonb" if self.stopped else LEASED_CONTEXT_SQL
                 cur.execute(
-                    "UPDATE workflow_runs SET context = %s WHERE id = %s "
+                    f"UPDATE workflow_runs SET context = {context_sql} WHERE id = %s "
                     "AND (%s = '' OR context->'_resume'->>'owner' = %s)",
                     (_run_context_json(run), run.id, owner, owner),
                 )
