@@ -11,8 +11,13 @@ Synchronous: call through ``asyncio.to_thread``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 @dataclass(frozen=True)
@@ -29,14 +34,25 @@ class Waiting:
     id: int = 0
 
 
-def keep(tenant_id: str, event: Waiting) -> None:
-    """Keep the event. One kept already, read off its stream again, stays as it is."""
+@contextlib.contextmanager
+def _cursor(tenant_id: str, *, read_only: bool = False) -> Iterator[Any]:
+    """A cursor that sees the rows of ``tenant_id``: the engine's own tenant."""
     from robothor.db.connection import get_connection, tenant_scope
 
+    with (
+        tenant_scope(tenant_id),
+        get_connection(read_only=read_only) as conn,
+        conn.cursor() as cur,
+    ):
+        yield cur
+
+
+def keep(tenant_id: str, event: Waiting) -> None:
+    """Keep the event. One kept already, read off its stream again, stays as it is."""
     # The fields as ASCII JSON in a TEXT column: a payload may hold a NUL, which
     # neither JSONB nor TEXT takes as it is.
     fields = json.dumps(event.fields)
-    with tenant_scope(tenant_id), get_connection() as conn, conn.cursor() as cur:
+    with _cursor(tenant_id) as cur:
         cur.execute(
             "INSERT INTO workflow_waiting_events "
             "(tenant_id, workflow_id, source, fields, arrived_at) "
@@ -48,9 +64,7 @@ def keep(tenant_id: str, event: Waiting) -> None:
 
 def oldest(tenant_id: str, workflow_id: str, limit: int) -> list[Waiting]:
     """The workflow's first ``limit`` events, in the order they arrived."""
-    from robothor.db.connection import get_connection, tenant_scope
-
-    with tenant_scope(tenant_id), get_connection(read_only=True) as conn, conn.cursor() as cur:
+    with _cursor(tenant_id, read_only=True) as cur:
         cur.execute(
             "SELECT id, source, fields, EXTRACT(EPOCH FROM arrived_at)::float8 "
             "FROM workflow_waiting_events WHERE tenant_id = %s AND workflow_id = %s "
@@ -62,9 +76,7 @@ def oldest(tenant_id: str, workflow_id: str, limit: int) -> list[Waiting]:
 
 
 def remove(tenant_id: str, ids: list[int]) -> None:
-    from robothor.db.connection import get_connection, tenant_scope
-
-    with tenant_scope(tenant_id), get_connection() as conn, conn.cursor() as cur:
+    with _cursor(tenant_id) as cur:
         cur.execute(
             "DELETE FROM workflow_waiting_events WHERE tenant_id = %s AND id = ANY(%s)",
             (tenant_id, ids),
@@ -73,9 +85,7 @@ def remove(tenant_id: str, ids: list[int]) -> None:
 
 def counts(tenant_id: str) -> dict[str, tuple[int, float]]:
     """Workflow id -> how many events are kept for it, and when the oldest arrived."""
-    from robothor.db.connection import get_connection, tenant_scope
-
-    with tenant_scope(tenant_id), get_connection(read_only=True) as conn, conn.cursor() as cur:
+    with _cursor(tenant_id, read_only=True) as cur:
         cur.execute(
             "SELECT workflow_id, COUNT(*), EXTRACT(EPOCH FROM MIN(arrived_at))::float8 "
             "FROM workflow_waiting_events WHERE tenant_id = %s GROUP BY workflow_id",
