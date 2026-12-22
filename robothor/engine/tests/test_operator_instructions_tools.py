@@ -678,9 +678,14 @@ def test_the_tools_say_how_a_correction_is_made(registry):
     [
         ("correct an agent that did something wrong", UPDATE),
         ("change how an agent behaves from now on", UPDATE),
+        ("fix an agent's mistake", UPDATE),
+        ("teach an agent a rule", UPDATE),
+        ("edit an agent's prompt", UPDATE),
         ("update an agent's standing instructions", UPDATE),
         ("read an agent's standing instructions", READ),
+        ("who changed how an agent behaves", READ),
         ("undo the last change to an agent's instructions", RESTORE),
+        ("revert an agent to how it was", RESTORE),
     ],
 )
 def test_the_main_agent_finds_them_in_the_words_people_use(registry, query, tool):
