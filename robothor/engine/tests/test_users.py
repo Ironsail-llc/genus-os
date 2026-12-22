@@ -107,6 +107,20 @@ def test_lookup_user_clear_cache_forces_refetch():
     assert mock_get_conn.call_count == 2
 
 
+def test_forget_user_drops_that_lookup_and_no_other():
+    row = ("t-alpha", "Alice", "owner", "usr-1", "person-1")
+    conn, cur = _mock_conn(row)
+    with patch("robothor.engine.users.get_connection", return_value=conn) as mock_get_conn:
+        users.lookup_user("999", tenant_id="t-alpha")
+        users.lookup_user("111", tenant_id="t-alpha")
+        users.forget_user("999", "t-alpha")
+        users.forget_user("404", "t-alpha")  # never looked up: nothing to drop
+        users.lookup_user("111", tenant_id="t-alpha")
+        assert mock_get_conn.call_count == 2
+        users.lookup_user("999", tenant_id="t-alpha")
+    assert mock_get_conn.call_count == 3
+
+
 def test_lookup_user_docstring_does_not_name_the_operator():
     doc = users.lookup_user.__doc__ or ""
     words = set(re.findall(r"[a-z]+", doc.lower()))
