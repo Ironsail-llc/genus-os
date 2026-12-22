@@ -1506,9 +1506,13 @@ def create_health_app(
 
     @app.get("/api/workflows")
     async def list_workflows() -> dict[str, Any]:
-        """List loaded workflow definitions."""
+        """List loaded workflow definitions, with the triggers in force."""
         if not workflow_engine:
             return {"workflows": []}
+        paused = {
+            wf.id: await workflow_engine.edits.pause_of(wf.id)
+            for wf in workflow_engine.list_workflows()
+        }
         return {
             "workflows": [
                 {
@@ -1517,14 +1521,16 @@ def create_health_app(
                     "description": wf.description,
                     "version": wf.version,
                     "steps": len(wf.steps),
+                    "paused": mark.why() if (mark := paused.get(wf.id)) else None,
                     "triggers": [
                         {
                             "type": t.type,
                             "stream": t.stream,
                             "event_type": t.event_type,
                             "cron": t.cron,
+                            "timezone": t.timezone,
                         }
-                        for t in wf.triggers
+                        for t in workflow_engine.triggers(wf)
                     ],
                 }
                 for wf in workflow_engine.list_workflows()
@@ -1741,6 +1747,9 @@ def create_health_app(
         wf = workflow_engine.get_workflow(workflow_id)
         if not wf:
             return {"error": f"Workflow not found: {workflow_id}"}
+        paused = await workflow_engine.edits.pause_of(workflow_id)
+        if paused is not None:
+            return {"error": paused.why()}
 
         # Execute in background
         import asyncio

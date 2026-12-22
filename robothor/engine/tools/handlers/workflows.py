@@ -13,12 +13,11 @@ early cannot cancel the workflow.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import logging
-import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from robothor.engine import workflow_control
 from robothor.engine.workflow_registry import get_workflow_engine
 
 if TYPE_CHECKING:
@@ -30,9 +29,8 @@ HANDLERS: dict[str, Any] = {}
 
 #: Longest a single run_workflow call waits for the run to finish.
 MAX_WAIT_SECONDS = 120
-#: With wait_seconds=0, how long to wait anyway so an instant refusal (the
-#: workflow is already running) is reported instead of a misleading "started".
-START_GRACE_SECONDS = 2.0
+#: How long to wait with wait_seconds=0.
+START_GRACE_SECONDS = workflow_control.START_GRACE_SECONDS
 #: Most runs workflow_runs returns in one call.
 MAX_RUNS = 50
 
@@ -49,6 +47,7 @@ def _trigger_view(trigger: Any) -> dict[str, Any]:
     view: dict[str, Any] = {"type": trigger.type}
     if trigger.type == "cron":
         view["cron"] = trigger.cron
+        view["timezone"] = trigger.timezone
     elif trigger.type == "hook":
         view["stream"] = trigger.stream
         view["event_type"] = trigger.event_type
@@ -88,7 +87,8 @@ def _run_facts(tenant_id: str) -> dict[str, tuple[Any, ...]]:
 
 
 async def _handle_list_workflows(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    """Every loaded workflow, its triggers, its last run and recent failures."""
+    """Every loaded workflow: its triggers in force, whether it is paused, its
+    last run and recent failures."""
     engine = get_workflow_engine()
     if engine is None:
         return dict(_NO_ENGINE)
@@ -97,12 +97,14 @@ async def _handle_list_workflows(args: dict[str, Any], ctx: ToolContext) -> dict
     workflows = []
     for wf in engine.list_workflows():
         row = facts.get(wf.id)
+        paused = await engine.edits.pause_of(wf.id)
         workflows.append(
             {
                 "id": wf.id,
                 "name": wf.name,
                 "description": wf.description,
-                "triggers": [_trigger_view(t) for t in wf.triggers],
+                "triggers": [_trigger_view(t) for t in engine.triggers(wf)],
+                "paused": paused.why() if paused else None,
                 "last_run": (
                     {"status": row[1], "started_at": _iso(row[2]), "trigger_type": row[3]}
                     if row
@@ -119,9 +121,6 @@ async def _handle_list_workflows(args: dict[str, Any], ctx: ToolContext) -> dict
 
 async def _handle_run_workflow(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Start a workflow now; optionally wait (bounded) for it to finish."""
-    from robothor.engine.models import RunStatus
-    from robothor.engine.task_registry import get_task_registry
-
     engine = get_workflow_engine()
     if engine is None:
         return dict(_NO_ENGINE)
@@ -145,42 +144,19 @@ async def _handle_run_workflow(args: dict[str, Any], ctx: ToolContext) -> dict[s
         return {"error": "wait_seconds must be an integer"}
 
     agent_id = getattr(ctx, "agent_id", "") or "unknown"
-    run_id = str(uuid.uuid4())
-    # The run is the workflow's, exactly as a cron or hook run is: its own
-    # service identity, in a fresh context. Started in the chat turn's
-    # context it inherited that turn's runtime context (and with it effect
-    # admission) while its tool steps carry no agent run id, so every write
-    # step was refused. The caller is attributed by trigger_detail and the
+    # The run is the workflow's, exactly as a cron or hook run is, under its own
+    # service identity. The caller is attributed by trigger_detail and the
     # tool-call audit; RBAC on run_workflow decides who may start one.
-    task = contextvars.Context().run(
-        get_task_registry().spawn,
-        engine.execute(
-            workflow_id=workflow_id,
-            trigger_type="agent",
-            trigger_detail=f"agent:{agent_id}:{getattr(ctx, 'run_id', '')}",
-            initial_context={"event": {"payload": payload}},
-            user_id=f"service:workflow:{workflow_id}",
-            user_role="service",
-            run_id=run_id,
-        ),
-        name=f"workflow:{workflow_id}:{run_id}",
+    return await workflow_control.start(
+        engine,
+        workflow_id,
+        wait=wait_seconds or START_GRACE_SECONDS,
+        trigger_type="agent",
+        trigger_detail=f"agent:{agent_id}:{getattr(ctx, 'run_id', '')}",
+        initial_context={"event": {"payload": payload}},
+        user_id=f"service:workflow:{workflow_id}",
+        user_role="service",
     )
-
-    # asyncio.wait never cancels what it waits on: running out of patience
-    # here leaves the run going in the background.
-    done, _ = await asyncio.wait({task}, timeout=wait_seconds or START_GRACE_SECONDS)
-    if not done:
-        return {"status": "started", "run_id": run_id}
-
-    if task.cancelled():
-        return {"status": "cancelled", "run_id": run_id}
-    exc = task.exception()
-    if exc is not None:
-        return {"status": "failed", "run_id": run_id, "error_message": str(exc)}
-    run = task.result()
-    if run.status == RunStatus.SKIPPED:
-        return {"status": "already_running"}
-    return {"status": str(run.status), "run_id": run.id, "error_message": run.error_message}
 
 
 # ── workflow_runs ───────────────────────────────────────────────────────

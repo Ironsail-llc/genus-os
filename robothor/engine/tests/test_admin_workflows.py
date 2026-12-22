@@ -253,8 +253,9 @@ class TestTheEngineSOwnRoutes:
         schedule = {"cron": "30 14 * * *", "timezone": "Europe/London", **AS_ALICE}
         await _call(app, "PUT", f"{BASE}/nightly-report/schedule", schedule)
         await _call(app, "POST", f"{BASE}/order-flow/pause", AS_ALICE)
-        listed = (await _call(app, "GET", "/api/workflows")).json()["workflows"]
-        by_id = {w["id"]: w for w in listed}
+        # The bridge's token controls the engine; this list takes a reader's.
+        listed = await _call(app, "GET", "/api/workflows", headers=_own(ALICE, "owner"))
+        by_id = {w["id"]: w for w in listed.json()["workflows"]}
         (cron,) = by_id["nightly-report"]["triggers"]
         assert (cron["cron"], cron["timezone"]) == ("30 14 * * *", "Europe/London")
         assert by_id["nightly-report"]["paused"] is None
