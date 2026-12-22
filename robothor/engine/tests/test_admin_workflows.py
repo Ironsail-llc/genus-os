@@ -17,7 +17,7 @@ from robothor.engine.config import EngineConfig
 from robothor.engine.models import RunStatus, WorkflowRun
 from robothor.engine.scheduler import CronScheduler
 from robothor.engine.tests.test_offloop_sync_calls import SlowProbe, warm_executor
-from robothor.engine.workflow import WorkflowEngine
+from robothor.engine.workflow import WorkflowEngine, parse_workflow
 from robothor.engine_control import control_token
 
 if TYPE_CHECKING:
@@ -210,8 +210,27 @@ class TestPause:
         assert app.engine.edits.paused("order-flow") is None
 
 
+def _stock_check(app: Any) -> list[tuple[str, str]]:
+    """A workflow whose tool takes only the workflow's own identity, as tools of
+    plugins do. Returns the identities the tool was called with."""
+    step = {"id": "s", "type": "tool", "tool_name": "stock_check"}
+    trigger = {"type": "cron", "cron": "0 6 * * *"}
+    data = {"id": "stock-check", "triggers": [trigger], "steps": [step]}
+    app.engine._workflows["stock-check"] = parse_workflow(data)
+    callers: list[tuple[str, str]] = []
+
+    async def stock_check(name: str, args: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        callers.append((kw["user_id"], kw["user_role"]))
+        if callers[-1] != ("service:workflow:stock-check", "service"):
+            return {"error": "stock_check requires the workflow's service identity"}
+        return {"in_stock": 3}
+
+    app.engine.runner.registry.execute = stock_check
+    return callers
+
+
 class TestRunNow:
-    async def test_it_runs_once_as_the_person_who_asked(self, app):
+    async def test_it_runs_once_and_says_who_started_it(self, app):
         app.engine.execute = AsyncMock(
             side_effect=lambda **kw: WorkflowRun(
                 id=kw["run_id"], workflow_id=kw["workflow_id"], status=RunStatus.COMPLETED
@@ -223,7 +242,17 @@ class TestRunNow:
         asked = app.engine.execute.await_args.kwargs
         assert answer.json()["run_id"] == asked["run_id"]
         assert (asked["trigger_type"], asked["trigger_detail"]) == ("manual", f"user:{ALICE}")
-        assert (asked["user_id"], asked["user_role"]) == (ALICE, "owner")
+        # Alice started it; it runs as the workflow, as on its schedule.
+        assert asked["user_id"] == "service:workflow:order-flow"
+        assert asked["user_role"] == "service"
+
+    async def test_its_tools_work_as_they_do_on_the_schedule(self, app):
+        callers = _stock_check(app)
+        scheduled = await app.engine.execute("stock-check", trigger_type="cron")
+        assert scheduled.status == RunStatus.COMPLETED
+        answer = await _call(app, "POST", f"{BASE}/stock-check/run", AS_ALICE)
+        assert answer.json()["status"] == "completed", answer.text
+        assert len(set(callers)) == 1
 
     async def test_a_long_run_is_answered_before_it_ends(self, app, monkeypatch):
         monkeypatch.setattr("robothor.engine.workflow_control.START_GRACE_SECONDS", 0.05)
@@ -279,6 +308,24 @@ class TestTheEngineSOwnRoutes:
         await _call(app, "POST", f"{BASE}/order-flow/resume", AS_ALICE)
         answer = (await _call(app, "POST", "/api/workflows/order-flow/execute")).json()
         assert answer == {"status": "started", "workflow_id": "order-flow"}
+
+    @pytest.mark.parametrize("by", ["a person", "a service"])
+    async def test_execute_runs_as_the_workflow_and_says_who_started_it(self, app, by):
+        callers, runs = _stock_check(app), []
+        execute = app.engine.execute
+
+        async def seen(**kw: Any) -> WorkflowRun:
+            runs.append(await execute(**kw))
+            return runs[-1]
+
+        app.engine.execute = seen
+        headers = _own(ALICE, "owner") if by == "a person" else _bridge()
+        await _call(app, "POST", "/api/workflows/stock-check/execute", headers=headers)
+        async with asyncio.timeout(10):
+            while not runs:
+                await asyncio.sleep(0.01)
+        assert runs[0].status == RunStatus.COMPLETED, callers
+        assert runs[0].trigger_detail == (f"user:{ALICE}" if by == "a person" else "api")
 
 
 class TestSchedule:
