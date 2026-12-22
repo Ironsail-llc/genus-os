@@ -1647,3 +1647,24 @@ class TestStopKeepsTheBacklogInOrder:
         assert tools.count("first") == 1  # the next event waits behind the interrupted one
         await hooks.backlog.stop(timeout=0)
         assert await redis.xlen(hooks.backlog.key("example-flow")) == 2
+
+
+class TestAStoppedEngineStartsNoResume:
+    @pytest.mark.asyncio
+    async def test_a_scan_or_a_backlog_resume_after_the_stop_starts_nothing(
+        self, engine_config
+    ) -> None:
+        ledger, tools = Ledger(), Tools()
+        data = _three_tools()
+        run_id, _ = await _interrupt_in_s2(engine_config, ledger, tools, data, crash=False)
+
+        engine = _engine(engine_config, ledger, tools, data)
+        await engine.stop()
+
+        assert await engine.resume_interrupted_runs() == []  # the watchdog's tick
+        claim = await engine.resume_interrupted(run_id)  # a backlog entry's resume
+        assert claim.outcome == "live"  # the backlog keeps the entry and waits
+        assert not engine._resuming
+        assert tools.count("slow") == 1
+        assert ledger.runs[run_id]["status"] == "running"
+        assert ledger.runs[run_id]["context"]["_resume"]["count"] == 0  # not claimed
