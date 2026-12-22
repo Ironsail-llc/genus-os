@@ -246,6 +246,33 @@ class TestRunNow:
         assert "running" in answer.json()["detail"]
 
 
+class TestTheEngineSOwnRoutes:
+    """``/api/workflows``, which existed before and has no person behind it."""
+
+    async def test_the_list_shows_the_schedule_in_force_and_a_pause(self, app):
+        schedule = {"cron": "30 14 * * *", "timezone": "Europe/London", **AS_ALICE}
+        await _call(app, "PUT", f"{BASE}/nightly-report/schedule", schedule)
+        await _call(app, "POST", f"{BASE}/order-flow/pause", AS_ALICE)
+        listed = (await _call(app, "GET", "/api/workflows")).json()["workflows"]
+        by_id = {w["id"]: w for w in listed}
+        (cron,) = by_id["nightly-report"]["triggers"]
+        assert (cron["cron"], cron["timezone"]) == ("30 14 * * *", "Europe/London")
+        assert by_id["nightly-report"]["paused"] is None
+        assert by_id["order-flow"]["paused"].startswith("This workflow is paused (since ")
+
+    async def test_execute_does_not_say_started_while_paused(self, app, monkeypatch):
+        execute = AsyncMock()
+        monkeypatch.setattr(app.engine, "execute", execute)
+        await _call(app, "POST", f"{BASE}/order-flow/pause", AS_ALICE)
+        answer = (await _call(app, "POST", "/api/workflows/order-flow/execute")).json()
+        assert answer["error"].startswith("This workflow is paused (since ")
+        execute.assert_not_called()
+
+        await _call(app, "POST", f"{BASE}/order-flow/resume", AS_ALICE)
+        answer = (await _call(app, "POST", "/api/workflows/order-flow/execute")).json()
+        assert answer == {"status": "started", "workflow_id": "order-flow"}
+
+
 class TestSchedule:
     async def test_another_schedule_and_back(self, app):
         body = {**AS_ALICE, "cron": "30 14 * * *", "timezone": "Europe/London"}
