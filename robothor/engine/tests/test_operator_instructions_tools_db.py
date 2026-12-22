@@ -81,7 +81,7 @@ def test_an_admins_correction_is_saved_named_audited_and_undone(
     assert read["saved_by"] == "Alice"
     first = read["earlier_versions"][0]
     assert (first["saved_by"], first["characters"]) == ("Alice", len("First rule."))
-    restored = _dispatch(ctx, RESTORE, version=first["version"])
+    restored = _dispatch(ctx, RESTORE, version=first["version"], read_stamp=read["read_stamp"])
     assert restored["text"] == "First rule."
     assert operator_instructions.read_operator(AGENT) == "First rule."
 

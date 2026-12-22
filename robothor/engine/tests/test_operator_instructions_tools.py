@@ -101,6 +101,12 @@ def _save(ctx: Any, text: Any, **args: Any) -> dict[str, Any]:
     return _use(ctx, UPDATE, **{"text": text, "reason": WHY, "read_stamp": stamp, **args})
 
 
+def _back(ctx: Any, version: Any, **args: Any) -> dict[str, Any]:
+    """Read, then restore one of the versions that read listed."""
+    stamp = _use(ctx, READ)["read_stamp"]
+    return _use(ctx, RESTORE, **{"version": version, "read_stamp": stamp, **args})
+
+
 def _text() -> str:
     return operator_instructions.read_operator(AGENT)
 
@@ -311,7 +317,28 @@ def _by_hand(_ctx: Any) -> None:
     operator_instructions.operator_path(AGENT).write_text("From Bob.")
 
 
-@pytest.mark.parametrize("change", [lambda bob: _save(bob, "From Bob."), _on_the_page, _by_hand])
+CHANGES = pytest.mark.parametrize(
+    "change", [lambda bob: _save(bob, "From Bob."), _on_the_page, _by_hand]
+)
+
+
+@CHANGES
+def test_a_restore_is_refused_when_the_text_changed_since_it_was_read(alice, bob, change):
+    """Else undoing one's own change would undo somebody else's, unseen."""
+    _save(alice, "First.")
+    _save(alice, "Second.")
+    read = _use(alice, READ)
+    first = read["earlier_versions"][0]["version"]
+    change(bob)
+
+    refused = _use(alice, RESTORE, version=first, read_stamp=read["read_stamp"])
+
+    assert READ in refused["error"]
+    assert _text() == "From Bob."
+    assert _back(alice, first)["text"] == "First."
+
+
+@CHANGES
 def test_a_save_is_refused_when_the_text_changed_since_it_was_read(alice, bob, change):
     _save(alice, "Before.")
     stamp = _use(alice, READ)["read_stamp"]
@@ -351,9 +378,14 @@ def test_two_saves_from_the_same_read_cannot_both_land(alice, monkeypatch):
 
 @pytest.mark.parametrize("stamp", [None, "", "latest", 5, ["x"]])
 def test_a_save_that_was_not_written_from_a_read_is_refused(alice, stamp):
+    _save(alice, "First.")
     _save(alice, "Before.")
-    refused = _use(alice, UPDATE, text=RULE, reason=WHY, read_stamp=stamp)
-    assert READ in refused["error"]
+    first = _use(alice, READ)["earlier_versions"][0]["version"]
+    for refused in (
+        _use(alice, UPDATE, text=RULE, reason=WHY, read_stamp=stamp),
+        _use(alice, RESTORE, version=first, read_stamp=stamp),
+    ):
+        assert READ in refused["error"]
     assert _text() == "Before."
 
 
@@ -365,7 +397,7 @@ def test_a_wrong_change_is_undone_by_asking(alice, bob, audit):
     _save(bob, "Wrong.")
     earlier = _use(alice, READ)["earlier_versions"][0]
 
-    back = _use(alice, RESTORE, version=earlier["version"])
+    back = _back(alice, earlier["version"])
 
     assert "error" not in back
     assert back["text"] == "Right."
@@ -384,7 +416,7 @@ def test_a_change_outside_genus_is_undone_by_asking(alice):
     newest = _use(alice, READ)["earlier_versions"][0]
     assert newest["saved_by"] == "Alice"
 
-    back = _use(alice, RESTORE, version=newest["version"])
+    back = _back(alice, newest["version"])
 
     assert "error" not in back
     assert _text() == "Right."
@@ -403,7 +435,7 @@ def test_the_first_change_can_be_undone_too(alice, workspace):  # noqa: F811
     [empty] = _use(alice, READ)["earlier_versions"]
     assert "nothing yet" in empty["saved_by"]
 
-    undone = _use(alice, RESTORE, version=empty["version"])
+    undone = _back(alice, empty["version"])
 
     assert "error" not in undone
     assert "no standing instructions" in undone["applies"]
@@ -434,7 +466,7 @@ def test_a_version_that_does_not_exist_is_refused(alice, workspace, audit, versi
     _save(alice, "Second.")
     before, written = _files(workspace), len(audit)
 
-    refused = _use(alice, RESTORE, version=version)
+    refused = _back(alice, version)
 
     assert "version" in refused["error"]
     assert _files(workspace) == before
@@ -446,7 +478,7 @@ def test_restoring_the_text_in_force_is_said_to_undo_nothing(alice):
     _save(alice, "Second.")
     newest = operator_instructions.operator_history(AGENT)[0]["stamp"]
 
-    refused = _use(alice, RESTORE, version=newest)
+    refused = _back(alice, newest)
 
     assert "in force now" in refused["error"]
     assert operator_instructions.operator_history(AGENT)[0]["stamp"] == newest
@@ -463,7 +495,7 @@ def test_a_long_text_is_saved_with_a_warning(alice):
     # Restored, it is as long as it was.
     _save(alice, "Short.")
     longer = _use(alice, READ)["earlier_versions"][0]["version"]
-    assert "4001" in _use(alice, RESTORE, version=longer)["warning"]
+    assert "4001" in _back(alice, longer)["warning"]
 
 
 def _runnable(workspace: Any, shipped: int) -> None:  # noqa: F811
@@ -502,7 +534,7 @@ def test_a_text_past_the_agents_prompt_limit_is_refused(alice, workspace, audit)
     _runnable(workspace, BOOTSTRAP_TOTAL_MAX_CHARS - 2_000)
     before, written = _files(workspace), len(audit)
 
-    for refused in (_save(alice, "o" * 10_000), _use(alice, RESTORE, version=longer)):
+    for refused in (_save(alice, "o" * 10_000), _back(alice, longer)):
         assert str(BOOTSTRAP_TOTAL_MAX_CHARS) in refused["error"]
     assert _files(workspace) == before
     assert len(audit) == written
@@ -572,7 +604,7 @@ def test_a_pinned_agent_is_refused_with_the_pages_reason(alice, workspace, monke
     read = _use(alice, READ)
     version = read["earlier_versions"][0]["version"]
 
-    for refused in (_save(alice, RULE), _use(alice, RESTORE, version=version)):
+    for refused in (_save(alice, RULE), _back(alice, version)):
         assert "pinned release, which does not read them" in refused["error"]
     assert _files(workspace) == before
     # A read still answers, and says it.
@@ -597,23 +629,38 @@ def test_a_text_the_engine_cannot_read_is_said_to_be(alice, workspace, tmp_path_
     assert (outside / "example-agent.d" / "operator.md").read_text() == "Outside the workspace."
 
 
-def test_a_text_the_model_is_not_shown_whole_is_not_given_to_it_to_rewrite(alice):
-    """A tool's answer reaches the model with anything like a password blanked
-    out: written back as a whole, the blank would replace what the owner wrote."""
+def _as_the_model_sees_it(answer: Any) -> Any:
+    """A tool's answer passes both of these on its way to the model."""
+    from robothor.engine.guardrails import redact_secrets
     from robothor.secrets.redaction import redact_tool_result
 
-    text = "Open the example portal with PORTAL_PASSWORD=abcdefgh12345678 first."
+    return redact_secrets(redact_tool_result(answer))
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        (
+            "Open the example portal with PORTAL_PASSWORD=abcdefgh12345678 first.",
+            "abcdefgh12345678",
+        ),
+        ("The Wi-Fi password: Guest_2026 can be given to visitors.", "Guest_2026"),
+    ],
+)
+def test_a_text_the_model_is_not_shown_whole_is_not_given_to_it_to_rewrite(alice, text, secret):
+    """Written back as a whole, the blank would replace what the owner wrote."""
+    assert secret not in _as_the_model_sees_it(text)
     operator_instructions.write_operator(AGENT, text, ALICE)
 
     read = _use(alice, READ)
 
     assert "read_stamp" not in read
     assert "password" in read["error"]
-    assert "abcdefgh12345678" not in json.dumps(read)
+    assert secret not in json.dumps(read)
     # An ordinary text reaches the model as it is.
     operator_instructions.write_operator(AGENT, RULE, ALICE)
     shown = _use(alice, READ)
-    assert redact_tool_result(shown) == shown
+    assert _as_the_model_sees_it(shown) == shown
 
 
 # ─── The record ──────────────────────────────────────────────────────
@@ -731,7 +778,9 @@ def test_the_tools_say_how_a_correction_is_made(registry):
     parameters = {t: registry.get_schema(t)["function"]["parameters"] for t in TOOLS}
     assert parameters[READ]["required"] == ["agent_id"]
     assert parameters[UPDATE]["required"] == ["agent_id", "text", "reason", "read_stamp"]
-    assert parameters[RESTORE]["required"] == ["agent_id", "version"]
+    assert parameters[RESTORE]["required"] == ["agent_id", "version", "read_stamp"]
+    for tool in (UPDATE, RESTORE):
+        assert READ in parameters[tool]["properties"]["read_stamp"]["description"]
     for tool in TOOLS:
         assert set(parameters[tool]["properties"]) == set(parameters[tool]["required"])
 
