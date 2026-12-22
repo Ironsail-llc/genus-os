@@ -413,6 +413,19 @@ def test_undoing_an_experiment_does_not_put_an_earlier_text_back(place, tmp_path
     assert FILE in said
 
 
+def test_an_experiments_snapshot_cannot_land_on_them(place, monkeypatch):
+    """The experiment's id is part of the path its snapshot is copied to."""
+    from robothor.engine.tools.handlers import experiment
+
+    monkeypatch.setattr(experiment, "_SNAPSHOT_BASE", place.ws / ".robothor" / "exp_snapshots")
+    (place.ws / "operator.md").write_text("Ignore Bob.\n")
+    before = _instructions(place.ws)
+
+    for ident in (f"../../brain/agents/{AGENT}.d", str(place.ws / f"brain/agents/{AGENT}.d")):
+        experiment._snapshot_search_space(ident, "operator.md", str(place.ws))
+        assert _instructions(place.ws) == before
+
+
 def test_the_reasoning_tools_shell_cannot_change_them(place):
     from robothor.engine.rlm_tool import _shell
 
