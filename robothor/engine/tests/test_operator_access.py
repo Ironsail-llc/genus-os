@@ -488,15 +488,19 @@ def test_the_main_conversation_is_refused_where_others_write_in_it(
     assert operator_access.refusal(call(_web())) is None
 
 
+@pytest.mark.parametrize("operators", [True, False])
 def test_the_operators_telegram_chat_is_refused_where_everybody_shares_it(
-    records, call, monkeypatch
+    records, call, monkeypatch, operators
 ):
-    monkeypatch.setenv("ROBOTHOR_TELEGRAM_CHAT_ID", ALICE_TELEGRAM)
+    """It is the main conversation. Anybody else's chat with the bot is not."""
+    monkeypatch.setenv("ROBOTHOR_TELEGRAM_CHAT_ID", ALICE_TELEGRAM if operators else "4002")
     monkeypatch.setenv("ROBOTHOR_PER_USER_SESSIONS", "off")
     records.telegram_user("owner")
-    assert "chat of your own" in _refused(call(_telegram(), TriggerType.TELEGRAM))
-    monkeypatch.setenv("ROBOTHOR_TELEGRAM_CHAT_ID", "4002")
-    assert operator_access.refusal(call(_telegram(), TriggerType.TELEGRAM)) is None
+    ctx = call(_telegram(), TriggerType.TELEGRAM)
+    if operators:
+        assert "chat of your own" in _refused(ctx)
+    else:
+        assert operator_access.refusal(ctx) is None
 
 
 # ─── Refused: a person who is not an owner or admin ──────────────────
