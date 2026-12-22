@@ -12,6 +12,8 @@ import asyncio
 import contextlib
 import dataclasses
 import itertools
+import logging
+import math
 from typing import Any
 from unittest.mock import patch
 
@@ -31,10 +33,12 @@ from robothor.engine.tests.test_workflow_burst_drain import (
     Burst,
     _definition,
     _expected,
+    _real_sleep,
     _slow_second_step,
     _two_steps,
     virtual_time,
 )
+from robothor.engine.workflow import parse_workflow
 
 pytestmark = pytest.mark.asyncio
 
@@ -449,6 +453,35 @@ async def test_a_restart_while_the_waiting_events_run_loses_and_repeats_none(ins
     assert b.handled() == _expected(410)
 
 
+async def test_what_waited_runs_although_an_update_took_the_trigger_away(instance, vt):
+    b = instance()
+    await b.pause()
+    await b.publish(3)
+    await vt.settle()
+    b.data = {**_definition(), "triggers": [{"type": "cron", "cron": "0 6 * * *"}]}
+    await b.restart()
+    await b.resume()
+    await vt.run_until()
+    assert b.handled() == _expected(3)
+    assert b.waiting() == (0, None)
+
+
+async def test_a_start_names_a_workflow_that_is_gone_while_its_events_wait(instance, vt, caplog):
+    b = instance()
+    await b.publish(DEFAULT_RATE_LIMIT + 2)
+    await vt.settle()
+    await b.pause()
+    await b.publish(3, start=DEFAULT_RATE_LIMIT + 2)
+    await vt.settle()
+    (b.config.workspace / "docs" / "workflows" / f"{WF}.yaml").unlink()
+    b.data = {**_definition(), "id": "another-flow"}
+    with caplog.at_level(logging.WARNING, "robothor.engine.workflow_backlog"):
+        await b.restart()
+    [said] = [r.getMessage() for r in caplog.records if WF in r.getMessage()]
+    assert "5 events" in said
+    assert "another-flow" not in said
+
+
 async def test_an_event_replayed_after_a_restart_waits_once(instance, vt):
     """Kept, and not acknowledged yet (its agents still ran) when the engine stopped."""
     b = instance()
@@ -516,18 +549,142 @@ async def test_a_stop_halfway_through_putting_events_back_runs_each_once(
 # ─── Trouble ─────────────────────────────────────────────────────────
 
 
-async def test_an_event_is_acknowledged_only_once_it_is_kept(instance, vt, kept):
+async def test_an_event_is_acknowledged_only_once_it_is_safe(instance, vt, kept):
+    """Neither the database nor Redis takes it at first."""
     b = instance()
     await b.pause()
     kept.fail = 3
-    await b.publish(2)
-    await vt.settle()
-    assert b.redis.acked == []
-    await vt.run_until()
+    with patch.object(b.redis, "xadd", side_effect=ConnectionError("out of memory")):
+        await b.publish(2)
+        await vt.settle()
+        assert b.redis.acked == []
+        await vt.run_until()
     assert len(b.redis.acked) == 2
     await b.resume()
     await vt.run_until()
     assert b.handled() == _expected(2)
+
+
+async def test_events_wait_in_redis_while_the_database_is_away(instance, vt, kept):
+    b = instance()
+    await b.pause()
+    await b.publish(2)
+    await vt.settle()
+    kept.fail = math.inf
+    await b.publish(3, start=2)
+    await vt.settle()
+    assert len(b.redis.acked) == 5, "safe, although the database takes nothing"
+    kept.fail = 0
+    assert b.waiting() == (5, START)
+    await b.publish(2, start=5)
+    await vt.run_until()
+    assert b.waiting() == (7, START)
+    await b.resume()
+    await vt.run_until()
+    assert b.handled() == _expected(7)
+    assert b.waiting() == (0, None)
+
+
+async def test_a_pause_and_a_database_that_is_away_hold_nobody_else_up(instance, vt, kept):
+    b = instance()
+    b.engine._workflows["other-flow"] = parse_workflow({**_definition(), "id": "other-flow"})
+    b.hooks._event_triggers = {"platform": [{"agent_id": "example-agent", "event_type": EVENT}]}
+    told: list[str] = []
+
+    async def agent(trigger: Any, stream: str, event: str, envelope: Any, *failed: Any) -> None:
+        told.append(envelope["id"])
+
+    await b.pause()
+    kept.fail = math.inf
+    with patch.object(b.hooks, "_run_agent_trigger", side_effect=agent):
+        await b.publish(3)
+        await vt.settle()
+    assert told == _expected(3)
+    assert b.handled() == _expected(3), "the other workflow's runs"
+    assert len(b.redis.acked) == 3
+
+
+async def test_restarts_while_the_database_is_away_lose_and_repeat_nothing(instance, vt, kept):
+    """It was paused once, long ago; whether something is left of that is not known."""
+    b = instance()
+    await b.pause()
+    await b.resume()
+    await vt.run_until()
+    kept.fail = math.inf
+    for n in range(3):
+        await b.publish(1, start=n)
+        await vt.settle()
+        assert len(b.redis.acked) == n + 1
+        await b.restart()
+    kept.fail = 0
+    await vt.run_until()
+    assert b.handled() == _expected(3)
+
+
+async def test_once_nothing_is_left_of_a_pause_it_runs_without_the_database(instance, vt, kept):
+    b = instance()
+    await b.pause()
+    await b.publish(1)
+    await vt.settle()
+    await b.resume()
+    await vt.run_until()
+    await b.publish(1, start=1)
+    await vt.run_until()
+    kept.fail = math.inf
+    for n in (2, 3):
+        await b.publish(1, start=n)
+        await vt.settle()  # at once: the clock stands still
+        assert b.handled() == _expected(n + 1)
+    kept.fail = 0
+
+    await b.pause()
+    await b.publish(2, start=4)
+    await b.resume()
+    await b.publish(1, start=6)
+    await vt.run_until()
+    assert b.handled() == _expected(7), "and the next pause is noticed"
+
+
+async def test_a_database_that_hangs_holds_an_event_up_for_a_moment_only(instance, vt, monkeypatch):
+    b = instance()
+    await b.pause()
+    monkeypatch.setattr(workflow_backlog, "DATABASE_SECONDS", 0.01, raising=False)
+
+    async def hangs(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        if fn is workflow_waiting.keep:
+            await asyncio.get_running_loop().create_future()
+        return fn(*args, **kwargs)
+
+    with patch("asyncio.to_thread", new=hangs):
+        await b.publish(1)
+        await vt.settle()
+        await _real_sleep(0.05)
+        await vt.settle()
+        assert len(b.redis.acked) == 1
+    await b.resume()
+    await vt.run_until()
+    assert b.handled() == _expected(1)
+
+
+async def test_an_event_the_database_took_without_saying_so_runs_once(
+    instance, vt, kept, monkeypatch
+):
+    b = instance()
+    await b.pause()
+
+    def broken(tenant_id: str, event: workflow_waiting.Waiting) -> None:
+        kept.keep(tenant_id, event)
+        raise ConnectionError("the connection broke before the answer")
+
+    monkeypatch.setattr(workflow_waiting, "keep", broken)
+    await b.publish(2)
+    await vt.settle()
+    monkeypatch.setattr(workflow_waiting, "keep", kept.keep)
+    await vt.run_until()
+    await b.resume()
+    await vt.run_until()
+    assert b.handled() == _expected(2)
+    assert kept.rows == []
 
 
 @pytest.mark.parametrize("call", ["oldest", "remove"])
@@ -698,6 +855,23 @@ async def test_each_event_runs_once_when_the_lead_moves_during_a_pause(replicas,
     for replica in replicas:
         await replica.hooks.backlog.stop()
     assert first.handled() == _expected(count)
+
+
+async def test_what_another_replica_put_aside_runs_in_order_on_the_leader(replicas, vt, kept):
+    leader, other = replicas
+    await leader.hooks.resume_workflow_backlog(leader.redis)
+    await leader.pause()
+    kept.fail = math.inf
+    await other.publish(2)
+    await vt.settle()
+    kept.fail = 0
+    await leader.publish(1, start=2)
+    await vt.settle()
+    await other.resume()
+    await vt.run_until(lambda: vt.now - START > 120)
+    await leader.hooks.backlog.stop()
+    await other.hooks.backlog.stop()
+    assert leader.handled() == _expected(3)
 
 
 async def test_a_schedule_on_one_replica_honours_a_pause_taken_on_another(replicas):
