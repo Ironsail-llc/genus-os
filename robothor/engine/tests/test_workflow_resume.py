@@ -1519,8 +1519,9 @@ class TestDaemonStopsWorkflowResumes:
 
         from robothor.engine import daemon
 
+        # hooks.stop() only signals its loop, so the resumes stop with the
+        # coding jobs; a resume asked for after that starts nothing.
         src = inspect.getsource(daemon.main)
-        stop_at = src.index("await workflow_engine.stop()")
-        assert src.index("await hooks.stop()") < stop_at
+        stop_at = src.index("workflow_engine.stop())")
         assert stop_at < src.index("await _shutdown_mcp_pool()")
         assert stop_at < src.index("workflow_engine.release_owner()")

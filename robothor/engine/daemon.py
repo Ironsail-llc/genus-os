@@ -2003,11 +2003,10 @@ async def main() -> int:
 
     await get_event_writer().shutdown(timeout=EVENT_WRITER_FLUSH_TIMEOUT_SECONDS)
 
-    await _stop_coding_jobs()  # unmarked, so the next start resumes them
+    await asyncio.gather(_stop_coding_jobs(), workflow_engine.stop())  # the next start resumes
 
     await scheduler.stop()
     await hooks.stop()
-    await workflow_engine.stop()  # resumed runs stay running, for the next start
     if bot is not None:
         await bot.stop(polling_stop_timeout=POLLING_STOP_TIMEOUT_SECONDS)
     if slack_bot is not None:
