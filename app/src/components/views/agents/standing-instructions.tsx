@@ -43,9 +43,12 @@ function when(iso: string | null | undefined): string {
     : date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
+const OUTSIDE = "Changed outside Genus";
+
+/** Who saved a version and when. Nobody's name on a text nobody saved here. */
 function savedBy(version: StandingVersion): string {
-  if (version.nothing_yet) return "Nothing yet";
-  return version.actor || "Edited outside the dashboard";
+  const who = version.nothing_yet ? "Nothing yet" : version.actor || OUTSIDE;
+  return [who, when(version.at)].filter(Boolean).join(" · ");
 }
 
 function changedBy(doc: StandingInstructionsDoc): string {
@@ -183,6 +186,8 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
   const tooLong = text.length > STANDING_MAX_CHARS;
   const changed = saved !== null && text !== saved.text;
   const unreadable = saved !== null && saved.readable === false;
+  const last = saved?.last_change;
+  const outside = Boolean(last && !last.actor && !last.nothing_yet);
 
   return (
     <div className="flex flex-col gap-1" data-testid="standing-instructions">
@@ -227,9 +232,9 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
         >
           {`${NUMBER.format(text.length)} / ${NUMBER.format(STANDING_MAX_CHARS)}`}
         </span>
-        {saved?.updated_at ? (
+        {outside || saved?.updated_at ? (
           <span className="text-[11px] text-muted-foreground">
-            {`Last saved ${when(saved.updated_at)}`}
+            {`${outside ? OUTSIDE : "Last saved"} ${when(saved?.updated_at)}`}
           </span>
         ) : null}
       </div>
@@ -301,17 +306,19 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
             <ul className="flex flex-col gap-1">
               {history.map((version) => (
                 <li
-                  key={version.stamp}
-                  data-testid={`standing-instructions-version-${version.stamp}`}
+                  key={version.stamp || "now"}
+                  data-testid={`standing-instructions-version-${version.stamp || "now"}`}
                   className="flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
                   <span className="text-foreground">
-                    {`${savedBy(version)} · ${when(version.at)}`}
+                    {savedBy(version)}
                     <span className="text-muted-foreground">{` · ${NUMBER.format(version.chars)} characters`}</span>
                   </span>
-                  <Button variant="outline" size="xs" onClick={() => void compare(version.stamp)}>
-                    Compare
-                  </Button>
+                  {version.stamp ? (
+                    <Button variant="outline" size="xs" onClick={() => void compare(version.stamp)}>
+                      Compare
+                    </Button>
+                  ) : null}
                 </li>
               ))}
             </ul>

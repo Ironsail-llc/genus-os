@@ -501,8 +501,9 @@ export interface StandingInstructionsDoc {
   pinned?: boolean;
 }
 
-/** One kept version, from `.../operator-instructions/history`. */
+/** One version, from `.../operator-instructions/history`. */
 export interface StandingVersion {
+  /** Empty for the text in force when it was changed outside Genus and is not kept yet. */
   stamp: string;
   actor: string;
   at: string;

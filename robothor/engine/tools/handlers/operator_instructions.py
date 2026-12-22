@@ -40,7 +40,7 @@ LONG_TEXT_CHARS = 4_000
 RECENT_VERSIONS = 10
 
 _PANEL = "the agent's panel in the dashboard, under Standing instructions"
-_BY_HAND = "edited outside the dashboard and the chat"
+_OUTSIDE = "changed outside Genus"
 _NOBODY = "nobody: there was nothing yet"
 
 #: What the page says of the same agent (``standing-instructions.tsx``).
@@ -85,18 +85,14 @@ def _read(args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:
     listed = [
         {
             "version": row["stamp"],
-            "saved_by": _NOBODY if row["nothing_yet"] else row["actor"] or _BY_HAND,
+            "saved_by": _NOBODY if row["nothing_yet"] else row["actor"] or _OUTSIDE,
             "saved_at": row["at"],
             "characters": row["chars"],
             "reason": row["reason"],
         }
         for row in versions
     ]
-    if listed and _version_text(agent_id, listed[0]["version"]) == text:
-        last = listed.pop(0)
-    else:
-        moment = instructions.updated_at(agent_id)
-        last = {"saved_by": _BY_HAND if moment else None, "saved_at": moment}
+    last = listed[0] if listed else {"saved_by": None, "saved_at": None}
     answer = {
         "agent_id": agent_id,
         "text": text,
@@ -104,7 +100,7 @@ def _read(args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:
         "saved_by": last["saved_by"],
         "saved_at": last["saved_at"],
         "read_stamp": instructions.read_stamp(text),
-        "earlier_versions": listed[:RECENT_VERSIONS],
+        "earlier_versions": listed[1 : RECENT_VERSIONS + 1],
     }
     if instructions.pinned(None, agent_id):
         answer["note"] = _PINNED
