@@ -249,10 +249,10 @@ class TestRetiredVendorNames:
         assert tuple(r.rstrip("/") for r in CIL.VENDOR_SCANNED_ROOTS) == boundary.PLATFORM_ROOTS
 
 
-# ── The organization behind the public address ──────────────────────────────
+# ── Names this repository shows only in one place ───────────────────────────
 
 
-class TestOrganizationName:
+class TestOwnNames:
     """This repository's public address names its organization, and that is all
     it may name. Elsewhere the same word is a private repository, a host, a
     namespace or a secret path. An example workflow listed real repositories
@@ -308,6 +308,12 @@ class TestOrganizationName:
     def test_the_public_address_is_clean(self, line: str):
         assert check("docs/x.md", line) == []
 
+    def test_a_ticket_id_is_a_leak(self):
+        # The key ends every commit subject, so naming it here gives nothing away.
+        line = "**The criterion.** GEN-0 asks for a gain\n"
+        assert any("ticket" in w for w in check("docs/x.md", line))
+        assert check("docs/x.md", "end the subject with `(KEY-N)`\n") == []
+
     def test_what_the_repository_ships_is_clean(self):
         tracked = subprocess.run(
             ["git", "ls-files", "--", "*.md", "docs", "templates", "agents", "examples", "helm"],
@@ -322,7 +328,7 @@ class TestOrganizationName:
                 continue
             try:
                 content = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            except UnicodeDecodeError:
+            except (OSError, UnicodeDecodeError):
                 continue
-            hits += [w for w in check(rel, content) if "public address" in w]
+            hits += [w for w in check(rel, content) if "public address" in w or "ticket" in w]
         assert not hits, "\n".join(hits)
