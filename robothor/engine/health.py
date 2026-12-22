@@ -1509,10 +1509,8 @@ def create_health_app(
         """List loaded workflow definitions, with the triggers in force."""
         if not workflow_engine:
             return {"workflows": []}
-        paused = {
-            wf.id: await workflow_engine.edits.pause_of(wf.id)
-            for wf in workflow_engine.list_workflows()
-        }
+        await workflow_engine.edits.reload()
+        paused = workflow_engine.edits.paused
         return {
             "workflows": [
                 {
@@ -1521,7 +1519,7 @@ def create_health_app(
                     "description": wf.description,
                     "version": wf.version,
                     "steps": len(wf.steps),
-                    "paused": mark.why() if (mark := paused.get(wf.id)) else None,
+                    "paused": mark.why() if (mark := paused(wf.id)) else None,
                     "triggers": [
                         {
                             "type": t.type,

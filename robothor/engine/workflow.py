@@ -769,10 +769,8 @@ class WorkflowEngine:
         (``robothor.engine.workflow_backlog``) passes it. A run that does not
         start leaves the slot with the caller, to release.
 
-        A paused workflow starts no run, whoever asks: the answer is a
-        ``skipped`` run marked ``paused``, with the reason. It is in the run list
-        only if the pause came while it waited for its lane slot. A run in
-        progress is not touched, and neither is one that waits for an approval.
+        A paused workflow starts no run, whoever asks (:meth:`_paused_run`). A run
+        in progress is not touched, and neither is one that waits for an approval.
 
         ``on_start`` is awaited once the run holds its lane slot, right before
         its first step. Returning False means the run must not start (another
@@ -800,23 +798,9 @@ class WorkflowEngine:
             return identity
         effective_user_id, effective_user_role = identity
 
-        if (paused := await self.edits.pause_of(workflow_id)) is not None:
-            logger.info(
-                "Workflow %s is paused, not started (trigger=%s)",
-                _sanitize(workflow_id),
-                _sanitize(trigger_type),
-            )
-            return WorkflowRun(
-                workflow_id=workflow_id,
-                tenant_id=self.config.tenant_id,
-                user_id=effective_user_id,
-                user_role=effective_user_role,
-                trigger_type=trigger_type,
-                trigger_detail=trigger_detail,
-                status=RunStatus.SKIPPED,
-                error_message=paused.why(),
-                paused=True,
-            )
+        paused = await self._paused_run(workflow_id, trigger_type, trigger_detail, *identity)
+        if paused is not None:
+            return paused
 
         key = render_concurrency_key(wf.concurrency_key, {"steps": {}, **(initial_context or {})})
         if wf.concurrency_key and key is None:
@@ -867,15 +851,7 @@ class WorkflowEngine:
                 # The lane slot before the clock: queue time is not run time. A
                 # concurrent or keyed workflow's runs overlap by design: their own lane.
                 async with run_slot(Lane.HOOKS if _overlaps(wf) else Lane.BACKGROUND):
-                    if (paused := await self.edits.pause_of(workflow_id)) is not None:
-                        # Paused while the run waited for its slot.
-                        run.status = RunStatus.SKIPPED
-                        run.error_message = paused.why()
-                        run.paused = True
-                    elif on_start is not None and not await on_start():
-                        run.status = RunStatus.SKIPPED
-                        run.error_message = "Skipped: this event's run was already started"
-                    else:
+                    if await self._may_start(run, on_start):
                         self._mark_run_running(run)
                         with workflow_budget.workflow_deadline(workflow_id, wf.timeout_seconds):
                             async with asyncio.timeout(wf.timeout_seconds):
@@ -940,21 +916,7 @@ class WorkflowEngine:
                 len(run.step_results),
             )
 
-            # Cron pipelines run unattended — track consecutive failures so
-            # transient single-run glitches log as warnings while repeated
-            # failures escalate to a plain-English critical page.
-            if run.status == RunStatus.COMPLETED:
-                self._record_run_success(
-                    run.workflow_id,
-                    tenant_id=run.tenant_id,
-                    trigger_type=run.trigger_type,
-                )
-            elif run.trigger_type == "cron" and run.status in (
-                RunStatus.FAILED,
-                RunStatus.TIMEOUT,
-            ):
-                self._notify_run_failure(run)
-
+            self._count_outcome(run)
             return run
         finally:
             # A slot the first call never took (the run ended first) stays
@@ -962,6 +924,71 @@ class WorkflowEngine:
             self._rate_slots.pop(run.id, None)
             if dedup_key is not None:
                 await release(dedup_key)
+
+    async def _paused_run(
+        self,
+        workflow_id: str,
+        trigger_type: str,
+        trigger_detail: str,
+        user_id: str,
+        user_role: str,
+    ) -> WorkflowRun | None:
+        """What a paused workflow answers instead of running: a ``skipped`` run
+        marked ``paused``, with the reason, that is not recorded. None: it is not
+        paused."""
+        paused = await self.edits.pause_of(workflow_id)
+        if paused is None:
+            return None
+        logger.info(
+            "Workflow %s is paused, not started (trigger=%s)",
+            _sanitize(workflow_id),
+            _sanitize(trigger_type),
+        )
+        return WorkflowRun(
+            workflow_id=workflow_id,
+            tenant_id=self.config.tenant_id,
+            user_id=user_id,
+            user_role=user_role,
+            trigger_type=trigger_type,
+            trigger_detail=trigger_detail,
+            status=RunStatus.SKIPPED,
+            error_message=paused.why(),
+            paused=True,
+        )
+
+    async def _may_start(
+        self, run: WorkflowRun, on_start: Callable[[], Awaitable[bool]] | None
+    ) -> bool:
+        """Whether the run, which holds its lane slot now, does its first step.
+
+        Not if the workflow was paused while it waited, nor if ``on_start`` says
+        that this event's run was started before: it is ``skipped``, with why.
+        """
+        paused = await self.edits.pause_of(run.workflow_id)
+        if paused is not None:
+            run.error_message, run.paused = paused.why(), True
+        elif on_start is not None and not await on_start():
+            run.error_message = "Skipped: this event's run was already started"
+        else:
+            return True
+        run.status = RunStatus.SKIPPED
+        return False
+
+    def _count_outcome(self, run: WorkflowRun) -> None:
+        """Cron pipelines run unattended — track consecutive failures so
+        transient single-run glitches log as warnings while repeated
+        failures escalate to a plain-English critical page."""
+        if run.status == RunStatus.COMPLETED:
+            self._record_run_success(
+                run.workflow_id,
+                tenant_id=run.tenant_id,
+                trigger_type=run.trigger_type,
+            )
+        elif run.trigger_type == "cron" and run.status in (
+            RunStatus.FAILED,
+            RunStatus.TIMEOUT,
+        ):
+            self._notify_run_failure(run)
 
     def _resolve_identity(
         self,
