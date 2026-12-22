@@ -158,10 +158,22 @@ def _merged(tenant_id: str) -> list[dict]:
     return out
 
 
+#: Who started a run by hand: the engine keeps the account in ``trigger_detail``
+#: (``robothor/engine/admin_workflows.py``). There is no name for an account of
+#: another tenant (an admin who switched in) or one that is gone.
+_STARTED_BY = (
+    "CASE WHEN trigger_type = 'manual' THEN substring(trigger_detail FROM '^user:(.+)$') END "
+    "AS started_by, "
+    "(SELECT COALESCE(NULLIF(a.display_name, ''), a.email::TEXT) FROM user_accounts a "
+    "WHERE trigger_type = 'manual' AND trigger_detail = 'user:' || a.id) AS started_by_name"
+)
+
+
 def _workflow_runs(workflow_id: str, limit: int, tenant_id: str) -> list[dict]:
     rows = _rows(
         "SELECT id, workflow_id, status, trigger_type, steps_total, steps_completed, "
-        "steps_failed, steps_skipped, duration_ms, started_at, completed_at, error_message "
+        "steps_failed, steps_skipped, duration_ms, started_at, completed_at, error_message, "
+        f"{_STARTED_BY} "
         "FROM workflow_runs WHERE workflow_id = %s AND tenant_id = %s "
         "ORDER BY started_at DESC NULLS LAST LIMIT %s",
         (workflow_id, tenant_id, limit),
@@ -187,7 +199,7 @@ def _workflow_run(workflow_id: str, run_id: str, tenant_id: str) -> dict | None:
     runs = _rows(
         "SELECT id, workflow_id, status, trigger_type, trigger_detail, steps_total, "
         "steps_completed, steps_failed, steps_skipped, duration_ms, started_at, "
-        "completed_at, error_message, "
+        f"completed_at, error_message, {_STARTED_BY}, "
         "CASE WHEN trigger_type = 'plugin_job' THEN context END AS context "
         "FROM workflow_runs WHERE id = %s AND workflow_id = %s AND tenant_id = %s",
         (run_id, workflow_id, tenant_id),
