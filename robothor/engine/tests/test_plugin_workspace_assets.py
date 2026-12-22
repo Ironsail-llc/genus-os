@@ -2275,3 +2275,24 @@ def test_install_upgrade_and_remove_leave_the_operators_instructions(ws, capsys)
     for path in (shipped, patched):
         assert path.read_text() == "Copy Bob on every reply.\n"
         assert not list(path.parent.glob("operator.md.pre-*"))
+
+
+@pytest.mark.parametrize(
+    "dest",
+    [
+        "brain/agents/main.d/.history/20260101T000000.000000Z.md",
+        "brain/agents/main.d/.history/20260101T000000.000000Z.json",
+    ],
+)
+def test_a_plugin_may_not_write_the_operators_history(ws, capsys, dest) -> None:
+    """The history of the operator's standing instructions is the operator's
+    too: a plugin may not plant a version in it."""
+    plugin = _fragment_plugin(
+        f"  - src: extra/fragment.md\n    dest: {dest}\n    mode: if_missing\n",
+        "install:\n  append:\n    bootstrap_files: [brain/agents/main.d/alpha-plugin.md]\n",
+    )
+    pip = installer._run_pip
+    assert _install(ws, **plugin) == 2
+    assert "reserved for the operator" in capsys.readouterr().err
+    assert pip.calls == []
+    assert not (ws / "brain" / "agents" / "main.d").exists()

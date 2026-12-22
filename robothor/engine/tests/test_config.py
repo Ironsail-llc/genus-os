@@ -597,6 +597,61 @@ class TestOperatorStandingInstructions:
 
         assert "Linked." not in body
 
+    @staticmethod
+    def _age(path: Path, seconds: int) -> None:
+        import os
+
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + seconds * 1_000_000_000))
+
+    def test_deleting_it_behind_a_newer_fragment_drops_it(self, tmp_path):
+        """The cache stamp must see a change to any one file, not only the
+        newest: a plugin fragment newer than the operator's must not hide the
+        operator's file going away."""
+        (tmp_path / "instr.md").write_text("Shipped instructions.")
+        plugin = tmp_path / "brain" / "agents" / "si-delete.d" / "plugin.md"
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text("Plugin fragment.")
+        path = self._fragment(tmp_path, "si-delete", "Copy Bob on every reply.")
+        self._age(plugin, 100)
+        config = AgentConfig(
+            id="si-delete",
+            name="t",
+            instruction_file="instr.md",
+            bootstrap_files=["brain/agents/si-delete.d/plugin.md"],
+        )
+        assert "Copy Bob on every reply." in build_system_prompt(config, tmp_path).static_body
+
+        path.unlink()
+
+        body = build_system_prompt(config, tmp_path).static_body
+        assert "Copy Bob on every reply." not in body
+        assert self.HEADING not in body
+
+    def test_an_edit_older_than_a_newer_fragment_still_reaches_the_prompt(self, tmp_path):
+        """A restore that keeps the file's old mtime (``cp -p``, a backup tool)
+        still changes the prompt when another file is newer."""
+        (tmp_path / "instr.md").write_text("Shipped instructions.")
+        plugin = tmp_path / "brain" / "agents" / "si-older.d" / "plugin.md"
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text("Plugin fragment.")
+        path = self._fragment(tmp_path, "si-older", "First version.")
+        self._age(plugin, 100)
+        config = AgentConfig(
+            id="si-older",
+            name="t",
+            instruction_file="instr.md",
+            bootstrap_files=["brain/agents/si-older.d/plugin.md"],
+        )
+        assert "First version." in build_system_prompt(config, tmp_path).static_body
+
+        path.write_text("Second version.")
+        self._age(path, 10)
+
+        body = build_system_prompt(config, tmp_path).static_body
+        assert "Second version." in body
+        assert "First version." not in body
+
     def test_an_agent_on_a_pinned_snapshot_is_unaffected(self, tmp_path):
         self._fragment(tmp_path, "si-pinned", "Unreviewed standing instruction.")
         config = AgentConfig(

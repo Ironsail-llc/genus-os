@@ -203,3 +203,96 @@ def test_a_linked_agents_directory_reads_as_unreadable(store, workspace, tmp_pat
     assert (text, readable) == ("", False)
     assert reason
     assert str(outside) not in reason
+
+
+# ─── Links inside the history, and bytes that are not text ───────────
+
+
+def _history(workspace):
+    return workspace / "brain" / "agents" / "example-agent.d" / ".history"
+
+
+def test_a_linked_history_directory_is_never_written_or_read_through(
+    store, workspace, tmp_path_factory
+):
+    outside = tmp_path_factory.mktemp("outside")
+    planted = outside / "20260101T000000.000000Z.md"
+    planted.write_text("Outside text.")
+    _history(workspace).parent.mkdir(parents=True)
+    _history(workspace).symlink_to(outside, target_is_directory=True)
+
+    store.write_operator("example-agent", "Saved.", "alice")
+
+    assert sorted(path.name for path in outside.iterdir()) == [planted.name]
+    assert store.operator_history("example-agent") == []
+    with pytest.raises(store.ManifestError) as refused:
+        store.read_operator_version("example-agent", "20260101T000000.000000Z")
+    assert refused.value.status_code in (404, 422)
+    assert str(outside) not in str(refused.value.detail)
+
+
+def test_a_linked_version_file_is_never_read_through(store, workspace, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "secret.txt").write_text("Outside text.")
+    (outside / "meta.json").write_text('{"actor": "outside", "at": "outside"}')
+    _history(workspace).mkdir(parents=True)
+    stamp = "20260101T000000.000000Z"
+    (_history(workspace) / f"{stamp}.md").symlink_to(outside / "secret.txt")
+    (_history(workspace) / f"{stamp}.json").symlink_to(outside / "meta.json")
+
+    history = store.operator_history("example-agent")
+    assert all(entry["stamp"] != stamp for entry in history)
+    with pytest.raises(store.ManifestError) as refused:
+        store.read_operator_version("example-agent", stamp)
+    assert refused.value.status_code in (404, 422)
+
+
+def test_a_save_never_writes_through_a_linked_version_file(
+    store, workspace, tmp_path_factory, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "target.txt").write_text("Untouched.")
+    (outside / "target.json").write_text("Untouched.")
+    moment = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(store, "_now", lambda: moment)
+    stamp = store._stamp(moment)
+    _history(workspace).mkdir(parents=True)
+    (_history(workspace) / f"{stamp}.md").symlink_to(outside / "target.txt")
+    (_history(workspace) / f"{stamp}.json").symlink_to(outside / "target.json")
+
+    store.write_operator("example-agent", "Saved.", "alice")
+
+    assert (outside / "target.txt").read_text() == "Untouched."
+    assert (outside / "target.json").read_text() == "Untouched."
+    assert store.read_operator("example-agent") == "Saved."
+
+
+def test_a_save_over_a_file_that_is_not_text_succeeds(store, workspace):
+    path = store.operator_path("example-agent")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\xff\xfe not text \x80")
+
+    saved = store.write_operator("example-agent", "Saved.", "alice")
+
+    assert saved["text"] == "Saved."
+    assert store.read_operator("example-agent") == "Saved."
+    assert store.operator_history("example-agent")[0]["actor"] == "alice"
+
+
+def test_the_prompt_limit_check_survives_an_instruction_file_that_is_not_text(
+    store, workspace
+):
+    (workspace / "docs" / "agents" / "example-agent.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "id": "example-agent",
+                "name": "Example Agent",
+                "instruction_file": "brain/EXAMPLE.md",
+            }
+        )
+    )
+    (workspace / "brain" / "EXAMPLE.md").write_bytes(b"\xff\xfe not text \x80")
+
+    store.check_prompt_limit("example-agent", "Copy Bob on every reply.")
