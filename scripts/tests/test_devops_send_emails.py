@@ -102,3 +102,53 @@ def test_missing_report_fails(tmp_path, monkeypatch):
     mod = _load()
     monkeypatch.setenv("DEVOPS_REPORT_RECIPIENTS", "alice@example.com")
     assert mod.main(_args(tmp_path)) == 1
+
+
+def test_a_second_run_for_the_same_week_sends_nothing(run_dir, monkeypatch):
+    mod = _load()
+    sent = []
+    monkeypatch.setenv("DEVOPS_REPORT_RECIPIENTS", "alice@example.com, bob@example.com")
+    monkeypatch.setattr(mod, "_send_html", lambda to, s, h: sent.append(to) or {})
+    assert mod.main(_args(run_dir)) == 0
+    assert mod.main(_args(run_dir)) == 0  # a resumed step runs the script again
+    assert sent == [["alice@example.com", "bob@example.com"]]
+
+
+def test_a_failed_send_is_sent_on_the_next_run(run_dir, monkeypatch):
+    mod = _load()
+    sent = []
+    monkeypatch.setenv("DEVOPS_REPORT_RECIPIENTS", "alice@example.com")
+
+    def fail(to, s, h):
+        raise RuntimeError("gws exit 1")
+
+    monkeypatch.setattr(mod, "_send_html", fail)
+    assert mod.main(_args(run_dir)) == 1
+    monkeypatch.setattr(mod, "_send_html", lambda to, s, h: sent.append(to) or {})
+    assert mod.main(_args(run_dir)) == 0
+    assert sent == [["alice@example.com"]]
+
+
+def test_only_recipients_not_yet_sent_this_week_get_the_report(run_dir, monkeypatch):
+    mod = _load()
+    sent = []
+    monkeypatch.setattr(mod, "_send_html", lambda to, s, h: sent.append(to) or {})
+    monkeypatch.setenv("DEVOPS_REPORT_RECIPIENTS", "alice@example.com")
+    assert mod.main(_args(run_dir)) == 0
+    monkeypatch.setenv("DEVOPS_REPORT_RECIPIENTS", "Alice@example.com, bob@example.com")
+    assert mod.main(_args(run_dir)) == 0
+    assert sent == [["alice@example.com"], ["bob@example.com"]]
+
+
+def test_another_week_is_sent_as_usual(run_dir, monkeypatch):
+    mod = _load()
+    sent = []
+    other = run_dir / "2026-05-18"
+    other.mkdir()
+    for name in ("report.html", "meta.json"):
+        (other / name).write_text((run_dir / "2026-05-11" / name).read_text())
+    monkeypatch.setenv("DEVOPS_REPORT_RECIPIENTS", "alice@example.com")
+    monkeypatch.setattr(mod, "_send_html", lambda to, s, h: sent.append(to) or {})
+    assert mod.main(_args(run_dir)) == 0
+    assert mod.main(["--week-start", "2026-05-18", "--runs-dir", str(run_dir)]) == 0
+    assert sent == [["alice@example.com"], ["alice@example.com"]]
