@@ -21,7 +21,15 @@ def dsn(monkeypatch):
     return dsn
 
 
-def _seed(dsn: str, tenant: str, run_id: str, owner: str, *, hours: float = 3) -> None:
+def _seed(
+    dsn: str,
+    tenant: str,
+    run_id: str,
+    owner: str,
+    *,
+    hours: float = 3,
+    beat: float | None = None,
+) -> None:
     started = datetime.now(UTC) - timedelta(hours=hours)
     with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
         cur.execute(
@@ -38,7 +46,11 @@ def _seed(dsn: str, tenant: str, run_id: str, owner: str, *, hours: float = 3) -
                 json.dumps(
                     {
                         "steps": {"s1": {"status": "completed"}},
-                        "_resume": {"owner": owner, "count": 0},
+                        "_resume": {
+                            "owner": owner,
+                            "count": 0,
+                            **({} if beat is None else {"beat": beat}),
+                        },
                     }
                 ),
                 started,
@@ -116,7 +128,9 @@ def test_claim_charges_the_run_and_closes_its_in_flight_steps(dsn):
             )
             assert cur.fetchone() == ("not_applied",)
             cur.execute("SELECT context->'_resume' FROM workflow_runs WHERE id=%s", (run_id,))
-            assert cur.fetchone()[0] == {"owner": me, "count": 1}
+            marker = cur.fetchone()[0]
+            assert {k: marker[k] for k in ("owner", "count")} == {"owner": me, "count": 1}
+            assert isinstance(marker["beat"], float)  # the claim starts its own lease
         store.release()
     finally:
         with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
@@ -206,5 +220,105 @@ def test_the_agent_resume_scan_skips_a_workflow_agent_runs_children(dsn):
         _seed(dsn, tenant, run_id, "gone-" + uuid4().hex)
         _, child = _graceful_family(dsn, tenant, run_id)
         assert child not in [c.run_id for c in _resume_scan(tenant)]
+    finally:
+        _drop(dsn, tenant)
+
+
+# ── The owner's lease (``_resume.beat``, on the database clock) ──
+
+
+def _db_now(dsn: str) -> float:
+    with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("SELECT EXTRACT(EPOCH FROM now())::float8")
+        return float(cur.fetchone()[0])
+
+
+def _marker(dsn: str, run_id: str) -> dict:
+    with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("SELECT context->'_resume' FROM workflow_runs WHERE id=%s", (run_id,))
+        return dict(cur.fetchone()[0])
+
+
+def _drop(dsn: str, tenant: str) -> None:
+    with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM workflow_run_steps WHERE run_id IN "
+            "(SELECT id FROM workflow_runs WHERE tenant_id=%s)",
+            (tenant,),
+        )
+        cur.execute("DELETE FROM workflow_runs WHERE tenant_id=%s", (tenant,))
+        cur.execute("DELETE FROM crm_tenants WHERE id=%s", (tenant,))
+
+
+def test_a_free_lock_with_a_fresh_lease_is_not_claimed(dsn):
+    from robothor.engine.workflow_resume import ResumeStore
+
+    tenant, run_id = "resume-" + uuid4().hex, str(uuid4())
+    try:
+        _seed(dsn, tenant, run_id, "quiet-" + uuid4().hex, beat=_db_now(dsn) - 30)
+        assert ResumeStore(tenant).claim(run_id, "me-" + uuid4().hex).outcome == "live"
+        assert _marker(dsn, run_id)["count"] == 0  # untouched
+    finally:
+        _drop(dsn, tenant)
+
+
+def test_a_free_lock_with_a_lapsed_lease_is_claimed_with_a_new_lease(dsn):
+    from robothor.engine.workflow_resume import LEASE_STALE_SECONDS, ResumeStore
+
+    tenant, run_id, me = "resume-" + uuid4().hex, str(uuid4()), "me-" + uuid4().hex
+    lapsed = _db_now(dsn) - LEASE_STALE_SECONDS - 60
+    try:
+        _seed(dsn, tenant, run_id, "gone-" + uuid4().hex, beat=lapsed)
+        assert ResumeStore(tenant).claim(run_id, me).outcome == "claimed"
+        marker = _marker(dsn, run_id)
+        assert (marker["owner"], marker["count"]) == (me, 1)
+        assert marker["beat"] > lapsed + LEASE_STALE_SECONDS
+    finally:
+        _drop(dsn, tenant)
+
+
+def test_a_run_with_no_lease_is_claimed_on_a_free_lock(dsn):
+    from robothor.engine.workflow_resume import ResumeStore
+
+    tenant, run_id = "resume-" + uuid4().hex, str(uuid4())
+    try:
+        _seed(dsn, tenant, run_id, "gone-" + uuid4().hex)
+        assert ResumeStore(tenant).claim(run_id, "me-" + uuid4().hex).outcome == "claimed"
+    finally:
+        _drop(dsn, tenant)
+
+
+def test_beat_renews_its_own_runs_and_names_the_ones_another_owner_holds(dsn):
+    from robothor.engine.workflow_resume import ResumeStore
+
+    tenant, me, other = "resume-" + uuid4().hex, "me-" + uuid4().hex, "other-" + uuid4().hex
+    mine, theirs, missing = str(uuid4()), str(uuid4()), str(uuid4())
+    try:
+        _seed(dsn, tenant, mine, me)
+        _seed(dsn, tenant, theirs, other, beat=1.0)
+        before = _db_now(dsn)
+
+        assert ResumeStore(tenant).beat(me, [mine, theirs, missing]) == [theirs]
+        assert _marker(dsn, mine)["beat"] >= before
+        assert _marker(dsn, theirs)["beat"] == 1.0  # another owner's lease is not renewed
+        assert ResumeStore(tenant).beat(me, []) == []
+    finally:
+        _drop(dsn, tenant)
+
+
+def test_expire_drops_only_this_owners_leases(dsn):
+    from robothor.engine.workflow_resume import ResumeStore
+
+    tenant, me, other = "resume-" + uuid4().hex, "me-" + uuid4().hex, "other-" + uuid4().hex
+    mine, theirs = str(uuid4()), str(uuid4())
+    try:
+        now = _db_now(dsn)
+        _seed(dsn, tenant, mine, me, beat=now)
+        _seed(dsn, tenant, theirs, other, beat=now)
+
+        ResumeStore(tenant).expire(me)
+        assert "beat" not in _marker(dsn, mine)
+        assert _marker(dsn, mine)["owner"] == me
+        assert _marker(dsn, theirs)["beat"] == now
     finally:
         _drop(dsn, tenant)
