@@ -462,7 +462,9 @@ class TestACrashAfterWritesKeepsTheEvidence:
     async def test_d_a_timeout_after_a_write_keeps_it(self, service, tmp_path):
         """The recorder flushed when the curl completed, before the kill."""
         code = _curl_snippet(service, then="import time; time.sleep(30)")
-        result = await _run(code, tmp_path, timeout=1)
+        # Long enough for a busy runner to start Python and finish the curl;
+        # the snippet sleeps for 30 s, so the kill still lands after the write.
+        result = await _run(code, tmp_path, timeout=8)
 
         assert result["timed_out"] is True, result
         assert len(result["lost_responses"]) == 1
