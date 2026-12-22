@@ -689,9 +689,9 @@ _OPERATOR_ACCESS_SCHEMAS: dict[str, dict[str, Any]] = {
                     "read_stamp": {
                         "type": "string",
                         "description": (
-                            "The read_stamp of the read this text was written from. The save is "
-                            "refused if somebody changed the text since: read it again and make "
-                            "the change in that text."
+                            "The read_stamp that read_agent_instructions answered with the text "
+                            "this one was written from. The save is refused if somebody changed "
+                            "the text since: read it again and make the change in that text."
                         ),
                     },
                 },
@@ -706,7 +706,8 @@ _OPERATOR_ACCESS_SCHEMAS: dict[str, dict[str, Any]] = {
             "description": (
                 "Undo a change to an agent's standing instructions by putting an earlier "
                 "version back; its next run follows it. Only when the owner or admin you are "
-                "talking to asks for it in this chat. What is replaced stays in the history. "
+                "talking to asks for it in this chat. First read the versions there are "
+                "(read_agent_instructions). What is replaced stays in the history. "
                 "Answers the text in force again: say in plain words what it is."
             ),
             "parameters": {
@@ -720,8 +721,15 @@ _OPERATOR_ACCESS_SCHEMAS: dict[str, dict[str, Any]] = {
                             "read_agent_instructions."
                         ),
                     },
+                    "read_stamp": {
+                        "type": "string",
+                        "description": (
+                            "The read_stamp that read_agent_instructions answered with these "
+                            "versions. The restore is refused if somebody changed the text since."
+                        ),
+                    },
                 },
-                "required": ["agent_id", "version"],
+                "required": ["agent_id", "version", "read_stamp"],
             },
         },
     },

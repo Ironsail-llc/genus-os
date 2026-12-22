@@ -293,8 +293,8 @@ def write_operator(
         if written_from is not None and written_from != read_stamp(current["text"]):
             raise ManifestError(
                 409,
-                "these standing instructions changed since they were read: read them again "
-                "(read_agent_instructions) and make the change in that text",
+                "these standing instructions changed since they were read, so nothing was "
+                "saved: read them again (read_agent_instructions) before you change them",
             )
         if not current["stamp"]:
             # Changed outside Genus, or nothing yet: kept, so that this save can be undone.
