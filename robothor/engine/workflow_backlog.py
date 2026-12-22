@@ -158,17 +158,18 @@ def workflow_event(stream: str, envelope: dict[str, Any]) -> dict[str, Any]:
 
 
 def _finished(
-    runs: set[asyncio.Task[None]], slots: asyncio.Semaphore
+    runs: set[asyncio.Task[None]], slots: asyncio.Semaphore, stopping: Callable[[], bool]
 ) -> Callable[[asyncio.Task[None]], None]:
     """The done callback of one backlog run: forget it and free its slot.
 
-    A cancelled run keeps its slot: only an engine stop cancels one, and the
-    next event must not start ahead of the run the stop left to resume.
+    A run cancelled by an engine stop keeps its slot: the next event must not
+    start ahead of the run the stop left to resume. One cancelled while the
+    engine runs (an operator stop) frees it.
     """
 
     def done(task: asyncio.Task[None]) -> None:
         runs.discard(task)
-        if not task.cancelled():
+        if not (task.cancelled() and stopping()):
             slots.release()
 
     return done
@@ -339,6 +340,10 @@ class WorkflowBacklog:
         self._rewind.clear()
         self._stopping = False
 
+    def _engine_stopping(self) -> bool:
+        """Whether this backlog or its workflow engine is stopping."""
+        return self._stopping or getattr(self._engine(), "stopped", False) is True
+
     def _start(self, workflow_id: str) -> None:
         wake = self._wake.setdefault(workflow_id, asyncio.Event())
         wake.set()
@@ -452,7 +457,7 @@ class WorkflowBacklog:
                     self._run(wf, msg_id, fields, None), name=f"workflow-backlog-run:{workflow_id}"
                 )
                 runs.add(task)
-                task.add_done_callback(_finished(runs, slots))
+                task.add_done_callback(_finished(runs, slots, self._engine_stopping))
                 continue
             if check_workflow_breaker(
                 f"workflow:{workflow_id}",
@@ -476,7 +481,7 @@ class WorkflowBacklog:
                 self._run(wf, msg_id, fields, stamp), name=f"workflow-backlog-run:{workflow_id}"
             )
             runs.add(task)
-            task.add_done_callback(_finished(runs, slots))
+            task.add_done_callback(_finished(runs, slots, self._engine_stopping))
 
     def _queue_by_key(self, wf: Any, msg_id: str, fields: dict[str, str]) -> None:
         """Queue an entry of a keyed workflow behind the earlier entries of its key."""

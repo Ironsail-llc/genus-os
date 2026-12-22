@@ -631,6 +631,11 @@ class WorkflowEngine:
         """Give up this process's liveness lock (the daemon, last thing on shutdown)."""
         self._resume_store.release()
 
+    @property
+    def stopped(self) -> bool:
+        """Whether stop() has been called: no resume starts, and none runs on."""
+        return bool(self.__dict__.get("_stopped"))
+
     async def stop(self) -> None:
         """Cancel the resumes under way and wait for them (the daemon, on shutdown).
 
@@ -2098,7 +2103,7 @@ class WorkflowEngine:
         runs a live one must pick up). A run is resumed only once no live
         engine owns it. Returns the resumes started: none once stopped.
         """
-        if self.__dict__.get("_stopped"):
+        if self.stopped:
             return []
         if self._unwritten:
             await asyncio.to_thread(self._rewrite_ends)
@@ -2123,7 +2128,7 @@ class WorkflowEngine:
         ``error`` (the database could not be asked; try again). Once this
         engine is stopping, ``live``: the run stays for the next start.
         """
-        if self.__dict__.get("_stopped"):
+        if self.stopped:
             return ResumeClaim(outcome="live")
         # Shielded: a waiter that gives up (a backlog stopping) does not stop
         # the run for the others; an engine stop cancels the task itself.
