@@ -236,6 +236,7 @@ def _mount_subsystem_routers(
     runner: AgentRunner | None,
     scheduler: Any = None,
     restore_sessions: bool = True,
+    workflow_engine: Any = None,
 ) -> None:
     """Attach every subsystem that owns its own router.
 
@@ -316,6 +317,12 @@ def _mount_subsystem_routers(
     from robothor.engine.admin_manifests import register as register_admin_manifests
 
     register_admin_manifests(app, scheduler, runner)
+
+    # Pausing, running and rescheduling a workflow. The workflows and their
+    # schedule are objects in THIS process.
+    from robothor.engine.admin_workflows import register as register_admin_workflows
+
+    register_admin_workflows(app, workflow_engine, scheduler)
 
     # Dropping the identity caches. The binding is a row anyone can write; the
     # belief about who a sender IS lives in THIS process for up to 300s, so a
@@ -496,7 +503,7 @@ def create_health_app(
     app = FastAPI(title="Genus OS Agent Engine", docs_url=None, redoc_url=None)
 
     _install_engine_auth(app, config)
-    _mount_subsystem_routers(app, config, runner, scheduler, restore_sessions)
+    _mount_subsystem_routers(app, config, runner, scheduler, restore_sessions, workflow_engine)
 
     # ── Buddy / KAIROS / Extensions API routes ───────────────────────────
 
