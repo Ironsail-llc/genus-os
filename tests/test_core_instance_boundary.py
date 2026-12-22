@@ -85,15 +85,28 @@ def test_the_grandfather_list_does_not_go_stale():
 # roots and fails on the name itself.
 
 #: Platform roots. Everything here ships to every instance, so nothing here
-#: may name one operator's vendors. ``docs/`` and ``scripts/`` are out of
-#: scope on purpose: they carry dated incident write-ups and probe records
-#: that are historical fact, not shipped behaviour.
+#: may name one operator's vendors. The rest of ``docs/`` and ``scripts/`` are
+#: out of scope on purpose: they carry dated incident write-ups and probe
+#: records that are historical fact, not shipped behaviour.
+#:
+#: ``docs/workflows`` and ``docs/agents`` are in scope because the engine runs
+#: what is in them.
 #:
 #: ``agents/skills`` is in scope because a skill is EXECUTABLE instruction,
 #: not documentation. ``crm-lookup`` told every agent to call
 #: ``apollo_search_people`` for months after that tool left core -- prose that
 #: reads as a plan and dead-ends at a tool nobody has.
-PLATFORM_ROOTS = ("robothor", "crm", "app/src", "infra", "helm", "templates", "agents/skills")
+PLATFORM_ROOTS = (
+    "robothor",
+    "crm",
+    "app/src",
+    "infra",
+    "helm",
+    "templates",
+    "agents/skills",
+    "docs/workflows",
+    "docs/agents",
+)
 
 #: Directories never worth reading -- build output and vendored dependencies.
 SKIP_DIRS = frozenset(

@@ -224,6 +224,11 @@ class TestRetiredVendorNames:
     def test_a_vendor_name_in_core_is_a_leak(self, line: str):
         assert check("robothor/engine/tools/schemas.py", line), line
 
+    @pytest.mark.parametrize("path", ["docs/workflows/x.yaml", "docs/agents/x.yaml"])
+    def test_a_vendor_name_in_a_shipped_workflow_or_agent_is_a_leak(self, path: str):
+        """The engine runs these files, so they are not history."""
+        assert check(path, "# Apollo.io contact enrichment\n")
+
     def test_the_word_freya_is_bounded(self):
         """``\\bfreya\\b`` must not fire inside an unrelated identifier."""
         assert check("robothor/x.py", "freyable = 1\n") == []
@@ -242,3 +247,82 @@ class TestRetiredVendorNames:
         import tests.test_core_instance_boundary as boundary
 
         assert tuple(r.rstrip("/") for r in CIL.VENDOR_SCANNED_ROOTS) == boundary.PLATFORM_ROOTS
+
+
+# ── The organization behind the public address ──────────────────────────────
+
+
+class TestOrganizationName:
+    """This repository's public address names its organization, and that is all
+    it may name. Elsewhere the same word is a private repository, a host, a
+    namespace or a secret path. An example workflow listed real repositories
+    and nothing stopped it: there was no pattern for them, and the shipped
+    agents were skipped as instance data."""
+
+    ORG = "Ironsail-llc"
+    NAME = ORG.split("-")[0].lower()
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            f"REPOS='{ORG}/genus-os,{ORG}/example-repo'\n",
+            f"https://github.com/{ORG}/example-repo/blob/main/README.md\n",
+            f"repo: {ORG}/genus-os-example\n",
+            f"https://dashboard.{NAME}.example\n",
+            f"path: {NAME}-example/genus-os/database\n",
+        ],
+    )
+    def test_any_other_use_of_the_name_is_a_leak(self, line: str):
+        # The real allowlist: its `github.com/` entry must not hide the address
+        # of a private repository.
+        warnings = check("docs/workflows/x.yaml", line, real_allowlist())
+        assert len(warnings) == 1, warnings
+        assert "public address" in warnings[0]
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "README.md",
+            "changelog.d/1.operators.md",
+            "docs/agents/x.yaml",
+            "templates/agents/x/manifest.template.yaml",
+            "agents/jobs.example.json",
+            "examples/x/docker-compose.yml",
+            "helm/genus-os/values.yaml",
+            "helm/genus-os/templates/x.tpl",
+        ],
+    )
+    def test_every_document_and_example_is_covered(self, path: str):
+        assert not CIL._is_instance_path(path)
+        assert len(check(path, f"see {self.ORG}/example-repo\n")) == 1
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            f"git clone https://github.com/{ORG}/genus-os.git\n",
+            f"image: ghcr.io/{ORG.lower()}/genus-os/engine:v1.2.3\n",
+            f"helm pull oci://ghcr.io/{ORG.lower()}/charts/genus-os\n",
+            f"https://{ORG.lower()}.github.io/genus-os/quickstart/\n",
+        ],
+    )
+    def test_the_public_address_is_clean(self, line: str):
+        assert check("docs/x.md", line) == []
+
+    def test_what_the_repository_ships_is_clean(self):
+        tracked = subprocess.run(
+            ["git", "ls-files", "--", "*.md", "docs", "templates", "agents", "examples", "helm"],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=REPO_ROOT,
+        ).stdout.splitlines()
+        hits = []
+        for rel in tracked:
+            if CIL._is_instance_path(rel):
+                continue
+            try:
+                content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            hits += [w for w in check(rel, content) if "public address" in w]
+        assert not hits, "\n".join(hits)
