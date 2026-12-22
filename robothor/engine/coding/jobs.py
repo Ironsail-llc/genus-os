@@ -543,6 +543,10 @@ def _pytest_ref(output: str) -> str:
 async def _run_verify_command(
     argv: list[str], cwd: str, env: dict[str, str], timeout_s: float
 ) -> tuple[int, bytes]:
+    from robothor.engine.operator_paths import command_refusal
+
+    if refused := await asyncio.to_thread(command_refusal, shlex.join(argv), cwd=cwd):
+        return 126, str(refused["error"]).encode()
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv,

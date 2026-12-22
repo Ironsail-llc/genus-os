@@ -7,6 +7,7 @@ import base64
 import contextlib
 import logging
 import os
+import shlex
 import subprocess
 import tempfile
 import time
@@ -417,8 +418,12 @@ async def _launch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     agent_id = ctx.agent_id or ""
 
     def _run() -> dict[str, Any]:
+        from robothor.engine.operator_paths import command_refusal
+
         try:
             cmd = [app, *app_args]
+            if refused := command_refusal(shlex.join(cmd), cwd=ctx.workspace or None):
+                return refused
             proc = subprocess.Popen(
                 cmd,
                 env=_env(agent_id),

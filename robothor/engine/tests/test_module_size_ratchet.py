@@ -438,7 +438,9 @@ CAPS = {
     # The merge and the summary live in code_exec_spawns.py; what is here is
     # the second loader call, the branch, and the reasons.
     # 366 -> 365: re-measured after the catch-up fold (flag paths removed).
-    "robothor/engine/tools/handlers/code_exec.py": 365,
+    # 365 -> 370: a snippet that names an agent's standing instructions does not
+    # start. operator_paths.py decides; what is here is the question, off the loop.
+    "robothor/engine/tools/handlers/code_exec.py": 370,
     # 103 -> 150: `recorded_http_calls`, the loader that re-bounds what a
     # process the snippet controlled wrote, and the `http_calls` field on the
     # result — requests without bodies, for the model and for the ledger.
