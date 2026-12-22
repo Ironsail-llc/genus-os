@@ -147,15 +147,16 @@ def test_the_history_shows_the_persons_name_on_the_page_and_in_the_chat(alice, b
     _save(alice, "First.")
     _save(bob, "Second.")
 
-    assert [row["actor"] for row in _page("/history")["history"]] == ["Bob", "Alice"]
+    assert [row["actor"] for row in _page("/history")["history"]] == ["Bob", "Alice", ""]
     read = _use(alice, READ)
     assert (read["text"], read["characters"], read["saved_by"]) == ("Second.", 7, "Bob")
     assert read["saved_at"] == operator_instructions.operator_history(AGENT)[0]["at"]
-    [first] = read["earlier_versions"]
+    first, before = read["earlier_versions"]
     assert (first["saved_by"], first["characters"], first["reason"]) == ("Alice", 6, WHY)
+    assert "nothing yet" in before["saved_by"] and before["characters"] == 0
     # The file keeps the id: a name can change or be removed.
     kept = [row["actor"] for row in operator_instructions.operator_history(AGENT)]
-    assert kept == [BOB, ALICE]
+    assert kept == [BOB, ALICE, ""]
 
 
 def test_an_admin_on_telegram_is_named_too(records, call, workspace):  # noqa: F811
@@ -182,10 +183,10 @@ def test_a_text_edited_on_disk_is_said_to_be_and_kept(alice):
         "edited outside the dashboard and the chat",
     )
     assert read["saved_at"]
-    assert [row["saved_by"] for row in read["earlier_versions"]] == ["Alice"]
+    assert [row["saved_by"] for row in read["earlier_versions"]][:-1] == ["Alice"]
     _save(alice, "Saved again.")
     earlier = _use(alice, READ)["earlier_versions"]
-    assert [row["saved_by"] for row in earlier] == [read["saved_by"], "Alice"]
+    assert [row["saved_by"] for row in earlier][:-1] == [read["saved_by"], "Alice"]
 
 
 def test_a_read_lists_the_recent_versions_only(alice):
@@ -345,7 +346,7 @@ def test_two_saves_from_the_same_read_cannot_both_land(alice, monkeypatch):
 
     [won] = [text for text, answer in answers.items() if "error" not in answer]
     assert _text() == won
-    assert len(operator_instructions.operator_history(AGENT)) == 1
+    assert len(operator_instructions.operator_history(AGENT)) == 2  # it and the empty one before
 
 
 @pytest.mark.parametrize("stamp", [None, "", "latest", 5, ["x"]])
@@ -370,14 +371,37 @@ def test_a_wrong_change_is_undone_by_asking(alice, bob, audit):
     assert back["text"] == "Right."
     assert _text() == "Right."
     history = operator_instructions.operator_history(AGENT)
-    assert [row["actor"] for row in history] == [ALICE, BOB, ALICE]
+    assert [row["actor"] for row in history] == [ALICE, BOB, ALICE, ""]
     assert audit[-1]["details"]["restored_from"] == earlier["version"]
     # Undone as well: what was in force until now is the version before.
     assert _use(alice, READ)["earlier_versions"][0]["saved_by"] == "Bob"
 
 
-def test_the_first_change_is_undone_by_removing_it(alice):
-    """There is no version before it to restore."""
+def test_the_first_change_can_be_undone_too(alice, workspace):  # noqa: F811
+    """The empty text it replaced is a version, and the next run has no section."""
+    (workspace / "brain" / "EXAMPLE_AGENT.md").write_text("Answer every question.")
+    config = AgentConfig(id=AGENT, name="Example", instruction_file="brain/EXAMPLE_AGENT.md")
+    before = build_system_prompt(config, workspace).static_body
+    _save(alice, RULE)
+    assert build_system_prompt(config, workspace).static_body != before
+    [empty] = _use(alice, READ)["earlier_versions"]
+    assert "nothing yet" in empty["saved_by"]
+
+    undone = _use(alice, RESTORE, version=empty["version"])
+
+    assert "error" not in undone
+    assert "no standing instructions" in undone["applies"]
+    assert _text() == ""
+    assert build_system_prompt(config, workspace).static_body == before
+    rows = _page("/history")["history"]
+    assert [(row["actor"], row["chars"]) for row in rows] == [
+        ("Alice", 0),
+        ("Alice", len(RULE)),
+        ("", 0),
+    ]
+
+
+def test_standing_instructions_are_removed_with_an_empty_text(alice):
     _save(alice, RULE)
     removed = _save(alice, "")
     assert "no standing instructions" in removed["applies"]
@@ -409,7 +433,7 @@ def test_restoring_the_text_in_force_is_said_to_undo_nothing(alice):
     refused = _use(alice, RESTORE, version=newest)
 
     assert "in force now" in refused["error"]
-    assert len(operator_instructions.operator_history(AGENT)) == 2
+    assert operator_instructions.operator_history(AGENT)[0]["stamp"] == newest
 
 
 # ─── What a text may be ──────────────────────────────────────────────

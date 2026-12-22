@@ -8,6 +8,7 @@ a throwaway workspace in ``tmp_path`` (rule 11):
   it and when;
 * a version edited on disk outside the dashboard is snapshotted before a save
   replaces it, so nothing the operator wrote is lost;
+* the first save keeps the empty text it replaces, so it can be undone too;
 * a restore is a normal save of an earlier version;
 * clearing writes an empty file rather than deleting it, so the mtime moves
   and the next run's prompt drops the section;
@@ -65,7 +66,7 @@ def test_history_names_who_saved_each_version_newest_first(store, workspace):
 
     history = store.operator_history("example-agent")
 
-    assert [entry["actor"] for entry in history] == ["bob", "alice"]
+    assert [entry["actor"] for entry in history] == ["bob", "alice", ""]
     assert all(entry["at"] for entry in history)
     assert history[0]["chars"] == len("Second.")
     first = store.read_operator_version("example-agent", history[1]["stamp"])
@@ -102,13 +103,58 @@ def test_history_keeps_fifty_versions(store, workspace):
 def test_a_restore_is_a_normal_save_of_an_earlier_version(store, workspace):
     store.write_operator("example-agent", "Original.", "alice")
     store.write_operator("example-agent", "Changed.", "bob")
-    original = store.operator_history("example-agent")[-1]["stamp"]
+    original = store.operator_history("example-agent")[1]["stamp"]
 
     text = store.read_operator_version("example-agent", original)["text"]
     store.write_operator("example-agent", text, "carol")
 
     assert store.read_operator("example-agent") == "Original."
     assert store.operator_history("example-agent")[0]["actor"] == "carol"
+
+
+def test_the_first_save_keeps_the_empty_text_it_replaces(store, workspace):
+    store.write_operator("example-agent", "First.", "alice")
+
+    first, before = store.operator_history("example-agent")
+
+    assert (first["actor"], first["chars"], first["nothing_yet"]) == ("alice", 6, False)
+    assert (before["actor"], before["chars"], before["nothing_yet"]) == ("", 0, True)
+    assert before["at"] < first["at"]
+    version = store.read_operator_version("example-agent", before["stamp"])
+    assert (version["text"], version["nothing_yet"]) == ("", True)
+
+
+def test_the_empty_text_before_the_first_save_is_kept_once(store, workspace):
+    for text in ("First.", "", "Third."):
+        store.write_operator("example-agent", text, "alice")
+
+    history = store.operator_history("example-agent")
+
+    assert [entry["chars"] for entry in history] == [6, 0, 6, 0]
+    assert [entry["nothing_yet"] for entry in history] == [False, False, False, True]
+
+
+def test_a_file_removed_by_hand_is_an_edit_like_any_other(store, workspace):
+    store.write_operator("example-agent", "First.", "alice")
+    store.operator_path("example-agent").unlink()
+
+    store.write_operator("example-agent", "Second.", "bob")
+
+    history = store.operator_history("example-agent")
+    assert [(entry["actor"], entry["chars"]) for entry in history] == [
+        ("bob", 7),
+        ("", 0),
+        ("alice", 6),
+        ("", 0),
+    ]
+    assert [entry["nothing_yet"] for entry in history] == [False, False, False, True]
+
+
+def test_a_refused_first_save_keeps_nothing(store, workspace):
+    with pytest.raises(store.ManifestError):
+        store.write_operator("example-agent", "First.", "alice", written_from="another text")
+
+    assert store.operator_history("example-agent") == []
 
 
 def test_clearing_writes_an_empty_file_and_moves_the_mtime(store, workspace):

@@ -182,6 +182,47 @@ describe("StandingInstructions", () => {
     expect(rows[1]).toHaveTextContent(/2026/);
   });
 
+  it("says there was nothing yet before the first save, and restores to that", async () => {
+    const before = {
+      stamp: "20261101T080000.000000Z",
+      actor: "",
+      at: "2026-11-01T08:00:00+00:00",
+      nothing_yet: true,
+    };
+    const byHand = { ...before, stamp: "20261110T080000.000000Z", nothing_yet: false };
+    await renderStanding({
+      [`GET ${BASE}/history`]: {
+        body: {
+          history: [
+            ...HISTORY.history,
+            { ...byHand, chars: 12 },
+            { ...before, chars: 0 },
+          ],
+        },
+      },
+      [`GET ${BASE}/history/${before.stamp}`]: { body: { ...before, text: "" } },
+      [`PUT ${BASE}`]: (body) => ({
+        body: { ...CURRENT, text: (body as { text: string }).text },
+      }),
+    });
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+
+    const row = await screen.findByTestId(`standing-instructions-version-${before.stamp}`);
+    expect(row).toHaveTextContent(/^Nothing yet/);
+    expect(row).not.toHaveTextContent(/edited/i);
+    expect(
+      screen.getByTestId(`standing-instructions-version-${byHand.stamp}`)
+    ).toHaveTextContent(/^Edited outside/);
+
+    fireEvent.click(within(row).getByRole("button", { name: /compare/i }));
+    await screen.findByTestId("standing-instructions-diff");
+    fireEvent.click(screen.getByTestId("standing-instructions-restore"));
+    await waitFor(() =>
+      expect(screen.getByTestId("standing-instructions-text")).toHaveValue("")
+    );
+    expect(puts()[0].body).toMatchObject({ text: "", restored_from: before.stamp });
+  });
+
   it("shows what restoring a version would change, then restores it as a save", async () => {
     await renderStanding({
       [`PUT ${BASE}`]: (body) => ({

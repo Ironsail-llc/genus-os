@@ -680,7 +680,8 @@ class TestOperatorStandingInstructions:
 
         history = client.get(f"{self.URL}/history").json()["history"]
 
-        assert [entry["actor"] for entry in history] == ["bob", "alice"]
+        assert [entry["actor"] for entry in history] == ["bob", "alice", ""]
+        assert [entry["nothing_yet"] for entry in history] == [False, False, True]
         older = client.get(f"{self.URL}/history/{history[1]['stamp']}").json()
         assert older["text"] == "First."
 
