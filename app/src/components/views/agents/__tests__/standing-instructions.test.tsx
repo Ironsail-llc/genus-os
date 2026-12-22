@@ -13,6 +13,8 @@
  *   and the page says who it was and offers their text;
  * * History names who saved each version and when, shows what restoring it
  *   would change, and Restore is a normal save of that version's text;
+ * * a text nobody saved here is said to be changed outside Genus, before any
+ *   save, and never carries the last person's name;
  * * in the agent panel the shipped instructions are labelled read-only and the
  *   standing instructions sit beside them.
  */
@@ -335,7 +337,7 @@ describe("StandingInstructions", () => {
     expect(row).not.toHaveTextContent(/edited/i);
     expect(
       screen.getByTestId(`standing-instructions-version-${byHand.stamp}`)
-    ).toHaveTextContent(/^Edited outside/);
+    ).toHaveTextContent(/^Changed outside Genus/);
 
     fireEvent.click(within(row).getByRole("button", { name: /compare/i }));
     await screen.findByTestId("standing-instructions-diff");
@@ -344,6 +346,54 @@ describe("StandingInstructions", () => {
       expect(screen.getByTestId("standing-instructions-text")).toHaveValue("")
     );
     expect(puts()[0].body).toMatchObject({ text: "", restored_from: before.stamp });
+  });
+
+  it("says so when the text in force was changed outside Genus, before any save", async () => {
+    const outside = {
+      stamp: "",
+      actor: "",
+      at: "2026-12-05T12:00:00+00:00",
+      chars: CURRENT.text.length,
+    };
+    await renderStanding({
+      [`GET ${BASE}`]: {
+        body: { ...CURRENT, updated_at: outside.at, last_change: outside },
+      },
+      [`GET ${BASE}/history`]: { body: { history: [outside, ...HISTORY.history] } },
+    });
+    const panel = screen.getByTestId("standing-instructions");
+    expect(panel).toHaveTextContent(/Changed outside Genus .*2026/);
+    expect(panel).not.toHaveTextContent(/last saved/i);
+
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const row = await screen.findByTestId("standing-instructions-version-now");
+    expect(row).toHaveTextContent(/^Changed outside Genus · .*2026/);
+    // It is what is in the box: there is nothing to compare or restore it from.
+    expect(within(row).queryByRole("button")).not.toBeInTheDocument();
+    expect(screen.getAllByTestId(/^standing-instructions-version-/)).toHaveLength(3);
+  });
+
+  it("names nobody and no time for a text that was removed outside Genus", async () => {
+    const removed = { stamp: "", actor: "", at: "", chars: 0 };
+    await renderStanding({
+      [`GET ${BASE}`]: { body: { ...CURRENT, updated_at: null, last_change: removed } },
+      [`GET ${BASE}/history`]: { body: { history: [removed, ...HISTORY.history] } },
+    });
+    expect(screen.getByTestId("standing-instructions")).toHaveTextContent("Changed outside Genus");
+
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    expect(await screen.findByTestId("standing-instructions-version-now")).toHaveTextContent(
+      /^Changed outside Genus · 0 characters/
+    );
+  });
+
+  it("says who saved last when the text is somebody's", async () => {
+    await renderStanding({
+      [`GET ${BASE}`]: { body: { ...CURRENT, last_change: HISTORY.history[0] } },
+    });
+    const panel = screen.getByTestId("standing-instructions");
+    expect(panel).toHaveTextContent(/Last saved .*2026/);
+    expect(panel).not.toHaveTextContent(/outside/i);
   });
 
   it("shows what restoring a version would change, then restores it as a save", async () => {

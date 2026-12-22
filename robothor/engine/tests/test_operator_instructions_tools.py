@@ -178,11 +178,11 @@ def test_a_text_edited_on_disk_is_said_to_be_and_kept(alice):
     operator_instructions.operator_path(AGENT).write_text("Edited by hand.")
 
     read = _use(alice, READ)
-    assert (read["text"], read["saved_by"]) == (
-        "Edited by hand.",
-        "edited outside the dashboard and the chat",
-    )
-    assert read["saved_at"]
+    assert (read["text"], read["saved_by"]) == ("Edited by hand.", "changed outside Genus")
+    assert read["saved_at"] == operator_instructions.updated_at(AGENT)
+    # The page says the same, before anybody saves.
+    for row in (_page()["last_change"], _page("/history")["history"][0]):
+        assert (row["actor"], row["at"], row["stamp"]) == ("", read["saved_at"], "")
     assert [row["saved_by"] for row in read["earlier_versions"]][:-1] == ["Alice"]
     _save(alice, "Saved again.")
     earlier = _use(alice, READ)["earlier_versions"]
@@ -375,6 +375,22 @@ def test_a_wrong_change_is_undone_by_asking(alice, bob, audit):
     assert audit[-1]["details"]["restored_from"] == earlier["version"]
     # Undone as well: what was in force until now is the version before.
     assert _use(alice, READ)["earlier_versions"][0]["saved_by"] == "Bob"
+
+
+def test_a_change_outside_genus_is_undone_by_asking(alice):
+    """The version to go back to is the newest one, which is no longer in force."""
+    _save(alice, "Right.")
+    operator_instructions.operator_path(AGENT).write_text("Changed by a script.")
+    newest = _use(alice, READ)["earlier_versions"][0]
+    assert newest["saved_by"] == "Alice"
+
+    back = _use(alice, RESTORE, version=newest["version"])
+
+    assert "error" not in back
+    assert _text() == "Right."
+    after = _use(alice, READ)
+    assert after["saved_by"] == "Alice"
+    assert after["earlier_versions"][0]["saved_by"] == "changed outside Genus"
 
 
 def test_the_first_change_can_be_undone_too(alice, workspace):  # noqa: F811
