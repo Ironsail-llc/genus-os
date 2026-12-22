@@ -19,6 +19,9 @@ export type WorkflowRun = {
   workflow_id: string;
   status?: string | null;
   trigger_type?: string | null;
+  /** The account that started it with Run now, and its name if known here. */
+  started_by?: string | null;
+  started_by_name?: string | null;
   steps_total?: number | null;
   steps_completed?: number | null;
   steps_failed?: number | null;

@@ -1,0 +1,275 @@
+"use client";
+
+import { useState } from "react";
+import { CalendarClock, Pause, Play, Rocket } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { cronIsValid, describeCron, nextRunText } from "@/lib/agents/manifests";
+import {
+  changeUrl,
+  person,
+  type Mark,
+  type WorkflowSchedule,
+  type WorkflowState,
+} from "@/lib/automations/workflow-state";
+import { useRowActions } from "@/lib/bridge/row-actions";
+import { absoluteTime, relativeTime } from "@/lib/inbox/pending";
+
+/**
+ * What an owner or admin can do to one workflow, under its row: pause it,
+ * resume it, run it now and give it another schedule. Who did what and when is
+ * written beside it. The bridge and the engine each decide again who may.
+ */
+
+const inWords = (s: { cron: string; timezone: string }) => `${describeCron(s.cron)} (${s.timezone})`;
+
+/** When something was done: never "in a minute", which a browser clock behind the server's gives. */
+const ago = (iso: string) => relativeTime(iso, Math.max(Date.now(), Date.parse(iso) + 1));
+
+function Who({ did, mark, you }: { did: string; mark: Mark; you: string }) {
+  return (
+    <span title={absoluteTime(mark.at)}>
+      {did} by {person(mark.by, mark.by_name, you)}, {ago(mark.at)}
+    </span>
+  );
+}
+
+export function WorkflowControls({
+  state,
+  you,
+  onChange,
+}: {
+  state: WorkflowState;
+  /** The signed-in account, so that the row can say "by you". */
+  you: string;
+  /** Something may have changed: read the list and what is set again. */
+  onChange: () => void;
+}) {
+  const id = state.workflow_id;
+  const { busyRow, rowErrors, rowNotes, setRowNote, act } = useRowActions();
+  const [edit, setEdit] = useState<{ cron: string; timezone: string } | null>(null);
+  const busy = busyRow !== null;
+  const { paused, resumed, waiting, schedule } = state;
+
+  const change = (method: string, action: string, note: string, body?: unknown) =>
+    act(
+      id,
+      changeUrl(id, action),
+      { method, ...(body ? { body: JSON.stringify(body) } : {}) },
+      (answer) => {
+        const failed = (answer as { status?: string } | null)?.status === "failed";
+        setRowNote(id, failed ? "The run failed. It is listed under Runs." : note);
+        setEdit(null);
+        onChange();
+      },
+      onChange
+    );
+
+  return (
+    <div className="mt-2 flex flex-col gap-2 text-xs text-muted-foreground">
+      {paused ? (
+        <div
+          data-testid={`workflow-paused-${id}`}
+          className="flex flex-col gap-0.5 rounded-md border border-warning/30 bg-warning/5 p-2"
+        >
+          <span className="font-medium text-foreground">
+            {paused.reason ? `Held: ${paused.reason}.` : <Who did="Paused" mark={paused} you={you} />}
+          </span>
+          <span>
+            Nothing starts it until it is resumed. Events that arrive wait, and then run one after
+            another.
+            {schedule ? " A scheduled time that passes meanwhile is not made up." : ""}
+          </span>
+        </div>
+      ) : null}
+
+      <Waiting state={state} />
+      {!paused && resumed ? <Who did="Resumed" mark={resumed} you={you} /> : null}
+      {schedule ? <Schedule schedule={schedule} paused={paused !== null} you={you} /> : null}
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        {paused ? (
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={busy}
+            onClick={() =>
+              void change(
+                "POST",
+                "resume",
+                waiting?.count ? "Resumed. The waiting events run first." : "Resumed."
+              )
+            }
+          >
+            <Play aria-hidden />
+            Resume
+          </Button>
+        ) : (
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={busy}
+            onClick={() =>
+              void change("POST", "pause", "Paused. A run that is going now still finishes.")
+            }
+          >
+            <Pause aria-hidden />
+            Pause
+          </Button>
+        )}
+        <Button
+          variant="outline"
+          size="xs"
+          disabled={busy || paused !== null}
+          onClick={() => void change("POST", "run", "Started. The run is listed under Runs.")}
+        >
+          <Rocket aria-hidden />
+          Run now
+        </Button>
+        {schedule && !schedule.managed ? (
+          <Button
+            variant="ghost"
+            size="xs"
+            aria-expanded={edit !== null}
+            onClick={() =>
+              setEdit(edit ? null : { cron: schedule.cron, timezone: schedule.timezone })
+            }
+          >
+            <CalendarClock aria-hidden />
+            Schedule
+          </Button>
+        ) : null}
+      </div>
+
+      {edit && schedule ? (
+        <ScheduleForm
+          id={id}
+          edit={edit}
+          busy={busy}
+          onEdit={setEdit}
+          onSave={() => void change("PUT", "schedule", "Schedule saved.", edit)}
+          onShipped={
+            schedule.set
+              ? () => void change("DELETE", "schedule", "Back to the shipped schedule.")
+              : null
+          }
+        />
+      ) : null}
+
+      {rowNotes[id] ? <span aria-live="polite">{rowNotes[id]}</span> : null}
+      {rowErrors[id] ? (
+        <span role="alert" className="text-destructive">
+          {rowErrors[id]}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function Waiting({ state: { workflow_id, paused, waiting } }: { state: WorkflowState }) {
+  if (waiting && waiting.count === 0 && !paused) return null;
+  return (
+    <span data-testid={`workflow-waiting-${workflow_id}`} className="text-foreground">
+      {waiting === null
+        ? "How many events wait is not known right now."
+        : `${waiting.count} waiting${waiting.since ? ` since ${absoluteTime(waiting.since)}` : ""}`}
+    </span>
+  );
+}
+
+function Schedule({
+  schedule,
+  paused,
+  you,
+}: {
+  schedule: WorkflowSchedule;
+  paused: boolean;
+  you: string;
+}) {
+  return (
+    <div className="flex flex-col gap-0.5">
+      <span className="text-foreground">{inWords(schedule)}</span>
+      {schedule.next_run && !paused ? (
+        <span title={absoluteTime(schedule.next_run)}>
+          Next run {relativeTime(schedule.next_run)}
+        </span>
+      ) : null}
+      {schedule.set ? (
+        <span>
+          <Who did="Set" mark={schedule.set} you={you} />. Shipped with: {inWords(schedule.shipped)}
+        </span>
+      ) : null}
+      {schedule.managed ? <span>This schedule is set by the deployment.</span> : null}
+    </div>
+  );
+}
+
+function ScheduleForm({
+  id,
+  edit,
+  busy,
+  onEdit,
+  onSave,
+  onShipped,
+}: {
+  id: string;
+  edit: { cron: string; timezone: string };
+  busy: boolean;
+  onEdit: (edit: { cron: string; timezone: string } | null) => void;
+  onSave: () => void;
+  /** Go back to the schedule in the workflow's file; null when that is in force. */
+  onShipped: (() => void) | null;
+}) {
+  const valid = cronIsValid(edit.cron) && edit.timezone.trim() !== "";
+  const next = nextRunText(edit.cron, edit.timezone);
+  return (
+    <form
+      className="flex flex-col gap-1.5 rounded-md border border-border bg-background p-2.5"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (valid && !busy) onSave();
+      }}
+    >
+      <label className="text-[11px] uppercase tracking-[0.08em]">
+        Cron
+        <Input
+          className="mt-1"
+          aria-label={`Cron expression for ${id}`}
+          value={edit.cron}
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(event) => onEdit({ ...edit, cron: event.target.value })}
+        />
+      </label>
+      <label className="text-[11px] uppercase tracking-[0.08em]">
+        Time zone
+        <Input
+          className="mt-1"
+          aria-label={`Time zone for ${id}`}
+          value={edit.timezone}
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(event) => onEdit({ ...edit, timezone: event.target.value })}
+        />
+      </label>
+      <span className={valid ? "" : "text-destructive"}>
+        {describeCron(edit.cron)}
+        {next ? `, next ${next}` : ""}
+      </span>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button type="submit" size="xs" disabled={!valid || busy}>
+          Save schedule
+        </Button>
+        {onShipped ? (
+          <Button type="button" variant="outline" size="xs" disabled={busy} onClick={onShipped}>
+            Back to the shipped schedule
+          </Button>
+        ) : null}
+        <Button type="button" variant="ghost" size="xs" onClick={() => onEdit(null)}>
+          Cancel
+        </Button>
+      </div>
+    </form>
+  );
+}

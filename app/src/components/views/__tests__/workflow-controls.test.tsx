@@ -156,6 +156,13 @@ describe("a paused workflow", () => {
     expect((await rowOf(REPORT)).textContent).toContain("Paused by an administrator, just now");
   });
 
+  it("reads as past when the browser's clock is behind the server's", async () => {
+    const at = "2026-06-15T12:00:40+00:00";
+    mockBridge({ rows: [state(ORDERS, { paused: { ...BY_ALICE, at, reason: "" } })] });
+    render(<WorkflowsSection visible canWrite />);
+    expect((await rowOf(ORDERS)).textContent).toContain("Paused by you, just now");
+  });
+
   it("says that a scheduled time that passes meanwhile is not made up", async () => {
     const paused = { ...BY_ALICE, reason: "" };
     mockBridge({ rows: [state(REPORT, { paused }), state(ORDERS, { paused })] });
@@ -196,11 +203,12 @@ describe("Pause and Resume", () => {
     const row = await rowOf(ORDERS);
     fireEvent.click(button(row, "Resume"));
     await waitFor(() => expect(row.textContent).toContain("Resumed by you, just now"));
-    expect(row.textContent).toContain("3 waiting");
+    const count = () => within(row).queryByTestId(`workflow-waiting-${ORDERS}`);
+    expect(count()?.textContent).toContain("3 waiting");
 
     bridge.held.get(ORDERS)!.waiting = { count: 0, since: null };
     await vi.advanceTimersByTimeAsync(6_000); // well before the page's usual minute
-    await waitFor(() => expect(row.textContent).not.toContain("waiting"));
+    await waitFor(() => expect(count()).toBeNull());
   });
 
   it("says when it is not known how many events wait", async () => {
