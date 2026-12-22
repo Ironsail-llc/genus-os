@@ -27,6 +27,7 @@ with a private `/tmp`, so files there could not be inspected after a run.
 | `people.json` | `scripts/devops_aggregate_people.py` | The deterministic table: one row per active roster member, team totals, trends, data quality |
 | `analyst.json` | the `devops-analyst` agent | Narrative only (contract below) |
 | `report.html`, `report.json`, `meta.json` | `scripts/devops_render_report.py` | Email body, rendered context, subject and plain summary |
+| `sent.json` | `scripts/devops_send_emails.py` | The addresses already sent this week's report |
 
 ## Settings
 
@@ -162,7 +163,10 @@ blocks the report.
   `DEVOPS_REPORT_RECIPIENTS`, then the memory block. The memory block may list
   email strings, `{"email": ...}` entries, or `{"name", "person_id"}` entries,
   which are looked up in the CRM. The script exits 1 if any recipient cannot be
-  resolved. The recipients that were resolved still get the report.
+  resolved. The recipients that were resolved still get the report. Each
+  address is recorded in the week's `sent.json` once the send succeeds, and a
+  later run for the same week (a workflow step run again after a restart) sends
+  only to addresses not recorded there.
 - **Telegram.** The shipped workflow does not post to Telegram: the
   operator's chat is a conversation with the main agent, which reads
   `$DEVOPS_RUNS_DIR/latest/report.json` and mentions what matters in its next
