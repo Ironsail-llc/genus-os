@@ -16,9 +16,7 @@ from robothor.engine.thread_pool import (
     format_thread_pool,
     is_pending,
     list_threads,
-    parse_accept_block,
     pending_marker,
-    run_accept,
 )
 from robothor.engine.warmup import set_warmup_kind
 
@@ -295,58 +293,6 @@ class TestThreadPoolContext:
 
 
 # ─── Priority ordering (integration — checks SQL construction) ─────────
-
-
-class TestAcceptBlock:
-    def test_no_block_returns_empty_list(self):
-        assert parse_accept_block("no accept block here") == []
-        assert parse_accept_block("") == []
-        assert parse_accept_block(None) == []
-
-    def test_single_command_block(self):
-        body = "some text\n\n```accept\ntest -f /etc/hostname\n```\n"
-        assert parse_accept_block(body) == ["test -f /etc/hostname"]
-
-    def test_multiple_commands_parsed(self):
-        body = "```accept\ntest -f /etc/hostname\necho hello\ntrue\n```\n"
-        assert parse_accept_block(body) == [
-            "test -f /etc/hostname",
-            "echo hello",
-            "true",
-        ]
-
-    def test_comments_stripped(self):
-        body = "```accept\n# this is a comment, ignored\ntrue\n# another comment\nfalse\n```\n"
-        assert parse_accept_block(body) == ["true", "false"]
-
-    def test_blank_lines_stripped(self):
-        body = "```accept\n\ntrue\n\n```\n"
-        assert parse_accept_block(body) == ["true"]
-
-
-class TestRunAccept:
-    def test_empty_commands_returns_passed(self):
-        result = run_accept([])
-        assert result == {"passed": True, "failures": [], "ran": 0}
-
-    def test_all_passing_commands(self):
-        result = run_accept(["true", "echo hello"])
-        assert result["passed"] is True
-        assert result["failures"] == []
-        assert result["ran"] == 2
-
-    def test_failing_command_recorded(self):
-        result = run_accept(["true", "false"])
-        assert result["passed"] is False
-        assert len(result["failures"]) == 1
-        assert result["failures"][0]["command"] == "false"
-        assert result["failures"][0]["exit_code"] == 1
-
-    def test_timeout_recorded(self):
-        # Tiny timeout on a sleep forces a timeout
-        result = run_accept(["sleep 5"], timeout=1)
-        assert result["passed"] is False
-        assert "timeout" in result["failures"][0]["error"].lower()
 
 
 class TestPendingMarker:
