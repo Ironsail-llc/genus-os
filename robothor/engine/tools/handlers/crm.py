@@ -8,7 +8,9 @@ import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 from robothor.constants import SANDBOX_DENIAL_PREFIX
+from robothor.crm.models import json_safe
 from robothor.crm.tool_ids import id_argument_error
+from robothor.crm.validation import parse_follow_up_at, update_succeeded
 from robothor.engine.runtime.effects import EffectIdentityError
 
 if TYPE_CHECKING:
@@ -51,6 +53,8 @@ _CRM_MUTATING_TOOLS: frozenset[str] = frozenset(
         "merge_contacts",
         "merge_companies",
         "set_affiliation",
+        "resolve_person_by_identifier",
+        "resolve_company_by_identifier",
         # Tasks.
         "create_task",
         "update_task",
@@ -58,9 +62,11 @@ _CRM_MUTATING_TOOLS: frozenset[str] = frozenset(
         "delete_task",
         "approve_task",
         "reject_task",
+        "escalate_case",
         # Operator-facing / conversational.
         "send_notification",
         "ack_notification",
+        "create_conversation",
         "create_message",
         "toggle_conversation_status",
     }
@@ -111,7 +117,28 @@ def _handler(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
             bad_id = id_argument_error(_name, args)
             if bad_id is not None:
                 return bad_id
-            return cast("dict[str, Any]", await _fn(args, ctx))
+            result = cast("dict[str, Any]", await _fn(args, ctx))
+            failed = isinstance(result, dict) and (
+                bool(result.get("error")) or result.get("success") is False
+            )
+            if failed and "candidates" not in result:
+                # A full id with a made-up tail: name the record its first
+                # characters match instead of a bare "not found". Only after a
+                # failure, so an id that exists costs no extra query.
+                from robothor.crm.short_ids import name_missing
+                from robothor.engine.tools.dispatch import short_ids_restricted
+
+                if not short_ids_restricted(ctx):
+                    try:
+                        named = await asyncio.to_thread(name_missing, _name, args, ctx.tenant_id)
+                    except Exception:  # noqa: BLE001 - the original failure stands
+                        logger.debug(
+                            "short id lookup after a failed %s skipped", _name, exc_info=True
+                        )
+                        named = None
+                    if named is not None:
+                        return named
+            return result
 
         HANDLERS[name] = guarded
         return fn
@@ -344,6 +371,8 @@ async def _create_note(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         tenant_id=ctx.tenant_id,
         **options,
     )
+    if isinstance(note_id, dict):
+        return note_id
     return (
         {"id": note_id, "title": args.get("title", "")}
         if note_id
@@ -523,6 +552,10 @@ async def _create_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         if denial is not None:
             return denial
 
+    follow_up_at, follow_up_error = parse_follow_up_at(args.get("followUpAt"))
+    if follow_up_error:
+        return {"error": follow_up_error}
+
     # Server-side dedup: check for existing task with any known dedup key
     body_text = args.get("body") or ""
     dedup_keys = ["threadId", "conversationId", "eventId", "escalationId"]
@@ -569,16 +602,109 @@ async def _create_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         tags=args.get("tags"),
         parent_task_id=args.get("parentTaskId"),
         requires_human=args.get("requiresHuman", False),
+        follow_up_at=follow_up_at,
         tenant_id=ctx.tenant_id,
         **options,
     )
     if isinstance(task_id, dict):
         return task_id
-    return (
-        {"id": task_id, "title": args.get("title", "")}
-        if task_id
-        else {"error": "Failed to create task", "outcome_unknown": True, "retryable": False}
+    if not task_id:
+        return {"error": "Failed to create task", "outcome_unknown": True, "retryable": False}
+    result: dict[str, Any] = {"id": task_id, "title": args.get("title", "")}
+    if follow_up_at is not None:
+        result["followUpAt"] = follow_up_at.isoformat()
+    return result
+
+
+# ── Escalation (the manifest's escalates_to, at runtime) ──
+
+
+def escalation_target(agent_id: str) -> str:
+    """The agent's ``escalates_to``, or ``""`` when its manifest names none.
+
+    A seam, like ``requires_human_tags``: read from the merged manifest (fleet
+    ``_defaults.yaml`` included), so the suite can replace it.
+    """
+    if not agent_id:
+        return ""
+    from robothor.engine.config import EngineConfig, load_agent_config
+
+    cfg = load_agent_config(agent_id, EngineConfig.from_env().manifest_dir)
+    return (cfg.escalates_to or "") if cfg is not None else ""
+
+
+def _escalation_body(summary: str, case: dict[str, Any], agent_id: str) -> str:
+    import json as _json
+
+    case_json = _json.dumps(case, indent=2, ensure_ascii=False, default=str)
+    return f"Escalated by {agent_id}.\n\n{summary}\n\nCase:\n```json\n{case_json}\n```"
+
+
+@_handler("escalate_case")
+async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Hand a case to this agent's ``escalates_to`` agent as a task assigned to it.
+
+    The task carries the case in its body and the tags ``escalation`` and
+    ``case:<key>``; its ``task.assigned`` event starts the target through its
+    hook. With a ``caseKey``, while this agent has an open escalation for that
+    case a repeat returns it (``created: false``) instead of a second task;
+    without one every call is a new case.
+    """
+    from robothor.crm.dal import create_task, list_tasks
+
+    summary = str(args.get("summary") or "").strip()
+    case = args.get("case")
+    if not summary:
+        return {"error": "escalate_case needs a summary", "retryable": False}
+    if not isinstance(case, dict):
+        return {"error": "escalate_case needs case as an object", "retryable": False}
+    target = await asyncio.to_thread(escalation_target, ctx.agent_id)
+    if not target:
+        return {
+            "error": (
+                f"Agent {ctx.agent_id or '(none)'} has no escalates_to in its manifest, "
+                "so there is no one to escalate to. Nothing was created."
+            ),
+            "retryable": False,
+        }
+    key = str(args.get("caseKey") or "").strip()
+    if key:
+        # This agent's open escalation of the same case, a snoozed one waiting
+        # on a follow-up included: a repeat returns it, not a second task.
+        open_tasks = await asyncio.to_thread(
+            list_tasks,
+            tags=["escalation", f"case:{key}"],
+            created_by_agent=ctx.agent_id,
+            include_snoozed=True,
+            limit=1,
+            tenant_id=ctx.tenant_id,
+        )
+        if open_tasks:
+            return {
+                "id": open_tasks[0]["id"],
+                "assigned_to_agent": open_tasks[0].get("assignedToAgent"),
+                "created": False,
+            }
+    tags = ["escalation"] + [str(t) for t in (args.get("tags") or []) if str(t) != "escalation"]
+    if key:
+        tags.append(f"case:{key}")
+    task_id = await asyncio.to_thread(
+        create_task,
+        title=f"Escalation: {summary[:120]}",
+        body=_escalation_body(summary, case, ctx.agent_id),
+        person_id=args.get("personId"),
+        company_id=args.get("companyId"),
+        # The calling agent, as the repeat check looks it up.
+        created_by_agent=ctx.agent_id,
+        assigned_to_agent=target,
+        tags=tags,
+        tenant_id=ctx.tenant_id,
     )
+    if isinstance(task_id, dict):
+        return task_id
+    if not task_id:
+        return {"error": "Failed to create the escalation task", "retryable": False}
+    return {"id": task_id, "assigned_to_agent": target, "created": True}
 
 
 @_handler("get_task")
@@ -675,20 +801,24 @@ async def _update_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         "assignedToAgent": "assigned_to_agent",
         "priority": "priority",
         "tags": "tags",
+        "addTags": "add_tags",
+        "removeTags": "remove_tags",
         "resolution": "resolution",
         "requiresHuman": "requires_human",
     }
-    kwargs = {dal_key: args[k] for k, dal_key in field_map.items() if k in args and k != "id"}
-    if kwargs.get("requires_human") and requires_human_tags(ctx.agent_id):
-        # Flipping an existing task onto a person: judge the tags the task
-        # will carry after this call — the ones sent now, else its current ones.
-        tags = kwargs.get("tags")
-        if tags is None:
-            from robothor.crm.dal import get_task
+    from robothor.crm.task_tags import task_tag_args_error, task_update_result
 
-            current = await asyncio.to_thread(get_task, tid, tenant_id=ctx.tenant_id)
-            tags = (current or {}).get("tags")
-        denial = requires_human_denial(ctx, tags)
+    kwargs = {dal_key: args[k] for k, dal_key in field_map.items() if k in args and k != "id"}
+    bad = task_tag_args_error(args)
+    if bad is not None:
+        return bad
+    if "followUpAt" in args:
+        follow_up_at, follow_up_error = parse_follow_up_at(args["followUpAt"])
+        if follow_up_error:
+            return {"error": follow_up_error}
+        kwargs["follow_up_at"] = follow_up_at  # None clears it
+    if kwargs.get("requires_human") and requires_human_tags(ctx.agent_id):
+        denial = await _requires_human_update_denial(ctx, tid, kwargs)
         if denial is not None:
             return denial
     # Author attribution for task history: context override > agent_id.
@@ -696,7 +826,29 @@ async def _update_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     ok = await asyncio.to_thread(
         update_task, tid, changed_by=changed_by, tenant_id=ctx.tenant_id, **kwargs
     )
-    return {"success": ok, "id": tid}
+    result = task_update_result(tid, ok)
+    # Echo the stored time only when the update went through.
+    if "follow_up_at" in kwargs and update_succeeded(ok):
+        when = kwargs["follow_up_at"]
+        result["followUpAt"] = when.isoformat() if when is not None else None
+    return result
+
+
+async def _requires_human_update_denial(
+    ctx: ToolContext, tid: str, kwargs: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Flipping an existing task onto a person: judge the tags it will carry after this call."""
+    from robothor.crm.dal import get_task
+    from robothor.crm.task_tags import apply_tag_edit
+
+    current = await asyncio.to_thread(get_task, tid, tenant_id=ctx.tenant_id)
+    tags = apply_tag_edit(
+        (current or {}).get("tags"),
+        tags=kwargs.get("tags"),
+        add=kwargs.get("add_tags"),
+        remove=kwargs.get("remove_tags"),
+    ).tags
+    return requires_human_denial(ctx, tags)
 
 
 @_handler("delete_task")
@@ -1191,6 +1343,8 @@ async def _list_messages(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
 @_handler("create_message")
 async def _create_message(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from robothor.crm.dal import send_message
+    from robothor.engine.feature_flags import data_scoping_mode
+    from robothor.identity.scope import scope_for_query
 
     msg_result = await asyncio.to_thread(
         send_message,
@@ -1198,9 +1352,54 @@ async def _create_message(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         content=args.get("content", ""),
         message_type=args.get("messageType", "outgoing"),
         private=args.get("private", False),
+        sender_type=args.get("senderType"),
+        sender_name=args.get("senderName"),
+        external_id=args.get("externalId"),
+        # The list_messages ownership rule: a restricted session writes (and
+        # reads back by outside id) only conversations it may see.
+        scope=scope_for_query(data_scoping_mode(), ctx.identity),
         tenant_id=ctx.tenant_id,
     )
-    return dict(msg_result) if msg_result else {"error": "Failed to create message"}
+    if not msg_result:
+        return {
+            "error": "Failed to create message — the conversation is not one this session "
+            "can see, or the write failed; use list_conversations to find a conversation id"
+        }
+    # The row carries datetimes; the engine stores the result as JSON.
+    return cast("dict[str, Any]", json_safe(dict(msg_result)))
+
+
+@_handler("create_conversation")
+async def _create_conversation(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Open a conversation keyed by an outside system's id (idempotent)."""
+    from robothor.crm.dal import open_conversation_by_reference
+    from robothor.engine.feature_flags import data_scoping_mode
+    from robothor.identity.scope import scope_for_query
+
+    person_id = _canonical_uuid((args.get("personId") or "").strip()) or None
+    company_id = (args.get("companyId") or "").strip() or None
+    # A conversation with no person, or another person's, is readable by
+    # sessions this one should not reach: a restricted caller in enforce mode
+    # opens conversations only for its own person.
+    scope = scope_for_query(data_scoping_mode(), ctx.identity)
+    if scope is not None and (person_id is None or person_id != scope.person_id):
+        return {"error": "this session may open conversations only for its own person"}
+    try:
+        opened = await asyncio.to_thread(
+            open_conversation_by_reference,
+            args.get("externalSystem") or "",
+            args.get("externalId") or "",
+            subject=args.get("subject") or "",
+            person_id=person_id,
+            company_id=company_id,
+            channel=(args.get("channel") or "").strip() or "agent",
+            scope=scope,
+            tenant_id=ctx.tenant_id,
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
+    # The engine stores the result as JSON: no datetimes.
+    return cast("dict[str, Any]", json_safe(opened))
 
 
 @_handler("toggle_conversation_status")
@@ -1426,6 +1625,58 @@ async def _find_person_by_identifier(args: dict[str, Any], ctx: ToolContext) -> 
         # so a restricted caller cannot even learn that the id exists.
         return {"found": False, "person": None}
     return result
+
+
+async def _resolve_by_identifier(
+    args: dict[str, Any], ctx: ToolContext, resolve: Callable[..., Any], **display: Any
+) -> dict[str, Any]:
+    from robothor.engine.feature_flags import data_scoping_mode
+    from robothor.identity.scope import scope_for_query
+
+    system = (args.get("system") or "").strip()
+    identifier = (args.get("identifier") or "").strip()
+    if not system or not identifier:
+        return {"error": "system and identifier are required"}
+    # A restricted session neither creates contacts nor learns whom an outside
+    # id maps to (find_person_by_identifier answers it "not found").
+    if scope_for_query(data_scoping_mode(), ctx.identity) is not None:
+        return {"error": "this session may not resolve contacts by outside id"}
+    try:
+        resolved = await asyncio.to_thread(
+            resolve, system, identifier, **display, tenant_id=ctx.tenant_id
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
+    # The engine stores the result as JSON: no datetimes.
+    return cast("dict[str, Any]", json_safe(resolved))
+
+
+@_handler("resolve_person_by_identifier")
+async def _resolve_person_by_identifier(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    from robothor.crm.dal import resolve_person_by_identifier
+
+    return await _resolve_by_identifier(
+        args,
+        ctx,
+        resolve_person_by_identifier,
+        first_name=args.get("firstName"),
+        last_name=args.get("lastName"),
+        email=args.get("email"),
+        phone=args.get("phone"),
+    )
+
+
+@_handler("resolve_company_by_identifier")
+async def _resolve_company_by_identifier(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    from robothor.crm.dal import resolve_company_by_identifier
+
+    return await _resolve_by_identifier(
+        args,
+        ctx,
+        resolve_company_by_identifier,
+        name=args.get("name"),
+        domain_name=args.get("domainName"),
+    )
 
 
 # ── Contact 360 — agent-facing holistic lookup ───────────────────────────

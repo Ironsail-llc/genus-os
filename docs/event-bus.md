@@ -10,7 +10,7 @@ These streams carry system events:
 |--------|-----|--------|
 | Email | `robothor:events:email` | `email.new`, `email.classified`, `email.responded` |
 | Calendar | `robothor:events:calendar` | `calendar.new`, `calendar.modified`, `calendar.rescheduled`, `calendar.cancellation`, `calendar.conflict` |
-| CRM | `robothor:events:crm` | `crm.create`, `crm.update`, `crm.merge`, `crm.delete` |
+| CRM | `robothor:events:crm` | `crm.create`, `crm.update`, `crm.merge`, `crm.delete`, `task.created`, `task.resolved`, `task.due` — see [A task falls due](#a-task-falls-due-taskdue); `task.assigned` — see [A task assigned to an agent starts it](#a-task-assigned-to-an-agent-starts-it) |
 | Vision | `robothor:events:vision` | `vision.motion`, `vision.person`, `vision.unknown` |
 | Health | `robothor:events:health` | `health.check`, `health.alert`, `health.recovery` |
 | Agent | `robothor:events:agent` | `agent.started`, `agent.completed`, `agent.error` |
@@ -161,6 +161,33 @@ thread ids already escalated, which are left out of `items`. A rebuild with
 items is announced as **`triage.refreshed`** on the `email` stream, payload
 `{"total": <items>, "emails": <email items>}`.
 
+## A task falls due: `task.due`
+
+When an open CRM task's `follow_up_at` passes, the engine publishes one
+`task.due` on the `crm` stream, tagged with the task's tenant:
+
+```json
+{
+  "task_id": "<uuid>",
+  "tags": ["example"],
+  "assigned_to_agent": "example-agent",
+  "person_id": "<uuid or null>",
+  "company_id": "<uuid or null>",
+  "follow_up_at": "2026-01-05T09:00:00+00:00"
+}
+```
+
+The engine's watchdog checks every minute (one indexed query for its tenant),
+as do the scout and drain beats. Publishing clears `follow_up_at` and the task
+comes back into the queues, so the event fires once per follow-up time: across
+repeated checks, engine replicas and restarts (a task that fell due while the
+engine was down fires on the first check after start). Setting a new
+`follow_up_at` arms it again; clearing it, resolving the task or deleting it
+means no event. If Redis does not take the event, the task stays armed and the
+next check retries.
+
+A workflow starts on it with a hook on stream `crm`, event `task.due`.
+
 ## Publishing
 
 ```python
@@ -267,6 +294,64 @@ idempotent. Under HA (`ROBOTHOR_HA_LEADER_ENABLED`) the replicas share one
 consumer name, so nothing is replayed at start, and a crashed replica's
 entries stay pending. `include_payload` and `requeue_if_busy` are documented
 with the other hook fields in `docs/agents/schema.yaml`.
+
+A hook (an agent's, or a workflow's `hook` trigger) can be narrowed to some
+events of its type with `match:`, a mapping of payload field to value. Every
+entry must equal the event's payload field exactly; a key may be a dotted path
+into nested objects (`order.site.region`). A list field such as `tags` matches
+when it holds the value, or every value of a list given as the value:
+`match: {tags: example-tag}`. A missing field, or a payload that is not JSON,
+does not match. Without `match` the hook fires on stream and event
+type alone.
+
+```yaml
+hooks:
+  - stream: platform
+    event_type: platform.order.created
+    match: {kind: renewal, order.site.region: north}
+```
+
+#### A task assigned to an agent starts it
+
+The CRM publishes `task.assigned` on the `crm` stream when a task is created
+with an agent, or its agent is set or changed later (not when another field
+changes). Its payload is `task_id`, `assignment_id` (new for every
+assignment), `assigned_to_agent`, `tags`, `person_id`, `company_id` and
+`created_by_agent`; the envelope's `actor` is who assigned it.
+An agent that hooks it for itself is started with the task id in its message,
+followed by the event inside an `<untrusted_content>` boundary (as with
+`include_payload`):
+
+```yaml
+hooks:
+  - stream: crm
+    event_type: task.assigned
+    match: {assigned_to_agent: example-agent}
+    message: Work the task assigned to you.
+```
+
+The run is attached to the task (`agent_runs.task_id`), and an agent with
+`auto_task: true` files no task of its own for it. It starts once per
+assignment: another copy of the same assignment (the same `assignment_id`)
+starts nothing, while a restart replay of the same event does. Unassigned and
+assigned back, or reassigned away and back, is a new assignment and starts it.
+An agent that assigns a task to itself is not started by it. The runner's own
+auto-task publishes no assignment. When the agent is busy, or its circuit
+breaker is open, the event waits as with `requeue_if_busy`, whatever the hook
+says. A failed run is retried through the hook retry stream like any other
+hook. A waiting or retried copy reads the task again first, and runs only if
+the task is still open and still assigned to that agent. When the run ends, it
+neither closes nor reopens a task it handed on, to another agent or to a
+person (`requiresHuman`). Another agent hooked on `task.assigned` with some
+other `match` (`tags`, say) runs as an ordinary hook: its run is not attached
+to the task. Identical hooks declared twice on one agent load as one hook.
+
+A `task.due` hook (see [A task falls due](#a-task-falls-due-taskdue)) starts
+its agent like any hook, with the hook's own `message`. Set
+`include_payload: true` to append the event, including `task_id`,
+`assigned_to_agent` and `follow_up_at`, as data. That run is not attached to
+the task. The `escalate_case` tool ([Tools](TOOLS.md#escalation-escalate_case))
+creates a task for the manifest's `escalates_to` agent.
 
 A workflow with a `hook` trigger gets the event as its run's `event` context
 (`type`, `stream`, `delivery_id`, the parsed `payload`, and `id` for webhook

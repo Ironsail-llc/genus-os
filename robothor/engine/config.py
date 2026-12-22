@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 #: stream offsets an existing instance holds live under it.
 ROOT_EVENT_GROUP = "engine"
 
+from robothor.engine.agent_mode import normalize_mode  # noqa: E402
 from robothor.engine.manifest_schema import ManifestSchemaError  # noqa: E402
 from robothor.engine.sanitize import sanitize_log as _sanitize  # noqa: E402
 from robothor.engine.service_roles import resolve_service_role  # noqa: E402
@@ -595,19 +596,30 @@ def _eager_tool_compression(v2: dict[str, Any]) -> Any:
     )
 
 
-def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
-    """Convert a YAML manifest dict to an AgentConfig."""
-    model = manifest.get("model", {})
-    schedule = manifest.get("schedule", {})
-    delivery = manifest.get("delivery", {})
-    streams = manifest.get("streams", {})
-    warmup = manifest.get("warmup", {})
+def _hook_match(hook: dict[str, Any]) -> dict[str, Any] | None:
+    """A hook's ``match`` mapping, ``{}`` when absent, None when it is not a mapping."""
+    raw = hook.get("match")
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return {str(k): v for k, v in raw.items()}
+    return None
 
-    # Parse hooks
+
+def _parse_hooks(manifest: dict[str, Any]) -> list[AgentHook]:
+    """The manifest's ``hooks``; malformed entries are logged and skipped."""
     raw_hooks = manifest.get("hooks", [])
     parsed_hooks: list[AgentHook] = []
     for h in raw_hooks:
-        if isinstance(h, dict) and h.get("stream") and h.get("event_type"):
+        if isinstance(h, dict) and _hook_match(h) is None:
+            # A hook that cannot be narrowed as written is dropped, not widened
+            # to every event of its type.
+            logger.warning(
+                "Hook in %s skipped: match must be a mapping of payload field to value: %s",
+                _sanitize(manifest.get("id", "?")),
+                _sanitize(h),
+            )
+        elif isinstance(h, dict) and h.get("stream") and h.get("event_type"):
             parsed_hooks.append(
                 AgentHook(
                     stream=h["stream"],
@@ -615,6 +627,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
                     message=h.get("message", ""),
                     include_payload=bool(h.get("include_payload", False)),
                     requeue_if_busy=bool(h.get("requeue_if_busy", False)),
+                    match=_hook_match(h) or {},
                 )
             )
         else:
@@ -627,6 +640,18 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
                 _sanitize(manifest.get("id", "?")),
                 _sanitize(h),
             )
+    return parsed_hooks
+
+
+def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
+    """Convert a YAML manifest dict to an AgentConfig."""
+    model = manifest.get("model", {})
+    schedule = manifest.get("schedule", {})
+    delivery = manifest.get("delivery", {})
+    streams = manifest.get("streams", {})
+    warmup = manifest.get("warmup", {})
+
+    parsed_hooks = _parse_hooks(manifest)
 
     # Parse heartbeat config
     raw_heartbeat = manifest.get("heartbeat", {})
@@ -727,6 +752,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         id=manifest["id"],
         name=manifest.get("name", manifest["id"]),
         description=manifest.get("description", ""),
+        mode=normalize_mode(manifest.get("mode")),
         model_primary=model.get("primary", ""),
         model_fallbacks=_with_last_resort(model.get("primary", ""), model.get("fallbacks", [])),
         model_compaction=str(model.get("compaction") or ""),
@@ -743,7 +769,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         journal_file=schedule.get("journal_file", ""),
         journal_checkpoint_interval=int(schedule.get("journal_checkpoint_interval", 5)),
         resume_on_start=bool(schedule.get("resume_on_start", False)),
-        temperature=float(model.get("temperature", 0.3)),
+        temperature=float(model["temperature"]) if model.get("temperature") is not None else None,
         session_target=schedule.get("session_target", "isolated"),
         catch_up=schedule.get("catch_up", "coalesce"),
         stale_after_minutes=int(schedule.get("stale_after_minutes", 120)),
@@ -757,6 +783,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         instruction_file=manifest.get("instruction_file", ""),
         bootstrap_files=manifest.get("bootstrap_files", []),
         reports_to=manifest.get("reports_to", ""),
+        escalates_to=manifest.get("escalates_to") or "",
         department=manifest.get("department", ""),
         task_protocol=manifest.get("task_protocol", False),
         auto_task=manifest.get("auto_task", False),
@@ -1371,6 +1398,13 @@ def _merge_lifecycle_hooks(merged: dict[str, Any], defaults: dict[str, Any]) -> 
     v2["lifecycle_hooks"] = result
 
 
+def _without_blank_mode(entry: Any) -> Any:
+    """A project-layer entry without a blank ``mode:``, which overrides nothing."""
+    if isinstance(entry, dict) and "mode" in entry and entry["mode"] is None:
+        return {k: v for k, v in entry.items() if k != "mode"}
+    return entry
+
+
 def _merged_manifest(
     manifest_data: dict[str, Any],
     *,
@@ -1391,8 +1425,8 @@ def _merged_manifest(
     if workspace:
         project = _load_project_config(workspace)
         if project:
-            project_all = project.get("_all", {})
-            project_agent = project.get(agent_id, {})
+            project_all = _without_blank_mode(project.get("_all", {}))
+            project_agent = _without_blank_mode(project.get(agent_id, {}))
             if project_all:
                 merged = _deep_merge(merged, project_all)
             if project_agent:
@@ -1414,6 +1448,9 @@ def _merged_manifest(
 
     # Fleet-level lifecycle hooks (concatenate, not replace)
     _merge_lifecycle_hooks(merged, defaults or {})
+    # YAML reads a bare `mode: off` as false; it means "off" (agent_mode.py).
+    if merged.get("mode") is False:
+        merged["mode"] = "off"
     return merged
 
 

@@ -494,10 +494,12 @@ class TestResurfaceDueFollowups:
         assert resurface_due_followups(tenant_id="t1") == []
         mock_conn.commit.assert_called()
 
+    @patch("robothor.events.bus.publish", return_value="1-0")
     @patch("robothor.crm.dal._record_transition")
     @patch("robothor.crm.dal.get_connection")
-    def test_due_rows_cleared_and_history_written(self, mock_get_conn, mock_record):
-        """When follow_up_at <= NOW, the field is cleared and a history row is written."""
+    def test_due_rows_cleared_and_history_written(self, mock_get_conn, mock_record, _publish):
+        """When follow_up_at <= NOW, task.due is published, the field is cleared
+        and a history row is written."""
         from datetime import datetime
 
         past = datetime(2020, 1, 1, tzinfo=UTC)
@@ -929,12 +931,50 @@ class TestCreateTaskErrorOutcomeIsSettled:
         assert create_task(title="x") is None
 
     @patch("robothor.crm.dal.get_connection")
-    def test_unrelated_failure_is_still_unknown(self, mock_get_conn):
+    def test_a_direct_failure_keeps_the_str_or_none_contract(self, mock_get_conn):
+        """Callers outside the engine (routines, the bridge) test the result
+        for truth: a failed insert must stay None for them."""
         from robothor.crm.dal import create_task
 
         mock_get_conn.return_value = _failing_conn(RuntimeError("connection reset"))
 
         assert create_task(title="x", parent_task_id="abc") is None
+
+    @patch("robothor.crm.dal.get_connection")
+    def test_for_the_engine_a_failure_before_commit_wrote_nothing(self, mock_get_conn):
+        """The statement failed and the transaction rolled back: not applied."""
+        from robothor.crm.dal import create_task
+
+        mock_get_conn.return_value = _failing_conn(RuntimeError("connection reset"))
+
+        result = create_task(title="x", effect_id="11111111-1111-1111-1111-111111111111")
+        assert result["error"].startswith("Failed to create task: nothing was written")
+        assert result["applied"] is False and result["outcome_unknown"] is False
+
+    @patch("robothor.crm.dal.get_connection")
+    def test_a_failure_at_commit_is_still_unknown(self, mock_get_conn):
+        from robothor.crm.dal import create_task
+
+        conn = _failing_conn(None)
+        conn.cursor.return_value.execute.side_effect = None
+        conn.commit.side_effect = RuntimeError("connection lost at commit")
+        mock_get_conn.return_value = conn
+
+        assert create_task(title="x") is None
+
+    @patch("robothor.crm.dal.get_connection")
+    def test_a_direct_note_create_keeps_its_str_or_none_contract(self, mock_get_conn):
+        """Callers outside the engine test the result for truth: a failed note
+        must stay None for them. Only the engine's dispatch (effect_id) gets
+        the not-applied dict."""
+        from robothor.crm.dal import create_note
+
+        mock_get_conn.return_value = _failing_conn(RuntimeError("connection reset"))
+        assert create_note(title="x", body="y") is None
+
+        mock_get_conn.return_value = _failing_conn(RuntimeError("connection reset"))
+        result = create_note(title="x", body="y", effect_id="11111111-1111-1111-1111-111111111111")
+        assert result["applied"] is False and result["outcome_unknown"] is False
 
     def test_classifier_ignores_errors_without_a_pgcode(self):
         from robothor.crm.dal import classify_create_task_error

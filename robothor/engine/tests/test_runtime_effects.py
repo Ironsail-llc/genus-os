@@ -29,7 +29,9 @@ def effect_db(private_database, monkeypatch):  # noqa: F811
         cur.execute(migration.read_text())
         cur.execute(migration.read_text())
         cur.execute(migration.with_name("142_goal_effect_lookup.sql").read_text())
-        cur.execute(migration.with_name("168_runtime_effect_targets.sql").read_text())
+        # Every later column on the effect table (targets, keyed writes), in order.
+        for later in sorted(migration.parent.glob("*_runtime_effect_*.sql")):
+            cur.execute(later.read_text())
     monkeypatch.setattr(effects, "get_connection", connect)
     return connect
 
@@ -378,7 +380,13 @@ def test_verifiable_uncertainty_keeps_the_cross_request_tool_fence(effect_db):
 def test_readback_tools_are_the_registered_verifiers():
     from robothor.engine.runtime import effect_recovery
 
-    assert frozenset({"create_task", "create_note"}) == effects.READBACK_TOOLS
-    assert effect_recovery.has_verifier("create_task")
-    assert effect_recovery.has_verifier("create_note")
+    crm_refs = {
+        "create_message",
+        "create_conversation",
+        "resolve_person_by_identifier",
+        "resolve_company_by_identifier",
+    }
+    assert frozenset({"create_task", "create_note", *crm_refs}) == effects.READBACK_TOOLS
+    for tool in effects.READBACK_TOOLS:
+        assert effect_recovery.has_verifier(tool)
     assert not effect_recovery.has_verifier("exec")

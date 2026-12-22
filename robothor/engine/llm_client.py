@@ -59,6 +59,7 @@ from robothor.engine.endpoints import (
     inference_profile,
     is_endpoint_model,
     is_local_candidate,
+    request_temperature,
     select_spillover_candidates,
     spillover_enabled,
     tag_endpoint_response,
@@ -1556,7 +1557,7 @@ async def llm_call(
     messages: list[dict[str, Any]],
     *,
     model: str | list[str],
-    temperature: float = 0.3,
+    temperature: float | None = None,
     json_mode: bool = False,
     timeout: int | float = 120,
     max_retries: int = 1,
@@ -1571,7 +1572,8 @@ async def llm_call(
             chain is walked in order and the first model that answers wins,
             which is how a caller outside the agent loop reaches the
             instance's offline tier when the cloud provider is down.
-        temperature: Sampling temperature.
+        temperature: Sampling temperature. Unset, each model in the chain gets
+            its endpoint's default, else the engine's.
         json_mode: If True, request ``response_format={"type": "json_object"}``.
         timeout: Per-attempt timeout in seconds.
         max_retries: Total attempts (1 = no retry, 2 = one retry, etc.).
@@ -1614,7 +1616,9 @@ async def llm_call(
         model = kwargs["model"]
         # A copy: the chain walk reuses ``kwargs`` for the next model, which
         # may well want the temperature this one cannot take.
-        call_kwargs = apply_service_tier(model, drop_unsupported_sampling(model, dict(kwargs)))
+        call_kwargs = dict(kwargs)
+        call_kwargs["temperature"] = request_temperature(model, kwargs["temperature"])
+        call_kwargs = apply_service_tier(model, drop_unsupported_sampling(model, call_kwargs))
         apply_endpoint_kwargs(model, call_kwargs)
         t0 = _time.monotonic()
         try:
@@ -2025,7 +2029,7 @@ class LLMClient:
         tool_schemas: list[dict[str, Any]],
         on_content: Callable[[str], Awaitable[None]] | None,
         broken_models: set[str],
-        temperature: float,
+        temperature: float | None,
         on_stream_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> Any:
         """Dispatch to streaming or non-streaming LLM call."""
@@ -2372,7 +2376,7 @@ class LLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         input_est: int,
-        temperature: float,
+        temperature: float | None,
         *,
         stream: bool = False,
         request_timeout: float | None = None,
@@ -2457,7 +2461,9 @@ class LLMClient:
         kwargs: dict[str, Any] = {
             "model": actual_model,
             "messages": messages,
-            "temperature": temperature,
+            # Unset: the endpoint's default for this model and mode, else the
+            # engine's. Per model, so a fallback gets its own.
+            "temperature": request_temperature(model, temperature, reduced=thinking_reduced),
             "max_tokens": get_output_tokens(model, input_est),
             "timeout": (
                 request_timeout
@@ -2788,7 +2794,7 @@ class LLMClient:
         models: list[str],
         tools: list[dict[str, Any]],
         broken_models: set[str] | None = None,
-        temperature: float = 0.3,
+        temperature: float | None = None,
         timeout_override: float | None = None,
         ignore_breaker: bool = False,
     ) -> Any:
@@ -3024,7 +3030,7 @@ class LLMClient:
         tools: list[dict[str, Any]],
         on_content: Callable[[str], Awaitable[None]] | None = None,
         broken_models: set[str] | None = None,
-        temperature: float = 0.3,
+        temperature: float | None = None,
         on_stream_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         timeout_override: float | None = None,
     ) -> Any:

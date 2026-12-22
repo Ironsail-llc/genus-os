@@ -98,6 +98,60 @@ When dispatching `endpoint/<id>/<model>`:
   runaway USD breakers, hourly cost caps, and per-agent `max_cost_usd`
   budgets account for spend accurately.
 
+### Per-Model Request Defaults (`model_defaults`)
+
+One endpoint often serves several models that each want different sampling.
+`model_defaults`, keyed by the upstream model id, sets how a model is called
+once, for every agent that uses it. Each model takes up to two modes:
+`thinking` for normal calls, and `thinking_off` for the engine's reduced
+re-ask (the call it makes with thinking turned down after a reply that held
+only reasoning). Model makers often publish different sampling for each.
+
+```yaml
+endpoints:
+  - id: gateway
+    base_url: https://inference.example.com/v1
+    api_key_env: GATEWAY_API_KEY
+    reasoning_dialect: qwen_template
+    models:
+      - example-reasoning-model
+      - example-hosted-model
+    model_defaults:
+      example-reasoning-model:
+        thinking:
+          temperature: 1.0
+          top_p: 0.95
+          top_k: 20
+          min_p: 0.0
+          chat_template_kwargs:
+            reasoning_effort: medium
+        thinking_off:
+          temperature: 0.7
+          top_p: 0.8
+          top_k: 20
+          presence_penalty: 1.5
+```
+
+- Settings: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,
+  `frequency_penalty`, `repetition_penalty` (numbers) and
+  `chat_template_kwargs` (a mapping). `top_k`, `min_p`, `repetition_penalty`
+  and `chat_template_kwargs` are not OpenAI parameters; they are sent through
+  `extra_body`, so they arrive as top-level fields of the request body.
+- Temperature precedence: a `temperature` set on the agent manifest's `model:`
+  block wins, then the endpoint's default for the model and mode, then the
+  engine's `0.3`. A manifest that sets `temperature: 0.3` counts as set.
+  Engine helpers that choose their own temperature (compaction, planning,
+  judging) keep it and take the other defaults.
+- Each call takes the defaults of the model it actually goes to, so a run that
+  falls back from one model to another switches settings with it.
+- `chat_template_kwargs` merge key by key with what `reasoning_dialect`
+  produces; the block's keys win on a normal call. On a `thinking_off` call
+  `enable_thinking` is always `false`, whatever the block says.
+- Models without an entry (here `example-hosted-model`) are sent exactly as
+  before. An invalid entry (unknown mode or setting, a non-number, a
+  `chat_template_kwargs` that is not a mapping) logs a warning and is ignored;
+  the rest of the endpoint loads as usual.
+
 ### Auxiliary Planes (Embeddings, Reranking, Memory)
 
 All auxiliary planes are equally protocol-agnostic:

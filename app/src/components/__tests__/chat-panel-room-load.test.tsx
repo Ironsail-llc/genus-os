@@ -11,11 +11,25 @@ vi.mock("@/hooks/use-visual-state", () => ({
 }));
 vi.mock("@/hooks/use-throttle", () => ({ useThrottle: (value: string) => value }));
 
-const load = vi.hoisted(() => ({ failures: 0, attempts: 0 }));
+const load = vi.hoisted(() => ({ failures: 0, attempts: 0, attached: false }));
 vi.mock("@/lib/chat/room-outbox", async () => {
   load.attempts += 1;
   if (load.attempts <= load.failures) throw new Error("Failed to fetch dynamically imported module");
-  return await vi.importActual<typeof import("@/lib/chat/room-outbox")>("@/lib/chat/room-outbox");
+  const actual = await vi.importActual<typeof import("@/lib/chat/room-outbox")>("@/lib/chat/room-outbox");
+  return {
+    ...actual,
+    roomOutbox(roomId: string) {
+      const box = actual.roomOutbox(roomId);
+      const origAttach = box.attach.bind(box);
+      return {
+        ...box,
+        attach(sender: Parameters<typeof box.attach>[0]) {
+          load.attached = true;
+          return origAttach(sender);
+        },
+      };
+    },
+  };
 });
 
 import { ChatPanel } from "../chat-panel";
@@ -25,6 +39,7 @@ const sends: Array<Record<string, unknown>> = [];
 
 beforeEach(() => {
   load.attempts = 0;
+  load.attached = false;
   sends.length = 0;
   vi.resetModules();
   vi.stubGlobal(
@@ -63,7 +78,10 @@ describe("a room chat whose outbox module will not load", () => {
     load.failures = 1;
     render(<ChatPanel variant="page" room={{ id: REPORT_ID }} />);
     await screen.findByTestId("room-chat-empty");
-    await waitFor(() => expect(load.attempts).toBe(2));
+    await waitFor(() => {
+      expect(load.attempts).toBe(2);
+      expect(load.attached).toBe(true);
+    });
     await type("Hello");
     await waitFor(() => expect(sends).toHaveLength(1));
     expect(screen.queryByTestId("room-chat-load-failed")).toBeNull();

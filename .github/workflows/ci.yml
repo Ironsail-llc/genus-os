@@ -90,14 +90,15 @@ jobs:
         run: |
           expires=2027-01-08
           if [[ "$(date -u +%F)" > "$expires" ]]; then
-            echo "::error::The orjson advisory disposition expired on $expires: remove it or renew it through review (SECURITY.md)."
+            echo "::error::The orjson and pillow advisory dispositions expired on $expires: remove them or renew them through review (SECURITY.md)."
             exit 1
           fi
           pip-audit \
             --ignore-vuln PYSEC-2026-4403 \
             --ignore-vuln PYSEC-2026-4404 \
             --ignore-vuln PYSEC-2026-4405 \
-            --ignore-vuln PYSEC-2026-4406
+            --ignore-vuln PYSEC-2026-4406 \
+            --ignore-vuln CVE-2026-137940
       # Documentation gates, siblings of the instance-data gate above. Two
       # things fix their position in this job. They need the package
       # importable -- check_doc_commands parses each quoted command with the
@@ -274,7 +275,7 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16 # public repo: no ARC, avoids Docker Hub (ADR 0005)
         env:
           POSTGRES_USER: autonomy
           POSTGRES_PASSWORD: autonomy
@@ -331,7 +332,7 @@ jobs:
         # runs in a single BEGIN/COMMIT and does `CREATE EXTENSION vector`, so a
         # stock postgres:16 would abort the whole init transaction. pgcrypto and
         # uuid-ossp ship in contrib, already present in this image.
-        image: pgvector/pgvector:pg16
+        image: mirror.gcr.io/pgvector/pgvector:pg16 # public repo: no ARC, avoids Docker Hub (ADR 0005)
         env:
           POSTGRES_USER: robothor
           POSTGRES_PASSWORD: robothor
@@ -407,7 +408,7 @@ jobs:
     timeout-minutes: 20
     services:
       redis:
-        image: redis:7-alpine
+        image: public.ecr.aws/docker/library/redis:7-alpine # public repo: no ARC, avoids Docker Hub (ADR 0005)
         ports:
           - 6379:6379
         options: >-
@@ -462,7 +463,7 @@ jobs:
         run: |
           docker run -d --name bench-postgres -p 5432:5432 \
             -e POSTGRES_USER=robothor -e POSTGRES_PASSWORD=robothor -e POSTGRES_DB=robothor_test \
-            pgvector/pgvector:pg16 postgres -c shared_preload_libraries=pg_stat_statements
+            mirror.gcr.io/pgvector/pgvector:pg16 postgres -c shared_preload_libraries=pg_stat_statements
           for _ in $(seq 1 60); do
             docker exec bench-postgres pg_isready -U robothor -d robothor_test >/dev/null 2>&1 && break
             sleep 1

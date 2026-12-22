@@ -30,9 +30,9 @@ permissions:
 # binary downloaded from the release location the Dockerfile names, and checked
 # against that release's manifest.json; the build verifies it with sha256sum.
 env:
-  CLAUDE_CODE_VERSION: "2.1.311"
-  CLAUDE_CODE_SHA256_AMD64: 86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada
-  CLAUDE_CODE_SHA256_ARM64: 2e2496c9a8065df93acb0fca2d341f59a6b8777649b2e025ab8c9bcd5eef61f3
+  CLAUDE_CODE_VERSION: "2.1.354"
+  CLAUDE_CODE_SHA256_AMD64: 90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5
+  CLAUDE_CODE_SHA256_ARM64: 55193c39ec51dd1c4629b69717761f1ce4ff2fa1f119f8d9d99e5a23c27546ef
   CODEX_CLI_VERSION: "0.172.0"
   CODEX_CLI_SHA256_AMD64: 63e3b00065ed7f62166d0522e17f663cb866a31d80d03e63365482ed34a1d991
   CODEX_CLI_SHA256_ARM64: faf17b8071927f33346a805dc8cb45de4e08c0d75cf0e5e68cecddca28b8861e
@@ -491,6 +491,7 @@ jobs:
       )
     runs-on: ubuntu-24.04
     permissions:
+      id-token: write   # OIDC for the image cache (ADR 0005)
       contents: read
       packages: write       # GHCR push
     strategy:
@@ -509,7 +510,25 @@ jobs:
           ref: ${{ github.event_name == 'push' && needs.release.outputs.new_release_published == 'true' && format('v{0}', needs.release.outputs.new_release_version) || (github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha) }}
           fetch-depth: 0
 
+      - name: Log in to AWS for the image cache
+        id: image-cache-aws
+        continue-on-error: true  # no OIDC token on Dependabot runs: BuildKit falls back to docker.io
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ vars.IMAGE_PULL_ROLE }}
+          aws-region: us-east-1
+      - name: Log in to the image cache
+        id: image-cache
+        if: steps.image-cache-aws.outcome == 'success'
+        continue-on-error: true
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        # Docker Hub through our ECR pull-through cache (ADR 0005, aws-infrastucture).
+        with:
+          driver-opts: ${{ steps.image-cache.outcome == 'success' && format('image={0}/docker-hub/moby/buildkit:buildx-stable-1', vars.IMAGE_CACHE) || '' }}
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["${{ vars.IMAGE_CACHE }}/docker-hub"]
 
       - uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
         with:
@@ -550,6 +569,10 @@ jobs:
             # image is built from the release tag, so the version tags name it.
             type=sha,prefix=sha-,format=short
 
+      - name: OS patch date
+        id: os-patch-date
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
       - name: Build & push
         id: build
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
@@ -559,6 +582,7 @@ jobs:
           target: production
           # Only Dockerfile.python has claude-cli and codex-cli stages.
           build-args: |
+            OS_PATCH_DATE=${{ steps.os-patch-date.outputs.date }}
             ${{ matrix.image.name == 'python' && format('CLAUDE_CODE_VERSION={0}', env.CLAUDE_CODE_VERSION) || '' }}
             ${{ matrix.image.name == 'python' && format('CLAUDE_CODE_SHA256_AMD64={0}', env.CLAUDE_CODE_SHA256_AMD64) || '' }}
             ${{ matrix.image.name == 'python' && format('CLAUDE_CODE_SHA256_ARM64={0}', env.CLAUDE_CODE_SHA256_ARM64) || '' }}
@@ -646,6 +670,7 @@ jobs:
       && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
+      id-token: write   # OIDC for the image cache (ADR 0005)
       contents: write
       packages: read
     outputs:
@@ -657,7 +682,25 @@ jobs:
           ref: main
           fetch-depth: 0
 
+      - name: Log in to AWS for the image cache
+        id: image-cache-aws
+        continue-on-error: true  # no OIDC token on Dependabot runs: BuildKit falls back to docker.io
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ vars.IMAGE_PULL_ROLE }}
+          aws-region: us-east-1
+      - name: Log in to the image cache
+        id: image-cache
+        if: steps.image-cache-aws.outcome == 'success'
+        continue-on-error: true
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        # Docker Hub through our ECR pull-through cache (ADR 0005, aws-infrastucture).
+        with:
+          driver-opts: ${{ steps.image-cache.outcome == 'success' && format('image={0}/docker-hub/moby/buildkit:buildx-stable-1', vars.IMAGE_CACHE) || '' }}
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["${{ vars.IMAGE_CACHE }}/docker-hub"]
 
       - uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
         with:

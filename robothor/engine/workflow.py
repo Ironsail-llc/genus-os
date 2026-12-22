@@ -344,6 +344,14 @@ def _eval_condition(expression: str, value: Any) -> bool:
         return False
 
 
+def _trigger_match(trigger: dict[str, Any]) -> dict[str, Any] | None:
+    """A hook trigger's ``match`` mapping, ``{}`` when absent, None when it is not a mapping."""
+    raw = trigger.get("match")
+    if raw is None:
+        return {}
+    return {str(k): v for k, v in raw.items()} if isinstance(raw, dict) else None
+
+
 #: How soon an agent step whose agent is busy first looks again; each later
 #: look waits twice as long, up to :data:`AGENT_INSTANCE_MAX_WAIT_SECONDS`.
 AGENT_INSTANCE_WAIT_SECONDS = 0.5
@@ -396,6 +404,13 @@ def render_concurrency_key(template: str, context: dict[str, Any]) -> str | None
 def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
     """Parse a workflow definition from a YAML dict."""
     concurrency_key = _concurrency_key(data)
+    for t in data.get("triggers", []):
+        if _trigger_match(t) is None:
+            # Dropped, not widened to every event of its type (as config.py does).
+            logger.warning(
+                "Workflow %r: a trigger's match is not a mapping; trigger skipped",
+                data.get("id"),
+            )
     triggers = [
         WorkflowTriggerDef(
             type=t.get("type", ""),
@@ -405,8 +420,10 @@ def parse_workflow(data: dict[str, Any]) -> WorkflowDef:
             timezone=t.get("timezone", "America/New_York"),
             requeue_if_busy=bool(t.get("requeue_if_busy", False)),
             concurrent=bool(t.get("concurrent", False)),
+            match=_trigger_match(t) or {},
         )
         for t in data.get("triggers", [])
+        if _trigger_match(t) is not None
     ]
     # A concurrent workflow is never busy, so a busy requeue could never fire.
     if any(t.concurrent for t in triggers) and any(t.requeue_if_busy for t in triggers):
@@ -1764,6 +1781,7 @@ class WorkflowEngine:
 
             result.agent_run_id = agent_run.id
             result.output_text = agent_run.output_text
+            result.mode = getattr(agent_run, "agent_mode", "") or None
             # An answer that is exactly one JSON object is also readable field
             # by field: {{ steps.<id>.tool_output.<field> }}. Anything else
             # leaves tool_output unset. Persisted under the step-output cap;
@@ -2922,6 +2940,7 @@ def _step_context(result: WorkflowStepResult) -> dict[str, Any]:
         "tool_output": result.tool_output,
         "condition_branch": result.condition_branch,
         "agent_run_id": result.agent_run_id,
+        "mode": result.mode,
     }
 
 
@@ -2935,6 +2954,7 @@ def _result_from_context(step: WorkflowStepDef, entry: dict[str, Any]) -> Workfl
         tool_output=entry.get("tool_output"),
         condition_branch=entry.get("condition_branch"),
         agent_run_id=entry.get("agent_run_id"),
+        mode=entry.get("mode"),
     )
 
 

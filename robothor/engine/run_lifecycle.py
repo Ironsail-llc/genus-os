@@ -243,7 +243,7 @@ class RunLifecycleMixin:
         tool_schemas: list[dict[str, Any]],
         on_content: Callable[[str], Awaitable[None]] | None,
         broken_models: set[str],
-        temperature: float,
+        temperature: float | None,
         trace: Any = None,
         *,
         reason: str = "Run ending.",

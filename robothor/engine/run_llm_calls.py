@@ -135,7 +135,7 @@ class LLMCallMixin:
         tool_schemas: list[dict[str, Any]],
         on_content: Callable[[str], Awaitable[None]] | None,
         broken_models: set[str],
-        temperature: float,
+        temperature: float | None,
         trace: Any = None,
         on_stream_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> tuple[Any, str, int, dict[str, Any]]:
@@ -318,7 +318,7 @@ class LLMCallMixin:
         tool_schemas: list[dict[str, Any]],
         on_content: Callable[[str], Awaitable[None]] | None,
         broken_models: set[str],
-        temperature: float,
+        temperature: float | None,
         on_stream_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> Any:
         return await self._llm._do_llm_call(
@@ -356,7 +356,7 @@ class LLMCallMixin:
         models: list[str],
         tools: list[dict[str, Any]],
         broken_models: set[str] | None = None,
-        temperature: float = 0.3,
+        temperature: float | None = None,
     ) -> Any:
         return await self._llm._call_llm(
             messages, models, tools, broken_models=broken_models, temperature=temperature
@@ -369,7 +369,7 @@ class LLMCallMixin:
         tools: list[dict[str, Any]],
         on_content: Callable[[str], Awaitable[None]] | None = None,
         broken_models: set[str] | None = None,
-        temperature: float = 0.3,
+        temperature: float | None = None,
         on_stream_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> Any:
         return await self._llm._call_llm_streaming(

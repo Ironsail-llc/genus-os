@@ -1,12 +1,52 @@
-"""Known unfinished worker items prevent automatic task closure."""
+"""Whether a completed run closes its CRM task.
+
+The finalizer reads the task row once (:func:`read_run_task`) and passes it on.
+A completed turn is not always completed task work. The task stays open when:
+
+- the task row is already DONE or CANCELLED: the agent closed it itself, and
+  its own resolution stands; nothing more is written onto it;
+- the run is a sub-agent's: the task it carries is its parent's;
+- the worker's checklist still has pending items (the next one becomes the
+  task's next action);
+- the task row has a follow-up time in the future at finalize time: the agent
+  is waiting and the follow-up brings the task back.
+
+Nothing else holds the task open. A status the agent wrote (``TODO``,
+``REVIEW``, ``IN_PROGRESS``) is not a hold: without a future follow-up nothing
+would ever start the agent on that task again. The follow-up time is read from
+the task row, so it counts however it was written, and one that was cleared or
+has passed by finalize time does not count.
+
+Closing goes through :func:`close_run_task`, which moves a ``TODO`` task to
+``IN_PROGRESS`` first: the DAL resolves only ``IN_PROGRESS`` / ``REVIEW``
+tasks, so an assigned or re-opened task the run never touched used to stay
+``TODO`` with its resolve refused. A task that requires a human is not moved.
+
+A completed run also takes off the failure tags an earlier failed run left on
+the task. Every other tag stays.
+"""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import logging
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+from robothor.engine.sanitize import sanitize_log
 
 if TYPE_CHECKING:
     from robothor.engine.models import AgentRun
     from robothor.engine.session import AgentSession
+
+logger = logging.getLogger(__name__)
+
+#: Tags that say a run failed. ``failed`` / ``timeout`` are written by the
+#: finalizer for a failed or timed-out run, ``cancelled`` for a cancelled one,
+#: ``agent-failed`` when an assignment's runs all failed. The run's agent id,
+#: written beside them, goes only when one of these is there.
+FAILURE_TAGS: frozenset[str] = frozenset({"failed", "timeout", "cancelled", "agent-failed"})
+
+_CLOSED_STATUSES = frozenset({"DONE", "CANCELLED"})
 
 
 def capture_pending_items(run: AgentRun, session: AgentSession | None) -> None:
@@ -20,11 +60,27 @@ def capture_pending_items(run: AgentRun, session: AgentSession | None) -> None:
     ]
 
 
+def handed_off(run: AgentRun) -> bool:
+    """A task.assigned run whose task is now someone else's: another agent, or a person.
+
+    The run was started for the task, and may hand it on (assign another
+    agent, or ask for a person); its end then neither closes nor reopens it.
+    """
+    if not run.task_id or run.trigger_detail != "crm:task.assigned":
+        return False
+    from robothor.constants import DEFAULT_TENANT
+    from robothor.crm import dal
+
+    task = dal.get_task(run.task_id, tenant_id=run.tenant_id or DEFAULT_TENANT)
+    if task is None:
+        return False
+    return task.get("assignedToAgent") != run.agent_id or bool(task.get("requiresHuman"))
+
+
 def keep_pending_task_open(run: AgentRun) -> bool:
     """Persist the next step; a completed turn is not completed task work."""
     if not run.pending_task_items or not run.task_id:
         return False
-    from robothor.constants import DEFAULT_TENANT
     from robothor.crm import dal
 
     dal.set_next_action(
@@ -32,6 +88,104 @@ def keep_pending_task_open(run: AgentRun) -> bool:
         next_action=("Continue: " + run.pending_task_items[0])[:500],
         agent=run.agent_id,
         by="runtime",
-        tenant_id=run.tenant_id or DEFAULT_TENANT,
+        tenant_id=_tenant(run),
     )
     return True
+
+
+def read_run_task(run: AgentRun) -> dict[str, Any] | None:
+    """The run's task row, or None when there is none or it cannot be read."""
+    if not run.task_id:
+        return None
+    from robothor.crm import dal
+
+    try:
+        return dal.get_task(run.task_id, tenant_id=_tenant(run))
+    except Exception as e:  # noqa: BLE001 - task bookkeeping must not fail a finished run
+        logger.warning("Could not read task for run completion: %s", sanitize_log(e))
+        return None
+
+
+def keep_completed_task_open(run: AgentRun, task: dict[str, Any] | None) -> bool:
+    """True when the completed run must not close ``task`` (see the module doc).
+
+    Clears the failure tags first. When the task could not be read, it is
+    closed as before and its tags are left alone.
+    """
+    if run.parent_run_id:
+        return True
+    if task is not None:
+        if str(task.get("status") or "").upper() in _CLOSED_STATUSES:
+            return True
+        _clear_failure_tags(run, task)
+    if keep_pending_task_open(run):
+        return True
+    return task is not None and _follow_up_pending(task.get("followUpAt"))
+
+
+def close_run_task(run: AgentRun, task: dict[str, Any] | None, *, resolution: str) -> Any:
+    """Resolve the run's task, moving it from ``TODO`` to ``IN_PROGRESS`` first.
+
+    A task that requires a human is not moved: the DAL refuses the resolve for
+    it, and the task stays ``TODO`` instead of stranded ``IN_PROGRESS``.
+    """
+    from robothor.crm import dal
+
+    task_id = run.task_id
+    if not task_id:
+        return None
+    tenant_id = _tenant(run)
+    if (
+        task is not None
+        and str(task.get("status") or "").upper() == "TODO"
+        and not task.get("requiresHuman")
+    ):
+        dal.update_task(task_id, status="IN_PROGRESS", changed_by="engine", tenant_id=tenant_id)
+    result = dal.resolve_task(
+        task_id, resolution=resolution, agent_id=run.agent_id, tenant_id=tenant_id
+    )
+    if isinstance(result, dict) and result.get("error"):
+        logger.warning(
+            "Run task %s was not closed: %s",
+            sanitize_log(task_id),
+            sanitize_log(result["error"]),
+        )
+    return result
+
+
+def _tenant(run: AgentRun) -> str:
+    from robothor.constants import DEFAULT_TENANT
+
+    return run.tenant_id or DEFAULT_TENANT
+
+
+def _clear_failure_tags(run: AgentRun, task: dict[str, Any]) -> None:
+    tags = list(task.get("tags") or [])
+    if not run.task_id or not FAILURE_TAGS & set(tags):
+        return
+    drop = FAILURE_TAGS | {run.agent_id}
+    kept = [t for t in tags if t not in drop]
+    from robothor.crm import dal
+
+    try:
+        dal.update_task(
+            run.task_id,
+            changed_by="engine",
+            tenant_id=_tenant(run),
+            tags=kept,
+        )
+    except Exception as e:  # noqa: BLE001 - task bookkeeping must not fail a finished run
+        logger.warning("Could not clear failure tags: %s", sanitize_log(e))
+
+
+def _follow_up_pending(value: Any) -> bool:
+    """True when ``value`` is a follow-up time still in the future."""
+    if not value:
+        return False
+    try:
+        when = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return when > datetime.now(UTC)

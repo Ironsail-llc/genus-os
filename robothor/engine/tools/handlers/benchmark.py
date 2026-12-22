@@ -354,6 +354,8 @@ _BENCHMARK_EXCLUDED_TOOLS: frozenset[str] = _BENCHMARK_WITHHELD_READS | frozense
         # Task-system writes beyond the sandbox CRM set.
         "approve_task",
         "reject_task",
+        # Starts another agent through its task.assigned hook.
+        "escalate_case",
         # Durable goals can schedule real work outside the benchmark sandbox.
         "create_pursuit_goal",
         "update_pursuit_goal",
@@ -392,6 +394,11 @@ _BENCHMARK_EXCLUDED_TOOLS: frozenset[str] = _BENCHMARK_WITHHELD_READS | frozense
         "toggle_conversation_status",
         # A person's role at a company: a CRM write the sandbox does not sweep.
         "set_affiliation",
+        # Conversations and find-or-create by outside id: CRM writes the
+        # sandbox does not sweep either.
+        "create_conversation",
+        "resolve_person_by_identifier",
+        "resolve_company_by_identifier",
         # Destructive CRM: deletes and merges are irreversible, and "never
         # deletes" is exactly what the hygiene suite grades.
         "delete_company",

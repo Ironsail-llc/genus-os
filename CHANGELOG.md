@@ -1,3 +1,67 @@
+## [1.155.1](https://github.com/Ironsail-llc/genus-os/compare/v1.155.0...v1.155.1) (2026-12-18)
+
+### Bug Fixes
+
+* **ci:** pull Docker Hub images through our ECR cache (ADR 0005) ([#1032](https://github.com/Ironsail-llc/genus-os/issues/1032)) ([46480c4](https://github.com/Ironsail-llc/genus-os/commit/46480c4240f905e986c94aace24f1d9c52ba6606))
+* **security:** daily OS patch layer in both images (Node Dec-2026 / container vulns) ([#1037](https://github.com/Ironsail-llc/genus-os/issues/1037)) ([1f4b771](https://github.com/Ironsail-llc/genus-os/commit/1f4b771b99b1f34036ad3d95178ddd98189dfa04))
+
+## [1.155.0](https://github.com/Ironsail-llc/genus-os/compare/v1.154.0...v1.155.0) (2026-12-16)
+
+### Features
+
+* **engine:** crm tools take a unique short record id (GEN-1321) ([#1029](https://github.com/Ironsail-llc/genus-os/issues/1029)) ([e5990c7](https://github.com/Ironsail-llc/genus-os/commit/e5990c717f11be5727133f8ef8046b45f838124c))
+
+### Bug Fixes
+
+* **engine:** an unknown write no longer holds a task for a person (GEN-1330) ([#1030](https://github.com/Ironsail-llc/genus-os/issues/1030)) ([6441ed6](https://github.com/Ironsail-llc/genus-os/commit/6441ed69a3b9b7b39be38dacb2f5f57195b6ee29)), closes [#1031](https://github.com/Ironsail-llc/genus-os/issues/1031)
+
+## [1.154.0](https://github.com/Ironsail-llc/genus-os/compare/v1.153.1...v1.154.0) (2026-12-16)
+
+### Features
+
+* **engine:** per-model request defaults on an inference endpoint (GEN-1318) ([#1027](https://github.com/Ironsail-llc/genus-os/issues/1027)) ([f60c5a4](https://github.com/Ironsail-llc/genus-os/commit/f60c5a4c2171146a003bf08540c127cea69e2591))
+
+## [1.153.1](https://github.com/Ironsail-llc/genus-os/compare/v1.153.0...v1.153.1) (2026-12-16)
+
+### Bug Fixes
+
+* **engine:** settle a create that certainly failed as not applied (GEN-1319) ([#1028](https://github.com/Ironsail-llc/genus-os/issues/1028)) ([2df13ad](https://github.com/Ironsail-llc/genus-os/commit/2df13ad7359fda9c851b15fd9f0fef2c4c7b028d))
+
+## [1.153.0](https://github.com/Ironsail-llc/genus-os/compare/v1.152.0...v1.153.0) (2026-12-15)
+
+### Features
+
+* **crm:** update_task adds or removes tags and keeps engine-owned ones (GEN-1283) ([#1018](https://github.com/Ironsail-llc/genus-os/issues/1018)) ([ad62e0a](https://github.com/Ironsail-llc/genus-os/commit/ad62e0afb0142660b1e2f20702687ec7b494b9aa))
+* **engine:** agent shadow mode for outward tool calls (GEN-1246) ([#1005](https://github.com/Ironsail-llc/genus-os/issues/1005)) ([5e2e240](https://github.com/Ironsail-llc/genus-os/commit/5e2e240cd6353be20df18d1d6dcfdb2edbe37f3a))
+
+### Bug Fixes
+
+* **crm:** resolve a contact by the email on its own record ([#1000](https://github.com/Ironsail-llc/genus-os/issues/1000)) ([333cad0](https://github.com/Ironsail-llc/genus-os/commit/333cad0d9d69462ad56b026bd93c676922d5e79d))
+
+## [1.152.0](https://github.com/Ironsail-llc/genus-os/compare/v1.151.0...v1.152.0) (2026-12-14)
+
+### Features
+
+* **crm:** a task reaching its follow-up time emits one task.due event (GEN-1252) ([#1006](https://github.com/Ironsail-llc/genus-os/issues/1006)) ([ff0ea29](https://github.com/Ironsail-llc/genus-os/commit/ff0ea2922d3af99365c0f70331438beb3bb9b6a4))
+* **crm:** idempotent conversations and identifier-only contacts (GEN-1248) ([#1007](https://github.com/Ironsail-llc/genus-os/issues/1007)) ([5cc49de](https://github.com/Ironsail-llc/genus-os/commit/5cc49dee6f38b93752af97fe02ca13acace4f39b))
+* **engine:** a per-agent skills list in the manifest (GEN-1215) ([#1003](https://github.com/Ironsail-llc/genus-os/issues/1003)) ([784844f](https://github.com/Ironsail-llc/genus-os/commit/784844f8d4cb063820d7290b4c6bdd3525cd0a1b))
+* **engine:** agent step JSON answer readable by later steps (GEN-1249) ([#1011](https://github.com/Ironsail-llc/genus-os/issues/1011)) ([38b9760](https://github.com/Ironsail-llc/genus-os/commit/38b9760e6d1217c668d805473572df3764ebfa49))
+* **engine:** hook payload match, task assignment runs agent, escalate_case (GEN-1251) ([#1008](https://github.com/Ironsail-llc/genus-os/issues/1008)) ([1a68a82](https://github.com/Ironsail-llc/genus-os/commit/1a68a821ddaedb56e34b67ae4ad62696a879320e))
+* **engine:** registry rows for gpt-6.2-astra and the gemini 4 models (GEN-1275) ([#1009](https://github.com/Ironsail-llc/genus-os/issues/1009)) ([47ac6e4](https://github.com/Ironsail-llc/genus-os/commit/47ac6e4b0ecc7c1251758d5f2545bfa04df07de9))
+* **engine:** workflow concurrency key and no silent skip for a busy agent step (GEN-1214) ([#1004](https://github.com/Ironsail-llc/genus-os/issues/1004)) ([e0f0f55](https://github.com/Ironsail-llc/genus-os/commit/e0f0f554529e6cfe00327ac01dd6ce58e9ab1c7a))
+
+### Bug Fixes
+
+* **deps:** update dashboard dependencies for newly published advisories (GEN-1279) ([#1015](https://github.com/Ironsail-llc/genus-os/issues/1015)) ([924837e](https://github.com/Ironsail-llc/genus-os/commit/924837e2fd08756dfdf966132376250843dd865a))
+* **engine:** a completed run leaves open a task the agent kept open (GEN-1287) ([#1020](https://github.com/Ironsail-llc/genus-os/issues/1020)) ([6e0730c](https://github.com/Ironsail-llc/genus-os/commit/6e0730c4d19f8663a66b62fbda79e2f721818ba8))
+* **engine:** a run's outcome merges into its task's tags instead of replacing them (GEN-1281) ([#1017](https://github.com/Ironsail-llc/genus-os/issues/1017)) ([fdd3e0f](https://github.com/Ironsail-llc/genus-os/commit/fdd3e0f4abc16efc354cd0463a8ecd873f274f50))
+* **engine:** an unknown write no longer blocks the agent from reporting it (GEN-1298) ([#1021](https://github.com/Ironsail-llc/genus-os/issues/1021)) ([49220bf](https://github.com/Ironsail-llc/genus-os/commit/49220bf24abbccd4b9b39e8e23c1a9f64b44b2e3)), closes [#1008](https://github.com/Ironsail-llc/genus-os/issues/1008) [#1008](https://github.com/Ironsail-llc/genus-os/issues/1008)
+* **engine:** spawning and read-only tools are never fenced as effects (GEN-1250) ([#1024](https://github.com/Ironsail-llc/genus-os/issues/1024)) ([426e0b5](https://github.com/Ironsail-llc/genus-os/commit/426e0b52d94625ed50ec095f95b8ae78b75f60dd))
+
+### Tests
+
+* **app:** wait for room outbox attach before typing in room-load test (GEN-1282) ([#1025](https://github.com/Ironsail-llc/genus-os/issues/1025)) ([b7c57e7](https://github.com/Ironsail-llc/genus-os/commit/b7c57e7af21d58caf06b31c9c82ceaf6a4c4c309))
+
 ## [1.151.0](https://github.com/Ironsail-llc/genus-os/compare/v1.150.0...v1.151.0) (2026-12-11)
 
 ### Features

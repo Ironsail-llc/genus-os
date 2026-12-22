@@ -51,7 +51,7 @@ from robothor.engine.delivery import set_telegram_sender
 from robothor.engine.early_done import EarlyRelease
 from robothor.engine.models import TriggerType
 from robothor.engine.task_registry import get_task_registry
-from robothor.engine.telegram_delivery import persist_and_map
+from robothor.engine.telegram_delivery import kept_answer, persist_and_map
 from robothor.engine.telegram_format import (
     SentMessages,
     TelegramChunk,
@@ -567,8 +567,8 @@ class TelegramBot(
                     # Always record user message (plus what joined mid-run) in history
                     self._append_user_turn(session, inbox, user_text)
 
-                    if run.output_text:
-                        session.history.append({"role": "assistant", "content": run.output_text})
+                    if answer := kept_answer(run):  # a held shadow answer was never said
+                        session.history.append({"role": "assistant", "content": answer})
                     elif run.error_message:
                         session.history.append(
                             {
@@ -600,13 +600,13 @@ class TelegramBot(
                 # linked to the real chat_message ids (so downstream audits and
                 # reply-to lookups resolve against real rows). One background
                 # task keeps the response path snappy but the writes ordered.
-                if run.output_text:
+                if answer:
                     get_task_registry().spawn(
                         persist_and_map(
                             save_exchange_async,
                             session_key=session_key,
                             user_text=self._live_turn_text(inbox, user_text),
-                            output_text=run.output_text,
+                            output_text=answer,
                             model=model,
                             tenant_id=_tenant,
                             user_extras=user_extras,

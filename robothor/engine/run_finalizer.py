@@ -836,7 +836,9 @@ class RunFinalizationMixin:
         happened".
 
         Ladder (``ROBOTHOR_RUN_VERIFICATION_ENABLED`` / ``_MODE``):
-          Known pending checklist items keep the task open in every mode.
+          A task with pending checklist items or a future follow-up stays
+          open, one the agent closed stays closed, and a sub-agent run leaves
+          its parent's task alone, in every mode.
           Otherwise:
           - ``off`` / ``observe``: retain legacy completion behavior.
           - ``alert``: the close still happens, but the resolution is labelled
@@ -853,11 +855,18 @@ class RunFinalizationMixin:
         if not run.task_id:
             return
         try:
-            from robothor.crm.dal import resolve_task as dal_resolve_task
             from robothor.crm.dal import update_task as dal_update_task
             from robothor.engine.feature_flags import run_verification_mode
             from robothor.engine.models import RunStatus
+            from robothor.engine.task_completion import (
+                close_run_task,
+                handed_off,
+                keep_completed_task_open,
+                read_run_task,
+            )
 
+            if handed_off(run):
+                return
             if run.status in _ERROR_STATUSES:
                 from robothor.engine.run_task_outcome import record_unsuccessful_run
 
@@ -866,18 +875,14 @@ class RunFinalizationMixin:
             if run.status != RunStatus.COMPLETED:
                 return
 
-            from robothor.engine.task_completion import keep_pending_task_open
-
-            if keep_pending_task_open(run):
+            task = read_run_task(run)
+            if keep_completed_task_open(run, task):
                 return
             mode = run_verification_mode()
             if mode in ("off", "observe"):
                 # Optional verification remains gated after the pending-work check.
-                dal_resolve_task(
-                    run.task_id,
-                    resolution=f"Run completed: {(run.output_text or '')[:200]}",
-                    agent_id=run.agent_id,
-                    tenant_id=run.tenant_id,
+                close_run_task(
+                    run, task, resolution=f"Run completed: {(run.output_text or '')[:200]}"
                 )
                 return
 
@@ -920,11 +925,8 @@ class RunFinalizationMixin:
                 return
 
             prefix = resolution_prefix(status)
-            dal_resolve_task(
-                run.task_id,
-                resolution=f"{prefix} Run completed: {(run.output_text or '')[:200]}",
-                agent_id=run.agent_id,
-                tenant_id=run.tenant_id,
+            close_run_task(
+                run, task, resolution=f"{prefix} Run completed: {(run.output_text or '')[:200]}"
             )
         except Exception as e:
             logger.warning("Auto-task update failed: %s", _sanitize(e))

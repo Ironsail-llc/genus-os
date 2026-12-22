@@ -448,8 +448,13 @@ def builtin_handlers() -> dict[str, Any]:
     return all_handlers
 
 
+#: Plugin tools their package declared outward, from the load below.
+_plugin_outward: frozenset[str] = frozenset()
+
+
 def _collect_handlers() -> dict[str, Any]:
     """Every tool the engine can dispatch: core's, then the plugins'."""
+    global _plugin_outward
     all_handlers = builtin_handlers()
 
     # Third-party tools, last and never over the top of ours. `reserved_names`
@@ -462,6 +467,7 @@ def _collect_handlers() -> dict[str, Any]:
     for failure in plugins.failures:
         logger.warning("Plugin %r not loaded: %s", failure.name, failure.reason)
     all_handlers.update(plugins.tools)
+    _plugin_outward = frozenset(plugins.outward)
     return all_handlers
 
 
@@ -481,6 +487,17 @@ def _get_handlers() -> dict[str, Any]:
         _handler_map = _collect_handlers()
         _handler_map_generation = current
     return _handler_map
+
+
+def plugin_outward_tools() -> frozenset[str]:
+    """Plugin tools their package declared outward, from the load that
+    registered them (built-in names reserved). Never raises."""
+    try:
+        _get_handlers()
+    except Exception as exc:  # noqa: BLE001 - one broken package is not an outage
+        logger.warning("plugin outward classification unavailable: %s", type(exc).__name__)
+        return frozenset()
+    return _plugin_outward
 
 
 #: An argument name looks like an identifier: short, no spaces. A KeyError on
@@ -852,6 +869,27 @@ async def _execute_tool(
             normalize_id_arguments(name, args)
             native_only = True
 
+    # ── Short ids in their full form, before admission fingerprints them ──
+    # A unique prefix of a task, note, person or company id names that record
+    # (robothor.crm.short_ids); rewriting it here makes a short and a full id
+    # the same action to the effect journal. Own tenant and native handler
+    # only: a call into another tenant, or an adapter-owned tool, keeps its
+    # arguments as sent. A restricted session is not offered other records'
+    # titles as candidates, so it keeps the full-id rule.
+    resolved_ids: dict[str, Any] = {}
+    if _short_ids_apply(name, args, ctx):
+        from robothor.crm import short_ids
+
+        try:
+            resolved_ids, refused = await asyncio.to_thread(
+                short_ids.resolve, name, args, ctx.tenant_id
+            )
+        except Exception:  # noqa: BLE001 - unresolved, the id guard refuses it as before
+            logger.warning("short id lookup failed; ids left as given", exc_info=True)
+            resolved_ids, refused = {}, None
+        if refused is not None:
+            return refused
+
     # ── A `tenant` argument: may this call act in that tenant? ──
     # Decided against the run's OWN context, before anything is reserved or
     # run. The swap itself happens around the handler (cross_tenant.run_handler).
@@ -874,14 +912,43 @@ async def _execute_tool(
         # is reserved under the arguments the handler is given.
         args, crossing = crossing.args, None
 
+    # ── An agent in shadow mode: an outward call is recorded, not run ──
+    from robothor.engine.agent_mode import shadowed
+
+    if (held := shadowed(name, args, agent_id=agent_id)) is not None:
+        return held
+
     from robothor.engine.runtime.effect_dispatch import invoke
 
-    return await invoke(
+    result = await invoke(
         name,
         args,
         ctx,
         lambda: _dispatch_admitted(name, args, ctx, crossing, native_only=native_only),
     )
+    if resolved_ids and isinstance(result, dict):
+        return {**result, "resolved_ids": resolved_ids}
+    return result
+
+
+def _short_ids_apply(name: str, args: dict[str, Any], ctx: ToolContext) -> bool:
+    """Whether a short record id in this call may be resolved (robothor.crm.short_ids)."""
+    from robothor.crm.tool_ids import CRM_TOOLS
+    from robothor.engine.tools import cross_tenant, get_registry
+
+    if name not in CRM_TOOLS or args.get(cross_tenant.TENANT_ARG) is not None:
+        return False
+    if get_registry().get_adapter_route(name):
+        return False
+    return not short_ids_restricted(ctx)
+
+
+def short_ids_restricted(ctx: ToolContext) -> bool:
+    """A session whose CRM reads are scoped: candidates could name hidden records."""
+    from robothor.engine.feature_flags import data_scoping_mode
+    from robothor.identity.scope import scope_for_query
+
+    return scope_for_query(data_scoping_mode(), ctx.identity) is not None
 
 
 async def _dispatch_admitted(

@@ -556,6 +556,10 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                         "default": "TODO",
                     },
                     "dueAt": {"type": "string", "description": "Due date (ISO 8601)"},
+                    "followUpAt": {
+                        "type": "string",
+                        "description": "ISO 8601 with timezone; emits task.due",
+                    },
                     "personId": {"type": "string", "description": "Person UUID to link"},
                     "companyId": {"type": "string", "description": "Company UUID to link"},
                     "assignedToAgent": {
@@ -600,44 +604,28 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "list_tasks",
-            "description": "List tasks, optionally filtered by status, person, agent, tags, or priority.",
+            "description": "List tasks with optional filters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "status": {"type": "string", "description": "Filter by status"},
-                    "personId": {"type": "string", "description": "Filter by person UUID"},
-                    "assignedToAgent": {
-                        "type": "string",
-                        "description": "Filter by assigned agent",
-                    },
-                    "createdByAgent": {"type": "string", "description": "Filter by creating agent"},
-                    "priority": {"type": "string", "description": "Filter by priority"},
+                    "status": {"type": "string"},
+                    "personId": {"type": "string"},
+                    "assignedToAgent": {"type": "string"},
+                    "createdByAgent": {"type": "string"},
+                    "priority": {"type": "string"},
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Filter by tags (containment)",
+                        "description": "Containment filter",
                     },
-                    "excludeResolved": {"type": "boolean", "description": "Exclude resolved tasks"},
-                    "requiresHuman": {
-                        "type": "boolean",
-                        "description": "Filter by requires_human flag (true/false)",
-                    },
-                    "overdue": {
-                        "type": "boolean",
-                        "description": "Only open tasks past their due time",
-                    },
+                    "excludeResolved": {"type": "boolean"},
+                    "requiresHuman": {"type": "boolean"},
+                    "overdue": {"type": "boolean", "description": "Open tasks past due"},
                     "unowned": {
                         "type": "boolean",
-                        "description": (
-                            "Only open tasks no agent owns, or that wait on a person "
-                            "(requires_human)"
-                        ),
+                        "description": "Open tasks unowned or awaiting human",
                     },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Max results (default 50)",
-                        "default": 50,
-                    },
+                    "limit": {"type": "integer", "default": 50},
                 },
             },
         },
@@ -652,19 +640,33 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "body": {"type": "string"},
                     "status": {"type": "string"},
                     "dueAt": {"type": "string"},
+                    "followUpAt": {
+                        "type": ["string", "null"],
+                        "description": "ISO 8601 tz; emits task.due; null clears",
+                    },
                     "personId": {"type": "string"},
                     "companyId": {"type": "string"},
-                    "assignedToAgent": {"type": "string", "description": "Reassign to agent"},
-                    "priority": {"type": "string", "description": "New priority"},
+                    "assignedToAgent": {"type": "string"},
+                    "priority": {"type": "string"},
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "New tags",
+                        "description": "Replaces all but escalation/case:*",
                     },
-                    "resolution": {"type": "string", "description": "Resolution summary"},
+                    "addTags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Add",
+                    },
+                    "removeTags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Remove",
+                    },
+                    "resolution": {"type": "string"},
                     "requiresHuman": {
                         "type": "boolean",
-                        "description": "If true, no automated process can resolve this task",
+                        "description": "Blocks automated resolve",
                     },
                 },
                 "required": ["id"],
@@ -672,39 +674,33 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "delete_task",
-            "description": "Delete a task from the CRM (soft delete).",
+            "description": "Soft-delete a CRM task.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"id": {"type": "string", "description": "Task UUID"}},
+                "properties": {"id": {"type": "string"}},
                 "required": ["id"],
             },
         },
         # CRM Task Coordination
         {
             "name": "resolve_task",
-            "description": "Mark a task as DONE with a resolution summary.",
+            "description": "Mark a task DONE with a resolution summary.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string", "description": "Task UUID"},
-                    "resolution": {
-                        "type": "string",
-                        "description": "What was done to complete the task",
-                    },
+                    "id": {"type": "string"},
+                    "resolution": {"type": "string"},
                 },
                 "required": ["id", "resolution"],
             },
         },
         {
             "name": "list_agent_tasks",
-            "description": "List tasks assigned to a specific agent, ordered by priority.",
+            "description": "List tasks for an agent, ordered by priority.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "agentId": {
-                        "type": "string",
-                        "description": "Agent ID to get tasks for",
-                    },
+                    "agentId": {"type": "string"},
                     "includeUnassigned": {
                         "type": "boolean",
                         "description": "Include unassigned tasks",
@@ -935,7 +931,11 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "create_message",
-            "description": "Create a message in a conversation.",
+            "description": (
+                "Create a message in a conversation. With externalId (the message's id in "
+                "the outside system) it is idempotent: the same id in the same conversation "
+                "returns the first message with created=false."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -943,13 +943,22 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "content": {"type": "string", "description": "Message content"},
                     "messageType": {
                         "type": "string",
-                        "description": "incoming or outgoing (default: outgoing)",
+                        "description": "Direction: incoming or outgoing (default: outgoing)",
                         "default": "outgoing",
                     },
                     "private": {
                         "type": "boolean",
                         "description": "Private note (default: false)",
                         "default": False,
+                    },
+                    "senderType": {
+                        "type": "string",
+                        "description": "Who wrote it, e.g. agent or contact",
+                    },
+                    "senderName": {"type": "string", "description": "Author's display name"},
+                    "externalId": {
+                        "type": "string",
+                        "description": "The message's id in the outside system",
                     },
                 },
                 "required": ["conversationId", "content"],
@@ -1415,8 +1424,13 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
 
     elif name == "create_task":
         from robothor.crm.dal import create_task
+        from robothor.crm.validation import parse_follow_up_at
 
+        follow_up_at, follow_up_error = parse_follow_up_at(arguments.get("followUpAt"))
+        if follow_up_error:
+            return {"error": follow_up_error}
         task_id = create_task(
+            follow_up_at=follow_up_at,
             title=arguments.get("title", ""),
             body=arguments.get("body"),
             status=arguments.get("status", "TODO"),
@@ -1440,11 +1454,12 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
         # (mirror of crm/bridge/routers/notes_tasks.py).
         if isinstance(task_id, dict) and "error" in task_id:
             return task_id
-        return (
-            {"id": task_id, "title": arguments.get("title", "")}
-            if task_id
-            else {"error": "Failed to create task"}
-        )
+        if not task_id:
+            return {"error": "Failed to create task"}
+        created: dict[str, Any] = {"id": task_id, "title": arguments.get("title", "")}
+        if follow_up_at is not None:
+            created["followUpAt"] = follow_up_at.isoformat()
+        return created
 
     elif name == "get_task":
         from robothor.crm.dal import get_task
@@ -1483,15 +1498,36 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             "assignedToAgent": "assigned_to_agent",
             "priority": "priority",
             "tags": "tags",
+            "addTags": "add_tags",
+            "removeTags": "remove_tags",
             "resolution": "resolution",
             "requiresHuman": "requires_human",
         }
+        from robothor.crm.task_tags import task_tag_args_error, task_update_result
+
+        bad = task_tag_args_error(arguments)
+        if bad is not None:
+            return bad
         kwargs = {
             dal_key: arguments[arg_key]
             for arg_key, dal_key in field_map.items()
             if arg_key in arguments
         }
-        return {"success": update_task(tid, **kwargs), "id": tid}
+        from robothor.crm.validation import update_succeeded
+
+        if "followUpAt" in arguments:
+            from robothor.crm.validation import parse_follow_up_at
+
+            follow_up_at, follow_up_error = parse_follow_up_at(arguments["followUpAt"])
+            if follow_up_error:
+                return {"error": follow_up_error}
+            kwargs["follow_up_at"] = follow_up_at  # None clears it
+        ok = update_task(tid, **kwargs)
+        updated = task_update_result(tid, ok)
+        if "follow_up_at" in kwargs and update_succeeded(ok):
+            when = kwargs["follow_up_at"]
+            updated["followUpAt"] = when.isoformat() if when is not None else None
+        return updated
 
     elif name == "delete_task":
         from robothor.crm.dal import delete_task
@@ -1648,6 +1684,9 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             content=arguments.get("content", ""),
             message_type=arguments.get("messageType", "outgoing"),
             private=arguments.get("private", False),
+            sender_type=arguments.get("senderType"),
+            sender_name=arguments.get("senderName"),
+            external_id=arguments.get("externalId"),
         )
         return dict(result) if result else {"error": "Failed to create message"}
 

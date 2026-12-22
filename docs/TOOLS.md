@@ -296,7 +296,7 @@ that could repeat it, **before anything is sent**:
 | The later write | Refused while the earlier one is uncertain? |
 |---|---|
 | The identical call (same tool, same arguments), in any request | Yes, until it is settled |
-| Any write in the same request, goal or goal family | Yes: the agent must not route around an action it just lost track of, and a goal's family is reconciled by the goal |
+| Any write in the same request, goal or goal family | Yes: the agent must not route around an action it just lost track of, and a goal's family is reconciled by the goal. A **reporting** tool is not held by this row (below) |
 | The same tool on the **same target** in a later request, however it is worded | Yes, for 24 hours for a tool nothing can read back; until settled for one that can |
 | The same tool on a **different** target, or any other tool, in a later request | No, when the tool declares its target; a tool that declares none waits on any later call of it, as every tool did before |
 
@@ -305,15 +305,52 @@ declares it for its own write tools ([Plugins](PLUGINS.md#a-write-tools-target-a
 Only a declared target narrows the fence: one guessed from the arguments would
 let a retry that adds a blank optional argument look like another target and
 go out twice, so core tools and undeclared plugin tools keep the whole-tool
-fence. A refusal says so plainly: the write was **not sent**, which earlier
+fence. The exception is the four CRM writes keyed by an outside reference,
+whose target the engine declares itself: `create_message` (`conversationId`,
+`externalId`), `create_conversation` (`externalSystem`, `externalId`) and
+`resolve_person_by_identifier` / `resolve_company_by_identifier` (`system`,
+`identifier`). An uncertain message in one conversation does not hold a message
+in another. A refusal says so plainly: the write was **not sent**, which earlier
 action it waits on (tool, target and time), and how that action is cleared.
+
+**What the agent can still do.** After an unknown outcome the agent can still
+report it: with `escalate_case` (hand the case to the manifest's `escalates_to`
+agent), `send_notification` (a note in another agent's inbox) or a task for a
+person (`create_task` with `requiresHuman: true` and no `assignedToAgent`;
+nothing starts on it). A task for an agent still waits: that agent could repeat
+the lost write. Reporting some other tool's write is not that write, so in the
+"same request, goal or goal family" row another tool's unknown write does not
+hold them back. Their own unknown calls still do, in every scope (request, goal
+and goal family): neither names a target, so any earlier unknown call of the
+same tool holds the next, however it is reworded, as does the identical call.
+Reads are never fenced. The reporting tools are a fixed core list
+(`REPORTING_TOOLS` and `is_report` in `robothor/engine/runtime/effects.py`); a
+plugin cannot add one.
 
 An uncertain write is settled by:
 
-- **A read-back.** `create_task`, `create_note`, and any plugin tool that
-  registers a verifier, are read back right after the uncertain call and by
-  the engine's periodic sweep. A read-back that finds the write applied or
+- **A read-back.** `create_task`, `create_note`, the four CRM reference writes
+  above, and any plugin tool that registers a verifier, are read back right
+  after the uncertain call and by the engine's periodic sweep. A CRM reference
+  write is looked up by its reference: found is applied (the row comes back with
+  `created: false`), not found is not applied, since the DAL makes one row per
+  reference however often it is called. A `create_message` with no
+  `externalId` has nothing to look up, so it is treated like any write that
+  cannot be read back: fenced for 24 hours, then expired by the sweep. A read-back that finds the write applied or
   definitely not applied clears it; one that cannot tell leaves it.
+  `create_task` and `create_note` are looked up by the id reserved for the
+  call. A row with it, deleted or not, is applied. No row is not applied once
+  no transaction of the original write is still open: before it begins, the
+  write records on the call that it takes this path; it then holds a lock for
+  its whole transaction, and checks just before it commits that the call has
+  not been settled, rolling back if it has. So an insert still in flight is
+  never settled, and one that starts later cannot land. A call without that
+  record (a cross-tenant or adapter-routed one, which writes elsewhere) is
+  never settled by absence.
+- **The write itself.** A `create_task` or `create_note` whose statement fails
+  before its transaction commits reports `applied: false`: nothing was
+  written, so it settles at once and fences nothing. Only a failure at or after
+  commit (the connection lost while committing) is left uncertain.
 - **An operator.** `genus effects list` shows a tenant's unresolved writes
   (tool, target, when). Having checked the other system,
   `genus effects resolve <effect-id> --outcome applied|not-applied --reason "..."`
@@ -354,6 +391,25 @@ push gets what the tool's deadline leaves after its other steps (at most 70s;
 instead of being cancelled mid-flight. A deadline too short to push and verify
 refuses before sending anything and names `tool_timeout_seconds`.
 
+## Tools that act outside the platform
+
+Some tools reach a person or write in an external system: the connected
+mail, calendar and chat writes, tracker and code-host writes, `git_push`,
+`create_pull_request`, `claude_code_publish`, `pr_review_finalize`,
+`pr_review_work`, `make_call`, `send_file`, `escalate_case`, `mcp_call_tool`,
+`federation_trigger`, `org_tool_write`, `run_workflow`, `browser` and the
+desktop input tools (`OUTWARD_TOOLS` in `robothor/engine/tools/constants.py`).
+Four more kinds count: a `create_task` or `update_task` call that names an
+agent in `assignedToAgent` (it starts that agent's run on the task), a plugin
+tool its plugin declares `outward`, an MCP adapter tool its bundle did not
+declare read-only, and an `exec` or
+`execute_code` call the act/observe classifier reads as a remote write (an
+HTTP POST/PUT/PATCH/DELETE, a body sent to a host). An
+agent in `shadow` mode records these calls instead of running them and gets a
+`{"shadow": true, "executed": false, ...}` result; every other tool runs as
+usual ([Agent Builder](AGENT_BUILDER.md#shadow-mode)). A new built-in tool
+that sends or writes outside the platform belongs in that set.
+
 ## The catalogue
 
 ### Cases: `list_tasks` with `overdue` and `unowned`
@@ -375,6 +431,36 @@ what the `crm.cases_overdue` doctor check counts
 not the total. Neither counts a task snoozed until a future follow-up. Use
 `list_my_tasks` for an agent's own inbox. The convention (field mapping, hand-offs) is the "Cases" section of
 `docs/CRM_DATA_FABRIC.md`.
+
+### Follow-ups: `followUpAt` on `create_task` and `update_task`
+
+`followUpAt` sets when to come back to a task: an ISO 8601 date-time with a
+timezone, such as `2026-01-05T09:00:00Z`. Until then the task is snoozed out of
+the queues. When the time passes, the engine emits one `task.due` event on the
+`crm` stream, which a workflow hook can start on
+([Event bus](event-bus.md#a-task-falls-due-taskdue)). On `update_task` a new
+time moves it and arms the event again; `null` or an empty string clears it.
+A time without a timezone, or one that does not parse, is refused with an
+error naming `followUpAt`, and nothing is written. Both tools return the time
+they stored as `followUpAt`.
+
+### Escalation: `escalate_case`
+
+`escalate_case` hands a case to the agent the caller's manifest names in
+`escalates_to`. It creates a CRM task assigned to that agent, tagged
+`escalation` (plus any `tags` given), with `summary` and the `case` object (as
+JSON) in its body, linked to `personId` and `companyId` when given, and returns
+`{id, assigned_to_agent, created}`. Pass `caseKey`, your key for the case (a
+ticket or record key). The task is then tagged `case:<key>`. While this agent
+has an open escalation for that key, a repeat returns it with `created: false`
+instead of a second task, including one snoozed until a follow-up. Without
+`caseKey` every call creates a new task, since tags are categories, not cases.
+That agent starts when its manifest hooks
+`crm` / `task.assigned` for itself ([Event Bus](event-bus.md#a-task-assigned-to-an-agent-starts-it)).
+With no `escalates_to` it returns an error and creates nothing. An agent with
+no `tools_allowed` list gets it only when its manifest has `escalates_to`. Use it
+rather than `create_task` when the case belongs to whoever this agent escalates
+to: the manifest, not the model, names the target.
 
 ### Sales intelligence (`sales_*`)
 
@@ -2352,6 +2438,47 @@ person, and `find_person_by_identifier` answers `found=false` for anyone else.
 Companies are not scoped. Plugins that sync an organization chart use the DAL upserts directly
 (`upsert_company_by_identifier`, `upsert_person_by_identifier`).
 
+### CRM record ids: full or a unique short id
+
+A CRM tool that takes a task, note, person or company id also accepts a short id: a prefix of at least 8 hex characters that names exactly one live record of that type in the tenant. The call then acts on that record, and the result's `resolved_ids` shows the full id it used.
+
+- **Several matches, or none:** refused, listing up to five `candidates` (full id, a prefix that tells them apart, title).
+- **A full id that does not exist** but whose first 8 characters match a record: refused, naming that record. It is never replaced.
+- **Refusals** report `applied: false` and fence nothing.
+- **Delete and merge tools** take only the full id.
+- **Conversation ids** are integers and stay as they are.
+
+### The CRM as the record of an agent's work: `create_conversation`, `create_message`, `resolve_*_by_identifier`
+
+A ticket or thread in another system is a CRM conversation, the case is a note,
+the open work is a task. Every write is keyed by the outside system's id, so a
+retried call finds what the first one made, and nothing is matched by name.
+
+| Tool | Use it to | Not |
+|---|---|---|
+| `resolve_person_by_identifier` | Find or create the person an outside system knows by an id (`system`, `identifier`, optional `firstName`, `lastName`, `email`, `phone`). Same id, same person; two people with one name and different ids stay two. An existing person is returned unchanged: the name fields only fill a new row (`firstName` defaults to the identifier). Returns `{id, created, deleted, person}`; a soft-deleted match is `deleted=true` with `person=null` and is not restored. | `create_person`, which always makes a new row, and `get_contact_360(identifier=…)`, which falls back to a name search. |
+| `resolve_company_by_identifier` | The same for a company (`system`, `identifier`, optional `name`, `domainName`). Returns `{id, created, deleted, company}`. | `create_company`, which takes no outside id. `find_company_by_identifier` stays the read-only lookup. |
+| `create_conversation` | Open a conversation for a person and/or a company (`personId`, `companyId`, at least one) with `subject`, a `channel` label (default `agent`) and the reference `externalSystem` + `externalId`. The same reference in the same tenant returns the existing conversation, unchanged, with `created=false`. Returns `{id, created, conversation}`; the conversation carries `subject`, `externalRef` and `companyId`. | Opening one per message: one ticket, one conversation. |
+| `create_message` | Add a message: `conversationId`, `content`, `messageType` (direction: `incoming` / `outgoing`), and optionally `senderType` (who wrote it, e.g. `agent`, `contact`), `senderName` and `externalId` (the message's id in the outside system). The same `externalId` in the same conversation returns the first message with `created=false`. A conversation outside the caller's tenant is refused. | |
+
+**Linking the case note and the open task.** Notes and tasks have no
+conversation column. Put both on the conversation's person or company and name
+the conversation in them:
+
+- the case note: `create_note` with the same `personId` / `companyId`, a title
+  such as `Conversation 42: refund request`, and the outside reference in the body;
+- the open task: `create_task` with the same `personId` / `companyId` and the tag
+  `conversation:42`. `list_tasks(tags=["conversation:42"])` finds it again.
+
+All four tools are writes: read-only roles may not call them, and a benchmark
+run outside the sandbox tenant is refused. Under `ROBOTHOR_DATA_SCOPING=enforce`
+a restricted session may open a conversation only for its own person, is
+refused when the reference already belongs to a conversation it cannot see
+(without being told whose), may add messages only to conversations it can see,
+and may not call the two `resolve_*` tools at all. A conversation that names a
+company is not org-general: with no person on it, a restricted session does not
+see it.
+
 ### Storing a memory: `store_memory`
 
 `store_memory` takes `content` (and optionally `content_type`) and stores it
@@ -2811,12 +2938,55 @@ silently dropping the flag, so the model acts on it:
 > (money or signature). This is yours to do: do it, or assign it to an agent
 > that can.
 
-`update_task` judges the tags the task will carry after the call: the `tags`
-sent in the same call, else the task's current tags. Clearing the flag is never
+`update_task` judges the tags the task will carry after the call: the task's
+current tags with this call's `tags`, `removeTags` and `addTags` applied (see
+[Editing a task's tags](#editing-a-tasks-tags)). Clearing the flag is never
 refused. Absent or empty = the platform default, no restriction. The floor is
 enforced in the engine's tool handlers, which every agent run crosses; the
 `robothor-memory` MCP server used by the operator's own Claude sessions has no
 authenticated agent identity and stays unrestricted.
+
+### Editing a task's tags
+
+`update_task` takes three tag arguments. Use `addTags` / `removeTags` to change
+a task's tags: they apply to the tags the task carries now, so the rest stay.
+`tags` is the full list and replaces them.
+
+| Argument | Effect |
+|----------|--------|
+| `addTags: [..]` | Appends each tag the task does not already carry |
+| `removeTags: [..]` | Removes the named tags, and only those |
+| `tags: [..]` | Replaces the task's tags with this list, engine-owned tags kept |
+
+**Together** they apply in one order: `tags` (when sent) sets the base list,
+then `removeTags` removes from it, then `addTags` appends to it. A tag named in
+both `removeTags` and `addTags` ends up present. Order is kept and no tag is
+listed twice; tags compare exactly, case included. The read and the write run
+in one transaction holding the task's row lock, so two concurrent edits do not
+lose each other's tags.
+
+**Engine-owned tags** are tags the engine reads back: `escalation` and any tag
+starting `case:` (how a repeat escalation finds the open task for its case).
+A task that carries one keeps it through an agent's `tags` and `removeTags`.
+Dropping one on purpose is for the operator or engine code that means to close
+the loop by hand: the bridge's `PATCH /api/tasks/{id}` takes
+`allowDroppingEngineTags: true`, and the DAL's `update_task` takes
+`allow_dropping_engine_tags=True`. The agent tool and the MCP server do not
+offer it. The set is defined once, in
+`robothor/crm/task_tags.py` (`ENGINE_OWNED_TAGS`, `ENGINE_OWNED_TAG_PREFIXES`);
+code that writes or matches those tags imports it from there.
+
+A call that touches tags returns the task's tags after the edit and the
+engine-owned tags it kept that it would otherwise have dropped:
+
+```json
+{"success": true, "id": "<task id>", "tags": ["thread", "escalation"], "kept_engine_tags": ["escalation"]}
+```
+
+A call without tag arguments returns `{"success": ..., "id": ...}` as before.
+A tag argument that is not a list of strings is refused before anything is
+written. The same tag arguments and result apply to the MCP server's
+`update_task` and to the bridge's `PATCH /api/tasks/{id}`.
 
 ---
 

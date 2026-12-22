@@ -102,6 +102,8 @@ def test_readback_preserves_unresolved_or_foreign_effects(crm_records, case):
         else (replace(auth, user_id="foreign") if case == "foreign-user" else auth)
     )
     reconcile_record(str(row["id"]), caller)
+    # No task has the reserved id, but nothing shows the write took the
+    # keyed, locked path, so its absence proves nothing.
     expected = "uncertain" if case == "missing-record" else "dispatching"
     assert effects.read(ctx, row["id"])["state"] == expected
 

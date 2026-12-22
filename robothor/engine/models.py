@@ -122,6 +122,9 @@ class AgentHook:
     include_payload: bool = False
     # When the agent is already running, retry the event instead of dropping it
     requeue_if_busy: bool = False
+    # Payload fields (dotted paths allowed) the event must carry with these
+    # exact values; empty fires on stream and event type alone
+    match: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -306,6 +309,9 @@ class AgentConfig:
     id: str
     name: str
     description: str = ""
+    # "live" (acts), "shadow" (runs; outward tool calls are recorded, not run)
+    # or "off" (does not run). See robothor/engine/agent_mode.py.
+    mode: str = "live"
 
     # Models
     model_primary: str = ""
@@ -390,6 +396,8 @@ class AgentConfig:
 
     # Metadata
     reports_to: str = ""
+    # The agent escalate_case hands a case to ("" when the manifest names none)
+    escalates_to: str = ""
     department: str = ""
     task_protocol: bool = False
     auto_task: bool = False  # Engine auto-creates/manages CRM task per run
@@ -414,7 +422,9 @@ class AgentConfig:
     warmup_peer_agents: list[str] = field(default_factory=list)
 
     # LLM parameters
-    temperature: float = 0.3
+    # None: unset in the manifest, so the endpoint's default for the model
+    # applies, else the engine's (endpoints.request_temperature).
+    temperature: float | None = None
     max_iterations: int = 20  # soft check-in interval (not a hard cap)
     safety_cap: int = 0  # optional max iterations (0 = disabled unless manifest opts in)
     # Progress-based hang detector, off by default. See HeartbeatConfig
@@ -636,6 +646,10 @@ class AgentRun:
     # and why; stamped by the runner once the run's identity is resolved.
     capability_tier: str = ""
     capability_tier_reason: str = ""
+    # The run's effective agent mode, "live" / "shadow" / "off" (agent_mode.py),
+    # once resolved; "" for a run refused before that. Persisted in
+    # runtime_context["mode"] and handed to later workflow steps as steps.<id>.mode.
+    agent_mode: str = ""
     agent_id: str = ""
 
     trigger_type: TriggerType = TriggerType.MANUAL
@@ -980,6 +994,7 @@ class WorkflowTriggerDef:
     timezone: str = "America/New_York"
     requeue_if_busy: bool = False  # hook only: re-add an event that found the workflow running
     concurrent: bool = False  # runs of the workflow take no run lock and never skip as busy
+    match: dict[str, Any] = field(default_factory=dict)  # hook only: payload fields that must equal
 
 
 @dataclass
@@ -1022,6 +1037,8 @@ class WorkflowStepResult:
     tool_output: dict[str, Any] | None = None
     condition_branch: str | None = None
     error_message: str | None = None
+    # An agent step's effective mode (AgentRun.agent_mode); None for other types.
+    mode: str | None = None
     duration_ms: int = 0
     started_at: datetime | None = None
     completed_at: datetime | None = None

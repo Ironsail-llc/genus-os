@@ -17,7 +17,7 @@ import ipaddress
 import json
 import logging
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -97,6 +97,32 @@ class EndpointSpec:
     supports_thinking: bool = False
     input_cost_per_token: float = 0.0
     output_cost_per_token: float = 0.0
+    #: Request defaults per upstream model id, per mode (``thinking`` /
+    #: ``thinking_off``). See :func:`apply_endpoint_kwargs`.
+    model_defaults: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
+
+
+#: The engine's own sampling temperature, used when neither the agent manifest
+#: nor the endpoint's ``model_defaults`` sets one.
+DEFAULT_TEMPERATURE = 0.3
+
+#: ``model_defaults`` modes: a normal call, and the engine's reduced
+#: (thinking-off) re-ask.
+_DEFAULT_MODES = ("thinking", "thinking_off")
+_NUMERIC_DEFAULTS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+    }
+)
+#: Not OpenAI parameters: sent in ``extra_body`` so they reach the wire body
+#: of an OpenAI-compatible server as top-level fields.
+_EXTRA_BODY_DEFAULTS = frozenset({"top_k", "min_p", "repetition_penalty", "chat_template_kwargs"})
 
 
 _CACHE_LOCK = threading.RLock()
@@ -249,6 +275,56 @@ def _parse_positive_int(raw: Any, default: int, ep_id: str, field: str) -> int:
     return value
 
 
+def _parse_model_block(block: Any) -> dict[str, dict[str, Any]] | None:
+    """One model's ``{thinking: {...}, thinking_off: {...}}``, or None when invalid."""
+    if not isinstance(block, dict) or set(block) - set(_DEFAULT_MODES):
+        return None
+    parsed: dict[str, dict[str, Any]] = {}
+    for mode, params in block.items():
+        if not isinstance(params, dict):
+            return None
+        for key, value in params.items():
+            if key == "chat_template_kwargs":
+                if not isinstance(value, dict):
+                    return None
+            elif (
+                key not in _NUMERIC_DEFAULTS
+                or isinstance(value, bool)
+                or not isinstance(value, (int, float))
+            ):
+                return None
+        parsed[str(mode)] = dict(params)
+    return parsed
+
+
+def _parse_model_defaults(raw: Any, ep_id: str) -> dict[str, dict[str, dict[str, Any]]]:
+    """Parse ``model_defaults``; an invalid model block is warned about and ignored."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        logger.warning(
+            "Endpoint %s has invalid model_defaults %r (expected a mapping of model id "
+            "to settings); ignoring it",
+            ep_id,
+            raw,
+        )
+        return {}
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for model, block in raw.items():
+        parsed = _parse_model_block(block)
+        if parsed is None:
+            logger.warning(
+                "Endpoint %s has invalid model_defaults for model %r (modes: thinking, "
+                "thinking_off; settings: %s, chat_template_kwargs); ignoring them",
+                ep_id,
+                model,
+                ", ".join(sorted(_NUMERIC_DEFAULTS)),
+            )
+            continue
+        out[str(model).strip()] = parsed
+    return out
+
+
 def _infer_locality(
     protocol: EndpointProtocol,
     base_url: str,
@@ -382,6 +458,7 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
         supports_thinking=supports_thinking,
         input_cost_per_token=input_cost,
         output_cost_per_token=output_cost,
+        model_defaults=_parse_model_defaults(raw.get("model_defaults"), ep_id),
     )
 
 
@@ -675,6 +752,43 @@ def endpoint_thinking_kwargs(
     return {}
 
 
+def _endpoint_model_defaults(model: str, *, reduced: bool) -> dict[str, Any]:
+    """The endpoint's request defaults for ``model`` in this call's mode, or ``{}``."""
+    resolved = resolve_endpoint(model)
+    if resolved is None:
+        return {}
+    spec, upstream = resolved
+    block = spec.model_defaults.get(upstream) or {}
+    return block.get("thinking_off" if reduced else "thinking") or {}
+
+
+def request_temperature(model: str, temperature: float | None, *, reduced: bool = False) -> float:
+    """The temperature to send: the caller's, else the endpoint's, else the engine's."""
+    if temperature is not None:
+        return temperature
+    value = _endpoint_model_defaults(model, reduced=reduced).get("temperature")
+    return float(value) if value is not None else DEFAULT_TEMPERATURE
+
+
+def _apply_model_defaults(
+    defaults: dict[str, Any], kwargs: dict[str, Any], *, reduced: bool
+) -> None:
+    """Fill what the caller left unset from the endpoint's ``model_defaults``, in place."""
+    extra_body = dict(kwargs.get("extra_body") or {})
+    for key, value in defaults.items():
+        if key == "chat_template_kwargs":
+            tpl = {**value, **dict(extra_body.get(key) or {})}
+            if reduced:
+                tpl["enable_thinking"] = False
+            extra_body[key] = tpl
+        elif key in _EXTRA_BODY_DEFAULTS:
+            extra_body.setdefault(key, value)
+        else:
+            kwargs.setdefault(key, value)
+    if extra_body:
+        kwargs["extra_body"] = extra_body
+
+
 _KEYLESS_LITELLM_PREFIXES = ("bedrock/", "vertex_ai/", "ollama/", "ollama_chat/")
 
 
@@ -753,6 +867,11 @@ def apply_endpoint_kwargs(
                 "which is not configured or has no available keys"
             )
         kwargs["api_key"] = key
+
+    defaults = spec.model_defaults.get(upstream) or {}
+    mode_defaults = defaults.get("thinking_off" if reduced else "thinking")
+    if mode_defaults:
+        _apply_model_defaults(mode_defaults, kwargs, reduced=reduced)
 
     dialect = spec.reasoning_dialect
     if dialect is ReasoningDialect.NONE:
