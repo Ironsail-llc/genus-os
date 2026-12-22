@@ -40,6 +40,20 @@ TOOL_CALL = {
 }
 ASKS_FOR_THE_TOOL = {"role": "assistant", "content": None, "tool_calls": [TOOL_CALL]}
 
+#: Addresses of OpenAI and of Azure OpenAI (commercial, US government, regional), by the
+#: endpoint id they have here.
+THEIR_OWN = {
+    "openai": "https://us.api.openai.com/v1",
+    "azure": "https://example.openai.azure.com/openai/v1",
+    "azure-services": "https://example.cognitiveservices.azure.com/openai/v1",
+    "azure-foundry": "https://example.services.ai.azure.com/openai/v1",
+    "azure-region": "https://eastus.api.cognitive.microsoft.com/openai/v1",
+    "gov": "https://example.openai.azure.us/openai/v1",
+    "gov-services": "https://example.cognitiveservices.azure.us/openai/v1",
+    "gov-foundry": "https://example.services.ai.azure.us/openai/v1",
+    "gov-region": "https://virginia.api.cognitive.microsoft.us/openai/v1",
+}
+
 
 def _endpoints(own_address: str) -> str:
     def spec(name: str, base_url: str, *models: str, **more: Any) -> dict[str, Any]:
@@ -57,9 +71,8 @@ def _endpoints(own_address: str) -> str:
         [
             spec("own", own_address, *own, "responses/gpt-6.2-sol", "openai/gpt-6.2-sol"),
             spec("library", own_address, "openai/gpt-6.2-sol", protocol="litellm"),
-            spec("openai", "https://us.api.openai.com/v1", "gpt-6.2-sol"),
-            spec("azure", "https://example.openai.azure.com/openai/v1", "gpt-6.2-sol"),
-            spec("foundry", "https://example.services.ai.azure.com/openai/v1", "gpt-6.2-sol"),
+            spec("machine", "https://gateway.eastus.cloudapp.azure.com/v1", "gpt-6.2-sol"),
+            *(spec(name, address, "gpt-6.2-sol") for name, address in THEIR_OWN.items()),
         ]
     )
 
@@ -77,6 +90,23 @@ def server(monkeypatch):
         yield stub
     reset_endpoints_cache()
     set_reasoning_effort("medium")
+
+
+@pytest.fixture
+def outgoing(monkeypatch, server):
+    """Address and body of every request, caught before it leaves."""
+    monkeypatch.setattr(litellm, "drop_params", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-test-key")
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    left: list[tuple[str, dict[str, Any]]] = []
+
+    async def caught(_client, req, **_kwargs):
+        left.append((str(req.url), json.loads(await req.aread())))
+        return httpx.Response(404, request=req, json={"error": {"message": "caught"}})
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", caught)
+    return left
 
 
 async def _turn(model: str, tools: Any, *, streamed: bool = False) -> Any:
@@ -239,32 +269,22 @@ async def test_a_model_listed_by_its_responses_name_is_called_there(monkeypatch,
 
 
 @pytest.mark.parametrize(
-    ("model", "url"),
+    ("model", "address"),
     [
-        ("openai/gpt-6.2-sol", "https://api.openai.com/v1/responses"),
-        ("endpoint/openai/gpt-6.2-sol", "https://us.api.openai.com/v1/responses"),
-        (
-            "endpoint/azure/gpt-6.2-sol",
-            "https://example.openai.azure.com/openai/v1/responses",
-        ),
-        (
-            "endpoint/foundry/gpt-6.2-sol",
-            "https://example.services.ai.azure.com/openai/v1/responses",
-        ),
+        ("openai/gpt-6.2-sol", "https://api.openai.com/v1"),
+        *((f"endpoint/{name}/gpt-6.2-sol", address) for name, address in THEIR_OWN.items()),
     ],
 )
-async def test_openais_own_addresses_keep_the_responses_path(monkeypatch, server, model, url):
-    monkeypatch.setattr(litellm, "drop_params", True)
-    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-test-key")
-    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
-        monkeypatch.delenv(name, raising=False)
-    left: list[tuple[str, dict[str, Any]]] = []
-
-    async def caught(_client, req, **_kwargs):
-        left.append((str(req.url), json.loads(await req.aread())))
-        return httpx.Response(404, request=req, json={"error": {"message": "caught"}})
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", caught)
+async def test_openais_own_addresses_keep_the_responses_path(outgoing, model, address):
     await _turn(model, TOOLS)
-    assert {address for address, _ in left} == {url}
-    assert left[0][1]["reasoning"] == {"effort": "medium"}
+    assert {url for url, _ in outgoing} == {f"{address}/responses"}
+    assert outgoing[0][1]["reasoning"] == {"effort": "medium"}
+
+
+async def test_a_gateway_on_a_machine_in_azure_has_an_address_of_its_own(outgoing):
+    await _turn("endpoint/machine/gpt-6.2-sol", TOOLS)
+    assert {url for url, _ in outgoing} == {
+        "https://gateway.eastus.cloudapp.azure.com/v1/chat/completions"
+    }
+    assert outgoing[0][1]["tools"] == TOOLS
+    assert outgoing[0][1]["reasoning_effort"] == "medium"
