@@ -288,7 +288,7 @@ class TestTheEngineSOwnRoutes:
     """``/api/workflows``, which existed before and has no person behind it."""
 
     async def test_the_list_shows_the_schedule_in_force_and_a_pause(self, app):
-        schedule = {"cron": "30 14 * * *", "timezone": "Europe/London", **AS_ALICE}
+        schedule = {"cron": "30 14 * * *", "timezone": "Europe/London", **SHIPPED, **AS_ALICE}
         await _call(app, "PUT", f"{BASE}/nightly-report/schedule", schedule)
         await _call(app, "POST", f"{BASE}/order-flow/pause", AS_ALICE)
         # The bridge's token controls the engine; this list takes a reader's.

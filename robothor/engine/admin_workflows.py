@@ -39,7 +39,12 @@ class Asked(BaseModel):
     acting_from: StrictStr | None = None
 
 
-class ScheduleAsked(Asked):
+class ScheduleSeen(Asked):
+    #: The ``stamp`` of the schedule the person had before them.
+    written_from: StrictStr
+
+
+class ScheduleAsked(ScheduleSeen):
     cron: StrictStr
     timezone: StrictStr
 
@@ -112,17 +117,23 @@ def register(app: FastAPI, workflow_engine: Any = None, scheduler: Any = None) -
         workflow_id: str, body: ScheduleAsked, request: Request
     ) -> dict[str, Any]:
         actor = await admin(request, body)
-        return await answer(
+        change = schedules.reschedule(
+            scheduler,
             workflow_id,
-            schedules.reschedule(scheduler, workflow_id, body.cron, body.timezone, actor.user_id),
+            body.cron,
+            body.timezone,
+            actor.user_id,
+            written_from=body.written_from,
         )
+        return await answer(workflow_id, change)
 
     @router.delete("/{workflow_id}/schedule")
     async def use_shipped_schedule(
-        workflow_id: str, body: Asked, request: Request
+        workflow_id: str, body: ScheduleSeen, request: Request
     ) -> dict[str, Any]:
         """Go back to the schedule in the workflow's file."""
         await admin(request, body)
-        return await answer(workflow_id, schedules.use_shipped(scheduler, workflow_id))
+        change = schedules.use_shipped(scheduler, workflow_id, written_from=body.written_from)
+        return await answer(workflow_id, change)
 
     app.include_router(router)

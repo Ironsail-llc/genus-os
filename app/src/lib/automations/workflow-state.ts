@@ -14,6 +14,8 @@ export type Mark = { by: string; by_name: string; at: string };
 export type WorkflowSchedule = {
   cron: string;
   timezone: string;
+  /** Sent back with a change of this schedule, which is refused once another is in force. */
+  stamp: string;
   /** When the engine will run it next. */
   next_run: string | null;
   /** The deployment sets this schedule, so nobody changes it here. */

@@ -200,6 +200,7 @@ def _schedule(engine: WorkflowEngine, scheduler: Any, wf: WorkflowDef, mark: Any
     return {
         "cron": in_force.cron,
         "timezone": in_force.timezone,
+        "stamp": workflow_schedule.stamp(in_force),
         "next_run": at.isoformat() if at else None,
         "managed": scheduler is not None and workflow_schedule.managed(scheduler, wf.id),
         "set": said and {key: said[key] for key in ("by", "by_name", "at")},

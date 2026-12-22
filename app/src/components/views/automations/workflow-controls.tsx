@@ -22,6 +22,9 @@ import { absoluteTime, relativeTime } from "@/lib/inbox/pending";
  * written beside it. The bridge and the engine each decide again who may.
  */
 
+/** What the form holds; `written_from` is the schedule that was in force when it was opened. */
+type ScheduleEdit = { cron: string; timezone: string; written_from: string };
+
 const inWords = (s: { cron: string; timezone: string }) => `${describeCron(s.cron)} (${s.timezone})`;
 
 /** When something was done: never "in a minute", which a browser clock behind the server's gives. */
@@ -48,7 +51,7 @@ export function WorkflowControls({
 }) {
   const id = state.workflow_id;
   const { busyRow, rowErrors, rowNotes, setRowNote, act } = useRowActions();
-  const [edit, setEdit] = useState<{ cron: string; timezone: string } | null>(null);
+  const [edit, setEdit] = useState<ScheduleEdit | null>(null);
   const busy = busyRow !== null;
   const { paused, resumed, waiting, schedule } = state;
 
@@ -132,9 +135,10 @@ export function WorkflowControls({
             variant="ghost"
             size="xs"
             aria-expanded={edit !== null}
-            onClick={() =>
-              setEdit(edit ? null : { cron: schedule.cron, timezone: schedule.timezone })
-            }
+            onClick={() => {
+              const { cron, timezone, stamp } = schedule;
+              setEdit(edit ? null : { cron, timezone, written_from: stamp });
+            }}
           >
             <CalendarClock aria-hidden />
             Schedule
@@ -151,7 +155,10 @@ export function WorkflowControls({
           onSave={() => void change("PUT", "schedule", "Schedule saved.", edit)}
           onShipped={
             schedule.set
-              ? () => void change("DELETE", "schedule", "Back to the shipped schedule.")
+              ? () =>
+                  void change("DELETE", "schedule", "Back to the shipped schedule.", {
+                    written_from: edit.written_from,
+                  })
               : null
           }
         />
@@ -214,9 +221,9 @@ function ScheduleForm({
   onShipped,
 }: {
   id: string;
-  edit: { cron: string; timezone: string };
+  edit: ScheduleEdit;
   busy: boolean;
-  onEdit: (edit: { cron: string; timezone: string } | null) => void;
+  onEdit: (edit: ScheduleEdit | null) => void;
   onSave: () => void;
   /** Go back to the schedule in the workflow's file; null when that is in force. */
   onShipped: (() => void) | null;

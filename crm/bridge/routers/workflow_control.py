@@ -27,7 +27,13 @@ router = APIRouter(prefix="/api/workflows", tags=["workflows"])
 _ENGINE = "/api/admin/workflows"
 
 
-class ScheduleBody(BaseModel):
+class ScheduleSeen(BaseModel):
+    #: The ``stamp`` of the schedule the person had before them. The engine
+    #: refuses the change when another one is in force by now.
+    written_from: StrictStr
+
+
+class ScheduleBody(ScheduleSeen):
     cron: StrictStr
     timezone: StrictStr
 
@@ -103,9 +109,16 @@ async def reschedule(workflow_id: str, body: ScheduleBody, request: Request) -> 
 
 
 @router.delete("/{workflow_id}/schedule")
-async def use_shipped_schedule(workflow_id: str, request: Request) -> dict[str, Any]:
+async def use_shipped_schedule(
+    workflow_id: str, body: ScheduleSeen, request: Request
+) -> dict[str, Any]:
     """Go back to the schedule in the workflow's file."""
     require_tenant_admin(request)
     return await _change(
-        request, "workflow.use_shipped_schedule", workflow_id, "DELETE", "schedule"
+        request,
+        "workflow.use_shipped_schedule",
+        workflow_id,
+        "DELETE",
+        "schedule",
+        **body.model_dump(),
     )

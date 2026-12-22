@@ -74,6 +74,23 @@ def shipped(wf: WorkflowDef) -> WorkflowTriggerDef | None:
     return next((t for t in wf.triggers if t.type == "cron" and t.cron), None)
 
 
+def stamp(schedule: Schedule | WorkflowTriggerDef) -> str:
+    """What a page gives back to say which schedule its change was made from."""
+    return f"{schedule.cron} {schedule.timezone}"
+
+
+async def _check_unchanged(
+    edits: WorkflowEdits, workflow_id: str, own: WorkflowTriggerDef, written_from: str | None
+) -> None:
+    now = (await edits.refresh(workflow_id)).schedule or own
+    if written_from is not None and written_from != stamp(now):
+        raise ManifestError(
+            409,
+            f"the schedule was changed meanwhile and is now {now.cron} ({now.timezone}); "
+            "open it again to change that one",
+        )
+
+
 def _changeable(owner: Any, workflow_id: str) -> tuple[CronScheduler, WorkflowTriggerDef]:
     """The live scheduler and the workflow's own schedule, if it can be changed."""
     live: CronScheduler | None = resolve_scheduler(owner)
@@ -93,15 +110,25 @@ def _changeable(owner: Any, workflow_id: str) -> tuple[CronScheduler, WorkflowTr
 
 
 async def reschedule(
-    owner: CronScheduler | None, workflow_id: str, cron: str, timezone: str, by: str
+    owner: CronScheduler | None,
+    workflow_id: str,
+    cron: str,
+    timezone: str,
+    by: str,
+    *,
+    written_from: str | None = None,
 ) -> Schedule:
-    """Set the workflow's schedule. Refused when nothing would ever run on it."""
-    live, _ = _changeable(owner, workflow_id)
+    """Set the workflow's schedule. Refused when nothing would ever run on it, and
+    when the schedule it was ``written_from`` (:func:`stamp`) is not in force any
+    more."""
+    live, own = _changeable(owner, workflow_id)
 
     async def change() -> Schedule:
         edits: WorkflowEdits = live.workflow_engine.edits
-        saved = await edits.set_schedule(workflow_id, cron, timezone, by)
-        apply(live, workflow_id)
+        async with edits.scheduling:
+            await _check_unchanged(edits, workflow_id, own, written_from)
+            saved = await edits.set_schedule(workflow_id, cron, timezone, by)
+            apply(live, workflow_id)
         return saved
 
     # Shielded: a request that ends early must not leave the file and the
@@ -109,15 +136,19 @@ async def reschedule(
     return await asyncio.shield(change())
 
 
-async def use_shipped(owner: CronScheduler | None, workflow_id: str) -> Schedule | None:
+async def use_shipped(
+    owner: CronScheduler | None, workflow_id: str, *, written_from: str | None = None
+) -> Schedule | None:
     """Go back to the schedule in the workflow's file. None: it was in force."""
     live, own = _changeable(owner, workflow_id)
     await asyncio.to_thread(check_schedule, own.cron, own.timezone)
 
     async def change() -> Schedule | None:
         edits: WorkflowEdits = live.workflow_engine.edits
-        dropped = await edits.drop_schedule(workflow_id)
-        apply(live, workflow_id)
+        async with edits.scheduling:
+            await _check_unchanged(edits, workflow_id, own, written_from)
+            dropped = await edits.drop_schedule(workflow_id)
+            apply(live, workflow_id)
         return dropped
 
     return await asyncio.shield(change())

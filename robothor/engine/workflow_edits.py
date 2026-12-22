@@ -117,6 +117,9 @@ class WorkflowEdits:
         self._states: dict[str, WorkflowState] = {}
         self._changed: dict[str, asyncio.Event] = {}
         self._lock = asyncio.Lock()
+        #: Held by whoever changes a schedule, from looking at the one in force
+        #: until the new one is (``workflow_schedule``).
+        self.scheduling = asyncio.Lock()
 
     # ─── Reading ─────────────────────────────────────────────────────
 
