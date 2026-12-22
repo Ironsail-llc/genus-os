@@ -106,12 +106,96 @@ class TestPause:
 
 
 @pytest.mark.asyncio
+class TestSchedule:
+    async def test_a_schedule_says_who_and_when(self, edits):
+        assert edits.schedule(WF) is None
+        saved = await edits.set_schedule(WF, "0 7 * * 1-5", "Europe/London", ALICE)
+        assert edits.schedule(WF) == saved
+        assert (saved.cron, saved.timezone, saved.by) == ("0 7 * * 1-5", "Europe/London", ALICE)
+        assert saved.at.endswith("+00:00")
+        assert edits.schedule("another-flow") is None
+
+    async def test_a_restart_reads_it_back(self, edits):
+        await edits.set_schedule(WF, "0 7 * * *", "UTC", ALICE)
+        saved = await edits.set_schedule(WF, "0 8 * * *", "UTC", BOB)
+        assert _restarted(edits).schedule(WF) == saved
+
+    async def test_dropping_it_leaves_nothing_behind(self, edits):
+        saved = await edits.set_schedule(WF, "0 7 * * *", "UTC", ALICE)
+        assert await edits.drop_schedule(WF) == saved
+        assert edits.schedule(WF) is None
+        assert _files(edits.workspace) == []
+        assert await edits.drop_schedule(WF) is None
+
+    async def test_a_pause_and_a_schedule_leave_each_other_alone(self, edits):
+        saved = await edits.set_schedule(WF, "0 7 * * *", "UTC", ALICE)
+        assert not edits.ever_paused(WF)
+        await edits.pause(WF, BOB)
+        await edits.resume(WF, BOB)
+        assert edits.schedule(WF) == saved
+        await edits.pause(WF, BOB)
+        await edits.drop_schedule(WF)
+        assert edits.paused(WF).by == BOB
+        assert _restarted(edits).state(WF) == edits.state(WF)
+
+    @pytest.mark.parametrize(
+        ("cron", "timezone", "says"),
+        [
+            ("", "UTC", "5"),
+            ("0 7 * *", "UTC", "5"),
+            ("@daily", "UTC", "5"),
+            ("0 25 * * *", "UTC", "25"),
+            ("every day at 7", "UTC", "5"),
+            ("0 7 * * 9", "UTC", "9"),
+            ("0 0 30 2 *", "UTC", "never"),
+            ("0 7 * * *", "", "time zone"),
+            ("0 7 * * *", "Europe/Nowhere", "Europe/Nowhere"),
+            ("0 7 * * *", "../../etc/passwd", "time zone"),
+            ("0 7 * * *", None, "time zone"),
+            (None, "UTC", "5"),
+        ],
+    )
+    async def test_a_schedule_that_cannot_run_is_refused_with_the_reason(
+        self, edits, cron, timezone, says
+    ):
+        before = await edits.set_schedule(WF, "0 6 * * *", "UTC", ALICE)
+        with pytest.raises(ManifestError) as refused:
+            await edits.set_schedule(WF, cron, timezone, BOB)
+        assert refused.value.status_code == 422
+        assert says in str(refused.value.detail)
+        assert edits.schedule(WF) == before
+        assert _restarted(edits).schedule(WF) == before
+
+    @pytest.mark.parametrize(
+        "text", ["{ torn", "[]", '{"cron": "0 7 * *", "timezone": "UTC", "by": "", "at": ""}']
+    )
+    async def test_one_that_cannot_be_read_leaves_the_files_own_in_force(self, edits, text, caplog):
+        await edits.set_schedule(WF, "0 7 * * *", "UTC", ALICE)
+        (path,) = _files(edits.workspace)
+        path.write_text(text)
+        assert _restarted(edits).schedule(WF) is None
+        assert WF in caplog.text
+
+    async def test_two_at_once_leave_the_file_and_the_engine_saying_the_same(self, edits):
+        await asyncio.gather(
+            *(edits.set_schedule(WF, f"{m} 7 * * *", "UTC", ALICE) for m in range(10))
+        )
+        assert _restarted(edits).schedule(WF) == edits.schedule(WF)
+
+
+@pytest.mark.asyncio
 class TestWhereItIsKept:
     @pytest.mark.parametrize("bad", NOT_IDS)
     async def test_an_id_that_is_not_a_plain_name_is_refused(self, edits, bad):
-        with pytest.raises(ManifestError) as refused:
-            await edits.pause(bad, ALICE)
-        assert refused.value.status_code == 422
+        for change in (
+            edits.pause(bad, ALICE),
+            edits.resume(bad, ALICE),
+            edits.set_schedule(bad, "0 7 * * *", "UTC", ALICE),
+            edits.drop_schedule(bad),
+        ):
+            with pytest.raises(ManifestError) as refused:
+                await change
+            assert refused.value.status_code == 422
         assert not [p for p in edits.workspace.rglob("*") if p.is_file()]
 
     async def test_a_linked_directory_is_not_written_through(self, edits, tmp_path_factory):
@@ -132,13 +216,16 @@ class TestWhereItIsKept:
             ("brain", "workflows")
         ]
 
-    @pytest.mark.parametrize("change", ["pause", "resume"])
+    @pytest.mark.parametrize("change", ["pause", "resume", "set_schedule"])
     async def test_the_file_is_written_off_the_event_loop(self, edits, monkeypatch, change):
         await warm_executor()
         await edits.pause("another-flow", ALICE)
         probe = SlowProbe(asyncio.get_running_loop())
         monkeypatch.setattr("robothor.engine.manifest_store.write_atomically", probe)
-        await getattr(edits, change)("another-flow" if change == "resume" else WF, ALICE)
+        if change == "set_schedule":
+            await edits.set_schedule(WF, "0 7 * * *", "UTC", ALICE)
+        else:
+            await getattr(edits, change)("another-flow" if change == "resume" else WF, ALICE)
         await probe.settle()
         probe.assert_loop_free()
 

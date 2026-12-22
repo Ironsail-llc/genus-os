@@ -1,0 +1,214 @@
+"""The schedule a workflow runs on: the one in its file, or the one an admin set in its place."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+import yaml
+
+from robothor.engine import leader
+from robothor.engine import workflow_schedule as schedules
+from robothor.engine.config import EngineConfig
+from robothor.engine.manifest_store import ManifestError
+from robothor.engine.models import RunStatus
+from robothor.engine.scheduler import CronScheduler
+from robothor.engine.workflow import WorkflowEngine
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+WF = "nightly-report"
+ALICE = "11111111-1111-4111-8111-111111111111"
+SHIPPED = {"type": "cron", "cron": "0 6 * * *", "timezone": "America/New_York"}
+
+
+def _ship(workspace: Path, *triggers: dict[str, Any], workflow_id: str = WF) -> None:
+    path = workspace / "docs" / "workflows" / f"{workflow_id}.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    steps = [{"id": "s", "type": "noop"}]
+    path.write_text(yaml.safe_dump({"id": workflow_id, "triggers": list(triggers), "steps": steps}))
+
+
+async def _start(workspace: Path) -> CronScheduler:
+    """The scheduler as an engine's start leaves it, except that no job fires by itself."""
+    config = EngineConfig(
+        workspace=workspace, manifest_dir=workspace / "docs" / "agents", tenant_id="test-tenant"
+    )
+    engine = WorkflowEngine(config, runner=MagicMock())
+    engine.load_workflows(workspace / "docs" / "workflows")
+    engine.execute = AsyncMock(  # type: ignore[method-assign]
+        return_value=SimpleNamespace(
+            status=RunStatus.COMPLETED, duration_ms=1, error_message=None, total_cost_usd=0.0
+        )
+    )
+    cron = CronScheduler(config, MagicMock(), workflow_engine=engine)
+    await cron._register_workflow_cron_jobs()
+    cron.scheduler.start(paused=True)
+    return cron
+
+
+def _fires(cron: CronScheduler, workflow_id: str = WF) -> list[tuple[str, str]]:
+    """Each job of the workflow: the local time and the zone it next fires at."""
+    return [
+        (f"{job.next_run_time:%H:%M}", str(job.next_run_time.tzinfo))
+        for job in cron.scheduler.get_jobs()
+        if tuple(job.args) == (workflow_id,)
+    ]
+
+
+async def _fire(cron: CronScheduler, workflow_id: str = WF) -> None:
+    """What the scheduler does when the job's time has come."""
+    job = cron.scheduler.get_job(f"workflow:{workflow_id}")
+    await job.func(*job.args)
+
+
+@pytest.fixture
+async def cron(tmp_path):
+    _ship(tmp_path, SHIPPED)
+    started = await _start(tmp_path)
+    yield started
+    started.scheduler.shutdown(wait=False)
+
+
+@pytest.fixture
+def ha(monkeypatch):
+    """Two replicas share a workspace; this one is the leader unless a test says otherwise."""
+    monkeypatch.setenv("ROBOTHOR_HA_LEADER_ENABLED", "1")
+    elector = MagicMock(is_leader=MagicMock(return_value=True))
+    monkeypatch.setattr(leader, "_elector", elector)
+    return elector
+
+
+@pytest.mark.asyncio
+class TestReschedule:
+    async def test_it_fires_at_the_new_time_and_not_at_the_old_one(self, cron):
+        assert _fires(cron) == [("06:00", "America/New_York")]
+        saved = await schedules.reschedule(cron, WF, "30 14 * * *", "Europe/London", ALICE)
+        assert (saved.cron, saved.timezone, saved.by) == ("30 14 * * *", "Europe/London", ALICE)
+        assert _fires(cron) == [("14:30", "Europe/London")]
+        await _fire(cron)
+        cron.workflow_engine.execute.assert_awaited_once()
+        assert cron.workflow_engine.execute.await_args.kwargs["trigger_type"] == "cron"
+
+    async def test_a_restart_and_a_newer_shipped_file_keep_it(self, cron, tmp_path):
+        await schedules.reschedule(cron, WF, "30 14 * * *", "Europe/London", ALICE)
+        _ship(tmp_path, {**SHIPPED, "cron": "0 5 * * *"})
+        again = await _start(tmp_path)
+        assert _fires(again) == [("14:30", "Europe/London")]
+
+    async def test_going_back_puts_the_shipped_schedule_in_force(self, cron, tmp_path):
+        await schedules.reschedule(cron, WF, "30 14 * * *", "Europe/London", ALICE)
+        assert (await schedules.use_shipped(cron, WF)).cron == "30 14 * * *"
+        assert _fires(cron) == [("06:00", "America/New_York")]
+        assert _fires(await _start(tmp_path)) == [("06:00", "America/New_York")]
+        assert await schedules.use_shipped(cron, WF) is None
+
+    async def test_one_schedule_takes_the_place_of_several(self, cron, tmp_path):
+        """A workflow has one job, so of several shipped schedules one runs at most."""
+        engine = cron.workflow_engine
+        engine.get_workflow(WF).triggers.append(engine.get_workflow(WF).triggers[0])
+        await schedules.reschedule(cron, WF, "30 14 * * *", "UTC", ALICE)
+        assert _fires(cron) == [("14:30", "UTC")]
+        assert [t.cron for _, t in engine.get_workflows_for_cron()] == ["30 14 * * *"]
+
+    async def test_a_workflow_whose_own_schedule_never_registered_can_be_given_a_working_one(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr("robothor.engine.alerts.alert", AsyncMock())
+        _ship(tmp_path, {**SHIPPED, "cron": "not a cron"})
+        cron = await _start(tmp_path)
+        assert _fires(cron) == []
+        await schedules.reschedule(cron, WF, "30 14 * * *", "UTC", ALICE)
+        assert _fires(cron) == [("14:30", "UTC")]
+
+    async def test_the_triggers_in_force_name_the_schedule_that_runs(self, cron):
+        engine = cron.workflow_engine
+        wf = engine.get_workflow(WF)
+        assert [t.cron for t in engine.triggers(wf)] == ["0 6 * * *"]
+        await schedules.reschedule(cron, WF, "30 14 * * *", "UTC", ALICE)
+        assert [(t.cron, t.timezone) for t in engine.triggers(wf)] == [("30 14 * * *", "UTC")]
+        assert wf.triggers[0].cron == "0 6 * * *", "the shipped definition stays as it is"
+
+    async def test_it_says_when_it_runs_next(self, cron):
+        await schedules.reschedule(cron, WF, "30 14 * * *", "UTC", ALICE)
+        at = schedules.next_run(cron, WF)
+        assert isinstance(at, datetime)
+        assert f"{at:%H:%M}" == "14:30"
+        assert schedules.next_run(cron, "another-flow") is None
+
+
+@pytest.mark.asyncio
+class TestRefused:
+    async def test_a_schedule_that_cannot_run_changes_nothing(self, cron):
+        with pytest.raises(ManifestError) as refused:
+            await schedules.reschedule(cron, WF, "0 25 * * *", "UTC", ALICE)
+        assert refused.value.status_code == 422
+        assert _fires(cron) == [("06:00", "America/New_York")]
+
+    async def test_an_unknown_workflow(self, cron):
+        with pytest.raises(ManifestError) as refused:
+            await schedules.reschedule(cron, "another-flow", "0 7 * * *", "UTC", ALICE)
+        assert refused.value.status_code == 404
+
+    async def test_a_workflow_without_a_schedule_is_not_given_one(self, tmp_path):
+        _ship(tmp_path, {"type": "hook", "stream": "example", "event_type": "order.created"})
+        cron = await _start(tmp_path)
+        with pytest.raises(ManifestError) as refused:
+            await schedules.reschedule(cron, WF, "0 7 * * *", "UTC", ALICE)
+        assert refused.value.status_code == 409
+        assert "schedule" in str(refused.value.detail)
+        assert _fires(cron) == []
+        assert not (tmp_path / "brain").exists()
+
+    async def test_a_schedule_the_deployment_manages(self, cron, tmp_path):
+        """``FleetSchedules`` verifies the job it made; another trigger would stop it."""
+        job = cron.scheduler.get_job(f"workflow:{WF}")
+        job.modify(func=AsyncMock())
+        with pytest.raises(ManifestError) as refused:
+            await schedules.reschedule(cron, WF, "0 7 * * *", "UTC", ALICE)
+        assert refused.value.status_code == 409
+        assert _fires(cron) == [("06:00", "America/New_York")]
+        assert not (tmp_path / "brain").exists()
+
+    async def test_an_engine_without_a_scheduler(self, monkeypatch):
+        monkeypatch.setattr("robothor.engine.daemon._ACTIVE_SCHEDULER", None)
+        with pytest.raises(ManifestError) as refused:
+            await schedules.reschedule(None, WF, "0 7 * * *", "UTC", ALICE)
+        assert refused.value.status_code == 503
+
+
+@pytest.mark.asyncio
+class TestMoreThanOneReplica:
+    async def test_the_leader_follows_a_schedule_set_on_another_replica(self, ha, cron, tmp_path):
+        other = await _start(tmp_path)
+        await schedules.reschedule(other, WF, "30 14 * * *", "UTC", ALICE)
+        assert _fires(cron) == [("06:00", "America/New_York")]
+        follow = cron.scheduler.get_job(schedules.FOLLOW_JOB)
+        await follow.func(*follow.args)
+        assert _fires(cron) == [("14:30", "UTC")]
+        await schedules.use_shipped(other, WF)
+        await follow.func(*follow.args)
+        assert _fires(cron) == [("06:00", "America/New_York")]
+
+    async def test_the_old_time_starts_nothing_once_another_replica_changed_it(
+        self, ha, cron, tmp_path
+    ):
+        other = await _start(tmp_path)
+        await schedules.reschedule(other, WF, "30 14 * * *", "UTC", ALICE)
+        await _fire(cron)  # the old time comes round before this replica has looked
+        cron.workflow_engine.execute.assert_not_awaited()
+        assert _fires(cron) == [("14:30", "UTC")]
+        await _fire(cron)
+        cron.workflow_engine.execute.assert_awaited_once()
+
+    async def test_only_the_leader_runs_the_schedule(self, ha, cron):
+        ha.is_leader.return_value = False
+        await _fire(cron)
+        cron.workflow_engine.execute.assert_not_awaited()
+
+    async def test_one_replica_has_nobody_to_follow(self, cron):
+        assert cron.scheduler.get_job(schedules.FOLLOW_JOB) is None
