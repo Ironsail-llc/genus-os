@@ -34,6 +34,7 @@ from robothor.engine.tests.test_operator_access import (  # noqa: F401 - fixture
     BOB,
     ELSEWHERE,
     HERE,
+    ROOM,
     _telegram,
     _web,
     call,
@@ -41,6 +42,7 @@ from robothor.engine.tests.test_operator_access import (  # noqa: F401 - fixture
 )
 from robothor.engine.tests.test_operator_instructions import workspace  # noqa: F401 - fixture
 from robothor.engine.tools.dispatch import builtin_handlers
+from robothor.rooms.run_context import RoomRun, room_run_scope
 
 READ, UPDATE, RESTORE = (
     "read_agent_instructions",
@@ -225,10 +227,17 @@ def _a_former_admin(records: Any, call: Any) -> Any:  # noqa: F811
     return ctx
 
 
+def _an_admin_in_a_group(records: Any, call: Any) -> Any:  # noqa: F811
+    records.telegram_user()
+    return call(_telegram(), TriggerType.TELEGRAM, detail="chat:-1001|sender:Alice")
+
+
 NOT_ALLOWED = {
     "a member in the main agent's chat": _a_member,
     "an admin of another tenant": _an_admin_elsewhere,
     "an admin whose role was taken away during the session": _a_former_admin,
+    "an admin in a shared room": _carrying_the_admin(detail=f"webchat:{ROOM}"),
+    "an admin in a group chat": _an_admin_in_a_group,
     "a webhook": _carrying_the_admin(TriggerType.WEBHOOK),
     "a schedule": _carrying_the_admin(TriggerType.CRON),
     "a workflow": _carrying_the_admin(TriggerType.WORKFLOW),
@@ -280,6 +289,14 @@ def test_every_tool_behind_the_access_rule_asks_it_first(records, call, workspac
     for tool in sorted(OPERATOR_ACCESS_TOOLS):
         answer = asyncio.run(builtin_handlers()[tool]({}, member))
         assert answer["error"] == operator_access.refusal(member), tool
+
+
+@pytest.mark.parametrize("tool", TOOLS)
+def test_the_room_a_run_answers_in_is_known_where_the_tools_run(alice, tool):
+    """They ask the rule in a thread of their own."""
+    with room_run_scope(RoomRun.for_session(HERE, ROOM)):
+        assert "chat of your own" in _use(alice, tool)["error"]
+    assert "refused" not in _use(alice, tool)
 
 
 # ─── Two people, one text ────────────────────────────────────────────

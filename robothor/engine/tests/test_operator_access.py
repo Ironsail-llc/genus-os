@@ -4,8 +4,9 @@ The rule admits one case: an owner or admin of this engine's tenant, asking the
 main agent in a chat, in the run that message started, whose role still says so
 when the call is made. Every other way a tool call can come about is refused
 here, one test each: the runs nobody drives, the runs that carry an admin's
-identity without the admin, the words of somebody else in the admin's run, the
-people who are not an admin, and the admins who are not one any more.
+identity without the admin, the words of somebody else in the admin's run or
+conversation, the people who are not an admin, and the admins who are not one
+any more.
 
 The calls are built the way the engine builds them (``run_execute_kwargs`` from
 a registered session), and the people are rows behind the real resolvers, so
@@ -30,12 +31,16 @@ from robothor.engine.models import TriggerType
 from robothor.engine.session import AgentSession
 from robothor.engine.tools.dispatch import ToolContext, run_execute_kwargs
 from robothor.identity import IdentityContext, resolve_identity, resolvers
+from robothor.rooms.keys import room_session_key
+from robothor.rooms.run_context import RoomRun, room_run_scope
 
 HERE, PARENT, ELSEWHERE = "acme", "acme-parent", "acme-other"
+MAIN = "agent:main:primary"
 ALICE = "11111111-1111-4111-8111-111111111111"
 BOB = "22222222-2222-4222-8222-222222222222"
 ALICE_PERSON = "33333333-3333-4333-8333-333333333333"
 ALICE_TELEGRAM = "4001"
+ROOM = room_session_key("main", "44444444-4444-4444-8444-444444444444")
 
 CHATS = {TriggerType.WEBCHAT, TriggerType.TELEGRAM, TriggerType.IDE}
 
@@ -160,6 +165,8 @@ def records(row_security: bool, monkeypatch: pytest.MonkeyPatch) -> Any:
         "robothor.engine.permissions._get_child_tenants", lambda t: rows.children.get(t, [])
     )
     monkeypatch.setenv("ROBOTHOR_TENANT_ID", HERE)
+    monkeypatch.delenv("ROBOTHOR_TELEGRAM_CHAT_ID", raising=False)
+    monkeypatch.delenv("ROBOTHOR_PER_USER_SESSIONS", raising=False)
     users.clear_cache()
     resolvers.clear_cache()
     yield rows
@@ -168,6 +175,15 @@ def records(row_security: bool, monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 # ─── A tool call, as the engine hands one to a handler ───────────────
+
+
+def own_chat(trigger: TriggerType, user_id: str) -> str | None:
+    """What a channel writes as the run's detail for a person alone with the agent."""
+    if trigger == TriggerType.WEBCHAT:
+        return f"webchat:agent:main:user:{user_id}"
+    if trigger == TriggerType.TELEGRAM:
+        return f"chat:{ALICE_TELEGRAM}|sender:Alice"
+    return None
 
 
 @pytest.fixture
@@ -186,10 +202,13 @@ def call() -> Any:
         detail: str | None = None,
         **run_fields: Any,
     ) -> ToolContext:
+        user_id = user_id or (identity.identifier if identity else "service:probe")
+        if detail is None:
+            detail = own_chat(trigger, user_id)
         session = AgentSession(agent_id, trigger, detail, tenant_id=tenant_id)
         session.identity = identity
         run = session.run
-        run.user_id = user_id or (identity.identifier if identity else "service:probe")
+        run.user_id = user_id
         run.user_role = user_role or (identity.role if identity else "service")
         for name, value in run_fields.items():
             setattr(run, name, value)
@@ -260,7 +279,31 @@ def test_an_owner_or_admin_on_telegram_passes(records, call, role):
 
 def test_an_approved_plan_runs_as_the_admin_who_asked(records, call):
     records.account()
-    assert operator_access.refusal(call(_web(), detail="plan-exec:one")) is None
+    records.telegram_user()
+    web = call(_web(), detail=f"plan-exec:agent:main:user:{ALICE}")
+    telegram = call(_telegram(), TriggerType.TELEGRAM, detail=f"plan-exec:{ALICE_TELEGRAM}")
+    assert operator_access.refusal(web) is None
+    assert operator_access.refusal(telegram) is None
+
+
+@pytest.mark.parametrize("default_chat", ["", ALICE_TELEGRAM])
+def test_the_owners_main_conversation_is_their_own(records, call, monkeypatch, default_chat):
+    """The dashboard's and the operator's Telegram chat are one conversation. Only
+    an owner reaches it: everybody else has their own (``per_user_sessions_mode``)."""
+    monkeypatch.setenv("ROBOTHOR_TELEGRAM_CHAT_ID", default_chat)
+    records.account(role="owner")
+    records.telegram_user("owner")
+    assert operator_access.refusal(call(_web(), detail=f"webchat:{MAIN}")) is None
+    assert operator_access.refusal(call(_telegram(), TriggerType.TELEGRAM)) is None
+
+
+def test_an_owner_who_picks_the_main_agent_is_in_a_chat_of_their_own(records, call, monkeypatch):
+    """Where another agent answers by default, the main conversation is that agent's."""
+    monkeypatch.setattr(
+        "robothor.engine.chat._config", SimpleNamespace(main_session_key="agent:helper:primary")
+    )
+    records.account(role="owner")
+    assert operator_access.refusal(call(_web(), detail=f"webchat:{MAIN}")) is None
 
 
 # ─── Refused: not the main agent ─────────────────────────────────────
@@ -372,6 +415,88 @@ def test_an_admin_may_steer_the_run_they_started(records, call):
     session.steer("mine too")
     session.steer("and this", by_sender=True)
     assert "new message" in _refused(ctx)
+
+
+# ─── Refused: a conversation other people write in ───────────────────
+
+
+@pytest.mark.parametrize("role", ["owner", "admin"])
+def test_a_shared_room_is_refused_whoever_asks(records, call, role):
+    """The model reads what everybody wrote there: an admin's "please carry on"
+    would save a member's change under the admin's name, and a member can type a
+    line that looks like the admin's."""
+    records.account(role=role)
+    with room_run_scope(RoomRun.for_session(HERE, ROOM)):
+        assert "chat of your own" in _refused(call(_web(), detail=f"webchat:{ROOM}"))
+        assert "chat of your own" in _refused(call(_web(), detail=f"plan-exec:{ROOM}"))
+    assert operator_access.refusal(call(_web())) is None
+
+
+def test_either_sign_of_a_shared_room_is_enough(records, call):
+    records.account()
+    assert "chat of your own" in _refused(call(_web(), detail=f"webchat:{ROOM}"))
+    with room_run_scope(RoomRun.for_session(HERE, ROOM)):
+        assert "chat of your own" in _refused(call(_web()))
+
+
+@pytest.mark.parametrize("detail", ["chat:-1001|sender:Alice", "plan-exec:-1001"])
+def test_a_group_chat_is_refused_whoever_asks(records, call, detail):
+    records.telegram_user("owner")
+    ctx = call(_telegram(), TriggerType.TELEGRAM, detail=detail)
+    assert "chat of your own" in _refused(ctx)
+
+
+@pytest.mark.parametrize(
+    ("trigger", "detail"),
+    [
+        # An owner may name any session: a member's, a group's, another channel's.
+        (TriggerType.WEBCHAT, f"webchat:agent:main:user:{BOB}"),
+        (TriggerType.WEBCHAT, "webchat:telegram:-1001"),
+        (TriggerType.WEBCHAT, "webchat:slack:C1"),
+        (TriggerType.WEBCHAT, "webchat:"),
+        (TriggerType.WEBCHAT, "a turn that does not say where"),
+        (TriggerType.TELEGRAM, "chat:unknown|sender:Alice"),
+        (TriggerType.TELEGRAM, f"resume:{ALICE_TELEGRAM}"),
+    ],
+)
+def test_a_conversation_that_is_not_known_to_be_their_own_is_refused(
+    records, call, trigger, detail
+):
+    records.account(role="owner")
+    records.telegram_user("owner")
+    person = _web() if trigger == TriggerType.WEBCHAT else _telegram()
+    assert "chat of your own" in _refused(call(person, trigger, detail=detail))
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        # Everybody in the dashboard writes in the one main conversation.
+        ("ROBOTHOR_PER_USER_SESSIONS", "off"),
+        ("ROBOTHOR_PER_USER_SESSIONS", "observe"),
+        # The operator's Telegram chat, whose words are in it too, is a group.
+        ("ROBOTHOR_TELEGRAM_CHAT_ID", "-1001"),
+    ],
+)
+def test_the_main_conversation_is_refused_where_others_write_in_it(
+    records, call, monkeypatch, setting, value
+):
+    records.account(role="owner")
+    monkeypatch.setenv(setting, value)
+    assert "chat of your own" in _refused(call(_web(), detail=f"webchat:{MAIN}"))
+    # Their own one stays theirs.
+    assert operator_access.refusal(call(_web())) is None
+
+
+def test_the_operators_telegram_chat_is_refused_where_everybody_shares_it(
+    records, call, monkeypatch
+):
+    monkeypatch.setenv("ROBOTHOR_TELEGRAM_CHAT_ID", ALICE_TELEGRAM)
+    monkeypatch.setenv("ROBOTHOR_PER_USER_SESSIONS", "off")
+    records.telegram_user("owner")
+    assert "chat of your own" in _refused(call(_telegram(), TriggerType.TELEGRAM))
+    monkeypatch.setenv("ROBOTHOR_TELEGRAM_CHAT_ID", "4002")
+    assert operator_access.refusal(call(_telegram(), TriggerType.TELEGRAM)) is None
 
 
 # ─── Refused: a person who is not an owner or admin ──────────────────
