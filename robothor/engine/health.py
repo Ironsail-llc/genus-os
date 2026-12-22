@@ -1751,21 +1751,16 @@ def create_health_app(
         if paused is not None:
             return {"error": paused.why()}
 
-        # Execute in background
-        import asyncio
-
+        from robothor.engine import workflow_control
         from robothor.engine.auth import request_context
 
         auth = request_context(request)
-
-        asyncio.create_task(
-            workflow_engine.execute(
-                workflow_id=workflow_id,
-                trigger_type="manual",
-                trigger_detail="api",
-                user_id=auth.user_id,
-                user_role=auth.role,
-            )
+        await workflow_control.start(
+            workflow_engine,
+            workflow_id,
+            wait=0,
+            trigger_type="manual",
+            trigger_detail="api" if auth.is_service else f"user:{auth.user_id}",
         )
         return {"status": "started", "workflow_id": workflow_id}
 

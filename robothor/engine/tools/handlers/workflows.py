@@ -144,9 +144,8 @@ async def _handle_run_workflow(args: dict[str, Any], ctx: ToolContext) -> dict[s
         return {"error": "wait_seconds must be an integer"}
 
     agent_id = getattr(ctx, "agent_id", "") or "unknown"
-    # The run is the workflow's, exactly as a cron or hook run is, under its own
-    # service identity. The caller is attributed by trigger_detail and the
-    # tool-call audit; RBAC on run_workflow decides who may start one.
+    # The caller is attributed by trigger_detail and the tool-call audit; RBAC on
+    # run_workflow decides who may start one.
     return await workflow_control.start(
         engine,
         workflow_id,
@@ -154,8 +153,6 @@ async def _handle_run_workflow(args: dict[str, Any], ctx: ToolContext) -> dict[s
         trigger_type="agent",
         trigger_detail=f"agent:{agent_id}:{getattr(ctx, 'run_id', '')}",
         initial_context={"event": {"payload": payload}},
-        user_id=f"service:workflow:{workflow_id}",
-        user_role="service",
     )
 
 

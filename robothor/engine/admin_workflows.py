@@ -88,7 +88,7 @@ def register(app: FastAPI, workflow_engine: Any = None, scheduler: Any = None) -
 
     @router.post("/{workflow_id}/run")
     async def run(workflow_id: str, body: Asked, request: Request) -> dict[str, Any]:
-        """Run it once, now, as the person who asked."""
+        """Run it once, now. The run is recorded as started by the person who asked."""
         actor = await admin(request, body)
         try:
             control.known(workflow_engine, workflow_id)
@@ -100,8 +100,6 @@ def register(app: FastAPI, workflow_engine: Any = None, scheduler: Any = None) -
             wait=control.START_GRACE_SECONDS,
             trigger_type="manual",
             trigger_detail=f"user:{actor.user_id}",
-            user_id=actor.user_id,
-            user_role=actor.role,
         )
         if started["status"] == "paused":
             raise HTTPException(409, started["reason"])

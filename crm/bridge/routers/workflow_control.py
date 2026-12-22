@@ -89,7 +89,7 @@ async def resume(workflow_id: str, request: Request) -> dict[str, Any]:
 
 @router.post("/{workflow_id}/run")
 async def run(workflow_id: str, request: Request) -> dict[str, Any]:
-    """Run it once, now, as the person who asked."""
+    """Run it once, now. The run is recorded as started by the person who asked."""
     require_tenant_admin(request)
     return await _change(request, "workflow.run", workflow_id, "POST", "run")
 

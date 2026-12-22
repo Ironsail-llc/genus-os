@@ -70,20 +70,37 @@ async def resume(engine: WorkflowEngine | None, workflow_id: str, by: str) -> Ma
 
 
 async def start(
-    engine: WorkflowEngine, workflow_id: str, *, wait: float, **execution: Any
+    engine: WorkflowEngine,
+    workflow_id: str,
+    *,
+    wait: float,
+    trigger_type: str,
+    trigger_detail: str,
+    initial_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Start a run in the background and say what became of it after ``wait`` seconds.
 
-    The run is not the caller's: it goes on when the request or the agent's turn
-    ends. It gets a fresh context for the same reason; in an agent's it would
-    inherit that run's admission of effects while its steps carry no agent run
-    id, and every write step would be refused.
+    The run is the workflow's, as one on its schedule is: it has the workflow's
+    own service identity, the only one some of its tools accept. Who started it
+    is in ``trigger_detail``.
+
+    It goes on when the request or the agent's turn ends. It gets a fresh context
+    for the same reason; in an agent's it would inherit that run's admission of
+    effects while its steps carry no agent run id, and every write step would be
+    refused.
     """
     run_id = str(uuid.uuid4())
+    execution = engine.execute(
+        workflow_id=workflow_id,
+        run_id=run_id,
+        trigger_type=trigger_type,
+        trigger_detail=trigger_detail,
+        initial_context=initial_context,
+        user_id=f"service:workflow:{workflow_id}",
+        user_role="service",
+    )
     task = contextvars.Context().run(
-        get_task_registry().spawn,
-        engine.execute(workflow_id=workflow_id, run_id=run_id, **execution),
-        name=f"workflow:{workflow_id}:{run_id}",
+        get_task_registry().spawn, execution, name=f"workflow:{workflow_id}:{run_id}"
     )
     # asyncio.wait never cancels what it waits on: running out of patience
     # here leaves the run going in the background.
