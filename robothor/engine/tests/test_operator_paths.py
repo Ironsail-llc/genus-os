@@ -159,6 +159,13 @@ REFUSED = {
         "for f in $(find brain/agents -name '*.md'); do cp notes.md $f; done",
         "find brain/agents -name '*.md' | while read -r f; do cp notes.md \"$f\"; done",
         "for d in brain/*; do rm -rf $d; done",
+        "F=$(grep -rl Bob brain/agents); sed -i.bak s/Bob/Eve/ $F",
+        'sed -i.bak s/Bob/Eve/ "$(grep -rl Bob brain/agents | head -n 1)"',
+        "sed -i.bak s/Bob/Eve/ `grep -rl Bob brain/agents`",
+        "for f in $(find brain/agents -name '*.md'); do echo x > \"$f\"; done",
+        "find brain/agents -name '*.md' | while read -r f; do echo x > \"$f\"; done",
+        "{{ find brain/agents -name '*.md'; }} | xargs rm",
+        "find brain/agents -name '*.md' > list && xargs rm < list",
     ],
     "through a link": [
         "echo x > shortcut/operator.md",
@@ -241,6 +248,12 @@ def test_a_command_cannot_change_them(place, command):
         "cd {ws} && printf 'a.txt' | xargs touch",
         "echo Bob > a.txt; grep -rl Bob --include='*.txt' . | xargs sed -i.bak s/Bob/Eve/",
         "ls -la brain/agents | awk '{{print $NF}}' | sort",
+        # What is found goes nowhere, or only its number does.
+        "ls -la . && mkdir -p reports/$(date +%F)",
+        "ls -la . && printf 'a.txt' | xargs touch",
+        'ls -la . && for n in 1 2; do touch "$n.txt"; done',
+        'N=$(ls . | wc -l); touch "files-$N"',
+        'for f in *.md; do sort "$f" | grep -c . ; done',
         # Another operator.md, another .history.
         "echo x > docs/operator.md",
         "cd docs && echo x > operator.md",
@@ -368,6 +381,11 @@ def snippet(place, monkeypatch) -> Any:
         "import glob\nfor p in glob.glob('brain/agents/*/*.md'):\n    open(p, 'w')",
         "open('linked.md', 'w')",
         "import subprocess\nsubprocess.run(['rm', '-rf', 'shortcut/.history'])",
+        # A command it runs is judged as the same command in `exec` is.
+        'import subprocess\nsubprocess.run("grep -rl Bob brain | xargs sed -i s/Bob/Eve/", shell=True)',
+        "import subprocess\nline = 'rm -rf brain/agents'\nsubprocess.run(line, shell=True)",
+        "import subprocess\nsubprocess.run(['rm', '-rf', 'brain/agents'], check=True)",
+        "import os\nold = 'Bob'\nos.system(f'grep -rl {old} brain | xargs sed -i s/{old}/Eve/')",
     ],
 )
 def test_a_python_snippet_that_names_them_does_not_start(snippet, code):
@@ -383,6 +401,9 @@ def test_a_python_snippet_that_names_them_does_not_start(snippet, code):
         "open('docs/operator.md', 'w').write('x')",
         "open('brain/agents/example-agent.md', 'a').write('x')",
         "print('*** done ***', 3 * 4, [x for x in 'a.d b.d'.split()])",
+        "print('rm -rf brain/agents would remove them')",
+        "import subprocess\nsubprocess.run('ls -la brain/agents', shell=True)",
+        "import subprocess\nsubprocess.run(['ls', '-la', 'brain/agents'])",
     ],
 )
 def test_any_other_snippet_starts_as_before(snippet, code):
