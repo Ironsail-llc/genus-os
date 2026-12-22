@@ -129,13 +129,17 @@ def find_live_run(key: str, *, tenant_id: str) -> str | None:
     return None
 
 
-def steer_conversation(key: str, text: str, *, tenant_id: str) -> bool:
-    """Steer ``key``'s live run. False when nothing runs there or ``text`` is blank."""
+def steer_conversation(key: str, text: str, *, tenant_id: str, by_sender: bool = False) -> bool:
+    """Steer ``key``'s live run. False when nothing runs there or ``text`` is blank.
+
+    ``by_sender`` is for a key only the person who sent the turn can name; a
+    channel's key is everybody's who may write there.
+    """
     from robothor.engine.interrupt_api import steer_session
 
     text = (text or "").strip()
     run_id = find_live_run(key, tenant_id=tenant_id) if text else None
-    return run_id is not None and steer_session(run_id, text)
+    return run_id is not None and steer_session(run_id, text, by_sender=by_sender)
 
 
 def interrupt_conversation(key: str, message: str | None = None, *, tenant_id: str) -> bool:

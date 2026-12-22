@@ -247,6 +247,9 @@ class AgentSession:
     pending_goal_report: str | None = None
     pending_goal_report_tool: str = "report_pursuit_goal"
     goal_report_complete: bool = False
+    #: Whether a steer joined this run that may not be from the person whose
+    #: message started it. Read by ``operator_access``.
+    steered_by_others: bool = False
     #: The run's trace id, set when its TraceContext is created; "" untraced.
     #: Named on the run's ``event=`` log lines.
     trace_id: str = ""
@@ -354,16 +357,22 @@ class AgentSession:
         self._interrupt_requested = True
         self._interrupt_message = message
 
-    def steer(self, text: str) -> None:
+    def steer(self, text: str, *, by_sender: bool = False) -> None:
         """Inject a single steering message into the next iteration.
 
         Unlike :meth:`interrupt`, steer never halts the run — it
         adds a system-tagged message that the runner drains before
         the next API call so the agent sees ("here's an update mid-
         thought, adjust") in-context.
+
+        ``by_sender``: the caller knows the text is from the person whose
+        message started this run. A steer nobody vouches for marks the run
+        ``steered_by_others``.
         """
         if not text:
             return
+        if not by_sender:
+            self.steered_by_others = True
         from robothor.engine.chat_backstop import protect_if_human_chat
 
         # The backstop a follow-up gets: a person's steer is text they just
