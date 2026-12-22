@@ -634,8 +634,10 @@ class WorkflowEngine:
     async def stop(self) -> None:
         """Cancel the resumes under way and wait for them (the daemon, on shutdown).
 
-        A cancelled resume leaves its run ``running``, to be resumed at the next start.
+        A cancelled resume leaves its run ``running``, to be resumed at the next start;
+        none starts after this.
         """
+        self.__dict__["_stopped"] = True
         tasks = list(self._resuming.values())
         for task in tasks:
             task.cancel()
@@ -2094,8 +2096,10 @@ class WorkflowEngine:
 
         Called at start and on the watchdog's tick (a replica that died leaves
         runs a live one must pick up). A run is resumed only once no live
-        engine owns it. Returns the resumes started.
+        engine owns it. Returns the resumes started: none once stopped.
         """
+        if self.__dict__.get("_stopped"):
+            return []
         if self._unwritten:
             await asyncio.to_thread(self._rewrite_ends)
         store = self._resume_store
@@ -2116,8 +2120,11 @@ class WorkflowEngine:
 
         The outcome is ``resumed`` (``run`` is the run as it ended), or why it
         was not: ``live``, ``finished``, ``unknown`` (:class:`ResumeClaim`),
-        ``error`` (the database could not be asked; try again).
+        ``error`` (the database could not be asked; try again). Once this
+        engine is stopping, ``live``: the run stays for the next start.
         """
+        if self.__dict__.get("_stopped"):
+            return ResumeClaim(outcome="live")
         # Shielded: a waiter that gives up (a backlog stopping) does not stop
         # the run for the others; an engine stop cancels the task itself.
         return await asyncio.shield(self._resume_task(run_id))
