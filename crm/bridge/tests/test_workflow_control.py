@@ -1,7 +1,8 @@
-"""Pausing, running and rescheduling a workflow from the page: the bridge's half.
+"""Pausing, running, rescheduling and editing a workflow from the page: the bridge's half.
 
 It decides who may, tells the acting tenant's engine who asked, and audits it.
-What the engine then does: ``robothor/engine/tests/test_admin_workflows.py``.
+What the engine then does: ``robothor/engine/tests/test_admin_workflows.py`` and
+``test_admin_workflow_texts.py``.
 """
 
 from __future__ import annotations
@@ -26,15 +27,24 @@ URL = "/api/workflows/order-flow"
 ENGINE_URL = "/api/admin/workflows/order-flow"
 SHIPPED = {"written_from": "0 6 * * * America/New_York"}
 SCHEDULE = {"cron": "30 14 * * *", "timezone": "Europe/London", **SHIPPED}
+#: Spaces at the end of a line, both line endings, a tab, empty lines at the end.
+TEXT = 'id: order-flow  \r\nname: "Örder flow"\t\nsteps: []\n\n  \n'
+READ = {"read_stamp": "3f1c0a9be27d"}
+VERSION = {"version": "20261222T190501.123456Z"}
 
 #: method, what follows the workflow's address, its body, the audited event and its details
-CHANGES: list[tuple[str, str, dict[str, str], str, dict[str, str]]] = [
+CHANGES: list[tuple[str, str, dict[str, str], str, dict[str, Any]]] = [
     ("POST", "pause", {}, "workflow.pause", {}),
     ("POST", "resume", {}, "workflow.resume", {}),
     ("POST", "run", {}, "workflow.run", {"run_id": "run-1"}),
     ("PUT", "schedule", SCHEDULE, "workflow.reschedule", SCHEDULE),
     ("DELETE", "schedule", SHIPPED, "workflow.use_shipped_schedule", SHIPPED),
+    ("PUT", "text", {"text": TEXT, **READ}, "workflow.edit", {"chars": len(TEXT)}),
+    ("DELETE", "text", READ, "workflow.use_shipped", {}),
+    ("POST", "text/restore", {**VERSION, **READ}, "workflow.restore", VERSION),
 ]
+TEXT_CHANGES = [change[:3] for change in CHANGES if change[1].startswith("text")]
+TEXT_READS = ["text", "text/history", f"text/history/{VERSION['version']}"]
 
 
 class Engine:
@@ -42,10 +52,12 @@ class Engine:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, Any, str | None]] = []
+        self.timeouts: list[float] = []
         self.answer: tuple[int, Any] = (200, {"workflow_id": "order-flow", "run_id": "run-1"})
 
     async def __call__(self, method, path, *, json=None, timeout=30, tenant=None):
         self.calls.append((method, path, json, tenant))
+        self.timeouts.append(timeout)
         return self.answer
 
 
@@ -153,6 +165,77 @@ def test_a_new_schedule_says_which_one_it_was_made_from(engine):
     assert _client().put(f"{URL}/schedule", json=body).status_code == 422
     assert _client().delete(f"{URL}/schedule").status_code == 422
     assert engine.calls == []
+
+
+@pytest.mark.parametrize(
+    "answer", [(200, {}), (502, {"error": "engine unavailable"})], ids=["saved", "answer lost"]
+)
+def test_the_text_is_never_in_the_audit_row(answer):
+    """The real ``audited``, down to the row it writes."""
+    stand_in = Engine()
+    stand_in.answer = answer
+    with (
+        patch("routers.agent_manifests.engine_request", new=stand_in),
+        patch("routers._audit.log_event") as row,
+    ):
+        _client().put(f"{URL}/text", json={"text": "message: only for the engine", **READ})
+    assert stand_in.calls[0][2]["text"] == "message: only for the engine"
+    row.assert_called_once()
+    assert row.call_args.kwargs["details"]["chars"] == len("message: only for the engine")
+    assert "only for the engine" not in repr(row.call_args)
+
+
+@pytest.mark.parametrize(("method", "action", "body"), TEXT_CHANGES)
+class TestAChangeOfTheText:
+    def test_it_says_which_text_it_was_made_from(self, engine, audit, method, action, body):
+        unread = {key: value for key, value in body.items() if key != "read_stamp"}
+        assert _client().request(method, f"{URL}/{action}", json=unread).status_code == 422
+        assert engine.calls == []
+
+    def test_a_refusal_names_the_line(self, engine, audit, method, action, body):
+        engine.answer = (422, {"detail": [{"msg": "line 8: a colon is missing", "line": 8}]})
+        answer = _client().request(method, f"{URL}/{action}", json=body)
+        assert (answer.status_code, answer.json()) == engine.answer
+        audit.assert_not_called()
+
+    def test_the_engine_gets_the_time_a_write_may_take(self, engine, audit, method, action, body):
+        from routers.agent_manifests import WRITE_TIMEOUT_SECONDS
+
+        assert _client().request(method, f"{URL}/{action}", json=body).status_code == 200
+        assert engine.timeouts == [WRITE_TIMEOUT_SECONDS]
+
+
+def test_only_a_version_stamp_is_restored_or_read(engine, audit):
+    """It becomes part of the audit row, or of an engine address."""
+    for stamp in ("latest", "", "20261222T190501.123456Z.yaml", "message: go"):
+        body = {"version": stamp, **READ}
+        assert _client().post(f"{URL}/text/restore", json=body).status_code == 422
+        if stamp:
+            answer = _client().get(f"{URL}/text/history/{quote(stamp, safe='')}")
+            assert answer.status_code == 422
+    assert engine.calls == []
+    audit.assert_not_called()
+
+
+@pytest.mark.parametrize("path", TEXT_READS)
+class TestReadingTheText:
+    def test_the_answer_is_the_engine_s(self, engine, audit, path):
+        engine.answer = (200, {"workflow_id": "order-flow", "text": TEXT})
+        answer = _client().get(f"{URL}/{path}")
+        assert (answer.status_code, answer.json()) == engine.answer
+        assert engine.calls == [("GET", f"{ENGINE_URL}/{path}", None, CHILD)]
+        audit.assert_not_called()
+
+    @pytest.mark.parametrize("role", ["member", "user", "viewer", "auditor"])
+    def test_nobody_but_an_owner_or_admin_may(self, engine, path, role):
+        assert _client(role=role).get(f"{URL}/{path}").status_code == 403
+        assert engine.calls == []
+
+    def test_an_id_with_path_characters_never_reaches_the_engine(self, engine, path):
+        for name in ("..", "../../x", "a/../b", ".pause", "a b", "a%2Fb", "a" * 300):
+            answer = _client().get(f"/api/workflows/{quote(name, safe='')}/{path}")
+            assert answer.status_code in (404, 422), (name, answer.status_code)
+        assert engine.calls == []
 
 
 class TestWhatIsSet:
