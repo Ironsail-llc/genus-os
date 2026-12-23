@@ -546,6 +546,26 @@ OTHERWISE = {
         'prompt: "{{ steps.claim.ref or 1 }}"',
         "{{ steps.claim.ref or 1 }} never has a value",
     ),
+    "a tag of other templates about the event": (
+        "prompt: Send it?",
+        'prompt: "{{ if event.id }}Send it?{{ end }}"',
+        "it knows event and steps",
+    ),
+    "a field of the payload with a dot before it": (
+        "prompt: Send it?",
+        'prompt: "{{ .payload.kind }}"',
+        "it knows event and steps",
+    ),
+    "a field of the event as another system has it": (
+        "prompt: Send it?",
+        'prompt: "{{ $json.kind }}"',
+        "it knows event and steps",
+    ),
+    "a condition on a field with a dot before it": (
+        'input: "{{ event.kind }}"',
+        'input: "{{ .kind }}"',
+        "cannot work out {{ .kind }}",
+    ),
     "a block of other templates": (
         "prompt: Send it?",
         'prompt: "{% if event.id %}Send it?{% endif %}"',
@@ -957,6 +977,23 @@ async def test_a_text_that_runs_as_it_says_is_taken(instance, step):
     assert await run(instance(text)) == "evt", "a shipped file is not checked"
     b = instance()
     await save(b, text)
+    assert await run(b) == "evt"
+    assert not [said for said in (await read(b))["problems"] if said.startswith("Line")]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'git log --pretty=format:\'{%n "commit": "%H"%n}\'',
+        "curl 'https://example.com/items?filter={%22kind%22:%22gift%22}'",
+        "docker ps --format '{{.Names}} {{ .Status }}'",
+        "docker inspect web --format '{{range $k, $v := .Config.Labels}}{{$k}}={{$v}} {{end}}'",
+        "gh run list --json event --template '{{- range . -}} {{.event}} {{- end -}}'",
+    ],
+)
+async def test_a_command_with_braces_of_its_own_is_taken(b, command):
+    assert _render_template(command, {"event": {"payload": {}}, "steps": {}}) == command
+    await save(b, SHIPPED.replace(TOOL, TOOL + f"      command: {json.dumps(command)}\n"))
     assert await run(b) == "evt"
     assert not [said for said in (await read(b))["problems"] if said.startswith("Line")]
 
