@@ -2833,10 +2833,10 @@ A handler that refuses builds its payload with
 Every agent's system prompt carries
 a "What you can do here" block after its instruction and bootstrap files: the
 capabilities its granted tools give it (`exec`, `write_files`, `git_pr`,
-`coding_jobs`, `browser`, `spawn`, `vault_set`, `send_mail`, and `host_exec`,
-`agent_instructions` and `workflow_control` for `main`), and for each one it
-lacks, the gate and the unlock (a manifest key, or a setting such as
-`ROBOTHOR_CODING_REPO_ROOTS` or `ROBOTHOR_HOST_EXEC_SOCKET`).
+`coding_jobs`, `browser`, `spawn`, `vault_set`, `send_mail`, and `host_exec`
+and `operator_access` for `main`), and for each one it lacks, the gate and the
+unlock (a manifest key, or a setting such as `ROBOTHOR_CODING_REPO_ROOTS` or
+`ROBOTHOR_HOST_EXEC_SOCKET`).
 `vault_set` is listed as available when the manifest declares
 `credentials: operator` under `v2:`, or, for the default chat agent, in an
 owner's or admin's own chat where the build has credential intake. Coding jobs
