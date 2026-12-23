@@ -6452,10 +6452,14 @@ _A2A_SCHEMAS: dict[str, dict[str, Any]] = {
                         "type": "string",
                         "description": "Inspect a specific exposed agent by id",
                     },
+                    "tenant": {
+                        "type": "string",
+                        "description": "Optional target tenant id for cross-tenant org discovery",
+                    },
                     "scope": {
                         "type": "string",
-                        "enum": ["local", "federation", "all"],
-                        "description": "Discovery scope (default: 'local')",
+                        "enum": ["local", "org", "federation", "all"],
+                        "description": "Discovery scope: 'local', 'org', 'federation', or 'all' (default: 'local')",
                     },
                 },
                 "required": [],
@@ -6476,7 +6480,10 @@ _A2A_SCHEMAS: dict[str, dict[str, Any]] = {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Target exposed agent id",
+                        "description": (
+                            "Target agent: '<agent-id>' (local), 'parent:<agent-id>' "
+                            "(parent tenant), or '<tenant-id>:<agent-id>' (cross-tenant)"
+                        ),
                     },
                     "message": {
                         "type": "string",
@@ -6513,6 +6520,11 @@ _A2A_SCHEMAS: dict[str, dict[str, Any]] = {
                     "crm_task_id": {
                         "type": "string",
                         "description": "Optional CRM task UUID linking this A2A delegation to a canonical case record",
+                    },
+                    "data_classification": {
+                        "type": "string",
+                        "enum": ["non_phi", "phi", "standard"],
+                        "description": "Optional data classification declaration for cross-tenant handoffs",
                     },
                 },
                 "required": ["target", "message"],

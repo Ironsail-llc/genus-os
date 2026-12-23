@@ -44,6 +44,32 @@ EXACT_JUSTIFIED_WITHOUT_OPERATOR_GATE = {
         "checks precede effects. robothor/sales/tests/test_ingestion.py covers "
         "missing/wrong secrets, tenant selection, payload bounds and ownership."
     ),
+    ("POST", "/api/a2a/v1/message:send"): (
+        "Cross-cell engine-to-engine A2A routing, never a human session: "
+        "_authorization_denial() requires a service token carrying a2a:bridge, "
+        "routers/a2a.py repeats _require_a2a_engine(), enforces tenant_handoff_grants, "
+        "attestations, data classification, hop/loop limits, and RPM caps. Covered by "
+        "crm/bridge/tests/test_a2a_multitenant.py."
+    ),
+    ("POST", "/api/a2a/v1/tasks/{task_id}:reply"): (
+        "Cross-cell engine-to-engine A2A reply proxy, never a human session: "
+        "_authorization_denial() requires a service token carrying a2a:bridge, and "
+        "routers/a2a.py verifies an active handoff grant for the caller agent and "
+        "target tenant. Covered by crm/bridge/tests/test_a2a_multitenant.py."
+    ),
+    ("POST", "/api/a2a/v1/tasks/{task_id}:cancel"): (
+        "Cross-cell engine-to-engine A2A cancel proxy, never a human session: "
+        "_authorization_denial() requires a service token carrying a2a:bridge, and "
+        "routers/a2a.py verifies an active handoff grant for the caller agent and "
+        "target tenant. Covered by crm/bridge/tests/test_a2a_multitenant.py."
+    ),
+    ("POST", "/api/a2a/v1/callback"): (
+        "Cross-cell callee-to-bridge callback, never a human session: "
+        "_authorization_denial() requires a service token carrying a2a:bridge, and "
+        "routers/a2a.py verifies the callback tenant matches the outbound proxy task's "
+        "calleeTenantId before updating caller state. Covered by "
+        "crm/bridge/tests/test_a2a_multitenant.py."
+    ),
 }
 
 
@@ -279,6 +305,7 @@ ROOT_ONLY_PREFIXES = (
     "/api/plugins/{name}/tenants",
     "/api/installed-agents",
     "/api/providers/defaults",
+    "/api/a2a/v1/grants",
 )
 
 ROOT_GATES = ("require_operator(", "require_root_operator(")

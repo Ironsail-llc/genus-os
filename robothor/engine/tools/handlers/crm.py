@@ -668,6 +668,33 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
             "retryable": False,
         }
     key = str(args.get("caseKey") or "").strip()
+    if ":" in target:
+        from robothor.engine.tools.handlers import a2a as a2a_handlers
+
+        delegate_args: dict[str, Any] = {
+            "target": target,
+            "message": f"Escalation: {summary}",
+            "data": {
+                "summary": summary,
+                "case": case,
+                "tags": [str(t) for t in (args.get("tags") or [])],
+                "caseKey": key or None,
+                "personId": args.get("personId"),
+                "companyId": args.get("companyId"),
+            },
+        }
+        if key:
+            delegate_args["idempotency_key"] = f"escalate:{ctx.agent_id}:{key}"
+        res = await a2a_handlers._handle_a2a_delegate(delegate_args, ctx)
+        if "error" in res:
+            return res
+        task = res.get("task") or {}
+        return {
+            "id": task.get("id"),
+            "assigned_to_agent": target,
+            "created": True,
+            "a2a_task": task,
+        }
     if key:
         # This agent's open escalation of the same case, a snoozed one waiting
         # on a follow-up included: a repeat returns it, not a second task.

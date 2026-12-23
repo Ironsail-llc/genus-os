@@ -52,6 +52,8 @@ class _InMemoryA2AStore:
         context_id: str | None = None,
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
+        caller_tenant_id: str | None = None,
+        callee_tenant_id: str | None = None,
         direction: str = "local",
         skill_id: str | None = None,
         crm_task_id: str | None = None,
@@ -65,7 +67,9 @@ class _InMemoryA2AStore:
         merged_meta.update(
             {
                 "callerAgentId": caller_agent_id,
+                "callerTenantId": caller_tenant_id or tenant_id,
                 "calleeAgentId": callee_agent_id,
+                "calleeTenantId": callee_tenant_id or tenant_id,
                 "correlationId": correlation_id,
                 "direction": direction,
                 "skillId": skill_id,
