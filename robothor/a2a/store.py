@@ -600,6 +600,7 @@ def reconcile_orphaned_tasks(
                           completed_at = NOW(),
                           updated_at = NOW()
                     WHERE tenant_id = %s
+                      AND direction <> 'outbound'
                       AND state IN ('TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING')
                       AND id::text != ALL(%s)
                 RETURNING id, context_id, caller_agent_id, callee_agent_id, direction, correlation_id""",
@@ -613,6 +614,7 @@ def reconcile_orphaned_tasks(
                           completed_at = NOW(),
                           updated_at = NOW()
                     WHERE tenant_id = %s
+                      AND direction <> 'outbound'
                       AND state IN ('TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING')
                 RETURNING id, context_id, caller_agent_id, callee_agent_id, direction, correlation_id""",
                 (reason, tenant_id),

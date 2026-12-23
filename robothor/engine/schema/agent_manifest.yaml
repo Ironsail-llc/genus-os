@@ -479,7 +479,7 @@ optional:
     accepts_from:
       type: list[string]
       default: []
-      description: Optional allowlist of caller agent IDs permitted to delegate tasks (empty = any local caller).
+      description: Optional allowlist of caller agent IDs permitted to delegate tasks (use "<tenant>:<agent>" for cross-tenant inbound callers; empty accepts any local caller or any cross-tenant caller permitted by tenant_handoff_grants).
     skills:
       type: list[object]
       default: []

@@ -18,7 +18,7 @@ tools_opt_in:
 a2a:
   exposed: true
   visibility: local          # local | org | federated | federation | public
-  accepts_from: []           # empty = any local caller; otherwise allowlist of agent ids
+  accepts_from: []           # empty = any local caller (or any cross-tenant caller permitted by tenant_handoff_grants); use "<tenant>:<agent>" for cross-tenant allowlist entries
   skills:
     - id: summarize-report
       name: Summarize Report
@@ -162,11 +162,15 @@ Policy invariants enforced on every handoff:
   that `required_attestations` is a subset of presented attestations.
 - **Data classification**: `data_classification` (`non_phi`, `standard`, or
   `phi`) restricts payload flow. A `non_phi` grant enforces system-level part
-  validation: it accepts **only** structured `data` parts (rejecting any
-  message containing `text`, `url`, or `raw` parts with
-  `non_phi_structured_data_only`, regardless of caller-supplied metadata
-  labels), refuses payloads marked `phi`, and requires explicit `non_phi`
-  declaration from regulated tenants.
+  validation on caller-to-callee messages (callee output is returned as text):
+  it accepts **only** structured `data` parts (rejecting any message containing
+  `text`, `url`, or `raw` parts with `non_phi_structured_data_only`, regardless
+  of caller-supplied metadata labels), refuses payloads marked `phi`, and
+  requires explicit `non_phi` declaration from regulated tenants.
+- **Target `accepts_from` allowlist**: For cross-tenant inbound callers,
+  `a2a.accepts_from` matches tenant-qualified `<tenant>:<agent>` entries (never
+  bare local agent names); an empty `accepts_from` list accepts any caller
+  permitted by `tenant_handoff_grants`.
 - **Unattended policy**: Unattended handoffs require `allow_unattended = TRUE`.
   Unattended `parent_to_child` handoffs additionally require
   `crm_tenants.child_data_access = TRUE` on the parent tenant.
@@ -178,6 +182,13 @@ Policy invariants enforced on every handoff:
   the target cell with `accessible_tenant_ids == (callee_tenant_id,)` and
   `user_id=None`, preventing confused-deputy pivots through a parent hub into
   sibling tenants.
+- **Trusted callback delivery**: Callee engines post `INPUT_REQUIRED` and
+  terminal state callbacks strictly to their own configured Bridge URL
+  (`/api/a2a/v1/callback`), never to caller-supplied headers or metadata.
+- **Cross-tenant escalations**: When an agent's `escalates_to` names a
+  cross-tenant target (`parent:<agent>` or `<tenant>:<agent>`), `escalate_case`
+  delegates via `a2a_delegate` using a structured `data`-only payload and
+  `skill="escalate"` so default `non_phi` grants admit escalations cleanly.
 
 ### Managing Grants via CLI
 

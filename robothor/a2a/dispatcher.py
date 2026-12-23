@@ -56,6 +56,20 @@ _current_a2a_context: ContextVar[dict[str, Any] | None] = ContextVar(
 )
 
 
+def _trusted_bridge_callback_url() -> str:
+    """Resolve the Bridge callback URL strictly from the callee engine's own config."""
+    try:
+        from robothor.config import get_config
+        from robothor.services import get_service_url
+
+        return (
+            get_service_url("bridge", "/api/a2a/v1/callback")
+            or f"{get_config().bridge_url.rstrip('/')}/api/a2a/v1/callback"
+        )
+    except Exception:
+        return ""
+
+
 async def _send_push_callback(
     url: str,
     payload: dict[str, Any],
@@ -935,14 +949,18 @@ class A2ADispatcher:
             self._signal_waiter(task.id, remove=is_terminal)
 
     async def _maybe_push_callback(self, task: Task, *, tenant_id: str) -> None:
-        """Notify Bridge via push callback for inbound tasks entering terminal/INPUT_REQUIRED."""
+        """Notify Bridge via push callback for inbound tasks entering terminal/INPUT_REQUIRED.
+
+        Always dials the callee engine's own trusted Bridge URL — never a
+        caller-supplied header or task metadata field.
+        """
         meta = task.metadata or {}
         if meta.get("direction") != "inbound":
             return
-        push_url = str(meta.get("pushCallbackUrl") or "").strip()
-        if not push_url:
-            return
         if task.status.state not in (TERMINAL_STATES | {TaskState.TASK_STATE_INPUT_REQUIRED}):
+            return
+        push_url = _trusted_bridge_callback_url()
+        if not push_url:
             return
         status_text = (
             _render_parts(task.status.message.parts) if task.status.message is not None else None

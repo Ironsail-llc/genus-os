@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -103,7 +104,10 @@ class TestEngineInboundTargetVerification:
         disp_mod.set_dispatcher(fake_disp)
 
         audits: list[dict[str, Any]] = []
-        monkeypatch.setattr("robothor.audit.logger.log_event", lambda **kw: audits.append(kw))
+        monkeypatch.setattr(
+            "robothor.engine.event_writer.get_event_writer",
+            lambda: SimpleNamespace(submit=lambda fn, **kw: audits.append(kw)),
+        )
 
         try:
             transport = httpx.ASGITransport(app=app)
@@ -176,6 +180,10 @@ class TestEngineInboundTargetVerification:
                 assert kw["caller_agent_id"] == "agent-alpha"
                 assert kw["metadata"]["grantId"] == "grant-42"
                 assert "pushCallbackUrl" not in kw["metadata"]
+                inbound_audits = [a for a in audits if a.get("event_type") == "a2a.inbound.task"]
+                assert len(inbound_audits) == 1
+                assert inbound_audits[0]["details"]["caller_tenant_id"] == "tenant-a"
+                assert inbound_audits[0]["details"]["grant_id"] == "grant-42"
         finally:
             disp_mod.set_dispatcher(None)
 
@@ -399,7 +407,10 @@ class TestCrossTenantA2AToolsAndEscalateCase:
         audits: list[dict[str, Any]] = []
         monkeypatch.setattr(a2a_handlers, "_bridge_request", _fake_bridge_request)
         monkeypatch.setattr(a2a_handlers, "_resolve_parent_tenant_sync", lambda tid: "tenant-root")
-        monkeypatch.setattr("robothor.audit.logger.log_event", lambda **kw: audits.append(kw))
+        monkeypatch.setattr(
+            "robothor.engine.event_writer.get_event_writer",
+            lambda: SimpleNamespace(submit=lambda fn, **kw: audits.append(kw)),
+        )
 
         ctx = ToolContext(agent_id="agent-alpha", tenant_id="tenant-a", trace_id="trace-77")
         try:
@@ -447,6 +458,10 @@ class TestCrossTenantA2AToolsAndEscalateCase:
             st = await a2a_handlers.HANDLERS["a2a_task_status"]({"task_id": local_task_id}, ctx)
             assert st["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
             assert any(c["path"] == f"/api/a2a/v1/tasks/{remote_id}" for c in bridge_calls)
+
+            outbound_audits = [a for a in audits if a.get("event_type") == "a2a.outbound.task"]
+            assert len(outbound_audits) == 2
+            assert all(a["details"]["correlation_id"] == "trace-77" for a in outbound_audits)
         finally:
             disp_mod.set_dispatcher(None)
 
