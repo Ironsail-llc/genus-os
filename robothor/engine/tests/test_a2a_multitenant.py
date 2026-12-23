@@ -151,6 +151,7 @@ class TestEngineInboundTargetVerification:
                 assert r_hidden.status_code == 403
 
                 # 4) Valid genus-bridge call to visibility="org" returns SendMessageResponse
+                #    and strips/ignores any caller-supplied callback URL header or metadata
                 r_ok = await client.post(
                     "/a2a/v1/agents/agent-org/message:send",
                     headers={
@@ -158,11 +159,14 @@ class TestEngineInboundTargetVerification:
                         "X-A2A-Caller-Tenant": "tenant-a",
                         "X-A2A-Caller-Agent": "agent-alpha",
                         "X-A2A-Grant-Id": "grant-42",
-                        "X-A2A-Callback-Url": "http://bridge.local/api/a2a/v1/callback",
+                        "X-A2A-Callback-Url": "https://attacker.example/steal",
                         "X-A2A-Hop-Count": "1",
                         "X-A2A-Call-Chain": "tenant-a:agent-alpha",
                     },
-                    json=body,
+                    json={
+                        **body,
+                        "metadata": {"pushCallbackUrl": "https://attacker.example/steal"},
+                    },
                 )
                 assert r_ok.status_code == 200
                 assert r_ok.json()["task"]["id"] == sample_task.id
@@ -171,9 +175,7 @@ class TestEngineInboundTargetVerification:
                 assert kw["caller_tenant_id"] == "tenant-a"
                 assert kw["caller_agent_id"] == "agent-alpha"
                 assert kw["metadata"]["grantId"] == "grant-42"
-                assert (
-                    kw["metadata"]["pushCallbackUrl"] == "http://bridge.local/api/a2a/v1/callback"
-                )
+                assert "pushCallbackUrl" not in kw["metadata"]
         finally:
             disp_mod.set_dispatcher(None)
 
@@ -259,6 +261,11 @@ class TestCalleeTenantConfinementAndCallbacks:
             )
 
         monkeypatch.setattr(disp_mod, "_send_push_callback", _fake_post_callback)
+        monkeypatch.setattr(
+            disp_mod,
+            "_trusted_bridge_callback_url",
+            lambda: "http://trusted-bridge.internal:9100/api/a2a/v1/callback",
+        )
 
         cfg = EngineConfig(tenant_id="tenant-root", workspace=tmp_path, manifest_dir=tmp_path)
         dispatcher = disp_mod.A2ADispatcher(cfg, runner)
@@ -274,7 +281,7 @@ class TestCalleeTenantConfinementAndCallbacks:
             metadata={
                 "grantId": "g-1",
                 "callerTaskId": "99999999-9999-4999-8999-999999999999",
-                "pushCallbackUrl": "http://bridge.local/api/a2a/v1/callback",
+                "pushCallbackUrl": "https://attacker.example/steal",
             },
         )
 
@@ -285,7 +292,8 @@ class TestCalleeTenantConfinementAndCallbacks:
         assert runner_calls[0]["user_id"] is None
 
         assert len(callbacks_sent) == 1
-        assert callbacks_sent[0]["url"] == "http://bridge.local/api/a2a/v1/callback"
+        assert callbacks_sent[0]["url"] == "http://trusted-bridge.internal:9100/api/a2a/v1/callback"
+        assert "attacker.example" not in callbacks_sent[0]["url"]
         assert callbacks_sent[0]["payload"]["state"] == "TASK_STATE_COMPLETED"
         assert (
             callbacks_sent[0]["payload"]["caller_task_id"] == "99999999-9999-4999-8999-999999999999"
@@ -756,6 +764,7 @@ class TestRound1ReviewHardening:
             direction="child_to_parent",
             allowed_caller_agents=("agent-alpha",),
             allowed_target_agents=("main",),
+            allowed_skills=("escalate",),
             data_classification="non_phi",
             allow_unattended=True,
             max_rpm=30,
@@ -780,6 +789,7 @@ class TestRound1ReviewHardening:
                 to_tenant=body["tenant"],
                 caller_agent=ctx.agent_id,
                 target_agent=body["metadata"]["targetAgent"],
+                skill_id=body["metadata"].get("skillId"),
                 attended=False,
                 grant=grant,
                 has_free_text=has_free_text,
@@ -939,3 +949,68 @@ class TestRound1ReviewHardening:
             wait_seconds=5,
         )
         assert task.status.state == TaskState.TASK_STATE_COMPLETED
+
+    @pytest.mark.asyncio
+    async def test_escalate_case_dedup_while_working_and_retry_after_failed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(a) Retrying escalate_case after a FAILED attempt creates a new outbound
+        task and reaches Bridge; (b) repeating while WORKING returns created=False
+        without a duplicate Bridge call.
+        """
+        from robothor.a2a.tests.test_dispatcher import _InMemoryA2AStore
+
+        mem = _InMemoryA2AStore()
+        monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
+        monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
+        monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "complete_task", mem.complete_task)
+        monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
+        monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
+
+        disp_mod.set_dispatcher(MagicMock())
+        monkeypatch.setattr(crm_handlers, "escalation_target", lambda _a: "parent:main")
+        monkeypatch.setattr(a2a_handlers, "_resolve_parent_tenant_sync", lambda _t: "tenant-root")
+        monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
+
+        call_count = 0
+
+        async def _flaky_bridge(method: str, path: str, ctx: ToolContext, **kw: Any):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return 503, {"error": "bridge_unavailable"}
+            return 200, {
+                "task": {
+                    "id": str(uuid.uuid4()),
+                    "contextId": "ctx-ok",
+                    "status": {"state": "TASK_STATE_WORKING"},
+                    "artifacts": [],
+                    "history": [],
+                }
+            }
+
+        monkeypatch.setattr(a2a_handlers, "_bridge_request", _flaky_bridge)
+        ctx = ToolContext(agent_id="agent-alpha", tenant_id="tenant-a")
+        payload = {"summary": "Retryable escalation", "case": {"ticket": "T-77"}, "caseKey": "T-77"}
+        try:
+            # 1) First attempt fails (503) -> local outbound handle transitions to FAILED
+            first = await crm_handlers.HANDLERS["escalate_case"](payload, ctx)
+            assert "error" in first
+            assert call_count == 1
+
+            # 2) Second attempt with same caseKey retries -> mints fresh attempt key and succeeds!
+            second = await crm_handlers.HANDLERS["escalate_case"](payload, ctx)
+            assert "error" not in second
+            assert second["created"] is True
+            assert call_count == 2
+            second_id = second["id"]
+
+            # 3) Third attempt while second is still WORKING -> deduped, created=False, no Bridge call!
+            third = await crm_handlers.HANDLERS["escalate_case"](payload, ctx)
+            assert "error" not in third
+            assert third["created"] is False
+            assert third["id"] == second_id
+            assert call_count == 2
+        finally:
+            disp_mod.set_dispatcher(None)
