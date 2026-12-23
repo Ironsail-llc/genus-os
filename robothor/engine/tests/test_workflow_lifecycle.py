@@ -10,11 +10,14 @@ Covers the workflow-health findings (2026-08 diagnosis):
   * WorkflowStepDef.retry_count was parsed but never honored.
   * A failed cron workflow produced zero pages and zero notifications —
     its only trace was a line in an LLM-generated briefing.
+  * Steps that go back to an earlier one and never wait kept the whole engine
+    from running anything else, the run's own time limit included.
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -23,6 +26,7 @@ import pytest
 
 from robothor.engine import workflow as workflow_mod
 from robothor.engine.models import (
+    ConditionBranch,
     RunStatus,
     WorkflowDef,
     WorkflowRun,
@@ -310,7 +314,87 @@ class TestStepRetries:
         assert run.status == RunStatus.FAILED
 
 
-# ── 5. Failed cron workflow pages the operator + writes a notification ──
+# ── 5. Steps that go round in a circle do not stop the engine ───────────
+
+
+def _flow_step(step_id: str, next_id: str = "", **kwargs: Any) -> WorkflowStepDef:
+    return WorkflowStepDef(id=step_id, type=WorkflowStepType.NOOP, next=next_id, **kwargs)
+
+
+#: Nothing in them waits: "check again until it is paid" is written like this.
+CIRCLES = {
+    "a condition that asks itself again": [
+        WorkflowStepDef(
+            id="check",
+            type=WorkflowStepType.CONDITION,
+            input_expr="{{ event.paid }}",
+            branches=[ConditionBranch(otherwise=True, goto="check")],
+        )
+    ],
+    "two steps that name each other": [_flow_step("one", "two"), _flow_step("two", "one")],
+}
+
+
+class TestStepsInACircle:
+    async def _round(self, engine: WorkflowEngine, stop_after: int = 0) -> tuple[WorkflowRun, int]:
+        """The run, and how often something else ran meanwhile. ``stop_after``: the turns
+        after which the engine stops."""
+        others, seen = 0, []
+
+        def turn(run: WorkflowRun, result: WorkflowStepResult) -> None:
+            seen.append(others)
+            if len(seen) > 1000 and others == seen[0]:
+                raise RuntimeError("nothing else gets a turn")  # or this test never ends
+            if len(seen) == stop_after:
+                asyncio.get_running_loop().call_soon(running.cancel)
+
+        async def everything_else() -> None:
+            nonlocal others
+            while True:
+                others += 1
+                await asyncio.sleep(0)
+
+        engine._persist_step.side_effect = turn  # type: ignore[attr-defined]
+        engine._persist_step_start = MagicMock()  # type: ignore[method-assign]
+        engine._close_running_steps = MagicMock()  # type: ignore[method-assign]
+        acquire, release = _dedup_patches()
+        with acquire, release:
+            other = asyncio.create_task(everything_else())
+            running = asyncio.create_task(
+                engine.execute("test-wf", "manual", user_id="u", user_role="owner")
+            )
+            await asyncio.wait([running])
+            other.cancel()
+        return engine._persist_run_end.call_args.args[0], others - seen[0]  # type: ignore[attr-defined]
+
+    @pytest.mark.parametrize("steps", CIRCLES.values(), ids=CIRCLES)
+    @pytest.mark.asyncio
+    async def test_the_time_limit_ends_it_and_everything_else_runs(
+        self, engine_config, steps
+    ) -> None:
+        engine = _make_engine(engine_config, steps, timeout_seconds=0.2)  # type: ignore[arg-type]
+        run, others = await self._round(engine)
+        assert (run.status, run.error_message) == (RunStatus.TIMEOUT, "Timed out after 0.2s")
+        assert others > 10
+
+    @pytest.mark.parametrize("steps", CIRCLES.values(), ids=CIRCLES)
+    @pytest.mark.asyncio
+    async def test_a_stop_of_the_engine_ends_it(self, engine_config, steps) -> None:
+        run, _ = await self._round(_make_engine(engine_config, steps), stop_after=20)
+        assert run.status == RunStatus.CANCELLED
+        assert 20 <= len(run.step_results) < 25
+
+    @pytest.mark.asyncio
+    async def test_a_run_that_is_done_at_its_limit_is_completed(self, engine_config) -> None:
+        engine = _make_engine(engine_config, [_flow_step("one")], timeout_seconds=0.05)  # type: ignore[arg-type]
+        engine._persist_step.side_effect = lambda run, result: time.sleep(0.1)  # type: ignore[attr-defined]
+        acquire, release = _dedup_patches()
+        with acquire, release:
+            run = await engine.execute("test-wf", "manual", user_id="u", user_role="owner")
+        assert run.status == RunStatus.COMPLETED
+
+
+# ── 6. Failed cron workflow pages the operator + writes a notification ──
 
 
 class TestFailureAlerting:
