@@ -164,8 +164,10 @@ steps:
   - id: brief
     type: agent
     agent_id: morning-briefing
-    message: "Email: {{ steps.gather.email.output_text }} Calendar: {{ steps.gather.calendar.tool_output }}"
+    message: "Email: {{ steps['gather.email'].output_text }} Calendar: {{ steps['gather.calendar'].tool_output }}"
 ```
+
+An id with a dot or a hyphen in it is written in brackets, as above.
 
 Branches may be any step type except `condition`, `approval`, and nested
 `parallel` — flow control stays at the top level, enforced at load.
@@ -542,13 +544,13 @@ not a multi-turn tool loop — use `type: llm` or `type: classify`:
   - id: triage
     type: classify
     model: fast
-    prompt: "Classify this message: {{ trigger.body }}"
+    prompt: "Classify this message: {{ event.payload.body }}"
     categories: [billing, support, spam]
 
   - id: summarize
     type: llm
     model: fast
-    prompt: "Summarize in one sentence: {{ trigger.body }}"
+    prompt: "Summarize in one sentence: {{ event.payload.body }}"
     max_tokens: 128
 ```
 
@@ -1027,7 +1029,7 @@ steps:
     type: tool
     tool_name: update_task
     tool_args:
-      id: "{{ trigger.task_id }}"
+      id: "{{ event.payload.task_id }}"
       resolution: "draft ran in {{ steps.draft.mode }} mode"
 ```
 
