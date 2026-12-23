@@ -200,7 +200,7 @@ ALLOWED_COMMANDS = [
     "bash -c 'echo hello > notes.txt'",
     "python3 -c 'print(1)'",
     "echo a#b > notes.txt # not .plugins/x",
-    "ls -la \\\n  .plugins",
+    "ls -la \\\n  docs",
 ]
 
 
