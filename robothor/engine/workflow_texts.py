@@ -45,7 +45,13 @@ from robothor.engine.text_history import (
     read_stamp,
     refuse_if_changed,
 )
-from robothor.engine.workflow import _SAFE_FUNCS, _trigger_match, parse_workflow
+from robothor.engine.workflow import (
+    _SAFE_BINOPS,
+    _SAFE_CMP,
+    _SAFE_FUNCS,
+    _trigger_match,
+    parse_workflow,
+)
 from robothor.engine.workflow_backlog import _ha
 from robothor.engine.workflow_edits import Mark, check_schedule, safe_id, settings_path
 
@@ -141,8 +147,26 @@ def parse(workflow_id: str, text: str) -> WorkflowDef:
     return wf
 
 
-#: The kinds of trigger, and the settings without which one never starts anything.
-_TRIGGERS = {"cron": ("cron",), "hook": ("stream", "event_type"), "manual": ()}
+_TRIGGERS = ("cron", "hook", "manual")
+
+#: What a trigger or a step of each type needs to do anything.
+_NEEDS = {
+    "cron": ("cron",),
+    "hook": ("stream", "event_type"),
+    "agent": ("agent_id",),
+    "tool": ("tool_name",),
+    "condition": ("branches",),
+    "transform": ("expression",),
+    "parallel": ("parallel_steps",),
+}
+
+#: What the engine reads in a branch's condition (``workflow._eval_node``), without
+#: ``value.name``: ``value`` is a text there.
+_READ = (
+    *(ast.Expression, ast.Constant, ast.Name, ast.Load, ast.Call, ast.Subscript),
+    *(ast.List, ast.Tuple, ast.BinOp, ast.Compare, *_SAFE_BINOPS, *_SAFE_CMP),
+    *(ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not, ast.USub, ast.UAdd),
+)
 
 #: The settings of a step that name the one to go to; a branch has ``goto``.
 _WAYS = ("next", "on_reject")
@@ -178,7 +202,27 @@ def _works_out(when: object) -> bool:
         return False
     names = {n.id for n in nodes if isinstance(n, ast.Name)}
     calls = [n.func for n in nodes if isinstance(n, ast.Call)]
-    return names <= {"value", *_SAFE_FUNCS} and all(isinstance(f, ast.Name) for f in calls)
+    return (
+        all(isinstance(n, _READ) for n in nodes)
+        and names <= {"value", *_SAFE_FUNCS}
+        and all(isinstance(f, ast.Name) and f.id in _SAFE_FUNCS for f in calls)
+        and not any(_text_and_number(n) for n in nodes)
+    )
+
+
+def _text_and_number(node: ast.AST) -> bool:
+    """``value > 3`` or ``value is True``, which no text is."""
+    sides = [node.left, *node.comparators] if isinstance(node, ast.Compare) else []
+    return any(isinstance(s, ast.Name) and s.id == "value" for s in sides) and any(
+        isinstance(s, ast.Constant) and not isinstance(s.value, str) for s in sides
+    )
+
+
+def _lacks(place: _Place, entry: dict[str, Any], what: str) -> Iterator[tuple[_Place, str]]:
+    kind = str(entry.get("type"))
+    for name in _NEEDS.get(kind, ()):
+        if not entry.get(name):
+            yield place, f"a {what} of type {kind} needs the setting {name}"
 
 
 def _number(
@@ -194,12 +238,10 @@ def _number(
 def _faults_in(data: dict[str, Any]) -> Iterator[tuple[_Place, str]]:
     yield from _number((), data, "timeout_seconds", 1, int, float)
     for n, trigger in enumerate(data.get("triggers", [])):
-        kind = str(trigger.get("type"))
-        if kind not in _TRIGGERS:
+        if trigger.get("type") in _TRIGGERS:
+            yield from _lacks(("triggers", n), trigger, "trigger")
+        else:
             yield ("triggers", n, "type"), "the type of a trigger has to be cron, hook or manual"
-        for name in _TRIGGERS.get(kind, ()):
-            if not trigger.get(name):
-                yield ("triggers", n), f"a trigger of type {kind} needs the setting {name}"
         if _trigger_match(trigger) is None:
             yield ("triggers", n, "match"), "match has to name fields, such as {kind: new}"
 
@@ -212,6 +254,7 @@ def _faults_in(data: dict[str, Any]) -> Iterator[tuple[_Place, str]]:
     for place, step in steps:
         if not step.get("type"):
             yield place, f"the step {step['id']!r} has no type, so it would do nothing"
+        yield from _lacks(place, step, "step")
         if step.get("on_failure", "abort") not in ("abort", "skip"):
             yield (*place, "on_failure"), "on_failure has to be abort or skip"
         yield from _number(place, step, "retry_count", 0, int)
@@ -223,8 +266,8 @@ def _faults_in(data: dict[str, Any]) -> Iterator[tuple[_Place, str]]:
             if not branch.get("otherwise") and not _works_out(branch.get("when")):
                 yield (
                     (*place, "branches", n, "when"),
-                    "when has to be a condition on value that the engine can work out, "
-                    "such as value == 'yes' or int(value) > 3",
+                    "when has to be a condition on value, which is a text, that the engine "
+                    "can work out, such as value == 'yes' or int(value) > 3",
                 )
         for way, to in ways:
             if to and to not in there:

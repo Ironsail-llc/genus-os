@@ -462,13 +462,14 @@ file.
   the engine already reads each `stream` of its `hook` triggers: those are set
   when it starts. It is also refused for what a run would pass over or fail on: a
   `goto`, `next` or `on_reject` that names no top-level step, an `on_failure` that
-  is not `abort` or `skip`, a `when` the engine cannot work out, a step without a
-  `type`, a trigger that can never start anything, and a number in quotes or with
-  a unit. A shipped file with such a fault still loads; the page names it beside
-  the text. The next run uses the saved text, and so do the events that were
-  waiting. A run in progress finishes on the text it began with, also one that
-  waits for an approval while the engine restarts. Up to fifty versions are kept
-  in `.history/<id>/`, beginning with the shipped text.
+  is not `abort` or `skip`, a `when` the engine cannot work out (`value` is always
+  a text there: `int(value) > 3`, not `value > 3`), a step or a trigger without a
+  `type` or without what its type needs, such as the `branches` of a `condition`,
+  and a number in quotes or with a unit. A shipped file with such a fault still
+  loads; the page names it beside the text. The next run uses the saved text, and
+  so do the events that were waiting. A run in progress finishes on the text it
+  began with, also one that waits for an approval while the engine restarts. Up to
+  fifty versions are kept in `.history/<id>/`, beginning with the shipped text.
 * **More than one engine.** A change made through one replica holds on the
   others: each reads the files again before it starts a run, and every few
   seconds for the schedule.
