@@ -200,8 +200,9 @@ of this.
 - **Edit** opens the text, and **Save** puts it in use from the next run. A run
   in progress finishes on the text it began with. The row then says who edited
   the workflow and when.
-- A text that would not run is not saved. The page says why and goes to the
-  line, where there is one to name; the workflow keeps running as it was. An
+- A text that would not run, or not as it says, is not saved: a colon is missing,
+  for example, or a step it goes to is not there. The page says why and goes to
+  the line, where there is one to name; the workflow keeps running as it was. An
   event from a stream the engine does not read yet is refused as well, because
   that needs a restart.
 - **History** lists the versions, fifty at most, with who saved each one, when,
@@ -209,7 +210,8 @@ of this.
   going back to a version would change, and **Restore this version** does it.
 - **Compare with the shipped version** shows what giving up your edit would
   change, and **Use the shipped version** does it. An update never replaces an
-  edit: the row says that a newer shipped version has come, and you decide.
+  edit: the row says that a newer shipped version has come, and you decide. It
+  goes on saying so when you restore a version from before that update.
 - If somebody else saved while you had the text open, nothing is saved over
   theirs: the page says who it was and shows both texts. What you typed stays
   in the box then, as it does after a refusal, after a lost connection and when

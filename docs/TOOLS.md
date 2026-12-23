@@ -1911,23 +1911,28 @@ denies them to the `service`, `user` and `member` roles.
 
 - `read_workflow(workflow_id)`: the `text` in force, which is the YAML with the
   workflow's triggers and steps; who edited it and why; whether a newer version
-  has shipped under that edit; up to ten `earlier_versions`; and a `read_stamp`,
-  which the other two ask for. `problems` says what will fail when the text runs,
-  such as a step whose tool or agent is not there. A text that holds something
+  has shipped under that edit, and how to use that one; up to ten
+  `earlier_versions`; and a `read_stamp`, which the other two ask for. `problems`
+  says what will fail or be passed over when the text runs, such as a step whose
+  tool or agent is not there. A text that holds something
   shaped like a password or a key is not returned: the model would see it blanked
   out and save it that way. It can still be edited in the dashboard.
 - `edit_workflow(workflow_id, text, reason, read_stamp)`: the whole new text, and
   one sentence that says why. The next run uses it; a run that is going finishes
   on the text it began with. It is refused, with the reason and where there is
-  one the line, when the text does not load, has another `id` or listens to a
-  stream of events the engine does not read yet, and when somebody changed the
-  text since that read.
+  one the line, when the text does not load, would run otherwise than it says
+  (a `goto` to a step that is not there, a time with a unit), has another `id` or
+  listens to a stream of events the engine does not read yet, and when somebody
+  changed the text since that read.
 - `restore_workflow(workflow_id, version, read_stamp)`: an earlier version again,
-  saved as a new one. It too is refused when somebody changed the text since.
+  saved as a new one, or with the version `shipped` the text the workflow ships
+  with now, in place of the edit. It too is refused when somebody changed the text
+  since.
 
 An edit and a restore answer what the page shows for the workflow afterwards, and
 the `problems` of the text. The audit log has them as `workflow.edit`, with the
-number of characters, and `workflow.restore`, with the version, never the text.
+number of characters, `workflow.restore`, with the version, and
+`workflow.use_shipped`, never the text.
 
 An edit is a copy that is used in place of the workflow's file; the file stays as
 it is ([Agent Builder](AGENT_BUILDER.md#what-an-admin-can-set-without-editing-the-file)).

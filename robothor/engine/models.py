@@ -976,7 +976,7 @@ class WorkflowStepDef:
     on_reject: str = ""
 
     # Error handling
-    on_failure: str = "abort"  # abort, skip, retry
+    on_failure: str = "abort"  # abort, skip
     retry_count: int = 0
 
     # Flow control
