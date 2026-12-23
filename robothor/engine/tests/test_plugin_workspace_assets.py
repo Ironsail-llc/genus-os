@@ -2296,3 +2296,26 @@ def test_a_plugin_may_not_write_the_operators_history(ws, capsys, dest) -> None:
     assert "reserved for the operator" in capsys.readouterr().err
     assert pip.calls == []
     assert not (ws / "brain" / "agents" / "main.d").exists()
+
+
+@pytest.mark.parametrize(
+    "dest",
+    [
+        "brain/workflows/alpha.yaml",
+        "brain/workflows/alpha.pause.json",
+        "brain/workflows/.history/alpha/20260101T000000.000000Z.json",
+    ],
+)
+def test_a_plugin_may_not_write_what_is_set_for_a_workflow(ws, capsys, dest) -> None:
+    """An admin edits, pauses and reschedules a workflow; a plugin ships its own to
+    ``docs/workflows/``, where an update of it undoes none of that."""
+    plugin = _fragment_plugin(
+        f"  - src: extra/fragment.md\n    dest: {dest}\n    mode: if_missing\n",
+        "install:\n  append:\n    bootstrap_files: [brain/agents/main.d/alpha-plugin.md]\n",
+    )
+    pip = installer._run_pip
+    assert _install(ws, **plugin) == 2
+    error = capsys.readouterr().err
+    assert "reserved for" in error and "docs/workflows/" in error
+    assert pip.calls == []
+    assert not (ws / "brain" / "workflows").exists()

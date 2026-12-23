@@ -269,6 +269,8 @@ REFUSED = {
         "cd brain/workflows && cp {ws}/notes.md new-flow.yaml",
         'python3 -c "import pathlib as p; '
         "(p.Path('brain') / 'workflows' / 'new-flow.yaml').write_text('x')\"",
+        'python3 -c "import os; '
+        "open(os.path.join('brain', 'workflows', 'new-flow.yaml'), 'w').write('x')\"",
     ],
     "a workflow's, spelled another way": [
         "cd brain/workflows && echo x > order-flow.yaml",
@@ -392,6 +394,7 @@ def test_a_command_cannot_change_them(place, command):
         "mkdir -p brain/notes/workflows && echo x > brain/notes/workflows/a.yaml",
         "cp -r brain/* {out}/",
         "echo x > brain/workflows.md",
+        "echo 'tidied brain, workflows and docs' >> log.txt; echo 'brain workflows' >> log.txt",
         # Another operator.md, another .history.
         "echo x > docs/operator.md",
         "cd docs && echo x > operator.md",
