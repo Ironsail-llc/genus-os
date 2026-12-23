@@ -251,6 +251,32 @@ it("a refusal names the text and the line it is about, until the next save", asy
   expect(kept.current.error).toBeNull();
 });
 
+it("an answer without a text is an empty one, wherever it comes in", async () => {
+  // What the page showed before it shared this: the rest of the page stands.
+  const without = { ok: true, status: 200, json: async () => ({}) } as Response;
+  const conflict = { ok: false, status: 409, json: async () => ({}) } as Response;
+  let refuse = false;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_: string, init?: RequestInit) => (init?.method && refuse ? conflict : without))
+  );
+  const { kept, save } = await open();
+  expect(kept.current.text).toBe("");
+  expect(kept.current.unsaved).toBe(false);
+
+  await act(() => kept.current.compare("20261222T190501.000000Z"));
+  expect(kept.current.compared?.text).toBe("");
+
+  act(() => kept.current.type("Mine."));
+  refuse = true;
+  await act(save);
+  expect(kept.current.newer?.text).toBe("");
+  refuse = false;
+  await act(save);
+  expect(kept.current.text).toBe("Mine.");
+  expect(kept.current.unsaved).toBe(false);
+});
+
 it("a box nobody typed in takes the restored text", async () => {
   server();
   const { kept, restore } = await open();
