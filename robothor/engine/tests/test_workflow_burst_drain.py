@@ -25,7 +25,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from redis.exceptions import WatchError
+from redis.exceptions import DataError, WatchError
 
 from robothor.engine import dedup
 from robothor.engine.guardrails import DEFAULT_RATE_LIMIT
@@ -193,6 +193,8 @@ class FakeRedis:
         return self.scores.get(key, {}).get(self._b(member))
 
     async def zmscore(self, key: str, members: list[Any]) -> list[float | None]:
+        if not members:
+            raise DataError("ZMSCORE members must be a non-empty list")
         return [await self.zscore(key, m) for m in members]
 
     async def zremrangebyscore(self, key: str, low: Any, high: Any) -> int:
