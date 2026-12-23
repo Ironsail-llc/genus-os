@@ -347,20 +347,20 @@ async def test_a_change_from_a_text_that_is_gone_is_refused(b):
     assert await run(b) == "new evt"
 
 
-async def test_a_request_that_ends_early_leaves_file_and_engine_the_same(b, vt, monkeypatch):
+async def test_a_request_that_ends_early_leaves_file_and_engine_the_same(b, vt):
     async def thread(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
         result = fn(*args, **kwargs)
         await asyncio.sleep(0)  # and the loop goes on meanwhile, as with a real one
         return result
 
-    monkeypatch.setattr(asyncio, "to_thread", thread)
-    saving = asyncio.create_task(save(b, says("new")))
-    while not edited_file(b).exists():
-        await asyncio.sleep(0)
-    saving.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await saving
-    await vt.settle()
+    with patch("asyncio.to_thread", new=thread):  # ends before the clock's own patch does
+        saving = asyncio.create_task(save(b, says("new")))
+        while not edited_file(b).exists():
+            await asyncio.sleep(0)
+        saving.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await saving
+        await vt.settle()
     assert await run(b) == "new evt"
 
 
