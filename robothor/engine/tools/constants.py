@@ -341,6 +341,10 @@ OPERATOR_ACCESS_TOOLS = frozenset(
     }
 )
 
+#: What a refusal of one of them advises: neither an allow row for the role nor an
+#: entry in a manifest opens it.
+OPERATOR_ACCESS_UNLOCK = "an owner or admin asks the main agent for it in a chat of their own"
+
 # Branches that agents are NEVER allowed to push to or commit on
 PROTECTED_BRANCHES = frozenset({"main", "master"})
 
