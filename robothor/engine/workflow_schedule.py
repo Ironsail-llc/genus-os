@@ -57,6 +57,12 @@ def _job(owner: Any, workflow_id: str) -> Any:
     return owner.scheduler.get_job(f"workflow:{workflow_id}")
 
 
+def _job_time(owner: Any, workflow_id: str) -> str | None:
+    """The schedule the workflow's job is on, or None without a job."""
+    job = _job(owner, workflow_id)
+    return None if job is None else repr(job.trigger)
+
+
 def managed(owner: Any, workflow_id: str) -> bool:
     """Whether the deployment holds the workflow's schedule (``fleet_schedules``),
     and stops it when it finds another one."""
@@ -171,11 +177,11 @@ def _in_force(engine: WorkflowEngine, workflow_id: str) -> WorkflowTriggerDef | 
     return _cron(engine.triggers(wf)) if wf else None
 
 
-def apply(owner: CronScheduler, workflow_id: str) -> bool:
+def apply(owner: CronScheduler, workflow_id: str) -> None:
     """Move the workflow's job to the schedule now in force, or end it when there is
-    none any more. False: it is there."""
+    none any more."""
     if managed(owner, workflow_id):
-        return False
+        return
     trigger, job = _in_force(owner.workflow_engine, workflow_id), _job(owner, workflow_id)
     cron = None
     if trigger is not None:
@@ -187,20 +193,19 @@ def apply(owner: CronScheduler, workflow_id: str) -> bool:
         if job is not None:
             job.remove()
             logger.info("Workflow %s: has no schedule any more", sanitize_log(workflow_id))
-        return True
+        return
     if job is None:
         add_job(owner, owner.workflow_engine.get_workflow(workflow_id), trigger)
     elif repr(job.trigger) != repr(cron):
         owner.scheduler.reschedule_job(job.id, trigger=cron)
     else:
-        return False
+        return
     logger.info(
         "Workflow %s: schedule is now %s (%s)",
         sanitize_log(workflow_id),
         sanitize_log(trigger.cron),
         sanitize_log(trigger.timezone),
     )
-    return True
 
 
 # ─── More than one replica ───────────────────────────────────────────
@@ -230,7 +235,8 @@ async def due(owner: CronScheduler, workflow_id: str) -> bool:
         return True
     if not _is_leader():
         return False
-    engine = owner.workflow_engine
+    engine, came_round = owner.workflow_engine, _job_time(owner, workflow_id)
     await engine.texts.refresh(workflow_id)
     await engine.edits.refresh(workflow_id)
-    return not apply(owner, workflow_id)  # moved now: this was the old time
+    apply(owner, workflow_id)  # or `follow` did, meanwhile
+    return came_round is not None and came_round == _job_time(owner, workflow_id)

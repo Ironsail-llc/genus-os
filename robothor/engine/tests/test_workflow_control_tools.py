@@ -345,13 +345,14 @@ def test_the_main_agent_finds_them_in_the_words_people_use(registry, query, tool
 
 def test_only_the_main_agent_is_told_it_can(registry):  # noqa: F811
     from robothor.engine.capabilities import Facts, assess
+    from robothor.engine.tools.constants import OPERATOR_ACCESS_TOOLS
 
     def told(agent_id: str) -> list[Any]:
         names = registry.get_tool_names(AgentConfig(id=agent_id, name="Example"))
         return [c for c in assess(names, Facts(agent_id=agent_id)) if set(c.tools) & set(TOOLS)]
 
     [line] = told("main")
-    assert line.available and set(line.tools) >= set(TOOLS)
+    assert line.available and set(line.tools) == OPERATOR_ACCESS_TOOLS
     assert "owner or admin" in line.note
     assert told("example-agent") == []
 
