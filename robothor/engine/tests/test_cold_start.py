@@ -7,8 +7,7 @@ agent's first run, and restore webchat sessions synchronously on the event
 loop. The first turn after a deploy paid for all of it.
 
 These tests drive ``main()`` to READY=1 with fake subsystems: three of them
-take 300 ms each, standing in for the I/O-bound steps that do not depend on
-one another. Nothing here touches Postgres, Redis or a network.
+stand in for the slow I/O-bound steps that do not depend on one another. Nothing here touches Postgres, Redis or a network.
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
@@ -29,8 +29,6 @@ from robothor.engine import daemon
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
-
-SLOW = 0.3  # seconds; each slow fake step
 
 ALICE_KEY = "agent:main:alice"
 CUSTOM_MAIN_KEY = "agent:main:alice-desk"
@@ -71,11 +69,50 @@ def fleet(tmp_path: Path) -> Path:
     return tmp_path
 
 
+class _Rendezvous:
+    """Holds each slow step until all of them have started.
+
+    Steps that run one after another never meet, however fast the machine;
+    steps that run together always do, however slow it is. A stopwatch could
+    not tell a sequential startup from a busy CI runner.
+    """
+
+    def __init__(self, parties: int, timeout: float = 5.0) -> None:
+        self._waiting_for = parties
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._all_here = threading.Event()
+        self.missed = 0
+
+    def _arrive(self) -> None:
+        with self._lock:
+            self._waiting_for -= 1
+            if self._waiting_for == 0:
+                self._all_here.set()
+
+    @property
+    def met(self) -> bool:
+        return self._all_here.is_set() and self.missed == 0
+
+    def wait(self) -> None:
+        self._arrive()
+        if not self._all_here.wait(self._timeout):
+            self.missed += 1
+
+    async def wait_async(self) -> None:
+        self._arrive()
+        deadline = time.monotonic() + self._timeout
+        while not self._all_here.is_set():
+            if time.monotonic() > deadline:
+                self.missed += 1
+                return
+            await asyncio.sleep(0.005)
+
+
 class _Harness:
     """Records what ``main`` did on its way to READY=1."""
 
     def __init__(self) -> None:
-        self.started = 0.0
         self.ready_at: float | None = None
         self.scans = 0
         self.pool_created_at: float | None = None
@@ -91,20 +128,11 @@ class _Harness:
         self.serve_health_kwargs: dict[str, Any] = {}
         self.main_key_during_restore: str | None = None
         self.session_load_seconds = 0.0
-
-    @property
-    def elapsed(self) -> float:
-        assert self.ready_at is not None, "main never sent READY=1"
-        return self.ready_at - self.started
+        self.rendezvous: _Rendezvous | None = None
 
 
 async def _forever(*_args: Any, **_kwargs: Any) -> None:
     await asyncio.Event().wait()
-
-
-async def _slow(*_args: Any, **_kwargs: Any) -> int:
-    await asyncio.sleep(SLOW)
-    return 0
 
 
 async def _noop(*_args: Any, **_kwargs: Any) -> None:
@@ -115,9 +143,10 @@ async def _noop(*_args: Any, **_kwargs: Any) -> None:
 def harness(monkeypatch: pytest.MonkeyPatch, fleet: Path) -> Iterator[_Harness]:
     """Patch every subsystem ``main`` starts with a fake.
 
-    Three fakes are slow (300 ms each) and independent of one another:
-    resuming interrupted runs, resuming coding jobs, and the manifest scan
-    (a blocking read, as the real one is). Everything else returns at once.
+    Three fakes stand in for slow, independent steps: resuming interrupted
+    runs, resuming coding jobs, and the manifest scan (a blocking read, as the
+    real one is). They wait for each other when a test sets ``rendezvous``.
+    Everything else returns at once.
     """
     # Import the modules main imports lazily, so first-import cost does not
     # land inside the timed window.
@@ -146,7 +175,8 @@ def harness(monkeypatch: pytest.MonkeyPatch, fleet: Path) -> Iterator[_Harness]:
 
     def counting_scan(manifest_dir: Path) -> Any:
         h.scans += 1
-        time.sleep(SLOW)  # blocking, like reading YAML off a volume
+        if h.rendezvous is not None:
+            h.rendezvous.wait()  # blocking, like reading YAML off a volume
         result = real_scan(manifest_dir)
         h.scan_results.append(result)
         return result
@@ -227,6 +257,11 @@ def harness(monkeypatch: pytest.MonkeyPatch, fleet: Path) -> Iterator[_Harness]:
     async def fake_runner(_config: Any) -> tuple[Any, Any]:
         return MagicMock(name="runner"), None
 
+    async def slow_step(*_args: Any, **_kwargs: Any) -> int:
+        if h.rendezvous is not None:
+            await h.rendezvous.wait_async()
+        return 0
+
     m = monkeypatch.setattr
     m(daemon, "_install_shutdown_signals", asyncio.Event)
     m(daemon, "validate_engine_auth_configuration", lambda: None)
@@ -237,10 +272,10 @@ def harness(monkeypatch: pytest.MonkeyPatch, fleet: Path) -> Iterator[_Harness]:
     m(daemon, "load_provider_secrets_at_startup", _noop)
     m(daemon.EngineConfig, "from_env", classmethod(lambda _cls: engine_config))
     m(daemon, "_create_runner_with_assets", fake_runner)
-    m(daemon, "resume_interrupted_runs", _slow)
+    m(daemon, "resume_interrupted_runs", slow_step)
     m(daemon, "_cleanup_stale_runs", lambda _tenant: 0)
     m("robothor.engine.repair_recovery.recover", _noop)
-    m(daemon, "_start_coding_jobs", _slow)
+    m(daemon, "_start_coding_jobs", slow_step)
     m(daemon, "_init_fleet_capacity", lambda _c: None)
     m("robothor.engine.messaging.init_messenger", lambda: None)
     m("robothor.engine.teams.init_team_manager", lambda: None)
@@ -305,7 +340,6 @@ async def _cancel_leftovers() -> None:
 
 
 async def _run_to_ready(h: _Harness) -> None:
-    h.started = time.perf_counter()
     try:
         with pytest.raises(_ReachedReady):
             await daemon.main()
@@ -339,12 +373,13 @@ class TestManifestsAreParsedOnce:
 
 class TestIndependentStepsRunConcurrently:
     @pytest.mark.asyncio
-    async def test_three_300ms_steps_take_about_300ms_not_900ms(self, harness):
+    async def test_the_three_slow_steps_run_at_the_same_time(self, harness):
+        # Resuming runs, resuming coding jobs and the manifest scan.
+        harness.rendezvous = _Rendezvous(parties=3)
+
         await _run_to_ready(harness)
 
-        # Sequential today: resume (300) + coding jobs (300) + the hook loop's
-        # manifest scan (300) all precede READY, about 900 ms.
-        assert harness.elapsed < 0.6, f"startup took {harness.elapsed * 1000:.0f} ms"
+        assert harness.rendezvous.met, "a slow startup step waited for another to finish"
 
     @pytest.mark.asyncio
     async def test_a_failing_step_still_fails_startup(self, harness, monkeypatch):
@@ -353,7 +388,6 @@ class TestIndependentStepsRunConcurrently:
             raise RuntimeError("coding jobs exploded")
 
         monkeypatch.setattr(daemon, "_start_coding_jobs", boom)
-        harness.started = time.perf_counter()
         try:
             with pytest.raises(RuntimeError, match="coding jobs exploded"):
                 await daemon.main()
@@ -475,7 +509,6 @@ class TestSessionRestoreIsOffTheLoop:
 
         tick = asyncio.create_task(ticker())
         await asyncio.sleep(0.02)
-        harness.started = time.perf_counter()
         try:
             with pytest.raises(_ReachedReady):
                 await daemon.main()
