@@ -159,6 +159,7 @@ async def engine_request(
     json: dict[str, Any] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     tenant: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> tuple[int, Any]:
     """Call one route on *tenant*'s engine, returning ``(status_code, decoded body)``.
 
@@ -173,18 +174,21 @@ async def engine_request(
     actionable instead of a 500 and a traceback.
     """
     url = f"{engine_base_url(tenant)}{_checked_path(path)}"
-    headers = {"Authorization": f"Bearer {_engine_token(tenant)}"}
+    req_headers: dict[str, str] = {
+        **{k: v for k, v in (headers or {}).items() if k.lower() != "authorization"},
+        "Authorization": f"Bearer {_engine_token(tenant)}",
+    }
     shared = _shared_client()
     try:
         if shared is not None:
             # One pool for every engine call: a new client per call was a new
             # connection (and handshake) per proxied request.
             response = await _send_pooled(
-                shared, method, url, json=json, headers=headers, timeout=timeout
+                shared, method, url, json=json, headers=req_headers, timeout=timeout
             )
         else:
             async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.request(method, url, json=json, headers=headers)
+                response = await client.request(method, url, json=json, headers=req_headers)
     except httpx.HTTPError as exc:
         # ``path`` is sanitized because it is no longer always a literal: the
         # agent-manifest routes build one from an id the caller supplied, and a

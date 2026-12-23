@@ -405,13 +405,14 @@ def audit(
     dry_run: bool,
     request_id: str | None,
     args: Any,
+    correlation_id: str | None = None,
 ) -> None:
     """One ``agent.remote_tool_call`` row under this tenant. Never raises."""
     try:
         from robothor.audit.logger import log_event
         from robothor.engine.event_writer import get_event_writer
 
-        details = {
+        details: dict[str, Any] = {
             "home_tenant": home_tenant,
             "user_id": user_id,
             "agent_id": agent_id,
@@ -422,6 +423,8 @@ def audit(
             "request_id": request_id,
             "args_digest": rc.args_digest(args),
         }
+        if correlation_id:
+            details["correlation_id"] = correlation_id[:128]
         from robothor.audit.logger import COLUMN_LIMITS
 
         agent = agent_id[:_AGENT_ID_MAX]
@@ -554,7 +557,12 @@ def _outcome_unknown(result: dict[str, Any]) -> bool:
     return result.get("outcome_unknown") is True or result.get("tool_crashed") is True
 
 
-async def execute(tenant_id: str, body: Any) -> tuple[int, dict[str, Any]]:
+async def execute(
+    tenant_id: str,
+    body: Any,
+    *,
+    correlation_id: str | None = None,
+) -> tuple[int, dict[str, Any]]:
     """``POST /api/admin/remote-tools/call``, after the caller check.
 
     Returns ``(status, body)`` and audits every answer, refusals included.
@@ -565,11 +573,15 @@ async def execute(tenant_id: str, body: Any) -> tuple[int, dict[str, Any]]:
     home = _text(body.get("home_tenant"))
     agent_id = _text(body.get("agent_id"))[:_AGENT_ID_MAX]
     raw_request_id = body.get("request_id")
-    # Only a write is deduplicated, so only a write carries a request id: a
-    # read's is ignored, and can neither replay nor release anything.
+    # Preserve request_id on reads for end-to-end auditing; only writes claim,
+    # replay, or release rows in remote_tool_requests.
     request_id = (
-        raw_request_id if access == rc.ACCESS_WRITE and isinstance(raw_request_id, str) else None
+        raw_request_id[:200] if isinstance(raw_request_id, str) and raw_request_id.strip() else None
     )
+    if correlation_id is None:
+        raw_cid = body.get("correlation_id")
+        if isinstance(raw_cid, str) and raw_cid.strip():
+            correlation_id = raw_cid.strip()[:128]
     args = body.get("args", {})
     dry_run_asked = body.get("dry_run", False)
     seen: dict[str, Any] = {"user_id": "", "dry_run": dry_run_asked is True}
@@ -585,6 +597,7 @@ async def execute(tenant_id: str, body: Any) -> tuple[int, dict[str, Any]]:
             outcome=outcome,
             dry_run=seen["dry_run"],
             request_id=request_id,
+            correlation_id=correlation_id,
             args=args,
         )
         return status, payload

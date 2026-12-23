@@ -586,6 +586,8 @@ def audit_cross_tenant(
     remote_tool: str | None = None,
     code: str | None = None,
     held: dict[str, Any] | None = None,
+    request_id: str | None = None,
+    correlation_id: str | None = None,
 ) -> None:
     """One ``audit_log`` row for a call that reached (or tried to reach) another tenant.
 
@@ -614,6 +616,10 @@ def audit_cross_tenant(
             details["reason"] = redact(reason[:4096])[:300]
         if remote_tool:
             details["remote_tool"] = remote_tool[:128]
+        if request_id:
+            details["request_id"] = request_id[:200]
+        if correlation_id:
+            details["correlation_id"] = correlation_id[:128]
         get_event_writer().submit(
             log_event,
             event_type=CROSS_TENANT_EVENT,

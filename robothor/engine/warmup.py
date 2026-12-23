@@ -242,6 +242,7 @@ def build_warmth_preamble(
         return text or None
 
     _run_section("unread_alerts", _unread_alerts)
+    _run_section("unread_messages", lambda: _build_unread_messages_section(config.id, tenant_id))
     _run_section("organisation", lambda: _organisation_section(tenant_id, accessible_tenant_ids))
     _run_section("history", lambda: _build_history_section(config.id, tenant_id))
     _run_section(
@@ -352,6 +353,27 @@ def build_warmth_preamble(
     _ack_surfaced_alerts(_surfaced_alert_ids, preamble, tenant_id)
 
     return preamble, _section_timings
+
+
+def _build_unread_messages_section(agent_id: str, tenant_id: str = DEFAULT_TENANT) -> str:
+    """Render a concise reminder when the agent has unread inter-agent messages."""
+    try:
+        from robothor.engine.messaging import AgentMessenger, get_messenger
+
+        messenger = get_messenger()
+        if messenger is None:
+            messenger = AgentMessenger(redis_client=False)
+        count = messenger.inbox_count(agent_id, tenant_id=tenant_id)
+    except Exception as e:
+        logger.debug("Unread agent messages check failed for %s: %s", agent_id, e)
+        return ""
+    if count <= 0:
+        return ""
+    noun = "message" if count == 1 else "messages"
+    return (
+        f"--- UNREAD AGENT MESSAGES ({count}) ---\n"
+        f"You have {count} unread inter-agent {noun}. Call receive_agent_messages to read them."
+    )
 
 
 def _organisation_section(tenant_id: str, accessible_tenant_ids: tuple[str, ...] | None) -> str:

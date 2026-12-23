@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -180,10 +181,23 @@ def _parse_call(body: Any) -> dict[str, Any]:
         "args": args,
         "access": access,
         "dry_run": dry_run,
-        # Only a write is deduplicated in the target; a read carries no id.
-        "request_id": (request_id or None) if access == ACCESS_WRITE else None,
+        # Preserve request_id on reads for end-to-end auditing; only writes
+        # hit the target's idempotency ledger.
+        "request_id": request_id or None,
         "requested_by": requested_by or None,
     }
+
+
+def _correlation_id(request: Request, body: Any = None) -> str:
+    """Read ``X-Correlation-Id`` from headers (or body fallback), else mint a UUID."""
+    raw = request.headers.get("x-correlation-id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()[:128]
+    if isinstance(body, dict):
+        body_cid = body.get("correlation_id")
+        if isinstance(body_cid, str) and body_cid.strip():
+            return body_cid.strip()[:128]
+    return str(uuid.uuid4())
 
 
 def _attestations() -> list[str]:
@@ -201,6 +215,7 @@ async def remote_call(request: Request) -> JSONResponse:
         body = await request.json()
     except ValueError:
         body = None
+    correlation_id = _correlation_id(request, body)
     try:
         auth = _require_engine(request)
         home = auth.tenant_id
@@ -208,12 +223,28 @@ async def remote_call(request: Request) -> JSONResponse:
         target = await _check_target(home, body.get("tenant"))
         await _check_requester(home, target, call["requested_by"], call["access"])
     except _RefusedError as refused:
-        _audit_call(request, target, call, body, status="denied", reason=refused.code)
+        _audit_call(
+            request,
+            target,
+            call,
+            body,
+            status="denied",
+            reason=refused.code,
+            correlation_id=correlation_id,
+        )
         return refused.response()
     except Exception:  # noqa: BLE001 - a failed check refuses; nothing is forwarded
         logger.warning("remote call could not be checked", exc_info=True)
         unavailable = _unavailable()
-        _audit_call(request, target, call, body, status="denied", reason=unavailable.code)
+        _audit_call(
+            request,
+            target,
+            call,
+            body,
+            status="denied",
+            reason=unavailable.code,
+            correlation_id=correlation_id,
+        )
         return unavailable.response()
 
     forwarded = {
@@ -224,13 +255,26 @@ async def remote_call(request: Request) -> JSONResponse:
     }
     try:
         status, answer = await _engine_client.engine_request(
-            "POST", _CALL_PATH, json=forwarded, timeout=BRIDGE_TIMEOUT_S, tenant=target
+            "POST",
+            _CALL_PATH,
+            json=forwarded,
+            timeout=BRIDGE_TIMEOUT_S,
+            tenant=target,
+            headers={"X-Correlation-Id": correlation_id},
         )
     except ValueError:
         # No engine address for that tenant: raised before anything is sent.
         logger.warning("remote call: no engine address for the target", exc_info=True)
         unavailable = _unavailable()
-        _audit_call(request, target, forwarded, body, status="denied", reason=unavailable.code)
+        _audit_call(
+            request,
+            target,
+            forwarded,
+            body,
+            status="denied",
+            reason=unavailable.code,
+            correlation_id=correlation_id,
+        )
         return unavailable.response()
     outcome = answer.get("outcome") if isinstance(answer, dict) else None
     _audit_call(
@@ -242,6 +286,7 @@ async def remote_call(request: Request) -> JSONResponse:
         reason=str(answer.get("error") or "") if isinstance(answer, dict) else "",
         http_status=status,
         outcome=outcome,
+        correlation_id=correlation_id,
     )
     return JSONResponse(status_code=status, content=answer)
 
@@ -304,6 +349,7 @@ async def remote_catalogue(
 ) -> JSONResponse:
     """A descendant's remote tools, or one tool's full description."""
     target: str | None = None
+    correlation_id = _correlation_id(request)
     try:
         auth = _require_engine(request)
         if tool is not None and not _TOOL_NAME.fullmatch(tool):
@@ -317,10 +363,13 @@ async def remote_catalogue(
             status="denied",
             audit_tenant_id=target,
             reason=refused.code,
+            correlation_id=correlation_id,
         )
         return refused.response()
     path = f"{_LIST_PATH}/{tool}" if tool else _LIST_PATH
-    status, answer = await _engine_client.engine_request("GET", path, tenant=target)
+    status, answer = await _engine_client.engine_request(
+        "GET", path, tenant=target, headers={"X-Correlation-Id": correlation_id}
+    )
     audited(
         request,
         "org.remote_catalogue",
@@ -330,6 +379,7 @@ async def remote_catalogue(
         home_tenant_id=auth.tenant_id,
         target_tenant_id=target,
         http_status=status,
+        correlation_id=correlation_id,
     )
     return JSONResponse(status_code=status, content=answer)
 

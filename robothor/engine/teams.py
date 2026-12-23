@@ -11,14 +11,18 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Any
+
+from robothor.constants import DEFAULT_TENANT
 
 logger = logging.getLogger(__name__)
 
 TEAM_PREFIX = "robothor:team:"
 SCRATCHPAD_SUFFIX = ":scratchpad"
+TEAM_TTL_SECONDS = int(os.environ.get("ROBOTHOR_TEAM_TTL_SECONDS", 604800))
 
 
 @dataclass
@@ -61,11 +65,23 @@ class TeamManager:
             logger.error("Failed to connect to Redis for teams: %s", e)
             return None
 
+    @staticmethod
+    def _team_prefix(tenant_id: str = DEFAULT_TENANT) -> str:
+        tid = tenant_id or DEFAULT_TENANT
+        return f"robothor:{tid}:team:"
+
+    def _team_key(self, team_id: str, tenant_id: str = DEFAULT_TENANT) -> str:
+        return f"{self._team_prefix(tenant_id)}{team_id}"
+
+    def _scratchpad_key(self, team_id: str, tenant_id: str = DEFAULT_TENANT) -> str:
+        return f"{self._team_key(team_id, tenant_id)}{SCRATCHPAD_SUFFIX}"
+
     def create_team(
         self,
         team_id: str,
         member_ids: list[str],
         objective: str = "",
+        tenant_id: str = DEFAULT_TENANT,
     ) -> Team | None:
         """Create a new team."""
         r = self._get_redis()
@@ -73,7 +89,7 @@ class TeamManager:
             return None
 
         team = Team(team_id=team_id, member_ids=member_ids, objective=objective)
-        key = f"{TEAM_PREFIX}{team_id}"
+        key = self._team_key(team_id, tenant_id)
 
         try:
             r.hset(
@@ -85,18 +101,19 @@ class TeamManager:
                     "created_at": str(team.created_at),
                 },
             )
+            r.expire(key, TEAM_TTL_SECONDS)
             return team
         except Exception as e:
             logger.error("Failed to create team %s: %s", team_id, e)
             return None
 
-    def get_team(self, team_id: str) -> Team | None:
+    def get_team(self, team_id: str, tenant_id: str = DEFAULT_TENANT) -> Team | None:
         """Get a team by ID."""
         r = self._get_redis()
         if r is None:
             return None
 
-        key = f"{TEAM_PREFIX}{team_id}"
+        key = self._team_key(team_id, tenant_id)
         try:
             data = r.hgetall(key)
             if not data:
@@ -118,22 +135,23 @@ class TeamManager:
             logger.error("Failed to get team %s: %s", team_id, e)
             return None
 
-    def list_teams(self) -> list[Team]:
-        """List all teams."""
+    def list_teams(self, tenant_id: str = DEFAULT_TENANT) -> list[Team]:
+        """List all teams for a tenant."""
         r = self._get_redis()
         if r is None:
             return []
 
+        prefix = self._team_prefix(tenant_id)
         try:
-            keys = r.keys(f"{TEAM_PREFIX}*")
+            keys = r.keys(f"{prefix}*")
             teams = []
             for key in keys:
                 key_str = key.decode() if isinstance(key, bytes) else key
                 # Skip scratchpad keys
                 if key_str.endswith(SCRATCHPAD_SUFFIX):
                     continue
-                team_id = key_str.removeprefix(TEAM_PREFIX)
-                team = self.get_team(team_id)
+                team_id = key_str.removeprefix(prefix)
+                team = self.get_team(team_id, tenant_id=tenant_id)
                 if team:
                     teams.append(team)
             return teams
@@ -141,34 +159,41 @@ class TeamManager:
             logger.error("Failed to list teams: %s", e)
             return []
 
-    def dissolve_team(self, team_id: str) -> bool:
+    def dissolve_team(self, team_id: str, tenant_id: str = DEFAULT_TENANT) -> bool:
         """Remove a team and its scratchpad."""
         r = self._get_redis()
         if r is None:
             return False
 
         try:
-            r.delete(f"{TEAM_PREFIX}{team_id}")
-            r.delete(f"{TEAM_PREFIX}{team_id}{SCRATCHPAD_SUFFIX}")
+            r.delete(self._team_key(team_id, tenant_id))
+            r.delete(self._scratchpad_key(team_id, tenant_id))
             return True
         except Exception as e:
             logger.error("Failed to dissolve team %s: %s", team_id, e)
             return False
 
-    def get_agent_teams(self, agent_id: str) -> list[str]:
+    def get_agent_teams(self, agent_id: str, tenant_id: str = DEFAULT_TENANT) -> list[str]:
         """Get all team IDs an agent belongs to."""
-        teams = self.list_teams()
+        teams = self.list_teams(tenant_id=tenant_id)
         return [t.team_id for t in teams if agent_id in t.member_ids]
 
     # ── Scratchpad ───────────────────────────────────────────────────
 
-    def scratchpad_write(self, team_id: str, key: str, value: str, agent_id: str = "") -> bool:
+    def scratchpad_write(
+        self,
+        team_id: str,
+        key: str,
+        value: str,
+        agent_id: str = "",
+        tenant_id: str = DEFAULT_TENANT,
+    ) -> bool:
         """Write to a team's shared scratchpad."""
         r = self._get_redis()
         if r is None:
             return False
 
-        scratchpad_key = f"{TEAM_PREFIX}{team_id}{SCRATCHPAD_SUFFIX}"
+        scratchpad_key = self._scratchpad_key(team_id, tenant_id)
         try:
             entry = json.dumps(
                 {
@@ -178,12 +203,18 @@ class TeamManager:
                 }
             )
             r.hset(scratchpad_key, key, entry)
+            r.expire(scratchpad_key, TEAM_TTL_SECONDS)
             return True
         except Exception as e:
             logger.error("Failed to write scratchpad %s/%s: %s", team_id, key, e)
             return False
 
-    def scratchpad_read(self, team_id: str, key: str | None = None) -> dict[str, Any]:
+    def scratchpad_read(
+        self,
+        team_id: str,
+        key: str | None = None,
+        tenant_id: str = DEFAULT_TENANT,
+    ) -> dict[str, Any]:
         """Read from a team's shared scratchpad.
 
         If key is None, returns all entries. Otherwise returns a single entry.
@@ -192,7 +223,7 @@ class TeamManager:
         if r is None:
             return {}
 
-        scratchpad_key = f"{TEAM_PREFIX}{team_id}{SCRATCHPAD_SUFFIX}"
+        scratchpad_key = self._scratchpad_key(team_id, tenant_id)
         try:
             if key is not None:
                 raw = r.hget(scratchpad_key, key)
