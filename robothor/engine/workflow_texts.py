@@ -238,6 +238,7 @@ def _faults(text: str) -> list[tuple[int, str]]:
     loading as it always did. An edit is refused for them.
     """
     root = yaml.compose(text, Loader=yaml.SafeLoader)
+    assert isinstance(root, yaml.MappingNode)  # a text that loads has settings
     return sorted((_line(root, place), why) for place, why in _faults_in(yaml.safe_load(text)))
 
 
