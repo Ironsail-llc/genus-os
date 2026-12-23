@@ -69,7 +69,8 @@ _INTO = re.compile(r"-\w*[rR]\w*|--.*recurs.*|recurse")
 _FOR_NAMES = frozenset({"-name", "-iname", "--include", "-g", "--glob"})
 #: What a search sees of them: the files, one of the history, an ``<id>.d``.
 _FOUND = (*_FILES, "20260101t000000.000000z.json", "x.d")
-_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=\S")
+#: A variable that is set, to no more than a path can have.
+_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=\S.{0,4096}", re.DOTALL)
 #: ``$(…)``, ``<(…)`` or backticks, with no other of them inside.
 _INNER = re.compile(
     r"""[$<]\(((?:\\.|[^\\()'"`]|'[^']*'|"(?:\\.|[^\\"])*")*)\)|`([^`]*)`""", re.DOTALL
@@ -232,19 +233,19 @@ class _Reading:
         """Judges one step. *fed*: its pipe brings what a search turned up. *out*:
         the command before a redirect prints that. The answer: whether this one does."""
         words, here = step.words, step.here
+        verb, args = ("", words) if step.redirected else _started(words)
         for script in filter(_is_script, words):
             # `sh -c '…'` hands a whole script over as one word: judged as one.
             within = _Reading(self.places, self.inner, self.depth + 1)
             self.refused |= self.depth == _MAX_NESTING or within.changes(script, here)
         plain = [word for word in words if not _is_script(word)]
         self.said += plain
-        kinds = _kinds(words, here, self.places)
+        kinds = _kinds([*words, "."] if _searches_here(verb, args) else words, here, self.places)
         self.named |= "file" in kinds
         given = self._given(plain, here)
         holds = given or not self.found.isdisjoint(plain)
         if step.before.endswith("<") and len(words) == 1:
             return out or holds
-        verb, args = ("", words) if step.redirected else _started(words)
         through = bool(kinds & {"directory", "above"}) and not _looks_for_others(verb, words)
         if verb == "read" or "xargs" in words:
             fed = fed or holds or any(map(self._pours, steps))
@@ -307,7 +308,7 @@ def _steps(command: str, cwd: str | None, inner: dict[str, str]) -> list[_Step]:
             before = "".join(tokens)
             continue
         words = [_VARIABLE.sub(value, token) for token in tokens]
-        own.update(word.partition("=")[::2] for word in words if _ASSIGNMENT.match(word))
+        own.update(word.partition("=")[::2] for word in words if _ASSIGNMENT.fullmatch(word))
         cut.append((before, words))
     dirs = _segment_dirs([words for _, words in cut], cwd, command)
     return [
@@ -338,6 +339,13 @@ def _started(segment: list[str]) -> tuple[str | None, list[str]]:
             segment = list(dropwhile(lambda w: not re.match(r"[A-Za-z/.~$]", w), rest))
             break
     return _command_word(segment)
+
+
+def _searches_here(verb: str | None, args: list[str]) -> bool:
+    """A search that is told no directory: ``grep -r Bob``, ``find -type f``."""
+    if verb == "find":
+        return not args or args[0].startswith("-")
+    return verb in _GREPS | {"rg"} and sum(not arg.startswith("-") for arg in args) < 2
 
 
 def _looks_for_others(verb: str | None, segment: list[str]) -> bool:
