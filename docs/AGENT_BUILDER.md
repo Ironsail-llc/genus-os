@@ -1105,8 +1105,10 @@ What holds for both:
 * **Changed outside Genus.** A text that was edited on the server or by a script
   is shown as that, on the page, in History and to the main agent: at once, with
   the time of the file and nobody's name. The next save keeps it as a version.
-  Each version also holds a stamp of its text, so one that was rewritten in the
-  history no longer stands under the name of who saved it.
+  Each version also holds a stamp of its text, so one that was edited in the
+  history no longer stands under the name of who saved it. The stamp is not a
+  signature: a script that makes a new stamp as well can put a name on a text.
+  The audit log has who saved what.
 * **Plugins never touch them.** A plugin may not declare
   `brain/agents/<id>.d/operator.md` or anything under
   `brain/agents/<id>.d/.history/` as a `files:` destination (install
