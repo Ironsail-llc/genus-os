@@ -1,6 +1,6 @@
 /**
- * A text that is edited on a page and kept with its history, such as an agent's
- * standing instructions.
+ * A text that is edited on a page and kept with its history: an agent's
+ * standing instructions, a workflow.
  *
  * It lives below one address: GET reads the text in force, `/history` lists its
  * versions and `/history/{stamp}` reads one. A change sends the `read_stamp` of
@@ -14,9 +14,9 @@
  * What the text is for, and what the page says about it, is the caller's.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import { readBridgeReply } from "@/lib/bridge/read-reply";
+import { readBridgeReply, readRefusal, type Refusal } from "@/lib/bridge/read-reply";
 
 export interface KeptVersion {
   /** Empty for the text in force when nobody saved it here and it is not kept yet. */
@@ -45,6 +45,29 @@ export interface TextChange<Doc> {
   done: (doc: Doc) => string;
 }
 
+interface Kept<Doc, Version> {
+  /** The text in force, as it was read here. */
+  saved: Doc | null;
+  /** What is in the box. */
+  text: string;
+  /** What was typed, once it was taken out of the box by hand. */
+  discarded: string | null;
+  busy: boolean;
+  error: Refusal | null;
+  notice: string | null;
+  /** What somebody else saved since the text was read here. */
+  newer: Doc | null;
+  historyOpen: boolean;
+  /** Newest first; null until it is read. */
+  history: Version[] | null;
+  /** The version that is compared with the text in force. */
+  compared: { stamp: string; text: string } | null;
+}
+
+const isTyped = ({ saved, text }: Kept<KeptText, unknown>) => saved !== null && text !== saved.text;
+
+const said = (msg: string): Refusal => ({ msg, line: null });
+
 /** One read: the body, or the sentence that says why there is none. */
 async function read<T>(url: string, what: string): Promise<[T, null] | [null, string]> {
   try {
@@ -58,133 +81,133 @@ async function read<T>(url: string, what: string): Promise<[T, null] | [null, st
 export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
   url: string,
   /** The text as the page calls it, for "could not reach the bridge to read …". */
-  name: string
+  name: string,
+  /** It is on the page. Opening it reads it again. */
+  open = true
 ) {
-  const [saved, setSaved] = useState<Doc | null>(null);
-  const [text, setText] = useState("");
-  /** What was typed, once it was taken out of the box by hand. */
-  const [discarded, setDiscarded] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const [history, setHistory] = useState<Version[] | null>(null);
-  const [compared, setCompared] = useState<{ stamp: string; text: string } | null>(null);
-  /** What somebody else saved since the text was read here. */
-  const [newer, setNewer] = useState<Doc | null>(null);
+  const [kept, setKept] = useState<Kept<Doc, Version>>({
+    saved: null,
+    text: "",
+    discarded: null,
+    busy: false,
+    error: null,
+    notice: null,
+    newer: null,
+    historyOpen: false,
+    history: null,
+    compared: null,
+  });
+  const { saved, newer, historyOpen } = kept;
+  const unsaved = isTyped(kept);
+  /** How often the text was changed here: a read from before the last one is out of date. */
+  const changes = useRef(0);
+
+  function update(next: (now: Kept<Doc, Version>) => Partial<Kept<Doc, Version>>) {
+    setKept((now) => ({ ...now, ...next(now) }));
+  }
 
   useEffect(() => {
+    if (!open) return;
     let live = true;
+    const before = changes.current;
     void read<Doc>(url, name).then(([doc, failed]) => {
-      if (!live) return;
-      setError(failed);
-      if (!doc) return;
-      setSaved(doc);
-      setText(doc.text ?? "");
+      if (!live || before !== changes.current) return;
+      setKept((now) => {
+        if (failed !== null) return { ...now, error: said(failed) };
+        if (isTyped(now)) return now;
+        return { ...now, saved: doc, text: doc.text, newer: null, error: null, notice: null };
+      });
     });
     return () => {
       live = false;
     };
-  }, [url, name]);
+  }, [url, name, open]);
 
-  async function loadHistory() {
-    const [found, failed] = await read<{ history: Version[] }>(`${url}/history`, "the history");
-    if (found) setHistory(found.history ?? []);
-    else setError(failed);
-  }
-
-  const unsaved = saved !== null && text !== saved.text;
-
-  async function change({ method, path = "", body, text: next, done }: TextChange<Doc>) {
-    const inForce = (doc: Doc) => {
-      setSaved(doc);
-      if (!unsaved || text === next) setText((now) => (now === text ? doc.text : now));
-      setDiscarded(null);
-      setCompared(null);
-      setNewer(null);
-      setNotice(done(doc));
-      if (historyOpen) void loadHistory();
+  // Read again with every text that is put in force, here or by somebody else.
+  useEffect(() => {
+    if (!open || !historyOpen) return;
+    let live = true;
+    void read<{ history: Version[] }>(`${url}/history`, "the history").then(([found, failed]) => {
+      if (!live) return;
+      setKept((now) =>
+        failed === null ? { ...now, history: found.history ?? [] } : { ...now, error: said(failed) }
+      );
+    });
+    return () => {
+      live = false;
     };
-    setBusy(true);
-    setError(null);
-    setNotice(null);
+  }, [url, open, historyOpen, saved, newer]);
+
+  /** `doc` is in force now: the box follows, unless something else was typed in it. */
+  const follow = (now: Kept<Doc, Version>, doc: Doc, justSaved?: string) => ({
+    saved: doc,
+    text: isTyped(now) && now.text !== justSaved ? now.text : doc.text,
+  });
+
+  async function change({ method, path = "", body, text, done }: TextChange<Doc>) {
+    const inForce = (doc: Doc) => {
+      changes.current += 1;
+      update((now) => ({
+        ...follow(now, doc, text),
+        discarded: null,
+        newer: null,
+        compared: null,
+        notice: done(doc),
+      }));
+    };
+    update(() => ({ busy: true, error: null, notice: null }));
     try {
       const res = await fetch(`${url}${path}`, {
         method,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...body, read_stamp: saved?.read_stamp ?? "" }),
       });
-      if (res.status === 409) {
-        const now = await fetch(url);
-        if (now.ok) {
-          const doc = (await now.json()) as Doc;
-          // This very change, made before: only the answer to it was lost.
-          if (doc.text === next) return inForce(doc);
-          setNewer(doc);
-          if (historyOpen) void loadHistory();
-          return;
-        }
+      const now = res.status === 409 ? await fetch(url) : null;
+      if (now?.ok) {
+        const doc = (await now.json()) as Doc;
+        // The same text is in force: this was saved before, and only the answer was lost.
+        if (doc.text === text) inForce(doc);
+        else update(() => ({ newer: doc }));
+      } else if (res.ok) {
+        inForce((await res.json()) as Doc);
+      } else {
+        const error = await readRefusal(res);
+        update(() => ({ error }));
       }
-      if (!res.ok) {
-        setError(await readBridgeReply(res));
-        return;
-      }
-      inForce((await res.json()) as Doc);
     } catch {
-      setError("The dashboard could not reach the bridge to save.");
+      update(() => ({ error: said("The dashboard could not reach the bridge to save.") }));
     } finally {
-      setBusy(false);
+      update(() => ({ busy: false }));
     }
   }
 
-  /** Once it was shown, a save may replace it. A box nobody typed in takes it. */
-  function showNewer(doc: Doc) {
-    if (!unsaved) setText(doc.text);
-    setSaved(doc);
-  }
-
   async function compare(stamp: string) {
-    setError(null);
+    update(() => ({ error: null }));
     const [version, failed] = await read<{ text: string }>(
       `${url}/history/${encodeURIComponent(stamp)}`,
       "that version"
     );
-    if (version) setCompared({ stamp, text: version.text ?? "" });
-    else setError(failed);
+    update(() =>
+      failed === null ? { compared: { stamp, text: version.text } } : { error: said(failed) }
+    );
   }
 
   return {
-    saved,
-    text,
-    type: (next: string) => {
-      setText(next);
-      setNotice(null);
-    },
+    ...kept,
     unsaved,
-    discarded,
-    discard: () => {
-      setDiscarded(text);
-      setText(saved?.text ?? "");
-      setNotice(null);
-    },
-    putBack: () => {
-      setText(discarded ?? "");
-      setDiscarded(null);
-    },
-    busy,
-    error,
-    notice: notice && unsaved ? `${notice} What you typed is still in the box, not saved.` : notice,
+    notice:
+      kept.notice && unsaved
+        ? `${kept.notice} What you typed is still in the box, not saved.`
+        : kept.notice,
+    type: (text: string) => update(() => ({ text, notice: null })),
+    discard: () =>
+      update((now) => ({ discarded: now.text, text: now.saved?.text ?? "", notice: null })),
+    putBack: () => update((now) => ({ text: now.discarded ?? now.text, discarded: null })),
     change,
-    newer,
-    showNewer,
-    history,
-    historyOpen,
-    toggleHistory: () => {
-      setHistoryOpen(!historyOpen);
-      if (!historyOpen) void loadHistory();
-    },
-    compared,
+    /** Once their text was shown, a save may replace it. */
+    showNewer: () => update((now) => (now.newer ? follow(now, now.newer) : {})),
+    toggleHistory: () => update((now) => ({ historyOpen: !now.historyOpen })),
     compare,
-    closeCompared: () => setCompared(null),
+    closeCompared: () => update(() => ({ compared: null })),
   };
 }

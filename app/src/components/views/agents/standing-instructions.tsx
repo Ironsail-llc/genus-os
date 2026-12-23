@@ -135,14 +135,14 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
       ) : null}
       {error ? (
         <p className="text-xs text-destructive" data-testid="standing-instructions-error">
-          {error}
+          {error.msg}
         </p>
       ) : null}
       {newer ? (
         <ChangedMeanwhile
           testId={ID}
           who={`${changedBy(newer)}, after you opened them here. Nothing was saved, and what you typed is still in the box.`}
-          onShow={saved === newer ? null : () => kept.showNewer(newer)}
+          onShow={saved === newer ? null : kept.showNewer}
         >
           <pre
             data-testid="standing-instructions-newer"

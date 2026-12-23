@@ -27,28 +27,46 @@
  * than losing the only thing the caller could have told the operator.
  */
 
+/** Why something was refused, and the line of the text it is about, if it is about one. */
+export interface Refusal {
+  msg: string;
+  line: number | null;
+}
+
 /** The server's own words, whichever field it used; the status line if it gave none. */
 export async function readBridgeReply(res: Response): Promise<string> {
+  return (await readRefusal(res)).msg;
+}
+
+/** The same, with the line of a refused text, which the first of the `detail` list names. */
+export async function readRefusal(res: Response): Promise<Refusal> {
+  let body: unknown = null;
   try {
-    const body: unknown = await res.json();
-    if (body && typeof body === "object") {
-      const message = (body as { message?: unknown }).message;
-      if (typeof message === "string" && message.trim()) return message;
-
-      const detail = (body as { detail?: unknown }).detail;
-      if (typeof detail === "string" && detail.trim()) return detail;
-      if (Array.isArray(detail)) {
-        const messages = detail
-          .map((item) => (item && typeof item === "object" ? (item as { msg?: string }).msg : null))
-          .filter((msg): msg is string => Boolean(msg));
-        if (messages.length) return messages.join("; ");
-      }
-
-      const error = (body as { error?: unknown }).error;
-      if (typeof error === "string" && error.trim()) return error;
-    }
+    body = await res.json();
   } catch {
     // A non-JSON body is not a reason to lose the status code below.
   }
-  return `The bridge refused the request (HTTP ${res.status}).`;
+  const detail = (body as { detail?: unknown } | null)?.detail;
+  const line = Array.isArray(detail) ? (detail[0] as { line?: unknown } | null)?.line : null;
+  return { msg: sentence(body, res.status), line: typeof line === "number" ? line : null };
+}
+
+function sentence(body: unknown, status: number): string {
+  if (body && typeof body === "object") {
+    const message = (body as { message?: unknown }).message;
+    if (typeof message === "string" && message.trim()) return message;
+
+    const detail = (body as { detail?: unknown }).detail;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    if (Array.isArray(detail)) {
+      const messages = detail
+        .map((item) => (item && typeof item === "object" ? (item as { msg?: string }).msg : null))
+        .filter((msg): msg is string => Boolean(msg));
+      if (messages.length) return messages.join("; ");
+    }
+
+    const error = (body as { error?: unknown }).error;
+    if (typeof error === "string" && error.trim()) return error;
+  }
+  return `The bridge refused the request (HTTP ${status}).`;
 }
