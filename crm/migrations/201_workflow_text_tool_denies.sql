@@ -20,4 +20,6 @@ ON CONFLICT (tenant_id, role, tool_pattern) DO NOTHING;
 -- Rollback:
 --   DELETE FROM role_permissions
 --    WHERE tenant_id = '__default__'
---      AND tool_pattern IN ('read_workflow', 'edit_workflow', 'restore_workflow');
+--      AND role IN ('service', 'user', 'member')
+--      AND tool_pattern IN ('read_workflow', 'edit_workflow', 'restore_workflow')
+--      AND access = 'deny';

@@ -139,6 +139,15 @@ steps:
     type: noop
 ```
 
+A step has no condition of its own: a `when:` on a step is not read, so put a
+`condition` step before it. Its first branch whose `when` is true is taken, or else
+the one with `otherwise: true`; without that one the run goes on with the next step.
+In a `when`, `value` is the `input` as a text. A yes/no field of an event reads
+`True` or `False` there, with a capital letter, so `value == 'True'` is right, and
+`when: "value"` is always taken. A workflow cannot wait: steps that lead back to an
+earlier one repeat at once, until a condition changes or the run's `timeout_seconds`
+are up. For "again tomorrow", use a schedule.
+
 Independent steps need not queue. A `parallel` step carries nested full step
 definitions; branches run concurrently (optionally capped by
 `max_concurrent`), each branch's result lands in `steps.<branch_id>` for later
@@ -164,8 +173,10 @@ steps:
   - id: brief
     type: agent
     agent_id: morning-briefing
-    message: "Email: {{ steps.gather.email.output_text }} Calendar: {{ steps.gather.calendar.tool_output }}"
+    message: "Email: {{ steps['gather.email'].output_text }} Calendar: {{ steps['gather.calendar'].tool_output }}"
 ```
+
+An id with a dot or a hyphen in it is written in brackets, as above.
 
 Branches may be any step type except `condition`, `approval`, and nested
 `parallel` — flow control stays at the top level, enforced at load.
@@ -458,7 +469,9 @@ file.
   busy. While the database does not answer they are put aside in Redis
   (`robothor:workflow:aside:<tenant>:<workflow>`) and written to it afterwards.
   Those already in its backlog in Redis stay there. On resume the backlog runs
-  on, then the kept events go back to it, oldest first.
+  on, then the kept events go back to it, oldest first. Events that arrived while
+  the workflow was paused run then, also when an edit has narrowed its trigger in
+  between.
 * **Changed by an update while paused.** The waiting events still run after the
   resume when the new version of the file has no `hook` trigger any more. When
   the workflow is gone or has another id, they are kept, and a warning in the
@@ -469,19 +482,33 @@ file.
   be given another.
 * **Another text** ([Changing a workflow](enterprise/04-agents.md#changing-a-workflow)).
   `<id>.yaml` is a copy that is used in place of the file, also when an update
-  brings a newer one, until an admin goes back to the shipped text. A save is
-  refused unless the engine could start with the text, the `id` is the same, and
-  the engine already reads each `stream` of its `hook` triggers: those are set
-  when it starts. It is also refused for what a run would pass over or fail on: a
-  `goto`, `next` or `on_reject` that names no top-level step, an `on_failure` that
-  is not `abort` or `skip`, a `when` the engine cannot work out (`value` is always
-  a text there: `int(value) > 3`, not `value > 3`), a step or a trigger without a
-  `type` or without what its type needs, such as the `branches` of a `condition`,
-  and a number in quotes or with a unit. A shipped file with such a fault still
-  loads; the page names it beside the text. The next run uses the saved text, and
-  so do the events that were waiting. A run in progress finishes on the text it
-  began with, also one that waits for an approval while the engine restarts. Up to
-  fifty versions are kept in `.history/<id>/`, beginning with the shipped text.
+  brings a newer one, until an admin goes back to the shipped text. The next run
+  uses the saved text, and so do the events that were waiting. A run in progress
+  finishes on the text it began with, also one that waits for an approval while
+  the engine restarts. Up to fifty versions are kept in `.history/<id>/`,
+  beginning with the shipped text.
+* **What a save refuses.** A text that the engine could not start with, another
+  `id`, a `hook` trigger on a `stream` that the engine does not read yet (those are
+  set when it starts), and what a run would pass over or fail on. The check belongs
+  to the save: a shipped file with such a fault still loads, and so does an edit from
+  before the engine knew that fault; the page and `read_workflow` name it beside the
+  text. Steps that go round in a circle are named there too, and not refused: some of
+  them end. Refused are:
+    * a setting that the engine does not read, or that is there twice;
+    * a text without a step, a step or a trigger without a `type` or without what its
+      type needs, such as the `branches` of a `condition`;
+    * a name or a message that is no text, such as `id: 3`, and a number in quotes or
+      with a unit;
+    * a `goto`, `next` or `on_reject` that names no top-level step, and an
+      `on_failure` that is not `abort` or `skip`;
+    * a `when` that the engine cannot work out (`int(value) > 3`, not `value > 3`),
+      an `otherwise` that is not the last branch with only `true` and a `goto`, and
+      branches that all lead to the next step;
+    * a `{{ … }}` that the engine cannot work out. It knows `event` and `steps`, in
+      a `concurrency_key` only `event`, and no filters or methods. A name such as
+      `from` needs brackets: `{{ event.payload['from'] }}`. In `tool_args` only a text
+      directly under it is filled in, not one inside a list or a mapping. A word
+      alone, such as `{{ name }}`, goes out as it is.
 * **More than one engine.** A change made through one replica holds on the
   others: each reads the files again before it starts a run, and every few
   seconds for the schedule.
@@ -542,13 +569,13 @@ not a multi-turn tool loop — use `type: llm` or `type: classify`:
   - id: triage
     type: classify
     model: fast
-    prompt: "Classify this message: {{ trigger.body }}"
+    prompt: "Classify this message: {{ event.payload.body }}"
     categories: [billing, support, spam]
 
   - id: summarize
     type: llm
     model: fast
-    prompt: "Summarize in one sentence: {{ trigger.body }}"
+    prompt: "Summarize in one sentence: {{ event.payload.body }}"
     max_tokens: 128
 ```
 
@@ -1027,7 +1054,7 @@ steps:
     type: tool
     tool_name: update_task
     tool_args:
-      id: "{{ trigger.task_id }}"
+      id: "{{ event.payload.task_id }}"
       resolution: "draft ran in {{ steps.draft.mode }} mode"
 ```
 

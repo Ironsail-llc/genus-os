@@ -111,6 +111,15 @@ steps:
     type: noop
 ```
 
+A step has no condition of its own: a `when:` on a step is not read, so put a
+`condition` step before it. Its first branch whose `when` is true is taken, or else
+the one with `otherwise: true`; without that one the run goes on with the next step.
+In a `when`, `value` is the `input` as a text. A yes/no field of an event reads
+`True` or `False` there, with a capital letter, so `value == 'True'` is right, and
+`when: "value"` is always taken. A workflow cannot wait: steps that lead back to an
+earlier one repeat at once, until a condition changes or the run's `timeout_seconds`
+are up. For "again tomorrow", use a schedule.
+
 ### Pattern C: Dynamic Sub-Agent Dispatch
 
 The main agent spawns units at runtime based on the request:
