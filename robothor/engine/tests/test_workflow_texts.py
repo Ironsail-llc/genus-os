@@ -242,7 +242,7 @@ steps:
   - id: ask
     type: approval
     prompt: Send it?
-    approval_timeout_hours: 48
+    approval_timeout_hours: 1.5
     on_reject: tell
     next: claim
   - id: claim
@@ -281,6 +281,11 @@ OTHERWISE = {
         "when: kind == 'gift'",
         "when has to",
     ),
+    "a condition with a call there is not": (
+        "when: value == 'gift'",
+        "when: value.lower() == 'gift'",
+        "when has to",
+    ),
     "a condition that is a yes": ("when: value == 'gift'", "when: yes", "when has to"),
     "a branch without its condition": (
         "when: value == 'gift'",
@@ -313,9 +318,9 @@ OTHERWISE = {
     "an empty time": ("timeout_seconds: 900", "timeout_seconds:", "timeout_seconds has to"),
     "no time at all": ("timeout_seconds: 900", "timeout_seconds: 0", "from 1 up"),
     "a yes for a time": ("timeout_seconds: 900", "timeout_seconds: yes", "timeout_seconds has to"),
-    "hours with a unit": ("hours: 48", "hours: 2d", "approval_timeout_hours has to"),
+    "hours with a unit": ("hours: 1.5", "hours: 2d", "approval_timeout_hours has to"),
     "retries in words": ("retry_count: 1", "retry_count: once", "retry_count has to"),
-    "fewer retries than none": ("retry_count: 1", "retry_count: -1", "from 0 up"),
+    "fewer retries than none": ("retry_count: 1", "retry_count: -1", "a whole number from 0 up"),
     "a limit in quotes": ("max_concurrent: 2", 'max_concurrent: "2"', "max_concurrent has to"),
 }
 
