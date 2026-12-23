@@ -354,10 +354,11 @@ def _started(segment: list[str]) -> tuple[str | None, list[str]]:
 
 
 def _searches_here(verb: str | None, args: list[str]) -> bool:
-    """A search that is told no directory: ``grep -r Bob``, ``find -type f``."""
+    """A search that is told no directory: ``grep -r Bob``, ``find -type f``, ``ls``."""
     if verb == "find":
         return not args or args[0].startswith("-")
-    return verb in _GREPS | {"rg"} and sum(not arg.startswith("-") for arg in args) < 2
+    told = sum(not arg.startswith("-") for arg in args)
+    return (verb == "ls" and told == 0) or (verb in _GREPS | {"rg"} and told < 2)
 
 
 def _looks_for_others(verb: str | None, segment: list[str]) -> bool:
