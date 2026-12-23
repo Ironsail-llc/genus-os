@@ -79,7 +79,7 @@ export function WorkflowControls({
           <span>
             {text?.error && !paused.reason ? `Its text does not load: ${text.error.msg}. ` : ""}
             Nothing starts it until {text?.error ? "its text is put right" : "it is resumed"}.
-            Events that arrive wait, and then run one after another.
+            Events that arrive wait and run {text?.error ? "after that" : "once it is resumed"}.
             {schedule ? " A scheduled time that passes meanwhile is not made up." : ""}
           </span>
         </div>
