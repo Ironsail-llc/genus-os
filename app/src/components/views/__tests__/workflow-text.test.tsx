@@ -390,6 +390,18 @@ describe("the shipped version", () => {
     expect(within(row).queryByTestId(`workflow-text-${ORDERS}-shipped-diff`)).toBeNull();
   });
 
+  it("says that nothing differs when somebody went back to it meanwhile", async () => {
+    const bridge = mockBridge(new KeptWorkflow(ORDERS).save("Bob", EDITED));
+    render(<WorkflowsSection visible canWrite />);
+    const row = await findRow();
+    const compare = await within(row).findByRole("button", { name: COMPARE });
+    bridge.flow.save("Bob", SHIPPED_TEXT);
+    fireEvent.click(compare);
+    const diff = await within(row).findByTestId(`workflow-text-${ORDERS}-shipped-diff`);
+    expect(diff).toHaveTextContent("No difference.");
+    noButton(row, "Use the shipped version");
+  });
+
   it("does not take the place of a text somebody saved meanwhile", async () => {
     const bridge = mockBridge(new KeptWorkflow(ORDERS).save("Bob", EDITED));
     render(<WorkflowsSection visible canWrite />);
