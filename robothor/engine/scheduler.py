@@ -18,6 +18,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from croniter import croniter  # type: ignore[import-untyped,unused-ignore]
 
 from robothor.constants import DEFAULT_TENANT
+from robothor.engine import workflow_schedule
 from robothor.engine.admission import admit, complete, register
 from robothor.engine.ambient import KIND_AMBIENT
 from robothor.engine.config import (
@@ -307,6 +308,7 @@ class CronScheduler:
         self.scheduler = AsyncIOScheduler(timezone=config.default_timezone)
         self._rows = RowLedger()
         self._goal_task: asyncio.Task[None] | None = None
+        self._follow_task: asyncio.Task[None] | None = None
 
     async def start(self, scan: ManifestScan | None = None) -> None:
         """Load manifests and start the scheduler.
@@ -410,6 +412,7 @@ class CronScheduler:
             logger.warning("could not register memory vault projection: %s", e)
 
         await self._register_workflow_cron_jobs()
+        self._follow_task = workflow_schedule.start_following(self)
 
         # Jobs contributed by installed plugins. Namespaced under `plugin:`
         # so reconcile leaves them alone; re-run on SIGHUP so a package
@@ -1097,20 +1100,7 @@ class CronScheduler:
         for wf, wf_trigger in cron_workflows:
             expected[wf.id] = wf_trigger.cron
             try:
-                wf_cron_trigger = cron_trigger(
-                    wf_trigger.cron,
-                    timezone=wf_trigger.timezone,
-                )
-                self.scheduler.add_job(
-                    self._run_workflow,
-                    trigger=wf_cron_trigger,
-                    args=[wf.id],
-                    id=f"workflow:{wf.id}",
-                    name=f"workflow:{wf.name}",
-                    max_instances=1,
-                    coalesce=True,
-                    misfire_grace_time=60,
-                )
+                wf_cron_trigger = workflow_schedule.add_job(self, wf, wf_trigger)
             except Exception as e:  # noqa: BLE001 - recorded per workflow and alerted below
                 failures[wf.id] = f"{type(e).__name__}: {e}"
                 logger.error(
@@ -1204,7 +1194,7 @@ class CronScheduler:
 
     async def _run_workflow(self, workflow_id: str) -> None:
         """Execute a workflow as a scheduled cron job."""
-        if not self.workflow_engine:
+        if not self.workflow_engine or not await workflow_schedule.due(self, workflow_id):
             return
         scope = f"workflow:{workflow_id}"
         if check_workflow_breaker(scope, tenant_id=self.config.tenant_id):
@@ -1509,6 +1499,7 @@ class CronScheduler:
     async def stop(self) -> None:
         """Shut down the scheduler."""
         await stop_controller(self._goal_task)
+        await stop_controller(self._follow_task)
         if self.scheduler.running:
             self.scheduler.shutdown(wait=False)
             logger.info("Cron scheduler stopped")

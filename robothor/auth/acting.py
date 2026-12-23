@@ -47,6 +47,25 @@ def acting_role(user_id: str, home: str, here: str) -> str | None:
     return role
 
 
+def homes_above(here: str) -> list[str]:
+    """The companies somebody acting in ``here`` may have switched in from.
+
+    Those above it, nearest first, as far up as the tree may be deep. An
+    account is read bound to each (``tenant_scope``), and whether its role may
+    act here is still the caller's to check.
+
+    Blocking (a SELECT). Raises when the tree cannot be read."""
+    from psycopg2.extras import RealDictCursor
+
+    from robothor.crm.dal import MAX_TENANT_DEPTH
+    from robothor.db.connection import get_connection
+    from robothor.tenancy.root_shell import tenant_ancestry
+
+    with get_connection() as conn:
+        chain = tenant_ancestry(conn.cursor(cursor_factory=RealDictCursor), here)
+    return chain[1 : MAX_TENANT_DEPTH + 1]
+
+
 def parent_agent_grant(home: str, here: str) -> bool:
     """Whether ``home``'s agents may read in ``here`` with no person asking.
 

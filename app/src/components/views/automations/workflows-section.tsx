@@ -1,12 +1,29 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronDown, Workflow } from "lucide-react";
 import { EmptyState } from "@/components/business/empty-state";
 import { StatusBadge, fromEngineStatus } from "@/components/business/status-badge";
 import { Skeleton } from "@/components/ui/skeleton";
+import { WorkflowControls } from "@/components/views/automations/workflow-controls";
 import { WorkflowRunDrawer } from "@/components/views/automations/workflow-run-drawer";
 import { WorkflowRunsList } from "@/components/views/automations/workflow-runs";
+import {
+  CLOSED,
+  TextButtons,
+  withPart,
+  WorkflowText,
+  type OpenPart,
+  type TextParts,
+} from "@/components/views/automations/workflow-text";
+import {
+  catchingUp,
+  NO_STATES,
+  normalizeStates,
+  STATE_URL,
+  type WorkflowStates,
+} from "@/lib/automations/workflow-state";
+import { POLL_MS, useBridgePoll } from "@/lib/bridge/use-bridge-poll";
 
 /**
  * Workflows — the multi-agent flows, below the scheduled agents.
@@ -25,9 +42,17 @@ import { WorkflowRunsList } from "@/components/views/automations/workflow-runs";
  *
  * A workflow that has run can be expanded to list its recent runs; selecting a
  * run opens the run-detail drawer with each step's input, output and error.
+ *
+ * An owner or admin also gets each workflow's controls (`workflow-controls.tsx`).
+ * What is set for a workflow lives in the engine, so it is a read of its own:
+ * the list and its runs still show when the engine is down. The engine also
+ * knows the workflows of a company other than the root one that never ran.
  */
 
 const BRIDGE = "/api/bridge";
+
+/** How often to look while waiting events run, so that the count goes down as they do. */
+const CATCHING_UP_MS = 5_000;
 
 export type WorkflowRow = {
   workflow_id: string;
@@ -39,11 +64,27 @@ export type WorkflowRow = {
   source?: string | null;
 };
 
-export function WorkflowsSection({ visible = true }: { visible?: boolean }) {
-  const [workflows, setWorkflows] = useState<WorkflowRow[]>([]);
+export function WorkflowsSection({
+  visible = true,
+  canWrite = false,
+  refreshed = 0,
+}: {
+  visible?: boolean;
+  /** An owner or admin. UX gate only: the bridge and the engine decide. */
+  canWrite?: boolean;
+  /** Counts the page's refreshes; each one reads everything here again. */
+  refreshed?: number;
+}) {
+  const [listed, setWorkflows] = useState<WorkflowRow[]>([]);
+  const [states, setStates] = useState<WorkflowStates>(NO_STATES);
+  // Counts the changes made here; each one reads the list and its runs again.
+  const [changes, setChanges] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  // Whose text is open. One that was opened stays here, also when it is closed or while the
+  // page does not know who is signed in, so that what was typed in it is kept.
+  const [texts, setTexts] = useState<Record<string, TextParts>>({});
   // The run stays selected after the drawer closes, so its title does not
   // blank out while the sheet slides away.
   const [selected, setSelected] = useState<{ workflowId: string; runId: string } | null>(null);
@@ -56,6 +97,28 @@ export function WorkflowsSection({ visible = true }: { visible?: boolean }) {
       else next.add(workflowId);
       return next;
     });
+
+  const state = useBridgePoll({
+    visible: visible && canWrite,
+    url: STATE_URL,
+    intervalMs: states.workflows.some(catchingUp) ? CATCHING_UP_MS : POLL_MS,
+    onData: (body) => setStates(normalizeStates(body)),
+  });
+  const { reload } = state;
+  const onChange = useCallback(() => {
+    setChanges((n) => n + 1);
+    reload();
+  }, [reload]);
+  useEffect(() => {
+    if (refreshed > 0) reload();
+  }, [refreshed, reload]);
+
+  const workflows = useMemo(() => {
+    const known = new Set(listed.map((w) => w.workflow_id));
+    const others = states.workflows.filter((w) => !known.has(w.workflow_id));
+    return [...listed, ...others.map(({ workflow_id }): WorkflowRow => ({ workflow_id }))];
+  }, [listed, states]);
+  const stateOf = new Map(states.workflows.map((w) => [w.workflow_id, w]));
 
   useEffect(() => {
     if (!visible) return;
@@ -82,7 +145,7 @@ export function WorkflowsSection({ visible = true }: { visible?: boolean }) {
     return () => {
       active = false;
     };
-  }, [visible]);
+  }, [visible, changes, refreshed]);
 
   return (
     <section className="flex flex-col gap-2" data-testid="workflows-section">
@@ -96,6 +159,11 @@ export function WorkflowsSection({ visible = true }: { visible?: boolean }) {
       </div>
 
       {error && <p className="text-sm text-destructive">{error}</p>}
+      {state.error && (
+        <p data-testid="workflows-state-error" className="text-xs text-warning">
+          Whether a workflow is paused, and its schedule, cannot be shown right now: {state.error}
+        </p>
+      )}
 
       {loading && workflows.length === 0 && !error && (
         <div data-testid="workflows-loading" className="flex flex-col gap-2" aria-hidden>
@@ -122,6 +190,13 @@ export function WorkflowsSection({ visible = true }: { visible?: boolean }) {
           const failed = (w.failures ?? 0) > 0;
           const runs = w.runs ?? 0;
           const isOpen = expanded.has(w.workflow_id);
+          const set = canWrite ? stateOf.get(w.workflow_id) : undefined;
+          const text = texts[w.workflow_id];
+          const openText: OpenPart = (part, open) =>
+            setTexts((prev) => ({
+              ...prev,
+              [w.workflow_id]: withPart(prev[w.workflow_id] ?? CLOSED, part, open),
+            }));
           return (
             <div
               key={w.workflow_id}
@@ -172,9 +247,26 @@ export function WorkflowsSection({ visible = true }: { visible?: boolean }) {
                   </button>
                 ) : null}
               </div>
+              {set ? (
+                <WorkflowControls state={set} you={states.you} onChange={onChange}>
+                  {set.text ? (
+                    <TextButtons text={set.text} open={text ?? CLOSED} onOpen={openText} />
+                  ) : null}
+                </WorkflowControls>
+              ) : null}
+              {text ? (
+                <WorkflowText
+                  id={w.workflow_id}
+                  open={text}
+                  onOpen={openText}
+                  onChange={onChange}
+                />
+              ) : null}
               {isOpen ? (
                 <WorkflowRunsList
+                  key={`${changes}-${refreshed}`}
                   workflowId={w.workflow_id}
+                  you={states.you}
                   onOpenRun={(runId) => {
                     setSelected({ workflowId: w.workflow_id, runId });
                     setDrawerOpen(true);

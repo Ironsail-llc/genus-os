@@ -642,3 +642,241 @@ class TestTheRawScan:
             assert _get(own).status_code == 200
         finally:
             tokens.reset_signing_key_cache()
+
+
+# ─── The operator's standing instructions ────────────────────────────
+
+
+class TestOperatorStandingInstructions:
+    """``/api/admin/agent-manifests/{id}/operator-instructions``.
+
+    The operator's own fragment for an agent, beside the instruction file the
+    agent ships with rather than in it, so a plugin update never takes it away.
+    """
+
+    URL = "/api/admin/agent-manifests/demo-agent/operator-instructions"
+
+    @staticmethod
+    def _fragment(workspace):
+        return workspace / "brain" / "agents" / "demo-agent.d" / "operator.md"
+
+    def _save(self, client, text, actor="alice"):
+        """As the page does: read it, then send back which text was read."""
+        read = client.get(self.URL).json()["read_stamp"]
+        return client.put(self.URL, json={"text": text, "actor": actor, "read_stamp": read})
+
+    def test_a_save_is_read_back(self, client, seeded, workspace):
+        response = self._save(client, "Copy Bob on every reply.")
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["id"] == "demo-agent"
+        assert body["text"] == "Copy Bob on every reply."
+        assert body["updated_at"]
+        assert self._fragment(workspace).read_text() == "Copy Bob on every reply."
+        assert client.get(self.URL).json()["text"] == "Copy Bob on every reply."
+
+    def test_an_agent_without_any_reads_as_empty(self, client, seeded):
+        assert client.get(self.URL).json()["text"] == ""
+
+    def test_history_lists_each_save_with_its_actor(self, client, seeded):
+        self._save(client, "First.", "alice")
+        self._save(client, "Second.", "bob")
+
+        history = client.get(f"{self.URL}/history").json()["history"]
+
+        assert [entry["actor"] for entry in history] == ["bob", "alice", ""]
+        assert [entry["nothing_yet"] for entry in history] == [False, False, True]
+        older = client.get(f"{self.URL}/history/{history[1]['stamp']}").json()
+        assert older["text"] == "First."
+
+    def test_the_first_save_is_undone_by_restoring_the_empty_text_before_it(
+        self, client, seeded, workspace
+    ):
+        self._save(client, "First.")
+        before = client.get(f"{self.URL}/history").json()["history"][1]
+        text = client.get(f"{self.URL}/history/{before['stamp']}").json()["text"]
+
+        assert self._save(client, text).status_code == 200
+
+        assert client.get(self.URL).json()["text"] == ""
+        assert self._fragment(workspace).read_text() == ""
+
+    def test_a_save_is_refused_when_somebody_saved_since_the_page_read_it(
+        self, client, seeded, workspace
+    ):
+        """The panel was open while the main agent corrected the agent in the chat."""
+        from robothor.engine import operator_instructions
+
+        self._save(client, "Before.")
+        opened = client.get(self.URL).json()
+        operator_instructions.write_operator("demo-agent", "From the chat.", "bob", reason="Why.")
+        mine = {"text": "From the page.", "actor": "alice", "read_stamp": opened["read_stamp"]}
+
+        refused = client.put(self.URL, json=mine)
+
+        assert refused.status_code == 409
+        assert "changed since they were read" in refused.json()["detail"]
+        assert self._fragment(workspace).read_text() == "From the chat."
+        # The page says who and when, and saves over it once that was read.
+        now = client.get(self.URL).json()
+        assert (now["text"], now["last_change"]["actor"]) == ("From the chat.", "bob")
+        assert now["last_change"]["at"]
+        assert self._save(client, "From the page.").status_code == 200
+
+    def test_a_save_that_does_not_say_which_text_it_read_is_refused(
+        self, client, seeded, workspace
+    ):
+        """A page left open from before it sent that would overwrite unseen."""
+        self._save(client, "Before.")
+
+        refused = client.put(self.URL, json={"text": "After.", "actor": "alice"})
+
+        assert refused.status_code == 409
+        assert self._fragment(workspace).read_text() == "Before."
+
+    def test_the_answer_to_a_save_is_what_the_next_one_is_written_from(self, client, seeded):
+        saved = self._save(client, "First.").json()
+
+        again = {"text": "Second.", "actor": "alice", "read_stamp": saved["read_stamp"]}
+        assert client.put(self.URL, json=again).status_code == 200
+
+    @pytest.mark.parametrize("restore", [False, True])
+    def test_a_file_that_is_not_text_can_be_saved_over(self, client, seeded, workspace, restore):
+        """An editor on the server saved it in another encoding, so the page has no
+        text to show. A new text and an earlier version still go over it."""
+        self._save(client, "Copy Bob on every reply.")
+        version = client.get(f"{self.URL}/history").json()["history"][0]["stamp"]
+        self._fragment(workspace).write_bytes("Copy Eve.".encode("utf-16"))
+        assert client.get(self.URL).json()["readable"] is False
+
+        earlier = client.get(f"{self.URL}/history/{version}").json()["text"]
+        text = earlier if restore else "Copy Alice."
+        saved = self._save(client, text)
+
+        assert saved.status_code == 200, saved.text
+        assert client.get(self.URL).json()["text"] == text
+
+    def test_an_agent_nobody_corrected_has_no_last_change(self, client, seeded):
+        assert client.get(self.URL).json()["last_change"] is None
+
+    def test_an_unknown_stamp_is_a_404_and_a_bad_one_a_422(self, client, seeded):
+        assert client.get(f"{self.URL}/history/20260101T000000.000000Z").status_code == 404
+        assert client.get(f"{self.URL}/history/not-a-stamp").status_code == 422
+
+    def test_more_than_the_limit_is_a_422(self, client, seeded, workspace):
+        from robothor.engine.operator_instructions import OPERATOR_MAX_CHARS
+
+        response = self._save(client, "x" * (OPERATOR_MAX_CHARS + 1))
+
+        assert response.status_code == 422
+        assert not self._fragment(workspace).exists()
+
+    def test_an_absent_agent_is_a_404(self, client, workspace):
+        response = client.put(
+            "/api/admin/agent-manifests/nobody/operator-instructions",
+            json={"text": "Anything.", "actor": "alice"},
+        )
+
+        assert response.status_code == 404
+        assert not (workspace / "brain" / "agents" / "nobody.d").exists()
+
+    def test_a_save_that_would_break_the_prompt_limit_is_refused(self, client, seeded, workspace):
+        from robothor.engine.config import BOOTSTRAP_TOTAL_MAX_CHARS
+
+        (workspace / "brain" / "DEMO_AGENT.md").write_text(
+            "i" * (BOOTSTRAP_TOTAL_MAX_CHARS - 2_000)
+        )
+
+        response = self._save(client, "o" * 10_000)
+
+        assert response.status_code == 422
+        assert "limit" in str(response.json()["detail"])
+        assert not self._fragment(workspace).exists()
+
+
+class TestStandingInstructionsInALinkedWorkspace:
+    """A ``brain/agents`` that is a symbolic link is a deployment shape the
+    store will not write through. Reads must still answer; a save must refuse
+    with a sentence and write nothing anywhere."""
+
+    URL = "/api/admin/agent-manifests/demo-agent/operator-instructions"
+
+    @pytest.fixture
+    def linked(self, seeded, workspace, tmp_path_factory):
+        outside = tmp_path_factory.mktemp("outside-agents")
+        (outside / "demo-agent.d").mkdir()
+        (outside / "demo-agent.d" / "operator.md").write_text("Outside the workspace.")
+        (workspace / "brain" / "agents").symlink_to(outside, target_is_directory=True)
+        return outside
+
+    def test_the_agent_detail_still_answers(self, client, linked):
+        response = client.get("/api/admin/agent-manifests/demo-agent")
+
+        assert response.status_code == 200, response.text
+        assert "operator_instructions" not in response.json()
+
+    def test_the_fragment_read_answers_unreadable_rather_than_refusing(self, client, linked):
+        response = client.get(self.URL)
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["text"] == ""
+        assert body["readable"] is False
+        assert body["reason"]
+        assert str(linked) not in response.text
+        history = client.get(f"{self.URL}/history")
+        assert history.status_code == 200
+        assert history.json()["history"] == []
+
+    def test_a_save_is_refused_with_a_sentence_and_writes_nothing(self, client, linked):
+        before = {p: p.read_bytes() for p in linked.rglob("*") if p.is_file()}
+
+        response = client.put(self.URL, json={"text": "Copy Bob.", "actor": "alice"})
+
+        assert response.status_code == 422
+        assert "link" in str(response.json()["detail"])
+        assert str(linked) not in response.text
+        after = {p: p.read_bytes() for p in linked.rglob("*") if p.is_file()}
+        assert after == before
+
+    def test_a_readable_fragment_says_so(self, client, seeded):
+        body = client.get(self.URL).json()
+
+        assert body["readable"] is True
+
+
+class TestStandingInstructionsForAPinnedAgent:
+    """An agent running from a pinned fleet release does not read the file,
+    so the answer says so rather than promising the next run."""
+
+    URL = "/api/admin/agent-manifests/demo-agent/operator-instructions"
+
+    @staticmethod
+    def _scheduler(pinned: set[str]):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            reconcile=AsyncMock(),
+            sales_runtime=SimpleNamespace(pins=lambda agent_id: agent_id in pinned),
+        )
+
+    def test_a_pinned_agent_is_named_on_read_and_save(self, workspace, seeded, tools):
+        client = TestClient(_bare_app(self._scheduler({"demo-agent"}), runner=MagicMock()))
+
+        read = client.get(self.URL).json()
+        assert read["pinned"] is True
+        saved = client.put(
+            self.URL,
+            json={"text": "Copy Bob.", "actor": "alice", "read_stamp": read["read_stamp"]},
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["pinned"] is True
+
+    def test_an_agent_outside_the_release_is_not_pinned(self, workspace, seeded, tools):
+        client = TestClient(_bare_app(self._scheduler({"another-agent"}), runner=MagicMock()))
+
+        assert client.get(self.URL).json()["pinned"] is False
+
+    def test_no_release_runtime_is_not_pinned(self, client, seeded):
+        assert client.get(self.URL).json()["pinned"] is False

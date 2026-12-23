@@ -24,7 +24,7 @@ if a required kind is removed.
 | `email_sent` | Email-responder tool (when it sends a reply or chase) | `to` (str, optional), `subject` (str, optional) | An outbound email was dispatched on this thread. The planner uses the row's age to decide whether to chase again. |
 | `calendar_offer_received` | Calendar ingest tool (when a counter-party proposes a meeting) | `from` (str, optional), `slots` (list, optional) | A meeting-link or slot proposal arrived. Multiple occurrences within 7 days trigger the planner's "drop vendor or hand off?" question when the objective vetoes meetings. |
 | `todo_promoted` | `robothor.engine.todo_promotion.promote_todo_to_subtask` (Phase 3) | `content_hash` (str), `from_run_id` (str), `item_count` (int) | An unfinished `todo_write` item from a worker run was promoted to a real CRM subtask under the parent thread. Idempotency key is the content hash. |
-| `acceptance` | `runner._run_acceptance_block` (existing) | `passed` (bool), `ran` (int), `failures` (list, optional) | Result of running the parent task's fenced ` ```accept ``` ` block. The worker decides whether to advance based on `passed`. |
+| `acceptance` | Nothing; found only in older entries | `passed` (bool), `ran` (int), `failures` (list, optional) | The result of checks that once ran when a task was resolved. An agent that wants to check something first now runs the check itself. |
 
 ## Adding a new kind
 

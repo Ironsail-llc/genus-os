@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 
-import { readBridgeReply } from "../read-reply";
+import { readBridgeReply, readRefusal } from "../read-reply";
 
 /**
  * This file carries the merged coverage of the three byte-near readers that
@@ -71,5 +71,28 @@ describe("readBridgeReply", () => {
       json: () => Promise.reject(new Error("not json")),
     } as unknown as Response);
     expect(message).toContain("500");
+  });
+});
+
+describe("readRefusal", () => {
+  it("keeps the line of the text that is refused", async () => {
+    const detail = [{ msg: "line 8: a colon is missing", line: 8 }];
+    expect(await readRefusal(res({ detail }, 422))).toEqual({
+      msg: "line 8: a colon is missing",
+      line: 8,
+    });
+  });
+
+  it("has no line where the server names none", async () => {
+    for (const detail of [[{ msg: "duplicate step id 'ask'", line: null }], "no such workflow"]) {
+      expect(await readRefusal(res({ detail }, 422))).toEqual({
+        msg: typeof detail === "string" ? detail : detail[0].msg,
+        line: null,
+      });
+    }
+    expect(await readRefusal(res({ detail: [{ msg: "field required", line: "8" }] }, 422))).toEqual({
+      msg: "field required",
+      line: null,
+    });
   });
 });

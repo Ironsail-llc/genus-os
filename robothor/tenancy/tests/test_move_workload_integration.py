@@ -237,6 +237,7 @@ def world(monkeypatch) -> Iterator[dict[str, Any]]:
             "chat_sessions",
             "workflow_approvals",
             "workflow_runs",
+            "workflow_waiting_events",
             "agent_schedules",
             "agent_runtime_controls",
         ):
@@ -572,6 +573,26 @@ def test_a_goal_pursuit_on_a_workload_run_is_refused(world) -> None:
     with pytest.raises(mw.WorkloadMoveError, match="pursuit_goal_attempts"):
         _move(world)
     _assert_untouched(world)
+
+
+def test_a_paused_workflow_with_events_waiting_is_refused(world) -> None:
+    """The engine that resumes it is the source's, and reads the source's rows."""
+    world["cur"].execute(
+        "INSERT INTO workflow_waiting_events (tenant_id, workflow_id, source, fields) "
+        "VALUES (%s, %s, 'example:1-0', '{}')",
+        (world["parent"], world["workflow"]),
+    )
+    with pytest.raises(mw.WorkloadMoveError, match="workflow_waiting_events"):
+        _move(world)
+    _assert_untouched(world)
+
+
+def test_a_table_that_is_still_to_come_refuses_nothing(world, monkeypatch) -> None:
+    """New code can meet a database that has not taken its migration yet."""
+    monkeypatch.setitem(mw.REFUSED_IF_PRESENT, "example_table_to_come", ("TRUE", "never"))
+    _move(world)
+    runs = _tenant_of(world["cur"], "workflow_runs", "workflow_id", world["workflow"])
+    assert set(runs) == {world["child_a"]}
 
 
 @pytest.mark.parametrize("status", ["running", "pending", "awaiting_approval"])

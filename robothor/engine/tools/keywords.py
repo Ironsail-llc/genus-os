@@ -648,6 +648,37 @@ TOOL_HINTS: dict[str, ToolHint] = {
     "org_tool_write": ToolHint(
         keywords=("tenant", "child", "connector", "integration", "remote", "write", "change"),
     ),
+    # ── How an agent behaves ──────────────────────────────────────────
+    # An owner says what an agent did wrong, not "standing instructions". Not
+    # "correct", "wrong" or "change": a contact or a task can be those too.
+    "read_agent_instructions": ToolHint(
+        keywords=("behavior", "behaviour", "behave", "prompt"),
+    ),
+    "update_agent_instructions": ToolHint(
+        keywords=("behavior", "behaviour", "behave", "prompt", "rule", "mistake", "teach"),
+    ),
+    "restore_agent_instructions": ToolHint(
+        keywords=("undo", "revert", "earlier"),
+    ),
+    # ── When a workflow runs, and what it does ────────────────────────
+    "pause_workflow": ToolHint(
+        keywords=("stop", "hold", "suspend", "disable", "halt", "workflow"),
+    ),
+    "resume_workflow": ToolHint(
+        keywords=("unpause", "again", "continue", "enable", "workflow"),
+    ),
+    "reschedule_workflow": ToolHint(
+        keywords=("schedule", "time", "later", "earlier", "cron", "hour", "workflow"),
+    ),
+    "read_workflow": ToolHint(
+        keywords=("text", "step", "steps", "yaml", "definition", "version", "workflow"),
+    ),
+    "edit_workflow": ToolHint(
+        keywords=("change", "update", "rewrite", "step", "message", "text", "workflow"),
+    ),
+    "restore_workflow": ToolHint(
+        keywords=("undo", "revert", "earlier", "back", "version", "shipped", "workflow"),
+    ),
 }
 
 

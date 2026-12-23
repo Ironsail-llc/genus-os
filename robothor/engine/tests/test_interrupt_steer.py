@@ -133,6 +133,16 @@ class TestPublicHelpers:
         assert ok is True
         assert s.consume_pending_steer() == "nudge"
 
+    def test_a_steer_is_somebody_elses_unless_the_caller_vouches(self) -> None:
+        s = AgentSession(agent_id="test")
+        session_registry.register(s)
+        assert s.steered_by_others is False
+        steer_session(s.run_id, "from the sender", by_sender=True)
+        assert s.steered_by_others is False
+        steer_session(s.run_id, "from whoever may steer")
+        steer_session(s.run_id, "from the sender again", by_sender=True)
+        assert s.steered_by_others is True
+
     def test_steer_session_for_unknown_run(self) -> None:
         ok = steer_session("no-such-run", "nudge")
         assert ok is False

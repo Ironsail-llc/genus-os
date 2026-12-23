@@ -976,7 +976,7 @@ class WorkflowStepDef:
     on_reject: str = ""
 
     # Error handling
-    on_failure: str = "abort"  # abort, skip, retry
+    on_failure: str = "abort"  # abort, skip
     retry_count: int = 0
 
     # Flow control
@@ -1016,6 +1016,8 @@ class WorkflowDef:
     #: A template rendered against each run's context (``{{ event.payload.x }}``):
     #: one run per rendered key at a time, different keys at once. Empty: unkeyed.
     concurrency_key: str = ""
+    #: The text it was read from; empty for one that came from no file.
+    source: str = field(default="", repr=False)
 
     @property
     def concurrent(self) -> bool:
@@ -1066,3 +1068,8 @@ class WorkflowRun:
     #: Deferred before it was recorded: the tool-call rate limit would have
     #: blocked its first step. Never persisted.
     rate_limited: bool = False
+    #: Not started because the workflow is paused. Never persisted.
+    paused: bool = False
+    #: The workflow as it was when the run started, which the run finishes on
+    #: (``workflow_texts``). In memory only.
+    definition: WorkflowDef | None = field(default=None, repr=False)

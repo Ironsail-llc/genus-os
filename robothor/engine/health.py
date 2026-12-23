@@ -236,6 +236,7 @@ def _mount_subsystem_routers(
     runner: AgentRunner | None,
     scheduler: Any = None,
     restore_sessions: bool = True,
+    workflow_engine: Any = None,
 ) -> None:
     """Attach every subsystem that owns its own router.
 
@@ -316,6 +317,12 @@ def _mount_subsystem_routers(
     from robothor.engine.admin_manifests import register as register_admin_manifests
 
     register_admin_manifests(app, scheduler, runner)
+
+    # Pausing, running and rescheduling a workflow. The workflows and their
+    # schedule are objects in THIS process.
+    from robothor.engine.admin_workflows import register as register_admin_workflows
+
+    register_admin_workflows(app, workflow_engine, scheduler)
 
     # Dropping the identity caches. The binding is a row anyone can write; the
     # belief about who a sender IS lives in THIS process for up to 300s, so a
@@ -496,7 +503,7 @@ def create_health_app(
     app = FastAPI(title="Genus OS Agent Engine", docs_url=None, redoc_url=None)
 
     _install_engine_auth(app, config)
-    _mount_subsystem_routers(app, config, runner, scheduler, restore_sessions)
+    _mount_subsystem_routers(app, config, runner, scheduler, restore_sessions, workflow_engine)
 
     # ── Buddy / KAIROS / Extensions API routes ───────────────────────────
 
@@ -1499,9 +1506,11 @@ def create_health_app(
 
     @app.get("/api/workflows")
     async def list_workflows() -> dict[str, Any]:
-        """List loaded workflow definitions."""
+        """List loaded workflow definitions, with the triggers in force."""
         if not workflow_engine:
             return {"workflows": []}
+        await workflow_engine.edits.reload()
+        paused = workflow_engine.edits.paused
         return {
             "workflows": [
                 {
@@ -1510,14 +1519,16 @@ def create_health_app(
                     "description": wf.description,
                     "version": wf.version,
                     "steps": len(wf.steps),
+                    "paused": mark.why() if (mark := paused(wf.id)) else None,
                     "triggers": [
                         {
                             "type": t.type,
                             "stream": t.stream,
                             "event_type": t.event_type,
                             "cron": t.cron,
+                            "timezone": t.timezone,
                         }
-                        for t in wf.triggers
+                        for t in workflow_engine.triggers(wf)
                     ],
                 }
                 for wf in workflow_engine.list_workflows()
@@ -1734,22 +1745,20 @@ def create_health_app(
         wf = workflow_engine.get_workflow(workflow_id)
         if not wf:
             return {"error": f"Workflow not found: {workflow_id}"}
+        paused = await workflow_engine.edits.pause_of(workflow_id)
+        if paused is not None:
+            return {"error": paused.why()}
 
-        # Execute in background
-        import asyncio
-
+        from robothor.engine import workflow_control
         from robothor.engine.auth import request_context
 
         auth = request_context(request)
-
-        asyncio.create_task(
-            workflow_engine.execute(
-                workflow_id=workflow_id,
-                trigger_type="manual",
-                trigger_detail="api",
-                user_id=auth.user_id,
-                user_role=auth.role,
-            )
+        await workflow_control.start(
+            workflow_engine,
+            workflow_id,
+            wait=0,
+            trigger_type="manual",
+            trigger_detail="api" if auth.is_service else f"user:{auth.user_id}",
         )
         return {"status": "started", "workflow_id": workflow_id}
 

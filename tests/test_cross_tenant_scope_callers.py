@@ -112,6 +112,16 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     "robothor/engine/federation_responder.py::make_command_handler.handle": 1,
     # Provider keys are the instance's: always the platform tenant's vault.
     "robothor/engine/key_pool.py::_vault_export": 1,
+    # Who changed an agent, by name: the companies ABOVE this engine's own tenant
+    # (auth/acting.py homes_above), from where an owner or admin may have switched
+    # in. It reads the names of the account ids an agent's history holds and no
+    # other row; neither the tenant nor an id comes from a caller, and the answer
+    # goes to an owner or admin of this tenant only.
+    "robothor/engine/operator_access.py::named": 1,
+    # The events a paused workflow keeps, in this engine's OWN tenant: every caller
+    # (the hook backlog, the pause, the page's list) passes its config's, and no
+    # tool takes a tenant for it.
+    "robothor/engine/workflow_waiting.py::_cursor": 1,
     # deep_reason's memory helpers and its whole inner-code session, in the
     # run's OWN tenant: DeepReasonConfig.
     # tenant_id is ctx.tenant_id (deep_reason is in neither cross-tenant

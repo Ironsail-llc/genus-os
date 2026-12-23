@@ -17,6 +17,7 @@ import {
   deriveAgentId,
   fieldForIssue,
   fieldForPath,
+  lineDiff,
   nextRunText,
 } from "../manifests";
 
@@ -121,9 +122,9 @@ describe("fieldForPath", () => {
  * then failed the save, and `0 0 30 2 *` — a real, schedulable manifest — was
  * rendered in destructive red in the fleet list as "not a valid schedule".
  *
- * Every expectation below was probed against
- * `.venv/bin/python -c "CronTrigger.from_crontab(...)"`
- * first; this table is that probe's output, not this module's opinion.
+ * Every expectation below was probed against the engine's own reader,
+ * `robothor/engine/crontab.py::cron_trigger`, first; this table is that probe's
+ * output, not this module's opinion.
  */
 describe("describeCron — parity with APScheduler", () => {
   const ACCEPTED = [
@@ -147,10 +148,16 @@ describe("describeCron — parity with APScheduler", () => {
     "0 9 LAST * *",
     "0 9 * * MON#2", // `#` after a day NAME is APScheduler's nth-weekday form
     "0 9 * * mon#7", // and the occurrence after it is not a day-of-week number
-    // Day-of-week numbers that are in range, next to the ones that are not.
+    // Day-of-week numbers that are in range, next to the ones that are not. The
+    // engine reads 7 as Sunday, like 0, wherever a day may stand.
     "0 9 * * 0,6",
     "0 9 * * 0-6",
     "0 9 * * */2",
+    "0 9 * * 7",
+    "0 9 * * 0-7",
+    "0 9 * * 1,7",
+    "0 9 * * */7",
+    "0 9 * * 1-6/7",
     // Named ranges that run the right way round in APScheduler's week, which
     // starts on Monday.
     "0 9 * * SAT-SUN",
@@ -172,13 +179,6 @@ describe("describeCron — parity with APScheduler", () => {
     // cron-parser ACCEPTS all of these, so the per-field fallback never ran
     // and every one of them previewed green before failing the save.
     //
-    // Day-of-week runs 0-6 in APScheduler. cron-parser takes 0-7, reading 7 as
-    // a second Sunday — bare, in a range, in a list and in a step.
-    "0 9 * * 7",
-    "0 9 * * 0-7",
-    "0 9 * * 1,7",
-    "0 9 * * */7",
-    "0 9 * * 1-6/7",
     // Quartz forms APScheduler has no expression for, in any field.
     "0 9 L * *",
     "0 9 W * *",
@@ -203,6 +203,13 @@ describe("describeCron — parity with APScheduler", () => {
 
   it.each(REFUSED)("refuses %s, because the engine refuses it", (expression) => {
     expect(describeCron(expression)).toBe("not a valid schedule");
+  });
+
+  it("names Sunday for a 7, on the day it runs", () => {
+    expect(describeCron("0 7 * * 7")).toBe(describeCron("0 7 * * 0"));
+    expect(describeCron("0 7 * * 7")).toContain("Sunday");
+    const saturday = new Date("2026-09-12T12:00:00Z");
+    expect(nextRunText("0 7 * * 7", "UTC", saturday)).toContain("Sun, Sep 13");
   });
 
   it("never calls a schedulable expression broken in the fleet list", () => {
@@ -299,5 +306,43 @@ describe("DEPARTMENTS", () => {
       "system",
       "custom",
     ]);
+  });
+});
+
+describe("lineDiff", () => {
+  it("marks the lines a version would remove and add, keeping the shared ones", () => {
+    expect(lineDiff("Keep this.\nOld line.\nEnd.", "Keep this.\nNew line.\nEnd.")).toEqual([
+      { kind: "same", text: "Keep this." },
+      { kind: "removed", text: "Old line." },
+      { kind: "added", text: "New line." },
+      { kind: "same", text: "End." },
+    ]);
+  });
+
+  it("treats an empty side as no lines at all", () => {
+    expect(lineDiff("", "Only line.")).toEqual([{ kind: "added", text: "Only line." }]);
+    expect(lineDiff("Only line.", "")).toEqual([{ kind: "removed", text: "Only line." }]);
+    expect(lineDiff("", "")).toEqual([]);
+  });
+
+  // 200,000 characters, the longest text there is, in very short lines.
+  const long = Array.from({ length: 60_000 }, (_, index) => `${index % 100}`);
+
+  it("finds one changed line in the longest text", () => {
+    const after = [...long.slice(0, 30_000), "new", ...long.slice(30_001)];
+    const lines = lineDiff(long.join("\n"), after.join("\n"));
+    expect(lines).toHaveLength(60_001);
+    expect(lines.filter((line) => line.kind !== "same")).toEqual([
+      { kind: "removed", text: long[30_000] },
+      { kind: "added", text: "new" },
+    ]);
+  });
+
+  it("replaces all that is between, where the longest texts differ all over", () => {
+    const after = long.map((line) => (line === "0" ? line : `${line}!`));
+    const kinds = lineDiff(long.join("\n"), after.join("\n")).map((line) => line.kind);
+    expect(kinds.slice(0, 2)).toEqual(["same", "removed"]);
+    expect(kinds.filter((kind) => kind === "removed")).toHaveLength(59_999);
+    expect(kinds.filter((kind) => kind === "added")).toHaveLength(59_999);
   });
 });

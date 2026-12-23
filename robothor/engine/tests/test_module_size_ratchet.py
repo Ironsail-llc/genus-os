@@ -438,7 +438,9 @@ CAPS = {
     # The merge and the summary live in code_exec_spawns.py; what is here is
     # the second loader call, the branch, and the reasons.
     # 366 -> 365: re-measured after the catch-up fold (flag paths removed).
-    "robothor/engine/tools/handlers/code_exec.py": 365,
+    # 365 -> 370: a snippet that names an agent's standing instructions does not
+    # start. operator_paths.py decides; what is here is the question, off the loop.
+    "robothor/engine/tools/handlers/code_exec.py": 370,
     # 103 -> 150: `recorded_http_calls`, the loader that re-bounds what a
     # process the snippet controlled wrote, and the `http_calls` field on the
     # result — requests without bodies, for the model and for the ledger.
@@ -706,7 +708,8 @@ CAPS = {
     # corrects a cap set hours earlier in the same PR, not a long-standing one,
     # and is still 16 lines below where this module started.
     # 1610 -> 1558: re-measured after the catch-up fold (flag paths removed).
-    "robothor/engine/scheduler.py": 1558,
+    # 1558 -> 1537: a workflow's job is made in workflow_schedule.py.
+    "robothor/engine/scheduler.py": 1537,
     # The job-set derivation reconcile and start() now share. Bounded from the
     # day it lands: this is the module that would otherwise absorb every
     # scheduling concern that does not fit in scheduler.py's cap.
@@ -746,7 +749,21 @@ CAPS = {
     "robothor/engine/manifest_store.py": 692,
     # 376 -> 342: the validation context left for manifest_context.py, which
     # paid for main's tenant-cell scan route.
-    "robothor/engine/admin_manifests.py": 342,
+    # 342 -> 344: the operator's standing instructions — an import and the
+    # call that mounts their routes. The store and the routes themselves went
+    # to operator_instructions.py.
+    "robothor/engine/admin_manifests.py": 344,
+    # The operator's standing instructions per agent (file, history, routes),
+    # bounded from the day it lands. 281 -> 331 in review: reads that answer
+    # "unreadable" instead of refusing, and the pinned-release status. 331 ->
+    # 344: every history path checked for links like the fragment itself. 344 ->
+    # 376: the main agent saves here too, so a save can say which text it was
+    # written from and why, and the page and the chat share one checked `save`.
+    # 376 -> 430: the empty text before the first save is a version too, the page's
+    # save says which text it was written from, as the chat's does, and a text or a
+    # version nobody saved here is shown without a name. 430 -> 322: the history
+    # went to text_history.py, which a workflow's text is kept in as well.
+    "robothor/engine/operator_instructions.py": 333,
     # The fleet listing's cached scan, out of manifest_store so the store stays
     # under its cap: it only knows whether the manifest files changed.
     "robothor/engine/manifest_listing.py": 93,

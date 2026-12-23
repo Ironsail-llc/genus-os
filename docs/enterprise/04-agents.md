@@ -36,6 +36,50 @@ otherwise neither be repaired nor disabled, and disable is the stop control. A
 pre-existing fault comes back in `pre_existing`, so "allowed through" never
 reads as "blessed".
 
+## Standing instructions
+
+An agent's instruction file is the one it ships with, and for an agent a plugin
+installed it is the plugin's: edit it in place and the next plugin update
+either overwrites your change or stops reaching the agent. So the agent panel
+shows it read-only, labelled as the instructions the agent ships with, and
+gives you a **Standing instructions** box beneath it for your own words. To open
+the panel, choose **Agents** in the menu and press **Edit** beside the agent.
+
+You can also correct an agent without opening its panel: tell the main agent in
+the chat what the agent did wrong. It looks at that run, rewrites the standing
+instructions and says what it changed. If the change was wrong, ask for the
+earlier text back or press Restore in the panel's History.
+
+- They are kept per agent in `<workspace>/brain/agents/<id>.d/operator.md`.
+- The engine adds them to the agent's prompt after the instruction file and
+  every bootstrap file, under the heading "Standing instructions from the
+  operator", from the agent's next run. Saving an empty box removes the
+  section. An agent pinned to a fleet release keeps its pinned prompt, and
+  the panel says so instead of promising the next run.
+- If the instance folder `<workspace>/brain/agents` (or the agent's `<id>.d` folder) is a symbolic link, the
+  engine does not read or write through it: the agent runs without them, and
+  the panel says why and offers no save. Make it a real directory inside the
+  workspace to use them.
+- They hold up to 20,000 characters, and a save that would take the agent's
+  whole prompt past the engine's limit is refused with the reason.
+- Every save is kept, fifty deep, with who saved it and when. History shows the
+  person's name and compares any version with the current text, and Restore
+  saves it again. The first save can be undone too.
+- If somebody changed the text while you had it open, your save is refused. The
+  panel says who changed it and when, keeps what you typed and shows you the new
+  text when you ask for it.
+- A text that was edited on the server or by a script is shown as changed
+  outside Genus, with the time and without a name, and Restore undoes it.
+- Plugin installs, updates and removals never touch them: a plugin that
+  declares that path is refused before anything is installed. An agent's file
+  tools and commands are refused them in the usual ways; what gets through all
+  the same is shown as changed outside Genus.
+- Owners and admins of the tenant may change them, on the page or by asking the
+  main agent in a chat of their own. A member who asks is refused with the
+  reason, and so is a request in a shared workspace or a group chat.
+  Each save is in the audit log as
+  `helm.agent_manifest.operator_instructions`, without the text.
+
 ## Manifests are the source of truth
 
 The browser is a convenience over files. What the engine runs is
@@ -110,6 +154,81 @@ A run that errored still ran. A run that delivered still may have achieved
 nothing. [Observability](../OBSERVABILITY.md) has the full distinction and the
 Helm's Automations view, which shows one card per scheduled agent with its last
 result.
+
+## Pausing, running and rescheduling a workflow
+
+Under **Automations**, each row of **Workflows** has buttons for an owner or
+admin. A member does not see them, and the bridge and the engine refuse anyone
+else's request.
+
+- **Pause**: nothing starts the workflow until it is resumed, whether an event,
+  its schedule, a chat, a button or the command line. A run that is going
+  finishes. Events that arrive are kept, however many and however long. The row
+  says who paused it and when, how many events wait and since when.
+- **Resume**: each event that waited runs once, in the order they arrived, at
+  the workflow's usual rate; events that arrive meanwhile run after them. A
+  scheduled time that passed during the pause is not made up.
+- **Run now**: starts one run. It runs as the workflow, exactly as on its
+  schedule or for an event, not as you; **Runs** says who started it. There is
+  no event behind it: a step that reads one finds it empty, so a workflow made
+  for an event may fail. A paused workflow is not started, and neither is one
+  that is already running and runs once at a time. The row says why in each
+  case.
+- **Schedule**: another cron expression and time zone for a workflow that has a
+  schedule. It is checked before it is saved and holds at once: the workflow
+  fires at the new time and no longer at the old one. **Back to the shipped
+  schedule** removes it. A workflow whose file has no schedule cannot be given
+  one here, and a schedule the deployment sets is only shown. If somebody
+  changed the schedule while you had the form open, yours is not saved over
+  it: the row says what it is now.
+
+You can also ask for it in your chat with the main agent: "pause the order-flow
+workflow", "run the nightly report at 7 in London time".
+
+What you set is kept in `<workspace>/brain/workflows/`, apart from the
+workflow's own file, so it survives a restart and a plugin update. Each change
+is in the audit log, as `workflow.pause`, `workflow.resume`, `workflow.run`,
+`workflow.reschedule` or `workflow.use_shipped_schedule`.
+
+## Changing a workflow
+
+A workflow is a text: what starts it, its steps, and what each step tells an
+agent. An owner or admin changes that text from the workflow's row under
+**Automations**. The file it ships with stays as it is, and a member sees none
+of this.
+
+- **Edit** opens the text, and **Save** puts it in use from the next run. A run
+  in progress finishes on the text it began with. The row then says who edited
+  the workflow and when.
+- A text that would not run, or not as it says, is not saved: a colon is missing,
+  for example, or a step it goes to is not there. The page says why and goes to
+  the line, where there is one to name; the workflow keeps running as it was. An
+  event from a stream the engine does not read yet is refused as well, because
+  that needs a restart. What may be right is saved and named beside the text: a
+  tool that is not installed, for example, or steps that go round in a circle.
+- **History** lists the versions, fifty at most, with who saved each one, when,
+  and what they asked for if they did it in the chat. **Compare** shows what
+  going back to a version would change, and **Restore this version** does it.
+- **Compare with the shipped version** shows what giving up your edit would
+  change, and **Use the shipped version** does it. An update never replaces an
+  edit: the row says that a newer shipped version has come, and you decide. It
+  goes on saying so when you restore a version from before that update.
+- If somebody else saved while you had the text open, nothing is saved over
+  theirs: the page says who it was and shows both texts. What you typed stays
+  in the box then, as it does after a refusal, after a lost connection and when
+  you close the text and open it again. Reloading the page drops it.
+- A text that no longer loads, because its file was changed by hand or by a
+  newer release, holds the workflow: nothing starts it and its events wait. The
+  row says why and offers **Edit** until the text is put right.
+- A workflow the deployment sets has **Show text** in place of **Edit**.
+
+You can also ask the main agent for a change in your own chat; it is in the
+history under your name. Where an edited workflow has another schedule set on
+its row, the form there offers **Back to the schedule in its text**.
+
+The edits and their history are kept in `<workspace>/brain/workflows/`. The
+audit log has each change as `workflow.edit`, `workflow.restore` or
+`workflow.use_shipped`, without the text.
 
 ## What an agent knows about where it is
 

@@ -17,6 +17,7 @@ from robothor.engine.hooks import (
 from robothor.engine.models import RunStatus, WorkflowTriggerDef
 from robothor.engine.tests.test_workflow_burst_drain import FakeRedis, VirtualTime
 from robothor.engine.workflow import _render_template, parse_workflow
+from robothor.engine.workflow_edits import WorkflowEdits
 
 STREAM = f"{STREAM_PREFIX}platform"
 EVENT = "platform.order.created"
@@ -62,6 +63,7 @@ def _stub_engine(hooks, wf, status=RunStatus.COMPLETED):
     hooks.workflow_engine.first_step_free_slots.return_value = None
     hooks.workflow_engine.reserve_first_step.return_value = None
     hooks.workflow_engine.execute = AsyncMock(return_value=_run(status))
+    hooks.workflow_engine.edits = WorkflowEdits(hooks.config.workspace)
 
 
 async def _settle(hooks) -> None:

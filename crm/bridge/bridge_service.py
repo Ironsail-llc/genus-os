@@ -41,6 +41,7 @@ def _default_tenant() -> str:
 
 from middleware import BridgeMiddleware
 from routers.agent_manifests import router as agent_manifests_router
+from routers.agent_operator_instructions import router as agent_operator_instructions_router
 from routers.agent_tools import router as agent_tools_router
 from routers.agents import router as agents_router
 from routers.approvals import router as approvals_router
@@ -78,6 +79,7 @@ from routers.system_health import router as system_health_router
 from routers.telemetry import router as telemetry_router
 from routers.tenants import router as tenants_router
 from routers.users import router as users_router
+from routers.workflow_control import router as workflow_control_router
 from routers.workflows import router as workflows_router
 
 from robothor.credential_errors import install_credential_safe_validation
@@ -225,6 +227,7 @@ app.include_router(installed_agents_router)
 # both write to docs/agents/ — one from the marketplace, one from a form — and
 # both have to tell the engine to reconcile afterwards.
 app.include_router(agent_manifests_router)
+app.include_router(agent_operator_instructions_router)
 app.include_router(audit_router)
 app.include_router(controls_router)
 # The guardrail CHANGE LOG, on the same prefix as Controls but with its own
@@ -251,6 +254,7 @@ app.include_router(logs_router)
 # acting tenant's scope. Beside journald: the same question for a tenant.
 app.include_router(telemetry_router)
 app.include_router(workflows_router)
+app.include_router(workflow_control_router)
 # External n8n: the operator's own automations outside the engine, as the
 # poller last saw them. Beside workflows for the same reason as automations.
 app.include_router(n8n_router)

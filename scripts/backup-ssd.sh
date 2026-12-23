@@ -209,10 +209,9 @@ ollama list > "$BACKUP_ROOT/latest/ollama-models.txt" 2>> "$LOG"
 # ── Docker volumes ───────────────────────────────────────────────
 # Until 2026-08-27 this directory was created and left empty while the manifest
 # printed a HARDCODED `echo "  (none)"` -- so 4.3GB across 8 named volumes
-# (Impetus One's Postgres, uptime-kuma's config, kokoro's models,
-# programmatic-resources' pgdata) had NO backup at all, and the report stated
-# that as if there were nothing to protect. A manifest that prints a constant is
-# worse than one with a missing section.
+# (databases, app config, model files) had NO backup at all, and the report
+# stated that as if there were nothing to protect. A manifest that prints a
+# constant is worse than one with a missing section.
 #
 # Runs BEFORE the manifest block below, which reads the .manifest it writes.
 backup_docker_volumes() {

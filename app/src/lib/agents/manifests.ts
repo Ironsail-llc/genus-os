@@ -122,16 +122,17 @@ export function deriveAgentId(name: string): string {
 /**
  * Would the ENGINE accept this cron expression?
  *
- * The engine schedules through `APScheduler.CronTrigger.from_crontab`, which
- * takes exactly five fields. `cron-parser` is not that parser and disagrees
- * with it in both directions:
+ * The engine schedules through `cron_trigger` (`robothor/engine/crontab.py`):
+ * APScheduler's `from_crontab`, which takes exactly five fields, with crontab's
+ * numbers for the days. `cron-parser` is not that parser and disagrees with it
+ * in both directions:
  *
  * * it accepts six fields (it has a seconds column) and accepts `@daily`,
  *   neither of which `from_crontab` will take;
  * * it refuses a day-of-month/month pair that never occurs — `0 0 30 2 *` —
  *   which `from_crontab` accepts and schedules quite happily;
- * * it takes a day-of-week of 7, and the Quartz forms `L`, `W`, `?` and
- *   `5#3`, none of which APScheduler has an expression for.
+ * * it takes the Quartz forms `L`, `W`, `?` and `5#3`, none of which
+ *   APScheduler has an expression for.
  *
  * Both reached the screen. A six-field expression previewed green with a
  * next-run time and then failed the save at `schedule.cron`; and because the
@@ -180,19 +181,16 @@ function usesUnsupportedForm(fields: string[]): boolean {
 }
 
 /**
- * A day-of-week number APScheduler will not take.
+ * A day-of-week number the engine will not take. It reads 0-7, both ends as
+ * Sunday.
  *
- * Its range is 0-6. `cron-parser` accepts 0-7, reading 7 as a second Sunday,
- * so `0 9 * * 7` — a perfectly ordinary thing to write — previewed green and
- * then failed the save.
- *
- * The occurrence in `mon#7` is stripped first: that 7 is "the seventh
- * Wednesday", not a day number, and APScheduler accepts it.
+ * The occurrence in `mon#7` is stripped first: that 7 is "the seventh Monday",
+ * not a day number, and APScheduler accepts it.
  */
 function dayOfWeekOutOfRange(field: string): boolean {
   const withoutOccurrence = field.replace(/#\d+/g, "");
   for (const digits of withoutOccurrence.match(/\d+/g) ?? []) {
-    if (Number(digits) > 6) return true;
+    if (Number(digits) > 7) return true;
   }
   return false;
 }
@@ -480,4 +478,101 @@ export function timezoneChoices(): string[] {
     seen.add(zone);
     return true;
   });
+}
+
+/** The engine's limit on an agent's standing instructions (`OPERATOR_MAX_CHARS`). */
+export const STANDING_MAX_CHARS = 20_000;
+
+/** `GET /api/agent-manifests/{id}/operator-instructions`, and the PUT's answer. */
+export interface StandingInstructionsDoc {
+  id: string;
+  text: string;
+  updated_at: string | null;
+  /** Which text this is. A save sends back the one it was written from. */
+  read_stamp: string;
+  /** Who wrote it and when: the newest row of the history. Not in the PUT's answer. */
+  last_change?: StandingVersion | null;
+  /** False when the engine cannot read the file; `reason` says why. */
+  readable?: boolean;
+  reason?: string;
+  /** The agent runs from a pinned fleet release, which does not read the file. */
+  pinned?: boolean;
+}
+
+/** One version, from `.../operator-instructions/history`. */
+export interface StandingVersion {
+  /** Empty for the text in force when it was changed outside Genus and is not kept yet. */
+  stamp: string;
+  actor: string;
+  at: string;
+  chars: number;
+  /** The empty text from before the first save, which nobody wrote. */
+  nothing_yet?: boolean;
+}
+
+export interface DiffLine {
+  kind: "same" | "added" | "removed";
+  text: string;
+}
+
+/** The table of a diff is as large as this at most: 2,000 changed lines on each side. */
+const DIFF_CELLS = 4_000_000;
+
+/**
+ * What changes, line by line, going from `before` to `after`.
+ *
+ * What both start and end with is set aside, so the size of the change counts
+ * and not the size of the text.
+ */
+export function lineDiff(before: string, after: string): DiffLine[] {
+  const a = before === "" ? [] : before.split("\n");
+  const b = after === "" ? [] : after.split("\n");
+  const shorter = Math.min(a.length, b.length);
+  let start = 0;
+  while (start < shorter && a[start] === b[start]) start += 1;
+  let end = 0;
+  while (end < shorter - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end += 1;
+  const same = (text: string): DiffLine => ({ kind: "same", text });
+  return [
+    ...a.slice(0, start).map(same),
+    ...changedLines(a.slice(start, a.length - end), b.slice(start, b.length - end)),
+    ...a.slice(a.length - end).map(same),
+  ];
+}
+
+/**
+ * A longest-common-subsequence diff. Removed lines are listed before the lines
+ * that replace them, and all of them are where the table would be too large.
+ */
+function changedLines(a: string[], b: string[]): DiffLine[] {
+  const out: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  if (a.length * b.length <= DIFF_CELLS) {
+    const common: number[][] = Array.from({ length: a.length + 1 }, () =>
+      new Array<number>(b.length + 1).fill(0)
+    );
+    for (let x = a.length - 1; x >= 0; x -= 1) {
+      for (let y = b.length - 1; y >= 0; y -= 1) {
+        common[x][y] =
+          a[x] === b[y] ? common[x + 1][y + 1] + 1 : Math.max(common[x + 1][y], common[x][y + 1]);
+      }
+    }
+    while (i < a.length && j < b.length) {
+      if (a[i] === b[j]) {
+        out.push({ kind: "same", text: a[i] });
+        i += 1;
+        j += 1;
+      } else if (common[i + 1][j] >= common[i][j + 1]) {
+        out.push({ kind: "removed", text: a[i] });
+        i += 1;
+      } else {
+        out.push({ kind: "added", text: b[j] });
+        j += 1;
+      }
+    }
+  }
+  for (; i < a.length; i += 1) out.push({ kind: "removed", text: a[i] });
+  for (; j < b.length; j += 1) out.push({ kind: "added", text: b[j] });
+  return out;
 }

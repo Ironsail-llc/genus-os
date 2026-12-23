@@ -385,10 +385,9 @@ The implemented boundary deliberately treats two cases separately:
   prerequisites, test evidence, rollout sequence, rollback procedure, known
   residual risks, AI-assistance disclosure, and a link to this checklist in the
   PR body.
-- [x] Request CODEOWNERS/maintainer/security (`@danylo-ironsail`), operations
-  and recovery (`@BhalPunia`), QA/frontend (`@rizzi-dotcom`), and application
-  (`@jawadatironsail`) review. Leave the PR draft until every required check and
-  reviewer is green.
+- [x] Request CODEOWNERS/maintainer/security, operations and recovery,
+  QA/frontend, and application review. Leave the PR draft until every required
+  check and reviewer is green.
 - [x] Do **not** apply a deployment label, auto-merge, merge manually, deploy,
   or promote production as part of submitting this PR.
 

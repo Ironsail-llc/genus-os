@@ -274,8 +274,7 @@ spec:
       initContainers:
       {{- end }}
       {{- if $waitForMigrations }}
-      # Block on the migration Job for this release. Pattern doc:
-      # https://github.com/Ironsail-llc/aws-infrastucture/blob/main/docs/helm-db-migrations.md
+      # Block on the migration Job for this release.
         - name: wait-for-migrations
           image: "{{ $root.Values.kubectl.image.repository }}:{{ $root.Values.kubectl.image.tag }}"
           imagePullPolicy: {{ $root.Values.kubectl.image.pullPolicy }}

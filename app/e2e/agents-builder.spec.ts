@@ -330,4 +330,101 @@ test.describe("Agents › the builder", () => {
     // And an inline card again above the breakpoint.
     expect(await panel.evaluate((el) => getComputedStyle(el).position)).toBe("static");
   });
+  test("saves standing instructions and restores an earlier version", async ({ page }) => {
+    await setupMocks(page);
+    // The operator's fragment, kept by the mock: every save is a version.
+    const versions: Array<{ stamp: string; actor: string; at: string; text: string }> = [
+      {
+        stamp: "20261120T090000.000000Z",
+        actor: "alice",
+        at: "2026-11-20T09:00:00+00:00",
+        text: "Copy Bob on every reply.",
+      },
+    ];
+    const saves: Array<Record<string, unknown>> = [];
+    const base = "**/api/bridge/api/agent-manifests/invoice-chaser/operator-instructions";
+    await page.route(base, (route) => {
+      if (route.request().method() === "PUT") {
+        const body = route.request().postDataJSON() as { text: string; read_stamp: string };
+        if (body.read_stamp !== versions[0].stamp) {
+          return json(route, { detail: "these standing instructions changed" }, 409);
+        }
+        saves.push(body);
+        const stamp = `20261221T10000${versions.length}.000000Z`;
+        versions.unshift({ stamp, actor: "operator", at: "2026-12-21T10:00:00+00:00", text: body.text });
+      }
+      const { text, at, stamp, actor } = versions[0];
+      return json(route, {
+        id: "invoice-chaser",
+        text,
+        updated_at: at,
+        read_stamp: stamp,
+        last_change: { stamp, actor, at, chars: text.length },
+      });
+    });
+    await page.route(`${base}/history`, (route) =>
+      json(route, {
+        history: versions.map(({ text, ...entry }) => ({ ...entry, chars: text.length })),
+      })
+    );
+    await page.route(`${base}/history/*`, (route) => {
+      const stamp = new URL(route.request().url()).pathname.split("/").pop();
+      const version = versions.find((entry) => entry.stamp === stamp);
+      return version ? json(route, version) : json(route, { detail: "no such version" }, 404);
+    });
+
+    await page.goto(AGENTS_URL, { waitUntil: "networkidle" });
+    await page.locator('[data-testid="agent-open-invoice-chaser"]').click({ timeout: 15000 });
+
+    const text = page.locator('[data-testid="standing-instructions-text"]');
+    await expect(text).toHaveValue("Copy Bob on every reply.");
+    await expect(page.locator('[data-testid="standing-instructions-note"]')).toContainText(
+      "next run"
+    );
+    await text.fill("Copy Bob on every reply.\nNever chase on a Friday.");
+    await page.locator('[data-testid="standing-instructions-save"]').click();
+    await expect(page.locator('[data-testid="standing-instructions-saved"]')).toBeVisible();
+
+    await page.locator('[data-testid="standing-instructions-history-toggle"]').click();
+    const older = page.locator('[data-testid="standing-instructions-version-20261120T090000.000000Z"]');
+    await expect(older).toContainText("alice");
+    await older.getByRole("button", { name: /compare/i }).click();
+    await expect(page.locator('[data-testid="standing-instructions-diff"]')).toContainText(
+      "Never chase on a Friday."
+    );
+    await page.locator('[data-testid="standing-instructions-restore"]').click();
+    await expect(text).toHaveValue("Copy Bob on every reply.");
+    expect(saves).toEqual([
+      {
+        text: "Copy Bob on every reply.\nNever chase on a Friday.",
+        read_stamp: "20261120T090000.000000Z",
+      },
+      {
+        text: "Copy Bob on every reply.",
+        restored_from: "20261120T090000.000000Z",
+        read_stamp: "20261221T100001.000000Z",
+      },
+    ]);
+
+    // Somebody corrects the agent in the chat while this panel is open.
+    versions.unshift({
+      stamp: "20261222T090000.000000Z",
+      actor: "bob",
+      at: "2026-12-22T09:00:00+00:00",
+      text: "Never chase on a Friday.",
+    });
+    await text.fill("Sign off as the team.");
+    await page.locator('[data-testid="standing-instructions-save"]').click();
+    const said = page.locator('[data-testid="standing-instructions-changed"]');
+    await expect(said).toContainText("bob");
+    await expect(text).toHaveValue("Sign off as the team.");
+    expect(saves).toHaveLength(2);
+    await page.locator('[data-testid="standing-instructions-show-new"]').click();
+    await expect(page.locator('[data-testid="standing-instructions-newer"]')).toContainText(
+      "Never chase on a Friday."
+    );
+    await page.locator('[data-testid="standing-instructions-save"]').click();
+    await expect(said).toHaveCount(0);
+    expect(versions[0].text).toBe("Sign off as the team.");
+  });
 });

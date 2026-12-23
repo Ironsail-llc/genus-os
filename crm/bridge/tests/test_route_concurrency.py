@@ -165,6 +165,26 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         ("POST", "/api/agent-manifests/{agent_id}/disable"),
         ("DELETE", "/api/agent-manifests/{agent_id}"),
         ("POST", "/api/agent-manifests/{agent_id}/run"),
+        # The operator's standing instructions: the same front door to the
+        # engine, awaiting it for every read and the save.
+        ("GET", "/api/agent-manifests/{agent_id}/operator-instructions"),
+        ("PUT", "/api/agent-manifests/{agent_id}/operator-instructions"),
+        ("GET", "/api/agent-manifests/{agent_id}/operator-instructions/history"),
+        ("GET", "/api/agent-manifests/{agent_id}/operator-instructions/history/{stamp}"),
+        # Pausing, running, rescheduling and editing a workflow: the engine does
+        # it, and the audit row goes through asyncio.to_thread.
+        ("GET", "/api/workflows/state"),
+        ("POST", "/api/workflows/{workflow_id}/pause"),
+        ("POST", "/api/workflows/{workflow_id}/resume"),
+        ("POST", "/api/workflows/{workflow_id}/run"),
+        ("PUT", "/api/workflows/{workflow_id}/schedule"),
+        ("DELETE", "/api/workflows/{workflow_id}/schedule"),
+        ("GET", "/api/workflows/{workflow_id}/text"),
+        ("PUT", "/api/workflows/{workflow_id}/text"),
+        ("DELETE", "/api/workflows/{workflow_id}/text"),
+        ("POST", "/api/workflows/{workflow_id}/text/restore"),
+        ("GET", "/api/workflows/{workflow_id}/text/history"),
+        ("GET", "/api/workflows/{workflow_id}/text/history/{stamp}"),
         # The three install-state mutations. Each awaits the engine reconcile —
         # without it the manifest the installer just wrote does not fire until
         # the next restart — and hands its own blocking work (the hub download,

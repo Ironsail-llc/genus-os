@@ -12,6 +12,11 @@ version: "2026-10-23"
 # Instance env (daemon environment): DEVOPS_TEAM_FILE (team roster YAML),
 # DEVOPS_USAGE_REPORT_SENDERS, DEVOPS_REPORT_RECIPIENTS, optionally
 # DEVOPS_RUNS_DIR and DEVOPS_USAGE_LLM_MODEL. See docs/DEVOPS_REPORT.md.
+#
+# The JIRA projects and GitHub repositories come from DEVOPS_JIRA_PROJECTS and
+# DEVOPS_GITHUB_REPOS, or from brain/memory/devops-config.json. An instance
+# with neither gets the errors "no projects" and "no repos configured". Do not
+# set them in a command below: that wins over the instance's own.
 
 triggers:
   - type: cron
@@ -31,12 +36,7 @@ steps:
     tool_name: exec
     tool_timeout_seconds: 300
     tool_args:
-      # Project list is instance config; inlined here (workflow YAML is instance
-      # territory) so scripts/ stays platform-clean.
-      command: >-
-        cd ~/robothor &&
-        DEVOPS_JIRA_PROJECTS='RD,VE,I1'
-        venv/bin/python scripts/devops_collect_jira.py
+      command: "cd ~/robothor && venv/bin/python scripts/devops_collect_jira.py"
       timeout: 300
     on_failure: skip
 
@@ -49,10 +49,7 @@ steps:
     # (DEVOPS_GITHUB_MAX_RATE_WAIT); exec calls are capped at 900s.
     tool_timeout_seconds: 900
     tool_args:
-      command: >-
-        cd ~/robothor &&
-        DEVOPS_GITHUB_REPOS='ironsail-llc/impetus-one,ironsail-llc/ec-valhalla-mso,ironsail-llc/ec-valhalla-vitality-storefront,ironsail-llc/genus-os,ironsail-llc/aws-infrastucture,ironsail-llc/ecommerce-operator,ironsail-llc/watchtower,ironsail-llc/genus-helpdesk,ironsail-llc/impetus-ecommerce'
-        venv/bin/python scripts/devops_collect_github.py
+      command: "cd ~/robothor && venv/bin/python scripts/devops_collect_github.py"
       timeout: 900
     on_failure: skip
 

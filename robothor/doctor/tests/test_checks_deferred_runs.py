@@ -498,6 +498,21 @@ def test_a_backlog_older_than_the_look_back_fails_and_warns(monkeypatch):
     assert sent.await_args.args[0] == "warning"
 
 
+def test_the_backlog_of_a_paused_workflow_waits_on_purpose(monkeypatch, tmp_path):
+    from robothor.engine.workflow_edits import WorkflowEdits
+
+    monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(tmp_path))
+    ctx = make_ctx()
+    asyncio.run(WorkflowEdits(ctx.workspace).pause("example-workflow", "alice"))
+    client = FakeRedis(streams=_backlog("example-workflow", 3, deferred_runs.LOOKBACK_SECONDS + 60))
+    sent = _with(monkeypatch, client)
+    result = _run(ctx)
+    assert result.status == "pass"
+    assert "example-workflow: 3 waiting" in result.detail
+    assert "paused" in result.detail
+    sent.assert_not_awaited()
+
+
 def test_a_started_marker_does_not_hide_a_stale_backlog(monkeypatch):
     # A run in flight keeps a marker hash under the backlog's own key prefix.
     # The scan must read past it, or the stale warning never fires.

@@ -1591,7 +1591,10 @@ file operand and sends it over the network, the same leak a printer makes, so
 that operand gets the printer's check: `curl -d @X`/`--data-binary @X`,
 `curl -T X`/`--upload-file X`, `curl -F k=@X`, `wget --post-file=X`/`--body-file=X`,
 and the local source operands of `scp`/`rsync`/`sftp` (a `host:` operand is
-remote, not a read). The check runs before
+remote, not a read). The check judges a command as it is written, with each
+line that ends in `\` joined to the next one, and as the shell runs it, where a
+`#` starts a comment only at the start of a word. A refusal of any of the three
+counts. The check runs before
 the sandbox decision, so it applies inside a container too. `execute_code`
 refuses a snippet whose source names a listed path, and a snippet that reads
 through the `read_file` tool gets the same resolved check. The masked
@@ -1824,16 +1827,18 @@ An agent can start the instance's declared workflows and report on them from a
 chat, instead of asking the operator to open the dashboard.
 
 - `list_workflows` returns each loaded workflow: id, name, description, its
-  triggers (cron schedule, or the stream and event type it listens on), the
-  last run's status, start time and trigger, and how many runs failed or timed
-  out in the last 7 days.
+  triggers (the cron schedule in force with its time zone, or the stream and
+  event type it listens on), `paused` with the reason when it is, the last
+  run's status, start time and trigger, and how many runs failed or timed out
+  in the last 7 days.
 - `run_workflow` takes `workflow_id`, an optional `payload` object and
   `wait_seconds` (0–120). The run's steps see the payload as
   `{{ event.payload.<key> }}`, the same shape a hook-triggered run gets. The run
   always goes on in the background; the call only waits for it. It returns
   `{status: "started", run_id}` while the run is still going, `{status, run_id,
   error_message}` once it has finished, `{status: "already_running"}` when a
-  run of that workflow is in progress, and `{error: "unknown_workflow"}` for an
+  run of that workflow is in progress, `{status: "paused", reason}` when an
+  admin has paused it, and `{error: "unknown_workflow"}` for an
   id that is not loaded. With `wait_seconds: 0` it still waits about 2 seconds,
   so a run refused at once is not reported as started. A run that stops at an
   approval step returns `awaiting_approval`; it goes on once someone decides
@@ -1873,6 +1878,178 @@ a tenant-scoped `role_permissions` row.
 declared: a fixed, repeatable pipeline with its own steps, timeout and run
 history. Use `spawn_agent` for open-ended work that one agent should reason
 through.
+
+### Pausing and rescheduling a workflow: `pause_workflow`, `resume_workflow`, `reschedule_workflow`
+
+What the buttons under **Automations** do, for an owner or admin who asks the
+main agent for it in a chat of their own. Who may is the same check, at every
+call, as for
+[correcting an agent](#correcting-an-agent-read_agent_instructions-update_agent_instructions-restore_agent_instructions);
+anybody and anything else is refused with the reason. Migration 200 also denies
+them to the `service`, `user` and `member` roles.
+
+- `pause_workflow(workflow_id)`: nothing starts the workflow until it is
+  resumed. Events that arrive are kept; a run that is going finishes.
+- `resume_workflow(workflow_id)`: the events that waited run first, once each,
+  in the order they arrived.
+- `reschedule_workflow(workflow_id, cron, timezone)`: another schedule for a
+  workflow that has one, checked before it is saved and in force at once. An
+  empty `cron` goes back to the schedule in the workflow's file.
+
+Each answers what the page shows for the workflow afterwards: who paused or
+resumed it and when, how many events wait and since when, the schedule in force
+and the next run. A refused change answers `{error}` and changes nothing. The
+audit log has the same events as for the page.
+
+**Which to use.** `pause_workflow` stops a workflow from starting;
+`run_workflow` starts one run now, and is refused while the workflow is paused.
+To change what a workflow does, use `edit_workflow`, below. See
+[Agents](enterprise/04-agents.md#pausing-running-and-rescheduling-a-workflow).
+
+### Changing a workflow: `read_workflow`, `edit_workflow`, `restore_workflow`
+
+**Edit**, **History** and **Restore** under **Automations**, for the same people
+and with the same check at every call as the three tools above. Migration 201
+denies them to the `service`, `user` and `member` roles.
+
+- `read_workflow(workflow_id)`: the `text` in force, which is the YAML with the
+  workflow's triggers and steps; who edited it and why; whether a newer version
+  has shipped under that edit, and how to use that one; up to ten
+  `earlier_versions`; and a `read_stamp`, which the other two ask for. `problems`
+  says what will fail or be passed over when the text runs, such as a step whose
+  tool or agent is not there or whose agent has a manifest that does not load, and
+  which steps go round in a circle. A text that holds something shaped like a
+  password or a key is not returned: the model would see it blanked out and save it
+  that way. It can still be edited in the dashboard.
+- `edit_workflow(workflow_id, text, reason, read_stamp)`: the whole new text, and
+  one sentence that says why. The next run uses it; a run that is going finishes
+  on the text it began with. It is refused, with the reason and where there is
+  one the line, when the text does not load, has another `id`, listens to a stream
+  of events the engine does not read yet, or would run otherwise than it says: a
+  setting that nobody reads, a `goto` to a step that is not there, a `{{ … }}` that
+  never gets a value
+  ([the list](AGENT_BUILDER.md#what-an-admin-can-set-without-editing-the-file)).
+  It is refused as well when somebody changed the text since that read.
+- `restore_workflow(workflow_id, version, read_stamp)`: an earlier version again,
+  saved as a new one, or with the version `shipped` the text the workflow ships
+  with now, in place of the edit. It too is refused when somebody changed the text
+  since.
+
+An edit and a restore answer what the page shows for the workflow afterwards, and
+the `problems` of the text. The audit log has them as `workflow.edit`, with the
+number of characters, `workflow.restore`, with the version, and
+`workflow.use_shipped`, never the text.
+
+An edit is a copy that is used in place of the workflow's file; the file stays as
+it is ([Agent Builder](AGENT_BUILDER.md#what-an-admin-can-set-without-editing-the-file)).
+Its steps run as those of the shipped text do, as `service:workflow:<workflow id>`
+with the `service` role: they can call any tool that role may use and start any
+agent. So whoever may edit a workflow decides what the engine does under that role.
+
+**Which to use.** Use `edit_workflow` for what starts a workflow, for its steps,
+and for what a step tells its agent. For another time only, use
+`reschedule_workflow`: the workflow keeps its shipped text, and with it what
+updates change. What an agent should do every time, in the chat as well, belongs
+in its standing instructions (`update_agent_instructions`, below). A new workflow
+is a file in `docs/workflows/`, which none of these tools adds.
+
+### Correcting an agent: `read_agent_instructions`, `update_agent_instructions`, `restore_agent_instructions`
+
+An owner or admin tells the main agent in the chat what an agent did wrong, and
+the main agent rewrites that agent's standing instructions: the text it follows
+on every run on top of the instruction file it ships with
+([AGENT_BUILDER.md](AGENT_BUILDER.md#standing-instructions-from-the-operator)).
+The file, its history and its limits are the ones of the agent's panel in the
+dashboard, and the agent's next run follows a change from either place without a
+restart. A panel that was already open shows a change made in the chat when it is
+opened again, or when Save is pressed: that save is refused, says who changed the
+text and keeps what was typed.
+
+- `read_agent_instructions` takes `agent_id`. It returns the `text`, who saved it
+  and when, up to ten `earlier_versions` (the `version`, who saved it, when and
+  why) and a `read_stamp`. For a text that was edited on the server or by a
+  script, `saved_by` is "changed outside Genus". A text that holds something
+  shaped like a password or a key is not returned: the model would see it blanked
+  out and save it that way. It can still be edited in the dashboard.
+- `update_agent_instructions` takes `agent_id`, the whole new `text`, a `reason`
+  of one sentence and the `read_stamp` of the read the text was written from. It
+  is refused when somebody changed the text since that read, when the text is
+  over 20,000 characters or would push the agent's prompt past the engine's
+  limit, and when the agent runs a pinned release, which does not read it. Over
+  4,000 characters it saves and returns a `warning`. An empty text removes the
+  standing instructions; one of only spaces is refused.
+- `restore_agent_instructions` takes `agent_id`, a `version` and the `read_stamp`
+  of the read that listed it, and saves that text again as a new version. It too
+  is refused when somebody changed the text since that read.
+
+**Who may.** An owner or admin of the tenant whose agents the engine runs, or of
+a company above it who switched in, while the main agent answers a message they
+sent it themselves in a chat of their own: in the dashboard, on Telegram or in
+the IDE. The engine checks this at every call
+(`robothor/engine/operator_access.py`) and reads the person's role again each
+time, so one taken away during the conversation counts at once. Anybody and
+anything else gets a refusal with the reason (gate `role`, name
+`operator_access`):
+
+- a member, and a sender on Slack or a plugin channel;
+- a shared workspace, a group chat and somebody else's conversation: other
+  people's words are in front of the model there too;
+- another agent, a sub-agent the main agent started, a schedule, a webhook, a
+  workflow and a benchmark;
+- a run that was resumed or continued without the person, and one that somebody
+  else wrote into while it was working.
+
+Only the main agent is offered the tools; naming one in another agent's manifest
+adds nothing. Migration 199 also denies them to the `service`, `user` and
+`member` roles. Each save is audited as
+`helm.agent_manifest.operator_instructions`, with the character count and the
+run, never the text.
+
+**The other tools are refused them.** `write_file`, `exec`, `execute_code`,
+`desktop_launch`, the commands of an experiment or a coding job and the shell of
+`deep_reason` are refused `brain/agents/<id>.d/operator.md` and its `.history/`,
+for every agent and whoever asks (gate `policy`, name `operator_instructions`,
+`robothor/engine/operator_paths.py`). The same holds for everything in the
+instance's `brain/workflows/`, which is what an owner or admin set for a workflow.
+`read_file` reads them, and other files in an agent's `.d` directory are written
+as before. A command is judged by what it says:
+
+- One that names them, by path, variable, link, wildcard or after a `cd`, may
+  only read (`cat`, `grep`, `ls` and the like). A redirect or a copy in the same
+  command counts as a write, wherever it goes.
+- One that writes and is given the agent's `.d` directory itself is refused; to
+  add another file there, name that file. So is one that removes, moves or copies
+  over a directory above it (`rm -rf brain`).
+- One that changes what a search or a loop through those directories turns up is
+  refused (`find brain -delete`, `grep -rl … brain | xargs sed -i`), unless the
+  search is for other names (`find . -name '*.tmp' -delete`). A command beside it
+  that is not given what was found runs (`ls -la . && mkdir out`).
+- A Python snippet that names them or the directory does not start, even to read.
+  A command that it runs is judged like one given to `exec`.
+- A command in backticks counts as one that runs, also in a note that a command
+  writes: one that says "Use `ls` to see what is there" is refused. Write such a
+  note with `write_file`.
+
+These are the usual ways, and not all of them. What is not seen:
+
+- a script written earlier, an unpacked archive, a `git checkout`;
+- a loop in Python over a folder above them, or a path put together at run time;
+- names that a search found and that reach the next command in a less usual way
+  than a pipe, a variable, a file or a `$(…)`;
+- text typed into an open terminal by the desktop tools, a connected MCP server
+  that writes files, and the Python that `deep_reason`'s inner model writes, which
+  runs inside the engine
+  ([below](#whose-memory-every-entry-point-acts-as-the-callers-tenant)).
+
+Such a change is shown as "changed outside Genus", without a name, and Restore
+undoes it, unless the script rewrote every kept version as well. That of an agent
+counts and is shown at once, that of a workflow from the engine's next start. Give
+these tools only to agents you trust with that.
+
+**Which to use.** Use `update_agent_instructions` for what an agent should do
+every time. A fact about one customer or one case belongs in memory
+(`store_memory`) or on the record itself. An agent's tools, model and schedule
+are changed in its panel in the dashboard.
 
 ### Workspaces (`room_*`)
 
@@ -2539,7 +2716,7 @@ agent's own allow-set is the authoritative answer. The families:
 | Child tenants | [`org_overview`, and `tenant` / `dry_run` on CRM and run tools](#child-tenants-org_overview-the-tenant-argument-and-dry_run) |
 | A child company's own tools | [`org_tools`, `org_tool_read`, `org_tool_write`](#a-child-companys-own-tools-org_tools-org_tool_read-org_tool_write) |
 | Sub-agents | `spawn_agent`, `spawn_agents` (only with `can_spawn_agents`) |
-| Workflows | [`list_workflows`, `run_workflow`, `workflow_runs`](#workflows-list_workflows-run_workflow-workflow_runs) |
+| Workflows | [`list_workflows`, `run_workflow`, `workflow_runs`](#workflows-list_workflows-run_workflow-workflow_runs), and the main agent's [`pause_workflow`, `resume_workflow`, `reschedule_workflow`](#pausing-and-rescheduling-a-workflow-pause_workflow-resume_workflow-reschedule_workflow) and [`read_workflow`, `edit_workflow`, `restore_workflow`](#changing-a-workflow-read_workflow-edit_workflow-restore_workflow) |
 | Workspaces | [`room_create`, `room_update`, `room_list`, `room_read`, …](#workspaces-room_) (the main agent's) |
 | Vision | `view_image`, `analyze_image` (image files — see above); `look`, `who_is_here` (a real camera) |
 | Desktop | `desktop_*` (a real screen) |
@@ -2642,8 +2819,9 @@ A refusal is a control declining the call, not the tool failing. Every refusal
 keeps its `error` text. The engine's refusals (plan mode, `tools_allowed`, the wrap-up window, a pre-tool-use hook,
 a guardrail, RBAC for a chat or a scheduled run, a forked task's whitelist,
 `config_get`/`config_set` for a non-owner, `config_set apply=true` without host
-exec, `send_file` to another chat, and every GitHub tool without
-`GITHUB_TOKEN`) also carry:
+exec, `send_file` to another chat, an agent's standing instructions for anybody
+but an owner or admin in their own chat, a file tool or command that would write
+them, and every GitHub tool without `GITHUB_TOKEN`) also carry:
 
 | Key | Meaning |
 |---|---|
@@ -2711,9 +2889,10 @@ A handler that refuses builds its payload with
 Every agent's system prompt carries
 a "What you can do here" block after its instruction and bootstrap files: the
 capabilities its granted tools give it (`exec`, `write_files`, `git_pr`,
-`coding_jobs`, `browser`, `spawn`, `vault_set`, `send_mail`, and `host_exec` for
-`main`), and for each one it lacks, the gate and the unlock (a manifest key, or
-a setting such as `ROBOTHOR_CODING_REPO_ROOTS` or `ROBOTHOR_HOST_EXEC_SOCKET`).
+`coding_jobs`, `browser`, `spawn`, `vault_set`, `send_mail`, and `host_exec`
+and `operator_access` for `main`), and for each one it lacks, the gate and the
+unlock (a manifest key, or a setting such as `ROBOTHOR_CODING_REPO_ROOTS` or
+`ROBOTHOR_HOST_EXEC_SOCKET`).
 `vault_set` is listed as available when the manifest declares
 `credentials: operator` under `v2:`, or, for the default chat agent, in an
 owner's or admin's own chat where the build has credential intake. Coding jobs

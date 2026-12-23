@@ -24,7 +24,9 @@ WEBCHAT_ACCT_MISSING = "22222222-2222-2222-2222-222222222222"
 
 
 @pytest.fixture(autouse=True)
-def _clear_identity_cache():
+def _clear_identity_cache(monkeypatch):
+    # A tenant with none above it. Switching in: test_resolve_acting_tenant.py.
+    monkeypatch.setattr(resolvers, "homes_above", lambda here: [])
     resolvers.clear_cache()
     yield
     resolvers.clear_cache()
@@ -353,6 +355,36 @@ def test_clear_cache_forces_refetch():
         resolvers.clear_cache()
         resolvers.resolve_identity("webchat", WEBCHAT_ACCT, TENANT)
     assert mock_get.call_count == 2
+
+
+def test_resolve_identity_fresh_reads_the_record_and_caches_it():
+    """For a caller deciding an authority on the role as it is recorded now."""
+    account = {"id": WEBCHAT_ACCT, "tenant_id": TENANT, "status": "active", "role": "admin"}
+    demoted = {**account, "role": "member"}
+    with patch(
+        "robothor.identity.resolvers.get_account_by_id", side_effect=[account, demoted]
+    ) as mock_get:
+        assert resolvers.resolve_identity("webchat", WEBCHAT_ACCT, TENANT).role == "admin"
+        now = resolvers.resolve_identity("webchat", WEBCHAT_ACCT, TENANT, fresh=True)
+        assert now.role == "member"
+        assert resolvers.resolve_identity("webchat", WEBCHAT_ACCT, TENANT) is now
+    assert mock_get.call_count == 2
+
+
+def test_resolve_identity_fresh_reads_past_the_telegram_lookups_own_cache():
+    from robothor.engine import users
+
+    users.clear_cache()
+    rows = [(TENANT, "Alice", role, "tu-1", None) for role in ("owner", "user")]
+    conn, _cur = _mock_conn(fetchone_seq=rows)
+    try:
+        with patch("robothor.engine.users.get_connection", return_value=conn):
+            assert resolvers.resolve_identity("telegram", "999", TENANT).role == "owner"
+            assert resolvers.resolve_identity("telegram", "999", TENANT).role == "owner"
+            now = resolvers.resolve_identity("telegram", "999", TENANT, fresh=True)
+        assert now.role == "user"
+    finally:
+        users.clear_cache()
 
 
 def test_reexports_from_package_init():

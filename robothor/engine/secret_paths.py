@@ -506,6 +506,70 @@ _OPERATORS = frozenset(
 )
 
 
+#: What the shell takes out of a command before it runs it: a comment, which a
+#: ``#`` begins only where a word starts, and a ``\`` at the end of a line with
+#: the newline. What the second group matches is kept whole: an escape, ``$'…'``,
+#: ``'…'``, ``${…}``, backticks, and ``"…"`` with the quotes of a ``$(…)`` in it.
+_NOT_RUN = re.compile(
+    r"""(\A|[ \t\n;&|()<>])(?:\\\n)*\#[^\n]*|\\\n"""
+    r"""|(\\.|\$'(?:[^'\\]|\\.)*'|'[^']*'|\$\{[^{}]*\}|`(?:[^`\\]|\\.)*`"""
+    r"""|"(?:[^"\\$]|\\.|\$\((?:[^()"]|"[^"]*")*+\)|\$)*+")""",
+    re.DOTALL,
+)
+
+#: What :func:`_lexer` reads otherwise than the shell: a ``#`` inside a word,
+#: and a word with nothing in it.
+_LEXED_OTHERWISE = re.compile(
+    r"""(\#)|(?<![^\s;&|()<>])((?:''|"")+)(?![^\s;&|()<>])|\\.|'[^']*'|"(?:[^"\\]|\\.)*\"""",
+    re.DOTALL,
+)
+
+#: A ``#`` spelled as a character of its word, by the quotes it stands in.
+_HASH_IN_A_WORD = {"#": "\\#", "'": "'\"#\"'", '"': "\"'#'\""}
+
+#: A here-document whose text the shell expands: its delimiter has no quotes.
+_EXPANDED_TEXT = re.compile(r"""(?<!<)<<-?[ \t]*(?![ \t'"\\<])""")
+
+
+class _Run(str):
+    """A command as the shell runs it: a ``#`` in it begins no comment."""
+
+    __slots__ = ()
+
+
+def _as_run(command: str) -> _Run:
+    """*command* as the shell runs it, spelled for :func:`_lexer`: without its
+    comments, a line that goes on after a ``\\`` as one line, a ``#`` inside a
+    word as a character of it, and a word with nothing in it as a space."""
+    joined = command.replace("\\\n", "")
+    expanded = _EXPANDED_TEXT.search(joined)
+
+    def run(match: re.Match[str]) -> str:
+        if match[2] is None:  # a comment, unless the shell expands a command in it
+            kept = expanded and ("$(" in match[0] or "`" in match[0])
+            return match[0] if kept else match[1] or ""
+        return match[0] if match[0][0] == "'" else match[0].replace("\\\n", "")
+
+    def lexed(match: re.Match[str]) -> str:
+        word = match[0]
+        if match[2]:
+            return "' '"
+        if word[0] == '"':  # a `\` before a `#` in it is a character too
+            word = re.sub(r"\\\\|\\(?=#)", r"\\\\", word)
+        return word if word[0] == "\\" else word.replace("#", _HASH_IN_A_WORD[word[0]])
+
+    return _Run(_LEXED_OTHERWISE.sub(lexed, _NOT_RUN.sub(run, command)))
+
+
+def _readings(command: str) -> list[str]:
+    """The texts a check judges: *command* as written, with its continued lines
+    joined, and as the shell runs it. A refusal of any of them counts, so a
+    reading can only refuse more (fail closed)."""
+    written = list(dict.fromkeys((command, command.replace("\\\n", ""))))
+    run = _as_run(command)
+    return [*written, run] if "#" in run or run not in written else written
+
+
 class _CommentKeepsNewline(io.StringIO):
     """An input stream whose ``readline()`` stops BEFORE the newline.
 
@@ -754,6 +818,8 @@ def _unquoted_words(command: str) -> set[str]:
     for line in command.splitlines():
         lexer = shlex.shlex(line, posix=False, punctuation_chars=True)
         lexer.whitespace_split = True
+        if isinstance(command, _Run):
+            lexer.commenters = ""
         try:
             out.update(t for t in lexer if "'" not in t and '"' not in t)
         except ValueError:
@@ -2046,6 +2112,12 @@ def _env_refusal(command: str, respelled: str) -> str | None:
 
 
 def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
+    """The reason a shell command is refused, or None when it may run: the first
+    refusal of :func:`_reads_secret` for one of its :func:`_readings`."""
+    return next(filter(None, (_reads_secret(text, cwd=cwd) for text in _readings(command))), None)
+
+
+def _reads_secret(command: str, *, cwd: str | None = None) -> str | None:
     """The reason a shell command is refused, or None when it may run.
 
     :func:`_exec_reads_secret`'s verdict, plus refusals that never allow
@@ -2444,6 +2516,13 @@ def _resolvable(token: str, roots: tuple[str, ...], base: str | None = None) -> 
 
 
 def exec_names_credential(command: str, *, roots: tuple[str, ...] = ()) -> dict[str, str] | None:
+    """The refusal for a command that reaches a credential path, or None: the
+    first one of :func:`_names_credential` for one of its :func:`_readings`."""
+    judged = (_names_credential(text, roots=roots) for text in _readings(command))
+    return next(filter(None, judged), None)
+
+
+def _names_credential(command: str, *, roots: tuple[str, ...] = ()) -> dict[str, str] | None:
     """The refusal for a command that reaches a credential path, or None.
 
     :func:`_exec_names_credential`'s verdict, and when it allows the command,

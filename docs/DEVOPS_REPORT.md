@@ -34,14 +34,27 @@ with a private `/tmp`, so files there could not be inspected after a run.
 |---|---|
 | `DEVOPS_TEAM_FILE` | The team roster YAML. Default `$ROBOTHOR_WORKSPACE/local/devops/team.yaml` |
 | `DEVOPS_RUNS_DIR` | Root of the per-week run directories (see above) |
-| `DEVOPS_GITHUB_REPOS` | Comma-separated `owner/repo` list |
-| `DEVOPS_JIRA_PROJECTS` | Comma-separated JIRA project keys |
+| `DEVOPS_GITHUB_REPOS` | Comma-separated `owner/repo` list. When not set, the list in `devops-config.json` (below) |
+| `DEVOPS_JIRA_PROJECTS` | Comma-separated JIRA project keys. When not set, the list in `devops-config.json` (below) |
 | `DEVOPS_GITHUB_TOKEN` (secret) | Optional. A GitHub token used only by the report collector. Recommended when the shared `GITHUB_TOKEN` also serves busy agents (e.g. the PR reviewer), whose traffic can exhaust its hourly quota |
 | `DEVOPS_GITHUB_MAX_RATE_WAIT` | Optional, default 600. Seconds the GitHub collector may wait for an exhausted hourly API quota to reset (the token is often shared with other agents) before recording the affected metrics as unavailable |
 | `DEVOPS_JIRA_DONE_STATUSES` | Optional. Statuses that mean delivered while the issue stays unresolved (e.g. a final "Deployed" column). Entering one in the week counts as closed; such issues are not "in progress" or backlog |
 | `DEVOPS_USAGE_REPORT_SENDERS` | Comma-separated sender addresses of the HR usage email |
 | `DEVOPS_USAGE_LLM_MODEL` | Optional. A model used once when the usage PDF cannot be parsed deterministically |
 | `DEVOPS_REPORT_RECIPIENTS` | Comma-separated email addresses. When set, used instead of the `devops_report_recipients` memory block |
+
+The repositories and projects can also go in
+`~/robothor/brain/memory/devops-config.json`:
+
+```json
+{
+  "github": {"org": "example-org", "active_repos": ["web-app", "api"]},
+  "jira": {"active_projects": ["APP", "OPS"]}
+}
+```
+
+With `ROBOTHOR_EXEC_ENV_MODE=enforce` the report's scripts get no `DEVOPS_*`
+variable from the engine, so the two lists have to be in this file.
 
 ## The team file
 
