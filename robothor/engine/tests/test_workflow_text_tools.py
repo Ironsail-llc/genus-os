@@ -9,9 +9,11 @@ edit asked for in the chat does, and what the model is told.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Any
 
 import pytest
+import yaml
 
 from robothor.engine.tests.test_operator_access import (  # noqa: F401 - fixtures
     ALICE,
@@ -35,6 +37,7 @@ from robothor.engine.tests.test_workflow_control_tools import (  # noqa: F401 - 
     row_security,
 )
 from robothor.engine.tools.dispatch import builtin_handlers
+from robothor.engine.workflow import parse_workflow
 from robothor.engine.workflow_registry import get_workflow_engine
 
 READ, EDIT, RESTORE = ("read_workflow", "edit_workflow", "restore_workflow")
@@ -64,6 +67,13 @@ async def _edit(ctx: Any, text: Any, workflow_id: str = REPORT, **args: Any) -> 
     return await _use(
         ctx, EDIT, workflow_id, **{"text": text, "reason": WHY, "read_stamp": stamp, **args}
     )
+
+
+def _update(shipped: str, workflow_id: str = REPORT) -> None:
+    """A newer version of the workflow's plugin is installed."""
+    texts = get_workflow_engine().texts
+    parsed = parse_workflow(yaml.safe_load(shipped))
+    texts.shipped[workflow_id] = replace(parsed, source=shipped)
 
 
 async def _back(ctx: Any, version: Any, workflow_id: str = REPORT) -> dict[str, Any]:
@@ -142,14 +152,14 @@ async def test_an_edit_and_a_pause_do_not_undo_each_other(alice):  # noqa: F811
 
 
 async def test_a_newer_shipped_version_under_an_edit_is_said(alice):  # noqa: F811
-    from dataclasses import replace
-
-    texts, edited, newer = get_workflow_engine().texts, _named("wait"), _named("newer")
+    edited = _named("wait")
     await _edit(alice, edited)
-    assert (await _use(alice, READ, REPORT))["newer_shipped"] is False
-    texts.shipped[REPORT] = replace(texts.shipped[REPORT], source=newer)
+    read = await _use(alice, READ, REPORT)
+    assert (read["newer_shipped"], "note" in read) == (False, False)
+    _update(_named("newer"))
     read = await _use(alice, READ, REPORT)
     assert (read["newer_shipped"], read["text"]) == (True, edited)
+    assert f'{RESTORE} with version "shipped"' in read["note"], "it says how to take that one"
 
 
 async def test_what_will_fail_when_it_runs_is_said_with_the_edit(alice):  # noqa: F811
@@ -184,6 +194,7 @@ async def test_a_text_changed_on_disk_has_no_persons_name(alice):  # noqa: F811
             "does not listen to 'elsewhere'",
         ),
         (lambda text: text.replace("0 6 * * *", "0 25 * * *"), "schedule"),
+        (lambda text: text.replace("type: noop", "type: noop\n  next: later"), "'later'"),
         (lambda text: text, "in force now"),
         (lambda text: text.replace("\n", "\r\n"), "in force now"),
         (lambda text: "", "text"),
@@ -227,6 +238,7 @@ async def test_a_change_is_refused_when_the_text_changed_since_it_was_read(
     for tool, args in (
         (EDIT, {"text": _named("late"), "reason": WHY}),
         (RESTORE, {"version": shipped}),
+        (RESTORE, {"version": "shipped"}),
     ):
         for stamp in (read["read_stamp"], None, "", "latest", 5):
             said = await _use(alice, tool, REPORT, read_stamp=stamp, **args)
@@ -306,6 +318,31 @@ async def test_the_first_change_can_be_undone_too(alice):  # noqa: F811
     assert _first_step() == "s"
 
 
+async def test_the_version_that_shipped_last_is_taken_by_asking(alice, audit):  # noqa: F811
+    """Also after going back to what shipped before the update."""
+    await _edit(alice, _named("wait"))
+    _update(_named("newer"))
+    [first] = (await _use(alice, READ, REPORT))["earlier_versions"]
+    await _back(alice, first["version"])
+    read = await _use(alice, READ, REPORT)
+    assert (_first_step(), read["newer_shipped"]) == ("s", True)
+
+    back = await _back(alice, "shipped")
+
+    assert "error" not in back
+    assert (back["text"], back["edited"]) == (_named("newer"), None)
+    assert (back["newer_shipped"], _first_step()) == (False, "newer")
+    row = audit[-1]
+    assert (row["event_type"], row["action"]) == ("workflow.use_shipped", REPORT)
+    assert row["details"] == {"workflow_id": REPORT, "run_id": alice.run_id}
+
+
+async def test_the_shipped_version_when_it_is_in_force_changes_nothing(alice, audit):  # noqa: F811
+    said = await _back(alice, "shipped")
+    assert "in force now" in said["error"]
+    assert (await get_workflow_engine().texts.history(REPORT), audit) == ([], [])
+
+
 async def test_restoring_the_text_in_force_is_said_to_undo_nothing(alice, audit):  # noqa: F811
     await _edit(alice, _named("wait"))
     [newest, _shipped] = await get_workflow_engine().texts.history(REPORT)
@@ -342,6 +379,7 @@ def test_the_tools_say_how_an_edit_is_made(registry):  # noqa: F811
     assert parameters["required"] == ["workflow_id", "text", "reason", "read_stamp"]
     parameters = registry.get_schema(RESTORE)["function"]["parameters"]
     assert parameters["required"] == ["workflow_id", "version", "read_stamp"]
+    assert '"shipped"' in parameters["properties"]["version"]["description"]
 
 
 async def test_who_changed_it_is_read_off_the_event_loop(alice, monkeypatch):  # noqa: F811
