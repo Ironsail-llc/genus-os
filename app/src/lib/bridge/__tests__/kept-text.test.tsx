@@ -19,6 +19,7 @@ function server(text = "In force.") {
     lose: false,
     down: false,
     refuse: null as unknown,
+    history: [] as { stamp: string }[],
     wait: Promise.resolve(),
   };
   const doc = () => ({ text: held.text, read_stamp: `of ${held.text}` });
@@ -29,7 +30,7 @@ function server(text = "In force.") {
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (held.down) throw new TypeError("Failed to fetch");
       const path = String(input).slice(URL.length);
-      if (path === "/history") return reply({ history: [] });
+      if (path === "/history") return reply({ history: held.history });
       if (path.startsWith("/history/")) return reply(OLD);
       if (!init?.method) {
         held.reads += 1;
@@ -159,6 +160,36 @@ describe("reading it", () => {
     expect(held.reads).toBe(2);
   });
 
+  it("takes the history with it, and what was said about the last change is gone", async () => {
+    const held = server();
+    const { kept, restore, reopen } = await open();
+    await act(async () => kept.current.toggleHistory());
+    expect(kept.current.history).toEqual([]);
+    held.history = [OLD];
+    await act(restore);
+    expect(kept.current.history).toEqual([OLD]);
+    expect(kept.current.notice).toBe("Restored.");
+    held.history = [OLD, OLD];
+    await reopen();
+    expect(kept.current.history).toHaveLength(2);
+    expect(kept.current.notice).toBeNull();
+  });
+
+  it("does not bring back the text a save has just replaced", async () => {
+    const held = server();
+    const { kept, save, reopen } = await open();
+    const { wait } = held;
+    let answer = () => {};
+    held.wait = new Promise<void>((resolve) => (answer = resolve));
+    await reopen(); // still being read …
+    held.wait = wait;
+    act(() => kept.current.type("Mine."));
+    await act(save); // … when this is saved
+    await act(async () => answer());
+    expect(kept.current.text).toBe("Mine.");
+    expect(kept.current.saved?.text).toBe("Mine.");
+  });
+
   it("does not happen while it is closed", () => {
     const held = server();
     renderHook(() => useKeptText<KeptText, KeptVersion>(URL, "the note", false));
@@ -169,12 +200,21 @@ describe("reading it", () => {
     const held = server();
     const { kept, save, reopen } = await open();
     act(() => kept.current.type("Mine."));
+    held.refuse = [{ msg: "line 8: a colon is missing", line: 8 }];
+    await act(save);
+    held.refuse = null;
     held.text = "Somebody else's.";
     await reopen();
     expect(kept.current.text).toBe("Mine.");
+    expect(kept.current.error?.line).toBe(8);
     await act(save);
     expect(held.text).toBe("Somebody else's.");
     expect(kept.current.newer?.text).toBe("Somebody else's.");
+
+    act(() => kept.current.discard());
+    await reopen();
+    expect(kept.current.text).toBe("Somebody else's.");
+    expect(kept.current.newer).toBeNull();
   });
 
   it("leaves what is typed before the answer is here", async () => {
