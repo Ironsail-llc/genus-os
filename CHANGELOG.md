@@ -1,3 +1,15 @@
+## [1.155.3](https://github.com/Ironsail-llc/genus-os/compare/v1.155.2...v1.155.3) (2026-12-23)
+
+### Bug Fixes
+
+* **deps:** upgrade every dependency with a known fixed vulnerability (GEN-1424) ([#1049](https://github.com/Ironsail-llc/genus-os/issues/1049)) ([4e074d0](https://github.com/Ironsail-llc/genus-os/commit/4e074d011bd8d753612c8e7b5e05ddb131824c2a)), closes [#678](https://github.com/Ironsail-llc/genus-os/issues/678) [#870](https://github.com/Ironsail-llc/genus-os/issues/870) [#1043](https://github.com/Ironsail-llc/genus-os/issues/1043)
+* **engine:** engine tools use the configured model, not a hardcoded one (GEN-1401) ([#1041](https://github.com/Ironsail-llc/genus-os/issues/1041)) ([dfb85d5](https://github.com/Ironsail-llc/genus-os/commit/dfb85d5560ffe53f3a4d97a9f9f6420543f743bf))
+* **engine:** stop shipping orjson, raise pypdf to 7.2.0 (GEN-1408) ([#1045](https://github.com/Ironsail-llc/genus-os/issues/1045)) ([2448007](https://github.com/Ironsail-llc/genus-os/commit/2448007ad2b140fd1a7f1d5fed9de58adf1bd28e))
+
+### Tests
+
+* **engine:** do not time the model client's first import in the PDF test (GEN-1401) ([#1046](https://github.com/Ironsail-llc/genus-os/issues/1046)) ([970b727](https://github.com/Ironsail-llc/genus-os/commit/970b7277b09fec30845e3bc08657058d164b61e8))
+
 ## [1.155.2](https://github.com/Ironsail-llc/genus-os/compare/v1.155.1...v1.155.2) (2026-12-22)
 
 ### Bug Fixes
