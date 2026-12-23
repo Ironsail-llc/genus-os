@@ -554,6 +554,8 @@ def _as_run(command: str) -> _Run:
         word = match[0]
         if match[2]:
             return "' '"
+        if word[0] == '"':  # a `\` before a `#` in it is a character too
+            word = re.sub(r"\\\\|\\(?=#)", r"\\\\", word)
         return word if word[0] == "\\" else word.replace("#", _HASH_IN_A_WORD[word[0]])
 
     return _Run(_LEXED_OTHERWISE.sub(lexed, _NOT_RUN.sub(run, command)))

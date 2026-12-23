@@ -8,13 +8,15 @@ takes one away.
 
 from __future__ import annotations
 
+import shlex
 from itertools import product
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
 from robothor.engine import secret_paths
-from robothor.engine.plugin_paths import exec_writes_managed
+from robothor.engine.plugin_paths import _MAX_NESTING, exec_writes_managed
 from robothor.engine.secret_paths import (
     credential_roots,
     exec_names_credential,
@@ -39,6 +41,7 @@ SHAPES = [
     'echo "$(echo " #")"; RUN',
     'echo "$(echo "a # b")"; RUN',
     "echo `echo a #`; RUN",
+    'echo a#b "\\#"; RUN; echo "\\#"',
     "cat <<EOF\n# $(RUN)\nEOF",
 ]
 
@@ -204,3 +207,20 @@ def test_no_reading_takes_a_refusal_away(workspace) -> None:
             assert _reads(workspace, command), command
         if secret_paths._exec_names_credential(command, roots=roots):
             assert _names(workspace, command), command
+
+
+# ── a script inside a command ───────────────────────────────────────────────
+
+
+def test_a_script_is_read_the_way_its_command_is(workspace, monkeypatch) -> None:
+    """Not in every way again: then each level costs three times the one before."""
+    split = Mock(wraps=secret_paths._tokens)
+    monkeypatch.setattr(secret_paths, "_tokens", split)
+    command = "ls docs"
+    for _ in range(_MAX_NESTING):
+        command = f"echo '#' \\\n  x; sh -c {shlex.quote(command)}"
+
+    assert _writes(workspace, command) is None
+
+    # The command and each script in it, in three readings.
+    assert split.call_count == 3 * (1 + _MAX_NESTING)

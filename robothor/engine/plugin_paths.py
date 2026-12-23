@@ -217,12 +217,12 @@ def _only_reads(word: str | None, args: list[str]) -> bool:
 _MAX_NESTING = 4
 
 
-def exec_writes_managed(command: str, *, cwd: str | None = None, _depth: int = 0) -> str | None:
+def exec_writes_managed(command: str, *, cwd: str | None = None) -> str | None:
     """The refusal for a shell command that may write a managed path, else None:
     :func:`_writes_managed`'s for one of the command's readings."""
     from robothor.engine.secret_paths import _readings
 
-    judged = (_writes_managed(text, cwd=cwd, _depth=_depth) for text in _readings(command))
+    judged = (_writes_managed(text, cwd=cwd) for text in _readings(command))
     return next(filter(None, judged), None)
 
 
@@ -238,8 +238,10 @@ def _writes_managed(command: str, *, cwd: str | None = None, _depth: int = 0) ->
     if not dirs and not files:
         return None
     from robothor.engine.secret_paths import (
+        _as_run,
         _changed_directories,
         _command_word,
+        _Run,
         _segments,
     )
 
@@ -253,11 +255,13 @@ def _writes_managed(command: str, *, cwd: str | None = None, _depth: int = 0) ->
     if any(_runs_a_plugin_write(seg) for seg in segments):
         return REFUSAL
     # A word holding whitespace may be a whole script (`sh -c '…'`, `bash -lc
-    # "…"`), which shlex hands over as one token: judge it as a command too.
+    # "…"`), which shlex hands over as one token: judge it as a command too,
+    # read the way this one is.
     for tok in (t for seg in segments for t in seg if any(ch.isspace() for ch in t)):
         if _depth >= _MAX_NESTING:
             return REFUSAL
-        if exec_writes_managed(tok, cwd=shell_cwd, _depth=_depth + 1):
+        script = _as_run(tok) if isinstance(command, _Run) else tok
+        if _writes_managed(script, cwd=shell_cwd, _depth=_depth + 1):
             return REFUSAL
     named = any(
         _names_managed(tok, bases, dirs, files, shell_cwd) for seg in segments for tok in seg
