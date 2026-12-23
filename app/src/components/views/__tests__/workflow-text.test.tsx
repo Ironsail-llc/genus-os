@@ -362,6 +362,17 @@ describe("the shipped version", () => {
     expect(bridge.changes()).toEqual([]);
   });
 
+  it("is the newest one, also when it came while the text was open and something is typed", async () => {
+    const bridge = mockBridge(new KeptWorkflow(ORDERS).save("Bob", EDITED));
+    const { row, box } = await openEditor();
+    type(box, `${EDITED}# mine`);
+    bridge.flow.update(newer);
+    fireEvent.click(button(row, COMPARE));
+    const diff = await within(row).findByTestId(`workflow-text-${ORDERS}-shipped-diff`);
+    await waitFor(() => expect(diff.isConnected ? diff : row).toHaveTextContent("and its lines"));
+    expect(boxIn(row).value).toBe(`${EDITED}# mine`);
+  });
+
   it("is used again once it was seen what that changes", async () => {
     const bridge = mockBridge(new KeptWorkflow(ORDERS).save("Bob", EDITED));
     render(<WorkflowsSection visible canWrite />);
