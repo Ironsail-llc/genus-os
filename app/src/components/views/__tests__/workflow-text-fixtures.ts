@@ -1,0 +1,145 @@
+/**
+ * One workflow's text as the engine keeps it, for the tests of its page: what
+ * the routes below `/api/workflows/{id}/text` answer, and what the list of
+ * workflows says about it. A text is refused when a line has lost its colon.
+ */
+import type {
+  WorkflowTextDoc,
+  WorkflowTextState,
+  WorkflowVersion,
+} from "../../../lib/automations/workflow-text";
+
+/** Spaces at the end of a line and an empty line at the end: a page must keep both. */
+export const SHIPPED_TEXT = `id: order-flow
+name: Order flow
+description: Takes in an order.${"  "}
+triggers:
+  - type: hook
+    stream: orders
+    event_type: order.created
+steps:
+  - id: ask
+    type: agent
+    agent_id: example-agent
+    message: Take in the order.
+
+`;
+
+export const ACCOUNTS: Record<string, string> = {
+  Alice: "11111111-1111-4111-8111-111111111111",
+  Bob: "22222222-2222-4222-8222-222222222222",
+};
+
+export type Answer = [status: number, body: unknown];
+type Kept = Omit<WorkflowVersion, "chars" | "in_force"> & { text: string };
+
+const refused = (status: number, detail: unknown): Answer => [status, { detail }];
+
+export const stampOf = (text: string) =>
+  [...text].reduce((sum, letter) => (sum * 31 + letter.charCodeAt(0)) % 0xffffffff, 7).toString(16);
+
+/** The first line where a name is not followed by its colon, counted from 1; 0 for none. */
+const lineWithoutColon = (text: string) =>
+  text.split("\n").findIndex((line) => /^\s*(?:- )?[a-z_]+\s+\S/.test(line)) + 1;
+
+export class KeptWorkflow {
+  edit: string | null = null;
+  /** Newest first. */
+  versions: Kept[] = [];
+  newer = false;
+  problems: string[] = [];
+  error: WorkflowTextDoc["error"] = null;
+  locked = "";
+
+  constructor(
+    readonly id: string,
+    public shipped = SHIPPED_TEXT
+  ) {}
+
+  get text(): string {
+    return this.edit ?? this.shipped;
+  }
+
+  private keep(actor: string, shipped: boolean, reason = "", at = new Date().toISOString()) {
+    const second = String(this.versions.length + 10);
+    const stamp = `20261222T1905${second}.000000Z`;
+    this.versions.unshift({ stamp, actor, at, reason, shipped, text: this.text });
+  }
+
+  /** Somebody saves it, on the page or in the chat. */
+  save(actor: string, text: string, reason = "", at?: string): this {
+    if (text === this.text) return this;
+    if (this.versions[0]?.text !== this.text) this.keep("", this.edit === null, "", at);
+    this.edit = text === this.shipped ? null : text;
+    this.newer = false;
+    this.error = null;
+    this.keep(actor, this.edit === null, reason, at);
+    return this;
+  }
+
+  /** A newer version of its plugin is installed. */
+  update(shipped: string): this {
+    this.shipped = shipped;
+    this.newer = this.edit !== null;
+    return this;
+  }
+
+  rows(): WorkflowVersion[] {
+    const outside = this.edit !== null && this.versions[0]?.text !== this.edit;
+    const rows = this.versions.map(({ text, ...row }, index) => ({
+      ...row,
+      chars: text.length,
+      in_force: index === 0 && !outside,
+    }));
+    const now = { stamp: "", actor: "", at: "2026-12-05T12:00:00+00:00", reason: "" };
+    return outside
+      ? [{ ...now, chars: this.text.length, shipped: false, in_force: true }, ...rows]
+      : rows;
+  }
+
+  doc(): WorkflowTextDoc {
+    return {
+      workflow_id: this.id,
+      text: this.text,
+      read_stamp: stampOf(this.text),
+      edited: this.edit !== null,
+      last_change: this.rows()[0] ?? null,
+      shipped_text: this.shipped,
+      newer_shipped: this.newer,
+      problems: this.problems,
+      error: this.error,
+      locked: this.locked,
+    };
+  }
+
+  /** Its part of `GET /api/workflows/state`. */
+  inList(): WorkflowTextState {
+    const [last] = this.rows();
+    const { actor, at, reason } = last ?? { actor: "", at: "", reason: "" };
+    return {
+      edited: this.edit === null ? null : { by: ACCOUNTS[actor] ?? "", by_name: actor, at, reason },
+      newer_shipped: this.newer,
+      error: this.error,
+      locked: this.locked,
+    };
+  }
+
+  /** What `/text` and what is below it answer `actor`. */
+  answer(method: string, path: string, body: Record<string, string>, actor = "Alice"): Answer {
+    if (method === "GET") {
+      if (path === "") return [200, this.doc()];
+      if (path === "/history") return [200, { workflow_id: this.id, history: this.rows() }];
+      const version = this.versions.find(({ stamp }) => path === `/history/${stamp}`);
+      return version ? [200, version] : refused(404, "no such version");
+    }
+    if (body.read_stamp !== stampOf(this.text)) {
+      return refused(409, "this workflow changed since it was read, so nothing was saved");
+    }
+    const restored = this.versions.find(({ stamp }) => stamp === body.version);
+    const text = method === "DELETE" ? this.shipped : (restored?.text ?? body.text);
+    const line = lineWithoutColon(text);
+    if (line) return refused(422, [{ msg: `line ${line}: could not find expected ':'`, line }]);
+    this.save(actor, text, restored ? "Restored an earlier version" : "");
+    return [200, this.doc()];
+  }
+}
