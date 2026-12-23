@@ -78,6 +78,41 @@ def _require_a2a_engine(request: Request) -> Any:
     return auth
 
 
+def _require_a2a_caller_agent(auth: Any) -> str:
+    """Fail closed if a cross-tenant engine service token omits ``agent_id``."""
+    caller_agent = str(getattr(auth, "agent_id", None) or "").strip()
+    if not caller_agent:
+        raise HTTPException(status_code=403, detail="caller agent identity is required")
+    return caller_agent
+
+
+def _parse_wait_seconds(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise HTTPException(status_code=422, detail="waitSeconds must be an integer")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="waitSeconds must be an integer") from None
+    if value < 0 or value > 120:
+        raise HTTPException(status_code=422, detail="waitSeconds must be between 0 and 120")
+    return value
+
+
+def _classify_message_parts(message: Message) -> tuple[bool, bool, bool]:
+    has_free_text = any(p.text is not None for p in message.parts)
+    has_non_data_parts = any(
+        p.text is not None or p.url is not None or p.raw is not None or p.data is None
+        for p in message.parts
+    )
+    has_structured_data = bool(message.parts) and all(
+        p.data is not None and p.text is None and p.url is None and p.raw is None
+        for p in message.parts
+    )
+    return has_free_text, has_non_data_parts, has_structured_data
+
+
 def _correlation_id(request: Request, fallback: str | None = None) -> str:
     return (
         fallback
@@ -194,16 +229,21 @@ async def get_a2a_task(
     caller_tenant = getattr(auth, "tenant_id", None) or get_tenant_id(request)
     if target_tenant and target_tenant != caller_tenant:
         auth = _require_a2a_engine(request)
+        caller_agent = _require_a2a_caller_agent(auth)
         grant = await asyncio.to_thread(a2a_grants.get_active_grant, auth.tenant_id, target_tenant)
         if grant is None:
             raise HTTPException(status_code=403, detail="no active handoff grant for target tenant")
-        if auth.agent_id and auth.agent_id not in grant.allowed_caller_agents:
+        if caller_agent not in grant.allowed_caller_agents:
             raise HTTPException(status_code=403, detail="caller agent not permitted by grant")
         corr = _correlation_id(request)
         status, body = await _engine_client.engine_request(
             "GET",
             f"/a2a/v1/tasks/{task_id}",
-            extra_headers={"X-Correlation-Id": corr},
+            extra_headers={
+                "X-Correlation-Id": corr,
+                "X-A2A-Caller-Tenant": auth.tenant_id,
+                "X-A2A-Caller-Agent": caller_agent,
+            },
             scopes=_ENGINE_A2A_SCOPES,
             tenant=target_tenant,
         )
@@ -365,7 +405,9 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
     wait_seconds_raw = req_meta.get("waitSeconds")
     if "waitSeconds" in cfg_dict:
         wait_seconds_raw = cfg_dict.pop("waitSeconds")
-        cfg_dict.setdefault("returnImmediately", int(wait_seconds_raw or 0) == 0)
+        parsed_cfg_wait = _parse_wait_seconds(wait_seconds_raw)
+        cfg_dict.setdefault("returnImmediately", (parsed_cfg_wait or 0) == 0)
+    parsed_wait = _parse_wait_seconds(wait_seconds_raw)
     try:
         message = Message.model_validate(raw_body.get("message"))
         configuration = SendMessageConfiguration.model_validate(cfg_dict)
@@ -373,7 +415,7 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
     caller_tenant = auth.tenant_id
-    caller_agent = auth.agent_id or auth.actor_id
+    caller_agent = _require_a2a_caller_agent(auth)
     corr = _correlation_id(
         request,
         fallback=str(raw_body.get("correlationId") or req_meta.get("correlationId") or "") or None,
@@ -429,15 +471,7 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         or msg_meta.get("dataClassification")
         or msg_meta.get("data_classification")
     )
-    has_free_text = any(p.text is not None for p in message.parts)
-    has_non_data_parts = any(
-        p.text is not None or p.url is not None or p.raw is not None or p.data is None
-        for p in message.parts
-    )
-    has_structured_data = bool(message.parts) and all(
-        p.data is not None and p.text is None and p.url is None and p.raw is None
-        for p in message.parts
-    )
+    has_free_text, has_non_data_parts, has_structured_data = _classify_message_parts(message)
     attestations = _attestations()
     source_phi = await asyncio.to_thread(_tenant_is_phi, caller_tenant)
 
@@ -491,7 +525,9 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         "X-A2A-Caller-Agent": caller_agent,
         "X-A2A-Grant-Id": grant.id,
         "X-A2A-Attestations": ",".join(attestations),
-        "X-A2A-Hop-Count": str(hop_count + 1),
+        # Forward hop_count without incrementing; target cell's dispatcher performs the
+        # single +1 increment so multi-hop chains count 1, 2, 3 without double-counting.
+        "X-A2A-Hop-Count": str(hop_count),
         "X-A2A-Call-Chain": ",".join(forwarded_chain),
     }
     traceparent = request.headers.get("x-traceparent") or request.headers.get("traceparent")
@@ -511,8 +547,8 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         forward_meta["callerTaskId"] = caller_task_id
     if cb_url:
         forward_meta.setdefault("pushCallbackUrl", cb_url)
-    if wait_seconds_raw is not None:
-        forward_meta["waitSeconds"] = int(wait_seconds_raw)
+    if parsed_wait is not None:
+        forward_meta["waitSeconds"] = parsed_wait
 
     strict_request = SendMessageRequest(
         tenant=target_tenant,
@@ -520,7 +556,9 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         configuration=configuration,
         metadata=forward_meta,
     )
-    wait_s = 0 if configuration.return_immediately else int(wait_seconds_raw or 60)
+    wait_s = (
+        0 if configuration.return_immediately else (parsed_wait if parsed_wait is not None else 60)
+    )
     timeout = max(30.0, float(wait_s) + 15.0)
     try:
         status, answer = await _engine_client.engine_request(
@@ -565,8 +603,9 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
 
 @router.post("/tasks/{task_id}:reply")
 async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONResponse:
-    """Proxy a caller's reply to a remote cell engine after verifying active grant."""
+    """Evaluate handoff policy on the reply message and proxy to the target cell engine."""
     auth = _require_a2a_engine(request)
+    caller_agent = _require_a2a_caller_agent(auth)
     _check_uuid(task_id)
     try:
         body = await request.json()
@@ -584,14 +623,84 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
     if not target_tenant or target_tenant == auth.tenant_id:
         raise HTTPException(status_code=422, detail="cross-tenant targetTenant is required")
 
-    grant = await asyncio.to_thread(a2a_grants.get_active_grant, auth.tenant_id, target_tenant)
-    if grant is None:
-        raise HTTPException(status_code=403, detail="no active handoff grant for target tenant")
-    if auth.agent_id and auth.agent_id not in grant.allowed_caller_agents:
-        raise HTTPException(status_code=403, detail="caller agent not permitted by grant")
+    try:
+        reply_message = Message.model_validate(body.get("message"))
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
 
+    raw_meta = body.get("metadata")
+    reply_meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+    msg_meta = reply_message.metadata or {}
+    msg_classification = (
+        request.headers.get("x-a2a-data-classification")
+        or reply_meta.get("dataClassification")
+        or reply_meta.get("data_classification")
+        or msg_meta.get("dataClassification")
+        or msg_meta.get("data_classification")
+    )
+    has_free_text, has_non_data_parts, has_structured_data = _classify_message_parts(reply_message)
+    attestations = _attestations()
+    source_phi = await asyncio.to_thread(_tenant_is_phi, auth.tenant_id)
+    attended = bool(body.get("attended", False))
+
+    grant = await asyncio.to_thread(a2a_grants.get_active_grant, auth.tenant_id, target_tenant)
+    explicit_target = str(
+        body.get("target")
+        or body.get("targetAgent")
+        or reply_meta.get("targetAgent")
+        or reply_meta.get("target_agent")
+        or ""
+    ).strip()
+    effective_target = explicit_target or (
+        grant.allowed_target_agents[0] if grant and grant.allowed_target_agents else ""
+    )
     corr = _correlation_id(request)
-    forward_body = {k: v for k, v in body.items() if k not in {"targetTenant", "target_tenant"}}
+    decision = await asyncio.to_thread(
+        a2a_grants.evaluate_handoff,
+        from_tenant=auth.tenant_id,
+        to_tenant=target_tenant,
+        caller_agent=caller_agent,
+        target_agent=effective_target,
+        presented_attestations=attestations,
+        attended=attended,
+        grant=grant,
+        message_classification=str(msg_classification) if msg_classification is not None else None,
+        source_tenant_phi=source_phi,
+        has_free_text=has_free_text,
+        has_structured_data=has_structured_data,
+        has_non_data_parts=has_non_data_parts,
+        check_skill=False,
+    )
+    if not decision.allowed or decision.grant is None:
+        is_rl = "rate limit" in decision.reason.lower()
+        is_non_phi_part = decision.reason.startswith("non_phi_structured_data_only")
+        status_code = 429 if is_rl else (422 if is_non_phi_part else 403)
+        err_code = (
+            "rate_limited"
+            if is_rl
+            else ("non_phi_structured_data_only" if is_non_phi_part else "handoff_denied")
+        )
+        audited(
+            request,
+            "a2a.bridge.reply",
+            action=f"{auth.tenant_id}->{target_tenant}:{task_id}",
+            status="denied",
+            grant_id=decision.grant.id if decision.grant else None,
+            task_id=task_id,
+            correlation_id=corr,
+            reason=decision.reason,
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content={"error": err_code, "message": decision.reason},
+        )
+
+    matched_grant = decision.grant
+    forward_body = {
+        k: v
+        for k, v in body.items()
+        if k not in {"targetTenant", "target_tenant", "target", "targetAgent", "attended"}
+    }
     status, answer = await _engine_client.engine_request(
         "POST",
         f"/a2a/v1/tasks/{task_id}:reply",
@@ -599,8 +708,8 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
         extra_headers={
             "X-Correlation-Id": corr,
             "X-A2A-Caller-Tenant": auth.tenant_id,
-            "X-A2A-Caller-Agent": auth.agent_id or auth.actor_id,
-            "X-A2A-Grant-Id": grant.id,
+            "X-A2A-Caller-Agent": caller_agent,
+            "X-A2A-Grant-Id": matched_grant.id,
         },
         scopes=_ENGINE_A2A_SCOPES,
         tenant=target_tenant,
@@ -610,7 +719,7 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
         "a2a.bridge.reply",
         action=f"{auth.tenant_id}->{target_tenant}:{task_id}",
         status="ok" if status == 200 else "error",
-        grant_id=grant.id,
+        grant_id=matched_grant.id,
         task_id=task_id,
         correlation_id=corr,
         http_status=status,
@@ -622,6 +731,7 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
 async def proxy_cross_tenant_cancel(task_id: str, request: Request) -> JSONResponse:
     """Proxy a caller's cancel request to a remote cell engine after verifying active grant."""
     auth = _require_a2a_engine(request)
+    caller_agent = _require_a2a_caller_agent(auth)
     _check_uuid(task_id)
     try:
         body = await request.json()
@@ -642,7 +752,7 @@ async def proxy_cross_tenant_cancel(task_id: str, request: Request) -> JSONRespo
     grant = await asyncio.to_thread(a2a_grants.get_active_grant, auth.tenant_id, target_tenant)
     if grant is None:
         raise HTTPException(status_code=403, detail="no active handoff grant for target tenant")
-    if auth.agent_id and auth.agent_id not in grant.allowed_caller_agents:
+    if caller_agent not in grant.allowed_caller_agents:
         raise HTTPException(status_code=403, detail="caller agent not permitted by grant")
 
     corr = _correlation_id(request)
@@ -658,7 +768,12 @@ async def proxy_cross_tenant_cancel(task_id: str, request: Request) -> JSONRespo
         "POST",
         f"/a2a/v1/tasks/{task_id}:cancel",
         json=forward_body,
-        extra_headers={"X-Correlation-Id": corr, "X-A2A-Grant-Id": grant.id},
+        extra_headers={
+            "X-Correlation-Id": corr,
+            "X-A2A-Caller-Tenant": auth.tenant_id,
+            "X-A2A-Caller-Agent": caller_agent,
+            "X-A2A-Grant-Id": grant.id,
+        },
         scopes=_ENGINE_A2A_SCOPES,
         tenant=target_tenant,
     )

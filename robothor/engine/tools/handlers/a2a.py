@@ -667,7 +667,11 @@ async def _handle_a2a_reply(args: dict[str, Any], ctx: ToolContext) -> dict[str,
             "targetTenant": target_tenant,
             "message": msg.to_wire_dict(),
             "configuration": {"returnImmediately": wait_seconds == 0},
-            "metadata": {"waitSeconds": wait_seconds},
+            "metadata": {
+                "waitSeconds": wait_seconds,
+                "targetAgent": str(meta.get("calleeAgentId") or ""),
+            },
+            "attended": _is_attended(ctx),
         }
         if requested_state is not None:
             req_body["state"] = requested_state.value

@@ -217,6 +217,7 @@ class TestCalleeTenantConfinementAndCallbacks:
         monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
         monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
         monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "complete_task", mem.complete_task)
         monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
         monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
         monkeypatch.setattr("robothor.events.bus.publish", lambda *_a, **_kw: "1-0")
@@ -342,6 +343,7 @@ class TestCrossTenantA2AToolsAndEscalateCase:
         monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
         monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
         monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "complete_task", mem.complete_task)
         monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
         monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
 
@@ -664,6 +666,7 @@ class TestRound1ReviewHardening:
         monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
         monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
         monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "complete_task", mem.complete_task)
         monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
         monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
 
@@ -737,6 +740,7 @@ class TestRound1ReviewHardening:
         monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
         monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
         monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "complete_task", mem.complete_task)
         monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
         monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
 
@@ -821,6 +825,7 @@ class TestRound1ReviewHardening:
         monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
         monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
         monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "complete_task", mem.complete_task)
         monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
         monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
 
@@ -874,6 +879,7 @@ class TestRound1ReviewHardening:
         monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
         monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
         monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "complete_task", mem.complete_task)
         monkeypatch.setattr("robothor.events.bus.publish", lambda *_a, **_kw: "1-0")
         monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
         monkeypatch.setattr("robothor.engine.dedup.try_acquire", AsyncMock(return_value=True))

@@ -486,6 +486,7 @@ def evaluate_handoff(
     has_free_text: bool = False,
     has_structured_data: bool = False,
     has_non_data_parts: bool = False,
+    check_skill: bool = True,
     child_data_access_checker: Callable[[str], bool] | None = None,
 ) -> HandoffDecision:
     """Evaluate whether a cross-tenant A2A handoff is permitted.
@@ -523,7 +524,11 @@ def evaluate_handoff(
             resolved,
         )
 
-    if resolved.allowed_skills and (not skill_id or skill_id not in resolved.allowed_skills):
+    if (
+        check_skill
+        and resolved.allowed_skills
+        and (not skill_id or skill_id not in resolved.allowed_skills)
+    ):
         return HandoffDecision(
             False,
             f"skill '{skill_id or ''}' is not in grant allowed_skills",

@@ -673,7 +673,7 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
 
         delegate_args: dict[str, Any] = {
             "target": target,
-            "message": f"Escalation: {summary}",
+            "message": "",
             "data": {
                 "summary": summary,
                 "case": case,

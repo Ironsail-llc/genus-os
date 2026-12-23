@@ -175,11 +175,11 @@ async def engine_request(
     *,
     json: dict[str, Any] | None = None,
     params: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
     extra_headers: dict[str, str] | None = None,
     scopes: tuple[str, ...] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     tenant: str | None = None,
-    headers: dict[str, str] | None = None,
 ) -> tuple[int, Any]:
     """Call one route on *tenant*'s engine, returning ``(status_code, decoded body)``.
 
@@ -195,9 +195,9 @@ async def engine_request(
     """
     url = f"{engine_base_url(tenant)}{_checked_path(path)}"
     req_headers: dict[str, str] = {}
-    for src in (headers, extra_headers):
-        if src:
-            for k, v in src.items():
+    for mapping in (headers, extra_headers):
+        if mapping:
+            for k, v in mapping.items():
                 if k.lower() != "authorization" and v is not None:
                     req_headers[k] = str(v)
     req_headers["Authorization"] = f"Bearer {_engine_token(tenant, scopes=scopes)}"

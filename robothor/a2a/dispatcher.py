@@ -341,18 +341,24 @@ class A2ADispatcher:
         caller_agent_id: str,
         *,
         require_exposed: bool = True,
+        caller_tenant_id: str | None = None,
+        direction: str = "local",
     ) -> tuple[bool, str]:
         if require_exposed and not target_cfg.a2a.exposed:
             return False, f"Agent '{target_cfg.id}' is not exposed for A2A delegation"
-        if (
-            target_cfg.a2a.accepts_from
-            and "*" not in target_cfg.a2a.accepts_from
-            and caller_agent_id not in target_cfg.a2a.accepts_from
-        ):
-            return (
-                False,
-                f"Agent '{target_cfg.id}' does not accept A2A tasks from '{caller_agent_id}'",
+        if target_cfg.a2a.accepts_from and "*" not in target_cfg.a2a.accepts_from:
+            # Cross-tenant inbound calls must match a tenant-qualified entry
+            # (e.g. "tenant-a:main"), never a bare local agent name like "main".
+            effective_caller = (
+                f"{caller_tenant_id}:{caller_agent_id}"
+                if direction == "inbound" and caller_tenant_id
+                else caller_agent_id
             )
+            if effective_caller not in target_cfg.a2a.accepts_from:
+                return (
+                    False,
+                    f"Agent '{target_cfg.id}' does not accept A2A tasks from '{effective_caller}'",
+                )
         return True, ""
 
     @staticmethod
@@ -465,7 +471,13 @@ class A2ADispatcher:
         if target_cfg is None:
             raise A2AAgentNotFoundError(f"Unknown target agent: {target_agent_id}")
 
-        allowed, reason = self._is_target_allowed(target_cfg, caller_agent_id, require_exposed=True)
+        allowed, reason = self._is_target_allowed(
+            target_cfg,
+            caller_agent_id,
+            require_exposed=True,
+            caller_tenant_id=caller_tenant_id,
+            direction=direction,
+        )
         if not allowed:
             raise A2AAccessDeniedError(reason)
         if direction == "inbound" and target_cfg.a2a.visibility not in CROSS_TENANT_VISIBILITIES:
