@@ -2,20 +2,22 @@
 
 The settings that a save takes (``workflow_faults``) are held here against what
 ``parse_workflow`` asks a text for, and against what a run of each type of step looks
-at. Nothing beside those two reads a workflow's settings. What a save refuses, and with
-which words: ``test_workflow_texts.py``.
+at. Nothing beside those two reads a workflow's settings. The check has to read a text
+as the engine does, whatever is in it. What a save refuses, and with which words:
+``test_workflow_texts.py``.
 """
 
 from __future__ import annotations
 
 import re
 from types import SimpleNamespace
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import yaml
 
+from robothor.engine import workflow_faults
 from robothor.engine.approvals import ApprovalDecision
 from robothor.engine.manifest_store import ManifestError
 from robothor.engine.models import AgentConfig, WorkflowStepDef, WorkflowStepType
@@ -23,6 +25,9 @@ from robothor.engine.tests import test_workflow_texts as bench
 from robothor.engine.tests.test_workflow_pause import WF
 from robothor.engine.tests.test_workflow_texts import save
 from robothor.engine.workflow import parse_workflow
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 pytestmark = pytest.mark.asyncio
 
@@ -163,3 +168,48 @@ async def test_a_step_takes_what_a_run_of_its_type_looks_at(b, kind):
     assert run.step_results[0].status == "completed", run.step_results[0].error_message
     assert looked_at - ANY == set(yaml.safe_load(f"{{{STEPS[kind]}}}"))
     assert (await taken(b))[f"a step of type {kind}"] == (looked_at | ANY)
+
+
+async def test_the_check_reads_a_text_as_the_engine_does():
+    """With anchors, a setting in place of an anchor's, and one that is there twice."""
+    text = f"""\
+id: {WF}
+since: 2026-01-01
+base: &base {{type: tool, on_failure: skip, tool_args: &args {{ref: a, list: [1, 2.5, null]}}}}
+more: &more {{retry_count: 1, on_failure: abort}}
+steps:
+  - {{id: one, <<: *base, on_failure: abort}}
+  - {{id: two, <<: [*more, *base], tool_args: {{<<: *args, ref: b}}}}
+  - {{id: three, type: noop, id: four, kinds: !!set {{a, b}}, raw: !!binary aGVsbG8=}}
+"""
+    assert workflow_faults._Reader(text).get_single_data() == yaml.safe_load(text)
+
+
+#: What nobody expects in a setting. A file may have it all the same.
+ODD = (None, True, 5, "", "x", "{{ x }}", [], ["x"], [{}], {}, {"x": 1})
+
+
+def places(part: Any) -> Iterator[tuple[Any, Any]]:
+    """Each setting and each entry in a text: what it is in, and its name or number."""
+    for key, value in part.items() if isinstance(part, dict) else enumerate(part):
+        yield part, key
+        if isinstance(value, dict | list):
+            yield from places(value)
+
+
+async def test_the_faults_of_whatever_loads_can_be_named():
+    """The page reads them beside the text, and has to open for each file that loads."""
+    data, loads = yaml.safe_load(text_of(*STEPS)), 0
+    for part, key in list(places(data)):
+        right = part[key]
+        for odd in ODD:
+            part[key] = odd
+            text = yaml.safe_dump(data)
+            try:
+                parse_workflow(yaml.safe_load(text))
+            except Exception:  # noqa: S112 - it does not load
+                continue
+            workflow_faults.check(text)
+            loads += 1
+        part[key] = right
+    assert loads > 500

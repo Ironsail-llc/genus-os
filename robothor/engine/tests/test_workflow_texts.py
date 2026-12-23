@@ -16,6 +16,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 
+from robothor.engine import workflow_faults
 from robothor.engine import workflow_texts as texts
 from robothor.engine.manifest_store import ManifestError
 from robothor.engine.tests.test_workflow_burst_drain import GROUP, STREAM, virtual_time
@@ -417,7 +418,7 @@ OTHERWISE = {
     "one of another type inside a parallel step": (
         'on_failure: "abort"',
         "message: go",
-        "a step of type tool inside a parallel step has no setting 'message'",
+        "a step of type tool has no setting 'message'",
     ),
     "a next where all run at once": (
         'on_failure: "abort"',
@@ -536,6 +537,9 @@ OTHERWISE = {
         'concurrency_key: "{{ event.payload.from }}"',
         "write {{ event.payload['from'] }}",
     ),
+    "a number for a step's name": ("id: look", "id: 3", "id has to be a text"),
+    "a step without a name": ("id: look", "id:", "id has to be a text"),
+    "a number for a name inside a parallel step": ("id: one", "id: 1", "id has to be a text"),
     "a key with a filter": (
         "timeout_seconds: 900",
         'concurrency_key: "{{ event.payload.name | lower }}"',
@@ -708,12 +712,16 @@ async def test_no_event_is_lost_with_the_key_that_a_refusal_names(b, vt):
 @pytest.mark.parametrize("guide", ["docs/AGENT_BUILDER.md", "templates/AGENT_BUILDER.md"])
 async def test_an_edit_takes_the_workflows_the_guide_shows(guide):
     text = (Path(__file__).parents[3] / guide).read_text(encoding="utf-8")
-    shown = [e for e in re.findall(r"```yaml\n(.*?)```", text, re.DOTALL) if "\nsteps:" in f"\n{e}"]
-    assert shown
-    for example in shown:
+    shown = re.findall(r"```yaml\n(.*?)```", text, re.DOTALL)
+    workflows = [example for example in shown if "\nsteps:" in f"\n{example}"]
+    assert workflows
+    for example in workflows:
         whole = example if "id" in yaml.safe_load(example) else f"id: example\n{example}"
         texts.parse(yaml.safe_load(whole)["id"], whole)
-        assert texts._faults(whole) == []
+        assert workflow_faults.check(whole) == ([], [])
+    for steps in (example for example in shown if example.startswith("  - id:")):
+        faults, _ = workflow_faults.check(f"id: example\nsteps:\n{steps}")
+        assert not [why for _, why in faults if "cannot work out" in why]
 
 
 async def test_every_place_that_named_a_renamed_step_is_named(b):
@@ -836,8 +844,7 @@ AS_GOOD = {
     "with an example of an answer": (
         TOOL + '      form: |\n        {"to": {"name": "x"}} or {name}, and {{name}}\n'
     ),
-    "with an argument that has itself in it": TOOL.replace("args:", "args: &args")
-    + "      again: *args\n",
+    "with an argument that has itself in it": TOOL + "      to: &to {name: Bob, cc: *to}\n",
     "after a step that comes later in the text": (
         "  - {id: first, type: noop, next: last}\n"
         + TOOL.replace("}}", "}}{{ steps.last.tool_output }}")
@@ -899,7 +906,7 @@ WAYS = {
     "a no after which it asks again": (
         [
             "{id: write, type: noop}",
-            "{id: ask, type: approval, prompt: Send it?, on_reject: write}",
+            "{id: ask, type: approval, prompt: 'Send it?', on_reject: write}",
             "{id: send, type: noop}",
         ],
         ["Line 10: the step 'ask' goes back to 'write'"],

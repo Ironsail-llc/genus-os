@@ -239,8 +239,9 @@ async def test_a_text_changed_on_disk_has_no_persons_name(alice):  # noqa: F811
         (lambda text: text.replace("steps:", "steps"), "line 2"),
         (lambda text: text.replace(REPORT, "daily-report"), "the id has to stay"),
         (
-            lambda text: text.replace(
-                "type: cron", "type: hook\n  stream: elsewhere\n  event_type: elsewhere.done"
+            lambda text: (
+                text[: text.index("triggers:")]
+                + "triggers: [{type: hook, stream: elsewhere, event_type: elsewhere.done}]\n"
             ),
             "does not listen to 'elsewhere'",
         ),
