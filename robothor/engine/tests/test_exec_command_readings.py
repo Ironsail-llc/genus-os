@@ -39,6 +39,7 @@ SHAPES = [
     'echo "$(echo " #")"; RUN',
     'echo "$(echo "a # b")"; RUN',
     "echo `echo a #`; RUN",
+    'echo a#b "\\#"; RUN; echo "\\#"',
     "cat <<EOF\n# $(RUN)\nEOF",
 ]
 

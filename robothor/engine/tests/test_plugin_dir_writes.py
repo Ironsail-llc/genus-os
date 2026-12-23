@@ -181,6 +181,7 @@ REFUSED_COMMANDS = [
     'sh -c "cp payload.py .plugins/sitecustomize.py"',
     "bash -lc 'echo x > .plugins/sitecustomize.py'",
     "echo a#b; rm -rf .plugins/genus_tools",
+    "echo \"\\# $(sh -c 'rm a#b .plugins/genus_tools')\"",
     "genus \\\n  plugin sync",
 ]
 
