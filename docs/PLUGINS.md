@@ -1023,7 +1023,9 @@ Three drop-in locations make the rest composable without a shared file:
   bootstrap files are read on every run. `brain/agents/<agent>.d/operator.md`
   and everything under `brain/agents/<agent>.d/.history/` are reserved for the
   operator's standing instructions, edited in the dashboard
-  ([Agent Builder](AGENT_BUILDER.md#standing-instructions-from-the-operator)):
+  ([Agent Builder](AGENT_BUILDER.md#standing-instructions-from-the-operator)),
+  and the instance's `brain/workflows/` for what an admin sets for a workflow
+  ([Agent Builder](AGENT_BUILDER.md#what-an-admin-can-set-without-editing-the-file)):
   a plugin may not write them, and install, upgrade and remove leave them alone.
 * **Webhook channels:** ship `docs/webhooks.d/<distribution>.yaml` (same shape
   as `docs/webhooks.yaml`, a `channels:` mapping). The engine merges every
