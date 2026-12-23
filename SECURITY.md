@@ -73,8 +73,7 @@ Current temporary dispositions:
 
 | Package | Advisories | Why it cannot be fixed now | Expires |
 |---------|-----------|----------------------------|---------|
-| `orjson` 3.12.0 | PYSEC-2026-4403, PYSEC-2026-4404, PYSEC-2026-4405, PYSEC-2026-4406 | Published 2026-12-08 and 2026-12-10 with no fixed release: the newest `orjson` (3.13.0) is still affected. The model client's HTTP transport imports it, so it cannot simply be dropped. The gate ignores only the ids in this table, so any other advisory still fails it. Raise the floor and delete this row as soon as a fixed release exists. | 2027-01-08 |
-| `pillow` 13.0.0 | CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) | Medium severity, published 2026-12-22 with no fixed release: the newest `pillow` (13.0.0) is still affected. The crash needs an integer divide or modulo through `PIL.ImageMath`; nothing in this repository or in the locked runtime set imports that module, and images are only opened, resized and re-encoded. Raise the floor and delete this row as soon as a fixed release exists. | 2027-01-08 |
+| `pillow` 13.0.0 | CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) | Medium severity, published 2026-12-22 with no fixed release: the newest `pillow` (13.0.0) is still affected. The crash needs an integer divide or modulo through `PIL.ImageMath`; nothing in this repository or in the locked runtime set imports that module, and images are only opened, resized and re-encoded. The fix is merged upstream and due in 13.1.0 (milestone 2027-01-02); the expiry leaves time for a late release. The gate ignores only this id. Raise the floor and delete this row as soon as a fixed release exists. | 2027-01-29 |
 
 The gate itself fails from the day after an entry's expiry date, whether or
 not the entry was removed.
