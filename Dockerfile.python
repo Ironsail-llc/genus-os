@@ -177,7 +177,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # release has the fix yet. Nothing here or in Pillow itself imports it, so the
 # image goes without it. Delete this step once uv.lock has a fixed Pillow.
 RUN cd "$("$VIRTUAL_ENV/bin/python" -c 'import PIL; print(PIL.__path__[0])')" \
-    && rm ImageMath.py _imagingmath.* \
+    && rm ImageMath.py _imagingmath.* __pycache__/ImageMath.* \
     && "$VIRTUAL_ENV/bin/python" -c 'from PIL import Image; Image.init()' \
     && ! "$VIRTUAL_ENV/bin/python" -c 'import PIL.ImageMath' 2>/dev/null
 

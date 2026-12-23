@@ -87,7 +87,7 @@ jobs:
             --output-file /tmp/requirements.txt
           uv pip install --system -r /tmp/requirements.txt
           uv pip install --system --no-deps -e .
-      # No standing advisory exceptions: a flaw this change adds fails here, and
+      # No exceptions for flaws the image ships: one this change adds fails here, and
       # a newly published one fails after its deadline (SECURITY.md).
       # The one id ignored below is in a Pillow module that Dockerfile.python
       # deletes from the image; pip-audit only sees the version. SECURITY.md has
