@@ -1599,6 +1599,106 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     tenant_workload.add_argument("--json", action="store_true", help="Print the report as JSON")
 
+    tenant_grant_handoff = tenant_sub.add_parser(
+        "grant-handoff",
+        help="Create or update a cross-tenant A2A handoff grant (root shell required)",
+    )
+    tenant_grant_handoff.add_argument(
+        "--source-tenant", required=True, help="Source (caller) tenant ID"
+    )
+    tenant_grant_handoff.add_argument(
+        "--target-tenant", required=True, help="Target (callee) tenant ID"
+    )
+    tenant_grant_handoff.add_argument(
+        "--direction",
+        required=True,
+        choices=["parent_to_child", "child_to_parent", "sibling"],
+        help="Topological handoff direction",
+    )
+    tenant_grant_handoff.add_argument(
+        "--allowed-caller-agents",
+        required=True,
+        help="Comma-separated list of permitted caller agent IDs (no wildcards)",
+    )
+    tenant_grant_handoff.add_argument(
+        "--allowed-target-agents",
+        required=True,
+        help="Comma-separated list of permitted target agent IDs (no wildcards)",
+    )
+    tenant_grant_handoff.add_argument(
+        "--allowed-skills",
+        default="",
+        help="Optional comma-separated list of permitted A2A skill IDs (no wildcards)",
+    )
+    tenant_grant_handoff.add_argument(
+        "--data-classification",
+        default="non_phi",
+        choices=["non_phi", "phi", "standard"],
+        help="Maximum permitted data classification (default: non_phi)",
+    )
+    tenant_grant_handoff.add_argument(
+        "--allow-unattended",
+        action="store_true",
+        help="Permit unattended (cron/event/workflow) cross-tenant handoffs",
+    )
+    tenant_grant_handoff.add_argument(
+        "--required-attestations",
+        default="",
+        help="Optional comma-separated list of required bridge attestations",
+    )
+    tenant_grant_handoff.add_argument(
+        "--max-rpm",
+        type=int,
+        default=30,
+        help="Maximum requests per minute for this grant (default: 30)",
+    )
+    tenant_grant_handoff.add_argument("--json", action="store_true", help="Print the grant as JSON")
+
+    tenant_list_handoffs = tenant_sub.add_parser(
+        "list-handoffs",
+        help="List cross-tenant A2A handoff grants",
+    )
+    tenant_list_handoffs.add_argument(
+        "--source-tenant", default=None, help="Filter by source tenant ID"
+    )
+    tenant_list_handoffs.add_argument(
+        "--target-tenant", default=None, help="Filter by target tenant ID"
+    )
+    tenant_list_handoffs.add_argument(
+        "--direction",
+        default=None,
+        choices=["parent_to_child", "child_to_parent", "sibling"],
+        help="Filter by direction",
+    )
+    tenant_list_handoffs.add_argument(
+        "--include-revoked",
+        action="store_true",
+        help="Include revoked (inactive) grants",
+    )
+    tenant_list_handoffs.add_argument(
+        "--json", action="store_true", help="Print grants as a JSON array"
+    )
+
+    tenant_revoke_handoff = tenant_sub.add_parser(
+        "revoke-handoff",
+        help="Revoke a cross-tenant A2A handoff grant (root shell required)",
+    )
+    tenant_revoke_handoff.add_argument(
+        "--source-tenant", required=True, help="Source (caller) tenant ID"
+    )
+    tenant_revoke_handoff.add_argument(
+        "--target-tenant", required=True, help="Target (callee) tenant ID"
+    )
+    tenant_revoke_handoff.add_argument(
+        "--direction",
+        required=True,
+        choices=["parent_to_child", "child_to_parent", "sibling"],
+        help="Topological handoff direction",
+    )
+    tenant_revoke_handoff.add_argument(
+        "--json", action="store_true", help="Print revocation result as JSON"
+    )
+
     # engine
     # run -- quick single-shot agent execution
     run_parser = subparsers.add_parser("run", help="Run agent with a message (non-interactive)")

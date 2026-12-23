@@ -473,7 +473,7 @@ optional:
       description: Whether this agent is advertised via A2A v1.0 discovery and accepts delegated tasks.
     visibility:
       type: string
-      enum: [local, federation, public]
+      enum: [local, org, federated, federation, public]
       default: local
       description: Discovery scope for this agent's AgentCard.
     accepts_from:

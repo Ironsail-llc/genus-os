@@ -25,8 +25,18 @@ def cmd_tenant(args: argparse.Namespace) -> int:
         return _cmd_move_account(args)
     if subcmd == "move-workload":
         return _cmd_move_workload(args)
+    if subcmd == "grant-handoff":
+        return _cmd_grant_handoff(args)
+    if subcmd == "list-handoffs":
+        return _cmd_list_handoffs(args)
+    if subcmd == "revoke-handoff":
+        return _cmd_revoke_handoff(args)
 
-    print("Usage: robothor tenant {create|list|status|set-domains|move-account|move-workload}")
+    print(
+        "Usage: robothor tenant "
+        "{create|list|status|set-domains|move-account|move-workload|"
+        "grant-handoff|list-handoffs|revoke-handoff}"
+    )
     return 1
 
 
@@ -282,4 +292,126 @@ def _cmd_move_workload(args: argparse.Namespace) -> int:
             print(f"    {link:<28} {n}")
     if report.audit_id is not None:
         print(f"  Audit row: {report.audit_id}")
+    return 0
+
+
+def _split_csv(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [item.strip() for item in str(raw).split(",") if item.strip()]
+
+
+def _cmd_grant_handoff(args: argparse.Namespace) -> int:
+    """Create or update a cross-tenant A2A handoff grant."""
+    from robothor.a2a import grants
+    from robothor.cli import cli_actor
+
+    try:
+        grant = grants.upsert_handoff_grant(
+            from_tenant_id=args.source_tenant,
+            to_tenant_id=args.target_tenant,
+            direction=args.direction,
+            allowed_caller_agents=_split_csv(args.allowed_caller_agents),
+            allowed_target_agents=_split_csv(args.allowed_target_agents),
+            allowed_skills=_split_csv(getattr(args, "allowed_skills", "")),
+            data_classification=getattr(args, "data_classification", "non_phi"),
+            required_attestations=_split_csv(getattr(args, "required_attestations", "")),
+            allow_unattended=bool(getattr(args, "allow_unattended", False)),
+            max_rpm=int(getattr(args, "max_rpm", 30)),
+            created_by=cli_actor(),
+        )
+    except grants.HandoffGrantError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps(grant.to_dict(), indent=2))
+        return 0
+    print(
+        f"Granted {grant.direction} A2A handoff: '{grant.from_tenant_id}' -> '{grant.to_tenant_id}'"
+    )
+    print(f"  Grant ID:       {grant.id}")
+    print(f"  Caller agents:  {', '.join(grant.allowed_caller_agents)}")
+    print(f"  Target agents:  {', '.join(grant.allowed_target_agents)}")
+    print(f"  Skills:         {', '.join(grant.allowed_skills) or '(any)'}")
+    print(f"  Classification: {grant.data_classification}")
+    print(f"  Unattended:     {'yes' if grant.allow_unattended else 'no'}")
+    print(f"  Max RPM:        {grant.max_rpm}")
+    return 0
+
+
+def _cmd_list_handoffs(args: argparse.Namespace) -> int:
+    """List cross-tenant A2A handoff grants."""
+    from robothor.a2a import grants
+
+    rows = grants.list_handoff_grants(
+        from_tenant_id=getattr(args, "source_tenant", None),
+        to_tenant_id=getattr(args, "target_tenant", None),
+        direction=getattr(args, "direction", None),
+        active_only=not bool(getattr(args, "include_revoked", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps([g.to_dict() for g in rows], indent=2))
+        return 0
+    if not rows:
+        print("No handoff grants found.")
+        return 0
+
+    print(
+        f"{'FROM':<18} {'TO':<18} {'DIRECTION':<16} {'CLASS':<10} "
+        f"{'UNATT':<6} {'RPM':<5} {'CALLERS -> TARGETS'}"
+    )
+    print("-" * 96)
+    for g in rows:
+        unatt = "yes" if g.allow_unattended else "no"
+        callers = ",".join(g.allowed_caller_agents)
+        targets = ",".join(g.allowed_target_agents)
+        print(
+            f"{g.from_tenant_id:<18} {g.to_tenant_id:<18} {g.direction:<16} "
+            f"{g.data_classification:<10} {unatt:<6} {g.max_rpm:<5} {callers} -> {targets}"
+        )
+    return 0
+
+
+def _cmd_revoke_handoff(args: argparse.Namespace) -> int:
+    """Revoke an active cross-tenant A2A handoff grant."""
+    from robothor.a2a import grants
+    from robothor.cli import cli_actor
+
+    try:
+        revoked = grants.revoke_handoff_grant(
+            from_tenant_id=args.source_tenant,
+            to_tenant_id=args.target_tenant,
+            direction=args.direction,
+            actor=cli_actor(),
+        )
+    except grants.HandoffGrantError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "revoked": revoked,
+                    "from_tenant_id": args.source_tenant,
+                    "to_tenant_id": args.target_tenant,
+                    "direction": args.direction,
+                },
+                indent=2,
+            )
+        )
+        return 0 if revoked else 1
+
+    if not revoked:
+        print(
+            f"Error: No active {args.direction} handoff grant found from "
+            f"'{args.source_tenant}' to '{args.target_tenant}'.",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        f"Revoked {args.direction} A2A handoff grant: "
+        f"'{args.source_tenant}' -> '{args.target_tenant}'."
+    )
     return 0

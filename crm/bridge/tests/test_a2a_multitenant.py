@@ -10,8 +10,8 @@ from unittest.mock import patch
 import pytest
 from bridge_service import app
 from fastapi.testclient import TestClient
-from robothor.a2a.grants import HandoffGrant, reset_rate_limiter
 
+from robothor.a2a.grants import HandoffGrant, reset_rate_limiter
 from robothor.a2a.models import (
     Artifact,
     Message,
@@ -21,7 +21,7 @@ from robothor.a2a.models import (
     TaskState,
     TaskStatus,
 )
-from robothor.auth.tokens import issue_service_token, issue_user_token
+from robothor.auth.tokens import issue_access_token, issue_service_token
 
 KEY = "test-signing-key-at-least-32-bytes-long-xyz"
 ROOT = "tenant-root"
@@ -94,7 +94,7 @@ def _service_headers(
 
 
 def _user_headers(tenant: str, role: str = "owner") -> dict[str, str]:
-    tok = issue_user_token(
+    tok = issue_access_token(
         str(uuid.uuid4()),
         tenant,
         role=role,
@@ -229,7 +229,7 @@ class TestBridgeA2ARouting:
 
         async def _fake_engine(method, path, **kwargs):
             forwarded.append({"method": method, "path": path, **kwargs})
-            return 200, _sample_task(REMOTE_TASK_ID).to_wire_dict()
+            return 200, {"task": _sample_task(REMOTE_TASK_ID).to_wire_dict()}
 
         with (
             patch("robothor.a2a.grants.get_active_grant", return_value=grant),
@@ -248,19 +248,22 @@ class TestBridgeA2ARouting:
                     "X-Traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
                 },
                 json={
-                    "targetTenant": ROOT,
+                    "tenant": ROOT,
                     "target": "agent-beta",
                     "attended": True,
+                    "configuration": {"returnImmediately": True},
                     "message": {"role": "ROLE_USER", "parts": [{"text": "please review"}]},
                 },
             )
 
         assert resp.status_code == 200
-        assert resp.json()["id"] == REMOTE_TASK_ID
+        assert resp.json()["task"]["id"] == REMOTE_TASK_ID
         assert len(forwarded) == 1
         call = forwarded[0]
-        assert call["path"] == "/a2a/v1/message:send"
+        assert call["path"] == "/a2a/v1/agents/agent-beta/message:send"
+        assert call["scopes"] == ("engine:control",)
         assert call["tenant"] == ROOT
+        assert call["json"]["configuration"]["returnImmediately"] is True
         hdrs = call["extra_headers"]
         assert hdrs["X-Correlation-Id"] == "corr-123"
         assert hdrs["X-Traceparent"].startswith("00-")
@@ -321,7 +324,7 @@ class TestBridgeA2ARouting:
         grant = _grant(data_classification="non_phi", max_rpm=1)
 
         async def _fake_engine(method, path, **kwargs):
-            return 200, _sample_task(REMOTE_TASK_ID).to_wire_dict()
+            return 200, {"task": _sample_task(REMOTE_TASK_ID).to_wire_dict()}
 
         with (
             patch("robothor.a2a.grants.get_active_grant", return_value=grant),
@@ -337,12 +340,43 @@ class TestBridgeA2ARouting:
                     "targetTenant": ROOT,
                     "target": "agent-beta",
                     "metadata": {"dataClassification": "phi"},
-                    "message": {"role": "ROLE_USER", "parts": [{"text": "sensitive"}]},
+                    "message": {"role": "ROLE_USER", "parts": [{"data": {"k": "v"}}]},
                 },
             )
             assert r_phi.status_code == 403
 
-            # Explicit non_phi allowed (1st call succeeds)
+            # Text part rejected on non_phi grant EVEN when caller labels dataClassification=non_phi
+            r_text = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {"role": "ROLE_USER", "parts": [{"text": "free text not allowed"}]},
+                },
+            )
+            assert r_text.status_code == 422
+            assert r_text.json()["error"] == "non_phi_structured_data_only"
+
+            # URL part also rejected on non_phi grant
+            r_url = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {
+                        "role": "ROLE_USER",
+                        "parts": [{"url": "https://example.com/file.pdf"}],
+                    },
+                },
+            )
+            assert r_url.status_code == 422
+            assert r_url.json()["error"] == "non_phi_structured_data_only"
+
+            # Structured data-only payload allowed (1st call succeeds)
             r_ok = client.post(
                 "/api/a2a/v1/message:send",
                 headers=_service_headers(CHILD_A, "agent-alpha"),
@@ -350,7 +384,7 @@ class TestBridgeA2ARouting:
                     "targetTenant": ROOT,
                     "target": "agent-beta",
                     "metadata": {"dataClassification": "non_phi"},
-                    "message": {"role": "ROLE_USER", "parts": [{"text": "clean summary"}]},
+                    "message": {"role": "ROLE_USER", "parts": [{"data": {"count": 42}}]},
                 },
             )
             assert r_ok.status_code == 200
@@ -363,7 +397,7 @@ class TestBridgeA2ARouting:
                     "targetTenant": ROOT,
                     "target": "agent-beta",
                     "metadata": {"dataClassification": "non_phi"},
-                    "message": {"role": "ROLE_USER", "parts": [{"text": "second"}]},
+                    "message": {"role": "ROLE_USER", "parts": [{"data": {"count": 43}}]},
                 },
             )
             assert r_rl.status_code == 429

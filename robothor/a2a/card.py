@@ -82,6 +82,38 @@ def compile_agent_card(config: AgentConfig, base_url: str, tenant_id: str) -> Ag
     )
 
 
+def list_exposed_agent_entries(
+    manifest_dir: Path,
+    base_url: str,
+    tenant_id: str,
+    visibility: str | None = None,
+) -> list[tuple[str, str, AgentCard]]:
+    """Scan *manifest_dir* and return ``(agent_id, visibility, AgentCard)`` tuples.
+
+    *visibility* may be a single visibility name or a comma-separated list
+    (e.g. ``"org,federated"``).
+    """
+    allowed_vis: set[str] | None = None
+    if visibility is not None:
+        allowed_vis = {v.strip().lower() for v in visibility.split(",") if v.strip()}
+    entries: list[tuple[str, str, AgentCard]] = []
+    for raw in load_all_manifests(manifest_dir):
+        cfg = manifest_to_agent_config(raw)
+        if not cfg.a2a.exposed:
+            continue
+        if allowed_vis is not None and cfg.a2a.visibility.lower() not in allowed_vis:
+            continue
+        entries.append(
+            (
+                cfg.id,
+                cfg.a2a.visibility,
+                compile_agent_card(cfg, base_url=base_url, tenant_id=tenant_id),
+            )
+        )
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
 def list_exposed_agent_cards(
     manifest_dir: Path,
     base_url: str,
@@ -89,13 +121,9 @@ def list_exposed_agent_cards(
     visibility: str | None = None,
 ) -> list[AgentCard]:
     """Scan *manifest_dir* and return AgentCards for all ``a2a.exposed`` agents."""
-    cards: list[tuple[str, AgentCard]] = []
-    for raw in load_all_manifests(manifest_dir):
-        cfg = manifest_to_agent_config(raw)
-        if not cfg.a2a.exposed:
-            continue
-        if visibility is not None and cfg.a2a.visibility != visibility:
-            continue
-        cards.append((cfg.id, compile_agent_card(cfg, base_url=base_url, tenant_id=tenant_id)))
-    cards.sort(key=lambda item: item[0])
-    return [card for _, card in cards]
+    return [
+        card
+        for _, _, card in list_exposed_agent_entries(
+            manifest_dir, base_url=base_url, tenant_id=tenant_id, visibility=visibility
+        )
+    ]

@@ -72,7 +72,7 @@ def _engine_token(service_id: str, tenant_id: str) -> str:
         service_id,
         tenant_id,
         audience="genus-engine",
-        scopes=("engine:read", "engine:write"),
+        scopes=("engine:control",),
     )
 
 
@@ -109,12 +109,12 @@ class TestEngineInboundTargetVerification:
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 body = {
-                    "target": "agent-org",
+                    "configuration": {"returnImmediately": True},
                     "message": {"role": "ROLE_USER", "parts": [{"text": "escalated"}]},
                 }
                 # 1) Non-bridge service principal spoofing X-A2A-Caller-Tenant -> 403
                 r_spoof = await client.post(
-                    "/a2a/v1/message:send",
+                    "/a2a/v1/agents/agent-org/message:send",
                     headers={
                         "Authorization": f"Bearer {_engine_token('some-other-service', 'tenant-root')}",
                         "X-A2A-Caller-Tenant": "tenant-a",
@@ -128,31 +128,31 @@ class TestEngineInboundTargetVerification:
 
                 # 2) Local-only target agent rejected for cross-tenant -> 403
                 r_local = await client.post(
-                    "/a2a/v1/message:send",
+                    "/a2a/v1/agents/agent-local/message:send",
                     headers={
                         "Authorization": f"Bearer {bridge_tok}",
                         "X-A2A-Caller-Tenant": "tenant-a",
                         "X-A2A-Caller-Agent": "agent-alpha",
                     },
-                    json={**body, "target": "agent-local"},
+                    json=body,
                 )
                 assert r_local.status_code == 403
 
                 # 3) Unexposed target agent rejected -> 403
                 r_hidden = await client.post(
-                    "/a2a/v1/message:send",
+                    "/a2a/v1/agents/agent-hidden/message:send",
                     headers={
                         "Authorization": f"Bearer {bridge_tok}",
                         "X-A2A-Caller-Tenant": "tenant-a",
                         "X-A2A-Caller-Agent": "agent-alpha",
                     },
-                    json={**body, "target": "agent-hidden"},
+                    json=body,
                 )
                 assert r_hidden.status_code == 403
 
-                # 4) Valid genus-bridge call to visibility="org" succeeds with inbound metadata
+                # 4) Valid genus-bridge call to visibility="org" returns SendMessageResponse
                 r_ok = await client.post(
-                    "/a2a/v1/message:send",
+                    "/a2a/v1/agents/agent-org/message:send",
                     headers={
                         "Authorization": f"Bearer {bridge_tok}",
                         "X-A2A-Caller-Tenant": "tenant-a",
@@ -165,6 +165,7 @@ class TestEngineInboundTargetVerification:
                     json=body,
                 )
                 assert r_ok.status_code == 200
+                assert r_ok.json()["task"]["id"] == sample_task.id
                 kw = fake_disp.send_message.await_args.kwargs
                 assert kw["direction"] == "inbound"
                 assert kw["caller_tenant_id"] == "tenant-a"
@@ -191,7 +192,7 @@ class TestCalleeTenantConfinementAndCallbacks:
             id=str(uuid.uuid4()),
             agent_id="main",
             trigger_type=TriggerType.EVENT,
-            trigger_detail="a2a-inbound:11111111-1111-4111-8111-111111111111",
+            trigger_detail="a2a:11111111-1111-4111-8111-111111111111",
             tenant_id="tenant-root",
         )
         with (
@@ -220,6 +221,8 @@ class TestCalleeTenantConfinementAndCallbacks:
         monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
         monkeypatch.setattr("robothor.events.bus.publish", lambda *_a, **_kw: "1-0")
         monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
+        monkeypatch.setattr("robothor.engine.dedup.try_acquire", AsyncMock(return_value=True))
+        monkeypatch.setattr("robothor.engine.dedup.release", AsyncMock())
 
         org_agent = AgentConfig(
             id="main",
@@ -276,10 +279,9 @@ class TestCalleeTenantConfinementAndCallbacks:
 
         assert task.status.state == TaskState.TASK_STATE_COMPLETED
         assert len(runner_calls) == 1
-        assert runner_calls[0]["trigger_detail"].startswith("a2a-inbound:")
+        assert runner_calls[0]["trigger_detail"].startswith("a2a:")
         assert runner_calls[0]["accessible_tenant_ids"] == ("tenant-root",)
-        assert runner_calls[0]["identity"] is None
-        assert not runner_calls[0]["user_id"]
+        assert runner_calls[0]["user_id"] is None
 
         assert len(callbacks_sent) == 1
         assert callbacks_sent[0]["url"] == "http://bridge.local/api/a2a/v1/callback"
@@ -345,7 +347,7 @@ class TestCrossTenantA2AToolsAndEscalateCase:
 
         fake_disp = MagicMock()
         fake_disp.get_task = AsyncMock(
-            side_effect=lambda tid, tenant_id=None: mem.get_task(
+            side_effect=lambda tid, tenant_id=None, **_kw: mem.get_task(
                 tid, tenant_id=tenant_id or "tenant-a"
             )
         )
@@ -358,11 +360,13 @@ class TestCrossTenantA2AToolsAndEscalateCase:
             bridge_calls.append({"method": method, "path": path, **kw})
             if path == "/api/a2a/v1/message:send":
                 return 200, {
-                    "id": remote_id,
-                    "contextId": "ctx-r",
-                    "status": {"state": "TASK_STATE_WORKING"},
-                    "artifacts": [],
-                    "history": [],
+                    "task": {
+                        "id": remote_id,
+                        "contextId": "ctx-r",
+                        "status": {"state": "TASK_STATE_WORKING"},
+                        "artifacts": [],
+                        "history": [],
+                    }
                 }
             if path == f"/api/a2a/v1/tasks/{remote_id}":
                 return 200, {
@@ -400,9 +404,10 @@ class TestCrossTenantA2AToolsAndEscalateCase:
             assert res1["task"]["metadata"]["calleeTenantId"] == "tenant-root"
             assert res1["task"]["metadata"]["remoteTaskId"] == remote_id
             assert len(bridge_calls) == 1
-            assert bridge_calls[0]["body"]["targetTenant"] == "tenant-root"
-            assert bridge_calls[0]["body"]["target"] == "main"
-            assert bridge_calls[0]["body"]["idempotencyKey"] == "idem-x"
+            assert bridge_calls[0]["body"]["tenant"] == "tenant-root"
+            assert bridge_calls[0]["body"]["metadata"]["targetAgent"] == "main"
+            assert bridge_calls[0]["body"]["metadata"]["idempotencyKey"] == "idem-x"
+            assert bridge_calls[0]["body"]["configuration"]["returnImmediately"] is True
 
             # 2) Retry with same idempotency_key returns existing task WITHOUT second bridge call
             res_retry = await a2a_handlers.HANDLERS["a2a_delegate"](
@@ -418,7 +423,7 @@ class TestCrossTenantA2AToolsAndEscalateCase:
                 ctx,
             )
             assert "task" in res_auto
-            assert uuid.UUID(bridge_calls[1]["body"]["idempotencyKey"])
+            assert uuid.UUID(bridge_calls[1]["body"]["metadata"]["idempotencyKey"])
 
             # 4) a2a_reply proxies via Bridge for outbound task
             rep = await a2a_handlers.HANDLERS["a2a_reply"](

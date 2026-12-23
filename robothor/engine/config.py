@@ -595,7 +595,7 @@ def _parse_a2a(raw: Any) -> A2AConfig:
     if not isinstance(raw, dict):
         return A2AConfig()
     visibility = str(raw.get("visibility") or "local").strip().lower()
-    if visibility not in {"local", "federation", "public"}:
+    if visibility not in {"local", "org", "federated", "federation", "public"}:
         visibility = "local"
     accepts_from = _str_tuple(raw.get("accepts_from"))
     skills: list[A2ASkillConfig] = []

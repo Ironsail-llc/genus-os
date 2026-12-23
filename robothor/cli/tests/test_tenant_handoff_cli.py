@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
-from robothor.a2a.grants import HandoffGrant, HandoffGrantError
 
+from robothor.a2a.grants import HandoffGrant, HandoffGrantError
 from robothor.cli import _build_parser
 from robothor.cli.tenant import cmd_tenant
 

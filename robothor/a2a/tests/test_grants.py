@@ -438,8 +438,8 @@ class TestEvaluateHandoff:
         )
         assert d_struct.allowed is True
 
-        # Explicit non_phi declaration allowed even from PHI-flagged tenant
-        d_explicit = evaluate_handoff(
+        # Free-text refused on non_phi grant even when caller claims dataClassification=non_phi
+        d_labeled_text = evaluate_handoff(
             from_tenant="tenant-a",
             to_tenant="tenant-root",
             caller_agent="agent-alpha",
@@ -449,6 +449,23 @@ class TestEvaluateHandoff:
             message_classification="non_phi",
             source_tenant_phi=True,
             has_free_text=True,
+            has_structured_data=False,
+        )
+        assert d_labeled_text.allowed is False
+        assert "non_phi_structured_data_only" in d_labeled_text.reason
+
+        # Structured data-only payload with explicit non_phi declaration allowed from regulated tenant
+        d_explicit = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=non_phi_grant,
+            message_classification="non_phi",
+            source_tenant_phi=True,
+            has_free_text=False,
+            has_structured_data=True,
         )
         assert d_explicit.allowed is True
 
