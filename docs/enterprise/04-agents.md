@@ -204,7 +204,8 @@ of this.
   for example, or a step it goes to is not there. The page says why and goes to
   the line, where there is one to name; the workflow keeps running as it was. An
   event from a stream the engine does not read yet is refused as well, because
-  that needs a restart.
+  that needs a restart. What may be right is saved and named beside the text: a
+  tool that is not installed, for example, or steps that go round in a circle.
 - **History** lists the versions, fifty at most, with who saved each one, when,
   and what they asked for if they did it in the chat. **Compare** shows what
   going back to a version would change, and **Restore this version** does it.

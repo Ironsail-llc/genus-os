@@ -1914,16 +1914,19 @@ denies them to the `service`, `user` and `member` roles.
   has shipped under that edit, and how to use that one; up to ten
   `earlier_versions`; and a `read_stamp`, which the other two ask for. `problems`
   says what will fail or be passed over when the text runs, such as a step whose
-  tool or agent is not there. A text that holds something
-  shaped like a password or a key is not returned: the model would see it blanked
-  out and save it that way. It can still be edited in the dashboard.
+  tool or agent is not there or whose agent has a manifest that does not load, and
+  which steps go round in a circle. A text that holds something shaped like a
+  password or a key is not returned: the model would see it blanked out and save it
+  that way. It can still be edited in the dashboard.
 - `edit_workflow(workflow_id, text, reason, read_stamp)`: the whole new text, and
   one sentence that says why. The next run uses it; a run that is going finishes
   on the text it began with. It is refused, with the reason and where there is
-  one the line, when the text does not load, would run otherwise than it says
-  (a `goto` to a step that is not there, a time with a unit), has another `id` or
-  listens to a stream of events the engine does not read yet, and when somebody
-  changed the text since that read.
+  one the line, when the text does not load, has another `id`, listens to a stream
+  of events the engine does not read yet, or would run otherwise than it says: a
+  setting that nobody reads, a `goto` to a step that is not there, a `{{ … }}` that
+  never gets a value
+  ([the list](AGENT_BUILDER.md#what-an-admin-can-set-without-editing-the-file)).
+  It is refused as well when somebody changed the text since that read.
 - `restore_workflow(workflow_id, version, read_stamp)`: an earlier version again,
   saved as a new one, or with the version `shipped` the text the workflow ships
   with now, in place of the edit. It too is refused when somebody changed the text
