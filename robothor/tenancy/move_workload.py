@@ -514,7 +514,11 @@ def _refuse_live(cur: Any, params: dict[str, Any]) -> None:
 
 
 def _refuse_present(cur: Any, params: dict[str, Any]) -> None:
+    cur.execute(_TENANT_TABLES_SQL)
+    here = {r["tbl"] for r in cur.fetchall()}
     for table, (predicate, reason) in REFUSED_IF_PRESENT.items():
+        if table not in here:
+            continue  # its migration has not run yet, so it holds nothing
         n = _count(cur, table, predicate, params)
         if n:
             raise WorkloadMoveError(f"the workload has {n} row(s) in {table}: {reason}")
