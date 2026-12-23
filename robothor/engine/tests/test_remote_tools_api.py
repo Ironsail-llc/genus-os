@@ -653,7 +653,7 @@ async def test_the_ledger_row_records_the_tool_and_the_argument_digest(world) ->
     assert row["args_digest"] == rc.args_digest({"id": 7, "note": SECRET})
 
 
-async def test_a_read_ignores_its_request_id(world) -> None:
+async def test_a_read_preserves_request_id_for_auditing_without_touching_ledger(world) -> None:
     world.ledger.rows[(CHILD, "req-1")] = {
         "state": "done",
         "result": {"status": 200, "body": {"outcome": "ok", "result": {"other": "call"}}},
@@ -665,11 +665,11 @@ async def test_a_read_ignores_its_request_id(world) -> None:
 
     assert answer.status_code == 200, answer.text
     assert answer.json()["outcome"] == rc.OUTCOME_OK
-    assert answer.json()["request_id"] is None
+    assert answer.json()["request_id"] == "req-1"
     assert answer.json()["result"] == {"record": {"id": 7, "note": RESULT_SECRET}}
     assert world.ledger.claims == []
     [row] = _audits(world)
-    assert row["details"]["request_id"] is None
+    assert row["details"]["request_id"] == "req-1"
 
 
 async def test_an_rbac_denied_read_never_releases_a_write_claim(world) -> None:
@@ -1232,3 +1232,31 @@ async def test_a_replayed_success_keeps_its_original_outcome(world) -> None:
     again = await _call(**_risky())
 
     assert again.json()["original_outcome"] == rc.OUTCOME_OK
+
+
+async def test_correlation_id_header_is_recorded_on_reads_and_writes(world) -> None:
+    read_resp = await _request(
+        "POST",
+        "/api/admin/remote-tools/call",
+        BRIDGE,
+        json=_body(request_id="read-id-7"),
+        headers={"X-Correlation-Id": "corr-target-read"},
+    )
+    assert read_resp.status_code == 200
+    assert world.ledger.claims == []
+
+    write_resp = await _request(
+        "POST",
+        "/api/admin/remote-tools/call",
+        BRIDGE,
+        json=_write(request_id="write-id-8"),
+        headers={"X-Correlation-Id": "corr-target-write"},
+    )
+    assert write_resp.status_code == 200
+
+    rows = _audits(world)
+    assert len(rows) == 2
+    assert rows[0]["details"]["request_id"] == "read-id-7"
+    assert rows[0]["details"]["correlation_id"] == "corr-target-read"
+    assert rows[1]["details"]["request_id"] == "write-id-8"
+    assert rows[1]["details"]["correlation_id"] == "corr-target-write"

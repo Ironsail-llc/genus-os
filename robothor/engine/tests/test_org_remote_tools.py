@@ -245,13 +245,17 @@ def test_a_read_sends_the_contract_body_with_a_scoped_engine_token(env):
     (request,) = env.bridge.calls
     assert str(request.url) == f"{BRIDGE}/api/org/remote/call"
     sent = env.bridge.body(request)
+    assert isinstance(sent["request_id"], str) and sent["request_id"]
+    assert isinstance(sent["correlation_id"], str) and sent["correlation_id"]
+    assert request.headers["x-correlation-id"] == sent["correlation_id"]
     assert sent == {
         "tenant": CHILD_A,
         "tool": "example_read",
         "args": {"q": "x"},
         "access": "read",
         "dry_run": False,
-        "request_id": None,
+        "request_id": sent["request_id"],
+        "correlation_id": sent["correlation_id"],
         "requested_by": ALICE,
         "agent_id": "main",
     }
@@ -1095,3 +1099,49 @@ def test_a_replayed_success_is_a_success(env):
     assert "error" not in result
     (row,) = _rows(env)
     assert row["outcome"] == "replay"
+
+
+# ── Correlation & request_id propagation ────────────────────────────────────
+
+
+def test_read_propagates_request_id_and_correlation_id_to_bridge_and_audit(env):
+    env.session = _session(correlation_id="corr-run-42")
+
+    _call("org_tool_read", _read())
+
+    (request,) = env.bridge.calls
+    sent = env.bridge.body(request)
+    assert request.headers["x-correlation-id"] == "corr-run-42"
+    assert sent["correlation_id"] == "corr-run-42"
+    assert isinstance(sent["request_id"], str) and len(sent["request_id"]) >= 8
+
+    (row,) = _rows(env)
+    assert row["correlation_id"] == "corr-run-42"
+    assert row["request_id"] == sent["request_id"]
+
+
+def test_write_keeps_effect_id_and_propagates_correlation_id(env, ledger):
+    env.session = _session(correlation_id="corr-write-99")
+
+    _call("org_tool_write", _write())
+
+    (request,) = env.bridge.calls
+    sent = env.bridge.body(request)
+    assert sent["request_id"] == "eff-1"
+    assert sent["correlation_id"] == "corr-write-99"
+    assert request.headers["x-correlation-id"] == "corr-write-99"
+
+    (row,) = _rows(env)
+    assert row["request_id"] == "eff-1"
+    assert row["correlation_id"] == "corr-write-99"
+
+
+def test_catalogue_sends_correlation_header_and_audits_correlation_id(env):
+    env.session = _session(correlation_id="corr-cat-7")
+
+    _call("org_tools", {"tenant": CHILD_A})
+
+    (request,) = env.bridge.requests
+    assert request.headers["x-correlation-id"] == "corr-cat-7"
+    (row,) = _rows(env)
+    assert row["correlation_id"] == "corr-cat-7"

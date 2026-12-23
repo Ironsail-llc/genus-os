@@ -1104,3 +1104,68 @@ class TestWarmupDataScoping:
         assert "devops-manager" in result
         msgs = [r.getMessage() for r in caplog.records]
         assert any("would_drop" in m and "warmup:fleet_surfaces" in m for m in msgs)
+
+
+class TestUnreadAgentMessagesWarmup:
+    def test_includes_unread_messages_notice_when_count_positive(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        config = AgentConfig(id="agent-alpha", name="Agent Alpha")
+        messenger = MagicMock()
+        messenger.inbox_count.return_value = 3
+
+        saved = _CONTEXT_HOOKS.copy()
+        _CONTEXT_HOOKS.clear()
+        try:
+            with (
+                patch(TRACKING_PATCH, return_value=None),
+                patch("robothor.engine.messaging.get_messenger", return_value=messenger),
+            ):
+                result, _ = build_warmth_preamble(config, tmp_path, tenant_id="tenant-a")
+        finally:
+            _CONTEXT_HOOKS.extend(saved)
+
+        messenger.inbox_count.assert_called_once_with("agent-alpha", tenant_id="tenant-a")
+        assert "UNREAD AGENT MESSAGES" in result
+        assert "3" in result
+        assert "receive_agent_messages" in result
+
+    def test_omits_unread_messages_section_when_count_zero(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        config = AgentConfig(id="agent-alpha", name="Agent Alpha")
+        messenger = MagicMock()
+        messenger.inbox_count.return_value = 0
+
+        saved = _CONTEXT_HOOKS.copy()
+        _CONTEXT_HOOKS.clear()
+        try:
+            with (
+                patch(TRACKING_PATCH, return_value=None),
+                patch("robothor.engine.messaging.get_messenger", return_value=messenger),
+            ):
+                result, _ = build_warmth_preamble(config, tmp_path, tenant_id="tenant-a")
+        finally:
+            _CONTEXT_HOOKS.extend(saved)
+
+        assert "UNREAD AGENT MESSAGES" not in result
+
+    def test_unread_messages_check_degrades_gracefully_on_error(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        config = AgentConfig(id="agent-alpha", name="Agent Alpha")
+        messenger = MagicMock()
+        messenger.inbox_count.side_effect = RuntimeError("db unavailable")
+
+        saved = _CONTEXT_HOOKS.copy()
+        _CONTEXT_HOOKS.clear()
+        try:
+            with (
+                patch(TRACKING_PATCH, return_value=None),
+                patch("robothor.engine.messaging.get_messenger", return_value=messenger),
+            ):
+                result, _ = build_warmth_preamble(config, tmp_path, tenant_id="tenant-a")
+        finally:
+            _CONTEXT_HOOKS.extend(saved)
+
+        assert "UNREAD AGENT MESSAGES" not in result
