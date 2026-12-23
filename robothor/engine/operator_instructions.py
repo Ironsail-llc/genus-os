@@ -277,8 +277,8 @@ def write_operator(
 
     Clearing writes an empty file rather than deleting it, so the mtime the
     prompt cache reads moves and the next run drops the section. A save that says
-    which text it was ``written_from`` (:func:`read_stamp`) is refused when that
-    is not the text any more.
+    which text it was ``written_from`` (:func:`read_stamp`) is refused when a
+    reader is given another one now, the empty one for a file that is not text.
     """
     agent_id = store.safe_id(agent_id)
     if len(text) > OPERATOR_MAX_CHARS:
@@ -290,7 +290,7 @@ def write_operator(
     path = operator_path(agent_id)
     with _SAVING:
         current = _in_force(agent_id)
-        if written_from is not None and written_from != read_stamp(current["text"]):
+        if written_from not in (None, read_stamp(read_operator_state(agent_id)[0])):
             raise ManifestError(
                 409,
                 "these standing instructions changed since they were read, so nothing was "
