@@ -5,11 +5,10 @@ import { CalendarClock, Pause, Play, Rocket } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Who } from "@/components/views/automations/who";
 import { cronIsValid, describeCron } from "@/lib/agents/manifests";
 import {
   changeUrl,
-  person,
-  type Mark,
   type WorkflowSchedule,
   type WorkflowState,
 } from "@/lib/automations/workflow-state";
@@ -26,17 +25,6 @@ import { absoluteTime, relativeTime } from "@/lib/inbox/pending";
 type ScheduleEdit = { cron: string; timezone: string; written_from: string };
 
 const inWords = (s: { cron: string; timezone: string }) => `${describeCron(s.cron)} (${s.timezone})`;
-
-/** When something was done: never "in a minute", which a browser clock behind the server's gives. */
-const ago = (iso: string) => relativeTime(iso, Math.max(Date.now(), Date.parse(iso) + 1));
-
-function Who({ did, mark, you }: { did: string; mark: Mark; you: string }) {
-  return (
-    <span title={absoluteTime(mark.at)}>
-      {did} by {person(mark.by, mark.by_name, you)}, {ago(mark.at)}
-    </span>
-  );
-}
 
 export function WorkflowControls({
   state,
