@@ -741,6 +741,22 @@ class TestOperatorStandingInstructions:
         again = {"text": "Second.", "actor": "alice", "read_stamp": saved["read_stamp"]}
         assert client.put(self.URL, json=again).status_code == 200
 
+    @pytest.mark.parametrize("restore", [False, True])
+    def test_a_file_that_is_not_text_can_be_saved_over(self, client, seeded, workspace, restore):
+        """An editor on the server saved it in another encoding, so the page has no
+        text to show. A new text and an earlier version still go over it."""
+        self._save(client, "Copy Bob on every reply.")
+        version = client.get(f"{self.URL}/history").json()["history"][0]["stamp"]
+        self._fragment(workspace).write_bytes("Copy Eve.".encode("utf-16"))
+        assert client.get(self.URL).json()["readable"] is False
+
+        earlier = client.get(f"{self.URL}/history/{version}").json()["text"]
+        text = earlier if restore else "Copy Alice."
+        saved = self._save(client, text)
+
+        assert saved.status_code == 200, saved.text
+        assert client.get(self.URL).json()["text"] == text
+
     def test_an_agent_nobody_corrected_has_no_last_change(self, client, seeded):
         assert client.get(self.URL).json()["last_change"] is None
 

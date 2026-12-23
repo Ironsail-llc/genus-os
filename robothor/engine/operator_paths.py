@@ -45,9 +45,10 @@ __all__ = ["code_refusal", "command_refusal", "path_refusal"]
 _FILES = ("operator.md", ".history")
 
 #: One of the files with no directory before it, or one that does not say which:
-#: a variable, a wildcard, an agent's ``.d``.
+#: a variable, a wildcard, an agent's ``.d``. Not Python's ``get(url).history``.
 _NAME = re.compile(
-    r"(?:^|[^\w./-]|[^\w.-]/|\.d/)(?:\.{1,2}/)*(?:operator\.md|\.history)(?![\w.-])", re.IGNORECASE
+    r"(?:^|[^\w./)\]-]|[^\w.-]/|\.d/)(?:\.{1,2}/)*(?:operator\.md|\.history)(?![\w.(-])",
+    re.IGNORECASE,
 )
 #: What makes such a name an agent's: its ``.d``, or the directories above it.
 _WHERE = re.compile(r"\.d(?![\w.-])|\b(?:brain|agents)\b", re.IGNORECASE)
@@ -153,6 +154,7 @@ def _kinds(words: Iterable[str], here: str | None, places: list[_Place]) -> set[
     from robothor.engine.secret_paths import _expand_braces
 
     kinds: set[str] = set()
+    words = (word for word in words if "\0" not in word)  # which no path can hold
     for candidate in (c for word in words for c in _candidates(word)):
         for spelled in _expand_braces(candidate.strip("'\"")):
             path = Path(here or "", _expanduser(spelled))
