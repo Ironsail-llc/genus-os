@@ -58,6 +58,11 @@ carries the search and each hit is marked `degraded`.
 | `kb_delete_document` | `collection`, `doc_id`. Returns `deleted`: false when there was no such document. |
 | `kb_list_collections` | Every collection in the tenant with its document and chunk counts and when it last changed. Read-only. |
 
+Every chunk is one embedding call, made in turn, so a save takes a few seconds a
+chunk on a CPU embedder; `kb_upsert_document` is allowed 600 seconds. Both writes
+are safe to repeat (the same content answers `unchanged`), so a save cut short
+never holds back a later save or delete.
+
 The two writes are refused in a benchmark run. Use `kb_search` for reference
 documents scoped to a collection, and `search_memory` for the agent's own
 remembered facts. See [Tools](TOOLS.md#knowledge-base-kb_).

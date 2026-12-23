@@ -74,6 +74,29 @@ class TestSpawningIsNotAFencedEffect:
         assert tool in effects.ENGINE_INTERNAL_TOOLS
 
 
+class TestKnowledgeBaseWritesAreNotFenced:
+    """A knowledge-base write goes to the engine's own store and is safe to
+    repeat: the same content answers ``unchanged``, a delete of a missing
+    document answers false. A save cut short by its deadline used to refuse
+    every later save and delete of the principal for a day."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool", ["kb_upsert_document", "kb_delete_document"])
+    async def test_a_write_runs_after_a_cut_short_write_of_the_principal(self, tool, monkeypatch):
+        _fenced(monkeypatch)
+        args = {"collection": "example/policies", "doc_id": "refunds", "text": "Thirty days."}
+        assert await _invoke(tool, args, "chat-b", "agent-run-b") == {"ok": True}
+
+    @pytest.mark.asyncio
+    async def test_a_save_is_not_admitted_to_the_journal(self, monkeypatch):
+        def journal(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("a knowledge-base save was admitted to the effects journal")
+
+        monkeypatch.setattr(effects, "begin", journal)
+        args = {"collection": "example/policies", "doc_id": "refunds", "text": "Thirty days."}
+        assert await _invoke("kb_upsert_document", args, "chat-a", "agent-run-a") == {"ok": True}
+
+
 # ── Reads are never fenced ──
 
 #: Read-looking engine tools that are NOT in the read-only table, each reviewed:

@@ -82,6 +82,10 @@ LONG_RUNNING_TOOLS = frozenset(
         # review half-posted (it resumes, but only on a retry).
         "pr_review_prepare",
         "pr_review_finalize",
+        # One embedding call a chunk, made in turn. Measured 2026-12-19 on a
+        # CPU embedder: 3 to 4 s a chunk, no faster six at once; a 20-chunk
+        # document (a fifth of what the tool accepts) was cut off at 120 s.
+        "kb_upsert_document",
     }
 )
 
