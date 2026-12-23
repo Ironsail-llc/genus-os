@@ -5,6 +5,10 @@ for a version that is already on the base branch is not that change's doing,
 and the released product carries it either way, so it warns until a deadline
 set by its severity and blocks after that. SECURITY.md states the policy.
 
+"Already on the base branch" means the same package and version, wherever it is
+installed: a second npm dependency on a flawed version that main already ships
+gets the deadline too.
+
 Used by check_pip_audit.py and check_npm_audit.py.
 """
 
