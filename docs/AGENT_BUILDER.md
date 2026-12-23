@@ -502,8 +502,8 @@ file.
     * a `goto`, `next` or `on_reject` that names no top-level step, and an
       `on_failure` that is not `abort` or `skip`;
     * a `when` that the engine cannot work out (`int(value) > 3`, not `value > 3`),
-      an `otherwise` that is not the last branch with only `true` and a `goto`, and
-      branches that all lead to the next step;
+      an `otherwise` that is not the last branch with only `true` and a `goto`, and,
+      without an `otherwise`, branches that all lead to the next step;
     * a `{{ … }}` that the engine cannot work out. It knows `event` and `steps`, in
       a `concurrency_key` only `event`, and no filters or methods. A name such as
       `from` needs brackets: `{{ event.payload['from'] }}`. In `tool_args` only a text
