@@ -199,9 +199,9 @@ of this.
 - **History** lists the versions, fifty at most, with who saved each one, when,
   and what they asked for if they did it in the chat. **Compare** shows what
   going back to a version would change, and **Restore this version** does it.
-- **Compare with the shipped version** shows what your edit changes, and **Use
-  the shipped version** takes the edit away. An update never replaces an edit:
-  the row says that a newer shipped version has come, and you decide.
+- **Compare with the shipped version** shows what giving up your edit would
+  change, and **Use the shipped version** does it. An update never replaces an
+  edit: the row says that a newer shipped version has come, and you decide.
 - If somebody else saved while you had the text open, nothing is saved over
   theirs: the page says who it was and shows both texts. What you typed stays
   in the box then, as it does after a refusal, after a lost connection and when
