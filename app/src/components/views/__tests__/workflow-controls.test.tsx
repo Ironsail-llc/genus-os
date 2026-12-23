@@ -63,7 +63,7 @@ function mockBridge({
   listed?: string[];
   refuse?: Record<string, [number, string]>;
   stateReply?: () => Response;
-  started?: { status: string; error_message?: string };
+  started?: { status: string; error_message?: string | null };
 } = {}) {
   const calls: Call[] = [];
   const held = new Map(rows.map((row) => [row.workflow_id, structuredClone(row)]));
@@ -241,12 +241,15 @@ describe("Run now", () => {
     expect(bridge.changes()).toEqual([{ method: "POST", path: `/${ORDERS}/run`, body: undefined }]);
   });
 
-  it("says why a run failed at once", async () => {
-    mockBridge({ started: { status: "failed", error_message: "the event names no order" } });
+  it.each([
+    ["the event names no order", "The run failed: the event names no order"],
+    [null, "The run failed. It is listed under Runs."],
+  ])("says why a run failed at once: %s", async (error_message, said) => {
+    mockBridge({ started: { status: "failed", error_message } });
     render(<WorkflowsSection visible canWrite />);
     const row = await rowOf(ORDERS);
     fireEvent.click(button(row, "Run now"));
-    expect(await within(row).findByText("The run failed: the event names no order")).toBeTruthy();
+    expect(await within(row).findByText(said)).toBeTruthy();
   });
 
   it("shows the reason when the engine refuses, and reads the row again", async () => {
