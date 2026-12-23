@@ -128,12 +128,10 @@ def test_message_artifact_and_task_camel_case_wire_format() -> None:
         name="summary",
         description="Metric summary",
         parts=[Part(text="All green"), Part(data={"ok": True})],
-        append=False,
-        last_chunk=True,
     )
     art_wire = artifact.model_dump(by_alias=True, exclude_none=True)
     assert art_wire["artifactId"] == "art-1"
-    assert art_wire["lastChunk"] is True
+    assert "lastChunk" not in art_wire
 
     task = Task(
         id="task-1",
@@ -156,6 +154,8 @@ def test_agent_card_and_skill_validation() -> None:
     with pytest.raises(ValidationError):
         AgentSkill(id="s1", name="Empty tags", description="Invalid", tags=[])
 
+    from robothor.a2a.models import HTTPAuthSecurityScheme, SecurityRequirement, StringList
+
     card = AgentCard(
         name="Agent Beta",
         description="Handles structured analysis",
@@ -163,19 +163,21 @@ def test_agent_card_and_skill_validation() -> None:
         provider=AgentProvider(organization="Example Org", url="https://example.com"),
         supported_interfaces=[
             AgentInterface(
-                url="https://example.com/a2a/v1",
+                url="https://example.com/a2a/v1/agents/agent-beta",
                 protocol_binding="HTTP+JSON",
                 protocol_version="1.0",
                 tenant="tenant-a",
             )
         ],
-        capabilities=AgentCapabilities(
-            streaming=True, push_notifications=False, state_transition_history=True
-        ),
+        capabilities=AgentCapabilities(streaming=True, push_notifications=False),
         security_schemes={
-            "bearerAuth": SecurityScheme(type="http", scheme="bearer", bearer_format="JWT")
+            "bearerAuth": SecurityScheme(
+                http_auth_security_scheme=HTTPAuthSecurityScheme(
+                    scheme="bearer", bearer_format="JWT"
+                )
+            )
         },
-        security=[{"bearerAuth": []}],
+        security_requirements=[SecurityRequirement(schemes={"bearerAuth": StringList(list=[])})],
         skills=[
             AgentSkill(
                 id="analyze",
@@ -189,25 +191,26 @@ def test_agent_card_and_skill_validation() -> None:
     wire = card.model_dump(by_alias=True, exclude_none=True)
     assert wire["supportedInterfaces"][0]["protocolBinding"] == "HTTP+JSON"
     assert wire["supportedInterfaces"][0]["protocolVersion"] == "1.0"
-    assert wire["capabilities"]["stateTransitionHistory"] is True
+    assert "stateTransitionHistory" not in wire["capabilities"]
     assert wire["defaultInputModes"] == ["text/plain", "application/json"]
-    assert wire["securitySchemes"]["bearerAuth"]["bearerFormat"] == "JWT"
+    assert wire["securitySchemes"]["bearerAuth"]["httpAuthSecurityScheme"]["bearerFormat"] == "JWT"
+    assert wire["securityRequirements"][0]["schemes"]["bearerAuth"]["list"] == []
     assert wire["skills"][0]["tags"] == ["analysis"]
 
 
 def test_request_and_streaming_event_models() -> None:
     req = SendMessageRequest.model_validate(
         {
-            "target": "agent-beta",
+            "tenant": "tenant-a",
             "message": {"role": "ROLE_USER", "parts": [{"text": "hello"}]},
-            "configuration": {"waitSeconds": 15, "blocking": True},
-            "idempotencyKey": "idem-1",
-            "correlationId": "corr-1",
+            "configuration": {"returnImmediately": True},
+            "metadata": {"targetAgent": "agent-beta", "idempotencyKey": "idem-1"},
         }
     )
-    assert req.target_agent_id == "agent-beta"
-    assert req.configuration.wait_seconds == 15
-    assert req.idempotency_key == "idem-1"
+    assert req.tenant == "tenant-a"
+    assert req.configuration.return_immediately is True
+    assert req.metadata is not None
+    assert req.metadata["targetAgent"] == "agent-beta"
 
     reply = ReplyTaskRequest.model_validate(
         {
@@ -217,16 +220,17 @@ def test_request_and_streaming_event_models() -> None:
     )
     assert reply.state == TaskState.TASK_STATE_WORKING
 
-    cancel = CancelTaskRequest(reason="caller aborted")
-    assert cancel.reason == "caller aborted"
+    cancel = CancelTaskRequest(tenant="tenant-a", id="t-1", metadata={"reason": "caller aborted"})
+    assert cancel.id == "t-1"
 
     status_ev = TaskStatusUpdateEvent(
         task_id="t-1",
         context_id="c-1",
         status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-        final=False,
     )
-    assert status_ev.model_dump(by_alias=True, exclude_none=True)["taskId"] == "t-1"
+    status_wire = status_ev.model_dump(by_alias=True, exclude_none=True)
+    assert status_wire["taskId"] == "t-1"
+    assert "final" not in status_wire
 
     art_ev = TaskArtifactUpdateEvent(
         task_id="t-1",
@@ -238,4 +242,4 @@ def test_request_and_streaming_event_models() -> None:
     ev_wire = art_ev.model_dump(by_alias=True, exclude_none=True)
     assert ev_wire["lastChunk"] is False
     assert ev_wire["append"] is True
-    assert SendMessageConfiguration().wait_seconds == 0
+    assert SendMessageConfiguration().return_immediately is False

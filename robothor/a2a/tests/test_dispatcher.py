@@ -424,15 +424,15 @@ async def test_cancel_task_cancels_active_runner_and_emits_sse(
     sse_task = asyncio.create_task(_collect_sse())
     await asyncio.wait_for(started.wait(), timeout=2.0)
 
-    canceled_task = await dispatcher.cancel_task(task.id, tenant_id="tenant-a", reason="user stop")
+    canceled_task = await dispatcher.cancel_task(
+        task.id, caller_agent_id="agent-alpha", tenant_id="tenant-a", reason="user stop"
+    )
     assert canceled_task.status.state == TaskState.TASK_STATE_CANCELED
     await asyncio.wait_for(cancelled.wait(), timeout=2.0)
     await asyncio.wait_for(sse_task, timeout=2.0)
 
     assert any(
-        isinstance(e, TaskStatusUpdateEvent)
-        and e.status.state == TaskState.TASK_STATE_CANCELED
-        and e.final
+        isinstance(e, TaskStatusUpdateEvent) and e.status.state == TaskState.TASK_STATE_CANCELED
         for e in events
     )
 

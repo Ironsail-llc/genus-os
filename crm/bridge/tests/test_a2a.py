@@ -6,6 +6,8 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from routers import a2a as a2a_router
+
 from robothor.a2a.models import (
     Artifact,
     Message,
@@ -15,7 +17,6 @@ from robothor.a2a.models import (
     TaskState,
     TaskStatus,
 )
-from routers import a2a as a2a_router
 
 if TYPE_CHECKING:
     import pytest

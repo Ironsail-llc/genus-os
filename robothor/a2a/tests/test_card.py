@@ -40,7 +40,7 @@ def test_compile_agent_card_uses_declared_skills() -> None:
     assert card.description == "Runs structured checks"
     assert len(card.supported_interfaces) == 1
     iface = card.supported_interfaces[0]
-    assert iface.url == "http://127.0.0.1:18800/a2a/v1"
+    assert iface.url == "http://127.0.0.1:18800/a2a/v1/agents/agent-beta"
     assert iface.protocol_binding == "HTTP+JSON"
     assert iface.protocol_version == "1.0"
     assert iface.tenant == "tenant-a"
@@ -60,7 +60,9 @@ def test_compile_agent_card_synthesizes_default_skill_when_empty() -> None:
     )
 
     card = compile_agent_card(cfg, base_url="https://engine.example.com/", tenant_id="tenant-a")
-    assert card.supported_interfaces[0].url == "https://engine.example.com/a2a/v1"
+    assert (
+        card.supported_interfaces[0].url == "https://engine.example.com/a2a/v1/agents/agent-alpha"
+    )
     assert len(card.skills) == 1
     skill = card.skills[0]
     assert skill.id == "agent-alpha"

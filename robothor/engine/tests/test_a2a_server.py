@@ -114,7 +114,6 @@ async def test_a2a_http_and_sse_routes(tmp_path: Path, monkeypatch: pytest.Monke
             task_id=task_id,
             context_id="ctx-1",
             status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-            final=False,
         )
         yield TaskArtifactUpdateEvent(
             task_id=task_id,
@@ -126,7 +125,6 @@ async def test_a2a_http_and_sse_routes(tmp_path: Path, monkeypatch: pytest.Monke
             task_id=task_id,
             context_id="ctx-1",
             status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
-            final=True,
         )
 
     fake_dispatcher.subscribe_task = _fake_subscribe
@@ -145,28 +143,45 @@ async def test_a2a_http_and_sse_routes(tmp_path: Path, monkeypatch: pytest.Monke
             r_card = await client.get("/a2a/v1/agents/agent-beta/agent-card")
             assert r_card.status_code == 200
             assert r_card.json()["supportedInterfaces"][0]["protocolVersion"] == "1.0"
+            assert "stateTransitionHistory" not in r_card.json().get("capabilities", {})
 
             r_private = await client.get("/a2a/v1/agents/agent-private/agent-card")
             assert r_private.status_code == 404
 
-            # 3) Send message
+            # 3) Standard agent-scoped SendMessage returning {"task": <Task>}
             r_send = await client.post(
-                "/a2a/v1/message:send",
+                "/a2a/v1/agents/agent-beta/message:send",
                 json={
-                    "target": "agent-beta",
+                    "tenant": "tenant-a",
                     "message": {"role": "ROLE_USER", "parts": [{"text": "hello"}]},
-                    "configuration": {"waitSeconds": 5},
+                    "configuration": {"returnImmediately": False},
                 },
             )
             assert r_send.status_code == 200
-            assert r_send.json()["id"] == task.id
-            assert r_send.json()["status"]["state"] == "TASK_STATE_COMPLETED"
+            assert set(r_send.json().keys()) == {"task"}
+            assert r_send.json()["task"]["id"] == task.id
+            assert r_send.json()["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+            assert fake_dispatcher.send_message.await_args.kwargs["wait_seconds"] > 0
 
-            # 4) Stream message (SSE)
-            r_stream = await client.post(
-                "/a2a/v1/message:stream",
+            # 3b) Generic /a2a/v1/message:send routes via metadata.targetAgent + returnImmediately=True
+            r_send_meta = await client.post(
+                "/a2a/v1/message:send",
                 json={
-                    "target": "agent-beta",
+                    "tenant": "tenant-a",
+                    "message": {"role": "ROLE_USER", "parts": [{"text": "async"}]},
+                    "configuration": {"returnImmediately": True},
+                    "metadata": {"targetAgent": "agent-beta"},
+                },
+            )
+            assert r_send_meta.status_code == 200
+            assert r_send_meta.json()["task"]["id"] == task.id
+            assert fake_dispatcher.send_message.await_args.kwargs["wait_seconds"] == 0
+
+            # 4) Stream message (SSE) wrapped in StreamResponse {"statusUpdate": ...} / {"artifactUpdate": ...}
+            r_stream = await client.post(
+                "/a2a/v1/agents/agent-beta/message:stream",
+                json={
+                    "tenant": "tenant-a",
                     "message": {"role": "ROLE_USER", "parts": [{"text": "stream me"}]},
                 },
             )
@@ -178,9 +193,10 @@ async def test_a2a_http_and_sse_routes(tmp_path: Path, monkeypatch: pytest.Monke
                 if line.startswith("data: ")
             ]
             assert len(data_lines) == 3
-            assert data_lines[0]["status"]["state"] == "TASK_STATE_WORKING"
-            assert data_lines[1]["artifact"]["artifactId"] == "art-1"
-            assert data_lines[2]["final"] is True
+            assert data_lines[0]["statusUpdate"]["status"]["state"] == "TASK_STATE_WORKING"
+            assert "final" not in data_lines[0]["statusUpdate"]
+            assert data_lines[1]["artifactUpdate"]["artifact"]["artifactId"] == "art-1"
+            assert data_lines[2]["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED"
 
             # 5) Get task
             r_get = await client.get(f"/a2a/v1/tasks/{task.id}")
@@ -198,9 +214,19 @@ async def test_a2a_http_and_sse_routes(tmp_path: Path, monkeypatch: pytest.Monke
             assert r_reply.status_code == 200
             assert r_reply.json()["id"] == task.id
 
-            # 7) Cancel task
-            r_cancel = await client.post(f"/a2a/v1/tasks/{task.id}:cancel", json={"reason": "stop"})
+            # 7) Cancel task (A2A v1.0 CancelTaskRequest)
+            r_cancel = await client.post(
+                f"/a2a/v1/tasks/{task.id}:cancel",
+                json={"tenant": "tenant-a", "id": task.id, "metadata": {"reason": "stop"}},
+            )
             assert r_cancel.status_code == 200
             assert r_cancel.json()["status"]["state"] == "TASK_STATE_CANCELED"
+
+            # 8) Ownership PermissionError -> HTTP 403
+            fake_dispatcher.cancel_task = AsyncMock(
+                side_effect=PermissionError("not a participant")
+            )
+            r_forbidden = await client.post(f"/a2a/v1/tasks/{task.id}:cancel", json={})
+            assert r_forbidden.status_code == 403
     finally:
         disp_mod.set_dispatcher(None)
