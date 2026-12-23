@@ -637,48 +637,47 @@ def evaluate_handoff(
                 "undeclared message classification from regulated tenant denied by 'non_phi' grant",
                 resolved,
             )
-        if is_reply:
-            if resolved.reply_schema is not None:
-                validator = jsonschema.Draft202012Validator(
-                    resolved.reply_schema,
-                    format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
-                )
-                for payload in data_payloads:
-                    try:
-                        validator.validate(payload)
-                    except jsonschema.ValidationError as exc:
-                        return HandoffDecision(
-                            False,
-                            f"non_phi_schema_violation: {exc.message}",
-                            resolved,
-                        )
-            elif not resolved.allow_input_required:
-                return HandoffDecision(
-                    False,
-                    "non_phi_replies_disabled: non_phi grant does not allow replies without "
-                    "reply_schema or allow_input_required",
-                    resolved,
-                )
-        elif resolved.input_schema is not None:
-            validator = jsonschema.Draft202012Validator(
-                resolved.input_schema,
-                format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+        if is_reply and resolved.reply_schema is None and not resolved.allow_input_required:
+            return HandoffDecision(
+                False,
+                "non_phi_replies_disabled: non_phi grant does not allow replies without "
+                "reply_schema or allow_input_required",
+                resolved,
             )
-            for payload in data_payloads:
-                try:
-                    validator.validate(payload)
-                except jsonschema.ValidationError as exc:
-                    return HandoffDecision(
-                        False,
-                        f"non_phi_schema_violation: {exc.message}",
-                        resolved,
-                    )
     elif resolved.data_classification == "standard" and msg_cls == "phi":
         return HandoffDecision(
             False,
             "message data classification 'phi' is denied by 'standard' grant",
             resolved,
         )
+
+    # Pinned JSON Schema enforcement applies to ALL grant classifications (non_phi, standard, phi).
+    pinned_schema = resolved.reply_schema if is_reply else resolved.input_schema
+    if pinned_schema is not None:
+        err_prefix = (
+            "non_phi_schema_violation"
+            if resolved.data_classification == "non_phi"
+            else "schema_violation"
+        )
+        if not data_payloads:
+            return HandoffDecision(
+                False,
+                f"{err_prefix}: pinned schema requires at least one structured data part",
+                resolved,
+            )
+        validator = jsonschema.Draft202012Validator(
+            pinned_schema,
+            format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+        )
+        for payload in data_payloads:
+            try:
+                validator.validate(payload)
+            except jsonschema.ValidationError as exc:
+                return HandoffDecision(
+                    False,
+                    f"{err_prefix}: {exc.message}",
+                    resolved,
+                )
 
     # Attendance / unattended policy
     if not attended:

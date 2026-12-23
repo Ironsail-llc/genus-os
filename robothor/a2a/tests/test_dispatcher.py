@@ -145,6 +145,26 @@ class _InMemoryA2AStore:
         self.tasks[task_id] = updated
         return updated.model_copy(deep=True)
 
+    def reset_outbound_for_retry(self, task_id: str, *, tenant_id: str = "default") -> Task:
+        task = self.tasks[task_id]
+        meta = task.metadata or {}
+        if meta.get("direction") != "outbound" or task.status.state not in {
+            TaskState.TASK_STATE_FAILED,
+            TaskState.TASK_STATE_REJECTED,
+        }:
+            raise store.InvalidStateTransitionError(
+                f"cannot reset {task_id} ({meta.get('direction')}, {task.status.state})"
+            )
+        reset = task.model_copy(
+            update={
+                "status": TaskStatus(
+                    state=TaskState.TASK_STATE_SUBMITTED, message=None, timestamp=datetime.now(UTC)
+                )
+            }
+        )
+        self.tasks[task_id] = reset
+        return reset.model_copy(deep=True)
+
     def append_message(
         self, task_id: str, message: Message, *, tenant_id: str = "default"
     ) -> Message:

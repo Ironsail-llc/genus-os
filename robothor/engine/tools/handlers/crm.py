@@ -675,6 +675,9 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
             "target": target,
             "message": "",
             "skill": "escalate",
+            "data_classification": str(args.get("data_classification") or "non_phi")
+            .strip()
+            .lower(),
             "data": {
                 "summary": summary,
                 "case": case,

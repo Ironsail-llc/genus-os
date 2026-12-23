@@ -108,6 +108,7 @@ def _classify_decision_denial(reason: str) -> tuple[int, str]:
         "non_phi_structured_data_only",
         "non_phi_schema_violation",
         "non_phi_replies_disabled",
+        "schema_violation",
     ):
         if reason.startswith(prefix):
             return 422, prefix
@@ -692,6 +693,19 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
         )
 
     matched_grant = decision.grant
+    raw_cfg = body.get("configuration")
+    cfg_dict: dict[str, Any] = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+    return_immediately = bool(cfg_dict.get("returnImmediately", False))
+    raw_wait = (
+        body["waitSeconds"]
+        if "waitSeconds" in body
+        else (
+            cfg_dict["waitSeconds"] if "waitSeconds" in cfg_dict else reply_meta.get("waitSeconds")
+        )
+    )
+    parsed_wait = _parse_wait_seconds(raw_wait)
+    wait_s = 0 if return_immediately else (parsed_wait if parsed_wait is not None else 60)
+    reply_timeout = max(30.0, float(wait_s) + 15.0)
     forward_body = {
         k: v
         for k, v in body.items()
@@ -708,6 +722,7 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
             "X-A2A-Grant-Id": matched_grant.id,
         },
         scopes=_ENGINE_A2A_SCOPES,
+        timeout=reply_timeout,
         tenant=target_tenant,
     )
     audited(
