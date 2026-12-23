@@ -793,3 +793,156 @@ class TestBridgeA2AGrantCrudRoutes:
             )
             assert r_del.status_code == 200
             assert r_del.json()["revoked"] is True
+
+
+class TestEndToEndMultiCellAuditCorrelation:
+    @pytest.mark.asyncio
+    async def test_delegate_through_real_bridge_to_real_engine_emits_three_correlated_audit_rows(
+        self, strict_auth, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """End-to-end: real a2a_delegate -> real Bridge FastAPI -> real Target Engine
+        FastAPI (via httpx.ASGITransport), verifying a2a.outbound.task,
+        a2a.bridge.route, and a2a.inbound.task all carry the exact same correlation_id.
+        """
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        import httpx
+        import yaml
+        from routers import _engine_client
+
+        from robothor.a2a import dispatcher as disp_mod
+        from robothor.a2a import store as a2a_store
+        from robothor.a2a.tests.test_dispatcher import _InMemoryA2AStore
+        from robothor.engine.config import EngineConfig
+        from robothor.engine.health import create_health_app
+        from robothor.engine.models import AgentRun, RunStatus
+        from robothor.engine.tools.dispatch import ToolContext
+        from robothor.engine.tools.handlers import a2a as a2a_handlers
+
+        # Target cell (ROOT) manifest with visibility="org"
+        (tmp_path / "agent-beta.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "id": "agent-beta",
+                    "name": "Agent Beta",
+                    "description": "Hub specialist",
+                    "version": "2026-01-01",
+                    "department": "operations",
+                    "a2a": {
+                        "exposed": True,
+                        "visibility": "org",
+                        "skills": [
+                            {
+                                "id": "escalate",
+                                "name": "Escalate",
+                                "description": "Handle escalations",
+                                "tags": ["ops"],
+                            }
+                        ],
+                    },
+                }
+            )
+        )
+
+        # Shared in-memory A2A ledger (tenant-isolated by tenantId metadata)
+        mem = _InMemoryA2AStore()
+        monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
+        monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
+        monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "complete_task", mem.complete_task)
+        monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
+        monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
+        monkeypatch.setattr("robothor.events.bus.publish", lambda *_a, **_kw: "1-0")
+        monkeypatch.setattr("robothor.engine.dedup.try_acquire", AsyncMock(return_value=True))
+        monkeypatch.setattr("robothor.engine.dedup.release", AsyncMock())
+        monkeypatch.setattr(disp_mod, "_send_push_callback", AsyncMock())
+
+        # Capture all audit events across outbound engine, Bridge, and inbound engine
+        audit_rows: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            "robothor.engine.event_writer.get_event_writer",
+            lambda: SimpleNamespace(submit=lambda _fn, **kw: audit_rows.append(kw)),
+        )
+        monkeypatch.setattr(
+            "routers.a2a.audited",
+            lambda _req, evt, **kw: audit_rows.append({"event_type": evt, "details": kw}),
+        )
+
+        # Real Target Engine FastAPI app (ROOT)
+        monkeypatch.setenv("ROBOTHOR_ENGINE_HOST", "0.0.0.0")
+        target_cfg = EngineConfig(tenant_id=ROOT, workspace=tmp_path, manifest_dir=tmp_path)
+        target_runner = MagicMock()
+        target_runner.execute = AsyncMock(
+            return_value=AgentRun(
+                id=str(uuid.uuid4()),
+                agent_id="agent-beta",
+                status=RunStatus.COMPLETED,
+                output_text="Hub completed escalation.",
+            )
+        )
+        target_engine_app = create_health_app(
+            target_cfg, runner=target_runner, restore_sessions=False
+        )
+
+        # Wire Bridge's _engine_client.httpx.AsyncClient -> Target Engine ASGITransport
+        real_async_client = httpx.AsyncClient
+        monkeypatch.setattr(
+            _engine_client.httpx,
+            "AsyncClient",
+            lambda **kw: real_async_client(
+                transport=httpx.ASGITransport(app=target_engine_app), **kw
+            ),
+        )
+        monkeypatch.setattr(_engine_client, "_shared_client", lambda: None)
+
+        # Wire Caller Tool's shared_async_client -> Bridge FastAPI ASGITransport
+        bridge_client = real_async_client(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://bridge.local",
+        )
+        monkeypatch.setattr("robothor.http_clients.shared_async_client", lambda _n: bridge_client)
+        monkeypatch.setattr(a2a_handlers, "_bridge_url", lambda path: f"http://bridge.local{path}")
+
+        grant = _grant(
+            from_tenant_id=CHILD_A,
+            to_tenant_id=ROOT,
+            direction="child_to_parent",
+            allowed_caller_agents=("agent-alpha",),
+            allowed_target_agents=("agent-beta",),
+            allowed_skills=("escalate",),
+            data_classification="non_phi",
+            allow_unattended=True,
+        )
+
+        corr_id = "corr-e2e-3hop-999"
+        ctx = ToolContext(agent_id="agent-alpha", tenant_id=CHILD_A, trace_id=corr_id)
+        try:
+            with (
+                patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+                patch("routers.a2a._tenant_is_phi", return_value=False),
+            ):
+                result = await a2a_handlers.HANDLERS["a2a_delegate"](
+                    {
+                        "target": f"{ROOT}:agent-beta",
+                        "message": "",
+                        "data": {"ticket": "T-123", "summary": "Needs hub review"},
+                        "skill": "escalate",
+                        "wait_seconds": 5,
+                    },
+                    ctx,
+                )
+        finally:
+            await bridge_client.aclose()
+            disp_mod.set_dispatcher(None)
+
+        assert "error" not in result, f"End-to-end delegation failed: {result}"
+        assert result["task"]["metadata"]["direction"] == "outbound"
+        assert result["task"]["metadata"]["calleeTenantId"] == ROOT
+
+        by_type = {row["event_type"]: row for row in audit_rows}
+        for required_event in ("a2a.outbound.task", "a2a.bridge.route", "a2a.inbound.task"):
+            assert required_event in by_type, (
+                f"Missing {required_event} in captured audit events: {list(by_type)}"
+            )
+            assert by_type[required_event]["details"]["correlation_id"] == corr_id

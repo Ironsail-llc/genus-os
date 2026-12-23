@@ -147,11 +147,6 @@ def _tenant_is_phi(tenant_id: str) -> bool:
         return False
 
 
-def _callback_url(request: Request) -> str:
-    base = str(request.base_url).rstrip("/")
-    return f"{base}/api/a2a/v1/callback" if base else ""
-
-
 def _parse_hop_headers(request: Request) -> tuple[int, list[str]]:
     raw_hop = (request.headers.get("x-a2a-hop-count") or "").strip()
     hop_count = 0
@@ -533,11 +528,10 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
     traceparent = request.headers.get("x-traceparent") or request.headers.get("traceparent")
     if traceparent:
         forward_headers["X-Traceparent"] = traceparent
-    cb_url = _callback_url(request)
-    if cb_url:
-        forward_headers["X-A2A-Callback-Url"] = cb_url
 
-    forward_meta = dict(req_meta)
+    forward_meta = {
+        k: v for k, v in req_meta.items() if k not in {"pushCallbackUrl", "push_callback_url"}
+    }
     forward_meta["correlationId"] = corr
     if idempotency_key:
         forward_meta["idempotencyKey"] = idempotency_key
@@ -545,8 +539,6 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         forward_meta["skillId"] = skill_id
     if caller_task_id:
         forward_meta["callerTaskId"] = caller_task_id
-    if cb_url:
-        forward_meta.setdefault("pushCallbackUrl", cb_url)
     if parsed_wait is not None:
         forward_meta["waitSeconds"] = parsed_wait
 

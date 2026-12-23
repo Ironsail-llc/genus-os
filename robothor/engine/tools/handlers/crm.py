@@ -674,6 +674,7 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
         delegate_args: dict[str, Any] = {
             "target": target,
             "message": "",
+            "skill": "escalate",
             "data": {
                 "summary": summary,
                 "case": case,
@@ -692,7 +693,7 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
         return {
             "id": task.get("id"),
             "assigned_to_agent": target,
-            "created": True,
+            "created": bool(res.get("created", True)),
             "a2a_task": task,
         }
     if key:

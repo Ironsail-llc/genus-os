@@ -47,6 +47,33 @@ HANDLERS: dict[str, Any] = {}
 _NO_DISPATCHER = {"error": "a2a_dispatcher_unavailable"}
 _A2A_BRIDGE_SCOPES = ("bridge:read", "bridge:write", SCOPE_A2A_BRIDGE)
 
+#: Maps ``(tenant_id, base_idempotency_key)`` -> latest retried outbound task_id so
+#: retries after a terminal attempt still deduplicate while the new attempt is open.
+_active_outbound_retries: dict[tuple[str, str], str] = {}
+
+
+def _find_open_outbound_retry_sync(tenant_id: str, base_key: str) -> Task | None:
+    """Return an active (non-terminal) outbound retry task for *base_key*, if any."""
+    tracked_id = _active_outbound_retries.get((tenant_id, base_key))
+    if tracked_id:
+        candidate = a2a_store.get_task(tracked_id, tenant_id=tenant_id)
+        if candidate is not None and candidate.status.state not in TERMINAL_STATES:
+            return candidate
+    try:
+        candidates = a2a_store.list_tasks(
+            tenant_id=tenant_id, direction="outbound", limit=50, offset=0
+        )
+    except Exception:
+        return None
+    for task in candidates:
+        if task.status.state in TERMINAL_STATES:
+            continue
+        meta = task.metadata or {}
+        if meta.get("baseIdempotencyKey") == base_key:
+            _active_outbound_retries[(tenant_id, base_key)] = task.id
+            return task
+    return None
+
 
 def _tenant(ctx: ToolContext) -> str:
     return getattr(ctx, "tenant_id", "") or DEFAULT_TENANT
@@ -387,10 +414,11 @@ async def _delegate_cross_tenant(
     caller_agent = _caller_agent(ctx)
     correlation_id = getattr(ctx, "trace_id", "") or str(uuid.uuid4())
 
-    local_meta: dict[str, Any] = {}
+    local_meta: dict[str, Any] = {"baseIdempotencyKey": idempotency_key}
     if data_classification:
         local_meta["dataClassification"] = data_classification
 
+    effective_idem_key = idempotency_key
     create_kwargs: dict[str, Any] = {
         "tenant_id": caller_tenant,
         "caller_agent_id": caller_agent,
@@ -400,7 +428,7 @@ async def _delegate_cross_tenant(
         "message": msg,
         "context_id": msg.context_id,
         "correlation_id": correlation_id,
-        "idempotency_key": idempotency_key,
+        "idempotency_key": effective_idem_key,
         "direction": "outbound",
         "skill_id": skill_id,
         "metadata": local_meta,
@@ -410,7 +438,19 @@ async def _delegate_cross_tenant(
 
     local_task, created = await asyncio.to_thread(a2a_store.create_task, **create_kwargs)
     if not created:
-        return {"task": local_task.to_wire_dict()}
+        if local_task.status.state not in TERMINAL_STATES:
+            return {"task": local_task.to_wire_dict(), "created": False}
+        open_retry = await asyncio.to_thread(
+            _find_open_outbound_retry_sync, caller_tenant, idempotency_key
+        )
+        if open_retry is not None:
+            return {"task": open_retry.to_wire_dict(), "created": False}
+        # Prior attempt reached a terminal state (e.g. FAILED/REJECTED): mint a fresh
+        # attempt key so retries actually dispatch to Bridge.
+        effective_idem_key = f"{idempotency_key}:{uuid.uuid4().hex[:8]}"
+        create_kwargs["idempotency_key"] = effective_idem_key
+        local_task, _ = await asyncio.to_thread(a2a_store.create_task, **create_kwargs)
+        _active_outbound_retries[(caller_tenant, idempotency_key)] = local_task.id
 
     extra_headers: dict[str, str] = {"X-Correlation-Id": correlation_id}
     active_ctx = _current_a2a_context.get()
@@ -424,7 +464,7 @@ async def _delegate_cross_tenant(
     send_meta: dict[str, Any] = {
         "targetAgent": remote_agent,
         "targetTenant": target_tenant,
-        "idempotencyKey": idempotency_key,
+        "idempotencyKey": effective_idem_key,
         "correlationId": correlation_id,
         "callerTaskId": local_task.id,
         "waitSeconds": wait_seconds,
@@ -511,7 +551,7 @@ async def _delegate_cross_tenant(
         },
         status="ok",
     )
-    return {"task": synced.to_wire_dict()}
+    return {"task": synced.to_wire_dict(), "created": True}
 
 
 async def _handle_a2a_delegate(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -697,7 +737,7 @@ async def _handle_a2a_reply(args: dict[str, Any], ctx: ToolContext) -> dict[str,
             tenant_id=own_tenant,
             remote_task_id=remote_id,
         )
-        return {"task": synced.to_wire_dict()}
+        return {"task": synced.to_wire_dict(), "created": True}
 
     try:
         task = await disp.reply_task(
@@ -770,7 +810,7 @@ async def _handle_a2a_task_status(args: dict[str, Any], ctx: ToolContext) -> dic
                     tenant_id=own_tenant,
                     remote_task_id=remote_id,
                 )
-                return {"task": synced.to_wire_dict()}
+                return {"task": synced.to_wire_dict(), "created": True}
 
             status, resp_body = await _bridge_request(
                 "GET",
@@ -786,7 +826,7 @@ async def _handle_a2a_task_status(args: dict[str, Any], ctx: ToolContext) -> dic
                     tenant_id=own_tenant,
                     remote_task_id=remote_id,
                 )
-                return {"task": synced.to_wire_dict()}
+                return {"task": synced.to_wire_dict(), "created": True}
             return {"task": existing.to_wire_dict()}
 
     if cancel:

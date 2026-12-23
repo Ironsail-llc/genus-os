@@ -229,12 +229,13 @@ async def _handle_send(
             for a in (request.headers.get("x-a2a-attestations") or "").split(",")
             if a.strip()
         ]
-        push_callback_url = (
-            (request.headers.get("x-a2a-callback-url") or "").strip()
-            or str(meta.get("pushCallbackUrl") or "").strip()
-            or None
-        )
-        merged_meta = dict(merged_meta or {})
+        # Strip any caller-supplied callback URL; callee always computes callback URL
+        # strictly from its own trusted Bridge configuration.
+        merged_meta = {
+            k: v
+            for k, v in (merged_meta or {}).items()
+            if k not in {"pushCallbackUrl", "push_callback_url"}
+        }
         merged_meta["callerTenantId"] = caller_tenant
         merged_meta["calleeTenantId"] = auth.tenant_id
         merged_meta["hopCount"] = hop_count
@@ -243,8 +244,6 @@ async def _handle_send(
             merged_meta["grantId"] = grant_id
         if attestations:
             merged_meta["attestations"] = attestations
-        if push_callback_url:
-            merged_meta["pushCallbackUrl"] = push_callback_url
         extra_send_kwargs["caller_tenant_id"] = caller_tenant
         extra_send_kwargs["callee_tenant_id"] = auth.tenant_id
         extra_send_kwargs["direction"] = direction
