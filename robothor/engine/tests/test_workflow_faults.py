@@ -116,7 +116,8 @@ async def test_a_save_takes_what_the_parser_asks_for_and_nothing_else(b):
 
     names = await taken(b)
 
-    assert names.pop("a workflow") == asked["workflow"]
+    # No run looks at ``delivery``, so a refusal does not offer it.
+    assert names.pop("a workflow") == asked["workflow"] - {"delivery"}
     assert names.pop("a branch") == asked["branch"]
     triggers = {what: names.pop(what) for what in list(names) if "trigger" in what}
     assert set(triggers) == {f"a trigger of type {t}" for t in ("cron", "hook", "manual")}
@@ -168,6 +169,21 @@ async def test_a_step_takes_what_a_run_of_its_type_looks_at(b, kind):
     assert run.step_results[0].status == "completed", run.step_results[0].error_message
     assert looked_at - ANY == set(yaml.safe_load(f"{{{STEPS[kind]}}}"))
     assert (await taken(b))[f"a step of type {kind}"] == (looked_at | ANY)
+
+
+async def test_a_template_may_ask_for_what_a_run_keeps_of_a_step(b):
+    b.engine._workflows[WF] = parse_workflow(yaml.safe_load(text_of("parallel")))
+    run = await b.engine.execute(WF, trigger_type="manual")
+    kept = list(run.context["steps"]["done"])
+    assert kept == list(run.context["steps"]["inner"]), "the same inside a parallel step"
+
+    with pytest.raises(ManifestError) as refused:
+        await save(b, bench.says("{{ steps.claim.nobody }}"))
+    [said] = refused.value.detail
+    named = re.search(r"keeps of a step only (.*?);", said["msg"])
+    assert named
+    assert named[1].split(", ") == kept
+    await save(b, bench.says("".join(f"{{{{ steps.claim.{name} }}}}" for name in kept)))
 
 
 async def test_the_check_reads_a_text_as_the_engine_does():

@@ -260,6 +260,8 @@ A trigger may add `match:`, payload fields the event must carry with those
 exact values (dotted paths allowed), to run the workflow for some events of
 the type only. A list field such as `tags` matches when it holds the value
 (`match: {tags: example-tag}`); see [Event Bus](event-bus.md#webhook-ingress).
+Several values ask for a list with all of them; for one of them, write one trigger
+for each.
 
 ```yaml
 id: order-events
@@ -492,11 +494,13 @@ file.
   set when it starts), and what a run would pass over or fail on. The check belongs
   to the save: a shipped file with such a fault still loads, and so does an edit from
   before the engine knew that fault; the page and `read_workflow` name it beside the
-  text. Steps that go round in a circle are named there too, and not refused: some of
-  them end. Refused are:
+  text. Named there too, and not refused, are steps that go round in a circle (some of
+  them end), several values for one field in a `match`, and a `delivery`, which no run
+  reads: a workflow sends only what one of its steps sends. Refused are:
     * a setting that the engine does not read, or that is there twice;
     * a text without a step, a step or a trigger without a `type` or without what its
-      type needs, such as the `branches` of a `condition`;
+      type needs, such as the `branches` of a `condition` and the `input` for a `when`;
+    * an `event_type` that is a pattern or several types;
     * a name or a message that is no text, such as `id: 3`, and a number in quotes or
       with a unit;
     * a `goto`, `next` or `on_reject` that names no top-level step, and an
@@ -505,10 +509,14 @@ file.
       an `otherwise` that is not the last branch with only `true` and a `goto`, and,
       without an `otherwise`, branches that all lead to the next step;
     * a `{{ … }}` that the engine cannot work out. It knows `event` and `steps`, in
-      a `concurrency_key` only `event`, and no filters or methods. A name such as
+      a `concurrency_key` only `event`, and no filters, methods or `{% … %}`. A step has
+      only `status`, `output_text`, `tool_output`, `condition_branch`, `agent_run_id` and
+      `mode`; which fields an event has, a save cannot know. A name such as
       `from` needs brackets: `{{ event.payload['from'] }}`. In `tool_args` only a text
       directly under it is filled in, not one inside a list or a mapping. A word
-      alone, such as `{{ name }}`, goes out as it is.
+      alone, such as `{{ name }}`, goes out as it is;
+    * an `input` or `expression` that names a field without the braces, such as
+      `event.payload.kind`.
 * **More than one engine.** A change made through one replica holds on the
   others: each reads the files again before it starts a run, and every few
   seconds for the schedule.

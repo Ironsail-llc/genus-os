@@ -470,6 +470,32 @@ OTHERWISE = {
         "stream: [platform]\n",
         "stream has to be a text",
     ),
+    # A trigger that no event fits.
+    "a star for an event": (
+        "event_type: platform.order.created",
+        "event_type: platform.order.*",
+        "one trigger for each type",
+    ),
+    "two events with a comma": (
+        "event_type: platform.order.created",
+        "event_type: platform.order.created, platform.order.paid",
+        "one trigger for each type",
+    ),
+    "two events with a word between": (
+        "event_type: platform.order.created",
+        "event_type: platform.order.created or platform.order.paid",
+        "one trigger for each type",
+    ),
+    "two events with a line between": (
+        "event_type: platform.order.created",
+        "event_type: platform.order.created|platform.order.paid",
+        "one trigger for each type",
+    ),
+    "an event with a blank after it": (
+        "event_type: platform.order.created",
+        'event_type: "platform.order.created "',
+        "'platform.order.created '",
+    ),
     "a prompt that is a number": ("prompt: Send it?", "prompt: 5", "prompt has to be a text"),
     "a message that is empty": (
         "message: \"From {{ event.payload['from'] or 'nobody' }}: {{ steps.claim.output_text }}\"",
@@ -505,6 +531,26 @@ OTHERWISE = {
         "prompt: \"{{ len(steps['clam'].output_text) }}\"",
         "there is no step 'clam'",
     ),
+    "a step's output": (
+        "prompt: Send it?",
+        'prompt: "{{ steps.claim.output }}"',
+        "a field of its answer is tool_output.<name>",
+    ),
+    "a step's result in brackets": (
+        "prompt: Send it?",
+        "prompt: \"{{ steps['claim']['result'].from }}\"",
+        "keeps of a step only status, output_text, ",
+    ),
+    "a field of a step's answer at once": (
+        "prompt: Send it?",
+        'prompt: "{{ steps.claim.ref or 1 }}"',
+        "{{ steps.claim.ref or 1 }} never has a value",
+    ),
+    "a block of other templates": (
+        "prompt: Send it?",
+        'prompt: "{% if event.id %}Send it?{% endif %}"',
+        "write {{ event.payload.total > 10 and 'many' or 'few' }}",
+    ),
     "one over two lines": (
         "prompt: Send it?",
         "prompt: |\n      {{ event.id\n      or 1 }}",
@@ -530,6 +576,26 @@ OTHERWISE = {
         'input: "{{ event.kind }}"',
         'input: "{{ kind }}"',
         "cannot work out {{ kind }}",
+    ),
+    "an input without braces": (
+        'input: "{{ event.kind }}"',
+        "input: event.kind == 'gift'",
+        "write {{ event.kind == 'gift' }}",
+    ),
+    "an expression without braces": (
+        "type: tool\n    tool_name: create_task\n    on_failure: skip",
+        "expression: event.payload.from\n    type: transform\n    on_failure: skip",
+        "write {{ event.payload['from'] }}",
+    ),
+    "a condition without an input": (
+        '- id: look\n    type: condition\n    input: "{{ event.kind }}"',
+        "- id: look\n    type: condition",
+        "input: '{{ event.payload.kind }}'",
+    ),
+    "a condition with an empty input": (
+        'input: "{{ event.kind }}"',
+        'input: ""',
+        "input: '{{ event.payload.kind }}'",
     ),
     # A key without a value: each run fails, and its event is not tried again.
     "a key with a field that is a word of the language": (
@@ -607,6 +673,11 @@ async def test_a_shipped_file_with_the_same_fault_loads_as_before(instance, righ
         ("3 < int(value) <= 12", True),
         ("-float(value) < 1.5", True),
         ("str(int(value) + 1) == '13'", True),
+        ("value is not None and value != ''", True),
+        ("value != None and value != 'no'", True),
+        ("value is None or value == ''", True),
+        ("value == None or value == ''", True),
+        ("value != 'no' and (value != '' and value is not None)", True),
         ("value['kind'] == 'gift'", False),
         ("value in {'gift', 'sample'}", False),
         ("value[:4] == 'gift'", False),
@@ -621,6 +692,8 @@ async def test_a_shipped_file_with_the_same_fault_loads_as_before(instance, righ
         ("value == 12", False),
         ("3 < value", False),
         ("value is True", False),
+        ("value is None", False),
+        ("value == None and value == 'gift'", False),
     ],
 )
 async def test_a_condition_that_is_never_true_is_refused(b, when, works):
@@ -632,6 +705,19 @@ async def test_a_condition_that_is_never_true_is_refused(b, when, works):
         return
     with pytest.raises(ManifestError) as refused:
         await save(b, text)
+    [said] = refused.value.detail
+    assert "when has to" in said["msg"]
+
+
+@pytest.mark.parametrize(
+    "when",
+    ["value is not None", "value != None or value == 'gift'", "value != None and value != None"],
+)
+async def test_a_condition_that_a_look_at_none_decides_is_refused(b, when):
+    """It is true for every text."""
+    assert all(_eval_condition(when, value) for value in ("gift", "12", ""))
+    with pytest.raises(ManifestError) as refused:
+        await save(b, FLOW.replace("value == 'gift'", json.dumps(when)))
     [said] = refused.value.detail
     assert "when has to" in said["msg"]
 
@@ -849,6 +935,13 @@ AS_GOOD = {
         TOOL + '      form: |\n        {"to": {"name": "x"}} or {name}, and {{name}}\n'
     ),
     "with an argument that has itself in it": TOOL + "      to: &to {name: Bob, cc: *to}\n",
+    "with a block for somebody else": TOOL + "      form: \"{{ '{% if name %}' }}\"\n",
+    "after a text that names the field it shows": (
+        "  - {id: note, type: transform, expression: 'event.id: {{ event.id }}'}\n" + TOOL
+    ),
+    "after a condition that only leads on": (
+        "  - {id: look, type: condition, branches: [{otherwise: true, goto: claim}]}\n" + TOOL
+    ),
     "after a step that comes later in the text": (
         "  - {id: first, type: noop, next: last}\n"
         + TOOL.replace("}}", "}}{{ steps.last.tool_output }}")
@@ -944,6 +1037,45 @@ async def test_steps_that_go_round_in_a_circle_are_saved_and_named(instance, ste
     assert (now["edited"], now["problems"]) == (True, shipped)
 
 
+HOOK = SHIPPED[SHIPPED.index("  - type: hook") : SHIPPED.index("steps:")]
+
+
+async def test_a_list_in_a_match_is_saved_and_named(b, vt):
+    """It asks for all of these, which is right for a field that is a list. For one of
+    these, what it says to write works."""
+
+    async def saved(*matches: str) -> list[str]:
+        hooks = "".join(f"{HOOK}    match: {match}\n" for match in matches)
+        await save(b, SHIPPED.replace(HOOK, hooks))
+        return [said for said in (await read(b))["problems"] if said.startswith("Line")]
+
+    async def handled(first: int) -> list[str]:
+        for n, kind in enumerate(["gift", "sample", "other", ["sample", "gift"]], first):
+            await arrives(b, n, {"kind": kind})
+        await vt.run_until()
+        return [name for name in b.handled() if int(name.removeprefix("evt-")) >= first]
+
+    [said] = await saved("{kind: [gift, sample]}")
+    assert said.startswith("Line 8: ")
+    assert "'kind'" in said
+    assert "one trigger for each" in said
+    assert await handled(0) == ["evt-3"]
+    assert await saved("{kind: gift}", "{kind: sample}") == []
+    assert await handled(10) == ["evt-10", "evt-11", "evt-13"]
+    assert await saved("{kind: [gift]}") == [], "a shipped file has a list of one"
+
+
+async def test_a_delivery_of_the_workflow_is_saved_and_named(b):
+    """A shipped file has one, and no run looks at it."""
+    await save(b, says("new") + "delivery: {mode: announce, channel: telegram, to: Alice}\n")
+    with patch("robothor.engine.delivery.deliver") as deliver:
+        assert await run(b) == "new evt"
+    deliver.assert_not_called()
+    [said] = [said for said in (await read(b))["problems"] if said.startswith("Line")]
+    assert said.startswith("Line 14: ")
+    assert "one of its steps" in said
+
+
 @pytest.mark.parametrize("name", ["gather.mail", "gather-mail"])
 async def test_a_step_whose_id_is_no_name_is_written_in_brackets(b, name):
     """The step ``gather`` is there as well, so the short form would be empty."""
@@ -984,10 +1116,12 @@ async def test_after_a_refusal_the_last_good_edit_runs(b):
     assert await run(b) == "new evt"
 
 
-async def test_another_event_of_a_stream_the_engine_reads_is_heard_at_once(b, vt):
-    await save(b, SHIPPED.replace("order.created", "order.paid"))
+@pytest.mark.parametrize("kind", ["platform.order.paid", "platform.Order Paid"])
+async def test_another_event_of_a_stream_the_engine_reads_is_heard_at_once(b, vt, kind):
+    """The type of a webhook's event is the sender's own word, also with a blank in it."""
+    await save(b, SHIPPED.replace("platform.order.created", kind))
     await b.publish(1)  # an order that was created
-    paid = {b"type": b"platform.order.paid", b"id": b"evt-paid", b"payload": b"{}"}
+    paid = {b"type": kind.encode(), b"id": b"evt-paid", b"payload": b"{}"}
     await b.hooks._dispatch(STREAM, b"9-0", paid, b.redis, GROUP)
     await vt.run_until()
     assert b.handled() == ["evt-paid"]
