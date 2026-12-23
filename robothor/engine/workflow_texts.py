@@ -110,7 +110,7 @@ def _no_yaml(error: yaml.YAMLError, text: str) -> ManifestError:
 
 def parse(workflow_id: str, text: str) -> WorkflowDef:
     """The workflow in *text*. Refused, with the reason, when the engine could not
-    start with it, or would do something else than it says."""
+    start with it."""
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as error:
@@ -141,10 +141,6 @@ def parse(workflow_id: str, text: str) -> WorkflowDef:
             check_schedule(trigger.cron, trigger.timezone)
         except ManifestError as error:
             raise _refused(str(error.detail)) from error
-    if faults := _faults(text):
-        raise ManifestError(
-            422, [{"msg": f"line {line}: {why}", "line": line} for line, why in faults]
-        )
     return wf
 
 
@@ -515,8 +511,13 @@ class WorkflowTexts:
         return wf, Edit(text, replace(mark, at=kept["at"]), over)
 
     def _checked(self, workflow_id: str, text: str) -> WorkflowDef:
-        """:func:`parse`, for a text that is about to be saved."""
+        """:func:`parse`, for a text that is about to be saved: refused as well when a run
+        would do something else than it says."""
         wf = parse(workflow_id, text)
+        if faults := _faults(text):
+            raise ManifestError(
+                422, [{"msg": f"line {line}: {why}", "line": line} for line, why in faults]
+            )
         in_force = self.engine._workflows[workflow_id]
         read = self.streams | _streams(self.shipped[workflow_id]) | _streams(in_force)
         for stream in sorted(_streams(wf) - read):

@@ -437,6 +437,7 @@ async def test_an_edit_takes_the_workflows_the_guide_shows(guide):
     for example in shown:
         whole = example if "id" in yaml.safe_load(example) else f"id: example\n{example}"
         texts.parse(yaml.safe_load(whole)["id"], whole)
+        assert texts._faults(whole) == []
 
 
 async def test_every_place_that_named_a_renamed_step_is_named(b):
