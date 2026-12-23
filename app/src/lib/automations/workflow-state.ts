@@ -4,6 +4,8 @@
  * the schedule in force.
  */
 
+import type { WorkflowTextState } from "@/lib/automations/workflow-text";
+
 const BRIDGE = "/api/bridge";
 
 export const STATE_URL = `${BRIDGE}/api/workflows/state`;
@@ -35,6 +37,8 @@ export type WorkflowState = {
   waiting: { count: number; since: string | null } | null;
   /** Null for a workflow that has no schedule. */
   schedule: WorkflowSchedule | null;
+  /** Absent from an engine that is too old to keep texts. */
+  text?: WorkflowTextState;
 };
 
 export type WorkflowStates = { workflows: WorkflowState[]; you: string };

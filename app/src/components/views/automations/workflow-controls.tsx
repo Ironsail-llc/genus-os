@@ -1,15 +1,15 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { CalendarClock, Pause, Play, Rocket } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Who } from "@/components/views/automations/who";
+import { TextState } from "@/components/views/automations/workflow-text";
 import { cronIsValid, describeCron } from "@/lib/agents/manifests";
 import {
   changeUrl,
-  person,
-  type Mark,
   type WorkflowSchedule,
   type WorkflowState,
 } from "@/lib/automations/workflow-state";
@@ -27,33 +27,27 @@ type ScheduleEdit = { cron: string; timezone: string; written_from: string };
 
 const inWords = (s: { cron: string; timezone: string }) => `${describeCron(s.cron)} (${s.timezone})`;
 
-/** When something was done: never "in a minute", which a browser clock behind the server's gives. */
-const ago = (iso: string) => relativeTime(iso, Math.max(Date.now(), Date.parse(iso) + 1));
-
-function Who({ did, mark, you }: { did: string; mark: Mark; you: string }) {
-  return (
-    <span title={absoluteTime(mark.at)}>
-      {did} by {person(mark.by, mark.by_name, you)}, {ago(mark.at)}
-    </span>
-  );
-}
-
 export function WorkflowControls({
   state,
   you,
   onChange,
+  children,
 }: {
   state: WorkflowState;
   /** The signed-in account, so that the row can say "by you". */
   you: string;
   /** Something may have changed: read the list and what is set again. */
   onChange: () => void;
+  /** More buttons beside its own. */
+  children?: ReactNode;
 }) {
   const id = state.workflow_id;
   const { busyRow, rowErrors, rowNotes, setRowNote, act } = useRowActions();
   const [edit, setEdit] = useState<ScheduleEdit | null>(null);
   const busy = busyRow !== null;
-  const { paused, resumed, waiting, schedule } = state;
+  const { paused, resumed, waiting, schedule, text } = state;
+  // The schedule to go back to is the one in the text in use.
+  const edited = Boolean(text?.edited);
 
   const change = (method: string, action: string, note: string, body?: unknown) =>
     act(
@@ -83,8 +77,9 @@ export function WorkflowControls({
             {paused.reason ? `Held: ${paused.reason}.` : <Who did="Paused" mark={paused} you={you} />}
           </span>
           <span>
-            Nothing starts it until it is resumed. Events that arrive wait, and then run one after
-            another.
+            {text?.error && !paused.reason ? `Its text does not load: ${text.error.msg}. ` : ""}
+            Nothing starts it until {text?.error ? "its text is put right" : "it is resumed"}.
+            Events that arrive wait, and then run one after another.
             {schedule ? " A scheduled time that passes meanwhile is not made up." : ""}
           </span>
         </div>
@@ -92,10 +87,13 @@ export function WorkflowControls({
 
       <Waiting state={state} />
       {!paused && resumed ? <Who did="Resumed" mark={resumed} you={you} /> : null}
-      {schedule ? <Schedule schedule={schedule} paused={paused !== null} you={you} /> : null}
+      {schedule ? (
+        <Schedule schedule={schedule} edited={edited} paused={paused !== null} you={you} />
+      ) : null}
+      {text ? <TextState text={text} you={you} /> : null}
 
       <div className="flex flex-wrap items-center gap-1.5">
-        {paused ? (
+        {text?.error ? null : paused ? (
           <Button
             variant="outline"
             size="xs"
@@ -147,19 +145,21 @@ export function WorkflowControls({
             Schedule
           </Button>
         ) : null}
+        {children}
       </div>
 
       {edit && schedule ? (
         <ScheduleForm
           id={id}
           edit={edit}
+          edited={edited}
           busy={busy}
           onEdit={setEdit}
           onSave={() => void change("PUT", "schedule", "Schedule saved.", edit)}
           onShipped={
             schedule.set
               ? () =>
-                  void change("DELETE", "schedule", "Back to the shipped schedule.", {
+                  void change("DELETE", "schedule", `${backTo(edited)}.`, {
                     written_from: edit.written_from,
                   })
               : null
@@ -190,10 +190,13 @@ function Waiting({ state: { workflow_id, paused, waiting } }: { state: WorkflowS
 
 function Schedule({
   schedule,
+  edited,
   paused,
   you,
 }: {
   schedule: WorkflowSchedule;
+  /** The text in use is somebody's edit, not the shipped one. */
+  edited: boolean;
   paused: boolean;
   you: string;
 }) {
@@ -207,7 +210,8 @@ function Schedule({
       ) : null}
       {schedule.set ? (
         <span>
-          <Who did="Set" mark={schedule.set} you={you} />. Shipped with: {inWords(schedule.shipped)}
+          <Who did="Set" mark={schedule.set} you={you} />.{" "}
+          {`${edited ? "In its text" : "Shipped with"}: ${inWords(schedule.shipped)}`}
         </span>
       ) : null}
       {schedule.managed ? <span>This schedule is set by the deployment.</span> : null}
@@ -215,9 +219,14 @@ function Schedule({
   );
 }
 
+/** The button that takes the schedule set here away, and what is said once it is. */
+const backTo = (edited: boolean) =>
+  edited ? "Back to the schedule in its text" : "Back to the shipped schedule";
+
 function ScheduleForm({
   id,
   edit,
+  edited,
   busy,
   onEdit,
   onSave,
@@ -225,10 +234,11 @@ function ScheduleForm({
 }: {
   id: string;
   edit: ScheduleEdit;
+  edited: boolean;
   busy: boolean;
   onEdit: (edit: ScheduleEdit | null) => void;
   onSave: () => void;
-  /** Go back to the schedule in the workflow's file; null when that is in force. */
+  /** Go back to the schedule in the workflow's text; null when that is in force. */
   onShipped: (() => void) | null;
 }) {
   const valid = cronIsValid(edit.cron) && edit.timezone.trim() !== "";
@@ -269,7 +279,7 @@ function ScheduleForm({
         </Button>
         {onShipped ? (
           <Button type="button" variant="outline" size="xs" disabled={busy} onClick={onShipped}>
-            Back to the shipped schedule
+            {backTo(edited)}
           </Button>
         ) : null}
         <Button type="button" variant="ghost" size="xs" onClick={() => onEdit(null)}>
