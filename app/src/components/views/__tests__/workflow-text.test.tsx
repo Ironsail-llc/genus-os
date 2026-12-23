@@ -234,6 +234,17 @@ describe("what was typed", () => {
     expect(said).not.toBeInTheDocument();
     expect(bridge.flow.rows().map((version) => version.actor)).toEqual(["Alice", "Bob", ""]);
   });
+
+  it("stays when an update brought another text meanwhile, and nobody is named for it", async () => {
+    const bridge = mockBridge();
+    const { row, box } = await openEditor();
+    type(box, EDITED);
+    bridge.flow.update(`${SHIPPED_TEXT}# newer\n`);
+    fireEvent.click(button(row, "Save"));
+    const said = await within(row).findByTestId(`workflow-text-${ORDERS}-changed`);
+    expect(said).toHaveTextContent(/^An update changed this workflow, after you opened it here\./);
+    expect(box.value).toBe(EDITED);
+  });
 });
 
 describe("the history", () => {
@@ -305,6 +316,20 @@ describe("the history", () => {
     const rows = await within(row).findAllByTestId(new RegExp(`^workflow-text-${ORDERS}-version-`));
     expect(rows).toHaveLength(4);
   });
+
+  it("says why a version can no longer be used, and marks no line of another text", async () => {
+    const flow = new KeptWorkflow(ORDERS).save("Bob", BROKEN).save("Bob", EDITED);
+    mockBridge(flow);
+    const { row, box } = await openEditor();
+    const [, broken] = await openHistory(row);
+    fireEvent.click(button(broken, "Compare"));
+    fireEvent.click(await within(row).findByRole("button", { name: "Restore this version" }));
+    expect(await within(row).findByRole("alert")).toHaveTextContent(/line 12: /);
+    expect(within(row).queryByTestId(`workflow-text-${ORDERS}-line`)).not.toBeInTheDocument();
+    expect(box).not.toHaveAttribute("aria-invalid", "true");
+    expect(box.value).toBe(EDITED);
+    expect(flow.text).toBe(EDITED);
+  });
 });
 
 describe("the shipped version", () => {
@@ -351,6 +376,17 @@ describe("the shipped version", () => {
       { method: "DELETE", path: `/${ORDERS}/text`, body: { read_stamp: stampOf(EDITED) } },
     ]);
     expect(bridge.flow.rows()[0]).toMatchObject({ actor: "Alice", shipped: true });
+
+    // Another edit later does not open the comparison again by itself.
+    fireEvent.click(button(row, "Edit"));
+    await waitFor(() => expect(boxIn(row).value).toBe(SHIPPED_TEXT));
+    type(boxIn(row), EDITED);
+    fireEvent.click(button(row, "Save"));
+    expect(await within(row).findByRole("button", { name: COMPARE })).toHaveAttribute(
+      "aria-expanded",
+      "false"
+    );
+    expect(within(row).queryByTestId(`workflow-text-${ORDERS}-shipped-diff`)).toBeNull();
   });
 
   it("does not take the place of a text somebody saved meanwhile", async () => {
@@ -391,6 +427,16 @@ describe("a saved text that no longer loads", () => {
     expect(row).toHaveTextContent(/Nothing starts it until its text is put right/);
     noButton(row, "Resume");
     expect(button(row, "Edit")).toBeEnabled();
+  });
+
+  it("says why in the row of a workflow that somebody paused as well", async () => {
+    const paused = { by: ACCOUNTS.Bob, by_name: "Bob", at: EARLIER, reason: "" };
+    held().over = { paused };
+    render(<WorkflowsSection visible canWrite />);
+    const row = await findRow();
+    await waitFor(() => expect(row).toHaveTextContent("Paused by Bob, 2 hours ago"));
+    expect(row).toHaveTextContent(/line 12: could not find expected ':'\./);
+    noButton(row, "Resume");
   });
 
   it("opens in the editor at the line, with the reason, and goes on once it is right", async () => {
