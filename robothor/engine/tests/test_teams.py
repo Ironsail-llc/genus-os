@@ -189,17 +189,48 @@ class TestTeamTenantIsolationAndTTL:
             == "secret-a"
         )
 
-    def test_default_ttl_applied_on_create_and_scratchpad_write(self):
-        from robothor.engine.teams import TEAM_TTL_SECONDS
+    def test_default_ttl_applied_on_create_and_scratchpad_write(self, monkeypatch):
+        from pydantic import ValidationError
 
-        assert TEAM_TTL_SECONDS == 604800
-        r = self._mock_redis()
-        tm = TeamManager(redis_client=r)
-        tm.create_team("alpha", ["agent-alpha"], tenant_id="tenant-a")
-        tm.scratchpad_write("alpha", "k", "v", agent_id="agent-alpha", tenant_id="tenant-a")
+        from robothor.engine import teams as teams_mod
+        from robothor.settings import get_settings, reset_settings
 
-        r.expire.assert_any_call("robothor:tenant-a:team:alpha", TEAM_TTL_SECONDS)
-        r.expire.assert_any_call("robothor:tenant-a:team:alpha:scratchpad", TEAM_TTL_SECONDS)
+        assert not hasattr(teams_mod, "TEAM_PREFIX")
+        assert not hasattr(teams_mod, "TEAM_TTL_SECONDS")
+
+        monkeypatch.delenv("ROBOTHOR_TEAM_TTL_SECONDS", raising=False)
+        reset_settings()
+        try:
+            assert get_settings().engine.team_ttl_seconds == 604800
+            r = self._mock_redis()
+            tm = TeamManager(redis_client=r)
+            tm.create_team("alpha", ["agent-alpha"], tenant_id="tenant-a")
+            tm.scratchpad_write("alpha", "k", "v", agent_id="agent-alpha", tenant_id="tenant-a")
+
+            r.expire.assert_any_call("robothor:tenant-a:team:alpha", 604800)
+            r.expire.assert_any_call("robothor:tenant-a:team:alpha:scratchpad", 604800)
+
+            monkeypatch.setenv("ROBOTHOR_TEAM_TTL_SECONDS", "3600")
+            reset_settings()
+            r2 = self._mock_redis()
+            tm2 = TeamManager(redis_client=r2)
+            tm2.create_team("beta", ["agent-alpha"], tenant_id="tenant-a")
+            r2.expire.assert_any_call("robothor:tenant-a:team:beta", 3600)
+
+            for bad in ("0", "-10", "not-an-int"):
+                monkeypatch.setenv("ROBOTHOR_TEAM_TTL_SECONDS", bad)
+                reset_settings()
+                try:
+                    get_settings()
+                except ValidationError:
+                    pass
+                else:
+                    raise AssertionError(
+                        f"Expected ValidationError for ROBOTHOR_TEAM_TTL_SECONDS={bad!r}"
+                    )
+        finally:
+            monkeypatch.delenv("ROBOTHOR_TEAM_TTL_SECONDS", raising=False)
+            reset_settings()
 
     async def test_messaging_handlers_pass_tenant_id(self, monkeypatch):
         from robothor.engine.tools.dispatch import ToolContext

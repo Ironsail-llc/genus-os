@@ -468,6 +468,43 @@ def test_missing_correlation_id_is_minted_forwarded_and_audited(engine, audit_ro
     assert row["details"]["correlation_id"] == minted
 
 
+@pytest.mark.parametrize(
+    "bad_cid",
+    [
+        "corr-café-1",
+        "corr\r\nX-Injected: evil",
+        "corr\nnewline",
+        "corr with spaces",
+        "x" * 129,
+    ],
+)
+def test_invalid_correlation_id_is_replaced_with_fresh_uuid(engine, audit_rows, bad_cid):
+    import re
+    import uuid
+    from types import SimpleNamespace
+
+    from routers import org_remote
+
+    # Direct helper check covers CR/LF & non-ASCII even where HTTP clients reject raw headers.
+    fake_req = SimpleNamespace(headers={"x-correlation-id": bad_cid})
+    sanitized = org_remote._correlation_id(fake_req)  # type: ignore[arg-type]
+    assert sanitized != bad_cid
+    assert re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", sanitized)
+    uuid.UUID(sanitized)
+
+    # Also verify through the route via body fallback.
+    response = _engine_client().post(
+        CALL, json=_body(request_id="read-req-bad", correlation_id=bad_cid)
+    )
+    assert response.status_code == 200
+    forwarded = (_forwards(engine)[0]["headers"] or {}).get("X-Correlation-Id")
+    assert forwarded != bad_cid
+    assert re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", forwarded)
+    uuid.UUID(forwarded)
+    (row,) = [r for r in audit_rows if r["event_type"] == "org.remote_call"]
+    assert row["details"]["correlation_id"] == forwarded
+
+
 # ── The catalogue ───────────────────────────────────────────────────────────
 
 

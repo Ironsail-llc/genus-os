@@ -1169,3 +1169,79 @@ class TestUnreadAgentMessagesWarmup:
             _CONTEXT_HOOKS.extend(saved)
 
         assert "UNREAD AGENT MESSAGES" not in result
+
+    def test_skips_unread_messages_when_tool_not_in_tools_allowed(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        config = AgentConfig(
+            id="agent-alpha",
+            name="Agent Alpha",
+            tools_allowed=["read_file"],
+        )
+        messenger = MagicMock()
+        messenger.inbox_count.return_value = 5
+
+        saved = _CONTEXT_HOOKS.copy()
+        _CONTEXT_HOOKS.clear()
+        try:
+            with (
+                patch(TRACKING_PATCH, return_value=None),
+                patch("robothor.engine.messaging.get_messenger", return_value=messenger),
+            ):
+                result, _ = build_warmth_preamble(config, tmp_path, tenant_id="tenant-a")
+        finally:
+            _CONTEXT_HOOKS.extend(saved)
+
+        messenger.inbox_count.assert_not_called()
+        assert "UNREAD AGENT MESSAGES" not in result
+        assert "receive_agent_messages" not in result
+
+    def test_skips_unread_messages_when_tool_in_tools_denied(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        config = AgentConfig(
+            id="agent-alpha",
+            name="Agent Alpha",
+            tools_denied=["receive_agent_messages"],
+        )
+        messenger = MagicMock()
+        messenger.inbox_count.return_value = 4
+
+        saved = _CONTEXT_HOOKS.copy()
+        _CONTEXT_HOOKS.clear()
+        try:
+            with (
+                patch(TRACKING_PATCH, return_value=None),
+                patch("robothor.engine.messaging.get_messenger", return_value=messenger),
+            ):
+                result, _ = build_warmth_preamble(config, tmp_path, tenant_id="tenant-a")
+        finally:
+            _CONTEXT_HOOKS.extend(saved)
+
+        messenger.inbox_count.assert_not_called()
+        assert "UNREAD AGENT MESSAGES" not in result
+
+    def test_includes_unread_messages_when_tool_explicitly_allowed(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        config = AgentConfig(
+            id="agent-alpha",
+            name="Agent Alpha",
+            tools_allowed=["read_file", "receive_agent_messages"],
+        )
+        messenger = MagicMock()
+        messenger.inbox_count.return_value = 2
+
+        saved = _CONTEXT_HOOKS.copy()
+        _CONTEXT_HOOKS.clear()
+        try:
+            with (
+                patch(TRACKING_PATCH, return_value=None),
+                patch("robothor.engine.messaging.get_messenger", return_value=messenger),
+            ):
+                result, _ = build_warmth_preamble(config, tmp_path, tenant_id="tenant-a")
+        finally:
+            _CONTEXT_HOOKS.extend(saved)
+
+        messenger.inbox_count.assert_called_once_with("agent-alpha", tenant_id="tenant-a")
+        assert "UNREAD AGENT MESSAGES (2)" in result

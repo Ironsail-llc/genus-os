@@ -744,6 +744,8 @@ async def test_a_call_that_runs_out_of_time_says_so(world, monkeypatch) -> None:
 
 
 async def test_every_call_leaves_one_row_with_a_digest_and_nothing_else(world) -> None:
+    import uuid
+
     await _call(**_write())
 
     [row] = _audits(world)
@@ -760,8 +762,11 @@ async def test_every_call_leaves_one_row_with_a_digest_and_nothing_else(world) -
         "outcome",
         "dry_run",
         "request_id",
+        "correlation_id",
         "args_digest",
     }
+    cid = row["details"]["correlation_id"]
+    uuid.UUID(cid)
     assert row["details"] == {
         "home_tenant": PARENT,
         "user_id": ALICE,
@@ -771,6 +776,7 @@ async def test_every_call_leaves_one_row_with_a_digest_and_nothing_else(world) -
         "outcome": rc.OUTCOME_OK,
         "dry_run": False,
         "request_id": "req-1",
+        "correlation_id": cid,
         "args_digest": rc.args_digest({"id": 7, "note": SECRET}),
     }
     assert SECRET not in repr(row) and RESULT_SECRET not in repr(row)
@@ -1260,3 +1266,31 @@ async def test_correlation_id_header_is_recorded_on_reads_and_writes(world) -> N
     assert rows[0]["details"]["correlation_id"] == "corr-target-read"
     assert rows[1]["details"]["request_id"] == "write-id-8"
     assert rows[1]["details"]["correlation_id"] == "corr-target-write"
+
+
+@pytest.mark.parametrize(
+    "bad_cid",
+    [
+        "corr-café-1",
+        "corr\r\nX-Injected: evil",
+        "corr\nnewline",
+        "corr with spaces",
+        "x" * 129,
+    ],
+)
+async def test_invalid_correlation_id_is_replaced_with_fresh_uuid(world, bad_cid) -> None:
+    import re
+    import uuid
+
+    resp = await _request(
+        "POST",
+        "/api/admin/remote-tools/call",
+        BRIDGE,
+        json=_body(request_id="read-bad-cid", correlation_id=bad_cid),
+    )
+    assert resp.status_code == 200
+    [row] = _audits(world)
+    recorded = row["details"]["correlation_id"]
+    assert recorded != bad_cid
+    assert re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", recorded)
+    uuid.UUID(recorded)
