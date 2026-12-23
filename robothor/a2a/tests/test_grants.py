@@ -60,6 +60,9 @@ class TestMigration203:
         assert "CHECK (from_tenant_id <> to_tenant_id)" in sql
         assert "data_classification" in sql
         assert "max_rpm" in sql
+        assert "input_schema" in sql
+        assert "reply_schema" in sql
+        assert "allow_input_required" in sql
 
         manifest = (REPO_ROOT / "robothor" / "migrations" / "manifest.txt").read_text().splitlines()
         assert "crm/203_tenant_handoff_grants.sql" in [line.strip() for line in manifest]
@@ -133,6 +136,52 @@ class TestGrantValidation:
                 allowed_target_agents=["agent-beta"],
                 data_classification="top_secret",
             )
+
+    def test_non_phi_grant_requires_additional_properties_false_and_valid_json_schema(self) -> None:
+        # Missing additionalProperties: false rejected for non_phi
+        with pytest.raises(HandoffGrantError, match="additionalProperties"):
+            validate_grant_spec(
+                from_tenant_id="tenant-a",
+                to_tenant_id="tenant-b",
+                direction="sibling",
+                allowed_caller_agents=["agent-alpha"],
+                allowed_target_agents=["agent-beta"],
+                data_classification="non_phi",
+                input_schema={"type": "object", "properties": {"status": {"type": "string"}}},
+            )
+
+        # Invalid JSON Schema rejected
+        with pytest.raises(HandoffGrantError, match="JSON Schema"):
+            validate_grant_spec(
+                from_tenant_id="tenant-a",
+                to_tenant_id="tenant-b",
+                direction="sibling",
+                allowed_caller_agents=["agent-alpha"],
+                allowed_target_agents=["agent-beta"],
+                data_classification="non_phi",
+                input_schema={"type": "not-a-valid-type", "additionalProperties": False},
+            )
+
+        # Closed Draft 2020-12 schema accepted
+        valid_schema = {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "enum": ["billing", "ops"]},
+                "correlation_ref": {"type": "string", "format": "uuid"},
+            },
+            "required": ["category", "correlation_ref"],
+            "additionalProperties": False,
+        }
+        spec = validate_grant_spec(
+            from_tenant_id="tenant-a",
+            to_tenant_id="tenant-b",
+            direction="sibling",
+            allowed_caller_agents=["agent-alpha"],
+            allowed_target_agents=["agent-beta"],
+            data_classification="non_phi",
+            input_schema=valid_schema,
+        )
+        assert spec["input_schema"] == valid_schema
 
 
 class TestTopologyValidation:
@@ -482,6 +531,145 @@ class TestEvaluateHandoff:
             message_classification="phi",
         )
         assert d_phi_ok.allowed is True
+
+    def test_non_phi_pinned_input_and_reply_schema_enforcement(self) -> None:
+        input_schema = {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "enum": ["billing", "ops"]},
+                "correlation_ref": {"type": "string", "format": "uuid"},
+            },
+            "required": ["category", "correlation_ref"],
+            "additionalProperties": False,
+        }
+        reply_schema = {
+            "type": "object",
+            "properties": {"decision": {"type": "string", "enum": ["approve", "reject"]}},
+            "required": ["decision"],
+            "additionalProperties": False,
+        }
+        grant = _make_grant(
+            data_classification="non_phi",
+            input_schema=input_schema,
+            reply_schema=None,
+            allow_input_required=False,
+        )
+        valid_uuid = "11111111-1111-4111-8111-111111111111"
+
+        # Valid structured payload accepted
+        ok = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=grant,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[{"category": "billing", "correlation_ref": valid_uuid}],
+        )
+        assert ok.allowed is True
+
+        # Unknown / free-text smuggled field rejected
+        smuggled = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=grant,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[
+                {
+                    "category": "billing",
+                    "correlation_ref": valid_uuid,
+                    "notes": "Alice Smith 1980-01-01",
+                }
+            ],
+        )
+        assert smuggled.allowed is False
+        assert smuggled.reason.startswith("non_phi_schema_violation:")
+
+        # Invalid enum rejected
+        bad_enum = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=grant,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[{"category": "other", "correlation_ref": valid_uuid}],
+        )
+        assert bad_enum.allowed is False
+        assert bad_enum.reason.startswith("non_phi_schema_violation:")
+
+        # Non-UUID correlation_ref rejected
+        bad_uuid = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=grant,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[{"category": "ops", "correlation_ref": "not-a-uuid"}],
+        )
+        assert bad_uuid.allowed is False
+        assert bad_uuid.reason.startswith("non_phi_schema_violation:")
+
+        # Reply rejected when allow_input_required=False and reply_schema=None
+        reply_disabled = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=grant,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[{"decision": "approve"}],
+            is_reply=True,
+        )
+        assert reply_disabled.allowed is False
+        assert reply_disabled.reason.startswith("non_phi_replies_disabled:")
+
+        # Reply validated against reply_schema when configured
+        grant_with_reply = _make_grant(
+            data_classification="non_phi",
+            input_schema=input_schema,
+            reply_schema=reply_schema,
+            allow_input_required=True,
+        )
+        assert evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=grant_with_reply,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[{"decision": "approve"}],
+            is_reply=True,
+        ).allowed
+        bad_reply = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=grant_with_reply,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[{"decision": "approve", "notes": "extra"}],
+            is_reply=True,
+        )
+        assert bad_reply.allowed is False
+        assert bad_reply.reason.startswith("non_phi_schema_violation:")
 
     def test_sliding_window_rpm_rate_limiter(self) -> None:
         grant = _make_grant(max_rpm=2)
