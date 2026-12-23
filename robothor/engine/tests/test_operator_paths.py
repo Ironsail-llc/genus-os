@@ -461,6 +461,7 @@ def snippet(place, monkeypatch) -> Any:
         "from pathlib import Path\nfor p in Path('.').rglob('operator.md'):\n    p.unlink()",
         "open('linked.md', 'w')",
         "import subprocess\nsubprocess.run(['rm', '-rf', 'shortcut/.history'])",
+        "d = f'{root}/{agent}.d/'\nopen(f'{d}.history/x.json', 'w')",
         # A command it runs is judged as the same command in `exec` is.
         'import subprocess\nsubprocess.run("grep -rl Bob brain | xargs sed -i s/Bob/Eve/", shell=True)',
         "import subprocess\nline = 'rm -rf brain/agents'\nsubprocess.run(line, shell=True)",
@@ -485,6 +486,12 @@ def test_a_python_snippet_that_names_them_does_not_start(snippet, code):
         "print('rm -rf brain/agents would remove them')",
         "import subprocess\nsubprocess.run('ls -la brain/agents', shell=True)",
         "import subprocess\nsubprocess.run(['ls', '-la', 'brain/agents'])",
+        # An attribute of that name, beside a text that is a directory above them.
+        "pages = requests.get(url).history\nprint(host.split('.'))",
+        "rows = agents[0].history",
+        "rows = (\n    agents\n    .history(period='1mo')\n)",
+        # A text that no path can be.
+        "import subprocess\nprint(subprocess.run(['git', 'ls-files', '-z']).stdout.split('\\0'))",
     ],
 )
 def test_any_other_snippet_starts_as_before(snippet, code):
