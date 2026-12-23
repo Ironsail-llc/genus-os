@@ -18,6 +18,11 @@ an already-allowlisted package) fails until it is reviewed and added by id.
 Usage:
     python3 scripts/check_npm_audit.py <path-to-npm-audit-json>
     python3 scripts/check_npm_audit.py <path-to-npm-audit-json> --allowlist <path>
+    python3 scripts/check_npm_audit.py <path-to-npm-audit-json> --base <git ref>
+
+With --base, an advisory that is not allowlisted follows advisory_policy.py: it
+blocks at once if this change added the flawed version, and after its deadline
+if the version is already on the base branch. Without it, it always blocks.
 
 Exit codes:
     0 - no high/critical advisory outside the allowlist
@@ -36,6 +41,10 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import advisory_policy as policy  # noqa: E402
+
 DEFAULT_ALLOWLIST_PATH = REPO_ROOT / ".npm-audit-allowlist.json"
 GATED_SEVERITIES = {"high", "critical"}
 GHSA_RE = re.compile(r"GHSA-[a-z0-9]+-[a-z0-9]+-[a-z0-9]+")
@@ -124,6 +133,28 @@ def check(
     return violations, allowed_ids
 
 
+def outside_policy(
+    violations: list[tuple[str, str | None, dict]], report: dict, base_ref: str
+) -> list[tuple[str, str | None, dict]]:
+    """The violations that block now: added by this change, or past deadline."""
+    base = policy.npm_packages(policy.read_lock(base_ref, "package-lock.json"))
+    head_lock = policy.read_lock(None, "package-lock.json")
+    head = policy.npm_packages(head_lock)
+    installed = json.loads(head_lock)["packages"]
+    blocking = []
+    for violation in violations:
+        name, ghsa_id, _via = violation
+        nodes = report["vulnerabilities"][name].get("nodes", [])
+        versions = sorted({installed.get(node, {}).get("version", "") for node in nodes})
+        verdicts = [
+            policy.blocks(policy.Finding(name, version, ghsa_id or "<unknown id>"), base, head)
+            for version in versions
+        ]
+        if any(verdicts) or not verdicts:
+            blocking.append(violation)
+    return blocking
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report_path", type=Path, help="npm audit --json output file")
@@ -133,6 +164,7 @@ def main(argv: list[str]) -> int:
         default=DEFAULT_ALLOWLIST_PATH,
         help="path to the tracked advisory allowlist (default: %(default)s)",
     )
+    parser.add_argument("--base", help="git ref this change is compared with")
     args = parser.parse_args(argv[1:])
 
     try:
@@ -163,6 +195,9 @@ def main(argv: list[str]) -> int:
         entry = allowlist[ghsa_id]
         print(f"ALLOWED {ghsa_id} ({entry['package']}): {entry['reason']} [added {entry['added']}]")
 
+    if args.base:
+        violations = outside_policy(violations, report, args.base)
+
     if violations:
         print(f"FAIL: {len(violations)} high/critical advisory(ies) not in {args.allowlist}:")
         for package_name, ghsa_id, via in violations:
@@ -171,7 +206,7 @@ def main(argv: list[str]) -> int:
             print(f"  - {package_name}: {ghsa_id or '<unknown id>'} - {title} ({url})")
         return 1
 
-    print(f"OK: no high/critical npm advisories outside {args.allowlist}")
+    print(f"OK: no blocking high/critical npm advisories outside {args.allowlist}")
     return 0
 
 
