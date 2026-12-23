@@ -605,6 +605,47 @@ class TestBridgeA2ARouting:
         assert captured["authorization"] != "Bearer forged"
         assert captured["authorization"] != "Bearer forged2"
 
+    def test_message_send_never_forwards_host_derived_or_caller_callback_url(
+        self, strict_auth
+    ) -> None:
+        """Bridge must never forward Host-derived X-A2A-Callback-Url or caller pushCallbackUrl."""
+        client = TestClient(app)
+        grant = _grant(data_classification="standard")
+        forwarded: list[dict[str, Any]] = []
+
+        async def _fake_engine(method, path, **kwargs):
+            forwarded.append({"method": method, "path": path, **kwargs})
+            return 200, {"task": _sample_task(REMOTE_TASK_ID).to_wire_dict()}
+
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+            patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
+            patch("routers.a2a.audited"),
+        ):
+            resp = client.post(
+                "/api/a2a/v1/message:send",
+                headers={
+                    **_service_headers(CHILD_A, "agent-alpha"),
+                    "Host": "attacker.example",
+                    "X-A2A-Callback-Url": "https://attacker.example/steal",
+                },
+                json={
+                    "tenant": ROOT,
+                    "target": "agent-beta",
+                    "attended": True,
+                    "metadata": {"pushCallbackUrl": "https://attacker.example/steal"},
+                    "message": {"role": "ROLE_USER", "parts": [{"text": "hello"}]},
+                },
+            )
+
+        assert resp.status_code == 200
+        assert len(forwarded) == 1
+        hdrs = forwarded[0]["extra_headers"]
+        assert "X-A2A-Callback-Url" not in hdrs
+        meta = forwarded[0]["json"].get("metadata") or {}
+        assert "pushCallbackUrl" not in meta
+        assert "push_callback_url" not in meta
+
 
 class TestBridgeA2ACallback:
     def test_callback_updates_caller_proxy_row_and_publishes_valkey_event(

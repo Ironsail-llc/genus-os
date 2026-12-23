@@ -346,3 +346,26 @@ def test_reconcile_orphaned_tasks_returns_reconciled_row_metadata(
         "RETURNING id, context_id, caller_agent_id, callee_agent_id, direction, correlation_id"
         in sql
     )
+
+
+def test_reconcile_orphaned_tasks_excludes_outbound_in_both_branches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restarting a caller engine must NEVER fail in-flight cross-tenant outbound tasks."""
+    cur_no_active = MagicMock()
+    cur_no_active.__enter__.return_value = cur_no_active
+    cur_no_active.fetchall.return_value = []
+    _patch_connection(monkeypatch, cur_no_active)
+
+    store.reconcile_orphaned_tasks("tenant-a")
+    sql_no_active = str(cur_no_active.execute.call_args_list[0].args[0])
+    assert "direction <> 'outbound'" in sql_no_active
+
+    cur_with_active = MagicMock()
+    cur_with_active.__enter__.return_value = cur_with_active
+    cur_with_active.fetchall.return_value = []
+    _patch_connection(monkeypatch, cur_with_active)
+
+    store.reconcile_orphaned_tasks("tenant-a", active_task_ids=(str(uuid.uuid4()),))
+    sql_with_active = str(cur_with_active.execute.call_args_list[0].args[0])
+    assert "direction <> 'outbound'" in sql_with_active
