@@ -696,6 +696,149 @@ async def test_callee_prompt_mentions_a2a_reply_only_when_offered_to_callee(
 
 
 @pytest.mark.asyncio
+async def test_callee_prompt_ignores_tools_opt_in_when_tools_allowed_is_nonempty(
+    tmp_path: Path, vstore: _VersionedMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Matches ToolRegistry._get_filtered_names: tools_opt_in only applies when tools_allowed is empty.
+    restricted = AgentConfig(
+        id="agent-restricted",
+        name="Restricted",
+        tools_allowed=["read_file"],
+        tools_opt_in=["a2a_reply"],
+        a2a=A2AConfig(exposed=True),
+    )
+    monkeypatch.setattr(
+        "robothor.a2a.dispatcher.load_agent_config",
+        lambda aid, *_a, **_kw: restricted if aid == "agent-restricted" else None,
+    )
+
+    prompts: list[str] = []
+
+    async def _capture(agent_id: str, message: str, **_kw: Any) -> AgentRun:
+        prompts.append(message)
+        return AgentRun(
+            id=str(uuid.uuid4()), agent_id=agent_id, status=RunStatus.COMPLETED, output_text="ok"
+        )
+
+    runner = MagicMock()
+    runner.execute = _capture
+    disp = A2ADispatcher(
+        EngineConfig(tenant_id="tenant-a", workspace=tmp_path, manifest_dir=tmp_path), runner
+    )
+
+    await disp.send_message(
+        target_agent_id="agent-restricted",
+        message=Message(role=MessageRole.ROLE_USER, parts=[Part(text="hi")]),
+        caller_agent_id="agent-alpha",
+        tenant_id="tenant-a",
+        wait_seconds=5,
+    )
+    assert len(prompts) == 1
+    assert "a2a_reply" not in prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_shadow_caller_propagates_agent_mode_across_fresh_context(
+    tmp_path: Path, vstore: _VersionedMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.engine import agent_mode
+
+    monkeypatch.setattr(
+        "robothor.a2a.dispatcher.load_agent_config",
+        lambda aid, *_a, **_kw: _exposed(aid),
+    )
+
+    seen_modes: list[str | None] = []
+
+    async def _inspect_mode(agent_id: str, message: str, **_kw: Any) -> AgentRun:
+        seen_modes.append(agent_mode.current_mode())
+        return AgentRun(
+            id=str(uuid.uuid4()), agent_id=agent_id, status=RunStatus.COMPLETED, output_text="ok"
+        )
+
+    runner = MagicMock()
+    runner.execute = _inspect_mode
+    disp = A2ADispatcher(
+        EngineConfig(tenant_id="tenant-a", workspace=tmp_path, manifest_dir=tmp_path), runner
+    )
+
+    with agent_mode.mode_scope(agent_mode.SHADOW):
+        await disp.send_message(
+            target_agent_id="agent-beta",
+            message=Message(role=MessageRole.ROLE_USER, parts=[Part(text="rehearse")]),
+            caller_agent_id="agent-alpha",
+            tenant_id="tenant-a",
+            wait_seconds=5,
+        )
+
+    assert seen_modes == [agent_mode.SHADOW]
+
+
+@pytest.mark.asyncio
+async def test_await_if_requested_lends_lane_slot_while_waiting(
+    tmp_path: Path, vstore: _VersionedMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from robothor.a2a import dispatcher as disp_mod
+
+    monkeypatch.setattr(
+        "robothor.a2a.dispatcher.load_agent_config",
+        lambda aid, *_a, **_kw: _exposed(aid),
+    )
+
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def _spy_lend_slot():
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    monkeypatch.setattr(disp_mod, "lend_slot", _spy_lend_slot)
+
+    async def _ok_execute(agent_id: str, message: str, **_kw: Any) -> AgentRun:
+        return AgentRun(
+            id=str(uuid.uuid4()), agent_id=agent_id, status=RunStatus.COMPLETED, output_text="ok"
+        )
+
+    runner = MagicMock()
+    runner.execute = _ok_execute
+    disp = A2ADispatcher(
+        EngineConfig(tenant_id="tenant-a", workspace=tmp_path, manifest_dir=tmp_path), runner
+    )
+
+    await disp.send_message(
+        target_agent_id="agent-beta",
+        message=Message(role=MessageRole.ROLE_USER, parts=[Part(text="wait for me")]),
+        caller_agent_id="agent-alpha",
+        tenant_id="tenant-a",
+        wait_seconds=5,
+    )
+    assert events == ["enter", "exit"]
+
+
+def test_a2a_delegate_and_reply_are_self_timed_above_120s() -> None:
+    from robothor.engine.tool_timeouts import SELF_TIMED_GRACE_SECONDS, resolve_tool_timeout
+
+    for tool_name in ("a2a_delegate", "a2a_reply"):
+        resolved = resolve_tool_timeout(tool_name, 120, {"wait_seconds": 120})
+        assert resolved >= 120 + SELF_TIMED_GRACE_SECONDS
+
+
+def test_a2a_opt_in_tools_are_blocked_by_proxy_denylist() -> None:
+    from robothor.engine.proxy_denylist import PROXY_DENIED_TOOLS, proxy_denied
+    from robothor.engine.tools.constants import A2A_OPT_IN_TOOLS
+
+    assert A2A_OPT_IN_TOOLS <= PROXY_DENIED_TOOLS
+    for tool_name in A2A_OPT_IN_TOOLS:
+        assert proxy_denied(tool_name, {}) == tool_name
+        assert proxy_denied("tool_call", {"name": tool_name, "arguments": {}}) == tool_name
+
+
+@pytest.mark.asyncio
 async def test_hop_limit_and_loop_prevention(
     tmp_path: Path, vstore: _VersionedMemoryStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
