@@ -176,6 +176,15 @@ REFUSED = {
         "find brain/agents -type f > list; cat list | xargs rm",
         "find brain/agents -type f > list; rm $(cat < list)",
         "F=$(grep -rl Bob brain/agents); echo $F | xargs rm",
+        "find brain/agents -type f | tee list; xargs rm < list",
+        "find brain/agents -name '*.md' -exec grep -l Bob {{}} + | xargs sed -i.bak s/Bob/Eve/",
+        "find brain/agents -name '*.md' -exec grep -q Bob {{}} \\; "
+        "-exec sed -i.bak s/Bob/Eve/ {{}} \\;",
+        'grep -rl Bob brain/agents | while read f; do sed -i.bak s/Bob/Eve/ "${{f#./}}"; done',
+        'grep -rl Bob brain/agents | while read f; do echo x > "${{f#./}}"; done',
+        'F=$(grep -rl Bob brain/agents | head -n 1); cp notes.md "${{F%.bak}}"',
+        'F=($(grep -rl Bob brain/agents)); sed -i.bak s/Bob/Eve/ "${{F[@]}}"',
+        'set -- $(grep -rl Bob brain/agents); sed -i.bak s/Bob/Eve/ "$@"',
         "python3 -c \"from pathlib import Path as P; [p.write_text('x') for p in "
         "P('.').rglob('operator.md')]\"",
     ],
@@ -273,6 +282,9 @@ def test_a_command_cannot_change_them(place, command):
         'for f in *.md; do sort "$f" | grep -c . ; done',
         "cd docs && grep -rl it | xargs sed -i.bak s/it/that/",
         "grep -rq Zoe brain || find docs -name '*.tmp' -delete",
+        "ls docs | tee list; xargs touch < list",
+        'for f in *.md; do cp "$f" "{out}/${{f%.md}}.txt"; done',
+        "find brain/agents -name '*.md' -exec grep -l Bob {{}} + | sort > list",
         # Another operator.md, another .history.
         "echo x > docs/operator.md",
         "cd docs && echo x > operator.md",
