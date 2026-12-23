@@ -496,3 +496,440 @@ class TestCrossTenantA2AToolsAndEscalateCase:
             probe.assert_loop_free()
         finally:
             disp_mod.set_dispatcher(None)
+
+
+class TestRound1ReviewHardening:
+    @pytest.mark.asyncio
+    async def test_cross_tenant_get_reply_cancel_enforce_caller_tenant_and_agent_ownership(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """BLOCKER: a granted caller from tenant-a must get 403 when trying to
+        read, reply to, or cancel (a) a local task in tenant-root (even with the
+        same caller agent name), or (b) an inbound task created by a different
+        caller agent; only its own inbound task is permitted.
+        """
+        monkeypatch.setenv("GENUS_AUTH_SIGNING_KEY", KEY)
+        monkeypatch.setenv("GENUS_INSECURE_DEV_MODE", "false")
+        monkeypatch.setenv("ROBOTHOR_ENGINE_HOST", "0.0.0.0")
+
+        cfg = EngineConfig(tenant_id="tenant-root", workspace=tmp_path, manifest_dir=tmp_path)
+        app = create_health_app(cfg, runner=MagicMock(), restore_sessions=False)
+
+        local_task_id = str(uuid.uuid4())
+        other_caller_task_id = str(uuid.uuid4())
+        own_inbound_task_id = str(uuid.uuid4())
+
+        tasks = {
+            local_task_id: Task(
+                id=local_task_id,
+                context_id="ctx-local",
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_INPUT_REQUIRED, timestamp=datetime.now(UTC)
+                ),
+                metadata={
+                    "direction": "local",
+                    "tenantId": "tenant-root",
+                    "callerTenantId": "tenant-root",
+                    "callerAgentId": "agent-alpha",  # same agent name, different tenant!
+                    "calleeAgentId": "main",
+                },
+            ),
+            other_caller_task_id: Task(
+                id=other_caller_task_id,
+                context_id="ctx-other",
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_INPUT_REQUIRED, timestamp=datetime.now(UTC)
+                ),
+                metadata={
+                    "direction": "inbound",
+                    "tenantId": "tenant-root",
+                    "callerTenantId": "tenant-a",
+                    "callerAgentId": "agent-gamma",  # different caller agent!
+                    "calleeAgentId": "main",
+                },
+            ),
+            own_inbound_task_id: Task(
+                id=own_inbound_task_id,
+                context_id="ctx-own",
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_INPUT_REQUIRED, timestamp=datetime.now(UTC)
+                ),
+                metadata={
+                    "direction": "inbound",
+                    "tenantId": "tenant-root",
+                    "callerTenantId": "tenant-a",
+                    "callerAgentId": "agent-alpha",
+                    "calleeAgentId": "main",
+                },
+            ),
+        }
+
+        real_disp = disp_mod.A2ADispatcher(cfg, MagicMock())
+        monkeypatch.setattr(a2a_store, "get_task", lambda tid, tenant_id=None: tasks.get(tid))
+        real_disp.reply_task = AsyncMock(side_effect=lambda tid, *_a, **_kw: tasks[tid])  # type: ignore[method-assign]
+        real_disp.cancel_task = AsyncMock(side_effect=lambda tid, *_a, **_kw: tasks[tid])  # type: ignore[method-assign]
+        disp_mod.set_dispatcher(real_disp)
+
+        bridge_headers = {
+            "Authorization": f"Bearer {_engine_token('genus-bridge', 'tenant-root')}",
+            "X-A2A-Caller-Tenant": "tenant-a",
+            "X-A2A-Caller-Agent": "agent-alpha",
+        }
+        reply_body = {
+            "message": {"role": "ROLE_USER", "parts": [{"data": {"k": "v"}}]},
+            "configuration": {"returnImmediately": True},
+        }
+
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                # (a) Local task in tenant-root -> 403 for GET, :reply, :cancel
+                assert (
+                    await client.get(f"/a2a/v1/tasks/{local_task_id}", headers=bridge_headers)
+                ).status_code == 403
+                assert (
+                    await client.post(
+                        f"/a2a/v1/tasks/{local_task_id}:reply",
+                        headers=bridge_headers,
+                        json=reply_body,
+                    )
+                ).status_code == 403
+                assert (
+                    await client.post(
+                        f"/a2a/v1/tasks/{local_task_id}:cancel",
+                        headers=bridge_headers,
+                        json={},
+                    )
+                ).status_code == 403
+
+                # (b) Inbound task owned by another caller agent -> 403 for GET, :reply, :cancel
+                assert (
+                    await client.get(
+                        f"/a2a/v1/tasks/{other_caller_task_id}", headers=bridge_headers
+                    )
+                ).status_code == 403
+                assert (
+                    await client.post(
+                        f"/a2a/v1/tasks/{other_caller_task_id}:reply",
+                        headers=bridge_headers,
+                        json=reply_body,
+                    )
+                ).status_code == 403
+                assert (
+                    await client.post(
+                        f"/a2a/v1/tasks/{other_caller_task_id}:cancel",
+                        headers=bridge_headers,
+                        json={},
+                    )
+                ).status_code == 403
+
+                # (c) Own inbound task -> 200 for GET, :reply, :cancel
+                assert (
+                    await client.get(f"/a2a/v1/tasks/{own_inbound_task_id}", headers=bridge_headers)
+                ).status_code == 200
+                assert (
+                    await client.post(
+                        f"/a2a/v1/tasks/{own_inbound_task_id}:reply",
+                        headers=bridge_headers,
+                        json=reply_body,
+                    )
+                ).status_code == 200
+                assert (
+                    await client.post(
+                        f"/a2a/v1/tasks/{own_inbound_task_id}:cancel",
+                        headers=bridge_headers,
+                        json={},
+                    )
+                ).status_code == 200
+        finally:
+            disp_mod.set_dispatcher(None)
+
+    @pytest.mark.asyncio
+    async def test_two_hop_cross_tenant_chain_counts_hops_once_and_refuses_fourth_hop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A -> B -> C succeeds with hopCount == 2 on C; hop_count == 3 is refused (409)."""
+        from robothor.a2a.tests.test_dispatcher import _InMemoryA2AStore
+
+        monkeypatch.setenv("GENUS_AUTH_SIGNING_KEY", KEY)
+        monkeypatch.setenv("GENUS_INSECURE_DEV_MODE", "false")
+        monkeypatch.setenv("ROBOTHOR_ENGINE_HOST", "0.0.0.0")
+        monkeypatch.setattr("robothor.events.bus.publish", lambda *_a, **_kw: "1-0")
+        monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
+        monkeypatch.setattr("robothor.engine.dedup.try_acquire", AsyncMock(return_value=True))
+        monkeypatch.setattr("robothor.engine.dedup.release", AsyncMock())
+
+        _write_manifest(tmp_path, "agent-c", exposed=True, visibility="org")
+        mem = _InMemoryA2AStore()
+        monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
+        monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
+        monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
+        monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
+
+        cfg = EngineConfig(tenant_id="tenant-c", workspace=tmp_path, manifest_dir=tmp_path)
+        runner = MagicMock()
+        runner.execute = AsyncMock(
+            return_value=AgentRun(
+                id=str(uuid.uuid4()),
+                agent_id="agent-c",
+                status=RunStatus.COMPLETED,
+                output_text="ok",
+            )
+        )
+        app = create_health_app(cfg, runner=runner, restore_sessions=False)
+
+        bridge_tok = _engine_token("genus-bridge", "tenant-c")
+        body = {
+            "configuration": {"returnImmediately": True},
+            "message": {"role": "ROLE_USER", "parts": [{"data": {"step": 2}}]},
+        }
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Hop 2 (A -> B -> C): Bridge forwards X-A2A-Hop-Count: 1 (no double-increment)
+            r_hop2 = await client.post(
+                "/a2a/v1/agents/agent-c/message:send",
+                headers={
+                    "Authorization": f"Bearer {bridge_tok}",
+                    "X-A2A-Caller-Tenant": "tenant-b",
+                    "X-A2A-Caller-Agent": "agent-b",
+                    "X-A2A-Hop-Count": "1",
+                    "X-A2A-Call-Chain": "tenant-a:agent-a,tenant-b:agent-b",
+                },
+                json=body,
+            )
+            assert r_hop2.status_code == 200
+            task_meta = r_hop2.json()["task"]["metadata"]
+            assert task_meta["hopCount"] == 2
+            assert task_meta["callChain"] == [
+                "tenant-a:agent-a",
+                "tenant-b:agent-b",
+                "tenant-c:agent-c",
+            ]
+
+            # Hop 4 (hop_count == 3) refused with 409
+            r_hop4 = await client.post(
+                "/a2a/v1/agents/agent-c/message:send",
+                headers={
+                    "Authorization": f"Bearer {bridge_tok}",
+                    "X-A2A-Caller-Tenant": "tenant-d",
+                    "X-A2A-Caller-Agent": "agent-d",
+                    "X-A2A-Hop-Count": "3",
+                    "X-A2A-Call-Chain": "tenant-a:agent-a,tenant-b:agent-b,tenant-d:agent-d",
+                },
+                json=body,
+            )
+            assert r_hop4.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_escalate_case_cross_tenant_passes_non_phi_grant_as_structured_data_only(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unmocked path: _escalate_case -> _handle_a2a_delegate -> evaluate_handoff
+        against a default non_phi grant succeeds with structured data-only message.
+        """
+        from robothor.a2a.grants import HandoffGrant, evaluate_handoff, reset_rate_limiter
+        from robothor.a2a.tests.test_dispatcher import _InMemoryA2AStore
+
+        reset_rate_limiter()
+        mem = _InMemoryA2AStore()
+        monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
+        monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
+        monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
+        monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
+
+        disp_mod.set_dispatcher(MagicMock())
+        monkeypatch.setattr(crm_handlers, "escalation_target", lambda _a: "parent:main")
+        monkeypatch.setattr(a2a_handlers, "_resolve_parent_tenant_sync", lambda _t: "tenant-root")
+        monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
+
+        grant = HandoffGrant(
+            id="11111111-1111-4111-8111-111111111111",
+            from_tenant_id="tenant-a",
+            to_tenant_id="tenant-root",
+            direction="child_to_parent",
+            allowed_caller_agents=("agent-alpha",),
+            allowed_target_agents=("main",),
+            data_classification="non_phi",
+            allow_unattended=True,
+            max_rpm=30,
+        )
+
+        evaluated_decisions: list[Any] = []
+
+        async def _bridge_running_real_policy(method: str, path: str, ctx: ToolContext, **kw: Any):
+            body = kw["body"]
+            msg = Message.model_validate(body["message"])
+            has_free_text = any(p.text is not None for p in msg.parts)
+            has_non_data = any(
+                p.text is not None or p.url is not None or p.raw is not None or p.data is None
+                for p in msg.parts
+            )
+            has_struct = bool(msg.parts) and all(
+                p.data is not None and p.text is None and p.url is None and p.raw is None
+                for p in msg.parts
+            )
+            decision = evaluate_handoff(
+                from_tenant="tenant-a",
+                to_tenant=body["tenant"],
+                caller_agent=ctx.agent_id,
+                target_agent=body["metadata"]["targetAgent"],
+                attended=False,
+                grant=grant,
+                has_free_text=has_free_text,
+                has_structured_data=has_struct,
+                has_non_data_parts=has_non_data,
+            )
+            evaluated_decisions.append(decision)
+            if not decision.allowed:
+                return 422, {"error": "non_phi_structured_data_only", "message": decision.reason}
+            return 200, {
+                "task": {
+                    "id": str(uuid.uuid4()),
+                    "contextId": "ctx-esc",
+                    "status": {"state": "TASK_STATE_SUBMITTED"},
+                    "artifacts": [],
+                    "history": [],
+                }
+            }
+
+        monkeypatch.setattr(a2a_handlers, "_bridge_request", _bridge_running_real_policy)
+
+        ctx = ToolContext(agent_id="agent-alpha", tenant_id="tenant-a")
+        try:
+            result = await crm_handlers.HANDLERS["escalate_case"](
+                {"summary": "Billing exception", "case": {"ticket": "T-500"}, "caseKey": "T-500"},
+                ctx,
+            )
+        finally:
+            disp_mod.set_dispatcher(None)
+
+        assert "error" not in result, f"escalate_case unexpectedly failed: {result}"
+        assert len(evaluated_decisions) == 1
+        assert evaluated_decisions[0].allowed is True
+        assert result["assigned_to_agent"] == "parent:main"
+
+    @pytest.mark.asyncio
+    async def test_a2a_reply_accepts_structured_data_without_text_message(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from robothor.a2a.tests.test_dispatcher import _InMemoryA2AStore
+
+        mem = _InMemoryA2AStore()
+        monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
+        monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
+        monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
+        monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
+
+        outbound, _ = mem.create_task(
+            tenant_id="tenant-a",
+            caller_agent_id="agent-alpha",
+            callee_agent_id="main",
+            caller_tenant_id="tenant-a",
+            callee_tenant_id="tenant-root",
+            direction="outbound",
+            message=Message(role=MessageRole.ROLE_USER, parts=[Part(data={"init": True})]),
+            metadata={"remoteTaskId": str(uuid.uuid4())},
+        )
+        fake_disp = MagicMock()
+        fake_disp.get_task = AsyncMock(return_value=outbound)
+        disp_mod.set_dispatcher(fake_disp)
+
+        sent_bodies: list[dict[str, Any]] = []
+
+        async def _fake_bridge(method: str, path: str, ctx: ToolContext, **kw: Any):
+            sent_bodies.append(kw["body"])
+            return 200, outbound.to_wire_dict()
+
+        monkeypatch.setattr(a2a_handlers, "_bridge_request", _fake_bridge)
+        ctx = ToolContext(agent_id="agent-alpha", tenant_id="tenant-a")
+        try:
+            res = await a2a_handlers.HANDLERS["a2a_reply"](
+                {"task_id": outbound.id, "message": "", "data": {"approved": True}},
+                ctx,
+            )
+        finally:
+            disp_mod.set_dispatcher(None)
+
+        assert "task" in res
+        assert len(sent_bodies) == 1
+        parts = sent_bodies[0]["message"]["parts"]
+        assert len(parts) == 1
+        assert parts[0]["data"] == {"approved": True}
+        assert "text" not in parts[0]
+
+    @pytest.mark.asyncio
+    async def test_inbound_accepts_from_requires_tenant_qualified_entry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A target agent with accepts_from=('main',) must NOT accept a cross-tenant
+        inbound call from tenant-a:main; it must require 'tenant-a:main'.
+        """
+        from robothor.a2a.tests.test_dispatcher import _InMemoryA2AStore
+
+        mem = _InMemoryA2AStore()
+        monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
+        monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
+        monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr("robothor.events.bus.publish", lambda *_a, **_kw: "1-0")
+        monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
+        monkeypatch.setattr("robothor.engine.dedup.try_acquire", AsyncMock(return_value=True))
+        monkeypatch.setattr("robothor.engine.dedup.release", AsyncMock())
+
+        agents = {
+            "agent-local-allow": AgentConfig(
+                id="agent-local-allow",
+                name="Local Allow",
+                a2a=A2AConfig(exposed=True, visibility="org", accepts_from=("main",)),
+            ),
+            "agent-qualified-allow": AgentConfig(
+                id="agent-qualified-allow",
+                name="Qualified Allow",
+                a2a=A2AConfig(exposed=True, visibility="org", accepts_from=("tenant-a:main",)),
+            ),
+        }
+        monkeypatch.setattr(
+            "robothor.a2a.dispatcher.load_agent_config",
+            lambda agent_id, *_a, **_kw: agents.get(agent_id),
+        )
+
+        runner = MagicMock()
+        runner.execute = AsyncMock(
+            return_value=AgentRun(
+                id=str(uuid.uuid4()),
+                agent_id="agent-qualified-allow",
+                status=RunStatus.COMPLETED,
+                output_text="ok",
+            )
+        )
+        cfg = EngineConfig(tenant_id="tenant-root", workspace=tmp_path, manifest_dir=tmp_path)
+        dispatcher = disp_mod.A2ADispatcher(cfg, runner)
+        msg = Message(role=MessageRole.ROLE_USER, parts=[Part(data={"ping": 1})])
+
+        # Bare 'main' in accepts_from MUST reject cross-tenant inbound from tenant-a:main
+        with pytest.raises(disp_mod.A2AAccessDeniedError):
+            await dispatcher.send_message(
+                target_agent_id="agent-local-allow",
+                message=msg,
+                caller_agent_id="main",
+                caller_tenant_id="tenant-a",
+                callee_tenant_id="tenant-root",
+                tenant_id="tenant-root",
+                direction="inbound",
+            )
+
+        # Qualified 'tenant-a:main' in accepts_from succeeds
+        task = await dispatcher.send_message(
+            target_agent_id="agent-qualified-allow",
+            message=msg,
+            caller_agent_id="main",
+            caller_tenant_id="tenant-a",
+            callee_tenant_id="tenant-root",
+            tenant_id="tenant-root",
+            direction="inbound",
+            wait_seconds=5,
+        )
+        assert task.status.state == TaskState.TASK_STATE_COMPLETED
