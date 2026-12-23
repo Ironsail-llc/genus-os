@@ -1099,6 +1099,7 @@ class TestRound1ReviewHardening:
         monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
         monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
         monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "reset_outbound_for_retry", mem.reset_outbound_for_retry)
         monkeypatch.setattr(a2a_store, "complete_task", mem.complete_task)
         monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
         monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)

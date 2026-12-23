@@ -6569,6 +6569,11 @@ _A2A_SCHEMAS: dict[str, dict[str, Any]] = {
                         "type": "integer",
                         "description": "Optional bounded wait in seconds when resuming a task (0-120)",
                     },
+                    "data_classification": {
+                        "type": "string",
+                        "enum": ["non_phi", "standard", "phi"],
+                        "description": "Optional data classification declaration for cross-tenant replies",
+                    },
                 },
                 "required": ["task_id"],
             },

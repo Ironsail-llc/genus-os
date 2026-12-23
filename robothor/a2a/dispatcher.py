@@ -297,6 +297,32 @@ async def reconcile_orphaned_tasks_for_tenant(
             correlation_id=row.get("correlation_id"),
             tenant_id=tenant_id,
         )
+        if row.get("direction") == "inbound":
+            push_url = _trusted_bridge_callback_url()
+            if push_url:
+                raw_meta = row.get("metadata")
+                meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+                callee_tenant = str(row.get("tenant_id") or tenant_id)
+                payload = {
+                    "task_id": row["id"],
+                    "caller_task_id": meta.get("callerTaskId"),
+                    "caller_tenant_id": row.get("caller_tenant_id") or meta.get("callerTenantId"),
+                    "caller_agent_id": row["caller_agent_id"],
+                    "callee_tenant_id": callee_tenant,
+                    "callee_agent_id": row["callee_agent_id"],
+                    "state": TaskState.TASK_STATE_FAILED.value,
+                    "status_message": "engine restarted while task was in progress",
+                    "artifacts": [],
+                    "history": [],
+                    "correlation_id": row.get("correlation_id"),
+                    "grant_id": meta.get("grantId"),
+                }
+                await _send_push_callback(
+                    push_url,
+                    payload,
+                    callee_tenant,
+                    str(row.get("callee_agent_id") or "unknown"),
+                )
     return rows
 
 
