@@ -675,9 +675,6 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
             "target": target,
             "message": "",
             "skill": "escalate",
-            "data_classification": str(args.get("data_classification") or "non_phi")
-            .strip()
-            .lower(),
             "data": {
                 "summary": summary,
                 "case": case,
@@ -687,11 +684,39 @@ async def _escalate_case(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
                 "companyId": args.get("companyId"),
             },
         }
+        raw_cls = str(args.get("data_classification") or "").strip().lower()
+        if raw_cls:
+            delegate_args["data_classification"] = raw_cls
+
+        terminal_states = {
+            "TASK_STATE_COMPLETED",
+            "TASK_STATE_FAILED",
+            "TASK_STATE_CANCELED",
+            "TASK_STATE_REJECTED",
+        }
         if key:
-            delegate_args["idempotency_key"] = f"escalate:{ctx.agent_id}:{key}"
-        res = await a2a_handlers._handle_a2a_delegate(delegate_args, ctx)
-        if "error" in res:
-            return res
+            idem_key = f"escalate:{ctx.agent_id}:{key}"
+            res: dict[str, Any] = {}
+            for _ in range(16):
+                res = await a2a_handlers._handle_a2a_delegate(
+                    {**delegate_args, "idempotency_key": idem_key},
+                    ctx,
+                )
+                if "error" in res:
+                    return res
+                if res.get("created", True):
+                    break
+                existing_task = res.get("task") or {}
+                existing_state = str((existing_task.get("status") or {}).get("state") or "")
+                closed_id = str(existing_task.get("id") or "").strip()
+                if existing_state in terminal_states and closed_id:
+                    idem_key = f"escalate:{ctx.agent_id}:{key}:{closed_id}"
+                    continue
+                break
+        else:
+            res = await a2a_handlers._handle_a2a_delegate(delegate_args, ctx)
+            if "error" in res:
+                return res
         task = res.get("task") or {}
         return {
             "id": task.get("id"),

@@ -3268,6 +3268,11 @@ _ESCALATION_SCHEMAS: dict[str, dict[str, Any]] = {
                         "items": {"type": "string"},
                         "description": "Extra task tags (escalation is always added)",
                     },
+                    "data_classification": {
+                        "type": "string",
+                        "enum": ["non_phi", "standard", "phi"],
+                        "description": "Optional data classification declaration for cross-tenant escalations (required from regulated tenants on non_phi grants)",
+                    },
                 },
                 "required": ["summary", "case"],
             },

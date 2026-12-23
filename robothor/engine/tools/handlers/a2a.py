@@ -410,10 +410,15 @@ async def _delegate_cross_tenant(
 
     local_task, created = await asyncio.to_thread(a2a_store.create_task, **create_kwargs)
     if not created:
-        if local_task.status.state in {
-            TaskState.TASK_STATE_FAILED,
-            TaskState.TASK_STATE_REJECTED,
-        }:
+        remote_accepted = bool((local_task.metadata or {}).get("remoteTaskId"))
+        if (
+            local_task.status.state
+            in {
+                TaskState.TASK_STATE_FAILED,
+                TaskState.TASK_STATE_REJECTED,
+            }
+            and not remote_accepted
+        ):
             # Retry the SAME outbound row using the ORIGINAL idempotency_key so
             # the remote callee's unique index deduplicates if a prior transport
             # drop happened after acceptance.
@@ -423,7 +428,7 @@ async def _delegate_cross_tenant(
                 tenant_id=caller_tenant,
             )
         else:
-            # Non-terminal or already completed/canceled: return existing row without calling Bridge.
+            # Non-terminal, completed/canceled, or failed after callee accepted: return existing row.
             return {"task": local_task.to_wire_dict(), "created": False}
 
     extra_headers: dict[str, str] = {"X-Correlation-Id": correlation_id}

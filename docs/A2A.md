@@ -169,16 +169,17 @@ Policy invariants enforced on every handoff:
   labels), refuses payloads marked `phi`, and requires explicit `non_phi`
   declaration from regulated tenants (tenants whose `crm_tenants.settings`
   JSONB sets `{"contains_phi": true}` or `{"data_classification": "phi"}`;
-  pass `data_classification: "non_phi"` on `a2a_delegate` / `a2a_reply`, and
-  cross-tenant `escalate_case` defaults to `non_phi`). Operators can further
-  pin Draft 2020-12 JSON Schemas (`input_schema` and `reply_schema`, requiring
+  callers from regulated tenants must explicitly pass
+  `data_classification="non_phi"` on `a2a_delegate`, `a2a_reply`, or
+  `escalate_case`, or use a `phi` grant). Operators can further pin Draft
+  2020-12 JSON Schemas (`input_schema` and `reply_schema`, requiring
   `"additionalProperties": false` on `non_phi` grants) via `--input-schema` /
-  `--reply-schema`; pinned schemas are enforced across **all** grant
-  classifications (`non_phi`, `standard`, and `phi`) so unknown fields or
-  unapproved values fail closed with HTTP `422` (`non_phi_schema_violation` /
-  `schema_violation`). On `non_phi` grants without a `reply_schema`,
-  multi-turn replies are disabled by default (`non_phi_replies_disabled`)
-  unless `--allow-input-required` is set.
+  `--reply-schema`; pinned schemas validate structured `data` parts across
+  **all** grant classifications (`non_phi`, `standard`, and `phi`) so unknown
+  fields or unapproved values fail closed with HTTP `422`
+  (`non_phi_schema_violation` / `schema_violation`). On `non_phi` grants
+  without a `reply_schema`, multi-turn replies are disabled by default
+  (`non_phi_replies_disabled`) unless `--allow-input-required` is set.
 - **Target `accepts_from` allowlist**: For cross-tenant inbound callers,
   `a2a.accepts_from` matches tenant-qualified `<tenant>:<agent>` entries (never
   bare local agent names); an empty `accepts_from` list accepts any caller

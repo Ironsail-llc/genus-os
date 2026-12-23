@@ -265,6 +265,7 @@ async def reconcile_orphaned_tasks_for_tenant(
         tenant_id,
         active_task_ids=active_task_ids,
     )
+    callback_coros = []
     for row in rows:
         _submit_audit(
             "a2a.task.state_changed",
@@ -317,12 +318,16 @@ async def reconcile_orphaned_tasks_for_tenant(
                     "correlation_id": row.get("correlation_id"),
                     "grant_id": meta.get("grantId"),
                 }
-                await _send_push_callback(
-                    push_url,
-                    payload,
-                    callee_tenant,
-                    str(row.get("callee_agent_id") or "unknown"),
+                callback_coros.append(
+                    _send_push_callback(
+                        push_url,
+                        payload,
+                        callee_tenant,
+                        str(row.get("callee_agent_id") or "unknown"),
+                    )
                 )
+    if callback_coros:
+        await asyncio.gather(*callback_coros, return_exceptions=True)
     return rows
 
 
