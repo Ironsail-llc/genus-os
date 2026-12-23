@@ -651,6 +651,11 @@ def _check_dest_shape(dest: str) -> str:
             f"{dest!r} is reserved for the operator's standing instructions, which "
             "are edited in the dashboard; a plugin may not write them."
         )
+    if parsed.startswith("brain/workflows/"):
+        raise AssetError(
+            f"{dest!r} is reserved for what an owner or admin sets for a workflow in the "
+            "dashboard; a plugin ships its own workflows to docs/workflows/."
+        )
     if parsed.startswith(WEBHOOK_DROPINS + "/"):
         name = parsed[len(WEBHOOK_DROPINS) + 1 :]
         if "/" in name or not name.endswith(".yaml"):
