@@ -84,17 +84,19 @@ export class KeptWorkflow {
     return this;
   }
 
+  /** The text in force is the first one, also where it is not kept: an update, or a change by hand. */
   rows(): WorkflowVersion[] {
-    const outside = this.edit !== null && this.versions[0]?.text !== this.edit;
-    const rows = this.versions.map(({ text, ...row }, index) => ({
+    const shipped = this.edit === null;
+    const [newest] = this.versions;
+    if (!newest && shipped) return [];
+    const kept = newest?.text === this.text && newest.shipped === shipped;
+    const now = { stamp: "", actor: "", at: "2026-12-05T12:00:00+00:00", reason: "" };
+    const versions = kept ? this.versions : [{ ...now, shipped, text: this.text }, ...this.versions];
+    return versions.map(({ text, ...row }, index) => ({
       ...row,
       chars: text.length,
-      in_force: index === 0 && !outside,
+      in_force: index === 0,
     }));
-    const now = { stamp: "", actor: "", at: "2026-12-05T12:00:00+00:00", reason: "" };
-    return outside
-      ? [{ ...now, chars: this.text.length, shipped: false, in_force: true }, ...rows]
-      : rows;
   }
 
   doc(): WorkflowTextDoc {

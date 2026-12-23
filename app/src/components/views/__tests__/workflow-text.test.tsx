@@ -256,8 +256,11 @@ describe("what was typed", () => {
     expect(bridge.flow.rows().map((version) => version.actor)).toEqual(["Alice", "Bob", ""]);
   });
 
-  it("stays when an update brought another text meanwhile, and nobody is named for it", async () => {
-    const bridge = mockBridge();
+  it.each([
+    ["never edited", new KeptWorkflow(ORDERS)],
+    ["back on the shipped version", new KeptWorkflow(ORDERS).save("Bob", EDITED).save("Bob", SHIPPED_TEXT)],
+  ])("stays when an update brought another text meanwhile, of a workflow %s", async (_, flow) => {
+    const bridge = mockBridge(flow);
     const { row, box } = await openEditor();
     type(box, EDITED);
     bridge.flow.update(`${SHIPPED_TEXT}# newer\n`);
@@ -512,7 +515,7 @@ describe("a saved text that no longer loads", () => {
 describe("a workflow that cannot be changed here", () => {
   it("shows its text and why, and offers no change", async () => {
     const flow = new KeptWorkflow(ORDERS).save("Bob", EDITED);
-    flow.locked = "The deployment sets this workflow, so it cannot be changed here.";
+    flow.locked = "the deployment sets this workflow, so it cannot be changed here";
     const bridge = mockBridge(flow);
     render(<WorkflowsSection visible canWrite />);
     const row = await findRow();
@@ -520,7 +523,7 @@ describe("a workflow that cannot be changed here", () => {
     noButton(row, "Edit");
     await waitFor(() => expect(boxIn(row).value).toBe(EDITED));
     expect(boxIn(row)).toHaveAttribute("readonly");
-    expect(row).toHaveTextContent(flow.locked);
+    expect(row).toHaveTextContent(`Read only: ${flow.locked}.`);
     noButton(row, "Save");
 
     const [, first] = await openHistory(row);
@@ -531,6 +534,29 @@ describe("a workflow that cannot be changed here", () => {
     await within(row).findByTestId(`workflow-text-${ORDERS}-shipped-diff`);
     noButton(row, "Use the shipped version");
     expect(bridge.changes()).toEqual([]);
+  });
+});
+
+describe("a text the engine cannot give", () => {
+  it("is said to be so where the deployment has the workflow, in place of an empty box", async () => {
+    const flow = new KeptWorkflow(ORDERS, "");
+    flow.locked = "the deployment sets this workflow, so it cannot be changed here";
+    mockBridge(flow);
+    render(<WorkflowsSection visible canWrite />);
+    const row = await findRow();
+    fireEvent.click(await within(row).findByRole("button", { name: "Show text" }));
+    expect(await within(row).findByText("Its text cannot be shown here.")).toBeInTheDocument();
+    expect(row).toHaveTextContent(flow.locked);
+    expect(within(row).queryByRole("textbox")).not.toBeInTheDocument();
+  });
+
+  it("has no time where its file cannot be read", async () => {
+    const edited = { by: "", by_name: "", at: "", reason: "" };
+    const error = { msg: "its file could not be read (PermissionError)", line: null };
+    mockBridge(undefined, { text: { edited, newer_shipped: false, error, locked: "" } });
+    render(<WorkflowsSection visible canWrite />);
+    const row = await findRow();
+    expect(await within(row).findByText("Changed outside Genus")).toBeInTheDocument();
   });
 });
 
