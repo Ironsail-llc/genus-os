@@ -7,14 +7,16 @@ when an update brings a newer one. Every version, the shipped one first, is kept
 ``brain/workflows/.history/<id>/`` (``text_history``).
 
 A save is refused, with the reason and where there is one the line, unless the
-engine could start with the text and reads the streams it listens to: those are set
-when the engine starts. A run goes on with the text it started with
-(``WorkflowRun.definition``).
+engine could start with the text, would do what it says (``workflow_faults``) and
+reads the streams it listens to: those are set when the engine starts. A run goes on
+with the text it started with (``WorkflowRun.definition``).
 
-A saved text that does not load when the engine starts, because somebody changed the
-file or a newer release refuses it, is not replaced by the shipped one, which an
-admin replaced for a reason. The workflow is held (``WorkflowEdits.hold``): its
-events wait until a text is saved that loads, or the shipped one is used again.
+A saved text that loads runs on after an update, whatever fault a newer release finds
+in it: the page names it. One that does not load when the engine starts, because
+somebody changed the file or a newer release refuses it, is not replaced by the
+shipped one, which an admin replaced for a reason. The workflow is held
+(``WorkflowEdits.hold``): its events wait until a text is saved that loads, or the
+shipped one is used again.
 
 Under HA the change may have been made through another replica, so each one reads
 the file again before it relies on it.
@@ -22,7 +24,6 @@ the file again before it relies on it.
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import contextlib
 from dataclasses import dataclass, replace
@@ -32,6 +33,7 @@ import yaml
 from yaml.reader import ReaderError
 
 from robothor.engine import manifest_store as store
+from robothor.engine import workflow_faults
 from robothor.engine import workflow_schedule as schedules
 from robothor.engine.admin_scheduler import resolve_scheduler
 from robothor.engine.manifest_store import ManifestError
@@ -45,14 +47,7 @@ from robothor.engine.text_history import (
     read_stamp,
     refuse_if_changed,
 )
-from robothor.engine.workflow import (
-    _SAFE_BINOPS,
-    _SAFE_CMP,
-    _SAFE_FUNCS,
-    _trigger_match,
-    parse_workflow,
-    why_no_agent,
-)
+from robothor.engine.workflow import parse_workflow, why_no_agent
 from robothor.engine.workflow_backlog import _ha
 from robothor.engine.workflow_edits import Mark, check_schedule, safe_id, settings_path
 
@@ -142,144 +137,6 @@ def parse(workflow_id: str, text: str) -> WorkflowDef:
         except ManifestError as error:
             raise _refused(str(error.detail)) from error
     return wf
-
-
-_TRIGGERS = ("cron", "hook", "manual")
-
-#: What a trigger or a step of each type needs to do anything.
-_NEEDS = {
-    "cron": ("cron",),
-    "hook": ("stream", "event_type"),
-    "agent": ("agent_id",),
-    "tool": ("tool_name",),
-    "condition": ("branches",),
-    "transform": ("expression",),
-    "parallel": ("parallel_steps",),
-}
-
-#: What the engine reads in a branch's condition (``workflow._eval_node``), without
-#: ``value.name``: ``value`` is a text there.
-_READ = (
-    *(ast.Expression, ast.Constant, ast.Name, ast.Load, ast.Call, ast.Subscript),
-    *(ast.List, ast.Tuple, ast.BinOp, ast.Compare, *_SAFE_BINOPS, *_SAFE_CMP),
-    *(ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not, ast.USub, ast.UAdd),
-)
-
-#: The settings of a step that name the one to go to; a branch has ``goto``.
-_WAYS = ("next", "on_reject")
-
-#: Where in a text: names of settings, and numbers of entries.
-_Place = tuple[str | int, ...]
-
-
-def _line(node: yaml.Node, place: _Place) -> int:
-    """The line of a setting, or of the entry that should have it."""
-    line = node.start_mark.line + 1
-    for part in place:
-        if isinstance(part, int):
-            node = node.value[part]
-            line = node.start_mark.line + 1
-            continue
-        found = [pair for pair in node.value if pair[0].value == part]
-        if not found:
-            break
-        name, node = found[-1]
-        line = name.start_mark.line + 1
-    return line
-
-
-def _works_out(when: object) -> bool:
-    """Whether the engine can work out a branch's condition. One that it cannot is
-    false for it (``workflow._eval_condition``)."""
-    if not isinstance(when, str):
-        return False
-    try:
-        nodes = list(ast.walk(ast.parse(when, mode="eval")))
-    except (SyntaxError, ValueError):
-        return False
-    names = {n.id for n in nodes if isinstance(n, ast.Name)}
-    calls = [n.func for n in nodes if isinstance(n, ast.Call)]
-    return (
-        all(isinstance(n, _READ) for n in nodes)
-        and names <= {"value", *_SAFE_FUNCS}
-        and all(isinstance(f, ast.Name) and f.id in _SAFE_FUNCS for f in calls)
-        and not any(_text_and_number(n) for n in nodes)
-    )
-
-
-def _text_and_number(node: ast.AST) -> bool:
-    """``value > 3`` or ``value is True``, which no text is."""
-    sides = [node.left, *node.comparators] if isinstance(node, ast.Compare) else []
-    return any(isinstance(s, ast.Name) and s.id == "value" for s in sides) and any(
-        isinstance(s, ast.Constant) and not isinstance(s.value, str) for s in sides
-    )
-
-
-def _lacks(place: _Place, entry: dict[str, Any], what: str) -> Iterator[tuple[_Place, str]]:
-    kind = str(entry.get("type"))
-    for name in _NEEDS.get(kind, ()):
-        if not entry.get(name):
-            yield place, f"a {what} of type {kind} needs the setting {name}"
-
-
-def _number(
-    place: _Place, entry: dict[str, Any], name: str, least: int, *types: type
-) -> Iterator[tuple[_Place, str]]:
-    """A number that a run uses as the text has it."""
-    value = entry.get(name, least)
-    if not (type(value) in types and value >= least):
-        kind = "number" if float in types else "whole number"
-        yield (*place, name), f"{name} has to be a {kind} from {least} up, without quotes or a unit"
-
-
-def _faults_in(data: dict[str, Any]) -> Iterator[tuple[_Place, str]]:
-    yield from _number((), data, "timeout_seconds", 1, int, float)
-    for n, trigger in enumerate(data.get("triggers", [])):
-        if trigger.get("type") in _TRIGGERS:
-            yield from _lacks(("triggers", n), trigger, "trigger")
-        else:
-            yield ("triggers", n, "type"), "the type of a trigger has to be cron, hook or manual"
-        if _trigger_match(trigger) is None:
-            yield ("triggers", n, "match"), "match has to name fields, such as {kind: new}"
-
-    there = [step["id"] for step in data.get("steps", [])]
-    steps: list[tuple[_Place, dict[str, Any]]] = []
-    for n, step in enumerate(data.get("steps", [])):
-        steps.append((("steps", n), step))
-        for m, inner in enumerate(step.get("parallel_steps", [])):
-            steps.append((("steps", n, "parallel_steps", m), inner))
-    for place, step in steps:
-        if not step.get("type"):
-            yield place, f"the step {step['id']!r} has no type, so it would do nothing"
-        yield from _lacks(place, step, "step")
-        if step.get("on_failure", "abort") not in ("abort", "skip"):
-            yield (*place, "on_failure"), "on_failure has to be abort or skip"
-        yield from _number(place, step, "retry_count", 0, int)
-        yield from _number(place, step, "max_concurrent", 0, int)
-        yield from _number(place, step, "approval_timeout_hours", 1, int, float)
-        ways: list[tuple[_Place, Any]] = [((*place, name), step.get(name)) for name in _WAYS]
-        for n, branch in enumerate(step.get("branches", [])):
-            ways.append(((*place, "branches", n, "goto"), branch.get("goto")))
-            if not branch.get("otherwise") and not _works_out(branch.get("when")):
-                yield (
-                    (*place, "branches", n, "when"),
-                    "when has to be a condition on value, which is a text, that the engine "
-                    "can work out, such as value == 'yes' or int(value) > 3",
-                )
-        for way, to in ways:
-            if to and to not in there:
-                yield way, f"{way[-1]} names the step {to!r}, and there is no such step to go to"
-
-
-def _faults(text: str) -> list[tuple[int, str]]:
-    """What a text says and no run would do, by line.
-
-    ``parse_workflow`` reads each of these without a word, and a shipped file goes on
-    loading as it always did. An edit is refused for them.
-    """
-    root = yaml.compose(text, Loader=yaml.SafeLoader)
-    assert isinstance(root, yaml.MappingNode)  # a text that loads has settings
-    return sorted((_line(root, place), why) for place, why in _faults_in(yaml.safe_load(text)))
 
 
 def _streams(wf: WorkflowDef) -> set[str]:
@@ -514,7 +371,8 @@ class WorkflowTexts:
         """:func:`parse`, for a text that is about to be saved: refused as well when a run
         would do something else than it says."""
         wf = parse(workflow_id, text)
-        if faults := _faults(text):
+        faults, _ = workflow_faults.check(text)
+        if faults:
             raise ManifestError(
                 422, [{"msg": f"line {line}: {why}", "line": line} for line, why in faults]
             )
@@ -628,9 +486,11 @@ class WorkflowTexts:
         edit, wf = self.edits.get(workflow_id), self.engine._workflows[workflow_id]
         if edit and edit.error:
             return []
-        faults = _faults(wf.source) if wf.source else []
-        found = [f"Line {line}: {why}." for line, why in faults]
+        faults, circles = workflow_faults.check(wf.source) if wf.source else ([], [])
+        found = [f"Line {line}: {why}." for line, why in [*faults, *circles]]
         for step in _all_steps(wf):
+            if not all(isinstance(name, str) for name in (step.tool_name, step.agent_id)):
+                continue  # named above
             if step.type == WorkflowStepType.TOOL and step.tool_name not in tools:
                 found.append(
                     f"The step {step.id!r} calls the tool {step.tool_name!r}, "
