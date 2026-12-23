@@ -379,6 +379,16 @@ OTHERWISE = {
         "needs the setting cron",
     ),
     "a match that is a word": ("match: {kind: new}", "match: new", "match has to"),
+    "a match on a field as a template names it": (
+        "match: {kind: new}",
+        "match: {event.payload.kind: new}",
+        "no event has 'event.payload.kind': write kind",
+    ),
+    "a match on a field in braces": (
+        "match: {kind: new}",
+        'match: {"{{ event.payload.order.kind }}": new}',
+        "match looks in the payload itself",
+    ),
     "a time with a unit": (
         "timeout_seconds: 900",
         "timeout_seconds: 15m",
