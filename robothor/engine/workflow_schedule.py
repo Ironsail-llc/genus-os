@@ -55,6 +55,12 @@ def _job(owner: Any, workflow_id: str) -> Any:
     return owner.scheduler.get_job(f"workflow:{workflow_id}")
 
 
+def _job_time(owner: Any, workflow_id: str) -> str | None:
+    """The schedule the workflow's job is on, or None without a job."""
+    job = _job(owner, workflow_id)
+    return None if job is None else repr(job.trigger)
+
+
 def managed(owner: Any, workflow_id: str) -> bool:
     """Whether the deployment holds the workflow's schedule (``fleet_schedules``),
     and stops it when it finds another one."""
@@ -154,30 +160,29 @@ async def use_shipped(
     return await asyncio.shield(change())
 
 
-def apply(owner: CronScheduler, workflow_id: str) -> bool:
-    """Move the workflow's job to the schedule now in force. False: it is there."""
+def apply(owner: CronScheduler, workflow_id: str) -> None:
+    """Move the workflow's job to the schedule now in force, if it is not there."""
     in_force = [p for p in owner.workflow_engine.get_workflows_for_cron() if p[0].id == workflow_id]
     if not in_force or managed(owner, workflow_id):
-        return False
+        return
     wf, trigger = in_force[0]
     try:
         cron = cron_trigger(trigger.cron, timezone=trigger.timezone)
     except Exception:  # noqa: BLE001 - the file's own, reported when the engine started
-        return False
+        return
     job = _job(owner, workflow_id)
     if job is None:
         add_job(owner, wf, trigger)
     elif repr(job.trigger) != repr(cron):
         owner.scheduler.reschedule_job(job.id, trigger=cron)
     else:
-        return False
+        return
     logger.info(
         "Workflow %s: schedule is now %s (%s)",
         sanitize_log(workflow_id),
         sanitize_log(trigger.cron),
         sanitize_log(trigger.timezone),
     )
-    return True
 
 
 # ─── More than one replica ───────────────────────────────────────────
@@ -206,5 +211,7 @@ async def due(owner: CronScheduler, workflow_id: str) -> bool:
         return True
     if not _is_leader():
         return False
+    came_round = _job_time(owner, workflow_id)
     await owner.workflow_engine.edits.refresh(workflow_id)
-    return not apply(owner, workflow_id)  # moved now: this was the old time
+    apply(owner, workflow_id)  # or `follow` did, meanwhile
+    return came_round is not None and came_round == _job_time(owner, workflow_id)
