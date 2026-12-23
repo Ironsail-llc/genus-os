@@ -39,6 +39,11 @@ oldest first; until none is left, a new event is kept behind them. While the
 database is away a kept event is put aside in Redis instead, so that nobody
 waits for the database, and is written to it before any later one is.
 
+An admin's edit (``robothor.engine.workflow_texts``) is used by the next run. If it
+says otherwise which runs may overlap, the runs under way end first; entries that
+have not started go back to the drainer, which starts them in arrival order as the
+new text has it.
+
 :meth:`WorkflowBacklog.stats` gives each workflow's depth and the age of its
 oldest entry; the deferral summary line and the doctor's ``deferred_runs``
 check report them (:func:`backlog_stats` reads them from another process).
@@ -205,6 +210,11 @@ def _entry(
     return Waiting(workflow_id, source, fields, at=time.time())
 
 
+def _overlap(wf: Any) -> tuple[bool, str]:
+    """What the workflow's text says about which of its runs may overlap."""
+    return wf.concurrent, wf.concurrency_key
+
+
 def _finished(
     runs: set[asyncio.Task[None]], slots: asyncio.Semaphore
 ) -> Callable[[asyncio.Task[None]], None]:
@@ -252,8 +262,8 @@ class WorkflowBacklog:
         # their key. The rest wait in Redis.
         self._chains: dict[str, dict[str, deque[tuple[str, dict[str, str]]]]] = {}
         self._admitted: dict[str, asyncio.Semaphore] = {}
-        # Workflows whose drainer reads from the oldest entry again: a key's
-        # chain ended with entries it had not run.
+        # Workflows whose drainer reads from the oldest entry again: one it had
+        # taken was handed back without having run (:meth:`_read_again`).
         self._rewind: set[str] = set()
         # Set by stop(): a keyed chain starts no further run, so an entry it
         # had not started stays in Redis, unclaimed, for the next start.
@@ -404,6 +414,7 @@ class WorkflowBacklog:
             state = await edits.refresh(wf.id)
             if state.paused is None and state.resumed == self._caught_up.get(wf.id):
                 return False  # never paused, or nothing is left of it
+            await edits.note_events(wf.id)
             try:
                 await self._write_down(wf.id)
                 if state.paused is None and not await self._kept(wf.id, 1):
@@ -597,6 +608,17 @@ class WorkflowBacklog:
                 self._drain(workflow_id), name=f"workflow-backlog:{workflow_id}"
             )
 
+    def _read_again(self, workflow_id: str) -> None:
+        """Have the drainer read from the oldest entry again."""
+        self._rewind.add(workflow_id)
+        wake = self._wake.get(workflow_id)
+        if wake is not None:
+            wake.set()
+
+    def _in_force(self, wf: Any) -> Any:
+        """The workflow as an edit has it by now."""
+        return self._engine().get_workflow(wf.id) or wf
+
     async def _drain(self, workflow_id: str) -> None:
         """Start the backlog's runs oldest first, each once the limiter admits it.
 
@@ -608,7 +630,8 @@ class WorkflowBacklog:
         inflight = self._inflight.setdefault(workflow_id, set())
         key = self.key(workflow_id)
         cursor = "-"
-        slots: asyncio.Semaphore | None = None
+        overlap: tuple[bool, str] | None = None
+        slots = asyncio.Semaphore(1)
         ha = _ha()
         breaker_stopped = False
         while True:
@@ -688,21 +711,26 @@ class WorkflowBacklog:
                     "Workflow %s is no longer loaded: its backlog waits in Redis", workflow_id
                 )
                 return
+            if _overlap(wf) != overlap:
+                while runs:  # started by an earlier drainer, or before an edit
+                    await asyncio.wait(set(runs))
+                overlap, cursor = _overlap(wf), "-"
+                slots = asyncio.Semaphore(MAX_CONCURRENT_RUNS if wf.concurrent else 1)
+                continue
             if wf.concurrency_key:
                 admitted = self._admitted.get(workflow_id)
                 if admitted is None:
                     admitted = self._admitted[workflow_id] = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
                 await admitted.acquire()
-                if workflow_id in self._rewind:
-                    # A key's chain failed while this entry waited: its entries
+                if workflow_id in self._rewind or _overlap(self._in_force(wf)) != overlap:
+                    # A key's chain ended while this entry waited: its entries
                     # come first, so read again from the oldest.
                     admitted.release()
+                    cursor = "-"
                     continue
                 inflight.add(msg_id)
                 self._queue_by_key(wf, msg_id, fields)
                 continue
-            if slots is None:
-                slots = asyncio.Semaphore(MAX_CONCURRENT_RUNS if wf.concurrent else 1)
             await slots.acquire()
             from robothor.engine.fleet_breakers import (
                 check_workflow_breaker,
@@ -721,11 +749,19 @@ class WorkflowBacklog:
                 continue
             breaker_stopped = False
             try:
-                stamp = await self._admit(wf)
+                wf, stamp = await self._admit(wf)
             except BaseException:
                 release_breaker_probe(f"workflow:{workflow_id}")
                 slots.release()
                 raise
+            if workflow_id in self._rewind or _overlap(wf) != overlap:
+                # An edit came while this entry waited; an earlier one may have
+                # been handed back.
+                self._engine().release_first_step(wf, stamp)
+                release_breaker_probe(f"workflow:{workflow_id}")
+                slots.release()
+                cursor = "-"
+                continue
             inflight.add(msg_id)
             task = asyncio.create_task(
                 self._run(wf, msg_id, fields, stamp), name=f"workflow-backlog-run:{workflow_id}"
@@ -760,16 +796,17 @@ class WorkflowBacklog:
         """Run one key's entries in arrival order; each frees its place in memory when done.
 
         An entry leaves the queue only once its run has finished. Should a run
-        raise, the chain ends: the entries it had not finished are handed back
-        to the drainer, which reads them from Redis again (one whose run had
-        started is closed, never run twice).
+        raise, or an edit change the key, the chain ends: the entries it had not
+        finished are handed back to the drainer, which reads them from Redis again
+        (one whose run had started is closed, never run twice).
         """
         from robothor.engine.fleet_breakers import check_workflow_breaker, release_breaker_probe
 
         admitted = self._admitted[wf.id]
         scope = f"workflow:{wf.id}"
+        overlap = _overlap(wf)
         try:
-            while queue and not self._stopping:
+            while queue and not self._stopping and _overlap(wf) == overlap:
                 msg_id, fields = queue[0]
                 stopped = False
                 while check_workflow_breaker(
@@ -778,13 +815,18 @@ class WorkflowBacklog:
                     stopped = True
                     await asyncio.sleep(ERROR_RETRY_SECONDS)
                 try:
-                    stamp = await self._admit(wf)
+                    wf, stamp = await self._admit(wf)
                 except BaseException:
                     release_breaker_probe(scope)
                     raise
+                if _overlap(wf) != overlap:
+                    self._engine().release_first_step(wf, stamp)
+                    release_breaker_probe(scope)
+                    break
                 await self._run(wf, msg_id, fields, stamp)
                 queue.popleft()
                 admitted.release()
+                wf = self._in_force(wf)
         except Exception as e:
             logger.error(
                 "Workflow %s backlog run failed; its key's entries are read again: %s",
@@ -804,20 +846,18 @@ class WorkflowBacklog:
                 inflight.discard(msg_id)
                 admitted.release()
             if queue and not self._stopping:
-                self._rewind.add(wf.id)
-                wake = self._wake.get(wf.id)
-                if wake is not None:
-                    wake.set()
+                self._read_again(wf.id)
 
-    async def _admit(self, wf: Any) -> float | None:
+    async def _admit(self, wf: Any) -> tuple[Any, float | None]:
         """Wait until the workflow is not paused and the limiter admits the run's
-        first call, then reserve that slot."""
+        first call. Returns the definition in force by then, and the slot reserved."""
         engine = self._engine()
         while True:
             await self._wait_while_paused(wf.id)
+            wf = self._in_force(wf)
             wait = engine.first_step_rate_wait(wf)
             if wait <= 0:
-                return engine.reserve_first_step(wf)  # type: ignore[no-any-return]
+                return wf, engine.reserve_first_step(wf)
             await asyncio.sleep(wait)
 
     async def _wait_while_paused(self, workflow_id: str) -> None:
@@ -849,7 +889,8 @@ class WorkflowBacklog:
         stream = fields.pop(STREAM_FIELD, "")
         event_type = fields.pop(TYPE_FIELD, fields.get("type", ""))
         if not await self._execute(wf, stream, event_type, fields, stamp, msg_id=msg_id):
-            # Another replica started this event's run; it removes the entry.
+            # Not this run's to remove: another replica started the event's run and
+            # removes the entry, or the drainer reads it again.
             self._inflight.get(wf.id, set()).discard(msg_id)
             return
         for attempt in range(DELETE_ATTEMPTS):
@@ -888,12 +929,17 @@ class WorkflowBacklog:
         """Run the workflow for one event; raises only when cancelled.
 
         With ``msg_id`` (a backlog entry) the run claims the entry the moment it
-        starts. False: another engine had already started this event's run.
+        starts. False: another engine had already started this event's run, or an
+        edit changed which runs may overlap and the entry was handed back.
         """
         engine = self._engine()
+        overlap = _overlap(wf)
         claim: dict[str, bool] = {}
 
         async def on_start() -> bool:
+            if _overlap(self._in_force(wf)) != overlap:
+                claim["error"] = True  # not started: the loop above hands the entry back
+                return False
             try:
                 claim["won"] = await self._claim(wf.id, msg_id or "")
             except Exception as e:
@@ -907,6 +953,11 @@ class WorkflowBacklog:
 
         try:
             while True:
+                if msg_id is not None and _overlap(self._in_force(wf)) != overlap:
+                    engine.release_first_step(wf, stamp)
+                    release_breaker_probe(f"workflow:{wf.id}")
+                    self._read_again(wf.id)
+                    return False
                 claim.clear()
                 run = await engine.execute(
                     workflow_id=wf.id,
@@ -935,7 +986,7 @@ class WorkflowBacklog:
                     release_breaker_probe(f"workflow:{wf.id}")
                     return True
                 await asyncio.sleep(LOCK_WAIT_SECONDS)
-                stamp = await self._admit(wf)
+                wf, stamp = await self._admit(wf)
         except asyncio.CancelledError:
             release_breaker_probe(f"workflow:{wf.id}")
             raise  # the engine is stopping: the entry stays for the next start

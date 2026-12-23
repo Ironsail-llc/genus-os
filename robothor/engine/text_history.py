@@ -74,6 +74,13 @@ def file_time(path: Path) -> str:
     return datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat()
 
 
+def refuse_if_changed(text: str, written_from: str | None, why: str) -> None:
+    """Refuse a save that says which text it was ``written_from`` (:func:`read_stamp`)
+    when *text*, the one in force, is another."""
+    if written_from is not None and written_from != read_stamp(text):
+        raise ManifestError(409, why)
+
+
 class TextHistory:
     """The versions of one kind of text, by the id of the agent or workflow it is for."""
 
@@ -86,8 +93,8 @@ class TextHistory:
         """``path`` is one file of an id's directory, or with ``""`` the directory;
         it refuses a link. ``extra`` picks what a version has besides the usual."""
         self._label, self._path, self._extra = label, path, extra
-        #: Held from comparing a text with the one a save was written from until
-        #: it is replaced, so two saves at once cannot both pass the comparison.
+        #: Held from reading the text in force until it is replaced, so that of two
+        #: saves at once the second one sees the first.
         self.saving = threading.Lock()
 
     def version(self, text: str, said: dict[str, Any], stamp: str = "") -> Version:
@@ -145,18 +152,11 @@ class TextHistory:
         current: Version,
         new: Version,
         write: Callable[[], None],
-        *,
-        written_from: str | None,
-        changed: str,
     ) -> Version:
         """Put *new* in force with ``write``, and keep it and what it replaces.
 
-        Call it with :attr:`saving` held since *current* was read. Refused with
-        ``changed`` when the save says which text it was ``written_from``
-        (:func:`read_stamp`) and that is not in force any more.
+        Call it with :attr:`saving` held since *current* was read.
         """
-        if written_from is not None and written_from != read_stamp(current["text"]):
-            raise ManifestError(409, changed)
         if not current["stamp"]:
             # Nobody saved it here: kept, so that this save can be undone.
             before = now() - timedelta(microseconds=1)

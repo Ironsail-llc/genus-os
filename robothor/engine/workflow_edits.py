@@ -5,7 +5,7 @@ replaces it. So what an admin set is kept beside it, in the instance's
 ``brain/workflows/<id>.pause.json`` and ``<id>.schedule.json``. They are read
 when the workflows load and hold from the moment they are saved; neither a
 restart nor an update undoes them. ``robothor.engine.workflow_schedule`` puts a
-schedule in force.
+schedule in force. The workflow's text, edited here, is ``workflow_texts``'s.
 
 Under HA the change may have been made through another replica, so each one reads
 the files again before it relies on them.
@@ -89,6 +89,16 @@ def safe_id(workflow_id: object) -> str:
     return workflow_id
 
 
+def settings_path(workspace: Path, name: str) -> Path:
+    """One file of ``brain/workflows``; refused where a link is on the way."""
+    try:
+        return workspace_path(
+            workspace, f"{DIRECTORY}/{name}", allowed_prefix="brain", label="workflow settings"
+        )
+    except TemplateSecurityError as error:
+        raise ManifestError(422, _LINKED) from error
+
+
 def check_schedule(cron: object, timezone: object) -> None:
     """Refuse, with the reason, a schedule on which nothing would ever run."""
     try:
@@ -117,17 +127,22 @@ class WorkflowEdits:
         self._states: dict[str, WorkflowState] = {}
         self._changed: dict[str, asyncio.Event] = {}
         self._lock = asyncio.Lock()
-        #: Held by whoever changes a schedule, from looking at the one in force
-        #: until the new one is (``workflow_schedule``).
-        self.scheduling = asyncio.Lock()
+        #: Why the engine starts no run of a workflow, whatever a person set.
+        self._held: dict[str, str] = {}
+        #: Why nothing can be changed here, or "".
+        self.linked = ""
+        #: Held by whoever changes a schedule or a text, from looking at the one in
+        #: force until the new one is (``workflow_schedule``, ``workflow_texts``).
+        self.changing = asyncio.Lock()
 
     # ─── Reading ─────────────────────────────────────────────────────
 
     def load(self) -> None:
         """Read every workflow's settings. Synchronous: the engine's start."""
         try:
-            directory = self._path("x", _PAUSE).parent
+            directory, self.linked = self._path("x", _PAUSE).parent, ""
         except ManifestError as error:
+            self.linked = str(error.detail)
             logger.warning("Workflow settings not read: %s", error.detail)
             return
         ids = {
@@ -142,8 +157,15 @@ class WorkflowEdits:
         async with self._lock:
             await asyncio.to_thread(self.load)
 
-    def state(self, workflow_id: str) -> WorkflowState:
+    def _set(self, workflow_id: str) -> WorkflowState:
+        """What a person set, whether the engine holds the workflow or not."""
         return self._states.get(workflow_id) or WorkflowState()
+
+    def state(self, workflow_id: str) -> WorkflowState:
+        state, held = self._set(workflow_id), self._held.get(workflow_id)
+        if held and state.paused is None:
+            return replace(state, paused=Mark("", "", held))
+        return state
 
     def paused(self, workflow_id: str) -> Mark | None:
         """Who paused the workflow and when, or None. As this process last saw it."""
@@ -190,7 +212,8 @@ class WorkflowEdits:
         return await asyncio.shield(self._pause(safe_id(workflow_id), by))
 
     async def _pause(self, workflow_id: str, by: str) -> Mark:
-        paused = await self.pause_of(workflow_id)
+        await self.refresh(workflow_id)
+        paused = self._set(workflow_id).paused
         if paused is not None:
             return paused
         mark = Mark(by, _now())
@@ -202,8 +225,11 @@ class WorkflowEdits:
         return await asyncio.shield(self._resume(safe_id(workflow_id), by))
 
     async def _resume(self, workflow_id: str, by: str) -> Mark | None:
-        if await self.pause_of(workflow_id) is None:
+        paused = await self.pause_of(workflow_id)
+        if paused is None:
             return None
+        if workflow_id in self._held:
+            raise ManifestError(409, Mark("", "", self._held[workflow_id]).why())
         mark = Mark(by, _now())
         await self._save_pause(workflow_id, paused=None, resumed=mark)
         return mark
@@ -215,9 +241,44 @@ class WorkflowEdits:
         assert mark is not None
         data = {"paused": paused is not None, "by": mark.by, "at": mark.at}
         await self._save(workflow_id, _PAUSE, data, paused=paused, resumed=resumed)
+        self._wake(workflow_id)
+
+    def _wake(self, workflow_id: str) -> None:
         changed = self._changed.get(workflow_id)
         if changed is not None:
             changed.set()
+
+    def hold(self, workflow_id: str, reason: str) -> None:
+        """Start no run of the workflow, for ``reason``, until called with ``""``. Its
+        events wait, as in a pause, but no person can resume it."""
+        if reason:
+            self._held[workflow_id] = reason
+        elif self._held.pop(workflow_id, None):
+            self._wake(workflow_id)
+
+    async def note_events(self, workflow_id: str) -> None:
+        """Before an event is kept: where nobody paused the workflow, note a pause that
+        is over. Kept events are looked for only after a pause, at the next start too."""
+        if (state := self._set(workflow_id)).paused or state.resumed:
+            return
+        async with self._lock:
+            self._states[workflow_id] = await asyncio.to_thread(self._note, workflow_id)
+
+    def _note(self, workflow_id: str) -> WorkflowState:
+        state = self._read(workflow_id)
+        if state.paused or state.resumed:
+            return state  # another replica was first
+        mark = Mark("", _now())
+        try:
+            self._write(workflow_id, _PAUSE, {"paused": False, "by": "", "at": mark.at})
+        except ManifestError as error:
+            logger.error(
+                "Workflow %s: not noted that events wait for it; after a restart they wait "
+                "until it is paused and resumed (%s)",
+                workflow_id,
+                error.detail,
+            )
+        return replace(state, resumed=mark)
 
     async def set_schedule(self, workflow_id: str, cron: str, timezone: str, by: str) -> Schedule:
         """Give the workflow another schedule than its file does."""
@@ -242,18 +303,12 @@ class WorkflowEdits:
         force is also what a restart reads."""
         async with self._lock:
             await asyncio.to_thread(self._write, workflow_id, suffix, data)
-            self._states[workflow_id] = replace(self.state(workflow_id), **state)
+            self._states[workflow_id] = replace(self._set(workflow_id), **state)
 
     # ─── Files ───────────────────────────────────────────────────────
 
     def _path(self, workflow_id: str, suffix: str) -> Path:
-        relative = f"{DIRECTORY}/{workflow_id}{suffix}"
-        try:
-            return workspace_path(
-                self.workspace, relative, allowed_prefix="brain", label="workflow settings"
-            )
-        except TemplateSecurityError as error:
-            raise ManifestError(422, _LINKED) from error
+        return settings_path(self.workspace, f"{workflow_id}{suffix}")
 
     def _load_json(self, workflow_id: str, suffix: str) -> dict[str, Any] | None:
         try:

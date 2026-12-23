@@ -28,7 +28,14 @@ from pydantic import BaseModel
 from robothor.engine import manifest_store as store
 from robothor.engine import operator_access
 from robothor.engine.manifest_store import ManifestError
-from robothor.engine.text_history import DEPTH, TextHistory, as_read_back, file_time, read_stamp
+from robothor.engine.text_history import (
+    DEPTH,
+    TextHistory,
+    as_read_back,
+    file_time,
+    read_stamp,
+    refuse_if_changed,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -190,14 +197,18 @@ def write_operator(
     text = as_read_back(text)
     path = operator_path(agent_id)
     with HISTORY.saving:
+        current = _in_force(agent_id)
+        refuse_if_changed(
+            current["text"],
+            written_from,
+            "these standing instructions changed since they were read, so nothing was "
+            "saved: read them again (read_agent_instructions) before you change them",
+        )
         HISTORY.replace(
             agent_id,
-            _in_force(agent_id),
+            current,
             HISTORY.version(text, {"actor": actor, "reason": reason}),
             lambda: store.write_atomically(path, text),
-            written_from=written_from,
-            changed="these standing instructions changed since they were read, so nothing was "
-            "saved: read them again (read_agent_instructions) before you change them",
         )
     return {
         "id": agent_id,

@@ -879,6 +879,13 @@ class EventHooks:
         self._event_triggers = build_event_triggers(self.config.manifest_dir, manifests)
         for platform_stream in platform_streams():
             self._event_triggers.setdefault(platform_stream, [])
+        if self.workflow_engine:
+            # An admin's edit may listen to a stream that its shipped file does not.
+            for wf in self.workflow_engine.list_workflows():
+                for trigger in wf.triggers:
+                    if trigger.type == "hook" and trigger.stream:
+                        self._event_triggers.setdefault(trigger.stream, [])
+            self.workflow_engine.texts.streams = frozenset(self._event_triggers)
         bare_streams = list(self._event_triggers.keys())
 
         # Build prefixed stream keys and a reverse lookup
@@ -1490,16 +1497,11 @@ class EventHooks:
             )
 
     async def resume_workflow_backlog(self, redis_client: Any) -> None:
-        """Pick up the backlog a previous engine left, for every loaded hook workflow,
-        and for one that was paused: an update may have taken its trigger away since."""
+        """Pick up the backlog a previous engine left, for every loaded workflow: an
+        update or an edit may have taken its event trigger away since."""
         if not self.workflow_engine:
             return
-        ids = [
-            wf.id
-            for wf in self.workflow_engine.list_workflows()
-            if any(t.type == "hook" for t in wf.triggers)
-            or self.workflow_engine.edits.ever_paused(wf.id)
-        ]
+        ids = [wf.id for wf in self.workflow_engine.list_workflows()]
         await self.backlog.resume(redis_client, ids)
 
     async def stop_workflow_backlog(self) -> None:
