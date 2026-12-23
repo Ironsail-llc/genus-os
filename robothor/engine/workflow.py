@@ -29,6 +29,7 @@ import math
 import operator as _op
 import re
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -571,10 +572,14 @@ class WorkflowEngine:
     """Executes declarative multi-step workflows."""
 
     def __init__(self, config: EngineConfig, runner: AgentRunner) -> None:
+        # Not at the top: CI checks manifests with PyYAML alone installed.
+        from robothor.engine.workflow_edits import WorkflowEdits
 
         self.config: EngineConfig = config
         self.runner: AgentRunner = runner
         self._workflows: dict[str, WorkflowDef] = {}
+        #: What an admin set: which workflows are paused, and their schedules.
+        self.edits = WorkflowEdits(config.workspace)
         self._consecutive_failures: dict[tuple[str, str], int] = {}
         self._last_failure_page_at: dict[tuple[str, str], float] = {}
 
@@ -586,7 +591,8 @@ class WorkflowEngine:
         return slots
 
     def load_workflows(self, workflow_dir: Path) -> int:
-        """Load all workflow YAML files from a directory."""
+        """Load all workflow YAML files from a directory, and what an admin set for them."""
+        self.edits.load()
         if not workflow_dir.is_dir():
             logger.warning("Workflow directory not found: %s", workflow_dir)
             return 0
@@ -708,12 +714,22 @@ class WorkflowEngine:
                     break
         return matches
 
+    def triggers(self, wf: WorkflowDef) -> list[WorkflowTriggerDef]:
+        """The workflow's triggers in force: a schedule an admin set takes the
+        place of the one in its file."""
+        crons = [t for t in wf.triggers if t.type == "cron" and t.cron]
+        own = self.edits.schedule(wf.id)
+        if own is None or not crons:
+            return wf.triggers
+        others = [t for t in wf.triggers if t.type != "cron"]
+        return [*others, replace(crons[0], cron=own.cron, timezone=own.timezone)]
+
     def get_workflows_for_cron(self) -> list[tuple[WorkflowDef, WorkflowTriggerDef]]:
         """Find workflows with cron triggers, returning (workflow, trigger) pairs."""
         return [
             (wf, trigger)
             for wf in self._workflows.values()
-            for trigger in wf.triggers
+            for trigger in self.triggers(wf)
             if trigger.type == "cron" and trigger.cron
         ]
 
@@ -753,6 +769,9 @@ class WorkflowEngine:
         (``robothor.engine.workflow_backlog``) passes it. A run that does not
         start leaves the slot with the caller, to release.
 
+        A paused workflow starts no run, whoever asks (:meth:`_paused_run`). A run
+        in progress is not touched, and neither is one that waits for an approval.
+
         ``on_start`` is awaited once the run holds its lane slot, right before
         its first step. Returning False means the run must not start (another
         engine already started this event's run): it ends ``skipped`` with no
@@ -778,6 +797,10 @@ class WorkflowEngine:
         if isinstance(identity, WorkflowRun):
             return identity
         effective_user_id, effective_user_role = identity
+
+        paused = await self._paused_run(workflow_id, trigger_type, trigger_detail, *identity)
+        if paused is not None:
+            return paused
 
         key = render_concurrency_key(wf.concurrency_key, {"steps": {}, **(initial_context or {})})
         if wf.concurrency_key and key is None:
@@ -828,10 +851,7 @@ class WorkflowEngine:
                 # The lane slot before the clock: queue time is not run time. A
                 # concurrent or keyed workflow's runs overlap by design: their own lane.
                 async with run_slot(Lane.HOOKS if _overlaps(wf) else Lane.BACKGROUND):
-                    if on_start is not None and not await on_start():
-                        run.status = RunStatus.SKIPPED
-                        run.error_message = "Skipped: this event's run was already started"
-                    else:
+                    if await self._may_start(run, on_start):
                         self._mark_run_running(run)
                         with workflow_budget.workflow_deadline(workflow_id, wf.timeout_seconds):
                             async with asyncio.timeout(wf.timeout_seconds):
@@ -896,21 +916,7 @@ class WorkflowEngine:
                 len(run.step_results),
             )
 
-            # Cron pipelines run unattended — track consecutive failures so
-            # transient single-run glitches log as warnings while repeated
-            # failures escalate to a plain-English critical page.
-            if run.status == RunStatus.COMPLETED:
-                self._record_run_success(
-                    run.workflow_id,
-                    tenant_id=run.tenant_id,
-                    trigger_type=run.trigger_type,
-                )
-            elif run.trigger_type == "cron" and run.status in (
-                RunStatus.FAILED,
-                RunStatus.TIMEOUT,
-            ):
-                self._notify_run_failure(run)
-
+            self._count_outcome(run)
             return run
         finally:
             # A slot the first call never took (the run ended first) stays
@@ -918,6 +924,71 @@ class WorkflowEngine:
             self._rate_slots.pop(run.id, None)
             if dedup_key is not None:
                 await release(dedup_key)
+
+    async def _paused_run(
+        self,
+        workflow_id: str,
+        trigger_type: str,
+        trigger_detail: str,
+        user_id: str,
+        user_role: str,
+    ) -> WorkflowRun | None:
+        """What a paused workflow answers instead of running: a ``skipped`` run
+        marked ``paused``, with the reason, that is not recorded. None: it is not
+        paused."""
+        paused = await self.edits.pause_of(workflow_id)
+        if paused is None:
+            return None
+        logger.info(
+            "Workflow %s is paused, not started (trigger=%s)",
+            _sanitize(workflow_id),
+            _sanitize(trigger_type),
+        )
+        return WorkflowRun(
+            workflow_id=workflow_id,
+            tenant_id=self.config.tenant_id,
+            user_id=user_id,
+            user_role=user_role,
+            trigger_type=trigger_type,
+            trigger_detail=trigger_detail,
+            status=RunStatus.SKIPPED,
+            error_message=paused.why(),
+            paused=True,
+        )
+
+    async def _may_start(
+        self, run: WorkflowRun, on_start: Callable[[], Awaitable[bool]] | None
+    ) -> bool:
+        """Whether the run, which holds its lane slot now, does its first step.
+
+        Not if the workflow was paused while it waited, nor if ``on_start`` says
+        that this event's run was started before: it is ``skipped``, with why.
+        """
+        paused = await self.edits.pause_of(run.workflow_id)
+        if paused is not None:
+            run.error_message, run.paused = paused.why(), True
+        elif on_start is not None and not await on_start():
+            run.error_message = "Skipped: this event's run was already started"
+        else:
+            return True
+        run.status = RunStatus.SKIPPED
+        return False
+
+    def _count_outcome(self, run: WorkflowRun) -> None:
+        """Cron pipelines run unattended — track consecutive failures so
+        transient single-run glitches log as warnings while repeated
+        failures escalate to a plain-English critical page."""
+        if run.status == RunStatus.COMPLETED:
+            self._record_run_success(
+                run.workflow_id,
+                tenant_id=run.tenant_id,
+                trigger_type=run.trigger_type,
+            )
+        elif run.trigger_type == "cron" and run.status in (
+            RunStatus.FAILED,
+            RunStatus.TIMEOUT,
+        ):
+            self._notify_run_failure(run)
 
     def _resolve_identity(
         self,

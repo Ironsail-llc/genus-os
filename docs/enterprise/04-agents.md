@@ -155,6 +155,41 @@ nothing. [Observability](../OBSERVABILITY.md) has the full distinction and the
 Helm's Automations view, which shows one card per scheduled agent with its last
 result.
 
+## Pausing, running and rescheduling a workflow
+
+Under **Automations**, each row of **Workflows** has buttons for an owner or
+admin. A member does not see them, and the bridge and the engine refuse anyone
+else's request.
+
+- **Pause**: nothing starts the workflow until it is resumed, whether an event,
+  its schedule, a chat, a button or the command line. A run that is going
+  finishes. Events that arrive are kept, however many and however long. The row
+  says who paused it and when, how many events wait and since when.
+- **Resume**: each event that waited runs once, in the order they arrived, at
+  the workflow's usual rate; events that arrive meanwhile run after them. A
+  scheduled time that passed during the pause is not made up.
+- **Run now**: starts one run. It runs as the workflow, exactly as on its
+  schedule or for an event, not as you; **Runs** says who started it. There is
+  no event behind it: a step that reads one finds it empty, so a workflow made
+  for an event may fail. A paused workflow is not started, and neither is one
+  that is already running and runs once at a time. The row says why in each
+  case.
+- **Schedule**: another cron expression and time zone for a workflow that has a
+  schedule. It is checked before it is saved and holds at once: the workflow
+  fires at the new time and no longer at the old one. **Back to the shipped
+  schedule** removes it. A workflow whose file has no schedule cannot be given
+  one here, and a schedule the deployment sets is only shown. If somebody
+  changed the schedule while you had the form open, yours is not saved over
+  it: the row says what it is now.
+
+You can also ask for it in your chat with the main agent: "pause the order-flow
+workflow", "run the nightly report at 7 in London time".
+
+What you set is kept in `<workspace>/brain/workflows/`, apart from the
+workflow's own file, so it survives a restart and a plugin update. Each change
+is in the audit log, as `workflow.pause`, `workflow.resume`, `workflow.run`,
+`workflow.reschedule` or `workflow.use_shipped_schedule`.
+
 ## What an agent knows about where it is
 
 Every interactive turn, and every scheduled run that builds a preamble, carries

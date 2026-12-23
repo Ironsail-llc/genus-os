@@ -147,7 +147,7 @@ def _operator_identity() -> str:
 
 
 def _cmd_workflow_list() -> int:
-    """List loaded workflow definitions."""
+    """List loaded workflow definitions, with the triggers in force."""
     from robothor.engine.config import EngineConfig
     from robothor.engine.workflow import WorkflowEngine
 
@@ -166,11 +166,13 @@ def _cmd_workflow_list() -> int:
     print("-" * 90)
     for wf in workflows:
         trigger_strs = []
-        for t in wf.triggers:
+        for t in engine.triggers(wf):
             if t.type == "hook":
                 trigger_strs.append(f"hook:{t.stream}.{t.event_type}")
             elif t.type == "cron":
-                trigger_strs.append(f"cron:{t.cron}")
+                trigger_strs.append(f"cron:{t.cron} ({t.timezone})")
+        if engine.edits.paused(wf.id):
+            trigger_strs.append("paused")
         print(f"{wf.id:<25} {wf.name:<30} {len(wf.steps):<8} {', '.join(trigger_strs)}")
 
     print(f"\n{len(workflows)} workflows configured")

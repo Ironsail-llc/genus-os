@@ -118,6 +118,10 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     # other row; neither the tenant nor an id comes from a caller, and the answer
     # goes to an owner or admin of this tenant only.
     "robothor/engine/operator_access.py::named": 1,
+    # The events a paused workflow keeps, in this engine's OWN tenant: every caller
+    # (the hook backlog, the pause, the page's list) passes its config's, and no
+    # tool takes a tenant for it.
+    "robothor/engine/workflow_waiting.py::_cursor": 1,
     # deep_reason's memory helpers and its whole inner-code session, in the
     # run's OWN tenant: DeepReasonConfig.
     # tenant_id is ctx.tenant_id (deep_reason is in neither cross-tenant

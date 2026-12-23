@@ -32,11 +32,11 @@ Two properties this file is built around:
   targets), and the agent id is validated here as well as in the engine, so a
   hostile id never becomes part of an engine URL.
 * **An engine that cannot answer is a sentence, not a traceback.** A refusal
-  the engine DECIDED (404, 409, 422, with its ``detail``) reaches the browser
-  unchanged — the validator's codes travel in it. Anything else — the engine
-  unreachable, or refusing the bridge's own credential — is a 502 with a fixed
-  message. An engine 401/403 passed through would read as "you are not
-  allowed" to an operator who is.
+  the engine DECIDED (403, 404, 409, 422, with its ``detail``) reaches the
+  browser unchanged — the validator's codes travel in it. Anything else — the
+  engine unreachable, or refusing the bridge's own credential, which it does
+  without a ``detail`` — is a 502 with a fixed message: passed through, it would
+  read as "you are not allowed" to an operator who is.
 """
 
 from __future__ import annotations
@@ -129,7 +129,7 @@ async def _forward(
     if status == 404 and detail == _NO_ROUTE:
         logger.warning("The engine has no manifest administration routes; upgrade it")
         raise HTTPException(status_code=502, detail=OLD_ENGINE)
-    if detail is not None and status not in (401, 403):
+    if detail is not None and status != 401:
         raise HTTPException(status_code=status, detail=detail)
     logger.warning("Agent-manifest engine call answered %d", status)
     raise HTTPException(status_code=502, detail=ENGINE_UNAVAILABLE)

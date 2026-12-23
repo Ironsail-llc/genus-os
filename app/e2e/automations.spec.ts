@@ -161,6 +161,9 @@ async function setupMocks(page: Page): Promise<Recorded> {
   );
   await page.route("**/api/bridge/api/approvals", (route) => json(route, { count: 0, pending: [] }));
   await page.route("**/api/bridge/api/workflows", (route) => json(route, []));
+  await page.route("**/api/bridge/api/workflows/state", (route) =>
+    json(route, { workflows: [], you: "" })
+  );
   await page.route("**/api/bridge/api/integrations/n8n/**", (route) =>
     json(route, {
       status: "not_configured",

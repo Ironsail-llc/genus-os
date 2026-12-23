@@ -1824,16 +1824,18 @@ An agent can start the instance's declared workflows and report on them from a
 chat, instead of asking the operator to open the dashboard.
 
 - `list_workflows` returns each loaded workflow: id, name, description, its
-  triggers (cron schedule, or the stream and event type it listens on), the
-  last run's status, start time and trigger, and how many runs failed or timed
-  out in the last 7 days.
+  triggers (the cron schedule in force with its time zone, or the stream and
+  event type it listens on), `paused` with the reason when it is, the last
+  run's status, start time and trigger, and how many runs failed or timed out
+  in the last 7 days.
 - `run_workflow` takes `workflow_id`, an optional `payload` object and
   `wait_seconds` (0–120). The run's steps see the payload as
   `{{ event.payload.<key> }}`, the same shape a hook-triggered run gets. The run
   always goes on in the background; the call only waits for it. It returns
   `{status: "started", run_id}` while the run is still going, `{status, run_id,
   error_message}` once it has finished, `{status: "already_running"}` when a
-  run of that workflow is in progress, and `{error: "unknown_workflow"}` for an
+  run of that workflow is in progress, `{status: "paused", reason}` when an
+  admin has paused it, and `{error: "unknown_workflow"}` for an
   id that is not loaded. With `wait_seconds: 0` it still waits about 2 seconds,
   so a run refused at once is not reported as started. A run that stops at an
   approval step returns `awaiting_approval`; it goes on once someone decides
@@ -1873,6 +1875,33 @@ a tenant-scoped `role_permissions` row.
 declared: a fixed, repeatable pipeline with its own steps, timeout and run
 history. Use `spawn_agent` for open-ended work that one agent should reason
 through.
+
+### Pausing and rescheduling a workflow: `pause_workflow`, `resume_workflow`, `reschedule_workflow`
+
+What the buttons under **Automations** do, for an owner or admin who asks the
+main agent for it in a chat of their own. Who may is the same check, at every
+call, as for
+[correcting an agent](#correcting-an-agent-read_agent_instructions-update_agent_instructions-restore_agent_instructions);
+anybody and anything else is refused with the reason. Migration 200 also denies
+them to the `service`, `user` and `member` roles.
+
+- `pause_workflow(workflow_id)`: nothing starts the workflow until it is
+  resumed. Events that arrive are kept; a run that is going finishes.
+- `resume_workflow(workflow_id)`: the events that waited run first, once each,
+  in the order they arrived.
+- `reschedule_workflow(workflow_id, cron, timezone)`: another schedule for a
+  workflow that has one, checked before it is saved and in force at once. An
+  empty `cron` goes back to the schedule in the workflow's file.
+
+Each answers what the page shows for the workflow afterwards: who paused or
+resumed it and when, how many events wait and since when, the schedule in force
+and the next run. A refused change answers `{error}` and changes nothing. The
+audit log has the same events as for the page.
+
+**Which to use.** `pause_workflow` stops a workflow from starting;
+`run_workflow` starts one run now, and is refused while the workflow is paused.
+To change what a workflow does, change its file. See
+[Agents](enterprise/04-agents.md#pausing-running-and-rescheduling-a-workflow).
 
 ### Correcting an agent: `read_agent_instructions`, `update_agent_instructions`, `restore_agent_instructions`
 
@@ -2634,7 +2663,7 @@ agent's own allow-set is the authoritative answer. The families:
 | Child tenants | [`org_overview`, and `tenant` / `dry_run` on CRM and run tools](#child-tenants-org_overview-the-tenant-argument-and-dry_run) |
 | A child company's own tools | [`org_tools`, `org_tool_read`, `org_tool_write`](#a-child-companys-own-tools-org_tools-org_tool_read-org_tool_write) |
 | Sub-agents | `spawn_agent`, `spawn_agents` (only with `can_spawn_agents`) |
-| Workflows | [`list_workflows`, `run_workflow`, `workflow_runs`](#workflows-list_workflows-run_workflow-workflow_runs) |
+| Workflows | [`list_workflows`, `run_workflow`, `workflow_runs`](#workflows-list_workflows-run_workflow-workflow_runs), and the main agent's [`pause_workflow`, `resume_workflow`, `reschedule_workflow`](#pausing-and-rescheduling-a-workflow-pause_workflow-resume_workflow-reschedule_workflow) |
 | Workspaces | [`room_create`, `room_update`, `room_list`, `room_read`, …](#workspaces-room_) (the main agent's) |
 | Vision | `view_image`, `analyze_image` (image files — see above); `look`, `who_is_here` (a real camera) |
 | Desktop | `desktop_*` (a real screen) |
@@ -2807,10 +2836,10 @@ A handler that refuses builds its payload with
 Every agent's system prompt carries
 a "What you can do here" block after its instruction and bootstrap files: the
 capabilities its granted tools give it (`exec`, `write_files`, `git_pr`,
-`coding_jobs`, `browser`, `spawn`, `vault_set`, `send_mail`, and `host_exec` and
-`agent_instructions` for `main`), and for each one it lacks, the gate and the
-unlock (a manifest key, or
-a setting such as `ROBOTHOR_CODING_REPO_ROOTS` or `ROBOTHOR_HOST_EXEC_SOCKET`).
+`coding_jobs`, `browser`, `spawn`, `vault_set`, `send_mail`, and `host_exec`
+and `operator_access` for `main`), and for each one it lacks, the gate and the
+unlock (a manifest key, or a setting such as `ROBOTHOR_CODING_REPO_ROOTS` or
+`ROBOTHOR_HOST_EXEC_SOCKET`).
 `vault_set` is listed as available when the manifest declares
 `credentials: operator` under `v2:`, or, for the default chat agent, in an
 owner's or admin's own chat where the build has credential intake. Coding jobs

@@ -9,7 +9,8 @@ in turn, so a high count means work is waiting, not lost. The detail line also
 says what is waiting now, per workflow: the backlog's depth and the age of its
 oldest event. A backlog whose oldest event has waited longer than the look-back
 period fails the check (a ``warning``) whatever the count: that workflow is not
-keeping up with what feeds it.
+keeping up with what feeds it. Unless an admin has paused it: then its events
+wait on purpose, and the line says so.
 
 It alerts in two tiers, following :mod:`robothor.engine.alerts`, where only
 ``critical`` pages and ``warning`` becomes an alert-digest row: past the warn
@@ -174,9 +175,12 @@ async def _verdict(
     except Exception as exc:  # noqa: BLE001 - the deferral count still stands
         logger.warning("doctor: could not read the workflow backlogs: %s", exc)
         waiting = None
-    backlog = _backlog_note(waiting)
+    paused = await ctx.run_blocking(lambda: _paused(ctx, list(waiting or {})))
+    backlog = _backlog_note(waiting, paused)
     stale = sorted(
-        name for name, (_, oldest) in (waiting or {}).items() if oldest > LOOKBACK_SECONDS
+        name
+        for name, (_, oldest) in (waiting or {}).items()
+        if oldest > LOOKBACK_SECONDS and name not in paused
     )
 
     total = sum(counts.values())
@@ -202,7 +206,15 @@ async def _verdict(
     return fail(detail)
 
 
-def _backlog_note(waiting: dict[str, tuple[int, float]] | None) -> str:
+def _paused(ctx: DoctorContext, workflow_ids: list[str]) -> set[str]:
+    from robothor.engine.workflow_edits import WorkflowEdits
+
+    edits = WorkflowEdits(ctx.workspace)
+    edits.load()
+    return {i for i in workflow_ids if edits.paused(i) is not None}
+
+
+def _backlog_note(waiting: dict[str, tuple[int, float]] | None, paused: set[str]) -> str:
     """What waits in the workflow backlogs now, deepest first, for the detail line."""
     if waiting is None:
         return "backlog unreadable"
@@ -210,7 +222,8 @@ def _backlog_note(waiting: dict[str, tuple[int, float]] | None) -> str:
         return "nothing waiting in the workflow backlogs"
     deepest = sorted(waiting.items(), key=lambda item: (-item[1][0], item[0]))[:TOP_WORKFLOWS]
     named = ", ".join(
-        f"{name}: {depth} waiting, oldest {int(oldest)}s" for name, (depth, oldest) in deepest
+        f"{name}: {depth} waiting, oldest {int(oldest)}s" + (" (paused)" if name in paused else "")
+        for name, (depth, oldest) in deepest
     )
     return f"backlog -- {named}"
 

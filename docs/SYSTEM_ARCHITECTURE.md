@@ -453,6 +453,7 @@ Two databases on the same instance:
 | `room_editions` | What a room's run published for a period: blocks (dashboard components), suggestions, provenance, status `building`/`published`/`failed`, `preview` for a run only its requester sees, `seq` (build order, the stable number) and `published_seq` (publish order, never on a preview; read marks and unread counts use it). A partial unique index keeps one non-preview `building` row per period, so concurrent requests share a build. Tenant RLS |
 | `room_tasks` | CRM tasks linked to a room (`subject`, `suggestion` or `linked`), and who accepted or dismissed each, once. A suggestion key is unique per room (migration 172). Tenant RLS |
 | `room_member_removals` | Who was removed from a room, by whom (migration 172). Opening a task lets its human assignee join the task's room, never someone removed from it; only an explicit share (`dal.share_member`, from `definition.share_room`) clears the row; a plain `add_member` or a self-join never does. Moves with the room. Tenant RLS |
+| `workflow_waiting_events` | The events a paused workflow keeps (migration 200): one row per (tenant, workflow, source stream and entry), with the event's fields and when it arrived. Written before the event is acknowledged (while the database does not answer, put aside in Redis first and written afterwards), moved to the workflow's backlog in Redis oldest first once it is resumed, and deleted when Redis has them on its disk. No limit. A workload move is refused while a tenant has any. Tenant RLS |
 | `remote_tool_requests` | The remote-tool request ledger (migration 184): one row per `(tenant_id, request_id)` of a write a parent tenant's agent ran here, `running` before the tool runs and `done` with the answer after, with the tool and a digest of its arguments. A `done` request answers again from its row only for the same tool and arguments (otherwise `remote_request_mismatch`); a `running` one is never run again. Untouched by a workload move. Tenant RLS |
 
 ### Canonical schema lifecycle
@@ -1248,6 +1249,17 @@ read only through routes for owners and admins, and never cached:
 | `GET /api/workflows/{workflow_id}/runs` | bridge (operator) | the workflow's recent runs, with `steps_completed`, `steps_failed`, `steps_skipped` |
 | `GET /api/workflows/{workflow_id}/runs/{run_id}` | bridge (operator) | the same step detail as the engine route; 404 for a run of another workflow |
 
+What an admin sets for a workflow goes through the bridge to the engine that
+runs it. The bridge requires a tenant owner or admin, names the signed-in person
+to the engine and audits the change (`workflow.*`); the engine checks that
+account again:
+
+| Bridge route | Does |
+|-------|---------|
+| `GET /api/workflows/state` | each workflow's pause, waiting events and schedule, and `you`, the account asking |
+| `POST /api/workflows/{workflow_id}/pause`, `.../resume`, `.../run` | pause, resume, or start one run, recorded as started by that person and run under the workflow's own service identity |
+| `PUT` / `DELETE /api/workflows/{workflow_id}/schedule` | set another cron expression and time zone, or go back to the one in the file. `written_from` is the `stamp` of the schedule the change was made from; 409 when another one is in force by now |
+
 #### Engine admin routes
 
 Everything under `/api/admin` requires the `engine:control` scope
@@ -1259,6 +1271,7 @@ under that prefix inherits the requirement rather than having to remember it.
 | `GET /api/admin/providers`, `POST .../{id}/test`, `GET /api/admin/models`, `POST /api/admin/secrets/reload` | `admin_providers.py` | Credentials, the model catalogue, a real test completion |
 | `GET /api/admin/defaults`, `PUT /api/admin/defaults`, `POST /api/admin/defaults/reload` | `admin_providers.py` | The fleet default model block in `_defaults.yaml`. `PUT` is the only writer: it validates the ids against the engine's catalogue, replaces `model.primary` / `model.fallbacks` atomically (every other key survives) in the engine's manifest dir, and reloads before it answers. The bridge's `PATCH /api/providers/defaults` (the Providers page) and the setup wizard proxy to it, because the bridge may have no workspace volume. `reload` is for a file changed by hand on the engine's volume |
 | `POST /api/admin/scheduler/reconcile` | `admin_scheduler.py` | Re-derive the job set; answers `{added, replaced, refreshed, pruned, blocked, clean}`, or 503 when this process holds no scheduler |
+| `GET /api/admin/workflows`, `POST .../{id}/pause`, `.../resume`, `.../run`, `PUT` / `DELETE .../{id}/schedule` | `admin_workflows.py` | What an owner or admin sets for a workflow (`workflow_control.py`; kept by `workflow_edits.py`, put in force by `workflow_schedule.py`). The bridge names the person in `requested_by`, a person's own token is that person; anyone who is not an active owner or admin gets 403. 409 with the reason for a run of a paused or running workflow, and for a schedule that cannot be changed; 422 for one the scheduler refuses; 503 when this engine runs no workflows |
 | `GET /api/admin/tools` | `admin_scheduler.py` | The registered tool names a manifest may name. The bridge's manifest validator reads this rather than importing `ToolRegistry`, because only the engine process knows what its plugins contributed |
 | `GET /api/admin/agents/{id}/tools`, `GET /api/admin/mcp/servers` | `admin_tools.py` | What an agent can reach, for the chat's Tools dialog: its tools grouped by source (core, plugin distribution, MCP server, opt-in) with its manifest's allow and deny lists, 404 for an unknown agent; and the MCP servers with health and a tool count, never `command` or `url` |
 | `POST /api/admin/approvals/escalation/{id}` | `admin_approvals.py` | Settle a pending permission escalation. The request is an `asyncio.Event` in **this** process, so the bridge proxies here rather than writing a row; 404 when the prompt is gone (timed out, already decided, previous process), 503 when this engine holds no manager |

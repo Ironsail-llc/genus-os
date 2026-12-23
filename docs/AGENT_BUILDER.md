@@ -428,6 +428,39 @@ is the signal. Each at most once an hour, an undelivered page every ten
 minutes; see [Deployment](deployment.md#what-it-checks).
 A run resumed after an approval step always waits.
 
+#### What an admin can set without editing the file
+
+An owner or admin pauses, resumes, runs and reschedules a workflow under
+**Automations**, or by asking the main agent
+([Agents](enterprise/04-agents.md#pausing-running-and-rescheduling-a-workflow)).
+Nothing in the workflow's file changes. What they set is kept beside it, in
+`brain/workflows/<id>.pause.json` and `<id>.schedule.json`, and holds at once,
+after a restart and after a newer version of the file.
+
+* **Paused.** `WorkflowEngine.execute` starts no run, whoever asks, and answers
+  a `skipped` run with the reason. A run in progress finishes, and so does one
+  that waits for an approval. The workflow's events are kept in the database
+  (`workflow_waiting_events`), without a limit, before the engine acknowledges
+  them; this also holds for a workflow that otherwise drops events while it is
+  busy. While the database does not answer they are put aside in Redis
+  (`robothor:workflow:aside:<tenant>:<workflow>`) and written to it afterwards.
+  Those already in its backlog in Redis stay there. On resume the backlog runs
+  on, then the kept events go back to it, oldest first.
+* **Changed by an update while paused.** The waiting events still run after the
+  resume when the new version of the file has no `hook` trigger any more. When
+  the workflow is gone or has another id, they are kept, and a warning in the
+  engine's log says at every start how many wait for which id.
+* **Another schedule.** It takes the place of every `cron` trigger in the file;
+  the other triggers stay. A workflow without a `cron` trigger cannot be given
+  one, and one whose schedule the deployment sets cannot be given another.
+* **More than one engine.** A change made through one replica holds on the
+  others: each reads the files again before it starts a run, and every few
+  seconds for the schedule.
+
+A pause file that cannot be read holds the workflow, and the page says so; a
+schedule file that cannot be read leaves the workflow on the schedule in its
+own file, with an error in the log.
+
 #### Asking a human mid-workflow
 
 An `approval` step suspends the run until a person decides. The run stops

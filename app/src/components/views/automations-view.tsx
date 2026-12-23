@@ -61,6 +61,7 @@ export function AutomationsView({
   // The engine's half of a manifest write, kept per row beside the note.
   const [rowReconcile, setRowReconcile] = useState<Record<string, string>>({});
   const [rowWarnings, setRowWarnings] = useState<Record<string, string>>({});
+  const [refreshed, setRefreshed] = useState(0);
 
   const canWrite = isOperatorRole(role);
   const readOnly = !roleLoading && !canWrite;
@@ -198,7 +199,10 @@ export function AutomationsView({
           variant="outline"
           size="sm"
           data-testid="automations-refresh"
-          onClick={reload}
+          onClick={() => {
+            reload();
+            setRefreshed((n) => n + 1);
+          }}
         >
           <RefreshCw aria-hidden />
           Refresh
@@ -272,7 +276,7 @@ export function AutomationsView({
         ))}
       </div>
 
-      <WorkflowsSection visible={visible} />
+      <WorkflowsSection visible={visible} canWrite={canWrite} refreshed={refreshed} />
       <N8nSection visible={visible} />
     </div>
   );
