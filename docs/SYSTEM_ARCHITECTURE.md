@@ -1256,9 +1256,11 @@ account again:
 
 | Bridge route | Does |
 |-------|---------|
-| `GET /api/workflows/state` | each workflow's pause, waiting events and schedule, and `you`, the account asking |
+| `GET /api/workflows/state` | each workflow's pause, waiting events and schedule, whose edit of its text is in use, and `you`, the account asking |
 | `POST /api/workflows/{workflow_id}/pause`, `.../resume`, `.../run` | pause, resume, or start one run, recorded as started by that person and run under the workflow's own service identity |
 | `PUT` / `DELETE /api/workflows/{workflow_id}/schedule` | set another cron expression and time zone, or go back to the one in the file. `written_from` is the `stamp` of the schedule the change was made from; 409 when another one is in force by now |
+| `GET /api/workflows/{workflow_id}/text`, `.../text/history`, `.../text/history/{stamp}` | the text in use beside the one the workflow ships with; its versions, newest first; one version with its text |
+| `PUT` / `DELETE /api/workflows/{workflow_id}/text`, `POST .../text/restore` | save another text, go back to the shipped one, or restore a version. `read_stamp` is the one of the text the change was made from; 409 when another text is in use by now, 422 with the reason and the line for a text that would not run. The audit row has the length or the version, never the text |
 
 #### Engine admin routes
 
