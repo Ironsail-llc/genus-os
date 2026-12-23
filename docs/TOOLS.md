@@ -1874,6 +1874,101 @@ declared: a fixed, repeatable pipeline with its own steps, timeout and run
 history. Use `spawn_agent` for open-ended work that one agent should reason
 through.
 
+### Correcting an agent: `read_agent_instructions`, `update_agent_instructions`, `restore_agent_instructions`
+
+An owner or admin tells the main agent in the chat what an agent did wrong, and
+the main agent rewrites that agent's standing instructions: the text it follows
+on every run on top of the instruction file it ships with
+([AGENT_BUILDER.md](AGENT_BUILDER.md#standing-instructions-from-the-operator)).
+The file, its history and its limits are the ones of the agent's panel in the
+dashboard, and the agent's next run follows a change from either place without a
+restart. A panel that was already open shows a change made in the chat when it is
+opened again, or when Save is pressed: that save is refused, says who changed the
+text and keeps what was typed.
+
+- `read_agent_instructions` takes `agent_id`. It returns the `text`, who saved it
+  and when, up to ten `earlier_versions` (the `version`, who saved it, when and
+  why) and a `read_stamp`. For a text that was edited on the server or by a
+  script, `saved_by` is "changed outside Genus". A text that holds something
+  shaped like a password or a key is not returned: the model would see it blanked
+  out and save it that way. It can still be edited in the dashboard.
+- `update_agent_instructions` takes `agent_id`, the whole new `text`, a `reason`
+  of one sentence and the `read_stamp` of the read the text was written from. It
+  is refused when somebody changed the text since that read, when the text is
+  over 20,000 characters or would push the agent's prompt past the engine's
+  limit, and when the agent runs a pinned release, which does not read it. Over
+  4,000 characters it saves and returns a `warning`. An empty text removes the
+  standing instructions; one of only spaces is refused.
+- `restore_agent_instructions` takes `agent_id`, a `version` and the `read_stamp`
+  of the read that listed it, and saves that text again as a new version. It too
+  is refused when somebody changed the text since that read.
+
+**Who may.** An owner or admin of the tenant whose agents the engine runs, or of
+a company above it who switched in, while the main agent answers a message they
+sent it themselves in a chat of their own: in the dashboard, on Telegram or in
+the IDE. The engine checks this at every call
+(`robothor/engine/operator_access.py`) and reads the person's role again each
+time, so one taken away during the conversation counts at once. Anybody and
+anything else gets a refusal with the reason (gate `role`, name
+`operator_access`):
+
+- a member, and a sender on Slack or a plugin channel;
+- a shared workspace, a group chat and somebody else's conversation: other
+  people's words are in front of the model there too;
+- another agent, a sub-agent the main agent started, a schedule, a webhook, a
+  workflow and a benchmark;
+- a run that was resumed or continued without the person, and one that somebody
+  else wrote into while it was working.
+
+Only the main agent is offered the tools; naming one in another agent's manifest
+adds nothing. Migration 199 also denies them to the `service`, `user` and
+`member` roles. Each save is audited as
+`helm.agent_manifest.operator_instructions`, with the character count and the
+run, never the text.
+
+**The other tools are refused them.** `write_file`, `exec`, `execute_code`,
+`desktop_launch`, the commands of an experiment or a coding job and the shell of
+`deep_reason` are refused `brain/agents/<id>.d/operator.md` and its `.history/`,
+for every agent and whoever asks (gate `policy`, name `operator_instructions`,
+`robothor/engine/operator_paths.py`). `read_file` reads them, and other files in
+the same directory are written as before. A command is judged by what it says:
+
+- One that names them, by path, variable, link, wildcard or after a `cd`, may
+  only read (`cat`, `grep`, `ls` and the like). A redirect or a copy in the same
+  command counts as a write, wherever it goes.
+- One that writes and is given the agent's `.d` directory itself is refused; to
+  add another file there, name that file. So is one that removes, moves or copies
+  over a directory above it (`rm -rf brain`).
+- One that changes what a search or a loop through those directories turns up is
+  refused (`find brain -delete`, `grep -rl … brain | xargs sed -i`), unless the
+  search is for other names (`find . -name '*.tmp' -delete`). A command beside it
+  that is not given what was found runs (`ls -la . && mkdir out`).
+- A Python snippet that names them or the directory does not start, even to read.
+  A command that it runs is judged like one given to `exec`.
+- A command in backticks counts as one that runs, also in a note that a command
+  writes: one that says "Use `ls` to see what is there" is refused. Write such a
+  note with `write_file`.
+
+These are the usual ways, and not all of them. What is not seen:
+
+- a script written earlier, an unpacked archive, a `git checkout`;
+- a loop in Python over a folder above them, or a path put together at run time;
+- names that a search found and that reach the next command in a less usual way
+  than a pipe, a variable, a file or a `$(…)`;
+- text typed into an open terminal by the desktop tools, a connected MCP server
+  that writes files, and the Python that `deep_reason`'s inner model writes, which
+  runs inside the engine
+  ([below](#whose-memory-every-entry-point-acts-as-the-callers-tenant)).
+
+Such a change is shown as "changed outside Genus", at once and without a name, and
+Restore undoes it, unless the script rewrote every kept version as well. Give
+these tools only to agents you trust with that.
+
+**Which to use.** Use `update_agent_instructions` for what an agent should do
+every time. A fact about one customer or one case belongs in memory
+(`store_memory`) or on the record itself. An agent's tools, model and schedule
+are changed in its panel in the dashboard.
+
 ### Workspaces (`room_*`)
 
 A workspace (code: a *room*) is a company-owned conversation below a person's
@@ -2642,8 +2737,9 @@ A refusal is a control declining the call, not the tool failing. Every refusal
 keeps its `error` text. The engine's refusals (plan mode, `tools_allowed`, the wrap-up window, a pre-tool-use hook,
 a guardrail, RBAC for a chat or a scheduled run, a forked task's whitelist,
 `config_get`/`config_set` for a non-owner, `config_set apply=true` without host
-exec, `send_file` to another chat, and every GitHub tool without
-`GITHUB_TOKEN`) also carry:
+exec, `send_file` to another chat, an agent's standing instructions for anybody
+but an owner or admin in their own chat, a file tool or command that would write
+them, and every GitHub tool without `GITHUB_TOKEN`) also carry:
 
 | Key | Meaning |
 |---|---|
@@ -2711,8 +2807,9 @@ A handler that refuses builds its payload with
 Every agent's system prompt carries
 a "What you can do here" block after its instruction and bootstrap files: the
 capabilities its granted tools give it (`exec`, `write_files`, `git_pr`,
-`coding_jobs`, `browser`, `spawn`, `vault_set`, `send_mail`, and `host_exec` for
-`main`), and for each one it lacks, the gate and the unlock (a manifest key, or
+`coding_jobs`, `browser`, `spawn`, `vault_set`, `send_mail`, and `host_exec` and
+`agent_instructions` for `main`), and for each one it lacks, the gate and the
+unlock (a manifest key, or
 a setting such as `ROBOTHOR_CODING_REPO_ROOTS` or `ROBOTHOR_HOST_EXEC_SOCKET`).
 `vault_set` is listed as available when the manifest declares
 `credentials: operator` under `v2:`, or, for the default chat agent, in an

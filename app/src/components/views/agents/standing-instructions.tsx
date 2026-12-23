@@ -22,6 +22,10 @@ import { readBridgeReply } from "@/lib/bridge/read-reply";
  * with, from its next run. Every save is kept: History lists who saved each
  * version and when, shows what restoring one would change, and Restore is a
  * normal save of that version's text.
+ *
+ * The main agent changes the same text in the chat. A save says which text it
+ * was written from, and one that would replace somebody else's is refused: the
+ * box keeps what was typed, and the page says who it was.
  */
 
 const BRIDGE = "/api/bridge";
@@ -37,6 +41,22 @@ function when(iso: string | null | undefined): string {
   return Number.isNaN(date.getTime())
     ? iso
     : date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+const OUTSIDE = "Changed outside Genus";
+
+/** Who saved a version and when. Nobody's name on a text nobody saved here. */
+function savedBy(version: StandingVersion): string {
+  const who = version.nothing_yet ? "Nothing yet" : version.actor || OUTSIDE;
+  return [who, when(version.at)].filter(Boolean).join(" · ");
+}
+
+function changedBy(doc: StandingInstructionsDoc): string {
+  const moment = when(doc.last_change?.at);
+  const at = moment ? ` on ${moment}` : "";
+  return doc.last_change?.actor
+    ? `${doc.last_change.actor} changed these instructions${at}`
+    : `These instructions were changed outside Genus${at}`;
 }
 
 interface Compared {
@@ -55,6 +75,8 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [history, setHistory] = useState<StandingVersion[] | null>(null);
   const [compared, setCompared] = useState<Compared | null>(null);
+  /** What somebody else saved since this panel read the text. */
+  const [newer, setNewer] = useState<StandingInstructionsDoc | null>(null);
 
   const loadHistory = useCallback(async () => {
     try {
@@ -100,13 +122,21 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
     setError(null);
     setNotice(null);
     try {
-      const body: Record<string, string> = { text: next };
+      const body: Record<string, string> = { text: next, read_stamp: saved?.read_stamp ?? "" };
       if (restoredFrom) body.restored_from = restoredFrom;
       const res = await fetch(base, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
+      if (res.status === 409) {
+        const now = await fetch(base);
+        if (now.ok) {
+          setNewer((await now.json()) as StandingInstructionsDoc);
+          if (historyOpen) void loadHistory();
+          return;
+        }
+      }
       if (!res.ok) {
         setError(await readBridgeReply(res));
         return;
@@ -115,6 +145,7 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
       setSaved(doc);
       setText(doc.text ?? next);
       setCompared(null);
+      setNewer(null);
       const done = restoredFrom ? "Restored." : "Saved.";
       setNotice(doc.pinned ? done : `${done} The agent uses it from its next run.`);
       if (historyOpen) void loadHistory();
@@ -123,6 +154,12 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
     } finally {
       setBusy(false);
     }
+  }
+
+  /** Once it was shown, a save may replace it. A box nobody typed in takes it. */
+  function showNewer(doc: StandingInstructionsDoc) {
+    if (text === saved?.text) setText(doc.text);
+    setSaved(doc);
   }
 
   async function compare(stamp: string) {
@@ -149,6 +186,8 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
   const tooLong = text.length > STANDING_MAX_CHARS;
   const changed = saved !== null && text !== saved.text;
   const unreadable = saved !== null && saved.readable === false;
+  const last = saved?.last_change;
+  const outside = Boolean(last && !last.actor && !last.nothing_yet);
 
   return (
     <div className="flex flex-col gap-1" data-testid="standing-instructions">
@@ -193,9 +232,9 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
         >
           {`${NUMBER.format(text.length)} / ${NUMBER.format(STANDING_MAX_CHARS)}`}
         </span>
-        {saved?.updated_at ? (
+        {outside || saved?.updated_at ? (
           <span className="text-[11px] text-muted-foreground">
-            {`Last saved ${when(saved.updated_at)}`}
+            {`${outside ? OUTSIDE : "Last saved"} ${when(saved?.updated_at)}`}
           </span>
         ) : null}
       </div>
@@ -208,6 +247,40 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
         <p className="text-xs text-destructive" data-testid="standing-instructions-error">
           {error}
         </p>
+      ) : null}
+      {newer ? (
+        <div
+          aria-live="polite"
+          className="flex flex-col items-start gap-2 rounded-md border border-border bg-background p-3 text-xs"
+          data-testid="standing-instructions-changed"
+        >
+          <p className="text-foreground">
+            {`${changedBy(newer)}, after you opened them here. Nothing was saved, and what you typed is still in the box.`}
+          </p>
+          {saved === newer ? (
+            <>
+              <pre
+                data-testid="standing-instructions-newer"
+                className="max-h-64 w-full overflow-auto rounded-md border border-border bg-card p-2.5 font-mono text-[11px] whitespace-pre-wrap"
+              >
+                {newer.text || "(empty)"}
+              </pre>
+              <p className="text-muted-foreground">
+                This is the text in force. Save replaces it with the one in the box; History keeps
+                both.
+              </p>
+            </>
+          ) : (
+            <Button
+              variant="outline"
+              size="xs"
+              data-testid="standing-instructions-show-new"
+              onClick={() => showNewer(newer)}
+            >
+              Show the new text
+            </Button>
+          )}
+        </div>
       ) : null}
 
       <div>
@@ -233,17 +306,19 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
             <ul className="flex flex-col gap-1">
               {history.map((version) => (
                 <li
-                  key={version.stamp}
-                  data-testid={`standing-instructions-version-${version.stamp}`}
+                  key={version.stamp || "now"}
+                  data-testid={`standing-instructions-version-${version.stamp || "now"}`}
                   className="flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
                   <span className="text-foreground">
-                    {`${version.actor || "Edited outside the dashboard"} · ${when(version.at)}`}
+                    {savedBy(version)}
                     <span className="text-muted-foreground">{` · ${NUMBER.format(version.chars)} characters`}</span>
                   </span>
-                  <Button variant="outline" size="xs" onClick={() => void compare(version.stamp)}>
-                    Compare
-                  </Button>
+                  {version.stamp ? (
+                    <Button variant="outline" size="xs" onClick={() => void compare(version.stamp)}>
+                      Compare
+                    </Button>
+                  ) : null}
                 </li>
               ))}
             </ul>

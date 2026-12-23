@@ -57,12 +57,17 @@ async def get_operator_instructions(agent_id: str, request: Request) -> dict[str
 async def put_operator_instructions(
     agent_id: str, body: OperatorTextRequest, request: Request
 ) -> dict[str, Any]:
-    """Save them. A restore is this, with the stamp it restored."""
+    """Save them. A restore is this, with the stamp it restored. A 409: somebody
+    else saved since the page read them."""
     operator = require_tenant_admin(request)
     agent_id = manifests._safe_id(agent_id)
     restored = _stamp(body.restored_from) if body.restored_from is not None else None
     details: dict[str, Any] = {"chars": len(body.text), "restored_from": restored}
-    payload = {"text": body.text, "actor": operator.removeprefix("operator:")}
+    payload = {
+        "text": body.text,
+        "read_stamp": body.read_stamp,
+        "actor": operator.removeprefix("operator:"),
+    }
     path = manifests._engine_path(agent_id, _ACTION)
     result = await manifests._forward_write(
         request, EVENT, agent_id, "PUT", path, payload, **details

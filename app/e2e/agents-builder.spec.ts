@@ -345,13 +345,22 @@ test.describe("Agents › the builder", () => {
     const base = "**/api/bridge/api/agent-manifests/invoice-chaser/operator-instructions";
     await page.route(base, (route) => {
       if (route.request().method() === "PUT") {
-        const body = route.request().postDataJSON() as { text: string };
+        const body = route.request().postDataJSON() as { text: string; read_stamp: string };
+        if (body.read_stamp !== versions[0].stamp) {
+          return json(route, { detail: "these standing instructions changed" }, 409);
+        }
         saves.push(body);
         const stamp = `20261221T10000${versions.length}.000000Z`;
         versions.unshift({ stamp, actor: "operator", at: "2026-12-21T10:00:00+00:00", text: body.text });
       }
-      const current = versions[0];
-      return json(route, { id: "invoice-chaser", text: current.text, updated_at: current.at });
+      const { text, at, stamp, actor } = versions[0];
+      return json(route, {
+        id: "invoice-chaser",
+        text,
+        updated_at: at,
+        read_stamp: stamp,
+        last_change: { stamp, actor, at, chars: text.length },
+      });
     });
     await page.route(`${base}/history`, (route) =>
       json(route, {
@@ -386,8 +395,36 @@ test.describe("Agents › the builder", () => {
     await page.locator('[data-testid="standing-instructions-restore"]').click();
     await expect(text).toHaveValue("Copy Bob on every reply.");
     expect(saves).toEqual([
-      { text: "Copy Bob on every reply.\nNever chase on a Friday." },
-      { text: "Copy Bob on every reply.", restored_from: "20261120T090000.000000Z" },
+      {
+        text: "Copy Bob on every reply.\nNever chase on a Friday.",
+        read_stamp: "20261120T090000.000000Z",
+      },
+      {
+        text: "Copy Bob on every reply.",
+        restored_from: "20261120T090000.000000Z",
+        read_stamp: "20261221T100001.000000Z",
+      },
     ]);
+
+    // Somebody corrects the agent in the chat while this panel is open.
+    versions.unshift({
+      stamp: "20261222T090000.000000Z",
+      actor: "bob",
+      at: "2026-12-22T09:00:00+00:00",
+      text: "Never chase on a Friday.",
+    });
+    await text.fill("Sign off as the team.");
+    await page.locator('[data-testid="standing-instructions-save"]').click();
+    const said = page.locator('[data-testid="standing-instructions-changed"]');
+    await expect(said).toContainText("bob");
+    await expect(text).toHaveValue("Sign off as the team.");
+    expect(saves).toHaveLength(2);
+    await page.locator('[data-testid="standing-instructions-show-new"]').click();
+    await expect(page.locator('[data-testid="standing-instructions-newer"]')).toContainText(
+      "Never chase on a Friday."
+    );
+    await page.locator('[data-testid="standing-instructions-save"]').click();
+    await expect(said).toHaveCount(0);
+    expect(versions[0].text).toBe("Sign off as the team.");
   });
 });

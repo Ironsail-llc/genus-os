@@ -52,7 +52,7 @@ def lookup_user(telegram_user_id: str, tenant_id: str | None = None) -> dict[str
         value, expires_at = cached
         if time.monotonic() < expires_at:
             return value
-        del _cache[cache_key]
+        _cache.pop(cache_key, None)
 
     try:
         with get_connection() as conn:
@@ -91,6 +91,11 @@ def lookup_user(telegram_user_id: str, tenant_id: str | None = None) -> dict[str
 
     _cache[cache_key] = (None, time.monotonic() + _NEGATIVE_TTL_SECONDS)
     return None
+
+
+def forget_user(telegram_user_id: str, tenant_id: str | None = None) -> None:
+    """Drop one cached lookup, so the next one reads the row as it is now."""
+    _cache.pop((telegram_user_id, tenant_id), None)
 
 
 def clear_cache() -> None:

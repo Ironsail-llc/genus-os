@@ -15,6 +15,7 @@ from robothor.engine.tool_call_log import logged as _logged_tool_call
 from robothor.engine.tools.constants import (
     CORE_TOOLS,
     GOAL_TOOLS,
+    OPERATOR_ACCESS_TOOLS,
     OPT_IN_TOOLS,
     ROOM_TOOLS,
     SPAWN_TOOLS,
@@ -1192,6 +1193,11 @@ class ToolRegistry:
             names.extend(n for n in sorted(TOOL_NAMES) if n in self._schemas and n not in names)
             # The workspace tools are the main agent's, for every staff role.
             names.extend(n for n in sorted(ROOM_TOOLS) if n in self._schemas and n not in names)
+            names.extend(
+                n for n in sorted(OPERATOR_ACCESS_TOOLS) if n in self._schemas and n not in names
+            )
+        else:
+            names = [n for n in names if n not in OPERATOR_ACCESS_TOOLS]
 
         # A workspace run exists to publish: its tool is part of the toolset
         # for the agent the workspace uses (a manifest deny still wins).

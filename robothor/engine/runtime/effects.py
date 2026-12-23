@@ -78,13 +78,22 @@ READBACK_TOOLS: frozenset[str] = frozenset(
 HOST_LOCAL_TOOLS: frozenset[str] = frozenset({"exec", "execute_code", "browser", "write_file"})
 
 # Work inside the engine, not a write to an outside system: starting
-# sub-agents, and handing an agent a skill's text (invoke_skill, kept out of
-# the read-only table only so plan mode and the benchmark withhold it). Never
+# sub-agents, handing an agent a skill's text (invoke_skill, kept out of
+# the read-only table only so plan mode and the benchmark withhold it), and
+# saving an agent's standing instructions, which refuses a repeat by itself. Never
 # recorded as a fenced effect (effect_dispatch), so an engine stop inside the
 # call, or two runs of one workflow (one principal) making it at once, cannot
 # fence the principal's later calls. What a spawned agent sends outward is
 # recorded under its own run, as any agent's is.
-ENGINE_INTERNAL_TOOLS: frozenset[str] = frozenset({"spawn_agent", "spawn_agents", "invoke_skill"})
+ENGINE_INTERNAL_TOOLS: frozenset[str] = frozenset(
+    {
+        "spawn_agent",
+        "spawn_agents",
+        "invoke_skill",
+        "update_agent_instructions",
+        "restore_agent_instructions",
+    }
+)
 
 # Tools that report work rather than do it: escalate_case hands a case to the
 # caller's escalation agent, send_notification writes a note to another
