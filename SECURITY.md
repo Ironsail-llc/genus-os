@@ -61,13 +61,22 @@ control is operating in a deployed environment.
 
 ## Dependency Advisory Policy
 
-The Python dependency gate runs `pip-audit` without standing advisory
-exceptions. Dependency floors are raised when a fix is available, and any new
-advisory fails CI and release builds until it is remediated. If an advisory
-cannot be fixed immediately, its temporary, time-bounded disposition must be
-documented here and approved through security review, with an expiry date; an
-entry past its expiry date must be removed or renewed through the same review,
-never left in place.
+CI audits the Python runtime set (`pip-audit`) and the release tooling
+(`npm audit`, high and critical only) on every pull request and before every
+release.
+
+- A change that adds a dependency version with a known advisory fails at once.
+- An advisory newly published for a version already on `main` does not block
+  unrelated work. CI warns, and blocks every change and release once the
+  deadline passes: 3 days for critical, 7 for high, 30 for moderate and low,
+  counted from the advisory's review date. An unknown severity gets 3 days, and
+  an advisory that cannot be looked up blocks.
+
+Dependabot raises an alert and, when a fixed version exists, opens the upgrade
+pull request. If an advisory cannot be fixed by its deadline, its temporary,
+time-bounded disposition must be documented here and approved through security
+review, with an expiry date; an entry past its expiry date must be removed or
+renewed through the same review, never left in place.
 
 Current temporary dispositions:
 
@@ -75,7 +84,7 @@ Current temporary dispositions:
 |---------|-----------|----------------------------|---------|
 | `pillow` 13.0.0 | CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) | Medium severity, published 2026-12-22 with no fixed release: the newest `pillow` (13.0.0) is still affected. The crash needs an integer divide or modulo through `PIL.ImageMath`; nothing in this repository or in the locked runtime set imports that module, and images are only opened, resized and re-encoded. The fix is merged upstream and due in 13.1.0 (milestone 2027-01-02); the expiry leaves time for a late release. The gate ignores only this id. Raise the floor and delete this row as soon as a fixed release exists. | 2027-01-29 |
 
-The gate itself fails from the day after an entry's expiry date, whether or
+The gate itself fails from the day after a disposition's expiry date, whether or
 not the entry was removed.
 
 ## Scope
