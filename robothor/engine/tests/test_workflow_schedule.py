@@ -322,6 +322,43 @@ class TestMoreThanOneReplica:
         cron.workflow_engine.execute.assert_not_awaited()
         assert _fires(cron) == [("14:30", "UTC")]
 
+    async def test_the_old_time_starts_nothing_when_the_one_who_follows_moves_the_job(
+        self, ha, cron, tmp_path, monkeypatch
+    ):
+        """The old time comes round while ``follow`` reads the change, so that one goes first."""
+        other = await _start(tmp_path)
+        await schedules.reschedule(other, WF, "30 14 * * *", "UTC", ALICE)
+        edits, reading, go_on = cron.workflow_engine.edits, asyncio.Event(), asyncio.Event()
+
+        async def reload() -> None:
+            async with edits._lock:
+                reading.set()
+                await go_on.wait()
+                await asyncio.to_thread(edits.load)
+
+        monkeypatch.setattr(edits, "reload", reload)
+        following = schedules.start_following(cron)
+        await reading.wait()
+        fired = asyncio.create_task(_fire(cron))
+        await asyncio.sleep(0.05)  # it waits for the same lock
+        go_on.set()
+        await fired
+        following.cancel()
+        cron.workflow_engine.execute.assert_not_awaited()
+        assert _fires(cron) == [("14:30", "UTC")]
+
+    async def test_a_time_whose_job_is_gone_by_now_starts_nothing(self, ha, cron, monkeypatch):
+        engine, refresh = cron.workflow_engine, cron.workflow_engine.edits.refresh
+
+        async def it_goes(workflow_id: str) -> Any:
+            engine.get_workflow(workflow_id).triggers.clear()
+            cron.scheduler.remove_job(f"workflow:{workflow_id}")
+            return await refresh(workflow_id)
+
+        monkeypatch.setattr(engine.edits, "refresh", it_goes)
+        await _fire(cron)
+        engine.execute.assert_not_awaited()
+
     async def test_only_the_leader_runs_the_schedule(self, ha, cron):
         ha.is_leader.return_value = False
         await _fire(cron)
