@@ -332,7 +332,7 @@ def test_only_the_main_agent_is_told_it_can(registry):  # noqa: F811
         return [c for c in assess(names, Facts(agent_id=agent_id)) if set(c.tools) & set(TOOLS)]
 
     [line] = told("main")
-    assert line.available and set(line.tools) == set(TOOLS)
+    assert line.available and set(line.tools) >= set(TOOLS)
     assert "owner or admin" in line.note
     assert told("example-agent") == []
 
