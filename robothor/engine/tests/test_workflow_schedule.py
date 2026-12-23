@@ -13,7 +13,6 @@ import yaml
 
 from robothor.engine import leader
 from robothor.engine import workflow_schedule as schedules
-from robothor.engine import workflow_texts as texts
 from robothor.engine.config import EngineConfig
 from robothor.engine.manifest_store import ManifestError
 from robothor.engine.models import RunStatus
@@ -45,7 +44,7 @@ def _ship(workspace: Path, *triggers: dict[str, Any], workflow_id: str = WF) -> 
 
 async def _edit(cron: CronScheduler, *triggers: dict[str, Any]) -> None:
     """An admin saves the workflow's text with these triggers instead."""
-    await texts.save(cron.workflow_engine, WF, _text(*triggers), ALICE, scheduler=cron)
+    await cron.workflow_engine.texts.save(WF, _text(*triggers), ALICE, scheduler=cron)
 
 
 async def _start(workspace: Path) -> CronScheduler:
@@ -225,7 +224,7 @@ class TestAnEditedText:
         assert _fires(await _start(tmp_path)) == [("09:15", "America/New_York")]
         await _fire(cron)
         cron.workflow_engine.execute.assert_awaited_once()
-        await texts.use_shipped(cron.workflow_engine, WF, BOB, scheduler=cron)
+        await cron.workflow_engine.texts.use_shipped(WF, BOB, scheduler=cron)
         assert _fires(cron) == [("06:00", "America/New_York")]
 
     async def test_a_text_without_a_schedule_ends_it(self, cron, tmp_path):
@@ -276,12 +275,12 @@ class TestAnEditedText:
     async def test_a_workflow_the_deployment_sets_is_not_edited(self, cron, tmp_path):
         cron.scheduler.get_job(f"workflow:{WF}").modify(func=AsyncMock())
         engine = cron.workflow_engine
-        for change in (_edit(cron, NINE), texts.use_shipped(engine, WF, ALICE, scheduler=cron)):
+        for change in (_edit(cron, NINE), engine.texts.use_shipped(WF, ALICE, scheduler=cron)):
             with pytest.raises(ManifestError) as refused:
                 await change
             assert refused.value.status_code == 422
             assert "deployment" in refused.value.detail
-        assert (await texts.document(engine, WF, cron))["locked"] == refused.value.detail
+        assert (await engine.texts.document(WF, cron))["locked"] == refused.value.detail
         assert _fires(cron) == [("06:00", "America/New_York")]
         assert not (tmp_path / "brain").exists()
 
@@ -400,7 +399,7 @@ class TestMoreThanOneReplica:
         await _until(lambda: _fires(cron) == [("09:15", "America/New_York")])
         await _edit(other)
         await _until(lambda: _fires(cron) == [])
-        await texts.use_shipped(other.workflow_engine, WF, ALICE, scheduler=other)
+        await other.workflow_engine.texts.use_shipped(WF, ALICE, scheduler=other)
         await _until(lambda: _fires(cron) == [("06:00", "America/New_York")])
         following.cancel()
 

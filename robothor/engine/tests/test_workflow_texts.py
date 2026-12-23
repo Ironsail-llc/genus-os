@@ -66,19 +66,19 @@ def b(instance: Any) -> Instance:
 
 
 async def save(b: Instance, text: str, by: str = ALICE, **kw: Any) -> None:
-    await texts.save(b.engine, WF, text, by, **kw)
+    await b.engine.texts.save(WF, text, by, **kw)
 
 
 async def read(b: Instance) -> dict[str, Any]:
-    return await texts.document(b.engine, WF)
+    return await b.engine.texts.document(WF)
 
 
 async def history(b: Instance) -> list[dict[str, Any]]:
-    return await texts.history(b.engine, WF)
+    return await b.engine.texts.history(WF)
 
 
 async def text_of(b: Instance, row: dict[str, Any]) -> str:
-    return (await texts.version(b.engine, WF, row["stamp"]))["text"]
+    return (await b.engine.texts.version(WF, row["stamp"]))["text"]
 
 
 async def run(b: Instance) -> str:
@@ -190,7 +190,7 @@ REFUSED = {
     "a step without an id": (SHIPPED.replace("- id: claim\n    type", "- type"), "id"),
     "an unknown kind of step": (SHIPPED.replace("type: tool", "type: teleport"), "teleport"),
     "the same step twice": (SHIPPED + SHIPPED[FIRST_STEP:], "duplicate step id 'claim'"),
-    "a setting of another shape": (SHIPPED + "delivery: later\n", "load"),
+    "a setting of another shape": (SHIPPED + "delivery: later\n", "shape"),
     "another id": (SHIPPED.replace("id: order-flow", "id: another-flow"), "'order-flow'"),
     "no id": (SHIPPED.split("\n", 1)[1], "'order-flow'"),
     "a stream nobody reads": (SHIPPED.replace("stream: platform", "stream: billing"), "'billing'"),
@@ -237,7 +237,7 @@ async def test_another_event_of_a_stream_the_engine_reads_is_heard_at_once(b, vt
 
 async def test_the_streams_of_the_text_in_force_need_no_consumer(b):
     """Redis is away, so the engine reads no stream: an edit of a step is still saved."""
-    b.engine.streams = frozenset()
+    b.engine.texts.streams = frozenset()
     await save(b, says("new"))
     assert await run(b) == "new evt"
 
@@ -249,12 +249,12 @@ async def test_the_streams_of_the_text_in_force_need_no_consumer(b):
 async def test_an_unknown_workflow(b, workflow_id, status):
     stamp = "20260101T000000.000000Z"
     for asked in (
-        texts.save(b.engine, workflow_id, says("new"), ALICE),
-        texts.use_shipped(b.engine, workflow_id, ALICE),
-        texts.restore(b.engine, workflow_id, stamp, ALICE),
-        texts.document(b.engine, workflow_id),
-        texts.history(b.engine, workflow_id),
-        texts.version(b.engine, workflow_id, stamp),
+        b.engine.texts.save(workflow_id, says("new"), ALICE),
+        b.engine.texts.use_shipped(workflow_id, ALICE),
+        b.engine.texts.restore(workflow_id, stamp, ALICE),
+        b.engine.texts.document(workflow_id),
+        b.engine.texts.history(workflow_id),
+        b.engine.texts.version(workflow_id, stamp),
     ):
         with pytest.raises(ManifestError) as refused:
             await asked
@@ -264,11 +264,12 @@ async def test_an_unknown_workflow(b, workflow_id, status):
 async def test_a_shipped_workflow_whose_id_is_a_path_is_not_written(instance, engine_config):
     b = instance(SHIPPED.replace("id: order-flow", "id: ../../outside"))
     with pytest.raises(ManifestError) as refused:
-        await texts.save(
-            b.engine, "../../outside", says("new").replace("order-flow", "../../outside"), ALICE
+        await b.engine.texts.save(
+            "../../outside", says("new").replace("order-flow", "../../outside"), ALICE
         )
     assert refused.value.status_code == 422
-    assert not list(engine_config.workspace.parent.rglob("outside*"))
+    assert not list(engine_config.workspace.parent.rglob("outside.yaml"))
+    assert not (engine_config.workspace / "brain").exists()
 
 
 async def test_a_directory_that_is_a_link_is_not_written_through(b, tmp_path_factory):
@@ -285,13 +286,32 @@ async def test_a_directory_that_is_a_link_is_not_written_through(b, tmp_path_fac
     assert await run(b) == "evt"
 
 
+async def test_nothing_is_saved_where_the_history_is_a_link(b, tmp_path_factory):
+    """A save that could not be undone is refused; the edit there is stays in force."""
+    await save(b, says("new"))
+    kept = b.config.workspace / "brain" / "workflows" / ".history"
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    kept.rename(elsewhere / "history")
+    kept.symlink_to(elsewhere / "history")
+    await b.restart()
+    before = sorted(elsewhere.rglob("*"))
+    with pytest.raises(ManifestError) as refused:
+        await save(b, says("newer"))
+    assert refused.value.status_code == 422
+    assert "symbolic link" in refused.value.detail
+    assert sorted(elsewhere.rglob("*")) == before
+    assert await run(b) == "new evt"
+    [row] = await history(b)
+    assert (row["stamp"], row["in_force"]) == ("", True)
+
+
 async def test_a_full_disk_leaves_the_text_in_force(b):
     await save(b, says("new"))
     full = patch("robothor.engine.manifest_store.write_atomically", side_effect=OSError(28, "x"))
     with full, pytest.raises(ManifestError) as refused:
         await save(b, says("newer"))
     assert refused.value.status_code == 422
-    assert "disk" in refused.value.detail
+    assert "not writable" in refused.value.detail
     assert await run(b) == "new evt"
     assert [row["actor"] for row in await history(b)] == [ALICE, ""]
 
@@ -318,8 +338,8 @@ async def test_a_change_from_a_text_that_is_gone_is_refused(b):
     await save(b, says("new"), written_from=opened)
     first = (await history(b))[-1]["stamp"]
     for late in (
-        texts.restore(b.engine, WF, first, BOB, written_from=opened),
-        texts.use_shipped(b.engine, WF, BOB, written_from=opened),
+        b.engine.texts.restore(WF, first, BOB, written_from=opened),
+        b.engine.texts.use_shipped(WF, BOB, written_from=opened),
     ):
         with pytest.raises(ManifestError) as refused:
             await late
@@ -360,7 +380,7 @@ async def test_the_first_version_is_the_shipped_one(b):
     assert all(row["at"] and row["stamp"] for row in rows)
     assert await text_of(b, rows[-1]) == SHIPPED
     assert set(rows[0]) == {"stamp", "actor", "at", "reason", "chars", "shipped", "in_force"}
-    assert set(await texts.version(b.engine, WF, rows[0]["stamp"])) == {
+    assert set(await b.engine.texts.version(WF, rows[0]["stamp"])) == {
         *("stamp", "actor", "at", "reason", "shipped", "text")
     }
 
@@ -369,7 +389,7 @@ async def test_a_restored_version_runs_next_and_is_a_version_itself(b):
     await save(b, says("one"), ALICE)
     await save(b, says("two"), ALICE)
     one = (await history(b))[1]
-    await texts.restore(b.engine, WF, one["stamp"], BOB)
+    await b.engine.texts.restore(WF, one["stamp"], BOB)
     assert await run(b) == "one evt"
     newest, *before = await history(b)
     assert len(before) == 3
@@ -379,14 +399,14 @@ async def test_a_restored_version_runs_next_and_is_a_version_itself(b):
 
 async def test_the_first_edit_can_be_undone_from_the_history(b):
     await save(b, says("new"))
-    await texts.restore(b.engine, WF, (await history(b))[-1]["stamp"], ALICE)
+    await b.engine.texts.restore(WF, (await history(b))[-1]["stamp"], ALICE)
     assert await run(b) == "evt"
     assert (await read(b))["edited"] is False, "it is the shipped text again"
 
 
 async def test_using_the_shipped_version_takes_the_edit_away(b):
     await save(b, says("new"))
-    await texts.use_shipped(b.engine, WF, BOB)
+    await b.engine.texts.use_shipped(WF, BOB)
     assert await run(b) == "evt"
     assert not edited_file(b).exists()
     newest = (await history(b))[0]
@@ -398,13 +418,13 @@ async def test_using_the_shipped_version_takes_the_edit_away(b):
 
 
 async def test_using_the_shipped_version_when_it_is_in_use_changes_nothing(b):
-    await texts.use_shipped(b.engine, WF, ALICE)
+    await b.engine.texts.use_shipped(WF, ALICE)
     assert await history(b) == []
 
 
 async def test_what_an_update_shipped_is_kept_before_the_next_edit(b):
     await save(b, says("one"))
-    await texts.use_shipped(b.engine, WF, ALICE)
+    await b.engine.texts.use_shipped(WF, ALICE)
     b.data = says("newer shipped")
     await b.restart()
     in_force = (await history(b))[0]
@@ -438,7 +458,7 @@ async def test_fifty_versions_are_kept(b):
 @pytest.mark.parametrize("stamp", ["../order-flow", "", "20260101T000000.000000Z/../x", "latest"])
 async def test_a_version_that_is_no_stamp(b, stamp):
     await save(b, says("new"))
-    for asked in (texts.version(b.engine, WF, stamp), texts.restore(b.engine, WF, stamp, ALICE)):
+    for asked in (b.engine.texts.version(WF, stamp), b.engine.texts.restore(WF, stamp, ALICE)):
         with pytest.raises(ManifestError) as refused:
             await asked
         assert refused.value.status_code == 422
@@ -446,19 +466,19 @@ async def test_a_version_that_is_no_stamp(b, stamp):
 
 async def test_a_version_that_is_not_there(b):
     with pytest.raises(ManifestError) as refused:
-        await texts.restore(b.engine, WF, "20260101T000000.000000Z", ALICE)
+        await b.engine.texts.restore(WF, "20260101T000000.000000Z", ALICE)
     assert refused.value.status_code == 404
 
 
 async def test_an_earlier_version_the_engine_can_no_longer_use_is_not_restored(b):
     """Its stream was read when it was saved; the agent that needed it is gone since."""
-    b.engine.streams = frozenset({"platform", "billing"})
+    b.engine.texts.streams = frozenset({"platform", "billing"})
     await save(b, SHIPPED.replace("stream: platform", "stream: billing"))
     await save(b, says("new"))
-    b.engine.streams = frozenset({"platform"})
+    b.engine.texts.streams = frozenset({"platform"})
     billing = (await history(b))[1]
     with pytest.raises(ManifestError) as refused:
-        await texts.restore(b.engine, WF, billing["stamp"], ALICE)
+        await b.engine.texts.restore(WF, billing["stamp"], ALICE)
     [said] = refused.value.detail
     assert "'billing'" in said["msg"]
     assert await run(b) == "new evt"

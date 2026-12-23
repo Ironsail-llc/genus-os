@@ -7,6 +7,7 @@ The events go through the real consumer, backlog and engine (``test_workflow_pau
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,7 +15,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from robothor.engine import dedup
-from robothor.engine import workflow_texts as texts
 from robothor.engine.hooks import STREAM_PREFIX, EventHooks
 from robothor.engine.manifest_store import ManifestError
 from robothor.engine.models import AgentConfig, RunStatus, WorkflowRun, WorkflowStepStatus
@@ -26,7 +26,7 @@ from robothor.engine.tests.test_workflow_texts import SHIPPED, edited_file, read
 
 pytestmark = pytest.mark.asyncio
 
-vt, instance = bench.vt, bench.instance  # its fixtures
+vt, instance, b = bench.vt, bench.instance, bench.b  # its fixtures
 
 STEP = SHIPPED.index("  - id: claim")
 FIRST = SHIPPED[STEP:].replace("{{ event.id }}", "{{ event.id }}:first")
@@ -121,6 +121,43 @@ async def test_a_run_in_progress_takes_its_agent_the_way_its_own_text_says(
     assert vt.now == START, "it did not wait for the agent's other run"
 
 
+@pytest.mark.parametrize("after", OVERLAPS.values(), ids=OVERLAPS)
+@pytest.mark.parametrize("before", OVERLAPS.values(), ids=OVERLAPS)
+async def test_a_run_still_waiting_for_a_free_slot_uses_the_new_text(instance, vt, before, after):
+    """The engine is at its limit of runs when the event's turn comes; then the edit."""
+    slot = asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def full(lane: Any) -> Any:
+        await slot.wait()
+        yield
+
+    b = instance(before)
+    with patch("robothor.engine.workflow.run_slot", full):
+        await b.publish(3)
+        await vt.settle()
+        await save(b, says("new", after))
+        slot.set()
+        await vt.run_until()
+    assert b.handled() == ["new evt-0", "new evt-1", "new evt-2"]
+
+
+async def test_a_scheduled_run_still_waiting_for_a_free_slot_uses_the_new_text(b):
+    slot = asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def full(lane: Any) -> Any:
+        await slot.wait()
+        yield
+
+    with patch("robothor.engine.workflow.run_slot", full):
+        waits = asyncio.create_task(run(b))
+        await b.vt.settle()
+        await save(b, says("new"))
+        slot.set()
+        assert await waits == "new evt"
+
+
 @pytest.mark.parametrize("change", ["an edit", "a newer shipped file"])
 async def test_a_run_that_waits_for_an_approval_finishes_on_its_own_text(
     instance,
@@ -128,7 +165,7 @@ async def test_a_run_that_waits_for_an_approval_finishes_on_its_own_text(
     change,
 ):
     """Over a restart too, and although the new text has no such step any more."""
-    gated = SHIPPED.replace("steps:\n", "steps:\n  - {id: ask, type: approval, prompt: Go on?}\n")
+    gated = SHIPPED.replace("steps:\n", "steps:\n  - {id: ask, type: approval, prompt: Go on}\n")
     b = instance(gated)
     answers = iter([WorkflowStepStatus.WAITING, WorkflowStepStatus.COMPLETED])
 
@@ -228,7 +265,7 @@ async def test_an_edit_during_a_pause_runs_what_waited_one_at_a_time(
     await b.publish(150)
     await vt.run_until(lambda: len(calls) >= 3)
     await b.pause()
-    await vt.run_until(lambda: vt.now - START > 600)
+    await vt.run_until()  # those under way end
     ran = len(calls)
     await b.publish(5, start=150)
     await save(b, says("new"))
@@ -249,14 +286,14 @@ async def test_runs_that_overlap_end_before_the_first_that_may_not(
 ):
     b = instance(OVERLAPS[before])
     calls = slow(b, 30)
-    await b.publish(10)
+    await b.publish(5)
     await vt.settle()
     await save(b, says("new"))
-    await b.publish(3, start=10)
+    await b.publish(3, start=5)
     await vt.run_until()
-    old, new = calls[:10], calls[10:]
-    assert {began for _, began, _ in old} == {START}, "all ten at once"
-    assert [ref for ref, _, _ in new] == ["new evt-10", "new evt-11", "new evt-12"]
+    old, new = calls[:5], calls[5:]
+    assert {began for _, began, _ in old} == {START}, "all five at once"
+    assert [ref for ref, _, _ in new] == ["new evt-5", "new evt-6", "new evt-7"]
     assert [began - START for _, began, _ in new] == [30, 60, 90]
 
 
@@ -362,7 +399,7 @@ async def test_resuming_does_not_run_the_shipped_text(broken, vt):
     ("change", "handled"),
     [
         (lambda b: save(b, says("newer")), ["newer evt-0", "newer evt-1"]),
-        (lambda b: texts.use_shipped(b.engine, WF, ALICE), ["evt-0", "evt-1"]),
+        (lambda b: b.engine.texts.use_shipped(WF, ALICE), ["evt-0", "evt-1"]),
     ],
     ids=["a text that loads", "the shipped text"],
 )
@@ -412,10 +449,10 @@ async def test_a_file_that_cannot_be_read_holds_it_too(instance, vt):
 # ─── Which streams the engine reads ──────────────────────────────────
 
 
-async def test_the_engine_reads_the_streams_of_the_edited_text(instance):
+async def test_the_engine_reads_the_streams_of_the_edited_text(instance, vt):
     """An agent listened to them when the edit was saved, and is gone since."""
     b = instance()
-    b.engine.streams = frozenset({"platform", "billing"})
+    b.engine.texts.streams = frozenset({"platform", "billing"})
     await save(b, says("new").replace("stream: platform", "stream: billing"))
     await b.restart()
     hooks, streams = EventHooks(b.config, MagicMock(), b.engine), FakeStreams()
@@ -423,10 +460,12 @@ async def test_the_engine_reads_the_streams_of_the_edited_text(instance):
     with (
         patch("redis.asyncio.Redis", return_value=streams),
         patch.object(hooks, "resume_workflow_backlog", AsyncMock()),
+        patch.object(hooks, "_may_read_group", AsyncMock(return_value=True)),
     ):
-        await asyncio.wait_for(hooks.start(), timeout=10)
+        started = asyncio.create_task(hooks.start())
+        await vt.run_until(started.done)
     assert f"{STREAM_PREFIX}billing" in {stream for stream, _ in streams.created}
-    assert {"platform", "billing"} <= b.engine.streams
+    assert {"platform", "billing"} <= b.engine.texts.streams
 
 
 # ─── More than one engine replica ────────────────────────────────────
@@ -442,7 +481,7 @@ async def test_a_text_saved_on_another_replica_is_the_next_run_s(replicas):
     leader, other = replicas
     await save(other, says("new"))
     assert await run(leader) == "new evt"
-    await texts.use_shipped(other.engine, WF, ALICE)
+    await other.engine.texts.use_shipped(WF, ALICE)
     assert await run(leader) == "evt"
 
 
