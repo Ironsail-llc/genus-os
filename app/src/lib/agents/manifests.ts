@@ -490,6 +490,10 @@ export interface StandingInstructionsDoc {
   id: string;
   text: string;
   updated_at: string | null;
+  /** Which text this is. A save sends back the one it was written from. */
+  read_stamp: string;
+  /** Who wrote it and when: the newest row of the history. Not in the PUT's answer. */
+  last_change?: StandingVersion | null;
   /** False when the engine cannot read the file; `reason` says why. */
   readable?: boolean;
   reason?: string;
@@ -497,12 +501,15 @@ export interface StandingInstructionsDoc {
   pinned?: boolean;
 }
 
-/** One kept version, from `.../operator-instructions/history`. */
+/** One version, from `.../operator-instructions/history`. */
 export interface StandingVersion {
+  /** Empty for the text in force when it was changed outside Genus and is not kept yet. */
   stamp: string;
   actor: string;
   at: string;
   chars: number;
+  /** The empty text from before the first save, which nobody wrote. */
+  nothing_yet?: boolean;
 }
 
 export interface DiffLine {

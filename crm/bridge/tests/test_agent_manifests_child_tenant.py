@@ -365,7 +365,8 @@ def test_running_an_agent_on_an_old_engine_is_a_502_naming_the_upgrade(root_work
 
 def test_standing_instructions_are_saved_on_the_childs_engine(root_workspace, engine):
     url = "/api/agent-manifests/child-agent/operator-instructions"
-    response = _client().put(url, json={"text": "Copy Bob on every reply."})
+    read = _client().get(url).json()["read_stamp"]
+    response = _client().put(url, json={"text": "Copy Bob on every reply.", "read_stamp": read})
     assert response.status_code == 200, response.text
     engine_url = "/api/admin/agent-manifests/child-agent/operator-instructions"
     assert ("PUT", engine_url, CHILD) in engine.calls
