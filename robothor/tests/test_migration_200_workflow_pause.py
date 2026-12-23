@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
+BEFORE = "199_agent_instructions_tool_denies"
 MIGRATION = "200_workflow_pause"
 SQL_FILE = REPO / "crm" / "migrations" / f"{MIGRATION}.sql"
 MANIFEST = REPO / "robothor" / "migrations" / "manifest.txt"
@@ -34,23 +35,32 @@ def test_the_table_is_classified_for_workload_moves() -> None:
 
 
 @pytest.fixture
-def migrated(scratch_db, monkeypatch) -> Any:
-    """A database at this migration, which the engine's own functions connect to."""
+def migrate(scratch_db, monkeypatch) -> Any:
+    """``migrate(name)``: a database that has taken the migrations up to ``name``,
+    which the engine's own functions connect to."""
     import psycopg2
 
-    db, dsn = scratch_db(through=MIGRATION)
+    def through(migration: str) -> Any:
+        db, dsn = scratch_db(through=migration)
 
-    @contextlib.contextmanager
-    def connect(**_kw: Any) -> Any:
-        conn = psycopg2.connect(dsn)
-        try:
-            yield conn
-            conn.commit()
-        finally:
-            conn.close()
+        @contextlib.contextmanager
+        def connect(**_kw: Any) -> Any:
+            conn = psycopg2.connect(dsn)
+            try:
+                yield conn
+                conn.commit()
+            finally:
+                conn.close()
 
-    monkeypatch.setattr("robothor.db.connection.get_connection", connect)
-    return db
+        monkeypatch.setattr("robothor.db.connection.get_connection", connect)
+        return db
+
+    return through
+
+
+@pytest.fixture
+def migrated(migrate) -> Any:
+    return migrate(MIGRATION)
 
 
 @pytest.mark.integration
@@ -114,3 +124,38 @@ def test_only_an_owner_or_admin_may_change_a_workflow(migrated, role) -> None:
 @pytest.mark.parametrize("role", ["owner", "admin"])
 def test_the_operator_may(migrated, role) -> None:
     assert [t for t in TOOLS if _decision(role, t) is not None] == []
+
+
+@pytest.mark.integration
+async def test_an_engine_may_run_on_a_database_that_has_not_taken_it(migrate, tmp_path) -> None:
+    """It starts before the migration, or the database went back to an older copy."""
+    from robothor.engine import workflow_control
+    from robothor.engine.config import EngineConfig
+    from robothor.engine.manifest_store import ManifestError
+    from robothor.engine.tests.test_workflow_burst_drain import _definition, _expected, virtual_time
+    from robothor.engine.tests.test_workflow_pause import ALICE, WF, Instance
+
+    migrate(BEFORE)
+    config = EngineConfig(
+        workspace=tmp_path, manifest_dir=tmp_path / "docs" / "agents", tenant_id="test-tenant"
+    )
+    with virtual_time() as vt:
+        b = Instance(config, vt, _definition())
+        await b.publish(1)
+        await vt.run_until()
+        assert b.handled() == _expected(1)
+        with pytest.raises(ManifestError, match="not paused"):
+            await workflow_control.pause(b.engine, WF, ALICE)
+        [listed] = await workflow_control.overview(b.engine)
+        assert (listed["paused"], listed["waiting"]) == (None, None)
+
+        await b.pause()  # as an admin did before the database went back
+        await b.publish(2, start=1)
+        await vt.settle()
+        assert len(b.redis.acked) == 3, "safe in Redis"
+        migrate(MIGRATION)
+        await b.publish(1, start=3)
+        await vt.settle()
+        await b.resume()
+        await vt.run_until()
+        assert b.handled() == _expected(4)

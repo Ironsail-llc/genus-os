@@ -587,6 +587,14 @@ def test_a_paused_workflow_with_events_waiting_is_refused(world) -> None:
     _assert_untouched(world)
 
 
+def test_a_table_that_is_still_to_come_refuses_nothing(world, monkeypatch) -> None:
+    """New code can meet a database that has not taken its migration yet."""
+    monkeypatch.setitem(mw.REFUSED_IF_PRESENT, "example_table_to_come", ("TRUE", "never"))
+    _move(world)
+    runs = _tenant_of(world["cur"], "workflow_runs", "workflow_id", world["workflow"])
+    assert set(runs) == {world["child_a"]}
+
+
 @pytest.mark.parametrize("status", ["running", "pending", "awaiting_approval"])
 def test_a_live_run_is_refused(world, status) -> None:
     world["cur"].execute(
