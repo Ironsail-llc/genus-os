@@ -342,6 +342,39 @@ async def _handle_stream(
     )
 
 
+def _cross_tenant_caller(request: Request, auth: Any) -> tuple[str, str] | None:
+    """Validate Bridge cross-tenant headers when ``X-A2A-Caller-Tenant`` is present."""
+    caller_tenant = (request.headers.get("x-a2a-caller-tenant") or "").strip()
+    if not caller_tenant:
+        return None
+    if not auth.is_service or auth.actor_id != "genus-bridge":
+        raise HTTPException(
+            status_code=403,
+            detail="cross-tenant A2A requires genus-bridge service principal",
+        )
+    caller_agent = (request.headers.get("x-a2a-caller-agent") or "").strip()
+    if not caller_agent:
+        raise HTTPException(
+            status_code=403,
+            detail="X-A2A-Caller-Agent is required for cross-tenant A2A",
+        )
+    return caller_tenant, caller_agent
+
+
+def _assert_cross_tenant_task_owner(task: Any, caller_tenant: str, caller_agent: str) -> None:
+    """Ensure a cross-tenant Bridge request can ONLY touch its own inbound task."""
+    meta = task.metadata or {}
+    if (
+        meta.get("direction") != "inbound"
+        or meta.get("callerTenantId") != caller_tenant
+        or meta.get("callerAgentId") != caller_agent
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="cross-tenant caller is not the owner of this task",
+        )
+
+
 def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) -> APIRouter:
     """Build the FastAPI APIRouter for ``/a2a/v1``."""
     router = APIRouter(prefix="/a2a/v1", tags=["a2a"])
@@ -430,13 +463,26 @@ def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) 
     async def get_task(task_id: str, request: Request) -> JSONResponse:
         auth = request_context(request)
         dispatcher = _resolve_dispatcher(fallback_dispatcher)
+        ct_caller = _cross_tenant_caller(request, auth)
         try:
-            task = await dispatcher.get_task(
-                task_id,
-                tenant_id=auth.tenant_id,
-                caller_agent_id=_caller_id(request),
-                allow_privileged=_is_privileged(request),
-            )
+            if ct_caller is not None:
+                caller_tenant, caller_agent = ct_caller
+                task = await dispatcher.get_task(
+                    task_id,
+                    tenant_id=auth.tenant_id,
+                    caller_agent_id=caller_agent,
+                    allow_privileged=False,
+                )
+                if task is None:
+                    raise HTTPException(status_code=404, detail="task not found")
+                _assert_cross_tenant_task_owner(task, caller_tenant, caller_agent)
+            else:
+                task = await dispatcher.get_task(
+                    task_id,
+                    tenant_id=auth.tenant_id,
+                    caller_agent_id=_caller_id(request),
+                    allow_privileged=_is_privileged(request),
+                )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         if task is None:
@@ -455,16 +501,38 @@ def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) 
         wait_s = _resolve_wait_seconds(
             body.configuration.return_immediately, wait_seconds, body.metadata
         )
+        ct_caller = _cross_tenant_caller(request, auth)
         try:
-            task = await dispatcher.reply_task(
-                task_id,
-                body.message,
-                caller_agent_id=_caller_id(request),
-                tenant_id=auth.tenant_id,
-                requested_state=body.state,
-                wait_seconds=wait_s,
-                allow_privileged=_is_privileged(request),
-            )
+            if ct_caller is not None:
+                caller_tenant, caller_agent = ct_caller
+                existing = await dispatcher.get_task(
+                    task_id,
+                    tenant_id=auth.tenant_id,
+                    caller_agent_id=caller_agent,
+                    allow_privileged=False,
+                )
+                if existing is None:
+                    raise HTTPException(status_code=404, detail="task not found")
+                _assert_cross_tenant_task_owner(existing, caller_tenant, caller_agent)
+                task = await dispatcher.reply_task(
+                    task_id,
+                    body.message,
+                    caller_agent_id=caller_agent,
+                    tenant_id=auth.tenant_id,
+                    requested_state=body.state,
+                    wait_seconds=wait_s,
+                    allow_privileged=False,
+                )
+            else:
+                task = await dispatcher.reply_task(
+                    task_id,
+                    body.message,
+                    caller_agent_id=_caller_id(request),
+                    tenant_id=auth.tenant_id,
+                    requested_state=body.state,
+                    wait_seconds=wait_s,
+                    allow_privileged=_is_privileged(request),
+                )
         except A2ATaskNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PermissionError as exc:
@@ -487,14 +555,34 @@ def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) 
         if body is not None and isinstance(body.metadata, dict):
             raw_reason = body.metadata.get("reason")
             reason = str(raw_reason) if raw_reason else None
+        ct_caller = _cross_tenant_caller(request, auth)
         try:
-            task = await dispatcher.cancel_task(
-                task_id,
-                caller_agent_id=_caller_id(request),
-                tenant_id=auth.tenant_id,
-                reason=reason,
-                allow_privileged=_is_privileged(request),
-            )
+            if ct_caller is not None:
+                caller_tenant, caller_agent = ct_caller
+                existing = await dispatcher.get_task(
+                    task_id,
+                    tenant_id=auth.tenant_id,
+                    caller_agent_id=caller_agent,
+                    allow_privileged=False,
+                )
+                if existing is None:
+                    raise HTTPException(status_code=404, detail="task not found")
+                _assert_cross_tenant_task_owner(existing, caller_tenant, caller_agent)
+                task = await dispatcher.cancel_task(
+                    task_id,
+                    caller_agent_id=caller_agent,
+                    tenant_id=auth.tenant_id,
+                    reason=reason,
+                    allow_privileged=False,
+                )
+            else:
+                task = await dispatcher.cancel_task(
+                    task_id,
+                    caller_agent_id=_caller_id(request),
+                    tenant_id=auth.tenant_id,
+                    reason=reason,
+                    allow_privileged=_is_privileged(request),
+                )
         except A2ATaskNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PermissionError as exc:
