@@ -3,7 +3,7 @@
  * version it ships with. The bridge in these tests keeps the text and its
  * versions, as the engine does (`workflow-text-fixtures.ts`).
  */
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { WorkflowsSection } from "../automations/workflows-section";
@@ -144,6 +144,17 @@ describe("editing a workflow", () => {
     expect(bridge.flow.text).toContain("Read the order.");
   });
 
+  it("takes the refusal away with the text it is about", async () => {
+    mockBridge();
+    const { row, box } = await openEditor();
+    type(box, BROKEN);
+    fireEvent.click(button(row, "Save"));
+    await within(row).findByRole("alert");
+    fireEvent.click(button(row, "Discard changes"));
+    expect(box.value).toBe(SHIPPED_TEXT);
+    expect(within(row).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("numbers the lines", async () => {
     mockBridge();
     const { row, box } = await openEditor();
@@ -228,6 +239,15 @@ describe("what was typed", () => {
     const diff = within(row).getByTestId(`workflow-text-${ORDERS}-newer`);
     expect(diff.querySelector('[data-kind="removed"]')).toHaveTextContent("name: Orders");
     expect(within(diff).getByText("name: Order flow")).toHaveAttribute("data-kind", "added");
+    expect(box.value).toBe(EDITED);
+
+    // Their text stays in sight when something else is opened, which reads it again.
+    const reads = bridge.reads(`/${ORDERS}/text`);
+    fireEvent.click(button(row, "Compare with the shipped version"));
+    await within(row).findByTestId(`workflow-text-${ORDERS}-shipped-diff`);
+    await waitFor(() => expect(bridge.reads(`/${ORDERS}/text`)).toBeGreaterThan(reads));
+    expect(diff).toBeInTheDocument();
+    noButton(row, "Show the new text");
     expect(box.value).toBe(EDITED);
 
     fireEvent.click(button(row, "Save"));
@@ -369,7 +389,7 @@ describe("the shipped version", () => {
     bridge.flow.update(newer);
     fireEvent.click(button(row, COMPARE));
     const diff = await within(row).findByTestId(`workflow-text-${ORDERS}-shipped-diff`);
-    await waitFor(() => expect(diff.isConnected ? diff : row).toHaveTextContent("and its lines"));
+    await waitFor(() => expect(diff).toHaveTextContent("Takes in an order and its lines."));
     expect(boxIn(row).value).toBe(`${EDITED}# mine`);
   });
 
@@ -399,6 +419,17 @@ describe("the shipped version", () => {
       "false"
     );
     expect(within(row).queryByTestId(`workflow-text-${ORDERS}-shipped-diff`)).toBeNull();
+  });
+
+  it("says that it is used again, also beside the open text", async () => {
+    mockBridge(new KeptWorkflow(ORDERS).save("Bob", EDITED));
+    const { row, box } = await openEditor();
+    fireEvent.click(button(row, COMPARE));
+    fireEvent.click(await within(row).findByRole("button", { name: "Use the shipped version" }));
+    await waitFor(() => expect(box.value).toBe(SHIPPED_TEXT));
+    // What is still read after that does not take the sentence away.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    expect(row).toHaveTextContent(/The next run uses the shipped version/);
   });
 
   it("says that nothing differs when somebody went back to it meanwhile", async () => {
