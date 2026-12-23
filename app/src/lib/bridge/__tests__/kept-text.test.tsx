@@ -78,7 +78,7 @@ describe("what was typed", () => {
     let answer = () => {};
     held.wait = new Promise<void>((resolve) => (answer = resolve));
     act(() => kept.current.type("First."));
-    let saving = Promise.resolve();
+    let saving: Promise<unknown> = Promise.resolve();
     act(() => void (saving = save()));
     act(() => kept.current.type("First. And more."));
     answer();
@@ -232,18 +232,22 @@ describe("reading it", () => {
   });
 });
 
-it("a refusal names the line it is about, until the next save", async () => {
+it("a refusal names the text and the line it is about, until the next save", async () => {
   const held = server();
   const { kept, save } = await open();
   act(() => kept.current.type("Mine."));
   held.refuse = [{ msg: "line 8: a colon is missing", line: 8 }];
-  await act(save);
-  expect(kept.current.error).toEqual({ msg: "line 8: a colon is missing", line: 8 });
+  expect(await act(save)).toBe(false);
+  expect(kept.current.error).toEqual({
+    msg: "line 8: a colon is missing",
+    line: 8,
+    text: "Mine.",
+  });
   expect(kept.current.text).toBe("Mine.");
   expect(held.text).toBe("In force.");
 
   held.refuse = null;
-  await act(save);
+  expect(await act(save)).toBe(true);
   expect(kept.current.error).toBeNull();
 });
 

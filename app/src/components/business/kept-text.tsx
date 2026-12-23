@@ -200,11 +200,18 @@ export function VersionHistory<Version extends KeptVersion>({
                   data-testid={`${testId}-version-${version.stamp || "now"}`}
                   className="flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
-                  <span className="text-foreground">
+                  <span className="min-w-0 text-foreground">
                     {title(version)}
-                    <span className="text-muted-foreground">{` · ${NUMBER.format(version.chars)} characters`}</span>
+                    <span className="text-muted-foreground">
+                      {` · ${NUMBER.format(version.chars)} characters${version.in_force ? " · in use" : ""}`}
+                    </span>
+                    {version.reason ? (
+                      <span className="block break-words text-muted-foreground">
+                        {version.reason}
+                      </span>
+                    ) : null}
                   </span>
-                  {version.stamp ? (
+                  {version.stamp && !version.in_force ? (
                     <Button variant="outline" size="xs" onClick={() => onCompare(version.stamp)}>
                       Compare
                     </Button>
@@ -220,7 +227,7 @@ export function VersionHistory<Version extends KeptVersion>({
   );
 }
 
-/** What another text would change in the one in force, and the button that does it. */
+/** What another text would change in the one in force, and the button that does it, if it may. */
 export function Comparison({
   intro,
   before,
@@ -236,7 +243,7 @@ export function Comparison({
   after: string;
   action: string;
   busy: boolean;
-  onAct: () => void;
+  onAct: (() => void) | null;
   onClose: () => void;
   testId: string;
 }) {
@@ -245,9 +252,11 @@ export function Comparison({
       <p className="text-[11px] text-muted-foreground">{intro}</p>
       <LineDiff before={before} after={after} testId={`${testId}-diff`} />
       <div className="flex gap-2">
-        <Button size="xs" data-testid={`${testId}-restore`} disabled={busy} onClick={onAct}>
-          {action}
-        </Button>
+        {onAct ? (
+          <Button size="xs" data-testid={`${testId}-restore`} disabled={busy} onClick={onAct}>
+            {action}
+          </Button>
+        ) : null}
         <Button variant="ghost" size="xs" onClick={onClose}>
           Close
         </Button>

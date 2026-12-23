@@ -25,6 +25,10 @@ export interface KeptVersion {
   actor: string;
   at: string;
   chars: number;
+  /** Why it was saved, where that is kept. */
+  reason?: string;
+  /** This is the text in force, where the history says so. */
+  in_force?: boolean;
 }
 
 export interface KeptText {
@@ -45,6 +49,11 @@ export interface TextChange<Doc> {
   done: (doc: Doc) => string;
 }
 
+/** What went wrong. `text` is the text that was refused, if one was. */
+export interface Failure extends Refusal {
+  text?: string;
+}
+
 interface Kept<Doc, Version> {
   /** The text in force, as it was read here. */
   saved: Doc | null;
@@ -53,7 +62,7 @@ interface Kept<Doc, Version> {
   /** What was typed, once it was taken out of the box by hand. */
   discarded: string | null;
   busy: boolean;
-  error: Refusal | null;
+  error: Failure | null;
   notice: string | null;
   /** What somebody else saved since the text was read here. */
   newer: Doc | null;
@@ -66,7 +75,7 @@ interface Kept<Doc, Version> {
 
 const isTyped = ({ saved, text }: Kept<KeptText, unknown>) => saved !== null && text !== saved.text;
 
-const said = (msg: string): Refusal => ({ msg, line: null });
+const said = (msg: string): Failure => ({ msg, line: null });
 
 /** One read: the body, or the sentence that says why there is none. */
 async function read<T>(url: string, what: string): Promise<[T, null] | [null, string]> {
@@ -144,6 +153,7 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
     text: isTyped(now) && now.text !== justSaved ? now.text : doc.text,
   });
 
+  /** Whether the text is in force now. */
   async function change({ method, path = "", body, text, done }: TextChange<Doc>) {
     const inForce = (doc: Doc) => {
       changes.current += 1;
@@ -154,6 +164,7 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
         compared: null,
         notice: done(doc),
       }));
+      return true;
     };
     update(() => ({ busy: true, error: null, notice: null }));
     try {
@@ -166,12 +177,12 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
       if (now?.ok) {
         const doc = (await now.json()) as Doc;
         // The same text is in force: this was saved before, and only the answer was lost.
-        if (doc.text === text) inForce(doc);
-        else update(() => ({ newer: doc }));
+        if (doc.text === text) return inForce(doc);
+        update(() => ({ newer: doc }));
       } else if (res.ok) {
-        inForce((await res.json()) as Doc);
+        return inForce((await res.json()) as Doc);
       } else {
-        const error = await readRefusal(res);
+        const error = { ...(await readRefusal(res)), text };
         update(() => ({ error }));
       }
     } catch {
@@ -179,6 +190,7 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
     } finally {
       update(() => ({ busy: false }));
     }
+    return false;
   }
 
   async function compare(stamp: string) {

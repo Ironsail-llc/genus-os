@@ -9,6 +9,13 @@ import { WorkflowControls } from "@/components/views/automations/workflow-contro
 import { WorkflowRunDrawer } from "@/components/views/automations/workflow-run-drawer";
 import { WorkflowRunsList } from "@/components/views/automations/workflow-runs";
 import {
+  CLOSED,
+  TextButtons,
+  WorkflowText,
+  type OpenPart,
+  type TextParts,
+} from "@/components/views/automations/workflow-text";
+import {
   catchingUp,
   NO_STATES,
   normalizeStates,
@@ -74,6 +81,9 @@ export function WorkflowsSection({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  // Whose text is open. One that was opened stays here, also when it is closed or while the
+  // page does not know who is signed in, so that what was typed in it is kept.
+  const [texts, setTexts] = useState<Record<string, TextParts>>({});
   // The run stays selected after the drawer closes, so its title does not
   // blank out while the sheet slides away.
   const [selected, setSelected] = useState<{ workflowId: string; runId: string } | null>(null);
@@ -180,6 +190,12 @@ export function WorkflowsSection({
           const runs = w.runs ?? 0;
           const isOpen = expanded.has(w.workflow_id);
           const set = canWrite ? stateOf.get(w.workflow_id) : undefined;
+          const text = texts[w.workflow_id];
+          const openText: OpenPart = (part, open) =>
+            setTexts((prev) => ({
+              ...prev,
+              [w.workflow_id]: { ...CLOSED, ...prev[w.workflow_id], [part]: open },
+            }));
           return (
             <div
               key={w.workflow_id}
@@ -230,7 +246,21 @@ export function WorkflowsSection({
                   </button>
                 ) : null}
               </div>
-              {set ? <WorkflowControls state={set} you={states.you} onChange={onChange} /> : null}
+              {set ? (
+                <WorkflowControls state={set} you={states.you} onChange={onChange}>
+                  {set.text ? (
+                    <TextButtons text={set.text} open={text ?? CLOSED} onOpen={openText} />
+                  ) : null}
+                </WorkflowControls>
+              ) : null}
+              {text ? (
+                <WorkflowText
+                  id={w.workflow_id}
+                  open={text}
+                  onOpen={openText}
+                  onChange={onChange}
+                />
+              ) : null}
               {isOpen ? (
                 <WorkflowRunsList
                   key={`${changes}-${refreshed}`}

@@ -133,7 +133,8 @@ describe("editing a workflow", () => {
     expect(box).toHaveAccessibleDescription(/line 12: /);
     expect(box.value).toBe(BROKEN);
     expect(within(row).getByTestId(`workflow-text-${ORDERS}-line`)).toHaveTextContent(/^12$/);
-    expect(box.selectionStart).toBe(BROKEN.indexOf("    message"));
+    await waitFor(() => expect(box.selectionStart).toBe(BROKEN.indexOf("    message")));
+    expect(box).toHaveFocus();
     expect(bridge.flow.text).toBe(EDITED);
 
     type(box, SHIPPED_TEXT.replace("Take in", "Read"));
