@@ -9,6 +9,7 @@ subject to a 6-hour cooldown. Any completed run resets the streak.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -17,7 +18,7 @@ from robothor.engine.workflow import WorkflowEngine
 
 
 def _engine() -> WorkflowEngine:
-    cfg = SimpleNamespace(tenant_id="default", manifest_dir=None)
+    cfg = SimpleNamespace(tenant_id="default", manifest_dir=None, workspace=Path("workspace"))
     return WorkflowEngine(cfg, MagicMock())  # type: ignore[arg-type]
 
 
