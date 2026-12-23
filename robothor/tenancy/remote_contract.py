@@ -131,6 +131,18 @@ ORG_REMOTE_ENDPOINTS: tuple[str, ...] = tuple(p for p, _, _ in ORG_REMOTE_ENDPOI
 #: A plugin's attestation token (and a deployment's attested one).
 ATTESTATION_TOKEN_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
+#: Safe ASCII token for ``X-Correlation-Id`` headers across engine and bridge hops.
+CORRELATION_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
+def valid_correlation_id(raw: Any) -> str | None:
+    """Return *raw* stripped when it is a safe HTTP header correlation id, else None."""
+    if not isinstance(raw, str):
+        return None
+    candidate = raw.strip()
+    return candidate if CORRELATION_ID_RE.fullmatch(candidate) else None
+
+
 # ── Limits ───────────────────────────────────────────────────────────────────
 
 REMOTE_RESULT_MAX_BYTES = 262144  # a larger result is refused (a read) or withheld (a write)

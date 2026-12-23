@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Request  # noqa: TC002 - FastAPI resolves the annotation at runtime
@@ -84,11 +85,14 @@ def register(app: FastAPI) -> None:
             body = json.loads(await request.body() or b"{}")
         except ValueError:
             body = None
-        raw_cid = request.headers.get("x-correlation-id")
-        if not (isinstance(raw_cid, str) and raw_cid.strip()) and isinstance(body, dict):
-            raw_cid = body.get("correlation_id")
         correlation_id = (
-            raw_cid.strip()[:128] if isinstance(raw_cid, str) and raw_cid.strip() else None
+            rc.valid_correlation_id(request.headers.get("x-correlation-id"))
+            or (
+                rc.valid_correlation_id(body.get("correlation_id"))
+                if isinstance(body, dict)
+                else None
+            )
+            or str(uuid.uuid4())
         )
         if not is_bridge(auth):
             # Audited too: a call that reached here from anyone else is a fact.

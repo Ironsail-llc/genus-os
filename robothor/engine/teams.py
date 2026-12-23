@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -20,9 +19,13 @@ from robothor.constants import DEFAULT_TENANT
 
 logger = logging.getLogger(__name__)
 
-TEAM_PREFIX = "robothor:team:"
 SCRATCHPAD_SUFFIX = ":scratchpad"
-TEAM_TTL_SECONDS = int(os.environ.get("ROBOTHOR_TEAM_TTL_SECONDS", 604800))
+
+
+def _team_ttl_seconds() -> int:
+    from robothor.settings import get_settings
+
+    return int(get_settings().engine.team_ttl_seconds)
 
 
 @dataclass
@@ -101,7 +104,9 @@ class TeamManager:
                     "created_at": str(team.created_at),
                 },
             )
-            r.expire(key, TEAM_TTL_SECONDS)
+            ttl = _team_ttl_seconds()
+            if ttl > 0:
+                r.expire(key, ttl)
             return team
         except Exception as e:
             logger.error("Failed to create team %s: %s", team_id, e)
@@ -203,7 +208,9 @@ class TeamManager:
                 }
             )
             r.hset(scratchpad_key, key, entry)
-            r.expire(scratchpad_key, TEAM_TTL_SECONDS)
+            ttl = _team_ttl_seconds()
+            if ttl > 0:
+                r.expire(scratchpad_key, ttl)
             return True
         except Exception as e:
             logger.error("Failed to write scratchpad %s/%s: %s", team_id, key, e)

@@ -125,6 +125,9 @@ INT_ID_ARGS: frozenset[str] = frozenset({"conversationId"})
 #:   are not CRM tools and are proxied to the vision service rather than
 #:   bound to a uuid column here.
 #: * ``tenant_id`` — a tenant slug (``robothor-primary``), not a row id.
+#: * ``notification_id`` — the outbound event-bus payload key emitted by
+#:   ``send_notification`` after the DAL returns a newly created notification
+#:   id, not a tool input argument (the tool input is ``notificationId``).
 #: * ``externalId`` — a ticket's or message's id in an OUTSIDE system
 #:   (``create_conversation``, ``create_message``), stored as text; any
 #:   shape the other system uses is valid.
@@ -138,6 +141,7 @@ NOT_AN_ID: frozenset[str] = frozenset(
         "person_id",
         "company_id",
         "tenant_id",
+        "notification_id",
     }
 )
 

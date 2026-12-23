@@ -579,9 +579,7 @@ async def execute(
         raw_request_id[:200] if isinstance(raw_request_id, str) and raw_request_id.strip() else None
     )
     if correlation_id is None:
-        raw_cid = body.get("correlation_id")
-        if isinstance(raw_cid, str) and raw_cid.strip():
-            correlation_id = raw_cid.strip()[:128]
+        correlation_id = rc.valid_correlation_id(body.get("correlation_id"))
     args = body.get("args", {})
     dry_run_asked = body.get("dry_run", False)
     seen: dict[str, Any] = {"user_id": "", "dry_run": dry_run_asked is True}

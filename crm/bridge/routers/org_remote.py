@@ -189,14 +189,14 @@ def _parse_call(body: Any) -> dict[str, Any]:
 
 
 def _correlation_id(request: Request, body: Any = None) -> str:
-    """Read ``X-Correlation-Id`` from headers (or body fallback), else mint a UUID."""
-    raw = request.headers.get("x-correlation-id")
-    if isinstance(raw, str) and raw.strip():
-        return raw.strip()[:128]
+    """Read and validate ``X-Correlation-Id`` (header or body), else mint a UUID."""
+    header_cid = rc.valid_correlation_id(request.headers.get("x-correlation-id"))
+    if header_cid is not None:
+        return header_cid
     if isinstance(body, dict):
-        body_cid = body.get("correlation_id")
-        if isinstance(body_cid, str) and body_cid.strip():
-            return body_cid.strip()[:128]
+        body_cid = rc.valid_correlation_id(body.get("correlation_id"))
+        if body_cid is not None:
+            return body_cid
     return str(uuid.uuid4())
 
 

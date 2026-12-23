@@ -241,8 +241,15 @@ def build_warmth_preamble(
         _surfaced_alert_ids.extend(ids)
         return text or None
 
+    def _unread_messages() -> str | None:
+        if config.tools_allowed and "receive_agent_messages" not in config.tools_allowed:
+            return None
+        if "receive_agent_messages" in (config.tools_denied or ()):
+            return None
+        return _build_unread_messages_section(config.id, tenant_id) or None
+
     _run_section("unread_alerts", _unread_alerts)
-    _run_section("unread_messages", lambda: _build_unread_messages_section(config.id, tenant_id))
+    _run_section("unread_messages", _unread_messages)
     _run_section("organisation", lambda: _organisation_section(tenant_id, accessible_tenant_ids))
     _run_section("history", lambda: _build_history_section(config.id, tenant_id))
     _run_section(

@@ -399,13 +399,15 @@ def _failure(status: int, answer: Any, *, write: bool) -> tuple[dict[str, Any], 
 
 def _correlation_id(ctx: ToolContext) -> str:
     """Correlation id for cross-cell tracing: ctx -> active run -> fresh UUID."""
-    raw = getattr(ctx, "correlation_id", None)
-    if isinstance(raw, str) and raw.strip():
-        return raw.strip()[:128]
+    from robothor.tenancy.remote_contract import valid_correlation_id
+
+    ctx_cid = valid_correlation_id(getattr(ctx, "correlation_id", None))
+    if ctx_cid is not None:
+        return ctx_cid
     run = _session_run(ctx)
-    run_cid = getattr(run, "correlation_id", None)
-    if isinstance(run_cid, str) and run_cid.strip():
-        return run_cid.strip()[:128]
+    run_cid = valid_correlation_id(getattr(run, "correlation_id", None))
+    if run_cid is not None:
+        return run_cid
     return str(uuid.uuid4())
 
 
