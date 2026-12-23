@@ -67,7 +67,7 @@ export function TextState({ text, you }: { text: WorkflowTextState; you: string 
         <Who did="Edited" mark={edited} you={you} />
       ) : (
         <span title={absoluteTime(edited.at)}>
-          {OUTSIDE}, {ago(edited.at)}
+          {[OUTSIDE, ago(edited.at)].filter(Boolean).join(", ")}
         </span>
       )}
       {newer_shipped ? (
@@ -121,13 +121,11 @@ function savedBy({ actor, at, shipped }: WorkflowVersion): string {
   return [actor ? somebody : nobody, absoluteTime(at)].filter(Boolean).join(" · ");
 }
 
-function changedBy({ last_change }: WorkflowTextDoc): string {
-  if (!last_change) return "An update changed this workflow";
-  const moment = absoluteTime(last_change.at);
+function changedBy({ edited, last_change: last }: WorkflowTextDoc): string {
+  const moment = absoluteTime(last?.at);
   const at = moment ? ` on ${moment}` : "";
-  return last_change.actor
-    ? `${last_change.actor} changed this workflow${at}`
-    : `This workflow was changed outside Genus${at}`;
+  if (last?.actor) return `${last.actor} changed this workflow${at}`;
+  return edited ? `This workflow was changed outside Genus${at}` : "An update changed this workflow";
 }
 
 export function WorkflowText({
@@ -213,18 +211,23 @@ export function WorkflowText({
       {open.editor && saved ? (
         <>
           <p className="text-[11px] text-muted-foreground">
-            {locked ||
-              "A change applies from the next run; a run in progress finishes on the text it began with. Updates never change an edited text."}
+            {locked
+              ? `Read only: ${locked}.`
+              : "A change applies from the next run; a run in progress finishes on the text it began with. Updates never change an edited text."}
           </p>
-          <LineEditor
-            testId={testId}
-            label={`Text of ${id}`}
-            text={text}
-            refused={refused}
-            readOnly={locked !== ""}
-            describedBy={wrong ? errorId : undefined}
-            onType={kept.type}
-          />
+          {locked && !text ? (
+            <p>Its text cannot be shown here.</p>
+          ) : (
+            <LineEditor
+              testId={testId}
+              label={`Text of ${id}`}
+              text={text}
+              refused={refused}
+              readOnly={locked !== ""}
+              describedBy={wrong ? errorId : undefined}
+              onType={kept.type}
+            />
+          )}
           {saved.problems.length > 0 ? (
             <ul className="flex flex-col gap-0.5 text-warning">
               {saved.problems.map((problem) => (
