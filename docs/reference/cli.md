@@ -1729,7 +1729,7 @@ Usage: `genus tenant move-workload [--from FROM_TENANT] [--to TO] [--agent AGENT
 
 Create or update a cross-tenant A2A handoff grant (root shell required).
 
-Usage: `genus tenant grant-handoff [--source-tenant SOURCE_TENANT] [--target-tenant TARGET_TENANT] [--direction DIRECTION] [--allowed-caller-agents ALLOWED_CALLER_AGENTS] [--allowed-target-agents ALLOWED_TARGET_AGENTS] [--allowed-skills ALLOWED_SKILLS] [--data-classification DATA_CLASSIFICATION] [--allow-unattended] [--required-attestations REQUIRED_ATTESTATIONS] [--max-rpm MAX_RPM] [--json]`
+Usage: `genus tenant grant-handoff [--source-tenant SOURCE_TENANT] [--target-tenant TARGET_TENANT] [--direction DIRECTION] [--allowed-caller-agents ALLOWED_CALLER_AGENTS] [--allowed-target-agents ALLOWED_TARGET_AGENTS] [--allowed-skills ALLOWED_SKILLS] [--data-classification DATA_CLASSIFICATION] [--input-schema INPUT_SCHEMA] [--reply-schema REPLY_SCHEMA] [--allow-input-required] [--allow-unattended] [--required-attestations REQUIRED_ATTESTATIONS] [--max-rpm MAX_RPM] [--json]`
 
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
@@ -1740,6 +1740,9 @@ Usage: `genus tenant grant-handoff [--source-tenant SOURCE_TENANT] [--target-ten
 | `--allowed-target-agents` | `ALLOWED_TARGET_AGENTS` | — | Comma-separated list of permitted target agent IDs (no wildcards) |
 | `--allowed-skills` | `ALLOWED_SKILLS` | — | Optional comma-separated list of permitted A2A skill IDs (no wildcards) |
 | `--data-classification` | `non_phi` \| `phi` \| `standard` | `non_phi` | Maximum permitted data classification (default: non_phi) |
+| `--input-schema` | `INPUT_SCHEMA` | — | Optional Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning request data parts |
+| `--reply-schema` | `REPLY_SCHEMA` | — | Optional Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning reply data parts |
+| `--allow-input-required` | — | off | Allow multi-turn replies on non_phi grants when no reply_schema is set |
 | `--allow-unattended` | — | off | Permit unattended (cron/event/workflow) cross-tenant handoffs |
 | `--required-attestations` | `REQUIRED_ATTESTATIONS` | — | Optional comma-separated list of required bridge attestations |
 | `--max-rpm` | `MAX_RPM` | `30` | Maximum requests per minute for this grant (default: 30) |

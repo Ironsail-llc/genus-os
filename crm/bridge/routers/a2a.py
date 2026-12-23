@@ -100,6 +100,20 @@ def _parse_wait_seconds(raw: Any) -> int | None:
     return value
 
 
+def _classify_decision_denial(reason: str) -> tuple[int, str]:
+    """Map an ``evaluate_handoff`` denial reason to ``(http_status, error_code)``."""
+    if "rate limit" in reason.lower():
+        return 429, "rate_limited"
+    for prefix in (
+        "non_phi_structured_data_only",
+        "non_phi_schema_violation",
+        "non_phi_replies_disabled",
+    ):
+        if reason.startswith(prefix):
+            return 422, prefix
+    return 403, "handoff_denied"
+
+
 def _classify_message_parts(message: Message) -> tuple[bool, bool, bool]:
     has_free_text = any(p.text is not None for p in message.parts)
     has_non_data_parts = any(
@@ -484,16 +498,11 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         has_free_text=has_free_text,
         has_structured_data=has_structured_data,
         has_non_data_parts=has_non_data_parts,
+        data_payloads=[p.data for p in message.parts if p.data is not None],
+        is_reply=False,
     )
     if not decision.allowed or decision.grant is None:
-        is_rl = "rate limit" in decision.reason.lower()
-        is_non_phi_part = decision.reason.startswith("non_phi_structured_data_only")
-        status_code = 429 if is_rl else (422 if is_non_phi_part else 403)
-        err_code = (
-            "rate_limited"
-            if is_rl
-            else ("non_phi_structured_data_only" if is_non_phi_part else "handoff_denied")
-        )
+        status_code, err_code = _classify_decision_denial(decision.reason)
         audited(
             request,
             "a2a.bridge.route",
@@ -661,17 +670,12 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
         has_free_text=has_free_text,
         has_structured_data=has_structured_data,
         has_non_data_parts=has_non_data_parts,
+        data_payloads=[p.data for p in reply_message.parts if p.data is not None],
+        is_reply=True,
         check_skill=False,
     )
     if not decision.allowed or decision.grant is None:
-        is_rl = "rate limit" in decision.reason.lower()
-        is_non_phi_part = decision.reason.startswith("non_phi_structured_data_only")
-        status_code = 429 if is_rl else (422 if is_non_phi_part else 403)
-        err_code = (
-            "rate_limited"
-            if is_rl
-            else ("non_phi_structured_data_only" if is_non_phi_part else "handoff_denied")
-        )
+        status_code, err_code = _classify_decision_denial(decision.reason)
         audited(
             request,
             "a2a.bridge.reply",
@@ -955,6 +959,9 @@ async def upsert_handoff_grant_api(request: Request) -> dict[str, Any]:
             allowed_target_agents=list(body.get("allowed_target_agents") or []),
             allowed_skills=list(body.get("allowed_skills") or []),
             data_classification=str(body.get("data_classification") or "non_phi"),
+            input_schema=body.get("input_schema"),
+            reply_schema=body.get("reply_schema"),
+            allow_input_required=bool(body.get("allow_input_required", False)),
             required_attestations=list(body.get("required_attestations") or []),
             allow_unattended=bool(body.get("allow_unattended", False)),
             max_rpm=int(body.get("max_rpm", 30)),

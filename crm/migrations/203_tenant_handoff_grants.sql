@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS tenant_handoff_grants (
     allowed_skills        TEXT[] NOT NULL DEFAULT '{}',
     data_classification   TEXT NOT NULL DEFAULT 'non_phi'
                           CHECK (data_classification IN ('phi', 'non_phi', 'standard')),
+    input_schema          JSONB,
+    reply_schema          JSONB,
+    allow_input_required  BOOLEAN NOT NULL DEFAULT FALSE,
     required_attestations TEXT[] NOT NULL DEFAULT '{}',
     allow_unattended      BOOLEAN NOT NULL DEFAULT FALSE,
     max_rpm               INTEGER NOT NULL DEFAULT 30 CHECK (max_rpm > 0),

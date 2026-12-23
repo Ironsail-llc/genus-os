@@ -160,13 +160,20 @@ Policy invariants enforced on every handoff:
   identifiers (no `*`, `?`, `[`, or `]`).
 - **Attestations**: Bridge attaches `GENUS_ORG_REMOTE_ATTESTATIONS` and checks
   that `required_attestations` is a subset of presented attestations.
-- **Data classification**: `data_classification` (`non_phi`, `standard`, or
-  `phi`) restricts payload flow. A `non_phi` grant enforces system-level part
-  validation on caller-to-callee messages (callee output is returned as text):
-  it accepts **only** structured `data` parts (rejecting any message containing
-  `text`, `url`, or `raw` parts with `non_phi_structured_data_only`, regardless
-  of caller-supplied metadata labels), refuses payloads marked `phi`, and
-  requires explicit `non_phi` declaration from regulated tenants.
+- **Data classification & pinned JSON Schemas**: `data_classification`
+  (`non_phi`, `standard`, or `phi`) restricts payload flow. A `non_phi` grant
+  enforces system-level part validation on caller-to-callee messages (callee
+  output is returned as text): it accepts **only** structured `data` parts
+  (rejecting any message containing `text`, `url`, or `raw` parts with
+  `non_phi_structured_data_only`, regardless of caller-supplied metadata
+  labels), refuses payloads marked `phi`, and requires explicit `non_phi`
+  declaration from regulated tenants. Operators can further pin closed Draft
+  2020-12 JSON Schemas (`input_schema` and `reply_schema`, requiring
+  `"additionalProperties": false` on `non_phi` grants) via `--input-schema` /
+  `--reply-schema` so unknown fields or unapproved values fail closed with HTTP
+  `422` (`non_phi_schema_violation`). On `non_phi` grants without a
+  `reply_schema`, multi-turn replies are disabled by default
+  (`non_phi_replies_disabled`) unless `--allow-input-required` is set.
 - **Target `accepts_from` allowlist**: For cross-tenant inbound callers,
   `a2a.accepts_from` matches tenant-qualified `<tenant>:<agent>` entries (never
   bare local agent names); an empty `accepts_from` list accepts any caller
