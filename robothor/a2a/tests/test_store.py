@@ -245,3 +245,104 @@ def test_append_message_and_artifact_and_purge(monkeypatch: pytest.MonkeyPatch) 
     purged = store.purge_expired_tasks(days=90)
     assert purged == 3
     assert seen[:2] == ["tenant-a", "tenant-a"]
+
+
+def test_complete_task_atomic_single_transaction_and_stale_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_id = str(uuid.uuid4())
+    gen_id = str(uuid.uuid4())
+    cur = MagicMock()
+    cur.__enter__.return_value = cur
+    working_row = {**_sample_task_row(task_id, state="TASK_STATE_WORKING"), "callee_run_id": gen_id}
+    completed_row = {
+        **_sample_task_row(task_id, state="TASK_STATE_COMPLETED"),
+        "callee_run_id": gen_id,
+    }
+    cur.fetchone.side_effect = [working_row, completed_row]
+    cur.fetchall.side_effect = [
+        [
+            {
+                "message_id": "m-out",
+                "role": "ROLE_AGENT",
+                "parts": [{"text": "finished"}],
+                "reference_task_ids": [],
+                "metadata": {},
+            }
+        ],
+        [
+            {
+                "artifact_id": "a-out",
+                "name": "agent-beta-output",
+                "description": None,
+                "parts": [{"text": "finished"}],
+                "metadata": {},
+            }
+        ],
+    ]
+    _patch_connection(monkeypatch, cur)
+
+    reply = Message(message_id="m-out", role=MessageRole.ROLE_AGENT, parts=[Part(text="finished")])
+    artifact = Artifact(
+        artifact_id="a-out", name="agent-beta-output", parts=[Part(text="finished")]
+    )
+
+    task = store.complete_task(
+        task_id,
+        tenant_id="tenant-a",
+        expected_callee_run_id=gen_id,
+        reply_message=reply,
+        artifact=artifact,
+    )
+    assert task.status.state == TaskState.TASK_STATE_COMPLETED
+    sql_joined = " ".join(str(call.args[0]) for call in cur.execute.call_args_list)
+    assert "FOR UPDATE" in sql_joined
+    assert "INSERT INTO a2a_messages" in sql_joined
+    assert "INSERT INTO a2a_artifacts" in sql_joined
+    assert "TASK_STATE_COMPLETED" in sql_joined
+
+    # Stale callee_run_id must raise StaleTaskTurnError before any writes
+    cur2 = MagicMock()
+    cur2.__enter__.return_value = cur2
+    cur2.fetchone.return_value = {
+        **_sample_task_row(task_id, state="TASK_STATE_WORKING"),
+        "callee_run_id": str(uuid.uuid4()),
+    }
+    _patch_connection(monkeypatch, cur2)
+    with pytest.raises(store.StaleTaskTurnError):
+        store.complete_task(
+            task_id,
+            tenant_id="tenant-a",
+            expected_callee_run_id=gen_id,
+            reply_message=reply,
+            artifact=artifact,
+        )
+
+
+def test_reconcile_orphaned_tasks_returns_reconciled_row_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tid = str(uuid.uuid4())
+    cur = MagicMock()
+    cur.__enter__.return_value = cur
+    cur.fetchall.return_value = [
+        {
+            "id": tid,
+            "context_id": "ctx-1",
+            "caller_agent_id": "agent-alpha",
+            "callee_agent_id": "agent-beta",
+            "direction": "local",
+            "correlation_id": "corr-1",
+        }
+    ]
+    _patch_connection(monkeypatch, cur)
+
+    rows = store.reconcile_orphaned_tasks("tenant-a")
+    assert len(rows) == 1
+    assert rows[0]["id"] == tid
+    assert rows[0]["caller_agent_id"] == "agent-alpha"
+    sql = str(cur.execute.call_args_list[0].args[0])
+    assert (
+        "RETURNING id, context_id, caller_agent_id, callee_agent_id, direction, correlation_id"
+        in sql
+    )

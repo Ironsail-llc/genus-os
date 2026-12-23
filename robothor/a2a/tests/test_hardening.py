@@ -174,10 +174,11 @@ class _VersionedMemoryStore:
         *,
         active_task_ids: tuple[str, ...] = (),
         reason: str = "engine restarted while task was in progress",
-    ) -> int:
-        count = 0
+    ) -> list[dict[str, Any]]:
+        reconciled: list[dict[str, Any]] = []
         for tid, task in list(self.tasks.items()):
-            if (task.metadata or {}).get("tenantId") != tenant_id:
+            meta = task.metadata or {}
+            if meta.get("tenantId") != tenant_id:
                 continue
             if tid in active_task_ids:
                 continue
@@ -185,8 +186,41 @@ class _VersionedMemoryStore:
                 self.update_task_state(
                     tid, TaskState.TASK_STATE_FAILED, tenant_id=tenant_id, status_message=reason
                 )
-                count += 1
-        return count
+                reconciled.append(
+                    {
+                        "id": tid,
+                        "context_id": task.context_id,
+                        "caller_agent_id": meta.get("callerAgentId", ""),
+                        "callee_agent_id": meta.get("calleeAgentId", ""),
+                        "direction": meta.get("direction", "local"),
+                        "correlation_id": meta.get("correlationId"),
+                    }
+                )
+        return reconciled
+
+    def complete_task(
+        self,
+        task_id: str,
+        *,
+        tenant_id: str = "default",
+        expected_callee_run_id: str,
+        reply_message: Message,
+        artifact: Artifact,
+        callee_run_id: str | None = None,
+    ) -> Task:
+        self.update_task_state(
+            task_id,
+            TaskState.TASK_STATE_COMPLETED,
+            tenant_id=tenant_id,
+            expected_state=TaskState.TASK_STATE_WORKING,
+            expected_callee_run_id=expected_callee_run_id,
+            callee_run_id=callee_run_id,
+        )
+        self.append_message(task_id, reply_message, tenant_id=tenant_id)
+        self.append_artifact(task_id, artifact, tenant_id=tenant_id)
+        task = self.get_task(task_id, tenant_id=tenant_id)
+        assert task is not None
+        return task
 
 
 @pytest.fixture
@@ -198,6 +232,7 @@ def vstore(monkeypatch: pytest.MonkeyPatch) -> _VersionedMemoryStore:
     monkeypatch.setattr(store, "update_task_state", s.update_task_state)
     monkeypatch.setattr(store, "append_message", s.append_message)
     monkeypatch.setattr(store, "append_artifact", s.append_artifact)
+    monkeypatch.setattr(store, "complete_task", s.complete_task)
     monkeypatch.setattr(store, "reconcile_orphaned_tasks", s.reconcile_orphaned_tasks)
     monkeypatch.setattr("robothor.events.bus.publish", lambda *_a, **_kw: "1-0")
     monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
@@ -476,14 +511,25 @@ async def test_busy_agent_dedup_fails_cleanly_with_retryable_flag(
 
 
 @pytest.mark.asyncio
-async def test_reconcile_orphaned_tasks_marks_stuck_tasks_failed(
-    tmp_path: Path, vstore: _VersionedMemoryStore
+async def test_reconcile_orphaned_tasks_marks_stuck_tasks_failed_and_emits_events(
+    tmp_path: Path, vstore: _VersionedMemoryStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    published: list[tuple[str, str, dict[str, Any]]] = []
+    audited: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "robothor.events.bus.publish",
+        lambda stream, event_type, payload, **_kw: (
+            published.append((stream, event_type, payload)) or "1-0"
+        ),
+    )
+    monkeypatch.setattr("robothor.audit.logger.log_event", lambda **kw: audited.append(kw))
+
     task, _ = vstore.create_task(
         tenant_id="tenant-a",
         caller_agent_id="agent-alpha",
         callee_agent_id="agent-beta",
         message=Message(role=MessageRole.ROLE_USER, parts=[Part(text="interrupted")]),
+        correlation_id="corr-orphan",
     )
     vstore.update_task_state(task.id, TaskState.TASK_STATE_WORKING, tenant_id="tenant-a")
 
@@ -491,13 +537,162 @@ async def test_reconcile_orphaned_tasks_marks_stuck_tasks_failed(
         EngineConfig(tenant_id="tenant-a", workspace=tmp_path, manifest_dir=tmp_path), MagicMock()
     )
     reconciled = await disp.reconcile_orphaned_tasks("tenant-a")
-    assert reconciled == 1
+    assert len(reconciled) == 1
+    assert reconciled[0]["id"] == task.id
 
     after = await disp.get_task(task.id, tenant_id="tenant-a")
     assert after is not None
     assert after.status.state == TaskState.TASK_STATE_FAILED
     assert after.status.message is not None
     assert "restarted" in (after.status.message.parts[0].text or "").lower()
+
+    assert any(
+        stream == "a2a"
+        and et == "task.updated"
+        and payload.get("task_id") == task.id
+        and payload.get("state") == "TASK_STATE_FAILED"
+        for stream, et, payload in published
+    )
+    for _ in range(30):
+        if any(a.get("event_type") == "a2a.task.state_changed" for a in audited):
+            break
+        await asyncio.sleep(0.01)
+    assert any(a.get("event_type") == "a2a.task.state_changed" for a in audited)
+
+
+@pytest.mark.asyncio
+async def test_complete_task_db_error_leaves_task_failed_not_completed(
+    tmp_path: Path, vstore: _VersionedMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "robothor.a2a.dispatcher.load_agent_config",
+        lambda aid, *_a, **_kw: _exposed(aid),
+    )
+
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("simulated artifact insert failure")
+
+    monkeypatch.setattr(store, "complete_task", _boom)
+
+    async def _ok_execute(agent_id: str, message: str, **_kw: Any) -> AgentRun:
+        return AgentRun(
+            id=str(uuid.uuid4()),
+            agent_id=agent_id,
+            status=RunStatus.COMPLETED,
+            output_text="done",
+        )
+
+    runner = MagicMock()
+    runner.execute = _ok_execute
+    disp = A2ADispatcher(
+        EngineConfig(tenant_id="tenant-a", workspace=tmp_path, manifest_dir=tmp_path), runner
+    )
+
+    task = await disp.send_message(
+        target_agent_id="agent-beta",
+        message=Message(role=MessageRole.ROLE_USER, parts=[Part(text="work")]),
+        caller_agent_id="agent-alpha",
+        tenant_id="tenant-a",
+        wait_seconds=5,
+    )
+    assert task.status.state == TaskState.TASK_STATE_FAILED
+    assert task.status.message is not None
+    assert "simulated artifact insert failure" in (task.status.message.parts[0].text or "")
+
+
+@pytest.mark.asyncio
+async def test_callee_runs_in_fresh_context_without_leaking_caller_contextvars(
+    tmp_path: Path, vstore: _VersionedMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextvars import ContextVar
+
+    caller_var: ContextVar[str | None] = ContextVar("caller_probe_var", default=None)
+    observed: list[str | None] = []
+
+    monkeypatch.setattr(
+        "robothor.a2a.dispatcher.load_agent_config",
+        lambda aid, *_a, **_kw: _exposed(aid),
+    )
+
+    async def _inspect_ctx(agent_id: str, message: str, **_kw: Any) -> AgentRun:
+        observed.append(caller_var.get())
+        return AgentRun(
+            id=str(uuid.uuid4()), agent_id=agent_id, status=RunStatus.COMPLETED, output_text="ok"
+        )
+
+    runner = MagicMock()
+    runner.execute = _inspect_ctx
+    disp = A2ADispatcher(
+        EngineConfig(tenant_id="tenant-a", workspace=tmp_path, manifest_dir=tmp_path), runner
+    )
+
+    tok = caller_var.set("leaked-deadline-or-sandbox")
+    try:
+        await disp.send_message(
+            target_agent_id="agent-beta",
+            message=Message(role=MessageRole.ROLE_USER, parts=[Part(text="isolated")]),
+            caller_agent_id="agent-alpha",
+            tenant_id="tenant-a",
+            wait_seconds=5,
+        )
+    finally:
+        caller_var.reset(tok)
+
+    assert observed == [None]
+
+
+@pytest.mark.asyncio
+async def test_callee_prompt_mentions_a2a_reply_only_when_offered_to_callee(
+    tmp_path: Path, vstore: _VersionedMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents = {
+        "agent-no-reply": AgentConfig(
+            id="agent-no-reply", name="NoReply", a2a=A2AConfig(exposed=True)
+        ),
+        "agent-opt-in": AgentConfig(
+            id="agent-opt-in",
+            name="OptIn",
+            tools_opt_in=["a2a_reply"],
+            a2a=A2AConfig(exposed=True),
+        ),
+        "agent-allowed": AgentConfig(
+            id="agent-allowed",
+            name="Allowed",
+            tools_allowed=["read_file", "a2a_reply"],
+            a2a=A2AConfig(exposed=True),
+        ),
+    }
+    monkeypatch.setattr(
+        "robothor.a2a.dispatcher.load_agent_config",
+        lambda aid, *_a, **_kw: agents.get(aid),
+    )
+
+    prompts: dict[str, str] = {}
+
+    async def _capture_prompt(agent_id: str, message: str, **_kw: Any) -> AgentRun:
+        prompts[agent_id] = message
+        return AgentRun(
+            id=str(uuid.uuid4()), agent_id=agent_id, status=RunStatus.COMPLETED, output_text="ok"
+        )
+
+    runner = MagicMock()
+    runner.execute = _capture_prompt
+    disp = A2ADispatcher(
+        EngineConfig(tenant_id="tenant-a", workspace=tmp_path, manifest_dir=tmp_path), runner
+    )
+
+    for aid in ("agent-no-reply", "agent-opt-in", "agent-allowed"):
+        await disp.send_message(
+            target_agent_id=aid,
+            message=Message(role=MessageRole.ROLE_USER, parts=[Part(text="hi")]),
+            caller_agent_id="agent-alpha",
+            tenant_id="tenant-a",
+            wait_seconds=5,
+        )
+
+    assert "a2a_reply" not in prompts["agent-no-reply"]
+    assert "a2a_reply" in prompts["agent-opt-in"]
+    assert "a2a_reply" in prompts["agent-allowed"]
 
 
 @pytest.mark.asyncio

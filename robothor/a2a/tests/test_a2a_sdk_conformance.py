@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -27,7 +29,15 @@ from robothor.a2a.models import (
 )
 from robothor.engine.models import A2AConfig, A2ASkillConfig, AgentConfig
 
-HAS_A2A_SDK = importlib.util.find_spec("a2a.types") is not None
+HAS_A2A_SDK = importlib.util.find_spec("a2a") is not None
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_uv_lock_pins_a2a_sdk() -> None:
+    lock_text = (REPO_ROOT / "uv.lock").read_text()
+    assert 'name = "a2a-sdk"' in lock_text, (
+        "a2a-sdk must be locked in uv.lock for frozen CI exports"
+    )
 
 
 def _parse_proto(wire: dict, proto_cls: type) -> None:
@@ -110,8 +120,11 @@ def test_wire_payloads_omit_all_v03_legacy_and_nonspec_fields() -> None:
     assert art_stream_wire["artifactUpdate"]["lastChunk"] is True
 
 
-@pytest.mark.skipif(not HAS_A2A_SDK, reason="a2a-sdk not installed")
 def test_wire_payloads_parse_strictly_with_official_a2a_sdk() -> None:
+    if not HAS_A2A_SDK:
+        if os.environ.get("CI"):
+            pytest.fail("a2a-sdk is missing in CI — ensure uv.lock includes a2a-sdk in dev extra")
+        pytest.skip("a2a-sdk not installed locally")
     import a2a.types as sdk
 
     cfg = AgentConfig(
