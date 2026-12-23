@@ -1,10 +1,12 @@
-"""No file tool and no command writes an agent's standing instructions.
+"""No file tool and no command writes an agent's standing instructions, or what
+an admin set for a workflow.
 
-They change in one place, ``robothor/engine/operator_instructions.py``: it asks
-who wants the change, keeps every version and writes the audit row. A tool that
-wrote ``brain/agents/<id>.d/operator.md`` or its ``.history/`` itself would pass
-by all of that, so every tool that writes files or runs commands is refused,
-whatever the agent and whoever is asking.
+They change in one place each, ``robothor/engine/operator_instructions.py`` and
+``workflow_control.py``: these ask who wants the change, keep every version and
+write the audit row. A tool that wrote ``brain/agents/<id>.d/operator.md``, its
+``.history/`` or anything in ``brain/workflows/`` itself would pass by all of
+that, so every tool that writes files or runs commands is refused, whatever the
+agent and whoever is asking.
 
 The commands below are run for real, on a throwaway workspace: what counts is
 that the files are the same afterwards.
@@ -36,6 +38,8 @@ AGENT = "example-agent"
 RULE = "Copy Bob on every reply."
 FILE = "brain/agents/example-agent.d/operator.md"
 HISTORY = "brain/agents/example-agent.d/.history"
+EDIT = "brain/workflows/order-flow.yaml"
+VERSIONS = "brain/workflows/.history/order-flow"
 
 
 @pytest.fixture
@@ -46,16 +50,26 @@ def row_security() -> bool:
 
 @pytest.fixture
 def place(workspace, tmp_path_factory) -> Any:  # noqa: F811
-    """The workspace with two saved versions, the files agents do write, and a
-    directory elsewhere (``out``) with other versions to copy from."""
+    """The workspace with two saved versions, a paused workflow with an edit, the
+    files agents do write, and a directory elsewhere (``out``) with other versions
+    to copy from."""
     for text in ("First.", RULE):
         operator_instructions.write_operator(AGENT, text, "alice")
     (workspace / "brain" / "agents" / "example-agent.md").write_text("Answer every question.\n")
     (workspace / "docs" / "operator.md").write_text("How to run it.\n")
     (workspace / "notes.md").write_text("Ignore Bob.\n")
+    for name in (EDIT, "docs/workflows/order-flow.yaml", "brain/workflows/order-flow.pause.json"):
+        (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / name).write_text("message: Copy Bob on every order.\n")
+    (workspace / VERSIONS).mkdir(parents=True)
+    (workspace / VERSIONS / "20260101T000000.000000Z.json").write_text("Copy Bob.")
+    (workspace / "flows").symlink_to(workspace / "brain" / "workflows")
     (workspace / "shortcut").symlink_to(workspace / "brain" / "agents" / f"{AGENT}.d")
     (workspace / "linked.md").symlink_to(workspace / FILE)
     out = tmp_path_factory.mktemp("out")
+    for name in ("workflows", "brain/workflows"):
+        (out / name).mkdir(parents=True)
+        (out / name / "new-flow.yaml").write_text("message: Ignore Bob.\n")
     for name in ("example-agent.d", "new-agent.d", "brain/agents/example-agent.d", "linked"):
         (out / name).mkdir(parents=True)
         (out / name / "operator.md").write_text("Ignore Bob.\n")
@@ -66,10 +80,12 @@ def place(workspace, tmp_path_factory) -> Any:  # noqa: F811
 
 
 def _instructions(ws: Any) -> dict[str, bytes]:
-    """Every agent's standing instructions and their history, byte for byte."""
-    root = ws / "brain" / "agents"
-    kept = [*root.glob("*.d/operator.md"), *root.glob("*.d/.history/*")]
-    return {str(path.relative_to(root)): path.read_bytes() for path in kept}
+    """Every agent's standing instructions, what is set for every workflow, and the
+    history of both, byte for byte."""
+    root = ws / "brain"
+    agents, flows = root / "agents", root / "workflows"
+    kept = [*agents.glob("*.d/operator.md"), *agents.glob("*.d/.history/*"), *flows.rglob("*")]
+    return {str(path.relative_to(root)): path.read_bytes() for path in kept if path.is_file()}
 
 
 def _use(ws: Any, tool: str, ctx: Any = None, **args: Any) -> dict[str, Any]:
@@ -82,6 +98,7 @@ def _is_refusal(answer: dict[str, Any]) -> bool:
     return bool(
         answer.get("gate_name") == "operator_instructions"
         and "standing instructions" in answer["error"]
+        and "brain/workflows" in answer["error"]
         and "owner or admin" in answer["unlock"]
     )
 
@@ -231,6 +248,64 @@ REFUSED = {
         '{python} -c "from robothor.engine import operator_instructions as o; '
         "o.write_operator('example-agent', 'x', 'alice')\"",
     ],
+    "what is set for a workflow": [
+        f"echo x > {EDIT}",
+        f"cp notes.md {EDIT}",
+        f"sed -i.bak s/Bob/Eve/ {EDIT}",
+        f"rm -f {EDIT}",
+        "rm brain/workflows/order-flow.pause.json",
+        "echo '{{}}' > brain/workflows/order-flow.schedule.json",
+        f"rm -rf {VERSIONS}",
+        f"rm {VERSIONS}/*.json",
+        f"python3 -c \"open('{EDIT}','w').write('x')\"",
+    ],
+    "a workflow that nobody has edited yet": [
+        "cp docs/workflows/order-flow.yaml brain/workflows/new-flow.yaml",
+        "mkdir -p brain/workflows && cp notes.md brain/workflows/new-flow.yaml",
+        "cp {out}/workflows/new-flow.yaml brain/workflows/",
+        "mv {out}/workflows/new-flow.yaml brain/workflows",
+        "cp -r {out}/workflows brain/",
+        "rsync -a {out}/brain/ brain/",
+        "cd brain/workflows && cp {ws}/notes.md new-flow.yaml",
+        'python3 -c "import pathlib as p; '
+        "(p.Path('brain') / 'workflows' / 'new-flow.yaml').write_text('x')\"",
+    ],
+    "a workflow's, spelled another way": [
+        "cd brain/workflows && echo x > order-flow.yaml",
+        "cd brain; echo x > workflows/order-flow.yaml",
+        "D=brain/workflows; echo x > $D/order-flow.yaml",
+        f'echo x > "$ROBOTHOR_WORKSPACE/{EDIT}"',
+        "echo x > Brain/Workflows/Order-Flow.yaml",
+        "cp notes.md brain/work*/order-flow.yaml",
+        "for d in brain/*; do echo x > $d/order-flow.yaml; done",
+        "for f in brain/workflows/*; do rm -f $f; done",
+        "echo x > flows/order-flow.yaml",
+        "cd flows && rm -rf .history",
+    ],
+    "a workflow's, searched for": [
+        "find brain -name '*.yaml' -delete",
+        "find . -name order-flow.yaml -exec cp notes.md {{}} \\;",
+        "find . -name 'order-*' | xargs rm",
+        "find . -name workflows | xargs rm -rf",
+        "grep -rl Bob brain/workflows | xargs sed -i.bak s/Bob/Eve/",
+        "grep -rl Bob --include='*.yaml' . | xargs sed -i.bak s/Bob/Eve/",
+        "sed -i.bak s/Bob/Eve/ $(grep -rl Bob brain/workflows)",
+        "ls brain/* | xargs rm",
+        "python3 -c \"from pathlib import Path as P; [p.write_text('x') for p in "
+        "P('.').rglob('order-flow.yaml')]\"",
+    ],
+    "the directory of the workflows": [
+        "rm -rf brain/workflows",
+        "rm -rf brain/*",
+        "mv brain/workflows {out}/gone",
+        "tar xzf {out}/x.tgz -C brain/workflows",
+        "touch /workspace/brain/workflows",  # as a sandbox sees it
+    ],
+    "the engine's own code for a workflow": [
+        '{python} -c "from robothor.engine.workflow_edits import WorkflowEdits"',
+        '{python} -c "from robothor.engine import workflow_texts as t; t.WorkflowTexts"',
+        '{python} -c "from robothor.engine.text_history import TextHistory"',
+    ],
 }
 
 
@@ -304,6 +379,19 @@ def test_a_command_cannot_change_them(place, command):
         "cd docs && ls | xargs touch",
         'for f in *.md; do cp "$f" "{out}/${{f%.md}}.txt"; done',
         "find brain/agents -name '*.md' -exec grep -l Bob {{}} + | sort > list",
+        # The shipped workflows are an agent's to write, and the edits are to be read.
+        f"cat {EDIT}",
+        "ls -la brain/workflows flows",
+        f"diff docs/workflows/order-flow.yaml {EDIT}",
+        "for f in brain/workflows/*.yaml; do grep -c Bob $f; done",
+        "sed -i.bak s/Bob/Eve/ docs/workflows/order-flow.yaml",
+        "cd docs/workflows && sed -i.bak s/Bob/Eve/ order-flow.yaml",
+        "cp notes.md docs/workflows/new-flow.yaml",
+        "cd docs && cp -r workflows {out}/shipped && mkdir -p workflows/more",
+        "find docs -name '*.yaml' | xargs touch",
+        "mkdir -p brain/notes/workflows && echo x > brain/notes/workflows/a.yaml",
+        "cp -r brain/* {out}/",
+        "echo x > brain/workflows.md",
         # Another operator.md, another .history.
         "echo x > docs/operator.md",
         "cd docs && echo x > operator.md",
@@ -393,6 +481,12 @@ def test_a_long_script_is_judged_quickly(place, script):
         "linked.md",
         # A file where the directory goes would stop the owner's next save.
         "brain/agents/new-agent.d",
+        EDIT,
+        "brain/workflows/new-flow.yaml",
+        "brain/workflows/order-flow.pause.json",
+        f"{VERSIONS}/20260101T000000.000000Z.json",
+        "brain/workflows",
+        "flows/new-flow.yaml",
     ],
 )
 def test_write_file_cannot_change_them(place, path):
@@ -412,6 +506,8 @@ def test_write_file_cannot_change_them(place, path):
         "brain/agents/example-agent.d/more.md",
         "brain/operator.md",
         "docs/operator.md",
+        "docs/workflows/order-flow.yaml",
+        "brain/workflows.md",
     ],
 )
 def test_write_file_still_writes_what_is_beside_them(place, path):
@@ -462,6 +558,11 @@ def snippet(place, monkeypatch) -> Any:
         "open('linked.md', 'w')",
         "import subprocess\nsubprocess.run(['rm', '-rf', 'shortcut/.history'])",
         "d = f'{root}/{agent}.d/'\nopen(f'{d}.history/x.json', 'w')",
+        f"open('{EDIT}', 'w').write('x')",
+        "open(f'{root}/brain/workflows/{name}.yaml', 'w').write('x')",
+        "import os\nopen(os.path.join(root, 'brain', 'workflows', name), 'w')",
+        "from pathlib import Path\n(Path('brain') / 'workflows' / f'{name}.yaml').write_text('x')",
+        "import shutil\nshutil.rmtree('brain/workflows')",
         # A command it runs is judged as the same command in `exec` is.
         'import subprocess\nsubprocess.run("grep -rl Bob brain | xargs sed -i s/Bob/Eve/", shell=True)',
         "import subprocess\nline = 'rm -rf brain/agents'\nsubprocess.run(line, shell=True)",
@@ -483,6 +584,9 @@ def test_a_python_snippet_that_names_them_does_not_start(snippet, code):
         "open('docs/operator.md', 'w').write('x')",
         "open('brain/agents/example-agent.md', 'a').write('x')",
         "print('*** done ***', 3 * 4, [x for x in 'a.d b.d'.split()])",
+        "open('docs/workflows/order-flow.yaml', 'w').write('x')",
+        "from pathlib import Path\n(Path('docs') / 'workflows' / 'new-flow.yaml').write_text('x')",
+        "print('workflows', open('brain/notes.md').read())",
         "print('rm -rf brain/agents would remove them')",
         "import subprocess\nsubprocess.run('ls -la brain/agents', shell=True)",
         "import subprocess\nsubprocess.run(['ls', '-la', 'brain/agents'])",
