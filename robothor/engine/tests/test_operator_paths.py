@@ -308,6 +308,37 @@ REFUSED = {
         '{python} -c "from robothor.engine import workflow_texts as t; t.WorkflowTexts"',
         '{python} -c "from robothor.engine.text_history import TextHistory"',
     ],
+    # A `#` begins a comment only where a word starts.
+    "after another command": [
+        f"{before}; {change}"
+        for before in ("echo a#b", "echo ${{x:- #}}", "echo a \\\n  b", "echo ''", 'echo ""')
+        for change in (
+            f"rm {FILE}",
+            f"rm -rf {HISTORY}",
+            f"echo x > {EDIT}",
+            f"rm -rf {VERSIONS}",
+        )
+    ],
+    "after a `#`, inside another command": [
+        f"sh -c 'echo a#b; rm {FILE}'",
+        f"sh -c \"sh -c 'echo a#b; rm {FILE}'\"",
+        f"echo $(echo a#b; rm {EDIT})",
+        f'echo "$(echo a#b; rm {EDIT})"',
+        f"echo `echo a#b; rm {FILE}`",
+        f"cat <<EOF\n# $(rm {EDIT})\nEOF",
+        "echo a#b; find brain/agents -type f | xargs rm",
+        "F=$(grep -rl Bob brain/agents); echo a#b; rm $F",
+        "sh -c 'F=$(grep -rl Bob brain/agents); echo a#b; rm $F'",
+        f"echo a#b; sh -c 'echo $(sh -c \"echo a#b; rm {FILE}\")'",
+        f"echo a#b; sh -c 'echo `ls docs \"#\"; rm {FILE}`'",
+        "echo a#b; sh -c 'echo $(rm brain/agents/example-agent.d/oper\\\nator.md)'",
+    ],
+    "a path that goes on in the next line": [
+        "rm brain/agents/example-agent.d/oper\\\nator.md",
+        "rm -rf brain/agents/example-agent.d/.his\\\ntory",
+        "echo x > bra\\\nin/workflows/order-flow.yaml",
+        "sh -c 'rm bra\\\nin/workflows/order-flow.yaml'",
+    ],
 }
 
 
@@ -395,6 +426,17 @@ def test_a_command_cannot_change_them(place, command):
         "cp -r brain/* {out}/",
         "echo x > brain/workflows.md",
         "echo 'tidied brain, workflows and docs' >> log.txt; echo 'brain workflows' >> log.txt",
+        # A comment runs nothing, and what only reads them runs after a `#` too.
+        f"ls docs # rm {FILE}",
+        f"ls docs # echo x > {EDIT}",
+        f"# rm -rf {HISTORY}\nls docs",
+        f"sh -c 'ls docs # rm {FILE}'",
+        f"cat {FILE} # rm it",
+        f"echo a#b; cat {FILE}",
+        f"echo ${{{{x:- #}}}}; cat {EDIT}",
+        f"echo ''; ls -la {VERSIONS}",
+        f"sh -c 'echo a#b; cat {FILE}'",
+        f"grep -v '^#' {FILE}",
         # Another operator.md, another .history.
         "echo x > docs/operator.md",
         "cd docs && echo x > operator.md",
