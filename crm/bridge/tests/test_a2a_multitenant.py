@@ -271,7 +271,7 @@ class TestBridgeA2ARouting:
         assert hdrs["X-A2A-Caller-Agent"] == "agent-alpha"
         assert hdrs["X-A2A-Grant-Id"] == grant.id
         assert hdrs["X-A2A-Attestations"] == "baa"
-        assert hdrs["X-A2A-Hop-Count"] == "1"
+        assert hdrs["X-A2A-Hop-Count"] == "0"
         assert f"{CHILD_A}:agent-alpha" in hdrs["X-A2A-Call-Chain"]
 
         route_audits = [a for a in audit_calls if a["evt"] == "a2a.bridge.route"]
@@ -433,7 +433,177 @@ class TestBridgeA2ARouting:
             )
             assert r_reply.status_code == 200
             assert seen[0]["path"] == f"/a2a/v1/tasks/{REMOTE_TASK_ID}"
+            assert seen[0]["extra_headers"]["X-A2A-Caller-Tenant"] == CHILD_A
+            assert seen[0]["extra_headers"]["X-A2A-Caller-Agent"] == "agent-alpha"
             assert seen[1]["path"] == f"/a2a/v1/tasks/{REMOTE_TASK_ID}:reply"
+            assert seen[1]["extra_headers"]["X-A2A-Caller-Tenant"] == CHILD_A
+            assert seen[1]["extra_headers"]["X-A2A-Caller-Agent"] == "agent-alpha"
+
+    def test_cross_tenant_task_proxies_fail_closed_without_agent_id(self, strict_auth) -> None:
+        client = TestClient(app)
+        grant = _grant()
+        # Mint a service token with NO agent_id claim (agent_id=None)
+        tok = issue_service_token(
+            "engine:anon",
+            CHILD_A,
+            audience="genus-bridge",
+            scopes=("bridge:read", "bridge:write", "a2a:bridge"),
+            agent_id=None,
+        )
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+            patch("routers.a2a.audited"),
+        ):
+            assert (
+                client.get(
+                    f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}?target_tenant={ROOT}", headers=headers
+                ).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:reply",
+                    headers=headers,
+                    json={
+                        "targetTenant": ROOT,
+                        "message": {"role": "ROLE_USER", "parts": [{"text": "hi"}]},
+                    },
+                ).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:cancel",
+                    headers=headers,
+                    json={"targetTenant": ROOT},
+                ).status_code
+                == 403
+            )
+
+    def test_cross_tenant_cancel_forwards_caller_tenant_and_agent_headers(
+        self, strict_auth
+    ) -> None:
+        client = TestClient(app)
+        grant = _grant()
+        seen: list[dict[str, Any]] = []
+
+        async def _fake_engine(method, path, **kwargs):
+            seen.append({"method": method, "path": path, **kwargs})
+            return 200, _sample_task(REMOTE_TASK_ID).to_wire_dict()
+
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+            patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
+            patch("routers.a2a.audited"),
+        ):
+            resp = client.post(
+                f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:cancel",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={"targetTenant": ROOT, "reason": "stop"},
+            )
+        assert resp.status_code == 200
+        assert seen[0]["extra_headers"]["X-A2A-Caller-Tenant"] == CHILD_A
+        assert seen[0]["extra_headers"]["X-A2A-Caller-Agent"] == "agent-alpha"
+
+    def test_cross_tenant_reply_runs_evaluate_handoff_and_rejects_text_on_non_phi_grant(
+        self, strict_auth
+    ) -> None:
+        client = TestClient(app)
+        grant = _grant(data_classification="non_phi", max_rpm=5)
+        forwarded: list[dict[str, Any]] = []
+
+        async def _fake_engine(method, path, **kwargs):
+            forwarded.append({"method": method, "path": path, **kwargs})
+            return 200, _sample_task(REMOTE_TASK_ID).to_wire_dict()
+
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+            patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
+            patch("routers.a2a._tenant_is_phi", return_value=False),
+            patch("routers.a2a.audited"),
+        ):
+            # Free-text reply on non_phi grant MUST be rejected with 422
+            r_text = client.post(
+                f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:reply",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {"role": "ROLE_USER", "parts": [{"text": "free text reply"}]},
+                },
+            )
+            assert r_text.status_code == 422
+            assert r_text.json()["error"] == "non_phi_structured_data_only"
+            assert forwarded == []
+
+            # Structured data-only reply on non_phi grant succeeds
+            r_data = client.post(
+                f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:reply",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {"role": "ROLE_USER", "parts": [{"data": {"quarter": "Q3"}}]},
+                },
+            )
+            assert r_data.status_code == 200
+            assert len(forwarded) == 1
+
+    def test_message_send_rejects_non_numeric_wait_seconds_with_422(self, strict_auth) -> None:
+        client = TestClient(app)
+        grant = _grant(data_classification="standard")
+
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+            patch("routers.a2a.audited"),
+        ):
+            resp = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "tenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {"waitSeconds": "not-a-number"},
+                    "message": {"role": "ROLE_USER", "parts": [{"text": "hello"}]},
+                },
+            )
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_engine_client_accepts_both_headers_and_extra_headers(
+        self, strict_auth, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+        from routers import _engine_client
+
+        captured: dict[str, str] = {}
+
+        async def _handler(request: httpx.Request) -> httpx.Response:
+            captured.update({k.lower(): v for k, v in request.headers.items()})
+            return httpx.Response(200, json={"ok": True})
+
+        real_client = httpx.AsyncClient
+        monkeypatch.setattr(
+            _engine_client.httpx,
+            "AsyncClient",
+            lambda **kw: real_client(transport=httpx.MockTransport(_handler), **kw),
+        )
+        status, body = await _engine_client.engine_request(
+            "GET",
+            "/a2a/v1/agents",
+            headers={"X-Custom-One": "v1", "Authorization": "Bearer forged"},
+            extra_headers={"X-Custom-Two": "v2", "Authorization": "Bearer forged2"},
+            scopes=("engine:control",),
+            tenant=ROOT,
+        )
+        assert status == 200
+        assert body == {"ok": True}
+        assert captured["x-custom-one"] == "v1"
+        assert captured["x-custom-two"] == "v2"
+        assert captured["authorization"] != "Bearer forged"
+        assert captured["authorization"] != "Bearer forged2"
 
 
 class TestBridgeA2ACallback:
