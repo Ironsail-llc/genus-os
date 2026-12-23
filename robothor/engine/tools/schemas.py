@@ -642,7 +642,7 @@ _OPERATOR_ACCESS_SCHEMAS: dict[str, dict[str, Any]] = {
                 "Read an agent's standing instructions: the text an owner or admin gave it, "
                 "which it follows on every run on top of the instructions it ships with. "
                 "Answers the text, who last saved it and when, the earlier versions with the "
-                "reason for each, and the read_stamp that update_agent_instructions asks for. "
+                "reason for each, and the read_stamp that an update or a restore asks for. "
                 "Only when the owner or admin you are talking to asks about or corrects an agent."
             ),
             "parameters": {

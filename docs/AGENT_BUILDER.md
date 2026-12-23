@@ -1034,8 +1034,8 @@ unchanged, the validator's codes included.
 | `POST /api/agent-manifests/{id}/enable` \| `/disable` | Sets `schedule.enabled`. Disabling drops the cron, heartbeat and worker jobs on the next reconcile without retiring the agent |
 | `DELETE /api/agent-manifests/{id}` | Body `{"confirm": "<id>"}`. Moves the manifest to the instance's own `docs/agents/retired/` — nothing is unlinked, and the instruction file stays |
 | `POST /api/agent-manifests/{id}/run` | Fires one run now, through the same in-engine function as `POST /api/agents/{id}/trigger` (`robothor/engine/manual_trigger.py`) |
-| `GET` \| `PUT /api/agent-manifests/{id}/operator-instructions` | The agent's [standing instructions](#standing-instructions-from-the-operator). `PUT` body `{"text": "..."}` (plus `restored_from: <stamp>` for a restore); answers `{id, text, updated_at, pinned}`; the read adds `readable` and `reason`, and answers `readable: false` rather than an error when the file cannot be read |
-| `GET /api/agent-manifests/{id}/operator-instructions/history` \| `/history/{stamp}` | The kept versions, newest first (`stamp`, `actor`, `at`, `chars`), and one version's text |
+| `GET` \| `PUT /api/agent-manifests/{id}/operator-instructions` | The agent's [standing instructions](#standing-instructions-from-the-operator). `PUT` body `{"text": "...", "read_stamp": "..."}` with the `read_stamp` the read answered (plus `restored_from: <stamp>` for a restore); answers `{id, text, read_stamp, updated_at, pinned}`. `409` when somebody changed the text since that read, and when the stamp is missing. The read adds `readable`, `reason` and `last_change` (the first row of the history), and answers `readable: false` rather than an error when the file cannot be read |
+| `GET /api/agent-manifests/{id}/operator-instructions/history` \| `/history/{stamp}` | The kept versions, newest first (`stamp`, `actor`, `at`, `reason`, `chars`, `nothing_yet`), and one version's text. A text in force that was changed outside Genus comes first, with an empty `stamp` and `actor` |
 
 Every write answers with a `reconcile` block, from a reconcile the engine runs
 in-process right after the write. `applied: false` (with an `error`, such as
@@ -1091,7 +1091,8 @@ the plugin's updates. So the agent panel shows it read-only, and beneath it a
 
 There are two ways to correct an agent, and both change the same text:
 
-* **On the page.** Open the agent's panel, change the text in the box and save.
+* **On the page.** Choose **Agents** in the menu and press **Edit** beside the
+  agent. Change the text under **Standing instructions** and save.
 * **In the chat.** Tell the main agent what the agent did wrong, in your own
   words: "the reporter sent the summary before the numbers were in; it should
   wait for them". The main agent looks at that run, reads the text there is,
@@ -1123,31 +1124,41 @@ What holds for both:
   (`BOOTSTRAP_TOTAL_MAX_CHARS`), which would otherwise stop the agent at its
   next run. Over 4,000 characters the main agent saves the text and says that it
   is long: the agent reads all of it on every run and follows a short text better.
-* **Two people at once.** The main agent's save is refused when somebody changed
-  the text after it read it; it then reads the text again and makes the change
-  in that one. The page has no such check: it saves what is in the box.
+* **Two people at once.** A save or a restore is refused when somebody changed
+  the text after it was read there. The page then says who changed it and when,
+  keeps what was typed and shows the new text on request. The main agent reads
+  the text again and makes its change in that one.
 * **History.** Every save is kept, fifty deep, in
-  `brain/agents/<id>.d/.history/` with who saved it and when, and the reason
-  for one made in the chat; a version edited on disk outside the dashboard and
-  the chat is kept before a save replaces it. Like the file itself, the history
-  is never read or written through a symbolic link. The panel's History list
-  shows the person's name and compares any version with the current text, and
-  Restore saves that version again as a normal save.
+  `brain/agents/<id>.d/.history/`: one file for each version, with the text, who
+  saved it and when, and the reason for one made in the chat. The first save
+  also keeps that there was nothing before, so it can be undone too. Like the
+  file itself, the history is never read or written through a symbolic link. The
+  panel's History list shows the person's name and compares any version with the
+  current text, and Restore saves that version again as a normal save.
+* **Changed outside Genus.** A text that was edited on the server or by a script
+  is shown as that, on the page, in History and to the main agent: at once, with
+  the time of the file and nobody's name. The next save keeps it as a version.
+  Each version also holds a stamp of its text, so one that was rewritten in the
+  history no longer stands under the name of who saved it.
 * **Plugins never touch them.** A plugin may not declare
   `brain/agents/<id>.d/operator.md` or anything under
   `brain/agents/<id>.d/.history/` as a `files:` destination (install
   refuses it before pip runs), and installing, upgrading or removing a plugin
   leaves the file as it is.
-* **Agents cannot write them.** `write_file`, `exec` and the other tools that
-  write files or run commands are refused the file and its history, for every
-  agent and whoever asks; reading them is allowed. What a command is judged by,
-  and what that does not see, is in
+* **Agents do not write them.** `write_file`, `exec` and the other tools that
+  write files or run commands are refused the file and its history in the usual
+  ways, for every agent and whoever asks; reading them is allowed. What gets
+  through all the same, such as a script that goes through every file, is shown
+  as changed outside Genus and can be undone. What a command is judged by, and
+  what that does not see, is in
   [TOOLS.md](TOOLS.md#correcting-an-agent-read_agent_instructions-update_agent_instructions-restore_agent_instructions).
 * **Who may change them.** A tenant owner or admin: on the page, like every
   other route here, and in the chat only while the main agent answers a message
-  they sent it themselves, in the dashboard's chat, on Telegram or in the IDE. A
-  member, another agent, a sub-agent, a schedule, a webhook, a workflow and a
-  benchmark are refused with the reason. Each save is audited as
+  they sent it themselves in a chat of their own, in the dashboard, on Telegram
+  or in the IDE. An owner or admin of a company above who switched in may too. A
+  member is refused with the reason, and so are another agent, a sub-agent, a
+  schedule, a webhook, a workflow, a benchmark, and a shared workspace or a group
+  chat, where other people write too. Each save is audited as
   `helm.agent_manifest.operator_instructions` with the character count, never
   the text.
 

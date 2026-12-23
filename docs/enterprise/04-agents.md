@@ -42,7 +42,8 @@ An agent's instruction file is the one it ships with, and for an agent a plugin
 installed it is the plugin's: edit it in place and the next plugin update
 either overwrites your change or stops reaching the agent. So the agent panel
 shows it read-only, labelled as the instructions the agent ships with, and
-gives you a **Standing instructions** box beneath it for your own words.
+gives you a **Standing instructions** box beneath it for your own words. To open
+the panel, choose **Agents** in the menu and press **Edit** beside the agent.
 
 You can also correct an agent without opening its panel: tell the main agent in
 the chat what the agent did wrong. It looks at that run, rewrites the standing
@@ -63,12 +64,19 @@ earlier text back or press Restore in the panel's History.
   whole prompt past the engine's limit is refused with the reason.
 - Every save is kept, fifty deep, with who saved it and when. History shows the
   person's name and compares any version with the current text, and Restore
-  saves it again.
+  saves it again. The first save can be undone too.
+- If somebody changed the text while you had it open, your save is refused. The
+  panel says who changed it and when, keeps what you typed and shows you the new
+  text when you ask for it.
+- A text that was edited on the server or by a script is shown as changed
+  outside Genus, with the time and without a name, and Restore undoes it.
 - Plugin installs, updates and removals never touch them: a plugin that
   declares that path is refused before anything is installed. An agent's file
-  tools and commands are refused them too.
+  tools and commands are refused them in the usual ways; what gets through all
+  the same is shown as changed outside Genus.
 - Owners and admins of the tenant may change them, on the page or by asking the
-  main agent in their own chat; a member who asks is refused with the reason.
+  main agent in a chat of their own. A member who asks is refused with the
+  reason, and so is a request in a shared workspace or a group chat.
   Each save is in the audit log as
   `helm.agent_manifest.operator_instructions`, without the text.
 

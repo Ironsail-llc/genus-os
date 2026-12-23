@@ -1910,14 +1910,17 @@ the main agent rewrites that agent's standing instructions: the text it follows
 on every run on top of the instruction file it ships with
 ([AGENT_BUILDER.md](AGENT_BUILDER.md#standing-instructions-from-the-operator)).
 The file, its history and its limits are the ones of the agent's panel in the
-dashboard, so a change made in either place shows in both, and the agent's next
-run follows it without a restart.
+dashboard, and the agent's next run follows a change from either place without a
+restart. A panel that was already open shows a change made in the chat when it is
+opened again, or when Save is pressed: that save is refused, says who changed the
+text and keeps what was typed.
 
 - `read_agent_instructions` takes `agent_id`. It returns the `text`, who saved it
   and when, up to ten `earlier_versions` (the `version`, who saved it, when and
-  why) and a `read_stamp`. A text that holds something shaped like a password or
-  a key is not returned: the model would see it blanked out and save it that way.
-  It can still be edited in the dashboard.
+  why) and a `read_stamp`. For a text that was edited on the server or by a
+  script, `saved_by` is "changed outside Genus". A text that holds something
+  shaped like a password or a key is not returned: the model would see it blanked
+  out and save it that way. It can still be edited in the dashboard.
 - `update_agent_instructions` takes `agent_id`, the whole new `text`, a `reason`
   of one sentence and the `read_stamp` of the read the text was written from. It
   is refused when somebody changed the text since that read, when the text is
@@ -1925,25 +1928,34 @@ run follows it without a restart.
   limit, and when the agent runs a pinned release, which does not read it. Over
   4,000 characters it saves and returns a `warning`. An empty text removes the
   standing instructions; one of only spaces is refused.
-- `restore_agent_instructions` takes `agent_id` and a `version`, and saves that
-  text again as a new version.
+- `restore_agent_instructions` takes `agent_id`, a `version` and the `read_stamp`
+  of the read that listed it, and saves that text again as a new version. It too
+  is refused when somebody changed the text since that read.
 
-**Who may.** An owner or admin of the tenant whose agents the engine runs, while
-the main agent answers a message they sent it themselves, in the dashboard's
-chat, on Telegram or in the IDE. The engine checks this at every call
+**Who may.** An owner or admin of the tenant whose agents the engine runs, or of
+a company above it who switched in, while the main agent answers a message they
+sent it themselves in a chat of their own: in the dashboard, on Telegram or in
+the IDE. The engine checks this at every call
 (`robothor/engine/operator_access.py`) and reads the person's role again each
 time, so one taken away during the conversation counts at once. Anybody and
 anything else gets a refusal with the reason (gate `role`, name
-`operator_access`): a member, a sender on Slack or a plugin channel, another
-agent, a sub-agent the main agent started, a schedule, a webhook, a workflow, a
-benchmark, a run resumed or continued without the person, and a run that somebody
-else wrote into while it was working. Only the main agent is offered the tools;
-naming one in another agent's manifest adds nothing. Migration 199 also denies
-them to the `service`, `user` and `member` roles. Each save is audited as
+`operator_access`):
+
+- a member, and a sender on Slack or a plugin channel;
+- a shared workspace, a group chat and somebody else's conversation: other
+  people's words are in front of the model there too;
+- another agent, a sub-agent the main agent started, a schedule, a webhook, a
+  workflow and a benchmark;
+- a run that was resumed or continued without the person, and one that somebody
+  else wrote into while it was working.
+
+Only the main agent is offered the tools; naming one in another agent's manifest
+adds nothing. Migration 199 also denies them to the `service`, `user` and
+`member` roles. Each save is audited as
 `helm.agent_manifest.operator_instructions`, with the character count and the
 run, never the text.
 
-**No other tool writes them.** `write_file`, `exec`, `execute_code`,
+**The other tools are refused them.** `write_file`, `exec`, `execute_code`,
 `desktop_launch`, the commands of an experiment or a coding job and the shell of
 `deep_reason` are refused `brain/agents/<id>.d/operator.md` and its `.history/`,
 for every agent and whoever asks (gate `policy`, name `operator_instructions`,
@@ -1958,16 +1970,20 @@ the same directory are written as before. A command is judged by what it says:
   over a directory above it (`rm -rf brain`).
 - One that changes what a search or a loop through those directories turns up is
   refused (`find brain -delete`, `grep -rl … brain | xargs sed -i`), unless the
-  search is for other names (`find . -name '*.tmp' -delete`).
+  search is for other names (`find . -name '*.tmp' -delete`). A command beside it
+  that is not given what was found runs (`ls -la . && mkdir out`).
 - A Python snippet that names them or the directory does not start, even to read.
-- A command that gets to them without saying so is not seen: a script written
-  earlier, an unpacked archive, a `git checkout`, a path put together at run
-  time. Nor is the Python that `deep_reason`'s inner model writes, which runs
-  inside the engine ([below](#whose-memory-every-entry-point-acts-as-the-callers-tenant)).
-  Such a change has nobody's name: `read_agent_instructions` says the text was
-  edited outside the dashboard and the chat, and so does the panel's History once
-  the text is saved again. Give `exec`, `execute_code` and `deep_reason` only to
-  agents you trust with that.
+  A command that it runs is judged like one given to `exec`.
+
+These are the usual ways. What gets to them without saying so is not seen: a
+script written earlier, an unpacked archive, a `git checkout`, a loop in Python
+over a folder above them, a path put together at run time, text typed into an open
+terminal by the desktop tools, a connected MCP server that writes files, and the
+Python that `deep_reason`'s inner model writes, which runs inside the engine
+([below](#whose-memory-every-entry-point-acts-as-the-callers-tenant)). Such a
+change is shown as "changed outside Genus", at once and without a name, and
+Restore undoes it, unless the script rewrote every kept version as well. Give
+these tools only to agents you trust with that.
 
 **Which to use.** Use `update_agent_instructions` for what an agent should do
 every time. A fact about one customer or one case belongs in memory
