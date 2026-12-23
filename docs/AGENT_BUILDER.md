@@ -514,7 +514,8 @@ file.
       `mode`; which fields an event has, a save cannot know. A name such as
       `from` needs brackets: `{{ event.payload['from'] }}`. In `tool_args` only a text
       directly under it is filled in, not one inside a list or a mapping. A word
-      alone, such as `{{ name }}`, goes out as it is;
+      alone, such as `{{ name }}`, and what another program works out, such as
+      `{{.Names}}`, go out as they are;
     * an `input` or `expression` that names a field without the braces, such as
       `event.payload.kind`.
 * **More than one engine.** A change made through one replica holds on the

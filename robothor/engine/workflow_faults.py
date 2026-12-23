@@ -195,9 +195,18 @@ def _deciding(parts: list[ast.AST]) -> list[ast.AST]:
 _NAME = re.compile(r"\.([A-Za-z_][\w-]*)")
 
 
+#: A field with nothing before its dot, as other programs write it: ``{{range .items}}``.
+_THEIRS = re.compile(r"(?<![\w)\]])\.")
+_OURS = re.compile(r"\b(event|steps|payload)[.\[]")
+
+
 def _is_place(expression: str) -> bool:
-    """A word alone in braces, for somebody else to fill in: it goes out as it is."""
-    return expression.isidentifier() and expression not in ("event", "steps", *_SAFE_FUNCS)
+    """A word alone in braces, or what another program works out, such as ``{{.Names}}``:
+    for somebody else to fill in, so it goes out as it is."""
+    if _THEIRS.search(expression):
+        return not _OURS.search(expression)
+    word = expression.strip("- $")
+    return word.isidentifier() and word not in ("event", "steps", *_SAFE_FUNCS)
 
 
 def _in_brackets(expression: str, steps: _Steps) -> str:
@@ -273,7 +282,7 @@ def _filled(names: tuple[str, ...], why: str, places: bool = False, alone: bool 
         rest = _TEMPLATE_RE.sub(" ", said)
         if "{{" in rest:
             yield line, "a {{ has to close with }} on one line, or it stays in the text as it is"
-        if "{%" in rest:
+        if "%}" in rest.partition("{%")[2]:
             yield line, _NO_BLOCK
         if alone and "{{" not in said and _BARE.match(said):
             form = _in_brackets(shorten(said, 200, placeholder=" …"), steps)
