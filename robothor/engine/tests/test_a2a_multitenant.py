@@ -841,6 +841,126 @@ class TestRound1ReviewHardening:
         assert result["assigned_to_agent"] == "parent:main"
 
     @pytest.mark.asyncio
+    async def test_regulated_source_tenant_succeeds_on_escalate_case_and_a2a_reply(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A PHI-flagged source tenant (source_tenant_phi=True) succeeds on default
+        non_phi grants for cross-tenant escalate_case and a2a_reply(..., data_classification='non_phi').
+        """
+        from robothor.a2a.grants import HandoffGrant, evaluate_handoff, reset_rate_limiter
+        from robothor.a2a.tests.test_dispatcher import _InMemoryA2AStore
+        from robothor.engine.tools.schemas import get_engine_schemas
+
+        # Schema check: a2a_reply advertises data_classification
+        reply_props = get_engine_schemas()["a2a_reply"]["function"]["parameters"]["properties"]
+        assert "data_classification" in reply_props
+
+        reset_rate_limiter()
+        mem = _InMemoryA2AStore()
+        monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
+        monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
+        monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "complete_task", mem.complete_task)
+        monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
+        monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
+
+        fake_disp = MagicMock()
+        fake_disp.get_task = AsyncMock(
+            side_effect=lambda tid, tenant_id=None, **_kw: mem.get_task(
+                tid, tenant_id=tenant_id or "tenant-a"
+            )
+        )
+        disp_mod.set_dispatcher(fake_disp)
+        monkeypatch.setattr(crm_handlers, "escalation_target", lambda _a: "parent:main")
+        monkeypatch.setattr(a2a_handlers, "_resolve_parent_tenant_sync", lambda _t: "tenant-root")
+        monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
+
+        grant = HandoffGrant(
+            id="11111111-1111-4111-8111-111111111111",
+            from_tenant_id="tenant-a",
+            to_tenant_id="tenant-root",
+            direction="child_to_parent",
+            allowed_caller_agents=("agent-alpha",),
+            allowed_target_agents=("main",),
+            allowed_skills=("escalate",),
+            data_classification="non_phi",
+            allow_input_required=True,
+            allow_unattended=True,
+            max_rpm=30,
+        )
+
+        remote_id = str(uuid.uuid4())
+        decisions: list[Any] = []
+
+        async def _regulated_bridge(method: str, path: str, ctx: ToolContext, **kw: Any):
+            body = kw["body"]
+            msg = Message.model_validate(body["message"])
+            meta = body.get("metadata") or {}
+            is_reply = path.endswith(":reply")
+            has_free_text = any(p.text is not None for p in msg.parts)
+            has_non_data = any(
+                p.text is not None or p.url is not None or p.raw is not None or p.data is None
+                for p in msg.parts
+            )
+            has_struct = bool(msg.parts) and all(
+                p.data is not None and p.text is None and p.url is None and p.raw is None
+                for p in msg.parts
+            )
+            d = evaluate_handoff(
+                from_tenant="tenant-a",
+                to_tenant="tenant-root",
+                caller_agent=ctx.agent_id,
+                target_agent="main",
+                skill_id=meta.get("skillId"),
+                attended=False,
+                grant=grant,
+                message_classification=meta.get("dataClassification"),
+                source_tenant_phi=True,
+                has_free_text=has_free_text,
+                has_structured_data=has_struct,
+                has_non_data_parts=has_non_data,
+                data_payloads=[p.data for p in msg.parts if p.data is not None],
+                is_reply=is_reply,
+                check_skill=not is_reply,
+            )
+            decisions.append((path, d))
+            if not d.allowed:
+                return 403, {"error": "handoff_denied", "message": d.reason}
+            return 200, {
+                "task": {
+                    "id": remote_id,
+                    "contextId": "ctx-reg",
+                    "status": {"state": "TASK_STATE_INPUT_REQUIRED"},
+                    "artifacts": [],
+                    "history": [],
+                }
+            }
+
+        monkeypatch.setattr(a2a_handlers, "_bridge_request", _regulated_bridge)
+        ctx = ToolContext(agent_id="agent-alpha", tenant_id="tenant-a")
+        try:
+            esc = await crm_handlers.HANDLERS["escalate_case"](
+                {"summary": "Regulated escalation", "case": {"ticket": "T-88"}, "caseKey": "T-88"},
+                ctx,
+            )
+            assert "error" not in esc, f"regulated escalate_case failed: {esc}"
+            rep = await a2a_handlers.HANDLERS["a2a_reply"](
+                {
+                    "task_id": esc["id"],
+                    "message": "",
+                    "data": {"confirmed": True},
+                    "data_classification": "non_phi",
+                },
+                ctx,
+            )
+            assert "error" not in rep, f"regulated a2a_reply failed: {rep}"
+        finally:
+            disp_mod.set_dispatcher(None)
+
+        assert len(decisions) == 2
+        assert all(d.allowed for _, d in decisions)
+
+    @pytest.mark.asyncio
     async def test_a2a_reply_accepts_structured_data_without_text_message(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -989,10 +1109,12 @@ class TestRound1ReviewHardening:
         monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
 
         call_count = 0
+        seen_idem_keys: list[str] = []
 
         async def _flaky_bridge(method: str, path: str, ctx: ToolContext, **kw: Any):
             nonlocal call_count
             call_count += 1
+            seen_idem_keys.append(str(kw["body"]["metadata"]["idempotencyKey"]))
             if call_count == 1:
                 return 503, {"error": "bridge_unavailable"}
             return 200, {
@@ -1014,11 +1136,12 @@ class TestRound1ReviewHardening:
             assert "error" in first
             assert call_count == 1
 
-            # 2) Second attempt with same caseKey retries -> mints fresh attempt key and succeeds!
+            # 2) Second attempt with same caseKey retries using the EXACT SAME idempotencyKey!
             second = await crm_handlers.HANDLERS["escalate_case"](payload, ctx)
             assert "error" not in second
             assert second["created"] is True
             assert call_count == 2
+            assert seen_idem_keys == ["escalate:agent-alpha:T-77", "escalate:agent-alpha:T-77"]
             second_id = second["id"]
 
             # 3) Third attempt while second is still WORKING -> deduped, created=False, no Bridge call!
@@ -1027,5 +1150,76 @@ class TestRound1ReviewHardening:
             assert third["created"] is False
             assert third["id"] == second_id
             assert call_count == 2
+
+            # 4) Once COMPLETED, reusing the same idempotency_key returns existing task WITHOUT re-running!
+            mem.update_task_state(second_id, TaskState.TASK_STATE_COMPLETED, tenant_id="tenant-a")
+            fourth = await crm_handlers.HANDLERS["escalate_case"](payload, ctx)
+            assert "error" not in fourth
+            assert fourth["created"] is False
+            assert fourth["id"] == second_id
+            assert call_count == 2
         finally:
             disp_mod.set_dispatcher(None)
+
+    @pytest.mark.asyncio
+    async def test_reconcile_orphaned_tasks_for_tenant_pushes_failed_callback_only_for_inbound(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        inbound_id = str(uuid.uuid4())
+        local_id = str(uuid.uuid4())
+        reconciled_rows = [
+            {
+                "id": inbound_id,
+                "context_id": "ctx-in",
+                "caller_agent_id": "agent-alpha",
+                "caller_tenant_id": "tenant-a",
+                "callee_agent_id": "main",
+                "tenant_id": "tenant-root",
+                "direction": "inbound",
+                "correlation_id": "corr-in",
+                "metadata": {
+                    "callerTaskId": "99999999-9999-4999-8999-999999999999",
+                    "grantId": "g-99",
+                },
+            },
+            {
+                "id": local_id,
+                "context_id": "ctx-loc",
+                "caller_agent_id": "agent-alpha",
+                "caller_tenant_id": "tenant-root",
+                "callee_agent_id": "main",
+                "tenant_id": "tenant-root",
+                "direction": "local",
+                "correlation_id": "corr-loc",
+                "metadata": {},
+            },
+        ]
+        monkeypatch.setattr(
+            a2a_store, "reconcile_orphaned_tasks", lambda *_a, **_kw: reconciled_rows
+        )
+        monkeypatch.setattr("robothor.events.bus.publish", lambda *_a, **_kw: "1-0")
+        monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
+        monkeypatch.setattr(
+            disp_mod,
+            "_trusted_bridge_callback_url",
+            lambda: "http://trusted-bridge.internal:9100/api/a2a/v1/callback",
+        )
+        callbacks: list[dict[str, Any]] = []
+
+        async def _fake_cb(
+            url: str, payload: dict[str, Any], tenant_id: str, agent_id: str
+        ) -> None:
+            callbacks.append(
+                {"url": url, "payload": payload, "tenant_id": tenant_id, "agent_id": agent_id}
+            )
+
+        monkeypatch.setattr(disp_mod, "_send_push_callback", _fake_cb)
+
+        rows = await disp_mod.reconcile_orphaned_tasks_for_tenant("tenant-root")
+        assert len(rows) == 2
+        assert len(callbacks) == 1
+        assert callbacks[0]["url"] == "http://trusted-bridge.internal:9100/api/a2a/v1/callback"
+        assert callbacks[0]["payload"]["task_id"] == inbound_id
+        assert callbacks[0]["payload"]["caller_task_id"] == "99999999-9999-4999-8999-999999999999"
+        assert callbacks[0]["payload"]["caller_tenant_id"] == "tenant-a"
+        assert callbacks[0]["payload"]["state"] == "TASK_STATE_FAILED"

@@ -653,6 +653,77 @@ class TestBridgeA2ARouting:
             assert r_reply_blocked.status_code == 422
             assert r_reply_blocked.json()["error"] == "non_phi_replies_disabled"
 
+    def test_cross_tenant_reply_propagates_wait_seconds_timeout_to_engine_request(
+        self, strict_auth
+    ) -> None:
+        client = TestClient(app)
+        grant = _grant(data_classification="standard", max_rpm=10)
+        seen: list[dict[str, Any]] = []
+
+        async def _fake_engine(method, path, **kwargs):
+            seen.append({"method": method, "path": path, **kwargs})
+            return 200, _sample_task(REMOTE_TASK_ID).to_wire_dict()
+
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+            patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
+            patch("routers.a2a.audited"),
+        ):
+            resp = client.post(
+                f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:reply",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "configuration": {"returnImmediately": False},
+                    "metadata": {"waitSeconds": 90},
+                    "message": {"role": "ROLE_USER", "parts": [{"text": "continue"}]},
+                },
+            )
+        assert resp.status_code == 200
+        assert len(seen) == 1
+        assert seen[0]["timeout"] == 105.0
+
+    def test_bridge_enforces_pinned_input_schema_on_standard_grant(self, strict_auth) -> None:
+        client = TestClient(app)
+        schema = {
+            "type": "object",
+            "properties": {"count": {"type": "integer", "minimum": 1}},
+            "required": ["count"],
+            "additionalProperties": False,
+        }
+        grant = _grant(data_classification="standard", input_schema=schema, max_rpm=10)
+
+        async def _fake_engine(method, path, **kwargs):
+            return 200, {"task": _sample_task(REMOTE_TASK_ID).to_wire_dict()}
+
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+            patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
+            patch("routers.a2a.audited"),
+        ):
+            r_bad = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "tenant": ROOT,
+                    "target": "agent-beta",
+                    "message": {"role": "ROLE_USER", "parts": [{"data": {"count": 0}}]},
+                },
+            )
+            assert r_bad.status_code == 422
+            assert r_bad.json()["error"] == "schema_violation"
+
+            r_ok = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "tenant": ROOT,
+                    "target": "agent-beta",
+                    "message": {"role": "ROLE_USER", "parts": [{"data": {"count": 3}}]},
+                },
+            )
+            assert r_ok.status_code == 200
+
     def test_message_send_rejects_non_numeric_wait_seconds_with_422(self, strict_auth) -> None:
         client = TestClient(app)
         grant = _grant(data_classification="standard")

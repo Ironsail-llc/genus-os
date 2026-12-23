@@ -671,6 +671,95 @@ class TestEvaluateHandoff:
         assert bad_reply.allowed is False
         assert bad_reply.reason.startswith("non_phi_schema_violation:")
 
+    def test_standard_and_phi_grants_enforce_pinned_input_and_reply_schemas(self) -> None:
+        input_schema = {
+            "type": "object",
+            "properties": {"count": {"type": "integer", "minimum": 1}},
+            "required": ["count"],
+            "additionalProperties": False,
+        }
+        reply_schema = {
+            "type": "object",
+            "properties": {"ack": {"type": "boolean"}},
+            "required": ["ack"],
+            "additionalProperties": False,
+        }
+        std_grant = _make_grant(
+            data_classification="standard",
+            input_schema=input_schema,
+            reply_schema=reply_schema,
+        )
+
+        # Invalid data part rejected on standard grant with schema_violation
+        bad = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=std_grant,
+            has_structured_data=True,
+            data_payloads=[{"count": "wrong-type"}],
+        )
+        assert bad.allowed is False
+        assert bad.reason.startswith("schema_violation:")
+
+        # Zero data parts rejected when input_schema is pinned
+        no_data = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=std_grant,
+            has_free_text=True,
+            has_structured_data=False,
+            data_payloads=[],
+        )
+        assert no_data.allowed is False
+        assert no_data.reason.startswith("schema_violation:")
+
+        # Valid data part accepted on standard grant
+        good = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=std_grant,
+            has_structured_data=True,
+            data_payloads=[{"count": 5}],
+        )
+        assert good.allowed is True
+
+        # Reply schema also enforced on standard grant
+        bad_rep = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=std_grant,
+            has_structured_data=True,
+            data_payloads=[{"ack": "yes"}],
+            is_reply=True,
+        )
+        assert bad_rep.allowed is False
+        assert bad_rep.reason.startswith("schema_violation:")
+
+        good_rep = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=std_grant,
+            has_structured_data=True,
+            data_payloads=[{"ack": True}],
+            is_reply=True,
+        )
+        assert good_rep.allowed is True
+
     def test_sliding_window_rpm_rate_limiter(self) -> None:
         grant = _make_grant(max_rpm=2)
         now = [1000.0]
