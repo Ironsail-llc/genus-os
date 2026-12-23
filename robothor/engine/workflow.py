@@ -1546,6 +1546,12 @@ class WorkflowEngine:
                 # Sequential
                 current_idx += 1
 
+            # Everything else gets its turn between two steps. Steps that go back to
+            # an earlier one and never wait would otherwise keep the engine from
+            # looking at the run's time limit, a pause, the health check or a stop.
+            if current_idx < len(wf.steps):
+                await asyncio.sleep(0)
+
     async def _execute_parallel(
         self, step: WorkflowStepDef, run: WorkflowRun, wf: WorkflowDef
     ) -> WorkflowStepResult:
