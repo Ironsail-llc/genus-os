@@ -12,6 +12,9 @@ A2A exposure is opt-in per agent via the `a2a:` block in the agent's YAML
 manifest (`docs/agents/<id>.yaml`):
 
 ```yaml
+tools_opt_in:
+  - a2a_reply        # opt-in: lets this callee pause a task with TASK_STATE_INPUT_REQUIRED
+
 a2a:
   exposed: true
   visibility: local          # local | federation | public
@@ -26,6 +29,11 @@ a2a:
       examples:
         - "Summarize this week's operational metrics"
 ```
+
+Because `a2a_reply` is an opt-in tool (`OPT_IN_TOOLS`), add `tools_opt_in: [a2a_reply]`
+(or list it in `tools_allowed`) on any exposed callee that may need to pause a
+task with `TASK_STATE_INPUT_REQUIRED`. The dispatcher only injects the
+`a2a_reply` prompt hint when the tool is offered to the callee.
 
 If `a2a.skills` is omitted or empty, the AgentCard compiler synthesizes a
 default skill from the agent's `id`, `name`, `description`, and `department`.
@@ -100,6 +108,20 @@ State transitions publish onto the `a2a` Redis Stream (`robothor:events:a2a`):
 Callers that delegate asynchronously (`wait_seconds=0`) can subscribe to
 `stream: a2a`, `event_type: task.updated` via manifest `hooks:` with a `match`
 filter on `caller_agent_id` to wake up as soon as the delegated work finishes.
+Set `requeue_if_busy: true` so a completion event is never dropped while the
+caller is busy, and `include_payload: true` so the caller receives the task ID
+and final state:
+
+```yaml
+hooks:
+  - stream: a2a
+    event_type: task.updated
+    match:
+      caller_agent_id: agent-alpha
+    requeue_if_busy: true
+    include_payload: true
+    message: "An A2A task you delegated has been updated. Inspect its artifacts with a2a_task_status."
+```
 
 ## Tenant Isolation, Safety Guards, Retention & Observability
 

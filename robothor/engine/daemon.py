@@ -1890,11 +1890,11 @@ async def main() -> int:
 
     # Reconcile any A2A tasks stranded in SUBMITTED/WORKING by a previous restart.
     try:
-        from robothor.a2a.store import reconcile_orphaned_tasks
+        from robothor.a2a.dispatcher import reconcile_orphaned_tasks_for_tenant
 
-        reconciled = await asyncio.to_thread(reconcile_orphaned_tasks, config.tenant_id)
+        reconciled = await reconcile_orphaned_tasks_for_tenant(config.tenant_id)
         if reconciled:
-            logger.info("Reconciled %d orphaned A2A task(s) from prior run", reconciled)
+            logger.info("Reconciled %d orphaned A2A task(s) from prior run", len(reconciled))
     except Exception as e:
         logger.warning("A2A orphan reconciliation skipped (non-fatal): %s", e)
 

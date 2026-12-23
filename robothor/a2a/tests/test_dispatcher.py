@@ -155,6 +155,30 @@ class _InMemoryA2AStore:
         self.tasks[task_id].artifacts.append(artifact)
         return artifact
 
+    def complete_task(
+        self,
+        task_id: str,
+        *,
+        tenant_id: str = "default",
+        expected_callee_run_id: str,
+        reply_message: Message,
+        artifact: Artifact,
+        callee_run_id: str | None = None,
+    ) -> Task:
+        self.update_task_state(
+            task_id,
+            TaskState.TASK_STATE_COMPLETED,
+            tenant_id=tenant_id,
+            expected_state=TaskState.TASK_STATE_WORKING,
+            expected_callee_run_id=expected_callee_run_id,
+            callee_run_id=callee_run_id,
+        )
+        self.append_message(task_id, reply_message, tenant_id=tenant_id)
+        self.append_artifact(task_id, artifact, tenant_id=tenant_id)
+        task = self.get_task(task_id, tenant_id=tenant_id)
+        assert task is not None
+        return task
+
 
 @pytest.fixture
 def mem_store(monkeypatch: pytest.MonkeyPatch) -> _InMemoryA2AStore:
@@ -167,6 +191,7 @@ def mem_store(monkeypatch: pytest.MonkeyPatch) -> _InMemoryA2AStore:
     monkeypatch.setattr(store, "update_task_state", s.update_task_state)
     monkeypatch.setattr(store, "append_message", s.append_message)
     monkeypatch.setattr(store, "append_artifact", s.append_artifact)
+    monkeypatch.setattr(store, "complete_task", s.complete_task)
     return s
 
 

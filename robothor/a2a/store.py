@@ -480,21 +480,117 @@ def append_artifact(
         return artifact
 
 
+def complete_task(
+    task_id: str,
+    *,
+    tenant_id: str = DEFAULT_TENANT,
+    expected_callee_run_id: str,
+    reply_message: Message,
+    artifact: Artifact,
+    callee_run_id: str | None = None,
+) -> Task:
+    """Atomically append final message + artifact and mark task ``TASK_STATE_COMPLETED``.
+
+    Runs inside a single PostgreSQL transaction so a write failure during message
+    or artifact insertion rolls back cleanly and never leaves the task in
+    ``TASK_STATE_COMPLETED`` without its output.
+    """
+    if not _is_valid_uuid(task_id):
+        raise KeyError(f"Unknown A2A task: {task_id}")
+    with (
+        tenant_scope(tenant_id),
+        get_connection() as conn,
+        conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur,
+    ):
+        cur.execute(
+            "SELECT * FROM a2a_tasks WHERE id = %s AND tenant_id = %s FOR UPDATE",
+            (task_id, tenant_id),
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise KeyError(f"Unknown A2A task: {task_id}")
+
+        current_state = TaskState(row["state"])
+        if current_state != TaskState.TASK_STATE_WORKING:
+            raise StaleTaskTurnError(
+                f"A2A task {task_id} state is {current_state}, expected TASK_STATE_WORKING"
+            )
+        current_run_id = str(row["callee_run_id"]) if row.get("callee_run_id") else None
+        if current_run_id != expected_callee_run_id:
+            raise StaleTaskTurnError(
+                f"A2A task {task_id} callee_run_id changed ({current_run_id} != {expected_callee_run_id})"
+            )
+
+        cur.execute(
+            """INSERT INTO a2a_messages (
+                   tenant_id, task_id, message_id, role, parts, reference_task_ids, metadata
+               )
+               VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s::jsonb)""",
+            (
+                tenant_id,
+                task_id,
+                reply_message.message_id,
+                reply_message.role.value,
+                _serialize_parts(reply_message.parts),
+                list(reply_message.reference_task_ids),
+                json.dumps(reply_message.metadata or {}),
+            ),
+        )
+        cur.execute(
+            """INSERT INTO a2a_artifacts (
+                   tenant_id, task_id, artifact_id, name, description,
+                   parts, append, last_chunk, metadata
+               )
+               VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb)""",
+            (
+                tenant_id,
+                task_id,
+                artifact.artifact_id,
+                artifact.name,
+                artifact.description,
+                _serialize_parts(artifact.parts),
+                False,
+                True,
+                json.dumps(artifact.metadata or {}),
+            ),
+        )
+        final_run_id = (
+            callee_run_id
+            if callee_run_id is not None and _is_valid_uuid(callee_run_id)
+            else expected_callee_run_id
+        )
+        cur.execute(
+            """UPDATE a2a_tasks
+                  SET state = 'TASK_STATE_COMPLETED',
+                      callee_run_id = %s,
+                      completed_at = NOW(),
+                      updated_at = NOW()
+                WHERE id = %s AND tenant_id = %s
+                RETURNING *""",
+            (final_run_id, task_id, tenant_id),
+        )
+        updated_row = dict(cur.fetchone())
+        task = _hydrate_task(cur, updated_row)
+        conn.commit()
+        return task
+
+
 def reconcile_orphaned_tasks(
     tenant_id: str = DEFAULT_TENANT,
     *,
     active_task_ids: Collection[str] = (),
     reason: str = "engine restarted while task was in progress",
-) -> int:
+) -> list[dict[str, Any]]:
     """Mark any ``SUBMITTED`` or ``WORKING`` tasks not in *active_task_ids* as ``FAILED``.
 
-    Called at engine startup to recover tasks stranded by a crash or restart.
+    Returns metadata dicts for each reconciled task so callers can emit
+    ``a2a:task.updated`` wake hooks and audit rows.
     """
     active = [str(tid) for tid in active_task_ids if _is_valid_uuid(tid)]
     with (
         tenant_scope(tenant_id),
         get_connection() as conn,
-        conn.cursor() as cur,
+        conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur,
     ):
         if active:
             cur.execute(
@@ -505,7 +601,8 @@ def reconcile_orphaned_tasks(
                           updated_at = NOW()
                     WHERE tenant_id = %s
                       AND state IN ('TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING')
-                      AND id::text != ALL(%s)""",
+                      AND id::text != ALL(%s)
+                RETURNING id, context_id, caller_agent_id, callee_agent_id, direction, correlation_id""",
                 (reason, tenant_id, active),
             )
         else:
@@ -516,12 +613,23 @@ def reconcile_orphaned_tasks(
                           completed_at = NOW(),
                           updated_at = NOW()
                     WHERE tenant_id = %s
-                      AND state IN ('TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING')""",
+                      AND state IN ('TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING')
+                RETURNING id, context_id, caller_agent_id, callee_agent_id, direction, correlation_id""",
                 (reason, tenant_id),
             )
-        reconciled = int(cur.rowcount or 0)
+        rows = [
+            {
+                "id": str(r["id"]),
+                "context_id": str(r["context_id"]),
+                "caller_agent_id": str(r.get("caller_agent_id") or ""),
+                "callee_agent_id": str(r.get("callee_agent_id") or ""),
+                "direction": str(r.get("direction") or "local"),
+                "correlation_id": r.get("correlation_id"),
+            }
+            for r in cur.fetchall()
+        ]
         conn.commit()
-        return reconciled
+        return rows
 
 
 def purge_expired_tasks(days: int = 90) -> int:

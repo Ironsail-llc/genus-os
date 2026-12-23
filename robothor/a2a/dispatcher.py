@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import time
@@ -157,7 +158,24 @@ def _render_parts(parts: list[Part]) -> str:
     return "\n\n".join(chunks) if chunks else "(empty message)"
 
 
-def _build_callee_prompt(task: Task, *, caller_agent_id: str, skill_id: str | None) -> str:
+def _callee_can_reply(target_cfg: AgentConfig | None) -> bool:
+    """Whether *target_cfg* is offered the opt-in ``a2a_reply`` tool."""
+    if target_cfg is None:
+        return False
+    if "a2a_reply" in (target_cfg.tools_denied or ()):
+        return False
+    return "a2a_reply" in (target_cfg.tools_opt_in or ()) or "a2a_reply" in (
+        target_cfg.tools_allowed or ()
+    )
+
+
+def _build_callee_prompt(
+    task: Task,
+    *,
+    caller_agent_id: str,
+    skill_id: str | None,
+    can_reply: bool = False,
+) -> str:
     """Construct the callee agent's prompt including A2A task handle and full history."""
     header_lines = [
         f"[A2A Task {task.id}]",
@@ -166,10 +184,11 @@ def _build_callee_prompt(task: Task, *, caller_agent_id: str, skill_id: str | No
     ]
     if skill_id:
         header_lines.append(f"Requested skill: {skill_id}")
-    header_lines.append(
-        "If you need additional information from the caller before finishing, call "
-        f'a2a_reply(task_id="{task.id}", message="<question>", state="TASK_STATE_INPUT_REQUIRED").'
-    )
+    if can_reply:
+        header_lines.append(
+            "If you need additional information from the caller before finishing, call "
+            f'a2a_reply(task_id="{task.id}", message="<question>", state="TASK_STATE_INPUT_REQUIRED").'
+        )
 
     turns: list[str] = []
     for msg in task.history:
@@ -177,6 +196,52 @@ def _build_callee_prompt(task: Task, *, caller_agent_id: str, skill_id: str | No
         turns.append(f"{speaker}:\n{_render_parts(msg.parts)}")
 
     return "\n".join(header_lines) + "\n\n" + "\n\n---\n\n".join(turns)
+
+
+async def reconcile_orphaned_tasks_for_tenant(
+    tenant_id: str,
+    *,
+    active_task_ids: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    """Reconcile stranded tasks on startup and emit wake hooks + audit rows for each."""
+    rows = await asyncio.to_thread(
+        store.reconcile_orphaned_tasks,
+        tenant_id,
+        active_task_ids=active_task_ids,
+    )
+    for row in rows:
+        _submit_audit(
+            "a2a.task.state_changed",
+            "reconcile_orphaned",
+            "system",
+            {
+                "task_id": row["id"],
+                "context_id": row["context_id"],
+                "caller_agent_id": row["caller_agent_id"],
+                "callee_agent_id": row["callee_agent_id"],
+                "state": TaskState.TASK_STATE_FAILED.value,
+                "reason": "engine restarted while task was in progress",
+                "tenant_id": tenant_id,
+                "correlation_id": row.get("correlation_id"),
+            },
+            status="error",
+        )
+        await asyncio.to_thread(
+            _publish_a2a_event_sync,
+            "task.updated",
+            {
+                "task_id": row["id"],
+                "context_id": row["context_id"],
+                "caller_agent_id": row["caller_agent_id"],
+                "callee_agent_id": row["callee_agent_id"],
+                "state": TaskState.TASK_STATE_FAILED.value,
+                "direction": row["direction"],
+            },
+            actor="system",
+            correlation_id=row.get("correlation_id"),
+            tenant_id=tenant_id,
+        )
+    return rows
 
 
 def _extract_hop_and_chain(
@@ -319,12 +384,15 @@ class A2ADispatcher:
             self._assert_participant(task, caller_agent_id, allow_privileged=allow_privileged)
         return task
 
-    async def reconcile_orphaned_tasks(self, tenant_id: str | None = None) -> int:
-        """Mark tasks left in ``SUBMITTED`` or ``WORKING`` after a restart as ``FAILED``."""
+    async def reconcile_orphaned_tasks(self, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        """Mark tasks left in ``SUBMITTED`` or ``WORKING`` after a restart as ``FAILED``.
+
+        Emits ``a2a:task.updated`` and an ``a2a.task.state_changed`` audit row for
+        every reconciled task so hook-driven callers wake up cleanly.
+        """
         resolved_tenant = tenant_id or self.config.tenant_id
         active_ids = tuple(self._active_tasks.keys())
-        return await asyncio.to_thread(
-            store.reconcile_orphaned_tasks,
+        return await reconcile_orphaned_tasks_for_tenant(
             resolved_tenant,
             active_task_ids=active_ids,
         )
@@ -439,6 +507,7 @@ class A2ADispatcher:
             hop_count=next_hop,
             call_chain=next_chain,
             crm_task_id=resolved_crm_task_id,
+            can_reply=_callee_can_reply(target_cfg),
         )
 
         return await self._await_if_requested(task, wait_seconds, resolved_tenant)
@@ -456,6 +525,7 @@ class A2ADispatcher:
         hop_count: int = 1,
         call_chain: list[str] | None = None,
         crm_task_id: str | None = None,
+        can_reply: bool = False,
     ) -> None:
         generation_id = str(uuid.uuid4())
         # Supersede any prior generation immediately before draining prior task.
@@ -475,23 +545,33 @@ class A2ADispatcher:
 
         waiter = asyncio.Event()
         self._waiters[task.id] = waiter
-        bg = asyncio.create_task(
-            self._run_callee(
-                task_id=task.id,
-                generation_id=generation_id,
-                context_id=task.context_id,
-                target_agent_id=target_agent_id,
-                caller_agent_id=caller_agent_id,
-                tenant_id=tenant_id,
-                correlation_id=correlation_id,
-                skill_id=skill_id,
-                direction=direction,
-                hop_count=hop_count,
-                call_chain=list(call_chain or []),
-                crm_task_id=crm_task_id,
-            ),
-            name=f"a2a-task-{task.id[:8]}",
+        coro = self._run_callee(
+            task_id=task.id,
+            generation_id=generation_id,
+            context_id=task.context_id,
+            target_agent_id=target_agent_id,
+            caller_agent_id=caller_agent_id,
+            tenant_id=tenant_id,
+            correlation_id=correlation_id,
+            skill_id=skill_id,
+            direction=direction,
+            hop_count=hop_count,
+            call_chain=list(call_chain or []),
+            crm_task_id=crm_task_id,
+            can_reply=can_reply,
         )
+        task_name = f"a2a:{task.id}:{generation_id[:8]}"
+        # Spawn in a fresh Context so caller ContextVars (deadlines, whitelists,
+        # sandbox/effect admission state) never leak into the background callee run.
+        registry = None
+        with contextlib.suppress(Exception):
+            from robothor.engine.task_registry import get_task_registry
+
+            registry = get_task_registry()
+        if registry is not None:
+            bg = contextvars.Context().run(registry.spawn, coro, name=task_name)
+        else:
+            bg = contextvars.Context().run(asyncio.create_task, coro, name=task_name)
         self._active_tasks[task.id] = bg
 
     async def _await_if_requested(
@@ -526,6 +606,7 @@ class A2ADispatcher:
         hop_count: int,
         call_chain: list[str],
         crm_task_id: str | None,
+        can_reply: bool = False,
     ) -> None:
         started = time.monotonic()
         ctx_token = None
@@ -581,7 +662,10 @@ class A2ADispatcher:
                 raise RuntimeError("AgentRunner is unavailable for A2A execution")
 
             prompt = _build_callee_prompt(
-                working, caller_agent_id=caller_agent_id, skill_id=skill_id
+                working,
+                caller_agent_id=caller_agent_id,
+                skill_id=skill_id,
+                can_reply=can_reply,
             )
             ctx_token = _current_a2a_context.set(
                 {
@@ -618,34 +702,28 @@ class A2ADispatcher:
 
             if run.status == RunStatus.COMPLETED:
                 output_text = (run.output_text or "").strip() or "(completed with no text output)"
-                try:
-                    final_task = await asyncio.to_thread(
-                        store.update_task_state,
-                        task_id,
-                        TaskState.TASK_STATE_COMPLETED,
-                        tenant_id=tenant_id,
-                        expected_state=TaskState.TASK_STATE_WORKING,
-                        expected_callee_run_id=generation_id,
-                        callee_run_id=run.id,
-                    )
-                except store.StaleTaskTurnError:
-                    return
                 reply_msg = Message(
                     role=MessageRole.ROLE_AGENT,
                     parts=[Part(text=output_text)],
                     context_id=context_id,
                     task_id=task_id,
                 )
-                await asyncio.to_thread(
-                    store.append_message, task_id, reply_msg, tenant_id=tenant_id
-                )
                 artifact = Artifact(
                     name=f"{target_agent_id}-output",
                     parts=[Part(text=output_text)],
                 )
-                await asyncio.to_thread(
-                    store.append_artifact, task_id, artifact, tenant_id=tenant_id
-                )
+                try:
+                    final_task = await asyncio.to_thread(
+                        store.complete_task,
+                        task_id,
+                        tenant_id=tenant_id,
+                        expected_callee_run_id=generation_id,
+                        reply_message=reply_msg,
+                        artifact=artifact,
+                        callee_run_id=run.id,
+                    )
+                except store.StaleTaskTurnError:
+                    return
                 self._notify_subscribers(
                     task_id,
                     TaskArtifactUpdateEvent(
@@ -656,7 +734,6 @@ class A2ADispatcher:
                         last_chunk=True,
                     ),
                 )
-                final_task = await self.get_task(task_id, tenant_id=tenant_id) or final_task
             else:
                 err_msg = run.error_message or f"Agent run ended with status {run.status}"
                 try:
@@ -854,6 +931,9 @@ class A2ADispatcher:
 
         # Case 2: Caller replying to an interrupted task -> re-dispatch callee with full history
         if task.status.state in INTERRUPTED_STATES and callee_agent_id:
+            target_cfg = await asyncio.to_thread(
+                load_agent_config, callee_agent_id, self.config.manifest_dir
+            )
             await self._launch_callee_task(
                 task,
                 target_agent_id=callee_agent_id,
@@ -865,6 +945,7 @@ class A2ADispatcher:
                 hop_count=hop_count,
                 call_chain=call_chain,
                 crm_task_id=crm_task_id,
+                can_reply=_callee_can_reply(target_cfg),
             )
             return await self._await_if_requested(task, wait_seconds, resolved_tenant)
 
