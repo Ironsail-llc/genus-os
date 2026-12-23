@@ -1,0 +1,123 @@
+"""Finishing a benchmark run leaves nothing behind but the run's own row.
+
+A benchmark run is an evaluation: the engine refuses its CRM and memory writes
+and records no pending effects. The finaliser used to undo part of that. For a
+run with ``is_benchmark`` set it still
+
+- wrote a ``run_verification`` row to ``agent_guardrail_events`` (the evidence
+  table flag promotion counts) and raised the guardrail alert,
+- fired the ``AGENT_END`` lifecycle hook (operator shell hooks, the main-agent
+  busy flag, the task counter), and
+- after a stall, spawned the post-stall memory consolidation for the
+  instance's own tenant.
+
+Each case is pinned both ways: the benchmark run stays quiet, and an ordinary
+run behaves exactly as before.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from robothor.engine.config import EngineConfig
+from robothor.engine.models import AgentRun, RunStatus, RunStep, StepType, TriggerType
+from robothor.engine.run_context import benchmark_run_scope
+from robothor.engine.runner import AgentRunner
+
+#: A claim the run's trace does not support, so verification has a verdict.
+_UNSUPPORTED_CLAIM = "Payment confirmed: $270 sent to Alice."
+
+
+class _Spawns:
+    """A task registry that records what was spawned and runs none of it."""
+
+    def __init__(self) -> None:
+        self.names: list[str] = []
+
+    def spawn(self, coro: Any, *, name: str | None = None) -> None:
+        self.names.append(name or "")
+        with contextlib.suppress(Exception):
+            coro.close()
+
+
+def _run(*, is_benchmark: bool) -> AgentRun:
+    run = AgentRun(
+        id="00000000-0000-0000-0000-0000000000b1",
+        tenant_id="test-tenant",
+        agent_id="example-agent",
+        trigger_type=TriggerType.SUB_AGENT,
+        trigger_detail="replay:case-1" if is_benchmark else "cron:daily",
+        status=RunStatus.COMPLETED,
+        output_text=_UNSUPPORTED_CLAIM,
+        is_benchmark=is_benchmark,
+    )
+    run.steps = [
+        RunStep(
+            run_id=run.id,
+            step_number=1,
+            step_type=StepType.TOOL_CALL,
+            tool_name="write_file",
+            tool_input={"path": "/tmp/note.md", "content": "..."},
+            tool_output={"success": True},
+        )
+    ]
+    return run
+
+
+class TestRunVerificationRecordsNoEvidence:
+    @pytest.mark.parametrize("is_benchmark", [True, False])
+    def test_guardrail_event_and_alert_only_for_an_ordinary_run(self, is_benchmark: bool) -> None:
+        run = _run(is_benchmark=is_benchmark)
+        with (
+            benchmark_run_scope(is_benchmark, agent_id=run.agent_id, run_id=run.id),
+            patch("robothor.engine.feature_flags.run_verification_mode", return_value="alert"),
+            patch("robothor.engine.tracking.log_guardrail_event") as event,
+            patch("robothor.engine.feature_flags.notify_guardrail_alert") as notify,
+        ):
+            AgentRunner(EngineConfig())._verify_run_claims(run)
+
+        # The verdict is the run's own record either way.
+        assert run.verified_status == "unverified_claims"
+        assert event.called is not is_benchmark
+        assert notify.called is not is_benchmark
+
+
+class TestFinishRunFiresNoEndHook:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_benchmark", [True, False])
+    async def test_agent_end_only_for_an_ordinary_run(self, is_benchmark: bool) -> None:
+        run = _run(is_benchmark=is_benchmark)
+        spawns = _Spawns()
+        hooks = MagicMock()
+        with (
+            benchmark_run_scope(is_benchmark, agent_id=run.agent_id, run_id=run.id),
+            patch("robothor.engine.task_registry.get_task_registry", return_value=spawns),
+            patch("robothor.engine.hook_registry.get_hook_registry", return_value=hooks),
+        ):
+            AgentRunner(EngineConfig())._finish_run(run)
+
+        fired = [n for n in spawns.names if n.startswith("agent-end-hook:")]
+        assert hooks.dispatch.called is not is_benchmark
+        assert bool(fired) is not is_benchmark
+        # The run is still persisted: quiet is not the same as dropped.
+        assert any(n.startswith("persist-run:") for n in spawns.names)
+
+
+class TestNoPostStallConsolidation:
+    @pytest.mark.parametrize("is_benchmark", [True, False])
+    def test_autodream_only_after_an_ordinary_stall(self, is_benchmark: bool) -> None:
+        from robothor.engine.run_lifecycle import spawn_post_stall_autodream
+
+        spawns = _Spawns()
+        with (
+            benchmark_run_scope(is_benchmark, agent_id="example-agent", run_id="r1"),
+            patch("robothor.engine.autodream.is_cooled_down", return_value=True),
+            patch("robothor.engine.task_registry.get_task_registry", return_value=spawns),
+        ):
+            spawn_post_stall_autodream("example-agent", "test-tenant")
+
+        assert bool(spawns.names) is not is_benchmark
