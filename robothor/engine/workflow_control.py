@@ -129,7 +129,7 @@ async def overview(engine: WorkflowEngine, scheduler: Any = None) -> list[dict[s
     workflows = sorted(engine.list_workflows(), key=lambda wf: wf.id)
     live = resolve_scheduler(scheduler)
     waiting = await _waiting(engine, [wf.id for wf in workflows])
-    names = await asyncio.to_thread(_names, engine, [wf.id for wf in workflows])
+    names = await _names(engine, [wf.id for wf in workflows])
     return [_view(engine, live, wf, waiting, names) for wf in workflows]
 
 
@@ -140,7 +140,7 @@ async def view(
     wf = known(engine, workflow_id)
     assert engine is not None
     waiting = await _waiting(engine, [wf.id])
-    names = await asyncio.to_thread(_names, engine, [wf.id])
+    names = await _names(engine, [wf.id])
     return _view(engine, resolve_scheduler(scheduler), wf, waiting, names)
 
 
@@ -157,13 +157,19 @@ async def _waiting(engine: WorkflowEngine, ids: list[str]) -> dict[str, tuple[in
         return None
 
 
-def _names(engine: WorkflowEngine, ids: list[str]) -> dict[str, str]:
-    """The names of whoever set something, by their id. Synchronous."""
+async def _names(engine: WorkflowEngine, ids: list[str]) -> dict[str, str]:
+    """The names of whoever set something, by their id; none when they cannot be read now."""
     states = [engine.edits.state(i) for i in ids]
     marks = [mark for s in states for mark in (s.paused, s.resumed, s.schedule) if mark]
     rows = [{"actor": by} for by in sorted({mark.by for mark in marks if mark.by})]
-    found = zip(rows, named(rows), strict=True)
-    return {row["actor"]: name["actor"] for row, name in found if name["actor"] != row["actor"]}
+    try:
+        async with asyncio.timeout(_READ_SECONDS):
+            found = await asyncio.to_thread(named, rows)
+    except TimeoutError:
+        logger.warning("The names of who set something for a workflow were not read in time")
+        return {}
+    pairs = zip(rows, found, strict=True)
+    return {row["actor"]: name["actor"] for row, name in pairs if name["actor"] != row["actor"]}
 
 
 def _view(

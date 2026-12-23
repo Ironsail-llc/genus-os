@@ -3,9 +3,9 @@
 The workflows and their schedule live in THIS process, so the dashboard's
 buttons reach it through the bridge (``crm/bridge/routers/workflow_control.py``).
 Everything under ``/api/admin`` needs the ``engine:control`` scope
-(``engine/auth.py``). A person's own token is that person; the bridge's names
-the person in ``requested_by``. Either way the account is read here, and only an
-active owner or admin may go on.
+(``engine/auth.py``). Only an active owner or admin may go on. The bridge names
+the person in ``requested_by``, whose account and role are read here. A person's
+own token is that person, with the role the token gives as long as it is valid.
 """
 
 from __future__ import annotations
@@ -105,6 +105,8 @@ def register(app: FastAPI, workflow_engine: Any = None, scheduler: Any = None) -
             wait=control.START_GRACE_SECONDS,
             trigger_type="manual",
             trigger_detail=f"user:{actor.user_id}",
+            # A step that names the event finds it empty.
+            initial_context={"event": {"payload": {}}},
         )
         if started["status"] == "paused":
             raise HTTPException(409, started["reason"])

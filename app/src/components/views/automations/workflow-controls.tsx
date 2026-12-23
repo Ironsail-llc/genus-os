@@ -5,7 +5,7 @@ import { CalendarClock, Pause, Play, Rocket } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { cronIsValid, describeCron, nextRunText } from "@/lib/agents/manifests";
+import { cronIsValid, describeCron } from "@/lib/agents/manifests";
 import {
   changeUrl,
   person,
@@ -61,8 +61,8 @@ export function WorkflowControls({
       changeUrl(id, action),
       { method, ...(body ? { body: JSON.stringify(body) } : {}) },
       (answer) => {
-        const failed = (answer as { status?: string } | null)?.status === "failed";
-        setRowNote(id, failed ? "The run failed. It is listed under Runs." : note);
+        const run = answer as { status?: string; error_message?: string } | null;
+        setRowNote(id, run?.status === "failed" ? `The run failed: ${run.error_message}` : note);
         setEdit(null);
         onChange();
       },
@@ -229,7 +229,6 @@ function ScheduleForm({
   onShipped: (() => void) | null;
 }) {
   const valid = cronIsValid(edit.cron) && edit.timezone.trim() !== "";
-  const next = nextRunText(edit.cron, edit.timezone);
   return (
     <form
       className="flex flex-col gap-1.5 rounded-md border border-border bg-background p-2.5"
@@ -260,10 +259,7 @@ function ScheduleForm({
           onChange={(event) => onEdit({ ...edit, timezone: event.target.value })}
         />
       </label>
-      <span className={valid ? "" : "text-destructive"}>
-        {describeCron(edit.cron)}
-        {next ? `, next ${next}` : ""}
-      </span>
+      <span className={valid ? "" : "text-destructive"}>{describeCron(edit.cron)}</span>
       <div className="flex flex-wrap items-center gap-1.5">
         <Button type="submit" size="xs" disabled={!valid || busy}>
           Save schedule

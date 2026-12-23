@@ -59,7 +59,7 @@ class Mark:
         """Why a paused workflow does not start, as one sentence for a person."""
         if self.reason:
             return f"This workflow does not start: {self.reason}."
-        return f"This workflow is paused (since {self.at}). Resume it to run it."
+        return "This workflow is paused. Resume it to run it."
 
 
 @dataclass(frozen=True)

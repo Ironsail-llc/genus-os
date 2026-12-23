@@ -175,7 +175,7 @@ def _workflow_runs(workflow_id: str, limit: int, tenant_id: str) -> list[dict]:
         "steps_failed, steps_skipped, duration_ms, started_at, completed_at, error_message, "
         f"{_STARTED_BY} "
         "FROM workflow_runs WHERE workflow_id = %s AND tenant_id = %s "
-        "ORDER BY started_at DESC NULLS LAST LIMIT %s",
+        "ORDER BY created_at DESC LIMIT %s",
         (workflow_id, tenant_id, limit),
     )
     return [_iso(r) for r in rows]
