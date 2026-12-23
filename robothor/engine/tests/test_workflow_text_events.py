@@ -22,7 +22,15 @@ from robothor.engine.tests import test_workflow_texts as bench
 from robothor.engine.tests.test_hooks_tenancy import FakeStreams
 from robothor.engine.tests.test_workflow_burst_drain import START, _expected, _slow_second_step
 from robothor.engine.tests.test_workflow_pause import ALICE, BOB, DAY, WF, Instance
-from robothor.engine.tests.test_workflow_texts import SHIPPED, edited_file, read, run, save, says
+from robothor.engine.tests.test_workflow_texts import (
+    SHIPPED,
+    edited_file,
+    history,
+    read,
+    run,
+    save,
+    says,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -444,6 +452,23 @@ async def test_a_file_that_cannot_be_read_holds_it_too(instance, vt):
     await save(b, says("newer"))
     await vt.run_until()
     assert b.handled() == ["newer evt-0"]
+
+
+@pytest.mark.parametrize("restore", [False, True])
+async def test_a_file_in_another_encoding_is_put_right_from_the_page(instance, restore):
+    """The page shows what it can of it, and goes by that."""
+    b = instance()
+    await save(b, says("new"))
+    edited_file(b).write_bytes(says("newer").encode("utf-16"))
+    await b.restart()
+    now, (_, saved, _) = await read(b), await history(b)
+    assert "not text" in now["error"]["msg"]
+    if restore:
+        await b.engine.texts.restore(WF, saved["stamp"], ALICE, written_from=now["read_stamp"])
+    else:
+        await save(b, says("right"), written_from=now["read_stamp"])
+    assert await run(b) == ("new evt" if restore else "right evt")
+    assert (await read(b))["error"] is None
 
 
 # ─── Which streams the engine reads ──────────────────────────────────
