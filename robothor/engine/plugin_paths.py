@@ -218,6 +218,15 @@ _MAX_NESTING = 4
 
 
 def exec_writes_managed(command: str, *, cwd: str | None = None, _depth: int = 0) -> str | None:
+    """The refusal for a shell command that may write a managed path, else None:
+    :func:`_writes_managed`'s for one of the command's readings."""
+    from robothor.engine.secret_paths import _readings
+
+    judged = (_writes_managed(text, cwd=cwd, _depth=_depth) for text in _readings(command))
+    return next(filter(None, judged), None)
+
+
+def _writes_managed(command: str, *, cwd: str | None = None, _depth: int = 0) -> str | None:
     """The refusal for a shell command that may write a managed path, else None.
 
     A command is refused when any word in it names the plugin directory (or

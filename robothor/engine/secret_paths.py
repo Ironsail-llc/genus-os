@@ -16,6 +16,7 @@ to open the file to decide has already lost. Documentation and examples
 
 from __future__ import annotations
 
+import io
 import re
 import shlex
 from pathlib import Path, PurePath
@@ -505,26 +506,84 @@ _OPERATORS = frozenset(
 )
 
 
-#: What the shell takes out of a text before it runs it: a comment, which a ``#``
-#: begins only where a word starts, and a ``\`` at the end of a line with the
-#: newline. An escape and a text in quotes are matched whole, to be kept.
+#: What the shell takes out of a command before it runs it: a comment, which a
+#: ``#`` begins only where a word starts, and a ``\`` at the end of a line with
+#: the newline. What the second group matches is kept whole: an escape, ``$'…'``,
+#: ``'…'``, ``${…}``, backticks, and ``"…"`` with the quotes of a ``$(…)`` in it.
 _NOT_RUN = re.compile(
-    r"""(\A|[ \t\n;&|()<>])(?:\\\n)*\#[^\n]*|\\\n|(\\.|'[^']*'|"(?:[^"\\]|\\.)*")""", re.DOTALL
+    r"""(\A|[ \t\n;&|()<>])(?:\\\n)*\#[^\n]*|\\\n"""
+    r"""|(\\.|\$'(?:[^'\\]|\\.)*'|'[^']*'|\$\{[^{}]*\}|`(?:[^`\\]|\\.)*`"""
+    r"""|"(?:[^"\\$]|\\.|\$\((?:[^()"]|"[^"]*")*+\)|\$)*+")""",
+    re.DOTALL,
 )
 
-#: The same in double quotes, where the shell joins lines but knows no comment.
-_NOT_RUN_QUOTED = re.compile(r"\\\n|(\\.)", re.DOTALL)
+#: What :func:`_lexer` reads otherwise than the shell: a ``#`` inside a word,
+#: and a word with nothing in it.
+_LEXED_OTHERWISE = re.compile(
+    r"""(\#)|(?<![^\s;&|()<>])((?:''|"")+)(?![^\s;&|()<>])|\\.|'[^']*'|"(?:[^"\\]|\\.)*\"""",
+    re.DOTALL,
+)
+
+#: A ``#`` spelled as a character of its word, by the quotes it stands in.
+_HASH_IN_A_WORD = {"#": "\\#", "'": "'\"#\"'", '"': "\"'#'\""}
+
+#: A here-document whose text the shell expands: its delimiter has no quotes.
+_EXPANDED_TEXT = re.compile(r"""(?<!<)<<-?[ \t]*(?![ \t'"\\<])""")
 
 
-def _as_run(text: str) -> str:
-    """*text* without its comments, and with a line that goes on after a ``\\``
-    as one line."""
+class _Run(str):
+    """A command as the shell runs it: a ``#`` in it begins no comment."""
 
-    def kept(match: re.Match[str]) -> str:
-        before, whole = match[1] or "", match[2] or ""
-        return before + (_NOT_RUN_QUOTED.sub(r"\1", whole) if whole[:1] == '"' else whole)
+    __slots__ = ()
 
-    return _NOT_RUN.sub(kept, text)
+
+def _as_run(command: str) -> _Run:
+    """*command* as the shell runs it, spelled for :func:`_lexer`: without its
+    comments, a line that goes on after a ``\\`` as one line, a ``#`` inside a
+    word as a character of it, and a word with nothing in it as a space."""
+    joined = command.replace("\\\n", "")
+    expanded = _EXPANDED_TEXT.search(joined)
+
+    def run(match: re.Match[str]) -> str:
+        if match[2] is None:  # a comment, unless the shell expands a command in it
+            kept = expanded and ("$(" in match[0] or "`" in match[0])
+            return match[0] if kept else match[1] or ""
+        return match[0] if match[0][0] == "'" else match[0].replace("\\\n", "")
+
+    def lexed(match: re.Match[str]) -> str:
+        word = match[0]
+        if match[2]:
+            return "' '"
+        return word if word[0] == "\\" else word.replace("#", _HASH_IN_A_WORD[word[0]])
+
+    return _Run(_LEXED_OTHERWISE.sub(lexed, _NOT_RUN.sub(run, command)))
+
+
+def _readings(command: str) -> list[str]:
+    """The texts a check judges: *command* as written, with its continued lines
+    joined, and as the shell runs it. A refusal of any of them counts, so a
+    reading can only refuse more (fail closed)."""
+    written = list(dict.fromkeys((command, command.replace("\\\n", ""))))
+    run = _as_run(command)
+    return [*written, run] if "#" in run or run not in written else written
+
+
+class _CommentKeepsNewline(io.StringIO):
+    """An input stream whose ``readline()`` stops BEFORE the newline.
+
+    shlex consumes a ``#`` comment with ``readline()``, which would swallow
+    the newline too and merge the next line into the commented command.
+    Leaving the newline in the stream lets it come back as the punctuation
+    token that separates commands, while the comment itself stays a
+    comment: an apostrophe in it is not a quote.
+    """
+
+    def readline(self, size: int = -1) -> str:  # type: ignore[override]
+        line = super().readline(size)
+        if line.endswith("\n"):
+            self.seek(self.tell() - 1)
+            return line[:-1]
+        return line
 
 
 def _tokens(text: str) -> list[str]:
@@ -540,7 +599,6 @@ def _tokens(text: str) -> list[str]:
     whitespace and operators with their quote characters stripped, so
     ``.e"n"v`` is still judged as ``.env`` (fail closed).
     """
-    text = _as_run(text)
     try:
         return list(_lexer(text))
     except ValueError:
@@ -565,10 +623,9 @@ def _tokens(text: str) -> list[str]:
 
 
 def _lexer(text: str) -> shlex.shlex:
-    lexer = shlex.shlex(text, posix=True, punctuation_chars="();<>|&\n")
+    lexer = shlex.shlex(_CommentKeepsNewline(text), posix=True, punctuation_chars="();<>|&\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
-    lexer.commenters = ""  # _as_run took the comments out
     return lexer
 
 
@@ -578,14 +635,19 @@ _LOOSE_PARTS = re.compile(r"[;&|()<>]+|[^;&|()<>]+")
 def _split_loosely(line: str) -> list[str]:
     """Tokens for a line the shell lexer cannot read, judged BOTH ways.
 
-    Whitespace words with their quotes stripped. The line is emitted twice,
-    separated: once with operator characters split off each word (``hi;cat``
-    is two commands) and once unsplit (a ``;`` inside a quoted ``sed``
-    program is not a separator, and splitting there would lose the file
-    operand after it). Whichever reading names a secret refuses the command
-    (fail closed).
+    Whitespace words with their quotes stripped; a word starting ``#`` ends
+    the line as a comment. The line is emitted twice, separated: once with
+    operator characters split off each word (``hi;cat`` is two commands)
+    and once unsplit (a ``;`` inside a quoted ``sed`` program is not a
+    separator, and splitting there would lose the file operand after it).
+    Whichever reading names a secret refuses the command (fail closed).
     """
-    unquoted = [piece.replace("'", "").replace('"', "") for piece in line.split()]
+    words = line.split()
+    for index, word in enumerate(words):
+        if word.startswith("#"):
+            words = words[:index]
+            break
+    unquoted = [piece.replace("'", "").replace('"', "") for piece in words]
     split = [part for piece in unquoted for part in _LOOSE_PARTS.findall(piece)]
     if split == unquoted:
         return unquoted
@@ -596,7 +658,7 @@ def _segments(command: str) -> list[list[str]]:
     out: list[list[str]] = []
     current: list[str] = []
     for tok in _tokens(command):
-        if tok in _OPERATORS or (tok and all(ch in "|&;()<>\n" for ch in tok)):
+        if tok in _OPERATORS or all(ch in "|&;()<>\n" for ch in tok):
             if current:
                 out.append(current)
             current = []
@@ -754,7 +816,8 @@ def _unquoted_words(command: str) -> set[str]:
     for line in command.splitlines():
         lexer = shlex.shlex(line, posix=False, punctuation_chars=True)
         lexer.whitespace_split = True
-        lexer.commenters = ""  # a comment's words are in no segment
+        if isinstance(command, _Run):
+            lexer.commenters = ""
         try:
             out.update(t for t in lexer if "'" not in t and '"' not in t)
         except ValueError:
@@ -2047,6 +2110,12 @@ def _env_refusal(command: str, respelled: str) -> str | None:
 
 
 def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
+    """The reason a shell command is refused, or None when it may run: the first
+    refusal of :func:`_reads_secret` for one of its :func:`_readings`."""
+    return next(filter(None, (_reads_secret(text, cwd=cwd) for text in _readings(command))), None)
+
+
+def _reads_secret(command: str, *, cwd: str | None = None) -> str | None:
     """The reason a shell command is refused, or None when it may run.
 
     :func:`_exec_reads_secret`'s verdict, plus refusals that never allow
@@ -2064,7 +2133,6 @@ def exec_reads_secret(command: str, *, cwd: str | None = None) -> str | None:
     split-string reason replaces the inner verdict's (``env -S'cat x'`` reads to
     it as a bare ``env``); every other refusal keeps the inner reason.
     """
-    command = _as_run(command)
     refused = _exec_reads_secret(command, cwd=cwd)
     try:
         respelled = _respelled(command)
@@ -2446,6 +2514,13 @@ def _resolvable(token: str, roots: tuple[str, ...], base: str | None = None) -> 
 
 
 def exec_names_credential(command: str, *, roots: tuple[str, ...] = ()) -> dict[str, str] | None:
+    """The refusal for a command that reaches a credential path, or None: the
+    first one of :func:`_names_credential` for one of its :func:`_readings`."""
+    judged = (_names_credential(text, roots=roots) for text in _readings(command))
+    return next(filter(None, judged), None)
+
+
+def _names_credential(command: str, *, roots: tuple[str, ...] = ()) -> dict[str, str] | None:
     """The refusal for a command that reaches a credential path, or None.
 
     :func:`_exec_names_credential`'s verdict, and when it allows the command,
@@ -2454,7 +2529,6 @@ def exec_names_credential(command: str, *, roots: tuple[str, ...] = ()) -> dict[
     refuses; a reading that raises where the written command did not is a
     refusal.
     """
-    command = _as_run(command)
     refused = _exec_names_credential(command, roots=roots)
     if refused is not None:
         return refused

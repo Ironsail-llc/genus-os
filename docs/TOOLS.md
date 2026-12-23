@@ -1591,9 +1591,10 @@ file operand and sends it over the network, the same leak a printer makes, so
 that operand gets the printer's check: `curl -d @X`/`--data-binary @X`,
 `curl -T X`/`--upload-file X`, `curl -F k=@X`, `wget --post-file=X`/`--body-file=X`,
 and the local source operands of `scp`/`rsync`/`sftp` (a `host:` operand is
-remote, not a read). The check reads a command as the shell does: a `#` starts
-a comment only where a word starts, and a line that ends in `\` goes on in the
-next one. It runs before
+remote, not a read). The check judges a command as it is written, with each
+line that ends in `\` joined to the next one, and as the shell runs it, where a
+`#` starts a comment only at the start of a word. A refusal of any of the three
+counts. The check runs before
 the sandbox decision, so it applies inside a container too. `execute_code`
 refuses a snippet whose source names a listed path, and a snippet that reads
 through the `read_file` tool gets the same resolved check. The masked
