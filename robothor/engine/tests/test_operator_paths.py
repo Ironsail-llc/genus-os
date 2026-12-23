@@ -329,6 +329,7 @@ REFUSED = {
         "echo a#b; find brain/agents -type f | xargs rm",
         "F=$(grep -rl Bob brain/agents); echo a#b; rm $F",
         "sh -c 'F=$(grep -rl Bob brain/agents); echo a#b; rm $F'",
+        f"echo \"\\# $(sh -c 'rm a#b {FILE}')\"",
         f"echo a#b; sh -c 'echo $(sh -c \"echo a#b; rm {FILE}\")'",
         f"echo a#b; sh -c 'echo `ls docs \"#\"; rm {FILE}`'",
         "echo a#b; sh -c 'echo $(rm brain/agents/example-agent.d/oper\\\nator.md)'",
