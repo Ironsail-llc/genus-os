@@ -6,6 +6,7 @@ What an edit does to runs and to events that wait: ``test_workflow_text_events.p
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from typing import Any
 from unittest.mock import patch
@@ -17,7 +18,7 @@ from robothor.engine import workflow_texts as texts
 from robothor.engine.manifest_store import ManifestError
 from robothor.engine.tests.test_workflow_burst_drain import GROUP, STREAM, virtual_time
 from robothor.engine.tests.test_workflow_pause import ALICE, BOB, WF, Instance, Kept
-from robothor.engine.workflow import WorkflowEngine, parse_workflow
+from robothor.engine.workflow import WorkflowEngine, _eval_condition, parse_workflow
 
 pytestmark = pytest.mark.asyncio
 
@@ -287,10 +288,21 @@ OTHERWISE = {
         "when has to",
     ),
     "a condition that is a yes": ("when: value == 'gift'", "when: yes", "when has to"),
+    "a condition on a number": ("when: value == 'gift'", "when: value != 3", "when has to"),
     "a branch without its condition": (
         "when: value == 'gift'",
         "if: value == 'gift'",
         "when has to",
+    ),
+    "a condition step without branches": (
+        '- id: look\n    type: condition\n    input: "{{ event.kind }}"\n    branches',
+        '- id: look\n    type: condition\n    input: "{{ event.kind }}"\n    choices',
+        "needs the setting branches",
+    ),
+    "a tool step that names no tool": (
+        "- id: claim\n    type: tool\n    tool_name",
+        "- id: claim\n    type: tool\n    tool",
+        "needs the setting tool_name",
     ),
     "an unknown trigger": ("type: hook", "type: event", "cron, hook or manual"),
     "a hook that names no event": (
@@ -360,6 +372,46 @@ async def test_a_shipped_file_with_the_same_fault_loads_as_before(instance, righ
     assert (now["edited"], now["error"], now["locked"]) == (False, None, "")
     [said] = [said for said in now["problems"] if words in said]
     assert said.startswith(f"Line {_line_of(right)}: ")
+
+
+@pytest.mark.parametrize(
+    ("when", "works"),
+    [
+        ("value == 'gift' or value == 'sample'", True),
+        ("value in ['gift', 'sample']", True),
+        ("value not in ('sample', 'other')", True),
+        ("not value", True),
+        ("value[0] == 'g' and value != ''", True),
+        ("len(value) % 2 == 0", True),
+        ("3 < int(value) <= 12", True),
+        ("-float(value) < 1.5", True),
+        ("str(int(value) + 1) == '13'", True),
+        ("value in {'gift', 'sample'}", False),
+        ("value[:4] == 'gift'", False),
+        ("'gift' if value else ''", False),
+        ("f'{value}!' == 'gift!'", False),
+        ("value.startswith('gift')", False),
+        ("value.kind == 'gift'", False),
+        ("any(v == 'g' for v in value)", False),
+        ("value == 'gift' && value", False),
+        ("int(value, base=16) == 18", False),
+        ("value('gift')", False),
+        ("value == 12", False),
+        ("3 < value", False),
+        ("value is True", False),
+    ],
+)
+async def test_a_condition_that_is_never_true_is_refused(b, when, works):
+    """``value`` is always a text, and what the evaluator fails on is false."""
+    assert any(_eval_condition(when, value) for value in ("gift", "12", "")) is works
+    text = FLOW.replace("value == 'gift'", json.dumps(when))
+    if works:
+        await save(b, text)
+        return
+    with pytest.raises(ManifestError) as refused:
+        await save(b, text)
+    [said] = refused.value.detail
+    assert "when has to" in said["msg"]
 
 
 async def test_every_place_that_named_a_renamed_step_is_named(b):
