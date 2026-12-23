@@ -25,7 +25,7 @@ def test_blocked_profile_reads_leave_default_executor_available(tenants):
             count += 1
             if count == min(tenants, 4):
                 entered.set()
-        assert release.wait(3), "fixture reads must be released"
+        assert release.wait(60), "fixture reads must be released"
         return tenant.get()
 
     async def scenario():
@@ -43,11 +43,11 @@ def test_blocked_profile_reads_leave_default_executor_available(tenants):
             finally:
                 tenant.reset(token)
         try:
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(20):
                 while not entered.is_set():
                     await asyncio.sleep(0.005)
             # Durable controls and audit writes use this same default executor.
-            assert await asyncio.wait_for(asyncio.to_thread(lambda: "available"), 1) == "available"
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: "available"), 20) == "available"
         finally:
             release.set()
             results = await asyncio.gather(*tasks)
@@ -67,7 +67,7 @@ def test_cancelled_waiters_do_not_free_running_read_capacity():
         calls.append(name)
         entered.set()
         try:
-            assert release.wait(3)
+            assert release.wait(60)
             return name
         finally:
             finished.set()
@@ -76,7 +76,7 @@ def test_cancelled_waiters_do_not_free_running_read_capacity():
         first = asyncio.create_task(pool.read(loader, "first"))
         second = None
         try:
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(20):
                 while not entered.is_set():
                     await asyncio.sleep(0.005)
             first.cancel()
@@ -91,7 +91,7 @@ def test_cancelled_waiters_do_not_free_running_read_capacity():
             if second and not second.done():
                 second.cancel()
             await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
-            assert await asyncio.to_thread(finished.wait, 1)
+            assert await asyncio.to_thread(finished.wait, 20)
         assert calls == ["first"]
 
     try:

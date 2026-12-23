@@ -87,21 +87,22 @@ jobs:
             --output-file /tmp/requirements.txt
           uv pip install --system -r /tmp/requirements.txt
           uv pip install --system --no-deps -e .
-      # No standing advisory exceptions: a flaw this change adds fails here, and
+      # No exceptions for flaws the image ships: one this change adds fails here, and
       # a newly published one fails after its deadline (SECURITY.md).
-      # The id ignored below is the temporary, dated disposition listed in
-      # SECURITY.md ("Dependency Advisory Policy"). The date check makes the
-      # gate fail again the day after it expires, so it cannot be left in place.
+      # The one id ignored below is in a Pillow module that Dockerfile.python
+      # deletes from the image; pip-audit only sees the version. SECURITY.md has
+      # the reason and tests/test_dockerfile_removed_modules.py checks it.
       - name: pip-audit
         run: |
-          expires=2027-01-29
-          if [[ "$(date -u +%F)" > "$expires" ]]; then
-            echo "::error::The pillow advisory disposition expired on $expires: remove it or renew it through review (SECURITY.md)."
-            exit 1
-          fi
           # Exits 1 on any finding; the check below decides, and it fails on a
-          # missing or unreadable report.
-          pip-audit --ignore-vuln CVE-2026-137940 --format json --output /tmp/pip-audit.json || true
+          # missing or unreadable report. A lookup that timed out writes no
+          # report, so only that is tried again.
+          for attempt in 1 2 3; do
+            pip-audit --ignore-vuln CVE-2026-137940 --format json --output /tmp/pip-audit.json || true
+            [ -s /tmp/pip-audit.json ] && break
+            echo "pip-audit wrote no report (attempt $attempt of 3)"
+            sleep 15
+          done
           python scripts/check_pip_audit.py /tmp/pip-audit.json --base "$ADVISORY_BASE"
       # Documentation gates, siblings of the instance-data gate above. Two
       # things fix their position in this job. They need the package
