@@ -385,6 +385,18 @@ describe("the shipped version", () => {
     expect(bridge.changes()).toEqual([]);
   });
 
+  it("is still named when a version from before the update is put back", async () => {
+    const flow = new KeptWorkflow(ORDERS).save("Bob", EDITED).update(newer);
+    mockBridge(flow);
+    const { row, box } = await openEditor();
+    const [, first] = await openHistory(row);
+    fireEvent.click(button(first, "Compare"));
+    fireEvent.click(await within(row).findByRole("button", { name: "Restore this version" }));
+    await waitFor(() => expect(box.value).toBe(SHIPPED_TEXT));
+    await waitFor(() => expect(row).toHaveTextContent(/Edited by you/));
+    expect(row).toHaveTextContent(/An update brought a newer shipped version/);
+  });
+
   it("is the newest one, also when it came while the text was open and something is typed", async () => {
     const bridge = mockBridge(new KeptWorkflow(ORDERS).save("Bob", EDITED));
     const { row, box } = await openEditor();
@@ -482,7 +494,9 @@ describe("a saved text that no longer loads", () => {
     render(<WorkflowsSection visible canWrite />);
     const row = await findRow();
     await waitFor(() => expect(row).toHaveTextContent(/does not load: line 12/));
-    expect(row).toHaveTextContent(/Nothing starts it until its text is put right/);
+    expect(row).toHaveTextContent(
+      "Nothing starts it until its text is put right. Events that arrive wait and run after that."
+    );
     noButton(row, "Resume");
     expect(button(row, "Edit")).toBeEnabled();
   });

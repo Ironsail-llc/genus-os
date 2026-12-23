@@ -31,7 +31,7 @@ export const ACCOUNTS: Record<string, string> = {
 };
 
 export type Answer = [status: number, body: unknown];
-type Kept = Omit<WorkflowVersion, "chars" | "in_force"> & { text: string };
+type Kept = Omit<WorkflowVersion, "chars" | "in_force"> & { text: string; over: string };
 
 const refused = (status: number, detail: unknown): Answer => [status, { detail }];
 
@@ -46,7 +46,8 @@ export class KeptWorkflow {
   edit: string | null = null;
   /** Newest first. */
   versions: Kept[] = [];
-  newer = false;
+  /** The shipped text that the edit was saved over. */
+  over = "";
   problems: string[] = [];
   error: WorkflowTextDoc["error"] = null;
   locked = "";
@@ -60,27 +61,33 @@ export class KeptWorkflow {
     return this.edit ?? this.shipped;
   }
 
-  private keep(actor: string, shipped: boolean, reason = "", at = new Date().toISOString()) {
-    const second = String(this.versions.length + 10);
-    const stamp = `20261222T1905${second}.000000Z`;
-    this.versions.unshift({ stamp, actor, at, reason, shipped, text: this.text });
+  /** Whether an update brought another shipped text since. */
+  get newer(): boolean {
+    return this.edit !== null && this.over !== this.shipped;
   }
 
-  /** Somebody saves it, on the page or in the chat. */
-  save(actor: string, text: string, reason = "", at?: string): this {
+  private keep(actor: string, reason = "", at = new Date().toISOString()) {
+    const second = String(this.versions.length + 10);
+    const stamp = `20261222T1905${second}.000000Z`;
+    const shipped = this.edit === null;
+    const over = shipped ? this.shipped : this.over;
+    this.versions.unshift({ stamp, actor, at, reason, shipped, text: this.text, over });
+  }
+
+  /** Somebody saves it, on the page or in the chat. A version put back keeps its own `over`. */
+  save(actor: string, text: string, reason = "", at?: string, over = this.shipped): this {
     if (text === this.text) return this;
-    if (this.versions[0]?.text !== this.text) this.keep("", this.edit === null, "", at);
+    if (this.versions[0]?.text !== this.text) this.keep("", "", at);
     this.edit = text === this.shipped ? null : text;
-    this.newer = false;
+    this.over = over;
     this.error = null;
-    this.keep(actor, this.edit === null, reason, at);
+    this.keep(actor, reason, at);
     return this;
   }
 
   /** A newer version of its plugin is installed. */
   update(shipped: string): this {
     this.shipped = shipped;
-    this.newer = this.edit !== null;
     return this;
   }
 
@@ -92,8 +99,12 @@ export class KeptWorkflow {
     const kept = newest?.text === this.text && newest.shipped === shipped;
     const now = { stamp: "", actor: "", at: "2026-12-05T12:00:00+00:00", reason: "" };
     const versions = kept ? this.versions : [{ ...now, shipped, text: this.text }, ...this.versions];
-    return versions.map(({ text, ...row }, index) => ({
-      ...row,
+    return versions.map(({ stamp, actor, at, reason, shipped, text }, index) => ({
+      stamp,
+      actor,
+      at,
+      reason,
+      shipped,
       chars: text.length,
       in_force: index === 0,
     }));
@@ -141,7 +152,7 @@ export class KeptWorkflow {
     const text = method === "DELETE" ? this.shipped : (restored?.text ?? body.text);
     const line = lineWithoutColon(text);
     if (line) return refused(422, [{ msg: `line ${line}: could not find expected ':'`, line }]);
-    this.save(actor, text, restored ? "Restored an earlier version" : "");
+    this.save(actor, text, restored && "Restored an earlier version", undefined, restored?.over);
     return [200, this.doc()];
   }
 }
