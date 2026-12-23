@@ -851,9 +851,16 @@ class TestRound1ReviewHardening:
         from robothor.a2a.tests.test_dispatcher import _InMemoryA2AStore
         from robothor.engine.tools.schemas import get_engine_schemas
 
-        # Schema check: a2a_reply advertises data_classification
-        reply_props = get_engine_schemas()["a2a_reply"]["function"]["parameters"]["properties"]
-        assert "data_classification" in reply_props
+        # Schema check: both escalate_case and a2a_reply advertise data_classification
+        all_schemas = get_engine_schemas()
+        assert (
+            "data_classification"
+            in all_schemas["escalate_case"]["function"]["parameters"]["properties"]
+        )
+        assert (
+            "data_classification"
+            in all_schemas["a2a_reply"]["function"]["parameters"]["properties"]
+        )
 
         reset_rate_limiter()
         mem = _InMemoryA2AStore()
@@ -939,8 +946,27 @@ class TestRound1ReviewHardening:
         monkeypatch.setattr(a2a_handlers, "_bridge_request", _regulated_bridge)
         ctx = ToolContext(agent_id="agent-alpha", tenant_id="tenant-a")
         try:
+            # Omitting data_classification from a regulated tenant MUST be refused on a non_phi grant
+            refused = await crm_handlers.HANDLERS["escalate_case"](
+                {
+                    "summary": "Unlabeled regulated escalation",
+                    "case": {"ticket": "T-87"},
+                    "caseKey": "T-87",
+                },
+                ctx,
+            )
+            assert "error" in refused, (
+                f"expected regulated escalate_case without classification to be refused: {refused}"
+            )
+
+            # Explicitly passing data_classification='non_phi' succeeds
             esc = await crm_handlers.HANDLERS["escalate_case"](
-                {"summary": "Regulated escalation", "case": {"ticket": "T-88"}, "caseKey": "T-88"},
+                {
+                    "summary": "Regulated escalation",
+                    "case": {"ticket": "T-88"},
+                    "caseKey": "T-88",
+                    "data_classification": "non_phi",
+                },
                 ctx,
             )
             assert "error" not in esc, f"regulated escalate_case failed: {esc}"
@@ -957,8 +983,10 @@ class TestRound1ReviewHardening:
         finally:
             disp_mod.set_dispatcher(None)
 
-        assert len(decisions) == 2
-        assert all(d.allowed for _, d in decisions)
+        assert len(decisions) == 3
+        assert decisions[0][1].allowed is False
+        assert decisions[1][1].allowed is True
+        assert decisions[2][1].allowed is True
 
     @pytest.mark.asyncio
     async def test_a2a_reply_accepts_structured_data_without_text_message(
@@ -1152,13 +1180,93 @@ class TestRound1ReviewHardening:
             assert third["id"] == second_id
             assert call_count == 2
 
-            # 4) Once COMPLETED, reusing the same idempotency_key returns existing task WITHOUT re-running!
+            # 4) Once COMPLETED, calling escalate_case again opens a NEW escalation with derived key
             mem.update_task_state(second_id, TaskState.TASK_STATE_COMPLETED, tenant_id="tenant-a")
             fourth = await crm_handlers.HANDLERS["escalate_case"](payload, ctx)
             assert "error" not in fourth
-            assert fourth["created"] is False
-            assert fourth["id"] == second_id
-            assert call_count == 2
+            assert fourth["created"] is True
+            assert fourth["id"] != second_id
+            assert call_count == 3
+            assert seen_idem_keys[-1] == f"escalate:agent-alpha:T-77:{second_id}"
+        finally:
+            disp_mod.set_dispatcher(None)
+
+    @pytest.mark.asyncio
+    async def test_callee_accepted_failed_task_blocks_a2a_delegate_replay_but_allows_new_escalate_case(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """If the callee accepted a cross-tenant task (remoteTaskId set) and it later
+        transitions to FAILED, generic a2a_delegate with the same key returns
+        created=False without replaying, while escalate_case opens a fresh attempt
+        using a derived deterministic idempotency key.
+        """
+        from robothor.a2a.tests.test_dispatcher import _InMemoryA2AStore
+
+        mem = _InMemoryA2AStore()
+        monkeypatch.setattr(a2a_store, "create_task", mem.create_task)
+        monkeypatch.setattr(a2a_store, "get_task", mem.get_task)
+        monkeypatch.setattr(a2a_store, "update_task_state", mem.update_task_state)
+        monkeypatch.setattr(a2a_store, "reset_outbound_for_retry", mem.reset_outbound_for_retry)
+        monkeypatch.setattr(a2a_store, "complete_task", mem.complete_task)
+        monkeypatch.setattr(a2a_store, "append_message", mem.append_message)
+        monkeypatch.setattr(a2a_store, "append_artifact", mem.append_artifact)
+
+        disp_mod.set_dispatcher(MagicMock())
+        monkeypatch.setattr(crm_handlers, "escalation_target", lambda _a: "parent:main")
+        monkeypatch.setattr(a2a_handlers, "_resolve_parent_tenant_sync", lambda _t: "tenant-root")
+        monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
+
+        seen_idem_keys: list[str] = []
+
+        async def _accepting_bridge(method: str, path: str, ctx: ToolContext, **kw: Any):
+            seen_idem_keys.append(str(kw["body"]["metadata"]["idempotencyKey"]))
+            return 200, {
+                "task": {
+                    "id": str(uuid.uuid4()),
+                    "contextId": "ctx-acc",
+                    "status": {"state": "TASK_STATE_WORKING"},
+                    "artifacts": [],
+                    "history": [],
+                }
+            }
+
+        monkeypatch.setattr(a2a_handlers, "_bridge_request", _accepting_bridge)
+        ctx = ToolContext(agent_id="agent-alpha", tenant_id="tenant-a")
+        payload = {"summary": "Callee failure test", "case": {"ticket": "T-89"}, "caseKey": "T-89"}
+        try:
+            first = await crm_handlers.HANDLERS["escalate_case"](payload, ctx)
+            assert "error" not in first
+            assert first["created"] is True
+            first_id = first["id"]
+            assert seen_idem_keys == ["escalate:agent-alpha:T-89"]
+
+            # Callee accepted (remoteTaskId is stored on local row) and later failed
+            mem.update_task_state(first_id, TaskState.TASK_STATE_FAILED, tenant_id="tenant-a")
+
+            # Generic a2a_delegate with the SAME key MUST NOT replay to Bridge
+            replay = await a2a_handlers.HANDLERS["a2a_delegate"](
+                {
+                    "target": "parent:main",
+                    "message": "",
+                    "data": {"ticket": "T-89"},
+                    "idempotency_key": "escalate:agent-alpha:T-89",
+                },
+                ctx,
+            )
+            assert "error" not in replay
+            assert replay["created"] is False
+            assert replay["task"]["id"] == first_id
+            assert len(seen_idem_keys) == 1
+
+            # escalate_case with the same caseKey derives a fresh key and opens a new attempt
+            second = await crm_handlers.HANDLERS["escalate_case"](payload, ctx)
+            assert "error" not in second
+            assert second["created"] is True
+            assert second["id"] != first_id
+            assert seen_idem_keys == [
+                "escalate:agent-alpha:T-89",
+                f"escalate:agent-alpha:T-89:{first_id}",
+            ]
         finally:
             disp_mod.set_dispatcher(None)
 
@@ -1224,3 +1332,55 @@ class TestRound1ReviewHardening:
         assert callbacks[0]["payload"]["caller_task_id"] == "99999999-9999-4999-8999-999999999999"
         assert callbacks[0]["payload"]["caller_tenant_id"] == "tenant-a"
         assert callbacks[0]["payload"]["state"] == "TASK_STATE_FAILED"
+
+    @pytest.mark.asyncio
+    async def test_reconcile_orphaned_tasks_for_tenant_runs_inbound_callbacks_concurrently(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Multiple orphaned inbound tasks must fire Bridge callbacks concurrently."""
+        reconciled_rows = [
+            {
+                "id": str(uuid.uuid4()),
+                "context_id": f"ctx-{i}",
+                "caller_agent_id": "agent-alpha",
+                "caller_tenant_id": "tenant-a",
+                "callee_agent_id": "main",
+                "tenant_id": "tenant-root",
+                "direction": "inbound",
+                "correlation_id": f"corr-{i}",
+                "metadata": {"callerTaskId": str(uuid.uuid4())},
+            }
+            for i in range(2)
+        ]
+        monkeypatch.setattr(
+            a2a_store, "reconcile_orphaned_tasks", lambda *_a, **_kw: reconciled_rows
+        )
+        monkeypatch.setattr("robothor.events.bus.publish", lambda *_a, **_kw: "1-0")
+        monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
+        monkeypatch.setattr(
+            disp_mod,
+            "_trusted_bridge_callback_url",
+            lambda: "http://trusted-bridge.internal:9100/api/a2a/v1/callback",
+        )
+
+        started = 0
+        both_started = asyncio.Event()
+
+        async def _barrier_cb(
+            url: str, payload: dict[str, Any], tenant_id: str, agent_id: str
+        ) -> None:
+            nonlocal started
+            started += 1
+            if started == 2:
+                both_started.set()
+            await both_started.wait()
+
+        monkeypatch.setattr(disp_mod, "_send_push_callback", _barrier_cb)
+
+        # If callbacks ran sequentially, the first call would block forever waiting on the second.
+        rows = await asyncio.wait_for(
+            disp_mod.reconcile_orphaned_tasks_for_tenant("tenant-root"),
+            timeout=1.0,
+        )
+        assert len(rows) == 2
+        assert started == 2
