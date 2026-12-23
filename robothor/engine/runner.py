@@ -108,6 +108,7 @@ from robothor.engine.run_deadline import (
 from robothor.engine.run_finalizer import RunFinalizationMixin
 from robothor.engine.run_identity import _is_service_caller as _is_service_caller
 from robothor.engine.run_identity import (
+    apply_tenant_confinement,
     follow_up_preamble,
     resolve_run_identity_off_loop,
     seat_session,
@@ -601,8 +602,6 @@ class AgentRunner(
         # binding refuses, and the refusal arrives as an opaque
         # InsufficientPrivilege at INSERT time. See test_nested_run_tenant.py.
         resolved_tenant = tenant_id or current_tenant_scope() or self.config.tenant_id
-        user_id_str = user_id or ""
-
         readonly_mode, execution_mode, identity, user_id_str, user_role = await restored_context(
             resume_from_run_id,
             agent_id,
@@ -611,7 +610,7 @@ class AgentRunner(
             readonly_mode,
             execution_mode,
             identity,
-            user_id_str,
+            user_id or "",
             user_role,
         )
 
@@ -685,12 +684,7 @@ class AgentRunner(
             trigger_detail,
             resolved_tenant,
         )
-        if accessible_tenant_ids is not None:
-            # Explicit confinement ceiling (e.g. A2A callee runs): intersect with
-            # whatever attribute_run allowed so this parameter can only narrow reach.
-            allowed = set(session.run.accessible_tenant_ids or (resolved_tenant,))
-            narrowed = tuple(t for t in accessible_tenant_ids if t in allowed)
-            session.run.accessible_tenant_ids = narrowed or (resolved_tenant,)
+        apply_tenant_confinement(session.run, accessible_tenant_ids, resolved_tenant)
 
         # Build system prompt + warmup in parallel where possible.
         # Both involve sync I/O so we run them concurrently in the executor.
@@ -1515,7 +1509,6 @@ class AgentRunner(
         tenant_id: str | None = None,
         user_id: str | None = "",
         user_role: str = "",
-        accessible_tenant_ids: tuple[str, ...] | None = None,
         identity: IdentityContext | None = None,
     ) -> AgentRun:
         """Execute a deep reasoning session via the RLM, bypassing the LLM loop.

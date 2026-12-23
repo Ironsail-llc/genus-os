@@ -330,3 +330,16 @@ def seat_session(
     session.provider_order = agent_config.provider_order
     session.run.user_id, session.run.user_role = actor
     session.run.resume_from_run_id = resume_from_run_id
+
+
+def apply_tenant_confinement(
+    run: Any,
+    accessible_tenant_ids: tuple[str, ...] | None,
+    resolved_tenant: str,
+) -> None:
+    """Narrow ``run.accessible_tenant_ids`` to the intersection with an explicit ceiling."""
+    if accessible_tenant_ids is None:
+        return
+    allowed = set(run.accessible_tenant_ids or (resolved_tenant,))
+    narrowed = tuple(t for t in accessible_tenant_ids if t in allowed)
+    run.accessible_tenant_ids = narrowed or (resolved_tenant,)

@@ -30,21 +30,16 @@ def self_timed_ceiling(tool_name: str) -> int:
     constants, and this sits on the path of every tool call.
     """
     if not _self_timed_ceilings:
-        from robothor.a2a.dispatcher import MAX_WAIT_SECONDS as A2A_MAX_WAIT_SECONDS
-        from robothor.engine.code_exec_process import (
-            DRAIN_GRACE_SECONDS,
-            MAX_TIMEOUT_SECONDS,
-        )
+        from robothor.a2a.dispatcher import MAX_WAIT_SECONDS as A2A_WAIT
+        from robothor.engine.code_exec_process import DRAIN_GRACE_SECONDS, MAX_TIMEOUT_SECONDS
         from robothor.engine.tools.handlers.claude_code import _MAX_WAIT
         from robothor.engine.tools.handlers.filesystem import MAX_EXEC_TIMEOUT
         from robothor.pr_review.worker import DEADLINE_SECONDS as PR_REVIEW_WORK_DEADLINE
 
         _self_timed_ceilings.update(
             {
-                # A2A delegation and multi-turn replies wait up to MAX_WAIT_SECONDS
-                # (120 s) inline without cancelling background execution.
-                "a2a_delegate": A2A_MAX_WAIT_SECONDS + SELF_TIMED_GRACE_SECONDS,
-                "a2a_reply": A2A_MAX_WAIT_SECONDS + SELF_TIMED_GRACE_SECONDS,
+                "a2a_delegate": A2A_WAIT + SELF_TIMED_GRACE_SECONDS,
+                "a2a_reply": A2A_WAIT + SELF_TIMED_GRACE_SECONDS,
                 # Waits on a coding job up to its own clamped timeout_s (and never
                 # past the run's deadline: run_pacing.clamp_tool_timeout).
                 "claude_code_wait": _MAX_WAIT + SELF_TIMED_GRACE_SECONDS,

@@ -1684,6 +1684,43 @@ async def _claim_lockfile_owner() -> None:
         logger.error("Plugin lockfile: %s", lockfile_owner.SHARED_REMEDY)
 
 
+async def _init_channel_bus_and_a2a(config: EngineConfig, scheduler: Any) -> None:
+    """Wire the channel-bus wake debouncer and reconcile orphaned A2A tasks."""
+    try:
+        from robothor.engine.channel_bus import WakeDebouncer, set_debouncer
+        from robothor.engine.config import load_agent_config as _load_main_cfg
+
+        _main_cfg = _load_main_cfg("main", config.manifest_dir)
+        cb_cfg = _main_cfg.channel_bus if _main_cfg else None
+        if cb_cfg is not None:
+            _debouncer = WakeDebouncer(
+                trigger_fn=scheduler.trigger_channel_event,
+                debounce_seconds=cb_cfg.wake_debounce_seconds,
+                cooldown_seconds=cb_cfg.main_wake_cooldown_seconds,
+                rate_limit_per_hour=cb_cfg.per_agent_rate_limit_per_hour,
+                enabled=cb_cfg.wake_on_surface,
+            )
+            set_debouncer(_debouncer)
+            logger.info(
+                "Channel-bus wake: enabled=%s debounce=%ds cooldown=%ds limit=%d/hr",
+                cb_cfg.wake_on_surface,
+                cb_cfg.wake_debounce_seconds,
+                cb_cfg.main_wake_cooldown_seconds,
+                cb_cfg.per_agent_rate_limit_per_hour,
+            )
+    except Exception as e:
+        logger.warning("Channel-bus debouncer init failed (non-fatal): %s", e)
+
+    try:
+        from robothor.a2a.dispatcher import reconcile_orphaned_tasks_for_tenant
+
+        reconciled = await reconcile_orphaned_tasks_for_tenant(config.tenant_id)
+        if reconciled:
+            logger.info("Reconciled %d orphaned A2A task(s) from prior run", len(reconciled))
+    except Exception as e:
+        logger.warning("A2A orphan reconciliation skipped (non-fatal): %s", e)
+
+
 def _announce_config(config: Any) -> None:
     """Log the loaded config's tenant, workspace, health port and Telegram state."""
     logger.info("Tenant: %s", config.tenant_id)
@@ -1860,43 +1897,7 @@ async def main() -> int:
     global _ACTIVE_SCHEDULER
     _ACTIVE_SCHEDULER = scheduler
     hooks = EventHooks(config, runner, workflow_engine=workflow_engine)
-
-    # Channel-bus debouncer: submits fleet surfaces, fires CHANNEL_EVENT wake
-    # on main after the debounce window. Uses main's YAML config for timing.
-    try:
-        from robothor.engine.channel_bus import WakeDebouncer, set_debouncer
-        from robothor.engine.config import load_agent_config as _load_main_cfg
-
-        _main_cfg = _load_main_cfg("main", config.manifest_dir)
-        cb_cfg = _main_cfg.channel_bus if _main_cfg else None
-        if cb_cfg is not None:
-            _debouncer = WakeDebouncer(
-                trigger_fn=scheduler.trigger_channel_event,
-                debounce_seconds=cb_cfg.wake_debounce_seconds,
-                cooldown_seconds=cb_cfg.main_wake_cooldown_seconds,
-                rate_limit_per_hour=cb_cfg.per_agent_rate_limit_per_hour,
-                enabled=cb_cfg.wake_on_surface,
-            )
-            set_debouncer(_debouncer)
-            logger.info(
-                "Channel-bus wake: enabled=%s debounce=%ds cooldown=%ds limit=%d/hr",
-                cb_cfg.wake_on_surface,
-                cb_cfg.wake_debounce_seconds,
-                cb_cfg.main_wake_cooldown_seconds,
-                cb_cfg.per_agent_rate_limit_per_hour,
-            )
-    except Exception as e:
-        logger.warning("Channel-bus debouncer init failed (non-fatal): %s", e)
-
-    # Reconcile any A2A tasks stranded in SUBMITTED/WORKING by a previous restart.
-    try:
-        from robothor.a2a.dispatcher import reconcile_orphaned_tasks_for_tenant
-
-        reconciled = await reconcile_orphaned_tasks_for_tenant(config.tenant_id)
-        if reconciled:
-            logger.info("Reconciled %d orphaned A2A task(s) from prior run", len(reconciled))
-    except Exception as e:
-        logger.warning("A2A orphan reconciliation skipped (non-fatal): %s", e)
+    await _init_channel_bus_and_a2a(config, scheduler)
 
     # Federation — start NATS if connections exist (no-op otherwise)
     nats_mgr = await clock.step("federation", _start_federation(config, runner=runner))

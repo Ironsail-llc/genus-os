@@ -6424,8 +6424,7 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
 
     schemas.update(_HUMAN_IN_THE_LOOP_SCHEMAS | _OPERATOR_ACCESS_SCHEMAS)
     schemas.update(_ROOM_EDITION_SCHEMAS | _ROOM_RUN_SCHEMAS | _ROOM_PERIOD_SCHEMAS)
-    schemas.update(_TEAM_SCRATCHPAD_SCHEMAS)
-    schemas.update(_A2A_SCHEMAS)
+    schemas.update(_TEAM_SCRATCHPAD_SCHEMAS | _A2A_SCHEMAS)
 
     from robothor.goals.tools import schemas as pursuit_schemas
 

@@ -122,106 +122,108 @@ def _wrap_stream_event(event: TaskStatusUpdateEvent | TaskArtifactUpdateEvent) -
     return StreamResponse(artifact_update=event).to_wire_dict()
 
 
+async def _handle_send(
+    fallback_dispatcher: A2ADispatcher,
+    body: SendMessageRequest,
+    request: Request,
+    *,
+    path_agent_id: str | None = None,
+    query_agent_id: str | None = None,
+    wait_seconds_query: int | None = None,
+) -> JSONResponse:
+    auth = request_context(request)
+    if body.tenant and body.tenant != auth.tenant_id:
+        raise HTTPException(status_code=403, detail="tenant mismatch")
+
+    meta = body.metadata or {}
+    target = _resolve_target_agent(path_agent_id, query_agent_id, meta)
+    if not target:
+        raise HTTPException(
+            status_code=400,
+            detail="target agent is required (use /a2a/v1/agents/{agent_id}/message:send or metadata.targetAgent)",
+        )
+
+    dispatcher = _resolve_dispatcher(fallback_dispatcher)
+    wait_s = _resolve_wait_seconds(body.configuration.return_immediately, wait_seconds_query, meta)
+    try:
+        task = await dispatcher.send_message(
+            target_agent_id=target,
+            message=body.message,
+            caller_agent_id=_caller_id(request),
+            tenant_id=auth.tenant_id,
+            context_id=body.message.context_id,
+            correlation_id=str(meta.get("correlationId") or "") or None,
+            idempotency_key=str(meta.get("idempotencyKey") or "") or None,
+            skill_id=str(meta.get("skillId") or "") or None,
+            crm_task_id=str(meta.get("crmTaskId") or "") or None,
+            wait_seconds=wait_s,
+            metadata=body.metadata,
+        )
+    except A2AAgentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except A2AAccessDeniedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return JSONResponse(SendMessageResponse(task=task).to_wire_dict())
+
+
+async def _handle_stream(
+    fallback_dispatcher: A2ADispatcher,
+    body: SendMessageRequest,
+    request: Request,
+    *,
+    path_agent_id: str | None = None,
+    query_agent_id: str | None = None,
+) -> StreamingResponse:
+    auth = request_context(request)
+    if body.tenant and body.tenant != auth.tenant_id:
+        raise HTTPException(status_code=403, detail="tenant mismatch")
+
+    meta = body.metadata or {}
+    target = _resolve_target_agent(path_agent_id, query_agent_id, meta)
+    if not target:
+        raise HTTPException(
+            status_code=400,
+            detail="target agent is required (use /a2a/v1/agents/{agent_id}/message:stream or metadata.targetAgent)",
+        )
+
+    dispatcher = _resolve_dispatcher(fallback_dispatcher)
+    try:
+        task = await dispatcher.send_message(
+            target_agent_id=target,
+            message=body.message,
+            caller_agent_id=_caller_id(request),
+            tenant_id=auth.tenant_id,
+            context_id=body.message.context_id,
+            correlation_id=str(meta.get("correlationId") or "") or None,
+            idempotency_key=str(meta.get("idempotencyKey") or "") or None,
+            skill_id=str(meta.get("skillId") or "") or None,
+            crm_task_id=str(meta.get("crmTaskId") or "") or None,
+            wait_seconds=0,
+            metadata=body.metadata,
+        )
+    except A2AAgentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except A2AAccessDeniedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    async def _event_stream() -> AsyncIterator[str]:
+        async for event in dispatcher.subscribe_task(task.id, tenant_id=auth.tenant_id):
+            yield _format_sse(_wrap_stream_event(event))
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) -> APIRouter:
     """Build the FastAPI APIRouter for ``/a2a/v1``."""
     router = APIRouter(prefix="/a2a/v1", tags=["a2a"])
-
-    async def _do_send(
-        body: SendMessageRequest,
-        request: Request,
-        *,
-        path_agent_id: str | None = None,
-        query_agent_id: str | None = None,
-        wait_seconds_query: int | None = None,
-    ) -> JSONResponse:
-        auth = request_context(request)
-        if body.tenant and body.tenant != auth.tenant_id:
-            raise HTTPException(status_code=403, detail="tenant mismatch")
-
-        meta = body.metadata or {}
-        target = _resolve_target_agent(path_agent_id, query_agent_id, meta)
-        if not target:
-            raise HTTPException(
-                status_code=400,
-                detail="target agent is required (use /a2a/v1/agents/{agent_id}/message:send or metadata.targetAgent)",
-            )
-
-        dispatcher = _resolve_dispatcher(fallback_dispatcher)
-        wait_s = _resolve_wait_seconds(
-            body.configuration.return_immediately, wait_seconds_query, meta
-        )
-        try:
-            task = await dispatcher.send_message(
-                target_agent_id=target,
-                message=body.message,
-                caller_agent_id=_caller_id(request),
-                tenant_id=auth.tenant_id,
-                context_id=body.message.context_id,
-                correlation_id=str(meta.get("correlationId") or "") or None,
-                idempotency_key=str(meta.get("idempotencyKey") or "") or None,
-                skill_id=str(meta.get("skillId") or "") or None,
-                crm_task_id=str(meta.get("crmTaskId") or "") or None,
-                wait_seconds=wait_s,
-                metadata=body.metadata,
-            )
-        except A2AAgentNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except A2AAccessDeniedError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return JSONResponse(SendMessageResponse(task=task).to_wire_dict())
-
-    async def _do_stream(
-        body: SendMessageRequest,
-        request: Request,
-        *,
-        path_agent_id: str | None = None,
-        query_agent_id: str | None = None,
-    ) -> StreamingResponse:
-        auth = request_context(request)
-        if body.tenant and body.tenant != auth.tenant_id:
-            raise HTTPException(status_code=403, detail="tenant mismatch")
-
-        meta = body.metadata or {}
-        target = _resolve_target_agent(path_agent_id, query_agent_id, meta)
-        if not target:
-            raise HTTPException(
-                status_code=400,
-                detail="target agent is required (use /a2a/v1/agents/{agent_id}/message:stream or metadata.targetAgent)",
-            )
-
-        dispatcher = _resolve_dispatcher(fallback_dispatcher)
-        try:
-            task = await dispatcher.send_message(
-                target_agent_id=target,
-                message=body.message,
-                caller_agent_id=_caller_id(request),
-                tenant_id=auth.tenant_id,
-                context_id=body.message.context_id,
-                correlation_id=str(meta.get("correlationId") or "") or None,
-                idempotency_key=str(meta.get("idempotencyKey") or "") or None,
-                skill_id=str(meta.get("skillId") or "") or None,
-                crm_task_id=str(meta.get("crmTaskId") or "") or None,
-                wait_seconds=0,
-                metadata=body.metadata,
-            )
-        except A2AAgentNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except A2AAccessDeniedError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-        async def _event_stream() -> AsyncIterator[str]:
-            async for event in dispatcher.subscribe_task(task.id, tenant_id=auth.tenant_id):
-                yield _format_sse(_wrap_stream_event(event))
-
-        return StreamingResponse(
-            _event_stream(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
 
     @router.get("/agents")
     async def list_agents(request: Request, visibility: str | None = None) -> JSONResponse:
@@ -255,8 +257,12 @@ def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) 
         request: Request,
         wait_seconds: int | None = None,
     ) -> JSONResponse:
-        return await _do_send(
-            body, request, path_agent_id=agent_id, wait_seconds_query=wait_seconds
+        return await _handle_send(
+            fallback_dispatcher,
+            body,
+            request,
+            path_agent_id=agent_id,
+            wait_seconds_query=wait_seconds,
         )
 
     @router.post("/agents/{agent_id}/message:stream")
@@ -265,7 +271,7 @@ def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) 
         body: SendMessageRequest,
         request: Request,
     ) -> StreamingResponse:
-        return await _do_stream(body, request, path_agent_id=agent_id)
+        return await _handle_stream(fallback_dispatcher, body, request, path_agent_id=agent_id)
 
     @router.post("/message:send")
     async def send_message(
@@ -274,8 +280,12 @@ def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) 
         agent_id: str | None = None,
         wait_seconds: int | None = None,
     ) -> JSONResponse:
-        return await _do_send(
-            body, request, query_agent_id=agent_id, wait_seconds_query=wait_seconds
+        return await _handle_send(
+            fallback_dispatcher,
+            body,
+            request,
+            query_agent_id=agent_id,
+            wait_seconds_query=wait_seconds,
         )
 
     @router.post("/message:stream")
@@ -284,7 +294,7 @@ def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) 
         request: Request,
         agent_id: str | None = None,
     ) -> StreamingResponse:
-        return await _do_stream(body, request, query_agent_id=agent_id)
+        return await _handle_stream(fallback_dispatcher, body, request, query_agent_id=agent_id)
 
     @router.get("/tasks/{task_id}")
     async def get_task(task_id: str, request: Request) -> JSONResponse:
