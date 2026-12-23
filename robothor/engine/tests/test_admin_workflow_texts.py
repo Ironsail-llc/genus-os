@@ -23,6 +23,7 @@ from robothor.engine.tests.test_admin_workflows import (
     _row,
 )
 from robothor.engine.tests.test_offloop_sync_calls import SlowProbe, warm_executor
+from robothor.engine.tests.test_workflow_texts import BROKEN_AGENT
 from robothor.engine.text_history import TextHistory
 from robothor.engine.workflow import WorkflowEngine
 from robothor.engine.workflow_texts import WorkflowTexts
@@ -113,6 +114,25 @@ async def test_a_change_of_a_text_somebody_changed_meanwhile_is_refused(app):
         answer = await _call(app, method, path, {**AS_ALICE, **body})
         assert answer.status_code == 422, "it must say from which"
     assert await _read(app) == first
+
+
+@pytest.mark.parametrize("mode", ["observe", "enforce"])
+async def test_a_broken_manifest_of_an_agent_does_not_take_the_editor_away(app, monkeypatch, mode):
+    monkeypatch.setenv("ROBOTHOR_MANIFEST_SCHEMA_MODE", mode)
+    (app.engine.config.manifest_dir / "example-agent.yaml").write_text(BROKEN_AGENT)
+    ask = "steps:\n- {id: ask, type: agent, agent_id: example-agent, message: go}\n"
+    before = (await _read(app))["text"]
+
+    saved = await _change(app, "PUT", text=before.replace("steps:\n", ask))
+
+    [problem] = saved["problems"]
+    assert "'example-agent'" in problem
+    assert "does not load" in problem
+    assert await _read(app) == saved
+    version = saved["last_change"]["stamp"]
+    assert (await _change(app, "DELETE"))["problems"] == []
+    restored = await _change(app, "POST", f"{REPORT}/restore", version=version)
+    assert (restored["text"], restored["problems"]) == (saved["text"], [problem])
 
 
 # ─── The list ────────────────────────────────────────────────────────

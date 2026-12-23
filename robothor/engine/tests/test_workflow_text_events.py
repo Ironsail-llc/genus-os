@@ -454,6 +454,28 @@ async def test_a_file_that_cannot_be_read_holds_it_too(instance, vt):
     assert b.handled() == ["newer evt-0"]
 
 
+async def test_an_edit_saved_before_the_check_knew_its_fault_runs_on(instance, vt):
+    """An older engine took it. A newer one that knows its fault does not stop a workflow
+    that ran the day before: the page names it, and the next save has to put it right."""
+    b = instance()
+    old = says("old").replace("    tool_name", "    on_failure: stop\n    tool_name")
+    edited_file(b).parent.mkdir(parents=True)
+    edited_file(b).write_text(old)
+    await b.restart()
+    await b.publish(2)
+    await vt.run_until()
+    assert b.handled() == ["old evt-0", "old evt-1"]
+    now = await read(b)
+    assert (now["text"], now["edited"], now["error"]) == (old, True, None)
+    [fault] = [said for said in now["problems"] if "abort or skip" in said]
+    assert fault.startswith("Line 11: ")
+    with pytest.raises(ManifestError) as refused:
+        await save(b, old.replace("old", "newer"))
+    assert [said["line"] for said in refused.value.detail] == [11]
+    await save(b, says("newer"))
+    assert await run(b) == "newer evt"
+
+
 @pytest.mark.parametrize("restore", [False, True])
 async def test_a_file_in_another_encoding_is_put_right_from_the_page(instance, restore):
     """The page shows what it can of it, and goes by that."""

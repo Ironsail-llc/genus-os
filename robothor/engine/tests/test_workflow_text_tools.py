@@ -36,6 +36,7 @@ from robothor.engine.tests.test_workflow_control_tools import (  # noqa: F401 - 
     live,
     row_security,
 )
+from robothor.engine.tests.test_workflow_texts import BROKEN_AGENT
 from robothor.engine.tools.dispatch import builtin_handlers
 from robothor.engine.workflow import parse_workflow
 from robothor.engine.workflow_registry import get_workflow_engine
@@ -169,6 +170,54 @@ async def test_what_will_fail_when_it_runs_is_said_with_the_edit(alice):  # noqa
     [problem] = said["problems"]
     assert "no_such_tool" in problem
     assert (await _use(alice, READ, REPORT))["problems"] == [problem]
+
+
+@pytest.mark.parametrize("mode", ["observe", "enforce"])
+async def test_a_workflow_whose_agent_s_manifest_is_broken_can_be_changed(
+    alice,  # noqa: F811
+    audit,  # noqa: F811
+    monkeypatch,
+    mode,
+):
+    """Pointing the step at another agent is the likely reason to open it."""
+    monkeypatch.setenv("ROBOTHOR_MANIFEST_SCHEMA_MODE", mode)
+    manifests = get_workflow_engine().config.manifest_dir
+    (manifests / "example-agent.yaml").write_text(BROKEN_AGENT)
+    asks = _named("ask").replace(
+        "type: noop", "type: agent\n  agent_id: example-agent\n  message: go"
+    )
+
+    said = await _edit(alice, asks)
+
+    assert "error" not in said, "the change was made"
+    [problem] = said["problems"]
+    assert "'example-agent'" in problem
+    assert "does not load" in problem
+    read = await _use(alice, READ, REPORT)
+    assert (read["text"], read["problems"]) == (asks, [problem])
+    assert (await _edit(alice, _named("wait")))["problems"] == []
+    broken = (await _use(alice, READ, REPORT))["earlier_versions"][0]["version"]
+    back = await _back(alice, broken)
+    assert (back["text"], back["problems"]) == (asks, [problem])
+    made = ["workflow.edit", "workflow.edit", "workflow.restore"]
+    assert [row["event_type"] for row in audit] == made
+
+
+async def test_a_fault_in_an_edit_that_an_older_engine_took_is_said(alice):  # noqa: F811
+    """The workflow runs on (``test_workflow_text_events``)."""
+    engine = get_workflow_engine()
+    text = _named("wait").replace("type: noop", "type: noop\n  on_failure: stop")
+    file = engine.config.workspace / "brain" / "workflows" / f"{REPORT}.yaml"
+    file.parent.mkdir(parents=True)
+    file.write_text(text)
+    engine.load_workflows(engine.config.workspace / "docs" / "workflows")
+
+    read = await _use(alice, READ, REPORT)
+
+    assert (read["text"], read["paused"]) == (text, None)
+    [problem] = read["problems"]
+    assert problem.startswith("Line ")
+    assert "abort or skip" in problem
 
 
 async def test_a_text_changed_on_disk_has_no_persons_name(alice):  # noqa: F811

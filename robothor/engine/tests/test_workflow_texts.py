@@ -41,6 +41,19 @@ steps:
 """
 SCHEDULED = SHIPPED.replace("steps:\n", '  - {type: cron, cron: "0 6 * * *"}\nsteps:\n')
 
+#: The schema refuses this manifest where it is enforced, and no engine can read it: the
+#: iterations are in words.
+BROKEN_AGENT = """\
+id: example-agent
+name: Example
+description: An example
+version: "2026-01-01"
+department: operations
+heartbeat:
+  cron: "0 * * * *"
+  max_iterations: many
+"""
+
 
 def says(word: str, text: str = SHIPPED) -> str:
     """The text with steps that mark what they handle with ``word``."""
@@ -816,6 +829,27 @@ async def test_an_agent_that_does_not_exist_is_named(b):
     [problem] = [p for p in (await read(b))["problems"] if "agent" in p]
     assert "'one'" in problem
     assert "'example-agent'" in problem
+
+
+@pytest.mark.parametrize(
+    ("manifest", "why"),
+    [("", "does not exist"), (BROKEN_AGENT, "does not load"), ("id: [", "does not load")],
+    ids=["missing", "broken", "no yaml"],
+)
+async def test_the_start_says_which_agent_a_step_cannot_use(
+    instance, engine_config, caplog, manifest, why
+):
+    if manifest:
+        (engine_config.manifest_dir / "example-agent.yaml").write_text(manifest)
+    ask = "  - {id: ask, type: agent, agent_id: example-agent, message: go}\n"
+    b = instance(SHIPPED + ask)
+    logged = [r.getMessage() for r in caplog.records]
+    [warning] = [said for said in logged if said.startswith("Config validation [workflow:")]
+    [problem] = [p for p in (await read(b))["problems"] if "agent" in p]
+    for said in (warning, problem):
+        assert "'ask'" in said
+        assert "'example-agent'" in said
+        assert why in said
 
 
 async def test_a_schedule_set_on_the_page_is_named_when_the_text_has_another(instance):
