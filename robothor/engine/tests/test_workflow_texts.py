@@ -867,6 +867,72 @@ async def test_what_is_too_deep_to_read_is_refused_like_the_rest(b):
         assert len(said["msg"]) < 1000
 
 
+#: The ways through a few steps, and which of them come back to where the run was.
+WAYS = {
+    "a step that goes to itself": (
+        [
+            "{id: check, type: condition, input: x, branches: [{otherwise: true, goto: check}]}",
+        ],
+        ["Line 9: the step 'check' goes back to 'check'"],
+    ),
+    "one that does so until a condition changes": (
+        [
+            "{id: check, type: condition, input: x, branches: [{when: value == 'y', goto: end}, "
+            "{otherwise: true, goto: check}]}",
+            "{id: end, type: noop}",
+        ],
+        ["Line 9: the step 'check' goes back to 'check'"],
+    ),
+    "a circle of several steps": (
+        ["{id: one, type: noop, next: two}", "{id: two, type: noop, next: one}"],
+        ["Line 10: the step 'two' goes back to 'one'"],
+    ),
+    "a circle that is closed by the order of the steps": (
+        [
+            "{id: one, type: noop}",
+            "{id: two, type: condition, input: x, branches: [{when: value == 'y', goto: end}]}",
+            "{id: three, type: noop, next: one}",
+            "{id: end, type: noop}",
+        ],
+        ["Line 11: the step 'three' goes back to 'one'"],
+    ),
+    "a no after which it asks again": (
+        [
+            "{id: write, type: noop}",
+            "{id: ask, type: approval, prompt: Send it?, on_reject: write}",
+            "{id: send, type: noop}",
+        ],
+        ["Line 10: the step 'ask' goes back to 'write'"],
+    ),
+    "a way back that then goes on": (
+        [
+            "{id: look, type: condition, input: x, branches: [{when: value == 'y', goto: held}]}",
+            "{id: close, type: noop, next: done}",
+            "{id: held, type: noop, next: close}",
+            "{id: done, type: noop}",
+        ],
+        [],
+    ),
+    "a way over other steps": (
+        ["{id: one, type: noop, next: end}", "{id: two, type: noop}", "{id: end, type: noop}"],
+        [],
+    ),
+}
+
+
+@pytest.mark.parametrize(("steps", "said"), WAYS.values(), ids=WAYS)
+async def test_steps_that_go_round_in_a_circle_are_saved_and_named(instance, steps, said):
+    """Some of them end, so none is refused: whoever saves it is told."""
+    text = SHIPPED[:FIRST_STEP] + "".join(f"  - {step}\n" for step in steps)
+    b = instance(text)
+    shipped = (await read(b))["problems"]
+    assert [problem.split(".")[0] for problem in shipped] == said
+    assert all("repeats at once" in problem for problem in shipped)
+    await save(b, text + "# edited\n")
+    now = await read(b)
+    assert (now["edited"], now["problems"]) == (True, shipped)
+
+
 @pytest.mark.parametrize("name", ["gather.mail", "gather-mail"])
 async def test_a_step_whose_id_is_no_name_is_written_in_brackets(b, name):
     """The step ``gather`` is there as well, so the short form would be empty."""
