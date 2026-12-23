@@ -1,7 +1,5 @@
 # genus-os Helm chart
 
-<!-- Staging URL: https://genus-os.staging.internal.ironsail.ai -->
-
 Deploys the in-cluster subset of Genus OS — agent engine, bridge, orchestrator,
 the Helm dashboard, optional NATS, and toggleable in-cluster Postgres + Redis
 (as Helm dependencies on `groundhog2k/postgres` and `groundhog2k/redis` — no

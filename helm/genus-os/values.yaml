@@ -1,9 +1,9 @@
 # Genus OS — default values.
 #
-# Three-layer override pattern (per aws-infrastucture CLAUDE.md):
+# Three-layer override pattern:
 #   1. values.yaml                                — chart defaults (this file)
 #   2. helm/genus-os/values-<env>.yaml             — image tag, bumped by CI
-#   3. argocd/ironsail-<env>-genus-os/values.yaml  — env config (in infra repo)
+#   3. the deployment's own values                 — env config (in infra repo)
 #
 # Anything that should be the same across all envs lives here. Anything
 # env-specific (ingress hosts, vault paths, replica counts, resource limits)
@@ -64,9 +64,9 @@ global:
   # Image registry. Single GHCR org, two image names beneath it.
   registry: ghcr.io/ironsail-llc/genus-os
   imagePullPolicy: IfNotPresent
-  # GHCR images are private packages. Every ironsail namespace has a
-  # `ghcr-credentials` dockerconfigjson Secret, materialized by the shared
-  # `ghcr-secret` VaultStaticSecret (argocd/ironsail-<env>/manifests/).
+  # GHCR images are private packages. Every namespace has a
+  # `ghcr-credentials` dockerconfigjson Secret, materialized by a shared
+  # VaultStaticSecret in the infra repo.
   # Reference it so the engine/bridge/orchestrator/dashboard/migration pods
   # can pull from ghcr.io/ironsail-llc/genus-os/*.
   # A list of secret NAMES, not {name: ...} maps. Subcharts (valkey) read
@@ -82,7 +82,7 @@ global:
   podLabels: {}
 
   # Default node placement. Genus OS pods land on the dedicated NodePool
-  # (Karpenter manifest in aws-infrastucture/argocd/karpenter/manifests/).
+  # (its Karpenter manifest is in the infra repo).
   nodeSelector: {}
   tolerations:
     - key: workload
@@ -352,7 +352,7 @@ valkey:
 vault:
   enabled: true
   type: kv-v2
-  # Cluster's KV mount — same value the other ironsail apps use.
+  # Cluster's KV mount — same value the cluster's other apps use.
   mount: cluster-is
   refreshAfter: 1m
   # VaultAuth reference. Defaults to the standard cluster auth.
@@ -958,7 +958,6 @@ kubectl:
 # ─── Migrations Job ──────────────────────────────────────────────────────────
 # Runs as a normal release resource (not a helm hook). App pods block on
 # this Job's completion via the wait-for-migrations initContainer.
-# Full pattern: aws-infrastucture/docs/helm-db-migrations.md
 migrations:
   enabled: true
   image:

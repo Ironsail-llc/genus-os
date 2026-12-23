@@ -73,7 +73,7 @@ Three mechanisms prevent instance data from leaking into platform code:
 
 1. **`.gitignore`** — `brain/*.md`, `brain/skills/`, `docs/agents/*.yaml`, `local/`, `.robothor/`, `.env*` are all excluded from tracking — every instance keeps them local.
 
-2. **Pre-commit hook** (`check-instance-leak`) — Scans staged files for hardcoded user home directory paths, personal email addresses, phone numbers, and street addresses. Blocks the commit with clear messages.
+2. **Pre-commit hook** (`check-instance-leak`) — Scans staged files for hardcoded user home directory paths, personal email addresses, phone numbers, and street addresses. In documents, templates and examples it also refuses a ticket id, and the organization's name anywhere but in this repository's public address. Blocks the commit with clear messages; CI runs the same check on the files a pull request changes.
 
 3. **`DEFAULT_TENANT`** (`robothor/constants.py`) — All code uses `DEFAULT_TENANT` (from `ROBOTHOR_DEFAULT_TENANT` env var, default `"default"`) instead of hardcoding a tenant name.
 
@@ -106,10 +106,12 @@ repository is for. This one describes the product.
 ### The automated gate does not cover prose
 
 `scripts/check_instance_leak.py` (and its pre-commit hook) scan **changed files
-only**, and their patterns target personal data — home directories, emails,
-phone numbers, addresses. They will not catch a hostname, a namespace, an issue
-id, or a sibling application's name, and they never see a commit message or a
-pull request body at all. Those are on the author.
+only**. Their patterns target personal data — home directories, emails, phone
+numbers, addresses — and, in documents, templates and examples, ticket ids and
+the organization's name outside this repository's public address. They will not
+catch a hostname, a namespace or a repository that does not carry that name, or
+a sibling application's name, and they never see a commit message or a pull
+request body at all. Those are on the author.
 
 If something has already been pushed to an open branch: edit the pull request
 body, reword the commits (`git filter-branch --msg-filter`), and

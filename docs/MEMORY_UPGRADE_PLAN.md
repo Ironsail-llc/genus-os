@@ -208,7 +208,7 @@ synthetic 40-tool run shows measured token reduction vs flag-off; no behavior ch
 **Problem:** everything we store is retrospective. hy-memory's L4–L6 sells *prospective intent* —
 what the operator is trying to do next, modeled and advanced across sessions. `session_goal.py`
 exists but is per-run and gated on engineering evidence (requires a `test_run` + `commit` to
-complete) — wrong shape for standing business intents like "grow Valhalla revenue" or "reduce ops
+complete) — wrong shape for standing business intents like "grow revenue" or "reduce ops
 toil." Build a parallel store; don't overload the goal system.
 
 ### Schema — migration `072_memory_intents.sql`
