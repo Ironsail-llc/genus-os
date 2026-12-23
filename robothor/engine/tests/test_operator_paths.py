@@ -170,6 +170,8 @@ REFUSED = {
         "grep -rl Bob | xargs sed -i.bak s/Bob/Eve/",
         "cd brain && find -type f | xargs rm",
         "cd brain && rg -l Bob | xargs sed -i.bak s/Bob/Eve/",
+        "cd brain/agents && ls | xargs rm -rf",
+        'cd brain/agents && ls -1 | while read -r d; do rm -rf "$d"; done',
         "rm $(echo $(find brain/agents -type f))",
         "rm $(find brain/agents -type f; echo)",
         "(find brain/agents -type f; echo) | xargs rm",
@@ -298,6 +300,8 @@ def test_a_command_cannot_change_them(place, command):
         "echo a.txt > list; xargs touch < list",
         "bash -c 'F=(notes.md); cp \"${{F[@]}}\" docs/'",
         "ls -la . | while read -r line; do echo a.txt; done | xargs touch",
+        "ls | sort | head -n 3 > list; ls -la docs | wc -l",
+        "cd docs && ls | xargs touch",
         'for f in *.md; do cp "$f" "{out}/${{f%.md}}.txt"; done',
         "find brain/agents -name '*.md' -exec grep -l Bob {{}} + | sort > list",
         # Another operator.md, another .history.
