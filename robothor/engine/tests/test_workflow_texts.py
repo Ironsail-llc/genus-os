@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -412,6 +414,16 @@ async def test_a_condition_that_is_never_true_is_refused(b, when, works):
         await save(b, text)
     [said] = refused.value.detail
     assert "when has to" in said["msg"]
+
+
+@pytest.mark.parametrize("guide", ["docs/AGENT_BUILDER.md", "templates/AGENT_BUILDER.md"])
+async def test_an_edit_takes_the_workflows_the_guide_shows(guide):
+    text = (Path(__file__).parents[3] / guide).read_text(encoding="utf-8")
+    shown = [e for e in re.findall(r"```yaml\n(.*?)```", text, re.DOTALL) if "\nsteps:" in f"\n{e}"]
+    assert shown
+    for example in shown:
+        whole = example if "id" in yaml.safe_load(example) else f"id: example\n{example}"
+        texts.parse(yaml.safe_load(whole)["id"], whole)
 
 
 async def test_every_place_that_named_a_renamed_step_is_named(b):
