@@ -993,10 +993,11 @@ def waiting_events(
             if count:
                 # In the backlog and not yet out of the database: one event.
                 moving = workflow_waiting.oldest(tenant_id, workflow_id, MOVE_EVENTS)
-                taken = client.zmscore(
-                    _taken_key(tenant_id, workflow_id), [e.source for e in moving]
-                )
-                count -= sum(1 for known in taken if known is not None)
+                if moving:
+                    taken = client.zmscore(
+                        _taken_key(tenant_id, workflow_id), [e.source for e in moving]
+                    )
+                    count -= sum(1 for known in taken if known is not None)
             count += depth - running
             for raw_id, raw in client.xrange(key, min="-", max="+", count=running + 1):
                 if _text(raw_id) not in started:
