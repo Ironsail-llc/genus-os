@@ -374,6 +374,143 @@ def _assert_cross_tenant_task_owner(task: Any, caller_tenant: str, caller_agent:
         )
 
 
+async def _handle_get_task(
+    fallback_dispatcher: A2ADispatcher, task_id: str, request: Request
+) -> JSONResponse:
+    auth = request_context(request)
+    dispatcher = _resolve_dispatcher(fallback_dispatcher)
+    ct_caller = _cross_tenant_caller(request, auth)
+    try:
+        if ct_caller is not None:
+            caller_tenant, caller_agent = ct_caller
+            task = await dispatcher.get_task(
+                task_id,
+                tenant_id=auth.tenant_id,
+                caller_agent_id=caller_agent,
+                allow_privileged=False,
+            )
+            if task is None:
+                raise HTTPException(status_code=404, detail="task not found")
+            _assert_cross_tenant_task_owner(task, caller_tenant, caller_agent)
+        else:
+            task = await dispatcher.get_task(
+                task_id,
+                tenant_id=auth.tenant_id,
+                caller_agent_id=_caller_id(request),
+                allow_privileged=_is_privileged(request),
+            )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if task is None:
+        raise HTTPException(status_code=404, detail="task not found")
+    return JSONResponse(task.to_wire_dict(), headers={"Cache-Control": "no-store"})
+
+
+async def _handle_reply_task(
+    fallback_dispatcher: A2ADispatcher,
+    task_id: str,
+    body: ReplyTaskRequest,
+    request: Request,
+    *,
+    wait_seconds: int | None = None,
+) -> JSONResponse:
+    auth = request_context(request)
+    dispatcher = _resolve_dispatcher(fallback_dispatcher)
+    wait_s = _resolve_wait_seconds(
+        body.configuration.return_immediately, wait_seconds, body.metadata
+    )
+    ct_caller = _cross_tenant_caller(request, auth)
+    try:
+        if ct_caller is not None:
+            caller_tenant, caller_agent = ct_caller
+            existing = await dispatcher.get_task(
+                task_id,
+                tenant_id=auth.tenant_id,
+                caller_agent_id=caller_agent,
+                allow_privileged=False,
+            )
+            if existing is None:
+                raise HTTPException(status_code=404, detail="task not found")
+            _assert_cross_tenant_task_owner(existing, caller_tenant, caller_agent)
+            task = await dispatcher.reply_task(
+                task_id,
+                body.message,
+                caller_agent_id=caller_agent,
+                tenant_id=auth.tenant_id,
+                requested_state=body.state,
+                wait_seconds=wait_s,
+                allow_privileged=False,
+            )
+        else:
+            task = await dispatcher.reply_task(
+                task_id,
+                body.message,
+                caller_agent_id=_caller_id(request),
+                tenant_id=auth.tenant_id,
+                requested_state=body.state,
+                wait_seconds=wait_s,
+                allow_privileged=_is_privileged(request),
+            )
+    except A2ATaskNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except InvalidStateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return JSONResponse(task.to_wire_dict())
+
+
+async def _handle_cancel_task(
+    fallback_dispatcher: A2ADispatcher,
+    task_id: str,
+    request: Request,
+    body: CancelTaskRequest | None = None,
+) -> JSONResponse:
+    auth = request_context(request)
+    if body is not None and body.tenant and body.tenant != auth.tenant_id:
+        raise HTTPException(status_code=403, detail="tenant mismatch")
+    dispatcher = _resolve_dispatcher(fallback_dispatcher)
+    reason = None
+    if body is not None and isinstance(body.metadata, dict):
+        raw_reason = body.metadata.get("reason")
+        reason = str(raw_reason) if raw_reason else None
+    ct_caller = _cross_tenant_caller(request, auth)
+    try:
+        if ct_caller is not None:
+            caller_tenant, caller_agent = ct_caller
+            existing = await dispatcher.get_task(
+                task_id,
+                tenant_id=auth.tenant_id,
+                caller_agent_id=caller_agent,
+                allow_privileged=False,
+            )
+            if existing is None:
+                raise HTTPException(status_code=404, detail="task not found")
+            _assert_cross_tenant_task_owner(existing, caller_tenant, caller_agent)
+            task = await dispatcher.cancel_task(
+                task_id,
+                caller_agent_id=caller_agent,
+                tenant_id=auth.tenant_id,
+                reason=reason,
+                allow_privileged=False,
+            )
+        else:
+            task = await dispatcher.cancel_task(
+                task_id,
+                caller_agent_id=_caller_id(request),
+                tenant_id=auth.tenant_id,
+                reason=reason,
+                allow_privileged=_is_privileged(request),
+            )
+    except A2ATaskNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except InvalidStateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return JSONResponse(task.to_wire_dict())
+
+
 def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) -> APIRouter:
     """Build the FastAPI APIRouter for ``/a2a/v1``."""
     router = APIRouter(prefix="/a2a/v1", tags=["a2a"])
@@ -460,33 +597,7 @@ def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) 
 
     @router.get("/tasks/{task_id}")
     async def get_task(task_id: str, request: Request) -> JSONResponse:
-        auth = request_context(request)
-        dispatcher = _resolve_dispatcher(fallback_dispatcher)
-        ct_caller = _cross_tenant_caller(request, auth)
-        try:
-            if ct_caller is not None:
-                caller_tenant, caller_agent = ct_caller
-                task = await dispatcher.get_task(
-                    task_id,
-                    tenant_id=auth.tenant_id,
-                    caller_agent_id=caller_agent,
-                    allow_privileged=False,
-                )
-                if task is None:
-                    raise HTTPException(status_code=404, detail="task not found")
-                _assert_cross_tenant_task_owner(task, caller_tenant, caller_agent)
-            else:
-                task = await dispatcher.get_task(
-                    task_id,
-                    tenant_id=auth.tenant_id,
-                    caller_agent_id=_caller_id(request),
-                    allow_privileged=_is_privileged(request),
-                )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if task is None:
-            raise HTTPException(status_code=404, detail="task not found")
-        return JSONResponse(task.to_wire_dict(), headers={"Cache-Control": "no-store"})
+        return await _handle_get_task(fallback_dispatcher, task_id, request)
 
     @router.post("/tasks/{task_id}:reply")
     async def reply_task(
@@ -495,50 +606,9 @@ def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) 
         request: Request,
         wait_seconds: int | None = None,
     ) -> JSONResponse:
-        auth = request_context(request)
-        dispatcher = _resolve_dispatcher(fallback_dispatcher)
-        wait_s = _resolve_wait_seconds(
-            body.configuration.return_immediately, wait_seconds, body.metadata
+        return await _handle_reply_task(
+            fallback_dispatcher, task_id, body, request, wait_seconds=wait_seconds
         )
-        ct_caller = _cross_tenant_caller(request, auth)
-        try:
-            if ct_caller is not None:
-                caller_tenant, caller_agent = ct_caller
-                existing = await dispatcher.get_task(
-                    task_id,
-                    tenant_id=auth.tenant_id,
-                    caller_agent_id=caller_agent,
-                    allow_privileged=False,
-                )
-                if existing is None:
-                    raise HTTPException(status_code=404, detail="task not found")
-                _assert_cross_tenant_task_owner(existing, caller_tenant, caller_agent)
-                task = await dispatcher.reply_task(
-                    task_id,
-                    body.message,
-                    caller_agent_id=caller_agent,
-                    tenant_id=auth.tenant_id,
-                    requested_state=body.state,
-                    wait_seconds=wait_s,
-                    allow_privileged=False,
-                )
-            else:
-                task = await dispatcher.reply_task(
-                    task_id,
-                    body.message,
-                    caller_agent_id=_caller_id(request),
-                    tenant_id=auth.tenant_id,
-                    requested_state=body.state,
-                    wait_seconds=wait_s,
-                    allow_privileged=_is_privileged(request),
-                )
-        except A2ATaskNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except InvalidStateTransitionError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return JSONResponse(task.to_wire_dict())
 
     @router.post("/tasks/{task_id}:cancel")
     async def cancel_task(
@@ -546,49 +616,7 @@ def create_a2a_router(config: EngineConfig, fallback_dispatcher: A2ADispatcher) 
         request: Request,
         body: CancelTaskRequest | None = None,
     ) -> JSONResponse:
-        auth = request_context(request)
-        if body is not None and body.tenant and body.tenant != auth.tenant_id:
-            raise HTTPException(status_code=403, detail="tenant mismatch")
-        dispatcher = _resolve_dispatcher(fallback_dispatcher)
-        reason = None
-        if body is not None and isinstance(body.metadata, dict):
-            raw_reason = body.metadata.get("reason")
-            reason = str(raw_reason) if raw_reason else None
-        ct_caller = _cross_tenant_caller(request, auth)
-        try:
-            if ct_caller is not None:
-                caller_tenant, caller_agent = ct_caller
-                existing = await dispatcher.get_task(
-                    task_id,
-                    tenant_id=auth.tenant_id,
-                    caller_agent_id=caller_agent,
-                    allow_privileged=False,
-                )
-                if existing is None:
-                    raise HTTPException(status_code=404, detail="task not found")
-                _assert_cross_tenant_task_owner(existing, caller_tenant, caller_agent)
-                task = await dispatcher.cancel_task(
-                    task_id,
-                    caller_agent_id=caller_agent,
-                    tenant_id=auth.tenant_id,
-                    reason=reason,
-                    allow_privileged=False,
-                )
-            else:
-                task = await dispatcher.cancel_task(
-                    task_id,
-                    caller_agent_id=_caller_id(request),
-                    tenant_id=auth.tenant_id,
-                    reason=reason,
-                    allow_privileged=_is_privileged(request),
-                )
-        except A2ATaskNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except InvalidStateTransitionError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return JSONResponse(task.to_wire_dict())
+        return await _handle_cancel_task(fallback_dispatcher, task_id, request, body)
 
     return router
 
