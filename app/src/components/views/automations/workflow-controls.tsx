@@ -61,8 +61,11 @@ export function WorkflowControls({
       changeUrl(id, action),
       { method, ...(body ? { body: JSON.stringify(body) } : {}) },
       (answer) => {
-        const run = answer as { status?: string; error_message?: string } | null;
-        setRowNote(id, run?.status === "failed" ? `The run failed: ${run.error_message}` : note);
+        const run = answer as { status?: string; error_message?: string | null } | null;
+        const failed = run?.error_message
+          ? `The run failed: ${run.error_message}`
+          : "The run failed. It is listed under Runs.";
+        setRowNote(id, run?.status === "failed" ? failed : note);
         setEdit(null);
         onChange();
       },
