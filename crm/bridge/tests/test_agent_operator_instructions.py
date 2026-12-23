@@ -1,0 +1,169 @@
+"""The operator's standing instructions for an agent, from the browser.
+
+The bridge's ``/api/agent-manifests/{id}/operator-instructions`` routes are the
+operator-gated, audited front door to the engine's routes of the same name.
+What is held down here:
+
+* every route calls the tenant-admin gate, GETs included;
+* the save is forwarded to the acting tenant's engine with the signed-in
+  operator as ``actor`` — never an actor the browser supplied;
+* the audit event carries identifiers only (the character count, a restored
+  stamp), never the text;
+* a hostile id or stamp is refused before it becomes part of an engine URL.
+
+The engine is the real one, served in-process against ``tmp_path``
+(``FakeEngine`` from ``test_agent_manifests_endpoint.py``).
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from test_agent_manifests_endpoint import CANONICAL_SCHEMA, EXISTING, FakeEngine  # noqa: E402
+
+URL = "/api/agent-manifests/demo-agent/operator-instructions"
+EVENT = "helm.agent_manifest.operator_instructions"
+TEXT = "Copy Bob on every reply."
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    manifests = tmp_path / "docs" / "agents"
+    manifests.mkdir(parents=True)
+    (tmp_path / "brain").mkdir()
+    (manifests / "schema.yaml").write_bytes(CANONICAL_SCHEMA.read_bytes())
+    (manifests / "demo-agent.yaml").write_text(yaml.safe_dump(EXISTING, sort_keys=False))
+    (tmp_path / "brain" / "DEMO_AGENT.md").write_text("# Demo Agent\n\nShipped.\n")
+    monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(tmp_path))
+    monkeypatch.delenv("ROBOTHOR_MANIFEST_DIR", raising=False)
+    return tmp_path
+
+
+@pytest.fixture
+def fake_engine(monkeypatch):
+    engine = FakeEngine(monkeypatch)
+    with patch("routers.agent_manifests.engine_request", new=engine):
+        yield engine
+
+
+@pytest.fixture
+def client(controls_client_as_operator):
+    return controls_client_as_operator
+
+
+def _fragment(workspace: Path) -> Path:
+    return workspace / "brain" / "agents" / "demo-agent.d" / "operator.md"
+
+
+def test_every_route_calls_the_tenant_admin_gate_including_the_gets():
+    import inspect
+
+    from routers import agent_operator_instructions
+
+    routes = agent_operator_instructions.router.routes
+    assert len(routes) == 4
+    ungated = [
+        f"{sorted(route.methods)} {route.path}"
+        for route in routes
+        if "require_tenant_admin(" not in inspect.getsource(route.endpoint)
+    ]
+    assert not ungated, f"routes without the tenant admin gate: {ungated}"
+
+
+def test_a_viewer_can_neither_read_nor_save(controls_client_as_viewer, workspace, fake_engine):
+    assert controls_client_as_viewer.get(URL).status_code == 403
+    assert controls_client_as_viewer.put(URL, json={"text": TEXT}).status_code == 403
+    assert controls_client_as_viewer.get(f"{URL}/history").status_code == 403
+    assert fake_engine.forwarded == []
+    assert not _fragment(workspace).exists()
+
+
+def test_a_service_token_cannot_save(controls_client_as_service, workspace, fake_engine):
+    assert controls_client_as_service.put(URL, json={"text": TEXT}).status_code == 403
+    assert not _fragment(workspace).exists()
+
+
+def test_a_save_is_forwarded_and_written_by_the_engine(client, workspace, fake_engine):
+    response = client.put(URL, json={"text": TEXT})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["text"] == TEXT
+    assert ("PUT", "/api/admin/agent-manifests/demo-agent/operator-instructions") in (
+        fake_engine.forwarded
+    )
+    assert _fragment(workspace).read_text() == TEXT
+    assert client.get(URL).json()["text"] == TEXT
+
+
+def test_the_actor_is_the_signed_in_operator_not_the_browsers_claim(client, workspace, fake_engine):
+    assert client.put(URL, json={"text": TEXT, "actor": "mallory"}).status_code == 200
+
+    history = client.get(f"{URL}/history").json()["history"]
+
+    assert history[0]["actor"] == "operator-1"
+
+
+def test_history_and_one_version_are_forwarded(client, workspace, fake_engine):
+    client.put(URL, json={"text": "First."})
+    client.put(URL, json={"text": "Second."})
+
+    history = client.get(f"{URL}/history").json()["history"]
+    older = client.get(f"{URL}/history/{history[1]['stamp']}")
+
+    assert older.status_code == 200, older.text
+    assert older.json()["text"] == "First."
+
+
+def test_the_save_is_audited_with_identifiers_only(client, workspace, fake_engine):
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        assert client.put(URL, json={"text": TEXT}).status_code == 200
+
+    assert audit.call_args.args[1] == EVENT
+    assert audit.call_args.kwargs["action"] == "demo-agent"
+    assert audit.call_args.kwargs["chars"] == len(TEXT)
+    assert TEXT not in json.dumps(audit.call_args.kwargs, default=str)
+
+
+def test_a_restore_names_the_version_it_restored(client, workspace, fake_engine):
+    client.put(URL, json={"text": "First."})
+    client.put(URL, json={"text": "Second."})
+    stamp = client.get(f"{URL}/history").json()["history"][1]["stamp"]
+
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        response = client.put(URL, json={"text": "First.", "restored_from": stamp})
+
+    assert response.status_code == 200, response.text
+    assert audit.call_args.kwargs["restored_from"] == stamp
+
+
+def test_a_refused_save_is_the_engines_own_answer_and_not_audited(client, workspace, fake_engine):
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        response = client.put(URL, json={"text": "x" * 20_001})
+
+    assert response.status_code == 422
+    audit.assert_not_called()
+    assert not _fragment(workspace).exists()
+
+
+def test_a_hostile_id_never_reaches_the_engine(client, workspace, fake_engine):
+    response = client.put(
+        "/api/agent-manifests/Not_An_Id/operator-instructions", json={"text": TEXT}
+    )
+
+    assert response.status_code == 422
+    assert fake_engine.forwarded == []
+
+
+def test_a_hostile_stamp_never_reaches_the_engine(client, workspace, fake_engine):
+    response = client.get(f"{URL}/history/not-a-stamp")
+
+    assert response.status_code == 422
+    assert fake_engine.forwarded == []

@@ -1020,7 +1020,11 @@ Three drop-in locations make the rest composable without a shared file:
 * **Instruction fragments:** ship `brain/agents/<agent>/…` or
   `brain/agents/<agent>.d/<distribution>.md` as a `files:` entry (allowed for an
   agent the plugin patches) and `append` it to the agent's `bootstrap_files`;
-  bootstrap files are read on every run.
+  bootstrap files are read on every run. `brain/agents/<agent>.d/operator.md`
+  and everything under `brain/agents/<agent>.d/.history/` are reserved for the
+  operator's standing instructions, edited in the dashboard
+  ([Agent Builder](AGENT_BUILDER.md#standing-instructions-from-the-operator)):
+  a plugin may not write them, and install, upgrade and remove leave them alone.
 * **Webhook channels:** ship `docs/webhooks.d/<distribution>.yaml` (same shape
   as `docs/webhooks.yaml`, a `channels:` mapping). The engine merges every
   `*.yaml` there, in name order, after `docs/webhooks.yaml`. Install refuses a

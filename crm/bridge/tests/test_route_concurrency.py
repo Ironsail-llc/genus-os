@@ -165,6 +165,12 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         ("POST", "/api/agent-manifests/{agent_id}/disable"),
         ("DELETE", "/api/agent-manifests/{agent_id}"),
         ("POST", "/api/agent-manifests/{agent_id}/run"),
+        # The operator's standing instructions: the same front door to the
+        # engine, awaiting it for every read and the save.
+        ("GET", "/api/agent-manifests/{agent_id}/operator-instructions"),
+        ("PUT", "/api/agent-manifests/{agent_id}/operator-instructions"),
+        ("GET", "/api/agent-manifests/{agent_id}/operator-instructions/history"),
+        ("GET", "/api/agent-manifests/{agent_id}/operator-instructions/history/{stamp}"),
         # The three install-state mutations. Each awaits the engine reconcile —
         # without it the manifest the installer just wrote does not fire until
         # the next restart — and hands its own blocking work (the hub download,

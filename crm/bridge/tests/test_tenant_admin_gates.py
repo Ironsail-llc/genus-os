@@ -52,6 +52,7 @@ CHILD_B = "acme-child-b"
 #: The routers whose every route must be classified below.
 ADMIN_ROUTER_MODULES = (
     "routers.agent_manifests",
+    "routers.agent_operator_instructions",
     "routers.installed_agents",
     "routers.channel_access",
     "routers.approvals",
@@ -116,6 +117,10 @@ ROUTE_CLASSES: dict[tuple[str, str], str] = {
     ("POST", "/api/agent-manifests/{agent_id}/disable"): T,
     ("DELETE", "/api/agent-manifests/{agent_id}"): T,
     ("POST", "/api/agent-manifests/{agent_id}/run"): T,
+    ("GET", "/api/agent-manifests/{agent_id}/operator-instructions"): T,
+    ("PUT", "/api/agent-manifests/{agent_id}/operator-instructions"): T,
+    ("GET", "/api/agent-manifests/{agent_id}/operator-instructions/history"): T,
+    ("GET", "/api/agent-manifests/{agent_id}/operator-instructions/history/{stamp}"): T,
     # ── marketplace installs write the bridge host's own workspace ──
     ("GET", "/api/installed-agents"): R,
     ("POST", "/api/installed-agents/install"): R,

@@ -481,3 +481,71 @@ export function timezoneChoices(): string[] {
     return true;
   });
 }
+
+/** The engine's limit on an agent's standing instructions (`OPERATOR_MAX_CHARS`). */
+export const STANDING_MAX_CHARS = 20_000;
+
+/** `GET /api/agent-manifests/{id}/operator-instructions`, and the PUT's answer. */
+export interface StandingInstructionsDoc {
+  id: string;
+  text: string;
+  updated_at: string | null;
+  /** False when the engine cannot read the file; `reason` says why. */
+  readable?: boolean;
+  reason?: string;
+  /** The agent runs from a pinned fleet release, which does not read the file. */
+  pinned?: boolean;
+}
+
+/** One kept version, from `.../operator-instructions/history`. */
+export interface StandingVersion {
+  stamp: string;
+  actor: string;
+  at: string;
+  chars: number;
+}
+
+export interface DiffLine {
+  kind: "same" | "added" | "removed";
+  text: string;
+}
+
+/**
+ * What changes, line by line, going from `before` to `after`.
+ *
+ * A longest-common-subsequence diff: standing instructions are a few dozen
+ * lines at most, so the quadratic table is cheap and no library is needed.
+ * Removed lines are listed before the lines that replace them.
+ */
+export function lineDiff(before: string, after: string): DiffLine[] {
+  const a = before === "" ? [] : before.split("\n");
+  const b = after === "" ? [] : after.split("\n");
+  const common: number[][] = Array.from({ length: a.length + 1 }, () =>
+    new Array<number>(b.length + 1).fill(0)
+  );
+  for (let i = a.length - 1; i >= 0; i -= 1) {
+    for (let j = b.length - 1; j >= 0; j -= 1) {
+      common[i][j] =
+        a[i] === b[j] ? common[i + 1][j + 1] + 1 : Math.max(common[i + 1][j], common[i][j + 1]);
+    }
+  }
+  const out: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      out.push({ kind: "same", text: a[i] });
+      i += 1;
+      j += 1;
+    } else if (common[i + 1][j] >= common[i][j + 1]) {
+      out.push({ kind: "removed", text: a[i] });
+      i += 1;
+    } else {
+      out.push({ kind: "added", text: b[j] });
+      j += 1;
+    }
+  }
+  for (; i < a.length; i += 1) out.push({ kind: "removed", text: a[i] });
+  for (; j < b.length; j += 1) out.push({ kind: "added", text: b[j] });
+  return out;
+}

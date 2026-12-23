@@ -625,6 +625,18 @@ def _skill_files(base: Path, entries: list[Any]) -> list[FileDecl]:
     return out
 
 
+def _is_operator_fragment(parsed: str) -> bool:
+    """``brain/agents/<id>.d/operator.md`` and its ``.history/``: the
+    operator's, never a plugin's (``robothor.engine.config.operator_fragment_path``)."""
+    parts = pathlib.PurePosixPath(parsed).parts
+    return (
+        len(parts) >= 4
+        and parts[:2] == ("brain", "agents")
+        and parts[2].endswith(".d")
+        and (parts[3:] == ("operator.md",) or parts[3] == ".history")
+    )
+
+
 def _check_dest_shape(dest: str) -> str:
     """The allowlist check that needs no workspace, so ``parse`` can refuse early."""
     try:
@@ -634,6 +646,11 @@ def _check_dest_shape(dest: str) -> str:
     if parsed not in FILE_EXACT and not any(parsed.startswith(p + "/") for p in FILE_PREFIXES):
         allowed = ", ".join([*(p + "/**" for p in FILE_PREFIXES), *FILE_EXACT])
         raise AssetError(f"{dest!r} is outside the paths a plugin may write ({allowed}).")
+    if _is_operator_fragment(parsed):
+        raise AssetError(
+            f"{dest!r} is reserved for the operator's standing instructions, which "
+            "are edited in the dashboard; a plugin may not write them."
+        )
     if parsed.startswith(WEBHOOK_DROPINS + "/"):
         name = parsed[len(WEBHOOK_DROPINS) + 1 :]
         if "/" in name or not name.endswith(".yaml"):
