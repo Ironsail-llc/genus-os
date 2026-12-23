@@ -761,8 +761,9 @@ CAPS = {
     # written from and why, and the page and the chat share one checked `save`.
     # 376 -> 430: the empty text before the first save is a version too, the page's
     # save says which text it was written from, as the chat's does, and a text or a
-    # version nobody saved here is shown without a name.
-    "robothor/engine/operator_instructions.py": 430,
+    # version nobody saved here is shown without a name. 430 -> 322: the history
+    # went to text_history.py, which a workflow's text is kept in as well.
+    "robothor/engine/operator_instructions.py": 322,
     # The fleet listing's cached scan, out of manifest_store so the store stays
     # under its cap: it only knows whether the manifest files changed.
     "robothor/engine/manifest_listing.py": 93,
