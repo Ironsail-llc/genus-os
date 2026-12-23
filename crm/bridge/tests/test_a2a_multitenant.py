@@ -511,7 +511,7 @@ class TestBridgeA2ARouting:
         self, strict_auth
     ) -> None:
         client = TestClient(app)
-        grant = _grant(data_classification="non_phi", max_rpm=5)
+        grant = _grant(data_classification="non_phi", allow_input_required=True, max_rpm=5)
         forwarded: list[dict[str, Any]] = []
 
         async def _fake_engine(method, path, **kwargs):
@@ -538,7 +538,7 @@ class TestBridgeA2ARouting:
             assert r_text.json()["error"] == "non_phi_structured_data_only"
             assert forwarded == []
 
-            # Structured data-only reply on non_phi grant succeeds
+            # Structured data-only reply on non_phi grant succeeds when allow_input_required=True
             r_data = client.post(
                 f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:reply",
                 headers=_service_headers(CHILD_A, "agent-alpha"),
@@ -550,6 +550,108 @@ class TestBridgeA2ARouting:
             )
             assert r_data.status_code == 200
             assert len(forwarded) == 1
+
+    def test_bridge_enforces_pinned_non_phi_input_schema_and_reply_policy(
+        self, strict_auth
+    ) -> None:
+        client = TestClient(app)
+        pinned_schema = {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "enum": ["billing", "ops"]},
+                "correlation_ref": {"type": "string", "format": "uuid"},
+            },
+            "required": ["category", "correlation_ref"],
+            "additionalProperties": False,
+        }
+        grant = _grant(
+            data_classification="non_phi",
+            input_schema=pinned_schema,
+            reply_schema=None,
+            allow_input_required=False,
+            max_rpm=10,
+        )
+        valid_uuid = "11111111-1111-4111-8111-111111111111"
+
+        async def _fake_engine(method, path, **kwargs):
+            return 200, {"task": _sample_task(REMOTE_TASK_ID).to_wire_dict()}
+
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+            patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
+            patch("routers.a2a._tenant_is_phi", return_value=False),
+            patch("routers.a2a.audited"),
+        ):
+            # 1) Valid schema-conforming structured payload -> 200
+            r_ok = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "tenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {
+                        "role": "ROLE_USER",
+                        "parts": [{"data": {"category": "billing", "correlation_ref": valid_uuid}}],
+                    },
+                },
+            )
+            assert r_ok.status_code == 200
+
+            # 2) Unknown free-text field inside data -> 422 non_phi_schema_violation
+            r_notes = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "tenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {
+                        "role": "ROLE_USER",
+                        "parts": [
+                            {
+                                "data": {
+                                    "category": "billing",
+                                    "correlation_ref": valid_uuid,
+                                    "notes": "Alice Smith 1980-01-01",
+                                }
+                            }
+                        ],
+                    },
+                },
+            )
+            assert r_notes.status_code == 422
+            assert r_notes.json()["error"] == "non_phi_schema_violation"
+
+            # 3) Invalid enum or non-UUID -> 422 non_phi_schema_violation
+            r_bad_uuid = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "tenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {
+                        "role": "ROLE_USER",
+                        "parts": [{"data": {"category": "billing", "correlation_ref": "bad-id"}}],
+                    },
+                },
+            )
+            assert r_bad_uuid.status_code == 422
+            assert r_bad_uuid.json()["error"] == "non_phi_schema_violation"
+
+            # 4) Reply rejected when allow_input_required=False and reply_schema=None -> 422
+            r_reply_blocked = client.post(
+                f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:reply",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {"role": "ROLE_USER", "parts": [{"data": {"ok": True}}]},
+                },
+            )
+            assert r_reply_blocked.status_code == 422
+            assert r_reply_blocked.json()["error"] == "non_phi_replies_disabled"
 
     def test_message_send_rejects_non_numeric_wait_seconds_with_422(self, strict_auth) -> None:
         client = TestClient(app)

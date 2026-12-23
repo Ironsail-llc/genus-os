@@ -160,3 +160,65 @@ def test_revoke_handoff_calls_revoke_and_handles_missing(capsys) -> None:
 def test_grant_handoff_requires_mandatory_flags() -> None:
     with pytest.raises(SystemExit):
         _parse("grant-handoff", "--source-tenant", "tenant-a")
+
+
+def test_grant_handoff_accepts_input_schema_reply_schema_and_allow_input_required(
+    tmp_path, capsys
+) -> None:
+    input_schema = {
+        "type": "object",
+        "properties": {"ref": {"type": "string", "format": "uuid"}},
+        "required": ["ref"],
+        "additionalProperties": False,
+    }
+    reply_schema = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "additionalProperties": False,
+    }
+    schema_file = tmp_path / "input.schema.json"
+    schema_file.write_text(json.dumps(input_schema))
+
+    args = _parse(
+        "grant-handoff",
+        "--source-tenant",
+        "tenant-a",
+        "--target-tenant",
+        "tenant-root",
+        "--direction",
+        "child_to_parent",
+        "--allowed-caller-agents",
+        "agent-alpha",
+        "--allowed-target-agents",
+        "agent-beta",
+        "--data-classification",
+        "non_phi",
+        "--input-schema",
+        f"@{schema_file}",
+        "--reply-schema",
+        json.dumps(reply_schema),
+        "--allow-input-required",
+    )
+    returned = _sample_grant(
+        input_schema=input_schema,
+        reply_schema=reply_schema,
+        allow_input_required=True,
+    )
+    with patch("robothor.a2a.grants.upsert_handoff_grant", return_value=returned) as mock_up:
+        rc = cmd_tenant(args)
+
+    assert rc == 0
+    kw = mock_up.call_args.kwargs
+    assert kw["input_schema"] == input_schema
+    assert kw["reply_schema"] == reply_schema
+    assert kw["allow_input_required"] is True
+
+    with patch("robothor.a2a.grants.list_handoff_grants", return_value=[returned]):
+        rc_list = cmd_tenant(_parse("list-handoffs", "--json"))
+    assert rc_list == 0
+    out_lines = capsys.readouterr().out
+    # First call printed human text; slice from JSON array start
+    payload = json.loads(out_lines[out_lines.index("[") :])
+    assert payload[0]["input_schema"] == input_schema
+    assert payload[0]["reply_schema"] == reply_schema
+    assert payload[0]["allow_input_required"] is True
