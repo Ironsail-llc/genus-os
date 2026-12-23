@@ -596,8 +596,11 @@ class A2ADispatcher:
             return latest or task
         waiter = self._waiters.get(task.id)
         if waiter is not None:
-            async with lend_slot():
-                with contextlib.suppress(TimeoutError):
+            # TimeoutError must exit lend_slot() rather than being suppressed
+            # inside it, so a timed-out wait never queues to re-acquire a full
+            # background lane before returning the WORKING task handle.
+            with contextlib.suppress(TimeoutError):
+                async with lend_slot():
                     await asyncio.wait_for(waiter.wait(), timeout=bounded)
         latest = await self.get_task(task.id, tenant_id=tenant_id)
         return latest or task
