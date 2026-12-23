@@ -360,6 +360,17 @@ Two cases need more than the current task's context:
   `benchmark_digest` and lost a real page, so graded runs never enter the batch
   at all — they report immediately, into their own digest.
 
+### When a benchmark run finishes
+
+The run's own row is written as usual, including its claim-verification
+verdict, and nothing else is. A run with `is_benchmark` set (or a
+`benchmark:` trigger) writes no `run_verification` row to
+`agent_guardrail_events` and raises no alert from it, so graded traffic never
+counts as promotion evidence. It fires no `AGENT_END` hook, so operator shell
+hooks, the main agent's busy flag and the task counter never hear of it. A
+benchmark run killed by the stall watchdog does not start the post-stall memory
+consolidation either.
+
 ### Checking an instance
 
 `genus doctor` runs `benchmark.isolation`: it fails when an enabled schedule

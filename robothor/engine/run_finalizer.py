@@ -37,6 +37,7 @@ import threading
 from collections import OrderedDict
 from typing import Any
 
+from robothor.engine.analytics import is_benchmark_run
 from robothor.engine.early_done import apply_output_policies
 from robothor.engine.fleet_breakers import sync_final_run_cost
 from robothor.engine.interactive_recency import (  # noqa: F401
@@ -128,6 +129,11 @@ def _off_loop(fn: Any, *args: Any, label: str, **kwargs: Any) -> None:
     from robothor.engine.task_registry import get_task_registry
 
     get_task_registry().spawn(asyncio.to_thread(guarded), name=f"finish-run:{label}")
+
+
+def _is_benchmark(run: AgentRun) -> bool:
+    """A benchmark run is graded: no guardrail evidence, no AGENT_END hook."""
+    return is_benchmark_run(run.trigger_detail, is_benchmark=getattr(run, "is_benchmark", False))
 
 
 class RunFinalizationMixin:
@@ -450,7 +456,7 @@ class RunFinalizationMixin:
             from robothor.engine.hook_registry import HookContext, HookEvent, get_hook_registry
 
             hr = get_hook_registry()
-            if hr:
+            if hr and not _is_benchmark(run):
                 end_ctx = HookContext(
                     event=HookEvent.AGENT_END,
                     agent_id=run.agent_id,
@@ -534,7 +540,7 @@ class RunFinalizationMixin:
             logger.debug("run verification raised: %s", _sanitize(exc))
             return
 
-        if verdict.status == "no_claims":
+        if verdict.status == "no_claims" or _is_benchmark(run):
             return
 
         reason = verdict.summary()
@@ -886,7 +892,6 @@ class RunFinalizationMixin:
                 )
                 return
 
-            from robothor.engine.analytics import is_benchmark_run
             from robothor.engine.run_verification import (
                 blocks_resolution,
                 next_action_for_unverified,
@@ -896,9 +901,7 @@ class RunFinalizationMixin:
             status = getattr(run, "verified_status", None)
             verification = getattr(run, "verification", None)
 
-            if mode == "enforce" and is_benchmark_run(
-                run.trigger_detail, is_benchmark=bool(getattr(run, "is_benchmark", False))
-            ):
+            if mode == "enforce" and _is_benchmark(run):
                 logger.info(
                     "benchmark run %s left task %s open (benchmark work is not production work)",
                     _sanitize(run.id),
