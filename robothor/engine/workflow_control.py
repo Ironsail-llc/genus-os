@@ -1,9 +1,9 @@
-"""What an owner or admin does to a workflow: pause, resume, run, reschedule.
+"""What an owner or admin does to a workflow: pause, resume, run, reschedule, edit.
 
 The dashboard (``admin_workflows``) and the main agent's tools
 (``tools/handlers/workflow_control``) end here, each after its own check of who
 is asking. ``workflow_edits`` keeps what was set, ``workflow_schedule`` moves
-the schedule.
+the schedule, ``workflow_texts`` has the texts and their history.
 """
 
 from __future__ import annotations
@@ -126,6 +126,8 @@ async def start(
 async def overview(engine: WorkflowEngine, scheduler: Any = None) -> list[dict[str, Any]]:
     """Every workflow: whether it is paused, what waits, and when it runs next."""
     await engine.edits.reload()
+    for wf in engine.list_workflows():
+        await engine.texts.refresh(wf.id)
     workflows = sorted(engine.list_workflows(), key=lambda wf: wf.id)
     live = resolve_scheduler(scheduler)
     waiting = await _waiting(engine, [wf.id for wf in workflows])
@@ -157,18 +159,24 @@ async def _waiting(engine: WorkflowEngine, ids: list[str]) -> dict[str, tuple[in
         return None
 
 
-async def _names(engine: WorkflowEngine, ids: list[str]) -> dict[str, str]:
-    """The names of whoever set something, by their id; none when they cannot be read now."""
-    states = [engine.edits.state(i) for i in ids]
-    marks = [mark for s in states for mark in (s.paused, s.resumed, s.schedule) if mark]
-    rows = [{"actor": by} for by in sorted({mark.by for mark in marks if mark.by})]
+async def _named(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``rows`` with each ``actor``'s name in place of the id, or as they are when the
+    names cannot be read now."""
     try:
         async with asyncio.timeout(_READ_SECONDS):
-            found = await asyncio.to_thread(named, rows)
+            return await asyncio.to_thread(named, rows)
     except TimeoutError:
-        logger.warning("The names of who set something for a workflow were not read in time")
-        return {}
-    pairs = zip(rows, found, strict=True)
+        logger.warning("The names of who changed a workflow were not read in time")
+        return rows
+
+
+async def _names(engine: WorkflowEngine, ids: list[str]) -> dict[str, str]:
+    """The names of whoever set or edited something, by their id."""
+    states = [engine.edits.state(i) for i in ids]
+    marks = [mark for s in states for mark in (s.paused, s.resumed, s.schedule) if mark]
+    marks += [engine.texts.edits[i].mark for i in ids if i in engine.texts.edits]
+    rows = [{"actor": by} for by in sorted({mark.by for mark in marks if mark.by})]
+    pairs = zip(rows, await _named(rows), strict=True)
     return {row["actor"]: name["actor"] for row, name in pairs if name["actor"] != row["actor"]}
 
 
@@ -189,9 +197,22 @@ def _view(
         "workflow_id": wf.id,
         "name": wf.name,
         "paused": mark(state.paused),
-        "resumed": mark(state.resumed),
+        # Nobody resumed a workflow that only the engine held.
+        "resumed": mark(state.resumed) if state.resumed and state.resumed.by else None,
         "waiting": None if waiting is None else {"count": count, "since": oldest},
         "schedule": _schedule(engine, scheduler, wf, mark),
+        "text": _text(engine, scheduler, wf, mark),
+    }
+
+
+def _text(engine: WorkflowEngine, scheduler: Any, wf: WorkflowDef, mark: Any) -> dict[str, Any]:
+    """What the row says about an edit. From memory: the list is read often."""
+    edit = engine.texts.edits.get(wf.id)
+    return {
+        "edited": mark(edit.mark) if edit else None,
+        "newer_shipped": engine.texts.newer_shipped(wf.id),
+        "error": edit.error if edit else None,
+        "locked": engine.texts.locked(wf.id, scheduler),
     }
 
 
@@ -212,3 +233,31 @@ def _schedule(engine: WorkflowEngine, scheduler: Any, wf: WorkflowDef, mark: Any
         "set": said and {key: said[key] for key in ("by", "by_name", "at")},
         "shipped": {"cron": shipped.cron, "timezone": shipped.timezone},
     }
+
+
+# ─── Its text ────────────────────────────────────────────────────────
+
+
+async def document(
+    engine: WorkflowEngine | None, workflow_id: str, scheduler: Any = None
+) -> dict[str, Any]:
+    """The text in force and what there is to know beside it."""
+    known(engine, workflow_id)
+    assert engine is not None
+    found = await engine.texts.document(workflow_id, scheduler)
+    last = found["last_change"]
+    return {**found, "last_change": last and (await _named([last]))[0]}
+
+
+async def history(engine: WorkflowEngine | None, workflow_id: str) -> list[dict[str, Any]]:
+    """The versions of the text, newest first; the first one is in force."""
+    known(engine, workflow_id)
+    assert engine is not None
+    return await _named(await engine.texts.history(workflow_id))
+
+
+async def version(engine: WorkflowEngine | None, workflow_id: str, stamp: object) -> dict[str, Any]:
+    """One version, with its text."""
+    known(engine, workflow_id)
+    assert engine is not None
+    return (await _named([await engine.texts.version(workflow_id, stamp)]))[0]
