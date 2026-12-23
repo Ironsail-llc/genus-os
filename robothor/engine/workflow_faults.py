@@ -169,6 +169,26 @@ def _never_true(part: ast.AST) -> bool:
     return False
 
 
+def _at_none(part: ast.AST, ways: tuple[type, ...]) -> bool:
+    match part:
+        case ast.Compare(left=ast.Name(), ops=[way], comparators=[ast.Constant(value=None)]):
+            return isinstance(way, ways)
+    return False
+
+
+def _deciding(parts: list[ast.AST]) -> list[ast.AST]:
+    """Without a look at None that changes nothing, because a text is never None:
+    ``value is not None and …``, ``value is None or …``."""
+    idle: set[ast.AST] = set()
+    for part in parts:
+        if isinstance(part, ast.BoolOp):
+            same = (ast.IsNot, ast.NotEq) if isinstance(part.op, ast.And) else (ast.Is, ast.Eq)
+            looks = [value for value in part.values if _at_none(value, same)]
+            if len(looks) < len(part.values):
+                idle.update(looks)
+    return [part for part in parts if part not in idle]
+
+
 # ─── A text with {{ … }} ─────────────────────────────────────────────
 
 #: A name after a dot, also one that the engine cannot read there: ``from``, ``sent-by``.
@@ -190,21 +210,46 @@ def _in_brackets(expression: str, steps: _Steps) -> str:
     )
 
 
-def _no_step(expression: str, steps: _Steps) -> list[Any]:
-    """The steps it asks for that are not there."""
-    asked: list[Any] = []
+#: What a run keeps of a step (``WorkflowEngine._execute_steps``).
+_KEPT = ("status", "output_text", "tool_output", "condition_branch", "agent_run_id", "mode")
+
+
+def _asked(expression: str) -> Iterator[tuple[ast.expr, Any]]:
+    """Each ``.name`` and ``['name']`` in it, and of what."""
     for part in _parts(expression):
         match part:
-            case ast.Attribute(value=ast.Name(id="steps"), attr=name):
-                asked.append(name)
-            case ast.Subscript(value=ast.Name(id="steps"), slice=ast.Constant(value=name)):
-                asked.append(name)
-    return [name for name in asked if name not in steps.all]
+            case ast.Attribute(value=of, attr=name):
+                yield of, name
+            case ast.Subscript(value=of, slice=ast.Constant(value=key)):
+                yield of, key
 
 
-def _filled(names: tuple[str, ...], why: str, places: bool = False) -> _Check:
+def _no_step(expression: str, steps: _Steps) -> list[Any]:
+    """The steps it asks for that are not there."""
+    return [name for of, name in _asked(expression) if _is_steps(of) and name not in steps.all]
+
+
+def _not_kept(expression: str) -> bool:
+    """Whether it asks a step for something that no run keeps."""
+    return any(
+        name not in _KEPT
+        for of, name in _asked(expression)
+        if isinstance(of, ast.Attribute | ast.Subscript) and _is_steps(of.value)
+    )
+
+
+def _is_steps(part: ast.expr) -> bool:
+    return isinstance(part, ast.Name) and part.id == "steps"
+
+
+#: ``event.payload.vip`` where ``{{ event.payload.vip }}`` was meant.
+_BARE = re.compile(r"\s*(event|steps)(\.\w|\[)")
+
+
+def _filled(names: tuple[str, ...], why: str, places: bool = False, alone: bool = False) -> _Check:
     """A text whose ``{{ … }}`` a run fills in from *names*; *why* says what becomes of
-    one it cannot work out. ``places``: a word alone in braces may stay as it is."""
+    one it cannot work out. ``places``: a word alone in braces may stay as it is.
+    ``alone``: the text is one value, so a field without braces is a slip."""
 
     def check(entry: _Entry, name: str, steps: _Steps) -> _Found:
         said, line = entry[name], entry.at(name)
@@ -218,12 +263,22 @@ def _filled(names: tuple[str, ...], why: str, places: bool = False) -> _Check:
             form = _in_brackets(expression, steps)
             if not _works_out(_parts(form), *names):
                 yield line, f"the engine cannot work out {shown} {why}"
-            elif form != expression:
-                yield line, f"the engine cannot work out {shown}: write {{{{ {form} }}}}"
             elif missing := _no_step(form, steps):
                 yield line, f"there is no step {missing[0]!r}, so {shown} never has a value"
-        if "{{" in _TEMPLATE_RE.sub(" ", said):
+            elif _not_kept(form):
+                kept = f"{', '.join(_KEPT)}; a field of its answer is tool_output.<name>"
+                yield line, f"{shown} never has a value: a run keeps of a step only {kept}"
+            elif form != expression:
+                yield line, f"the engine cannot work out {shown}: write {{{{ {form} }}}}"
+        rest = _TEMPLATE_RE.sub(" ", said)
+        if "{{" in rest:
             yield line, "a {{ has to close with }} on one line, or it stays in the text as it is"
+        if "{%" in rest:
+            yield line, _NO_BLOCK
+        if alone and "{{" not in said and _BARE.match(said):
+            form = _in_brackets(shorten(said, 200, placeholder=" …"), steps)
+            why_not = f"{name} has no braces, so the engine takes it as words"
+            yield line, f"{why_not}: write {{{{ {form} }}}}"
 
     return check
 
@@ -236,9 +291,14 @@ _FAILS = (
     "before the first step, so each run would fail: it knows only event there, such as "
     "{{ event.payload.kind }}"
 )
+_NO_BLOCK = (
+    "the engine cannot work out {% … %} and leaves it in the text as it is: to choose "
+    "between two texts write {{ event.payload.total > 10 and 'many' or 'few' }}"
+)
 #: What a step sends, asks or hands on; what only its branches look at; and the key.
 _sent = _filled(("event", "steps"), _STAYS, places=True)
-_looked_at = _filled(("event", "steps"), _STAYS)
+_made = _filled(("event", "steps"), _STAYS, places=True, alone=True)
+_looked_at = _filled(("event", "steps"), _STAYS, alone=True)
 _key = _filled(("event",), _FAILS)
 
 
@@ -265,8 +325,9 @@ def _any(entry: _Entry, name: str, steps: _Steps) -> _Found:
     return iter(())
 
 
-def _always_so(entry: _Entry, name: str, steps: _Steps) -> _Found:
-    """``include_payload``: an agent's hook has it, and a workflow always gets the payload."""
+def _not_offered(entry: _Entry, name: str, steps: _Steps) -> _Found:
+    """Taken, and not named among the settings there are: ``delivery`` (``_told``), and
+    ``include_payload`` of an agent's hook, because a workflow always gets the payload."""
     return iter(())
 
 
@@ -286,6 +347,16 @@ def _number(least: int, *types: type) -> _Check:
             yield entry.at(name), f"{name} {why}"
 
     return check
+
+
+def _event_type(trigger: _Entry, name: str, steps: _Steps) -> _Found:
+    """One type. It may have a blank in it, as its sender writes it: ``Order Paid``."""
+    yield from _text(trigger, name, steps)
+    said = trigger[name] if isinstance(trigger[name], str) else ""
+    several = len([word for word in said.split() if "." in word]) > 1
+    if several or said != said.strip() or not {*said}.isdisjoint("*,|"):
+        why = "is compared as it stands, so no event fits it: write one trigger for each type"
+        yield trigger.at(name), f"{name} {said[:200]!r} {why}"
 
 
 def _match(trigger: _Entry, name: str, steps: _Steps) -> _Found:
@@ -343,13 +414,16 @@ def _branches(step: _Entry, name: str, steps: _Steps) -> _Found:
                 found.append((branch.at("otherwise"), f"{why}: {form}"))
             continue
         parts = _parts(when) if isinstance(when, str) else []
-        if not _works_out(parts, "value") or any(map(_never_true, parts)):
+        if not _works_out(parts, "value") or any(map(_never_true, _deciding(parts))):
             why = (
                 "when has to be a condition on value, which is a text, that the engine can "
                 "work out, such as value == 'yes' or int(value) > 3"
             )
             found.append((branch.at("when"), why))
     yield from found
+    if step.get("input", "") == "" and any("when" in branch for branch in branches):
+        why = "a condition looks at its input, and this one has none"
+        yield step.at("input"), f"{why}: add one, such as input: '{{{{ event.payload.kind }}}}'"
     # With an ``otherwise`` it says that both cases go there.
     rest = any(branch.get("otherwise") for branch in branches)
     if not rest and not found and all((b.get("goto") or after) == after for b in branches):
@@ -406,24 +480,24 @@ TAKES: dict[str, dict[str, _Check]] = {
         "timeout_seconds": _number(1, int, float),
         "rate_limit_per_minute": _any,
         "concurrency_key": _key,
-        "delivery": _any,
+        "delivery": _not_offered,
     },
     "cron": {"type": _any, "cron": _any, "timezone": _any, "concurrent": _any},
     "hook": {
         "type": _any,
         "stream": _text,
-        "event_type": _text,
+        "event_type": _event_type,
         "match": _match,
         "requeue_if_busy": _any,
         "concurrent": _any,
-        "include_payload": _always_so,
+        "include_payload": _not_offered,
     },
     "manual": {"type": _any, "concurrent": _any},
     "agent": {**_STEP, "agent_id": _text, "message": _sent},
     "tool": {**_STEP, "tool_name": _text, "tool_args": _args, "tool_timeout_seconds": _any},
     "condition": {**_STEP, "input": _looked_at, "branches": _branches},
     "branch": {"when": _any, "otherwise": _any, "goto": _way},
-    "transform": {**_STEP, "expression": _sent},
+    "transform": {**_STEP, "expression": _made},
     "parallel": {**_STEP, "parallel_steps": _all_steps, "max_concurrent": _number(0, int)},
     "approval": {
         **_STEP,
@@ -459,7 +533,7 @@ def _settings(what: str, kind: str, entry: _Entry, steps: _Steps) -> _Found:
         if name in takes:
             yield from takes[name](entry, name, steps)
             continue
-        known = [n for n, look in takes.items() if look not in (_condition, _always_so)]
+        known = [n for n, look in takes.items() if look not in (_condition, _not_offered)]
         said = entry.own.get(name, (0, str(name)))[1]
         yield entry.at(name), f"{what} has no setting {said!r}, only {', '.join(known)}"
 
@@ -486,9 +560,23 @@ def _circles(steps: _Steps) -> _Found:
                 yield nexts[back], f"the step {step!r} goes back to {back!r}. {why}"
 
 
+def _told(data: _Entry) -> _Found:
+    """What is named and not refused: ``match: {tags: [a, b]}`` is right for a field that is
+    a list, and a shipped file has a ``delivery``."""
+    if "delivery" in data:
+        why = "no run reads delivery: a workflow sends only what one of its steps sends"
+        yield data.at("delivery"), why
+    for trigger in data.get("triggers") or ():
+        match = trigger.get("match")
+        for name, value in match.items() if isinstance(match, dict) else ():
+            if isinstance(value, list) and len(value) > 1:
+                why = "is a list with all of these. For one of these, write one trigger for each"
+                yield match.at(name), f"an event fits only when its {name!r} {why}"
+
+
 def check(text: str) -> tuple[list[Fault], list[Fault]]:
-    """What a save of *text* is refused for, and what it only says: that steps go round in
-    a circle, which may be meant. For a text that ``parse_workflow`` has read."""
+    """What a save of *text* is refused for, and what it only says, because it may be meant
+    or a shipped file has it. For a text that ``parse_workflow`` has read."""
     reader = _Reader(text)
     data = reader.get_single_data()
     steps = _Steps(data)
@@ -496,4 +584,4 @@ def check(text: str) -> tuple[list[Fault], list[Fault]]:
     if not steps.top:
         why = "this workflow has no steps, so nothing would be done with its events"
         refused.add((data.at("steps"), why))
-    return sorted(refused), sorted(_circles(steps))
+    return sorted(refused), sorted([*_told(data), *_circles(steps)])

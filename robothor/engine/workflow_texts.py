@@ -486,8 +486,8 @@ class WorkflowTexts:
         edit, wf = self.edits.get(workflow_id), self.engine._workflows[workflow_id]
         if edit and edit.error:
             return []
-        faults, circles = workflow_faults.check(wf.source) if wf.source else ([], [])
-        found = [f"Line {line}: {why}." for line, why in [*faults, *circles]]
+        faults, told = workflow_faults.check(wf.source) if wf.source else ([], [])
+        found = [f"Line {line}: {why}." for line, why in [*faults, *told]]
         for step in _all_steps(wf):
             if not all(isinstance(name, str) for name in (step.tool_name, step.agent_id)):
                 continue  # named above
