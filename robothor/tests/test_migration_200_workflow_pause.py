@@ -73,11 +73,11 @@ def test_events_are_kept_once_each_and_read_back_oldest_first(migrated) -> None:
         fields = {"id": f"evt-{n}", "payload": '{"note": "caf\u00e9 \\u0000"}', "raw": "a\x00b"}
         return Waiting(workflow, f"example:{n}-0", fields, at=1_700_000_000.0 + n)
 
-    for n in range(12):
-        workflow_waiting.keep("test-tenant", event(n))
-    workflow_waiting.keep("test-tenant", event(3))  # read off the stream a second time
-    workflow_waiting.keep("test-tenant", event(3, "another-flow"))
-    workflow_waiting.keep("test-tenant-other", event(3))
+    workflow_waiting.keep("test-tenant", [event(0)])
+    workflow_waiting.keep("test-tenant", [event(n) for n in range(1, 12)])
+    workflow_waiting.keep("test-tenant", [event(3)])  # read off the stream a second time
+    workflow_waiting.keep("test-tenant", [event(3, "another-flow")])
+    workflow_waiting.keep("test-tenant-other", [event(3)])
 
     first = workflow_waiting.oldest("test-tenant", "order-flow", 10)
     assert [(w.source, w.fields, w.at) for w in first] == [

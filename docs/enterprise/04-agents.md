@@ -161,9 +161,11 @@ else's request.
   the workflow's usual rate; events that arrive meanwhile run after them. A
   scheduled time that passed during the pause is not made up.
 - **Run now**: starts one run. It runs as the workflow, exactly as on its
-  schedule or for an event, not as you; **Runs** says who started it. A paused
-  workflow is not started, and neither is one that is already running and runs
-  once at a time; the row says why.
+  schedule or for an event, not as you; **Runs** says who started it. There is
+  no event behind it: a step that reads one finds it empty, so a workflow made
+  for an event may fail. A paused workflow is not started, and neither is one
+  that is already running and runs once at a time. The row says why in each
+  case.
 - **Schedule**: another cron expression and time zone for a workflow that has a
   schedule. It is checked before it is saved and holds at once: the workflow
   fires at the new time and no longer at the old one. **Back to the shipped

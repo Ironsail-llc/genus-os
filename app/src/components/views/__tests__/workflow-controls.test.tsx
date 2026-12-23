@@ -57,11 +57,13 @@ function mockBridge({
   listed = [REPORT, ORDERS],
   refuse = {},
   stateReply,
+  started = { status: "started" },
 }: {
   rows?: WorkflowState[];
   listed?: string[];
   refuse?: Record<string, [number, string]>;
   stateReply?: () => Response;
+  started?: { status: string; error_message?: string };
 } = {}) {
   const calls: Call[] = [];
   const held = new Map(rows.map((row) => [row.workflow_id, structuredClone(row)]));
@@ -96,7 +98,7 @@ function mockBridge({
         started_by: ALICE,
         started_by_name: "Alice",
       });
-      return reply({ status: "started", run_id: "run-1" });
+      return reply({ ...started, run_id: "run-1" });
     }
     if (action === "schedule") {
       const set = method === "PUT";
@@ -239,6 +241,14 @@ describe("Run now", () => {
     expect(bridge.changes()).toEqual([{ method: "POST", path: `/${ORDERS}/run`, body: undefined }]);
   });
 
+  it("says why a run failed at once", async () => {
+    mockBridge({ started: { status: "failed", error_message: "the event names no order" } });
+    render(<WorkflowsSection visible canWrite />);
+    const row = await rowOf(ORDERS);
+    fireEvent.click(button(row, "Run now"));
+    expect(await within(row).findByText("The run failed: the event names no order")).toBeTruthy();
+  });
+
   it("shows the reason when the engine refuses, and reads the row again", async () => {
     const bridge = mockBridge({
       refuse: { "POST run": [409, "This workflow is paused. Resume it to run it."] },
@@ -334,6 +344,9 @@ describe("the schedule", () => {
     const row = await rowOf(REPORT);
     fireEvent.click(button(row, "Schedule"));
     const cron = within(row).getByLabelText(/^Cron/);
+    // The engine says when it runs next, once it is saved: the two can differ.
+    expect(cron.closest("form")!.textContent).toContain("At 06:00 AM");
+    expect(cron.closest("form")!.textContent).not.toMatch(/next/i);
     fireEvent.change(cron, { target: { value: "0 25 * * *" } });
     expect(button(row, "Save schedule").disabled).toBe(true);
     expect(bridge.changes()).toEqual([]);

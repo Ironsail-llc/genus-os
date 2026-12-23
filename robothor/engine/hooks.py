@@ -1490,13 +1490,15 @@ class EventHooks:
             )
 
     async def resume_workflow_backlog(self, redis_client: Any) -> None:
-        """Pick up the backlog a previous engine left, for every loaded hook workflow."""
+        """Pick up the backlog a previous engine left, for every loaded hook workflow,
+        and for one that was paused: an update may have taken its trigger away since."""
         if not self.workflow_engine:
             return
         ids = [
             wf.id
             for wf in self.workflow_engine.list_workflows()
             if any(t.type == "hook" for t in wf.triggers)
+            or self.workflow_engine.edits.ever_paused(wf.id)
         ]
         await self.backlog.resume(redis_client, ids)
 

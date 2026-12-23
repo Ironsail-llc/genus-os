@@ -52,4 +52,4 @@ def test_the_list_shows_the_schedule_in_force_and_a_pause(edits, capsys):
 def test_a_paused_workflow_is_not_run_from_the_command_line(edits, capsys):
     asyncio.run(edits.pause("order-flow", "alice"))
     assert _cmd_workflow_run(argparse.Namespace(workflow_id="order-flow")) == 1
-    assert "This workflow is paused (since " in capsys.readouterr().out
+    assert "This workflow is paused. Resume it to run it." in capsys.readouterr().out
