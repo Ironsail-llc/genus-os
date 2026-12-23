@@ -198,7 +198,7 @@ export function VersionHistory<Version extends KeptVersion>({
                 <li
                   key={version.stamp || "now"}
                   data-testid={`${testId}-version-${version.stamp || "now"}`}
-                  className="flex flex-wrap items-center justify-between gap-2 text-xs"
+                  className="flex items-center justify-between gap-2 text-xs"
                 >
                   <span className="min-w-0 text-foreground">
                     {title(version)}

@@ -62,30 +62,36 @@ export function LineEditor({
         refused?.line && "border-destructive"
       )}
     >
-      {/* Longer than its text, because the box also scrolls by its own scroll bar. */}
-      <pre
-        ref={numbers}
+      {/* As high as the box, however high somebody drags that. */}
+      <div
         aria-hidden
-        data-testid={`${testId}-numbers`}
-        className={cn(
-          LINES,
-          "h-0 min-h-full shrink-0 overflow-hidden border-r border-border bg-muted/40 pb-8 text-right text-muted-foreground select-none"
-        )}
+        className="relative shrink-0 border-r border-border bg-muted/40 font-mono text-xs/5"
+        style={{ width: `calc(${Math.max(2, String(count).length)}ch + 1.25rem)` }}
       >
-        {numbered(1, Math.min(marked - 1, count))}
-        {marked <= count ? (
-          <>
-            <span
-              data-testid={`${testId}-line`}
-              className="-mx-1 rounded-sm bg-destructive px-1 text-white"
-            >
-              {marked}
-            </span>
-            {"\n"}
-          </>
-        ) : null}
-        {numbered(marked + 1, count)}
-      </pre>
+        {/* Longer than its text, because the box also scrolls by its own scroll bar. */}
+        <pre
+          ref={numbers}
+          data-testid={`${testId}-numbers`}
+          className={cn(
+            LINES,
+            "absolute inset-0 overflow-hidden pb-8 text-right text-muted-foreground select-none"
+          )}
+        >
+          {numbered(1, Math.min(marked - 1, count))}
+          {marked <= count ? (
+            <>
+              <span
+                data-testid={`${testId}-line`}
+                className="-mx-1 rounded-sm bg-destructive px-1 text-white"
+              >
+                {marked}
+              </span>
+              {"\n"}
+            </>
+          ) : null}
+          {numbered(marked + 1, count)}
+        </pre>
+      </div>
       <textarea
         ref={box}
         data-testid={testId}

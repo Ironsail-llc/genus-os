@@ -91,8 +91,8 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
   url: string,
   /** The text as the page calls it, for "could not reach the bridge to read …". */
   name: string,
-  /** It is on the page. Opening it reads it again. */
-  open = true
+  /** Whether it is on the page. It is read when it is opened, and again for another number. */
+  open: boolean | number = true
 ) {
   const [kept, setKept] = useState<Kept<Doc, Version>>({
     saved: null,
@@ -123,8 +123,13 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
       if (!live || before !== changes.current) return;
       setKept((now) => {
         if (failed !== null) return { ...now, error: said(failed) };
-        if (isTyped(now)) return now;
-        return { ...now, saved: doc, text: doc.text, newer: null, error: null, notice: null };
+        if (!isTyped(now)) {
+          return { ...now, saved: doc, text: doc.text, newer: null, error: null, notice: null };
+        }
+        // Another text is not put under what was typed: saving that is refused then. Of the
+        // same one, what is known about it may be new.
+        if (doc.read_stamp !== now.saved?.read_stamp) return now;
+        return { ...now, saved: doc, newer: now.newer === now.saved ? doc : now.newer };
       });
     });
     return () => {
@@ -213,7 +218,12 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
         : kept.notice,
     type: (text: string) => update(() => ({ text, notice: null })),
     discard: () =>
-      update((now) => ({ discarded: now.text, text: now.saved?.text ?? "", notice: null })),
+      update((now) => ({
+        discarded: now.text,
+        text: now.saved?.text ?? "",
+        error: null,
+        notice: null,
+      })),
     putBack: () => update((now) => ({ text: now.discarded ?? now.text, discarded: null })),
     change,
     /** Once their text was shown, a save may replace it. */

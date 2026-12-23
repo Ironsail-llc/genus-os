@@ -207,8 +207,8 @@ function Schedule({
       ) : null}
       {schedule.set ? (
         <span>
-          <Who did="Set" mark={schedule.set} you={you} />. {edited ? "In its text" : "Shipped with"}
-          : {inWords(schedule.shipped)}
+          <Who did="Set" mark={schedule.set} you={you} />.{" "}
+          {`${edited ? "In its text" : "Shipped with"}: ${inWords(schedule.shipped)}`}
         </span>
       ) : null}
       {schedule.managed ? <span>This schedule is set by the deployment.</span> : null}

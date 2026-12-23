@@ -11,6 +11,7 @@ import { WorkflowRunsList } from "@/components/views/automations/workflow-runs";
 import {
   CLOSED,
   TextButtons,
+  withPart,
   WorkflowText,
   type OpenPart,
   type TextParts,
@@ -194,7 +195,7 @@ export function WorkflowsSection({
           const openText: OpenPart = (part, open) =>
             setTexts((prev) => ({
               ...prev,
-              [w.workflow_id]: { ...CLOSED, ...prev[w.workflow_id], [part]: open },
+              [w.workflow_id]: withPart(prev[w.workflow_id] ?? CLOSED, part, open),
             }));
           return (
             <div

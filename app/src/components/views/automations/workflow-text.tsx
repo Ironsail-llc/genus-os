@@ -39,12 +39,21 @@ import { absoluteTime } from "@/lib/inbox/pending";
 /** What is open of a workflow's text. */
 export interface TextParts {
   editor: boolean;
+  /** The comparison with the shipped version. */
   shipped: boolean;
+  /** How often one of them was opened. Each time shows the text as it is by then. */
+  times: number;
 }
 
-export type OpenPart = (part: keyof TextParts, open: boolean) => void;
+type Part = "editor" | "shipped";
 
-export const CLOSED: TextParts = { editor: false, shipped: false };
+export type OpenPart = (part: Part, open: boolean) => void;
+
+export const CLOSED: TextParts = { editor: false, shipped: false, times: 0 };
+
+export function withPart(parts: TextParts, part: Part, open: boolean): TextParts {
+  return { ...parts, [part]: open, times: parts.times + (open ? 1 : 0) };
+}
 
 const OUTSIDE = "Changed outside Genus";
 
@@ -134,10 +143,11 @@ export function WorkflowText({
   onChange: () => void;
 }) {
   const testId = `workflow-text-${id}`;
+  const isOpen = open.editor || open.shipped;
   const kept = useKeptText<WorkflowTextDoc, WorkflowVersion>(
     changeUrl(id, "text"),
     "the workflow's text",
-    open.editor || open.shipped
+    isOpen && open.times
   );
   const { saved, text, unsaved, busy, error, notice, newer, compared } = kept;
   const errorId = useId();
@@ -179,14 +189,13 @@ export function WorkflowText({
   const wrong =
     error?.msg ??
     (saved?.error
-      ? `This text does not load, so nothing starts the workflow: ${saved.error.msg}`
+      ? `The saved text does not load, so nothing starts the workflow: ${saved.error.msg}.`
       : null);
-  const isOpen = open.editor || open.shipped;
   if (!isOpen && !unsaved && !notice) return null;
 
   return (
     <div className="mt-2 flex flex-col gap-2 text-xs" data-testid={`${testId}-panel`}>
-      {open.shipped && saved?.edited ? (
+      {open.shipped && saved ? (
         <div className="rounded-md border border-border bg-background p-3">
           <Comparison
             testId={`${testId}-shipped`}
@@ -195,7 +204,7 @@ export function WorkflowText({
             after={saved.shipped_text}
             action="Use the shipped version"
             busy={busy}
-            onAct={locked ? null : () => void backToShipped(saved)}
+            onAct={saved.edited && !locked ? () => void backToShipped(saved) : null}
             onClose={() => onOpen("shipped", false)}
           />
         </div>
