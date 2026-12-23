@@ -45,9 +45,10 @@ __all__ = ["code_refusal", "command_refusal", "path_refusal"]
 _FILES = ("operator.md", ".history")
 
 #: One of the files with no directory before it, or one that does not say which:
-#: a variable, a wildcard, an agent's ``.d``.
+#: a variable, a wildcard, an agent's ``.d``. Not Python's ``get(url).history``.
 _NAME = re.compile(
-    r"(?:^|[^\w./-]|[^\w.-]/|\.d/)(?:\.{1,2}/)*(?:operator\.md|\.history)(?![\w.-])", re.IGNORECASE
+    r"(?:^|[^\w./)\]-]|[^\w.-]/|\.d/)(?:\.{1,2}/)*(?:operator\.md|\.history)(?![\w.(-])",
+    re.IGNORECASE,
 )
 #: What makes such a name an agent's: its ``.d``, or the directories above it.
 _WHERE = re.compile(r"\.d(?![\w.-])|\b(?:brain|agents)\b", re.IGNORECASE)
@@ -75,6 +76,8 @@ _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=\S.{0,4096}", re.DOTALL)
 _INNER = re.compile(
     r"""[$<]\(((?:\\.|[^\\()'"`]|'[^']*'|"(?:\\.|[^\\"])*")*)\)|`([^`]*)`""", re.DOTALL
 )
+#: A variable written with more than its name: ``${f#./}``, ``${files[@]}``.
+_PART = re.compile(r"\$\{(\w+)[^\w}]")
 #: How many of them inside each other are told apart.
 _DEEPEST = 20
 #: What starts a command from Python.
@@ -151,6 +154,7 @@ def _kinds(words: Iterable[str], here: str | None, places: list[_Place]) -> set[
     from robothor.engine.secret_paths import _expand_braces
 
     kinds: set[str] = set()
+    words = (word for word in words if "\0" not in word)  # which no path can hold
     for candidate in (c for word in words for c in _candidates(word)):
         for spelled in _expand_braces(candidate.strip("'\"")):
             path = Path(here or "", _expanduser(spelled))
@@ -215,18 +219,21 @@ class _Reading:
         """Goes through *command*; True when it prints what a search turned up."""
         steps = _steps(command, cwd, self.inner)
         fed = out = printed = False
-        last = ""
+        last = [""]
         for step in steps:
             if _is_sink(step.words):
                 continue
+            filled = last[-1] if step.before == "(" else ""
             if not step.redirected:
                 # A pipe, or the rest of a `find` after its `-exec … \\;`.
                 piped = "|" in step.before.replace("||", "") or step.words[0].startswith("-")
                 printed |= out and not piped
-                whole = ")" in step.before or last in _ENDS
+                whole = ")" in step.before or last[0] in _ENDS
                 fed = piped and (out or (whole and printed))
-                last = step.words[0]
+                last = step.words
             out = self._take(step, steps, fed=fed, out=out)
+            if out and filled.endswith("="):  # `files=($(…))`
+                self.found.add(f"${filled[:-1]}")
         return printed or out
 
     def _take(self, step: _Step, steps: list[_Step], *, fed: bool, out: bool) -> bool:
@@ -243,6 +250,9 @@ class _Reading:
         kinds = _kinds([*words, "."] if _searches_here(verb, args) else words, here, self.places)
         self.named |= "file" in kinds
         given = self._given(plain, here)
+        if given:  # `F=$(…)`: what `$F` holds, `${F%.md}` does too
+            set_to = (word.partition("=") for word in plain if _ASSIGNMENT.fullmatch(word))
+            self.found.update(f"${name}" for name, _, _ in set_to)
         holds = given or not self.found.isdisjoint(plain)
         if step.before.endswith("<") and len(words) == 1:
             return out or holds
@@ -262,9 +272,12 @@ class _Reading:
             return verb != "wc" and (through or fed or holds)
         self.writes = True
         if step.redirected:
-            handed = self._given([words[0].rsplit("/", 1)[-1]], here)
+            end = words[0] if _PART.match(words[0]) else words[0].rsplit("/", 1)[-1]
+            handed = self._given([end], here)
             self.found.update(words[:1] if out else ())
         else:
+            if verb == "tee" and fed:
+                self.found.update(arg for arg in args if not arg.startswith("-"))
             handed = self._given(plain[1:], here) or (fed and "xargs" in words)
             handed |= bool(actions) and (through or fed)
         self.refused |= handed or _takes(verb, args, kinds, here, self.places)
@@ -273,6 +286,7 @@ class _Reading:
     def _given(self, words: list[str], here: str | None) -> bool:
         """Whether a variable or a ``$(…)`` in *words* holds what a search turned up."""
         names = [match[1] or match[2] for word in words for match in _VARIABLE.finditer(word)]
+        names += [name for word in words for name in _PART.findall(word)]
         for name in names:
             if name in self.inner and self.read(self.inner.pop(name), here):
                 self.found.add(f"${name}")
@@ -342,16 +356,18 @@ def _started(segment: list[str]) -> tuple[str | None, list[str]]:
 
 
 def _searches_here(verb: str | None, args: list[str]) -> bool:
-    """A search that is told no directory: ``grep -r Bob``, ``find -type f``."""
+    """A search that is told no directory: ``grep -r Bob``, ``find -type f``, ``ls``."""
     if verb == "find":
         return not args or args[0].startswith("-")
-    return verb in _GREPS | {"rg"} and sum(not arg.startswith("-") for arg in args) < 2
+    told = sum(not arg.startswith("-") for arg in args)
+    return (verb == "ls" and told == 0) or (verb in _GREPS | {"rg"} and told < 2)
 
 
 def _looks_for_others(verb: str | None, segment: list[str]) -> bool:
     """A search (``find``, ``grep -r``) for names that none of theirs fits, or a
     ``grep`` that goes into no directory."""
-    if verb in _GREPS and not any(map(_INTO.fullmatch, segment)):
+    started = _FIND_WRITES & set(segment)  # by a `find`, which does the searching
+    if verb in _GREPS and not started and not any(map(_INTO.fullmatch, segment)):
         return True
     words = [part for word in segment for part in word.split("=", 1)]
     names = [name.lower() for option, name in pairwise(words) if option in _FOR_NAMES]

@@ -412,6 +412,28 @@ class TestMoreThanOneReplica:
         cron.workflow_engine.execute.assert_not_awaited()
         assert _fires(cron) == [("09:15", "America/New_York")]
 
+    async def test_the_old_time_starts_nothing_once_the_text_has_no_schedule(
+        self, ha, cron, tmp_path
+    ):
+        other = await _start(tmp_path)
+        job = cron.scheduler.get_job(f"workflow:{WF}")
+        await _edit(other)
+        for _ in ("the job is still there", "it has ended meanwhile"):
+            await job.func(*job.args)
+        cron.workflow_engine.execute.assert_not_awaited()
+        assert _fires(cron) == []
+
+    async def test_the_old_time_starts_nothing_although_the_list_showed_the_new_one(
+        self, ha, cron, tmp_path
+    ):
+        """Opening the list reads the new schedule on this replica and moves no job."""
+        other = await _start(tmp_path)
+        await schedules.reschedule(other, WF, "30 14 * * *", "UTC", ALICE)
+        assert (await cron.workflow_engine.edits.refresh(WF)).schedule.cron == "30 14 * * *"
+        await _fire(cron)
+        cron.workflow_engine.execute.assert_not_awaited()
+        assert _fires(cron) == [("14:30", "UTC")]
+
     async def test_only_the_leader_runs_the_schedule(self, ha, cron):
         ha.is_leader.return_value = False
         await _fire(cron)

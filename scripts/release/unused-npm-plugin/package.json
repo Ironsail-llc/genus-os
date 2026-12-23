@@ -1,0 +1,7 @@
+{
+  "name": "@semantic-release/npm",
+  "version": "13.2.0",
+  "private": true,
+  "description": "Empty stand-in. semantic-release depends on the real plugin, which bundles the whole npm CLI; .releaserc.js never loads it because nothing here is published to npm.",
+  "main": "index.js"
+}

@@ -171,11 +171,11 @@ def _in_force(engine: WorkflowEngine, workflow_id: str) -> WorkflowTriggerDef | 
     return _cron(engine.triggers(wf)) if wf else None
 
 
-def apply(owner: CronScheduler, workflow_id: str) -> None:
-    """Move the workflow's job to the schedule now in force, if it is not there; end
-    the job when there is none any more."""
+def apply(owner: CronScheduler, workflow_id: str) -> bool:
+    """Move the workflow's job to the schedule now in force, or end it when there is
+    none any more. False: it is there."""
     if managed(owner, workflow_id):
-        return
+        return False
     trigger, job = _in_force(owner.workflow_engine, workflow_id), _job(owner, workflow_id)
     cron = None
     if trigger is not None:
@@ -187,19 +187,20 @@ def apply(owner: CronScheduler, workflow_id: str) -> None:
         if job is not None:
             job.remove()
             logger.info("Workflow %s: has no schedule any more", sanitize_log(workflow_id))
-        return
+        return True
     if job is None:
         add_job(owner, owner.workflow_engine.get_workflow(workflow_id), trigger)
     elif repr(job.trigger) != repr(cron):
         owner.scheduler.reschedule_job(job.id, trigger=cron)
     else:
-        return
+        return False
     logger.info(
         "Workflow %s: schedule is now %s (%s)",
         sanitize_log(workflow_id),
         sanitize_log(trigger.cron),
         sanitize_log(trigger.timezone),
     )
+    return True
 
 
 # ─── More than one replica ───────────────────────────────────────────
@@ -230,10 +231,6 @@ async def due(owner: CronScheduler, workflow_id: str) -> bool:
     if not _is_leader():
         return False
     engine = owner.workflow_engine
-    known = _in_force(engine, workflow_id)
     await engine.texts.refresh(workflow_id)
     await engine.edits.refresh(workflow_id)
-    if _in_force(engine, workflow_id) == known:
-        return True
-    apply(owner, workflow_id)  # this was the old time
-    return False
+    return not apply(owner, workflow_id)  # moved now: this was the old time

@@ -1975,13 +1975,18 @@ the same directory are written as before. A command is judged by what it says:
 - A Python snippet that names them or the directory does not start, even to read.
   A command that it runs is judged like one given to `exec`.
 
-These are the usual ways. What gets to them without saying so is not seen: a
-script written earlier, an unpacked archive, a `git checkout`, a loop in Python
-over a folder above them, a path put together at run time, text typed into an open
-terminal by the desktop tools, a connected MCP server that writes files, and the
-Python that `deep_reason`'s inner model writes, which runs inside the engine
-([below](#whose-memory-every-entry-point-acts-as-the-callers-tenant)). Such a
-change is shown as "changed outside Genus", at once and without a name, and
+These are the usual ways, and not all of them. What is not seen:
+
+- a script written earlier, an unpacked archive, a `git checkout`;
+- a loop in Python over a folder above them, or a path put together at run time;
+- names that a search found and that reach the next command in a less usual way
+  than a pipe, a variable, a file or a `$(…)`;
+- text typed into an open terminal by the desktop tools, a connected MCP server
+  that writes files, and the Python that `deep_reason`'s inner model writes, which
+  runs inside the engine
+  ([below](#whose-memory-every-entry-point-acts-as-the-callers-tenant)).
+
+Such a change is shown as "changed outside Genus", at once and without a name, and
 Restore undoes it, unless the script rewrote every kept version as well. Give
 these tools only to agents you trust with that.
 
@@ -2828,10 +2833,10 @@ A handler that refuses builds its payload with
 Every agent's system prompt carries
 a "What you can do here" block after its instruction and bootstrap files: the
 capabilities its granted tools give it (`exec`, `write_files`, `git_pr`,
-`coding_jobs`, `browser`, `spawn`, `vault_set`, `send_mail`, and `host_exec`,
-`agent_instructions` and `workflow_control` for `main`), and for each one it
-lacks, the gate and the unlock (a manifest key, or a setting such as
-`ROBOTHOR_CODING_REPO_ROOTS` or `ROBOTHOR_HOST_EXEC_SOCKET`).
+`coding_jobs`, `browser`, `spawn`, `vault_set`, `send_mail`, and `host_exec`
+and `operator_access` for `main`), and for each one it lacks, the gate and the
+unlock (a manifest key, or a setting such as `ROBOTHOR_CODING_REPO_ROOTS` or
+`ROBOTHOR_HOST_EXEC_SOCKET`).
 `vault_set` is listed as available when the manifest declares
 `credentials: operator` under `v2:`, or, for the default chat agent, in an
 owner's or admin's own chat where the build has credential intake. Coding jobs

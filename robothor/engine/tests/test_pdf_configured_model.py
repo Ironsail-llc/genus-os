@@ -150,15 +150,16 @@ class TestAQuestionOverExtractedText:
 
         async def hangs_on_alpha(**kwargs: Any) -> Any:
             if kwargs["model"].endswith("alpha"):
-                await asyncio.sleep(30)
+                await asyncio.sleep(10)
             return await provider(**kwargs)
 
         monkeypatch.setattr(pdf, "pooled_acompletion", hangs_on_alpha)
-        monkeypatch.setattr(pdf, "MODEL_BUDGET_SECONDS", 0.2, raising=False)
+        monkeypatch.setattr(pdf, "MODEL_BUDGET_SECONDS", 1.0)
         _text_pdf(tmp_path)
 
-        async with asyncio.timeout(5):
-            out = await _analyze(tmp_path, query="What is due?")
+        # No clock around the whole call: whichever test runs first also pays for
+        # importing the model client. Without a budget, alpha answers and this fails.
+        out = await _analyze(tmp_path, query="What is due?")
 
         assert out["ai_analysis"] == "an answer"
         assert provider.models == ["endpoint/box/beta"]

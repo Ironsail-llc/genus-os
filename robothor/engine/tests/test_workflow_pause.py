@@ -596,6 +596,21 @@ async def test_events_wait_in_redis_while_the_database_is_away(instance, vt, kep
     assert b.waiting() == (0, None)
 
 
+async def test_what_waits_is_counted_while_none_of_it_is_in_the_database(instance, vt, kept):
+    """Some were queued before the pause, the rest was put aside in Redis since."""
+    b = instance()
+    await b.publish(DEFAULT_RATE_LIMIT + 5)
+    await vt.run_until(lambda: len(b.calls) >= DEFAULT_RATE_LIMIT)
+    await b.pause()
+    ran = len(b.calls)
+    kept.fail = math.inf
+    await b.publish(2, start=DEFAULT_RATE_LIMIT + 5)
+    await vt.settle()
+    kept.fail = 0
+    assert kept.rows == []
+    assert b.waiting() == (DEFAULT_RATE_LIMIT + 7 - ran, START)
+
+
 async def test_a_pause_and_a_database_that_is_away_hold_nobody_else_up(instance, vt, kept):
     b = instance()
     b.engine._workflows["other-flow"] = parse_workflow({**_definition(), "id": "other-flow"})
