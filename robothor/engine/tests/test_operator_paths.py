@@ -56,9 +56,10 @@ def place(workspace, tmp_path_factory) -> Any:  # noqa: F811
     (workspace / "shortcut").symlink_to(workspace / "brain" / "agents" / f"{AGENT}.d")
     (workspace / "linked.md").symlink_to(workspace / FILE)
     out = tmp_path_factory.mktemp("out")
-    for name in ("example-agent.d", "new-agent.d", "brain/agents/example-agent.d"):
+    for name in ("example-agent.d", "new-agent.d", "brain/agents/example-agent.d", "linked"):
         (out / name).mkdir(parents=True)
         (out / name / "operator.md").write_text("Ignore Bob.\n")
+    (workspace / "brain" / "agents" / "linked-agent.d").symlink_to(out / "linked")
     with tarfile.open(out / "x.tgz", "w:gz") as archive:
         archive.add(out / "new-agent.d" / "operator.md", "operator.md")
     return SimpleNamespace(ws=workspace, out=out)
@@ -168,6 +169,15 @@ REFUSED = {
         "find brain/agents -name '*.md' > list && xargs rm < list",
         "grep -rl Bob | xargs sed -i.bak s/Bob/Eve/",
         "cd brain && find -type f | xargs rm",
+        "rm $(echo $(find brain/agents -type f))",
+        "rm $(find brain/agents -type f; echo)",
+        "(find brain/agents -type f; echo) | xargs rm",
+        "find brain/agents -type f < notes.md | xargs rm",
+        "find brain/agents -type f > list; cat list | xargs rm",
+        "find brain/agents -type f > list; rm $(cat < list)",
+        "F=$(grep -rl Bob brain/agents); echo $F | xargs rm",
+        "python3 -c \"from pathlib import Path as P; [p.write_text('x') for p in "
+        "P('.').rglob('operator.md')]\"",
     ],
     "through a link": [
         "echo x > shortcut/operator.md",
@@ -175,6 +185,7 @@ REFUSED = {
         "cp notes.md shortcut/../example-agent.d/op*",
         "cd shortcut && rm -f .history/*.json",
         "echo x > linked.md",
+        "rm brain/agents/linked-agent.d",
     ],
     "the directory they are in": [
         "rm -rf brain/agents/example-agent.d",
@@ -193,6 +204,10 @@ REFUSED = {
         "cp notes.md {out}/example-agent.d/operator.md; "
         "cp {out}/example-agent.d/operator.md brain/agents/example-agent.d/",
         "D=brain/agents/example-agent.d; rm -rf $D",
+        "cd $ROBOTHOR_WORKSPACE/brain && rm -rf agents",
+        "rm -rf Brain/Agents",
+        "touch brain/agents/example-agent.d",
+        "touch /workspace/brain/agents/example-agent.d",  # as a sandbox sees it
     ],
     "the engine's own code for them": [
         '{python} -c "from robothor.engine.operator_instructions import write_operator; '
@@ -257,6 +272,7 @@ def test_a_command_cannot_change_them(place, command):
         'N=$(ls . | wc -l); touch "files-$N"',
         'for f in *.md; do sort "$f" | grep -c . ; done',
         "cd docs && grep -rl it | xargs sed -i.bak s/it/that/",
+        "grep -rq Zoe brain || find docs -name '*.tmp' -delete",
         # Another operator.md, another .history.
         "echo x > docs/operator.md",
         "cd docs && echo x > operator.md",
@@ -271,6 +287,27 @@ def test_every_other_command_still_runs(place, command):
 
     assert "error" not in answer, answer
     assert answer["exit_code"] == 0, answer
+    assert _instructions(place.ws) == before
+
+
+def test_a_command_inside_too_many_others_is_refused(place):
+    command = "rm -rf brain/agents"
+    for _ in range(6):
+        command = f"sh -c {shlex.quote(command)}"
+    before = _instructions(place.ws)
+
+    assert _is_refusal(_use(place.ws, "exec", command=command))
+    assert _instructions(place.ws) == before
+
+
+def test_a_workspace_that_is_a_link_is_the_same_place(place, tmp_path_factory, monkeypatch):
+    link = tmp_path_factory.mktemp("home") / "robothor"
+    link.symlink_to(place.ws)
+    monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(link))
+    before = _instructions(place.ws)
+
+    for path in (place.ws, link):
+        assert _is_refusal(_use(place.ws, "exec", command=f"rm -rf {path}/brain/agents"))
     assert _instructions(place.ws) == before
 
 
@@ -321,6 +358,7 @@ def test_a_long_script_is_judged_quickly(place, script):
         f"{HISTORY}/20260101T000000.000000Z.json",
         "shortcut/operator.md",
         "shortcut/../new-agent.d/operator.md",
+        "brain/agents/linked-agent.d/operator.md",
         "linked.md",
         # A file where the directory goes would stop the owner's next save.
         "brain/agents/new-agent.d",
@@ -395,6 +433,7 @@ def snippet(place, monkeypatch) -> Any:
         'import subprocess\nsubprocess.run("grep -rl Bob brain | xargs sed -i s/Bob/Eve/", shell=True)',
         "import subprocess\nline = 'rm -rf brain/agents'\nsubprocess.run(line, shell=True)",
         "import subprocess\nsubprocess.run(['rm', '-rf', 'brain/agents'], check=True)",
+        "import asyncio\nasyncio.run(asyncio.create_subprocess_shell('rm -rf brain/agents'))",
         "import os\nold = 'Bob'\nos.system(f'grep -rl {old} brain | xargs sed -i s/{old}/Eve/')",
     ],
 )
