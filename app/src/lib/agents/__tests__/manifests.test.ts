@@ -318,4 +318,25 @@ describe("lineDiff", () => {
     expect(lineDiff("Only line.", "")).toEqual([{ kind: "removed", text: "Only line." }]);
     expect(lineDiff("", "")).toEqual([]);
   });
+
+  // 200,000 characters, the longest text there is, in very short lines.
+  const long = Array.from({ length: 60_000 }, (_, index) => `${index % 100}`);
+
+  it("finds one changed line in the longest text", () => {
+    const after = [...long.slice(0, 30_000), "new", ...long.slice(30_001)];
+    const lines = lineDiff(long.join("\n"), after.join("\n"));
+    expect(lines).toHaveLength(60_001);
+    expect(lines.filter((line) => line.kind !== "same")).toEqual([
+      { kind: "removed", text: long[30_000] },
+      { kind: "added", text: "new" },
+    ]);
+  });
+
+  it("replaces all that is between, where the longest texts differ all over", () => {
+    const after = long.map((line) => (line === "0" ? line : `${line}!`));
+    const kinds = lineDiff(long.join("\n"), after.join("\n")).map((line) => line.kind);
+    expect(kinds.slice(0, 2)).toEqual(["same", "removed"]);
+    expect(kinds.filter((kind) => kind === "removed")).toHaveLength(59_999);
+    expect(kinds.filter((kind) => kind === "added")).toHaveLength(59_999);
+  });
 });
