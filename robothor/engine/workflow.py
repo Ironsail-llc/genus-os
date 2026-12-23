@@ -575,6 +575,21 @@ WORKFLOW_FAILURE_PAGE_THRESHOLD = 3
 WORKFLOW_FAILURE_PAGE_COOLDOWN_SECONDS = 6 * 3600
 
 
+def why_no_agent(agent_id: str, manifest_dir: Path) -> str:
+    """Why a step cannot use the agent, or ""."""
+    from robothor.engine.config import _manifest_path, load_agent_config
+
+    broken = "whose manifest does not load"
+    try:
+        if load_agent_config(agent_id, manifest_dir) is not None:
+            return ""
+    except Exception as e:  # the schema refuses it, or a value in it cannot be converted
+        logger.debug("The manifest of %s does not load: %s", _sanitize(agent_id), _sanitize(e))
+        return broken
+    path = _manifest_path(manifest_dir, agent_id)
+    return broken if path is not None and path.is_file() else "which does not exist"
+
+
 class WorkflowEngine:
     """Executes declarative multi-step workflows."""
 
@@ -636,23 +651,17 @@ class WorkflowEngine:
         [...]') so it lands in the startup log and validation surfaces.
         Warn-only: the workflow still loads.
         """
-        from robothor.engine.config import load_agent_config
-
         for step in wf.steps:
             if step.type != WorkflowStepType.AGENT or not step.agent_id:
                 continue
-            try:
-                found = load_agent_config(step.agent_id, self.config.manifest_dir) is not None
-            except Exception as e:
-                logger.debug("Agent-ref check failed for %s: %s", _sanitize(step.agent_id), e)
-                continue
-            if not found:
+            why = why_no_agent(step.agent_id, self.config.manifest_dir)
+            if why:
                 logger.warning(
-                    "Config validation [workflow:%s]: step '%s' references agent "
-                    "'%s' with no registered agent config",
+                    "Config validation [workflow:%s]: step '%s' references agent '%s', %s",
                     _sanitize(wf.id),
                     _sanitize(step.id),
                     _sanitize(step.agent_id),
+                    why,
                 )
 
     def _warn_budget_inversions(self, wf: WorkflowDef) -> None:

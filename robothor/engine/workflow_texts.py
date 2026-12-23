@@ -51,6 +51,7 @@ from robothor.engine.workflow import (
     _SAFE_FUNCS,
     _trigger_match,
     parse_workflow,
+    why_no_agent,
 )
 from robothor.engine.workflow_backlog import _ha
 from robothor.engine.workflow_edits import Mark, check_schedule, safe_id, settings_path
@@ -623,8 +624,6 @@ class WorkflowTexts:
 
     def _problems(self, workflow_id: str, tools: set[str]) -> list[str]:
         """What will fail or be passed over when the text in force runs, although it loads."""
-        from robothor.engine.config import load_agent_config
-
         edit, wf = self.edits.get(workflow_id), self.engine._workflows[workflow_id]
         if edit and edit.error:
             return []
@@ -636,12 +635,10 @@ class WorkflowTexts:
                     f"The step {step.id!r} calls the tool {step.tool_name!r}, "
                     "which is not installed."
                 )
-            if step.type == WorkflowStepType.AGENT and not load_agent_config(
-                step.agent_id, self.engine.config.manifest_dir
-            ):
-                found.append(
-                    f"The step {step.id!r} needs the agent {step.agent_id!r}, which does not exist."
-                )
+            if step.type == WorkflowStepType.AGENT:
+                why = why_no_agent(step.agent_id, self.engine.config.manifest_dir)
+                if why:
+                    found.append(f"The step {step.id!r} needs the agent {step.agent_id!r}, {why}.")
         own, in_text = self.engine.edits.schedule(workflow_id), schedules.shipped(wf)
         if own and in_text and schedules.stamp(own) != schedules.stamp(in_text):
             found.append(
