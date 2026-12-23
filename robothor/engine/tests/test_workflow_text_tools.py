@@ -190,7 +190,9 @@ async def test_a_text_changed_on_disk_has_no_persons_name(alice):  # noqa: F811
         (lambda text: text.replace("steps:", "steps"), "line 2"),
         (lambda text: text.replace(REPORT, "daily-report"), "the id has to stay"),
         (
-            lambda text: text.replace("type: cron", "type: hook\n  stream: elsewhere"),
+            lambda text: text.replace(
+                "type: cron", "type: hook\n  stream: elsewhere\n  event_type: elsewhere.done"
+            ),
             "does not listen to 'elsewhere'",
         ),
         (lambda text: text.replace("0 6 * * *", "0 25 * * *"), "schedule"),
@@ -320,8 +322,9 @@ async def test_the_first_change_can_be_undone_too(alice):  # noqa: F811
 
 async def test_the_version_that_shipped_last_is_taken_by_asking(alice, audit):  # noqa: F811
     """Also after going back to what shipped before the update."""
+    newer = _named("newer")
     await _edit(alice, _named("wait"))
-    _update(_named("newer"))
+    _update(newer)
     [first] = (await _use(alice, READ, REPORT))["earlier_versions"]
     await _back(alice, first["version"])
     read = await _use(alice, READ, REPORT)
@@ -330,7 +333,7 @@ async def test_the_version_that_shipped_last_is_taken_by_asking(alice, audit):  
     back = await _back(alice, "shipped")
 
     assert "error" not in back
-    assert (back["text"], back["edited"]) == (_named("newer"), None)
+    assert (back["text"], back["edited"]) == (newer, None)
     assert (back["newer_shipped"], _first_step()) == (False, "newer")
     row = audit[-1]
     assert (row["event_type"], row["action"]) == ("workflow.use_shipped", REPORT)

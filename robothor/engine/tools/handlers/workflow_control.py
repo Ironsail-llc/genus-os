@@ -13,7 +13,7 @@ by.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine import operator_access, workflow_control, workflow_schedule
@@ -36,6 +36,10 @@ RECENT_VERSIONS = 10
 
 _OUTSIDE = "changed outside Genus"
 _SHIPPED = "nobody: it is the text the workflow shipped with"
+_NEWER = (
+    "An update brought a newer shipped version, and this edit stays in use. To use that one "
+    'in its place: restore_workflow with version "shipped".'
+)
 
 _UNLOCK = (
     "an owner or admin asks for it in their own chat, or does it under Automations in the dashboard"
@@ -147,6 +151,8 @@ async def _read(
             for row in versions[1 : RECENT_VERSIONS + 1]
         ],
     }
+    if found["newer_shipped"]:
+        answer["note"] = _NEWER
     return Done(answer=answer)
 
 
@@ -170,18 +176,27 @@ async def _edit(engine: WorkflowEngine, workflow_id: str, actor: str, args: dict
 async def _restore(
     engine: WorkflowEngine, workflow_id: str, actor: str, args: dict[str, Any]
 ) -> Done:
-    version = args.get("version")
-    text = (await engine.texts.version(workflow_id, version))["text"]
-    if text == (await engine.texts.document(workflow_id))["text"]:
+    version, texts, now = (
+        args.get("version"),
+        engine.texts,
+        await engine.texts.document(workflow_id),
+    )
+    newest = version == "shipped"
+    text = now["shipped_text"] if newest else (await texts.version(workflow_id, version))["text"]
+    if text == now["text"]:
         raise ManifestError(
             409,
             "That version is the text in force now, so nothing would be undone. Take one of "
             "the earlier_versions that read_workflow lists.",
         )
-    await engine.texts.restore(workflow_id, version, actor, written_from=_read_stamp(args))
-    found = await engine.texts.document(workflow_id)
-    answer = {"text": found["text"], "problems": _problems(found)}
-    return Done("workflow.restore", {"version": version}, answer)
+    if newest:
+        done = Done("workflow.use_shipped")
+        await texts.use_shipped(workflow_id, actor, written_from=_read_stamp(args))
+    else:
+        done = Done("workflow.restore", {"version": version})
+        await texts.restore(workflow_id, version, actor, written_from=_read_stamp(args))
+    found = await texts.document(workflow_id)
+    return replace(done, answer={"text": found["text"], "problems": _problems(found)})
 
 
 def _read_stamp(args: dict[str, Any]) -> str:

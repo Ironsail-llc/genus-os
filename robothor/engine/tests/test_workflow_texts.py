@@ -291,9 +291,18 @@ OTHERWISE = {
     "a hook that names no event": (
         "type: hook\n    stream: platform\n    event_type",
         "type: hook\n    stream: platform\n    event",
-        "needs an event_type",
+        "needs the setting event_type",
     ),
-    "a cron without a schedule": ("type: cron\n    cron", "type: cron\n    at", "needs a cron"),
+    "a hook that names no stream": (
+        "type: hook\n    stream",
+        "type: hook\n    from",
+        "setting stream",
+    ),
+    "a cron without a schedule": (
+        "type: cron\n    cron",
+        "type: cron\n    at",
+        "needs the setting cron",
+    ),
     "a match that is a word": ("match: {kind: new}", "match: new", "match has to"),
     "a time with a unit": (
         "timeout_seconds: 900",

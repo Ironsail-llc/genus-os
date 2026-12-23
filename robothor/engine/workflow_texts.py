@@ -22,6 +22,7 @@ the file again before it relies on it.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 from dataclasses import dataclass, replace
@@ -44,7 +45,7 @@ from robothor.engine.text_history import (
     read_stamp,
     refuse_if_changed,
 )
-from robothor.engine.workflow import parse_workflow
+from robothor.engine.workflow import _SAFE_FUNCS, _trigger_match, parse_workflow
 from robothor.engine.workflow_backlog import _ha
 from robothor.engine.workflow_edits import Mark, check_schedule, safe_id, settings_path
 
@@ -66,7 +67,7 @@ _MANAGED = "the deployment sets this workflow, so it cannot be changed here"
 
 
 def _refused(msg: str, line: int | None = None) -> ManifestError:
-    """A text that cannot be used, and why. The one refusal whose detail is a list."""
+    """A text that cannot be used, and why. Its detail is a list, unlike others'."""
     return ManifestError(422, [{"msg": msg, "line": line}])
 
 
@@ -102,7 +103,7 @@ def _no_yaml(error: yaml.YAMLError, text: str) -> ManifestError:
 
 def parse(workflow_id: str, text: str) -> WorkflowDef:
     """The workflow in *text*. Refused, with the reason, when the engine could not
-    start with it."""
+    start with it, or would do something else than it says."""
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as error:
@@ -133,7 +134,108 @@ def parse(workflow_id: str, text: str) -> WorkflowDef:
             check_schedule(trigger.cron, trigger.timezone)
         except ManifestError as error:
             raise _refused(str(error.detail)) from error
+    if faults := _faults(text):
+        raise ManifestError(
+            422, [{"msg": f"line {line}: {why}", "line": line} for line, why in faults]
+        )
     return wf
+
+
+#: The kinds of trigger, and the settings without which one never starts anything.
+_TRIGGERS = {"cron": ("cron",), "hook": ("stream", "event_type"), "manual": ()}
+#: The numbers a run uses as the text has them, and the smallest of each.
+_NUMBERS = {
+    "timeout_seconds": 1,
+    "approval_timeout_hours": 1,
+    "max_concurrent": 0,
+    "retry_count": 0,
+}
+
+#: Where in a text: names of settings, and numbers of entries.
+_Place = tuple[str | int, ...]
+
+
+def _line(node: yaml.Node, place: _Place) -> int:
+    """The line of a setting, or of the entry that should have it."""
+    line = node.start_mark.line + 1
+    for part in place:
+        if isinstance(part, int):
+            node = node.value[part]
+            line = node.start_mark.line + 1
+            continue
+        found = [pair for pair in node.value if pair[0].value == part]
+        if not found:
+            break
+        name, node = found[-1]
+        line = name.start_mark.line + 1
+    return line
+
+
+def _can_be_true(when: object) -> bool:
+    """Whether a branch's condition can be: one that the engine cannot work out is
+    false for it (``workflow._eval_condition``)."""
+    if not isinstance(when, str):
+        return False
+    try:
+        nodes = ast.walk(ast.parse(when, mode="eval"))
+    except (SyntaxError, ValueError):
+        return False
+    return {n.id for n in nodes if isinstance(n, ast.Name)} <= {"value", *_SAFE_FUNCS}
+
+
+def _faults_in(data: dict[str, Any]) -> Iterator[tuple[_Place, str]]:
+    for n, trigger in enumerate(data.get("triggers", [])):
+        kind = str(trigger.get("type"))
+        if kind not in _TRIGGERS:
+            yield ("triggers", n, "type"), "the type of a trigger has to be cron, hook or manual"
+        for name in _TRIGGERS.get(kind, ()):
+            if not trigger.get(name):
+                yield ("triggers", n), f"a trigger of type {kind} needs the setting {name}"
+        if _trigger_match(trigger) is None:
+            yield ("triggers", n, "match"), "match has to name fields, such as {kind: new}"
+
+    steps: list[tuple[_Place, dict[str, Any]]] = []
+    for n, step in enumerate(data.get("steps", [])):
+        steps.append((("steps", n), step))
+        for m, inner in enumerate(step.get("parallel_steps", [])):
+            steps.append((("steps", n, "parallel_steps", m), inner))
+    there = [step["id"] for place, step in steps if len(place) == 2]
+    for place, step in steps:
+        ways: list[tuple[_Place, object]] = [
+            ((*place, way), step.get(way)) for way in ("on_reject", "next")
+        ]
+        for n, branch in enumerate(step.get("branches", [])):
+            ways.append(((*place, "branches", n, "goto"), branch.get("goto")))
+            if not branch.get("otherwise") and not _can_be_true(branch.get("when")):
+                yield (
+                    (*place, "branches", n, "when"),
+                    "when has to be a condition on value, such as value == 'yes'",
+                )
+        for way, to in ways:
+            if to and to not in there:
+                yield way, f"{way[-1]} names the step {to!r}, and there is no such step to go to"
+        if not step.get("type"):
+            yield place, f"the step {step['id']!r} has no type, so it would do nothing"
+        if step.get("on_failure", "abort") not in ("abort", "skip"):
+            yield (*place, "on_failure"), "on_failure has to be abort or skip"
+
+    for place, entry in [((), data), *steps]:
+        for name, least in _NUMBERS.items():
+            if name in entry and not (type(entry[name]) is int and entry[name] >= least):
+                yield (
+                    (*place, name),
+                    f"{name} has to be a whole number from {least} up, without quotes or a unit",
+                )
+
+
+def _faults(text: str) -> list[tuple[int, str]]:
+    """What a text says and no run would do, by line.
+
+    ``parse_workflow`` reads each of these without a word, and a shipped file goes on
+    loading as it always did. An edit is refused for them.
+    """
+    root = yaml.compose(text, Loader=yaml.SafeLoader)
+    return sorted((_line(root, place), why) for place, why in _faults_in(yaml.safe_load(text)))
 
 
 def _streams(wf: WorkflowDef) -> set[str]:
@@ -279,7 +381,7 @@ class WorkflowTexts:
         if len(text) > MAX_CHARS:
             raise _refused(f"it is {len(text):,} characters; the limit is {MAX_CHARS:,}")
         mark = Mark(by, "", reason)
-        await self._change(workflow_id, lambda: text, mark, written_from, scheduler)
+        await self._change(workflow_id, lambda: (text, ""), mark, written_from, scheduler)
 
     async def use_shipped(
         self, workflow_id: str, by: str, *, written_from: str | None = None, scheduler: Any = None
@@ -287,7 +389,7 @@ class WorkflowTexts:
         """Take the edit away, so that the shipped text is in force, now and after an update."""
         await self._change(
             workflow_id,
-            lambda: self.shipped[workflow_id].source,
+            lambda: (self.shipped[workflow_id].source, ""),
             Mark(by, ""),
             written_from,
             scheduler,
@@ -302,19 +404,20 @@ class WorkflowTexts:
         written_from: str | None = None,
         scheduler: Any = None,
     ) -> None:
-        """Put an earlier version in force again, as a new version."""
-        await self._change(
-            workflow_id,
-            lambda: str(self._history.read(workflow_id, stamp)["text"]),
-            Mark(by, "", "Restored an earlier version"),
-            written_from,
-            scheduler,
-        )
+        """Put an earlier version in force again, as a new version. An update that came
+        after that one is still named beside it."""
+
+        def version() -> tuple[str, str]:
+            kept = self._history.read(workflow_id, stamp)
+            return str(kept["text"]), str(kept["over"])
+
+        mark = Mark(by, "", "Restored an earlier version")
+        await self._change(workflow_id, version, mark, written_from, scheduler)
 
     async def _change(
         self,
         workflow_id: str,
-        text: Callable[[], str],
+        asked: Callable[[], tuple[str, str]],
         mark: Mark,
         written_from: str | None,
         scheduler: Any,
@@ -327,7 +430,7 @@ class WorkflowTexts:
         async def change() -> None:
             async with self.engine.edits.changing:
                 await self._refresh(workflow_id)
-                saved = await asyncio.to_thread(self._put, workflow_id, text, mark, written_from)
+                saved = await asyncio.to_thread(self._put, workflow_id, asked, mark, written_from)
                 self._use(workflow_id, *saved, scheduler)
 
         # Shielded: a request that ends early must not leave the file and the
@@ -335,14 +438,19 @@ class WorkflowTexts:
         await asyncio.shield(change())
 
     def _put(
-        self, workflow_id: str, asked: Callable[[], str], mark: Mark, written_from: str | None
+        self,
+        workflow_id: str,
+        asked: Callable[[], tuple[str, str]],
+        mark: Mark,
+        written_from: str | None,
     ) -> tuple[WorkflowDef, Edit | None]:
         """Write the text down and keep the one it replaces. The shipped text needs no
-        copy: without one, updates reach the workflow again."""
-        text, shipped = asked(), self.shipped[workflow_id]
+        copy: without one, updates reach the workflow again. ``asked`` answers the text
+        and, for a version, what it was saved ``over``."""
+        (text, over), shipped = asked(), self.shipped[workflow_id]
         refuse_if_changed(self._text(workflow_id), written_from, _CHANGED)
         wf = shipped if text == shipped.source else self._checked(workflow_id, text)
-        over, path = read_stamp(shipped.source), self._path(f"{workflow_id}.yaml")
+        over, path = over or read_stamp(shipped.source), self._path(f"{workflow_id}.yaml")
         with self._history.saving:
             saved = self._saved(workflow_id)  # somebody may have changed the file
             before = self._as_version(workflow_id, saved, self._history.newest(workflow_id))
@@ -470,10 +578,11 @@ class WorkflowTexts:
         """What will fail when the text in force runs, although it loads."""
         from robothor.engine.config import load_agent_config
 
-        edit = self.edits.get(workflow_id)
+        edit, wf = self.edits.get(workflow_id), self.engine._workflows[workflow_id]
         if edit and edit.error:
             return []
-        wf, found = self.engine._workflows[workflow_id], []
+        faults = _faults(wf.source) if wf.source else []
+        found = [f"Line {line}: {why}." for line, why in faults]
         for step in _all_steps(wf):
             if step.type == WorkflowStepType.TOOL and step.tool_name not in tools:
                 found.append(
