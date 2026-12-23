@@ -143,13 +143,9 @@ def parse(workflow_id: str, text: str) -> WorkflowDef:
 
 #: The kinds of trigger, and the settings without which one never starts anything.
 _TRIGGERS = {"cron": ("cron",), "hook": ("stream", "event_type"), "manual": ()}
-#: The numbers a run uses as the text has them, and the smallest of each.
-_NUMBERS = {
-    "timeout_seconds": 1,
-    "approval_timeout_hours": 1,
-    "max_concurrent": 0,
-    "retry_count": 0,
-}
+
+#: The settings of a step that name the one to go to; a branch has ``goto``.
+_WAYS = ("next", "on_reject")
 
 #: Where in a text: names of settings, and numbers of entries.
 _Place = tuple[str | int, ...]
@@ -171,19 +167,32 @@ def _line(node: yaml.Node, place: _Place) -> int:
     return line
 
 
-def _can_be_true(when: object) -> bool:
-    """Whether a branch's condition can be: one that the engine cannot work out is
+def _works_out(when: object) -> bool:
+    """Whether the engine can work out a branch's condition. One that it cannot is
     false for it (``workflow._eval_condition``)."""
     if not isinstance(when, str):
         return False
     try:
-        nodes = ast.walk(ast.parse(when, mode="eval"))
+        nodes = list(ast.walk(ast.parse(when, mode="eval")))
     except (SyntaxError, ValueError):
         return False
-    return {n.id for n in nodes if isinstance(n, ast.Name)} <= {"value", *_SAFE_FUNCS}
+    names = {n.id for n in nodes if isinstance(n, ast.Name)}
+    calls = [n.func for n in nodes if isinstance(n, ast.Call)]
+    return names <= {"value", *_SAFE_FUNCS} and all(isinstance(f, ast.Name) for f in calls)
+
+
+def _number(
+    place: _Place, entry: dict[str, Any], name: str, least: int, *types: type
+) -> Iterator[tuple[_Place, str]]:
+    """A number that a run uses as the text has it."""
+    value = entry.get(name, least)
+    if not (type(value) in types and value >= least):
+        kind = "number" if float in types else "whole number"
+        yield (*place, name), f"{name} has to be a {kind} from {least} up, without quotes or a unit"
 
 
 def _faults_in(data: dict[str, Any]) -> Iterator[tuple[_Place, str]]:
+    yield from _number((), data, "timeout_seconds", 1, int, float)
     for n, trigger in enumerate(data.get("triggers", [])):
         kind = str(trigger.get("type"))
         if kind not in _TRIGGERS:
@@ -194,38 +203,32 @@ def _faults_in(data: dict[str, Any]) -> Iterator[tuple[_Place, str]]:
         if _trigger_match(trigger) is None:
             yield ("triggers", n, "match"), "match has to name fields, such as {kind: new}"
 
+    there = [step["id"] for step in data.get("steps", [])]
     steps: list[tuple[_Place, dict[str, Any]]] = []
     for n, step in enumerate(data.get("steps", [])):
         steps.append((("steps", n), step))
         for m, inner in enumerate(step.get("parallel_steps", [])):
             steps.append((("steps", n, "parallel_steps", m), inner))
-    there = [step["id"] for place, step in steps if len(place) == 2]
     for place, step in steps:
-        ways: list[tuple[_Place, object]] = [
-            ((*place, way), step.get(way)) for way in ("on_reject", "next")
-        ]
-        for n, branch in enumerate(step.get("branches", [])):
-            ways.append(((*place, "branches", n, "goto"), branch.get("goto")))
-            if not branch.get("otherwise") and not _can_be_true(branch.get("when")):
-                yield (
-                    (*place, "branches", n, "when"),
-                    "when has to be a condition on value, such as value == 'yes'",
-                )
-        for way, to in ways:
-            if to and to not in there:
-                yield way, f"{way[-1]} names the step {to!r}, and there is no such step to go to"
         if not step.get("type"):
             yield place, f"the step {step['id']!r} has no type, so it would do nothing"
         if step.get("on_failure", "abort") not in ("abort", "skip"):
             yield (*place, "on_failure"), "on_failure has to be abort or skip"
-
-    for place, entry in [((), data), *steps]:
-        for name, least in _NUMBERS.items():
-            if name in entry and not (type(entry[name]) is int and entry[name] >= least):
+        yield from _number(place, step, "retry_count", 0, int)
+        yield from _number(place, step, "max_concurrent", 0, int)
+        yield from _number(place, step, "approval_timeout_hours", 1, int, float)
+        ways: list[tuple[_Place, Any]] = [((*place, name), step.get(name)) for name in _WAYS]
+        for n, branch in enumerate(step.get("branches", [])):
+            ways.append(((*place, "branches", n, "goto"), branch.get("goto")))
+            if not branch.get("otherwise") and not _works_out(branch.get("when")):
                 yield (
-                    (*place, name),
-                    f"{name} has to be a whole number from {least} up, without quotes or a unit",
+                    (*place, "branches", n, "when"),
+                    "when has to be a condition on value that the engine can work out, "
+                    "such as value == 'yes' or int(value) > 3",
                 )
+        for way, to in ways:
+            if to and to not in there:
+                yield way, f"{way[-1]} names the step {to!r}, and there is no such step to go to"
 
 
 def _faults(text: str) -> list[tuple[int, str]]:
