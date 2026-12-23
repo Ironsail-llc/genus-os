@@ -122,16 +122,17 @@ export function deriveAgentId(name: string): string {
 /**
  * Would the ENGINE accept this cron expression?
  *
- * The engine schedules through `APScheduler.CronTrigger.from_crontab`, which
- * takes exactly five fields. `cron-parser` is not that parser and disagrees
- * with it in both directions:
+ * The engine schedules through `cron_trigger` (`robothor/engine/crontab.py`):
+ * APScheduler's `from_crontab`, which takes exactly five fields, with crontab's
+ * numbers for the days. `cron-parser` is not that parser and disagrees with it
+ * in both directions:
  *
  * * it accepts six fields (it has a seconds column) and accepts `@daily`,
  *   neither of which `from_crontab` will take;
  * * it refuses a day-of-month/month pair that never occurs — `0 0 30 2 *` —
  *   which `from_crontab` accepts and schedules quite happily;
- * * it takes a day-of-week of 7, and the Quartz forms `L`, `W`, `?` and
- *   `5#3`, none of which APScheduler has an expression for.
+ * * it takes the Quartz forms `L`, `W`, `?` and `5#3`, none of which
+ *   APScheduler has an expression for.
  *
  * Both reached the screen. A six-field expression previewed green with a
  * next-run time and then failed the save at `schedule.cron`; and because the
@@ -180,19 +181,16 @@ function usesUnsupportedForm(fields: string[]): boolean {
 }
 
 /**
- * A day-of-week number APScheduler will not take.
+ * A day-of-week number the engine will not take. It reads 0-7, both ends as
+ * Sunday.
  *
- * Its range is 0-6. `cron-parser` accepts 0-7, reading 7 as a second Sunday,
- * so `0 9 * * 7` — a perfectly ordinary thing to write — previewed green and
- * then failed the save.
- *
- * The occurrence in `mon#7` is stripped first: that 7 is "the seventh
- * Wednesday", not a day number, and APScheduler accepts it.
+ * The occurrence in `mon#7` is stripped first: that 7 is "the seventh Monday",
+ * not a day number, and APScheduler accepts it.
  */
 function dayOfWeekOutOfRange(field: string): boolean {
   const withoutOccurrence = field.replace(/#\d+/g, "");
   for (const digits of withoutOccurrence.match(/\d+/g) ?? []) {
-    if (Number(digits) > 6) return true;
+    if (Number(digits) > 7) return true;
   }
   return false;
 }
