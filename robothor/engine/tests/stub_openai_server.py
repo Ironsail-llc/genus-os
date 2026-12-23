@@ -1,4 +1,4 @@
-"""A local OpenAI-compatible ``/v1/chat/completions`` stub that records request bodies.
+"""A local OpenAI-compatible ``/v1/chat/completions`` stub that records what it was sent.
 
 Tests point an ``endpoint/`` spec at it and assert on the JSON body litellm
 actually put on the wire, which is the only proof that a parameter reached the
@@ -7,7 +7,8 @@ server: kwargs handed to litellm can still be dropped or renamed on the way.
 Each request is answered by the next queued reply (a ``message`` dict, an HTTP
 status to fail with, or the default plain answer). A ``stream: true`` request
 gets the same message as server-sent events, with reasoning under whichever
-field name the reply used.
+field name the reply used. Any other path is answered 404, as by a server that
+serves chat completions only.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ class StubOpenAIServer:
 
     def __init__(self) -> None:
         self.bodies: list[dict[str, Any]] = []
+        self.paths: list[str] = []
         self._replies: deque[dict[str, Any] | int] = deque()
         self._failing: dict[str, int] = {}
         stub = self
@@ -38,8 +40,11 @@ class StubOpenAIServer:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
                 stub.bodies.append(body)
+                stub.paths.append(self.path)
                 reply: dict[str, Any] | int
-                if body.get("model") in stub._failing:
+                if self.path != "/v1/chat/completions":
+                    reply = 404
+                elif body.get("model") in stub._failing:
                     reply = stub._failing[body["model"]]
                 else:
                     reply = stub._replies.popleft() if stub._replies else _DEFAULT_MESSAGE
