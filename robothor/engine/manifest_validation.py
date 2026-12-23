@@ -152,9 +152,8 @@ def runtime_issues(document: dict[str, Any]) -> list[dict[str, str]]:
     it is paired with. Both have been the difference between a manifest that
     validates and an agent that never fires.
     """
-    from apscheduler.triggers.cron import CronTrigger
-
     from robothor.engine.config import manifest_to_agent_config
+    from robothor.engine.crontab import cron_trigger
 
     issues: list[dict[str, str]] = []
     try:
@@ -171,7 +170,7 @@ def runtime_issues(document: dict[str, Any]) -> list[dict[str, str]]:
         if not cron:
             continue
         try:
-            CronTrigger.from_crontab(cron, timezone=timezone)
+            cron_trigger(cron, timezone=timezone)
         except Exception as error:  # noqa: BLE001 — bad cron, bad tz, both
             issues.append(issue(path, "bad_cron", f"the scheduler refuses this schedule: {error}"))
     return issues

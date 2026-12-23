@@ -212,3 +212,4 @@ crm/197_crm_find_tools_read_only.sql
 crm/198_runtime_effect_keyed_write.sql
 crm/199_agent_instructions_tool_denies.sql
 crm/200_workflow_pause.sql
+crm/201_workflow_text_tool_denies.sql

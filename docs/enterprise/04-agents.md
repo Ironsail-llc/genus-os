@@ -190,6 +190,45 @@ workflow's own file, so it survives a restart and a plugin update. Each change
 is in the audit log, as `workflow.pause`, `workflow.resume`, `workflow.run`,
 `workflow.reschedule` or `workflow.use_shipped_schedule`.
 
+## Changing a workflow
+
+A workflow is a text: what starts it, its steps, and what each step tells an
+agent. An owner or admin changes that text from the workflow's row under
+**Automations**. The file it ships with stays as it is, and a member sees none
+of this.
+
+- **Edit** opens the text, and **Save** puts it in use from the next run. A run
+  in progress finishes on the text it began with. The row then says who edited
+  the workflow and when.
+- A text that would not run, or not as it says, is not saved: a colon is missing,
+  for example, or a step it goes to is not there. The page says why and goes to
+  the line, where there is one to name; the workflow keeps running as it was. An
+  event from a stream the engine does not read yet is refused as well, because
+  that needs a restart.
+- **History** lists the versions, fifty at most, with who saved each one, when,
+  and what they asked for if they did it in the chat. **Compare** shows what
+  going back to a version would change, and **Restore this version** does it.
+- **Compare with the shipped version** shows what giving up your edit would
+  change, and **Use the shipped version** does it. An update never replaces an
+  edit: the row says that a newer shipped version has come, and you decide. It
+  goes on saying so when you restore a version from before that update.
+- If somebody else saved while you had the text open, nothing is saved over
+  theirs: the page says who it was and shows both texts. What you typed stays
+  in the box then, as it does after a refusal, after a lost connection and when
+  you close the text and open it again. Reloading the page drops it.
+- A text that no longer loads, because its file was changed by hand or by a
+  newer release, holds the workflow: nothing starts it and its events wait. The
+  row says why and offers **Edit** until the text is put right.
+- A workflow the deployment sets has **Show text** in place of **Edit**.
+
+You can also ask the main agent for a change in your own chat; it is in the
+history under your name. Where an edited workflow has another schedule set on
+its row, the form there offers **Back to the schedule in its text**.
+
+The edits and their history are kept in `<workspace>/brain/workflows/`. The
+audit log has each change as `workflow.edit`, `workflow.restore` or
+`workflow.use_shipped`, without the text.
+
 ## What an agent knows about where it is
 
 Every interactive turn, and every scheduled run that builds a preamble, carries

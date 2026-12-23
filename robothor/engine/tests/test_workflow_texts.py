@@ -1,0 +1,825 @@
+"""An admin's edit of a workflow: what a save takes, refuses and keeps.
+
+What an edit does to runs and to events that wait: ``test_workflow_text_events.py``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+import yaml
+
+from robothor.engine import workflow_texts as texts
+from robothor.engine.manifest_store import ManifestError
+from robothor.engine.tests.test_workflow_burst_drain import GROUP, STREAM, virtual_time
+from robothor.engine.tests.test_workflow_pause import ALICE, BOB, WF, Instance, Kept
+from robothor.engine.workflow import WorkflowEngine, _eval_condition, parse_workflow
+
+pytestmark = pytest.mark.asyncio
+
+SHIPPED = """\
+id: order-flow
+name: Order flow
+triggers:
+  - type: hook
+    stream: platform
+    event_type: platform.order.created
+    requeue_if_busy: true
+steps:
+  - id: claim
+    type: tool
+    tool_name: create_task
+    tool_args:
+      ref: "{{ event.id }}"
+"""
+SCHEDULED = SHIPPED.replace("steps:\n", '  - {type: cron, cron: "0 6 * * *"}\nsteps:\n')
+
+
+def says(word: str, text: str = SHIPPED) -> str:
+    """The text with steps that mark what they handle with ``word``."""
+    return text.replace("{{ event.id }}", word + " {{ event.id }}")
+
+
+@pytest.fixture
+def vt() -> Any:
+    with virtual_time() as clock:
+        yield clock
+
+
+@pytest.fixture
+def instance(engine_config: Any, vt: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    kept = Kept()
+    for name in ("keep", "oldest", "remove", "counts"):
+        monkeypatch.setattr(f"robothor.engine.workflow_waiting.{name}", getattr(kept, name))
+
+    def build(text: str = SHIPPED) -> Instance:
+        return Instance(engine_config, vt, text)
+
+    return build
+
+
+@pytest.fixture
+def b(instance: Any) -> Instance:
+    return instance()
+
+
+async def save(b: Instance, text: str, by: str = ALICE, **kw: Any) -> None:
+    await b.engine.texts.save(WF, text, by, **kw)
+
+
+async def read(b: Instance) -> dict[str, Any]:
+    return await b.engine.texts.document(WF)
+
+
+async def history(b: Instance) -> list[dict[str, Any]]:
+    return await b.engine.texts.history(WF)
+
+
+async def text_of(b: Instance, row: dict[str, Any]) -> str:
+    return (await b.engine.texts.version(WF, row["stamp"]))["text"]
+
+
+async def run(b: Instance) -> str:
+    """Which text the next run uses, by what its step says."""
+    await b.engine.execute(WF, trigger_type="cron", initial_context={"event": {"id": "evt"}})
+    return b.handled()[-1]
+
+
+def edited_file(b: Instance) -> Any:
+    return b.config.workspace / "brain" / "workflows" / f"{WF}.yaml"
+
+
+# ─── Saving ──────────────────────────────────────────────────────────
+
+
+async def test_the_next_run_uses_the_saved_text(b):
+    assert await run(b) == "evt"
+    await save(b, says("new"))
+    assert await run(b) == "new evt"
+
+
+async def test_the_shipped_file_is_not_touched(b):
+    await save(b, says("new"))
+    assert b.shipped.read_text() == SHIPPED
+    assert edited_file(b).read_text() == says("new")
+
+
+async def test_a_restart_and_a_newer_shipped_file_keep_the_edit(b):
+    await save(b, says("new"))
+    b.data = says("newer shipped")
+    await b.restart()
+    assert await run(b) == "new evt"
+
+
+async def test_the_command_line_sees_the_edit_too(b):
+    await save(b, says("new").replace("Order flow", "Orders, edited"))
+    listing = WorkflowEngine(b.config, None)  # type: ignore[arg-type]
+    listing.load_workflows(b.shipped.parent)
+    assert [wf.name for wf in listing.list_workflows()] == ["Orders, edited"]
+
+
+async def test_line_endings_from_another_system_are_one_text(b):
+    await save(b, says("new").replace("\n", "\r\n"))
+    before = await read(b)
+    assert before["text"] == says("new")
+    await b.restart()
+    assert (await read(b))["read_stamp"] == before["read_stamp"]
+
+
+async def test_a_text_that_changes_nothing_is_no_version(b):
+    await save(b, SHIPPED)
+    assert await history(b) == []
+    await save(b, says("new"))
+    await save(b, says("new"), BOB)
+    assert [row["actor"] for row in await history(b)] == [ALICE, ""]
+
+
+async def test_a_save_of_the_shipped_text_takes_the_edit_away(b):
+    await save(b, says("new"))
+    await save(b, SHIPPED, BOB)
+    assert not edited_file(b).exists(), "so updates reach it again"
+    newest = (await history(b))[0]
+    assert (newest["actor"], newest["shipped"], newest["in_force"]) == (BOB, True, True)
+    assert (await read(b))["edited"] is False
+
+
+async def test_an_edit_of_a_removed_workflow_is_kept_and_not_run(b, engine_config):
+    await save(b, says("new"))
+    b.shipped.unlink()
+    engine = WorkflowEngine(engine_config, None)  # type: ignore[arg-type]
+    engine.load_workflows(b.shipped.parent)
+    assert engine.list_workflows() == []
+    assert edited_file(b).is_file()
+
+
+# ─── Refused, with the reason ────────────────────────────────────────
+
+
+@pytest.mark.parametrize("line", range(1, SHIPPED.count("\n") + 1))
+async def test_a_missing_colon_is_refused_and_the_line_named(b, line):
+    lines = SHIPPED.splitlines()
+    lines[line - 1] = lines[line - 1].replace(":", "", 1)
+    with pytest.raises(ManifestError) as refused:
+        await save(b, "\n".join(lines))
+    assert refused.value.status_code == 422
+    [said] = refused.value.detail
+    if line == 13:  # still YAML: the step's arguments are a word now
+        assert (said["line"], "'claim'" in said["msg"]) == (None, True)
+    else:
+        assert said["line"] == line
+        assert said["msg"].startswith(f"line {line}: ")
+
+
+FIRST_STEP = SHIPPED.index("  - id: claim")
+REFUSED = {
+    "nothing": ("", "settings"),
+    "only words": ("just words\n", "settings"),
+    "a list": ("- id: order-flow\n", "settings"),
+    "a tab": (SHIPPED.replace("    type: tool", "\ttype: tool"), "line 10"),
+    "a character no text has": (SHIPPED + "# \x07\n", "line 14"),
+    "a quote that never ends": (SHIPPED.replace("Order flow", "'Order flow"), "line 2"),
+    "a step at the wrong depth": (SHIPPED.replace("    type: tool", "   type: tool"), "line 10"),
+    "steps that are no list": (SHIPPED[:FIRST_STEP].rstrip() + " later\n", "steps"),
+    "a step that is a word": (SHIPPED + "  - later\n", "steps"),
+    "triggers that are no list": (
+        SHIPPED.replace("triggers:", "triggers: later\nold:"),
+        "triggers",
+    ),
+    "a step without an id": (SHIPPED.replace("- id: claim\n    type", "- type"), "id"),
+    "an unknown kind of step": (SHIPPED.replace("type: tool", "type: teleport"), "teleport"),
+    "the same step twice": (SHIPPED + SHIPPED[FIRST_STEP:], "duplicate step id 'claim'"),
+    "a setting of another shape": (SHIPPED + "delivery: later\n", "shape"),
+    "another id": (SHIPPED.replace("id: order-flow", "id: another-flow"), "'order-flow'"),
+    "no id": (SHIPPED.split("\n", 1)[1], "'order-flow'"),
+    "a stream nobody reads": (SHIPPED.replace("stream: platform", "stream: billing"), "'billing'"),
+    "two schedules": (
+        SCHEDULED.replace("steps:\n", '  - {type: cron, cron: "0 7 * * *"}\nsteps:\n'),
+        "one schedule",
+    ),
+    "a schedule that cannot be": (SCHEDULED.replace("0 6 *", "0 25 *"), "schedule"),
+    "a schedule in no zone": (SCHEDULED.replace('* *"', '* *", timezone: Mars/Base'), "Mars/Base"),
+    "too long a text": (SHIPPED + "#" * texts.MAX_CHARS, f"{texts.MAX_CHARS:,}"),
+}
+
+
+@pytest.mark.parametrize(("text", "words"), REFUSED.values(), ids=REFUSED)
+async def test_a_text_the_engine_cannot_use_is_refused_with_the_reason(b, text, words):
+    before = b.engine.get_workflow(WF)
+    with pytest.raises(ManifestError) as refused:
+        await save(b, text)
+    assert refused.value.status_code == 422
+    [said] = refused.value.detail
+    assert words in said["msg"]
+    assert said["line"] == (int(words.removeprefix("line ")) if words.startswith("line ") else None)
+    assert b.engine.get_workflow(WF) is before
+    assert not (b.config.workspace / "brain").exists()
+
+
+FLOW = """\
+id: order-flow
+timeout_seconds: 900
+triggers:
+  - type: hook
+    stream: platform
+    event_type: platform.order.created
+    match: {kind: new}
+  - type: cron
+    cron: "0 6 * * *"
+  - type: manual
+steps:
+  - id: look
+    type: condition
+    input: "{{ event.kind }}"
+    branches:
+      - when: value == 'gift'
+        goto: ask
+      - otherwise: true
+        goto: tell
+  - id: ask
+    type: approval
+    prompt: Send it?
+    approval_timeout_hours: 1.5
+    on_reject: tell
+    next: claim
+  - id: claim
+    type: tool
+    tool_name: create_task
+    on_failure: skip
+    retry_count: 1
+  - id: tell
+    type: parallel
+    max_concurrent: 2
+    parallel_steps:
+      - id: one
+        type: tool
+        tool_name: create_task
+        on_failure: "abort"
+"""
+#: What FLOW says, what is there instead, and what the refusal names. The engine
+#: takes each of these from a file, and then does something else or fails.
+OTHERWISE = {
+    "a goto to no step": ("goto: ask", "goto: aks", "goto names the step 'aks'"),
+    "a goto into a parallel step": ("goto: tell", "goto: one", "goto names the step 'one'"),
+    "a goto that is a list": ("goto: ask", "goto: [ask]", "goto names the step ['ask']"),
+    "a no that leads to no step": ("on_reject: tell", "on_reject: tel", "on_reject names the step"),
+    "a next that is no step": ("next: claim", "next: end", "next names the step 'end'"),
+    "an unknown word on failure": ("on_failure: skip", "on_failure: stop", "abort or skip"),
+    "no word on failure": ("on_failure: skip", "on_failure:", "abort or skip"),
+    "the same inside a parallel step": ('on_failure: "abort"', "on_failure: fail", "abort or skip"),
+    "a step that does not say its type": (
+        "- id: ask\n    type: approval",
+        "- id: ask\n    kind: approval",
+        "'ask' has no type",
+    ),
+    "a condition nobody can read": ("when: value == 'gift'", "when: value = 'gift'", "when has to"),
+    "a condition on nothing there is": (
+        "when: value == 'gift'",
+        "when: kind == 'gift'",
+        "when has to",
+    ),
+    "a condition with a call there is not": (
+        "when: value == 'gift'",
+        "when: value.lower() == 'gift'",
+        "when has to",
+    ),
+    "a condition that is a yes": ("when: value == 'gift'", "when: yes", "when has to"),
+    "a condition on a number": ("when: value == 'gift'", "when: value != 3", "when has to"),
+    "a branch without its condition": (
+        "when: value == 'gift'",
+        "if: value == 'gift'",
+        "when has to",
+    ),
+    "a condition step without branches": (
+        '- id: look\n    type: condition\n    input: "{{ event.kind }}"\n    branches',
+        '- id: look\n    type: condition\n    input: "{{ event.kind }}"\n    choices',
+        "needs the setting branches",
+    ),
+    "a tool step that names no tool": (
+        "- id: claim\n    type: tool\n    tool_name",
+        "- id: claim\n    type: tool\n    tool",
+        "needs the setting tool_name",
+    ),
+    "an unknown trigger": ("type: hook", "type: event", "cron, hook or manual"),
+    "a hook that names no event": (
+        "type: hook\n    stream: platform\n    event_type",
+        "type: hook\n    stream: platform\n    event",
+        "needs the setting event_type",
+    ),
+    "a hook that names no stream": (
+        "type: hook\n    stream",
+        "type: hook\n    from",
+        "setting stream",
+    ),
+    "a cron without a schedule": (
+        "type: cron\n    cron",
+        "type: cron\n    at",
+        "needs the setting cron",
+    ),
+    "a match that is a word": ("match: {kind: new}", "match: new", "match has to"),
+    "a time with a unit": (
+        "timeout_seconds: 900",
+        "timeout_seconds: 15m",
+        "timeout_seconds has to",
+    ),
+    "a time in quotes": ("timeout_seconds: 900", 'timeout_seconds: "900"', "without quotes"),
+    "an empty time": ("timeout_seconds: 900", "timeout_seconds:", "timeout_seconds has to"),
+    "no time at all": ("timeout_seconds: 900", "timeout_seconds: 0", "from 1 up"),
+    "a yes for a time": ("timeout_seconds: 900", "timeout_seconds: yes", "timeout_seconds has to"),
+    "hours with a unit": ("hours: 1.5", "hours: 2d", "approval_timeout_hours has to"),
+    "retries in words": ("retry_count: 1", "retry_count: once", "retry_count has to"),
+    "fewer retries than none": ("retry_count: 1", "retry_count: -1", "a whole number from 0 up"),
+    "a limit in quotes": ("max_concurrent: 2", 'max_concurrent: "2"', "max_concurrent has to"),
+}
+
+
+def _line_of(part: str) -> int:
+    assert FLOW.count(part) == 1
+    return FLOW[: FLOW.index(part)].count("\n") + 1
+
+
+async def test_a_text_that_uses_all_of_it_rightly_is_saved(b):
+    await save(b, FLOW)
+    now = await read(b)
+    assert now["text"] == FLOW
+    assert not [said for said in now["problems"] if said.startswith("Line")]
+
+
+@pytest.mark.parametrize(("right", "wrong", "words"), OTHERWISE.values(), ids=OTHERWISE)
+async def test_a_text_that_would_run_otherwise_than_it_says_is_refused(b, right, wrong, words):
+    with pytest.raises(ManifestError) as refused:
+        await save(b, FLOW.replace(right, wrong))
+    assert refused.value.status_code == 422
+    [said] = refused.value.detail
+    assert words in said["msg"]
+    assert said["msg"].startswith(f"line {_line_of(right)}: ")
+    assert said["line"] == _line_of(right)
+    assert await run(b) == "evt", "the shipped text is still in force"
+
+
+@pytest.mark.parametrize(("right", "wrong", "words"), OTHERWISE.values(), ids=OTHERWISE)
+async def test_a_shipped_file_with_the_same_fault_loads_as_before(instance, right, wrong, words):
+    """A workflow that runs is not held for it: the page says it beside the text."""
+    text = FLOW.replace(right, wrong)
+    b = instance(text)
+    assert b.engine.get_workflow(WF) == replace(parse_workflow(yaml.safe_load(text)), source=text)
+    assert b.engine.edits.paused(WF) is None
+    now = await read(b)
+    assert (now["edited"], now["error"], now["locked"]) == (False, None, "")
+    [said] = [said for said in now["problems"] if words in said]
+    assert said.startswith(f"Line {_line_of(right)}: ")
+
+
+@pytest.mark.parametrize(
+    ("when", "works"),
+    [
+        ("value == 'gift' or value == 'sample'", True),
+        ("value in ['gift', 'sample']", True),
+        ("value not in ('sample', 'other')", True),
+        ("not value", True),
+        ("value[0] == 'g' and value != ''", True),
+        ("len(value) % 2 == 0", True),
+        ("3 < int(value) <= 12", True),
+        ("-float(value) < 1.5", True),
+        ("str(int(value) + 1) == '13'", True),
+        ("value in {'gift', 'sample'}", False),
+        ("value[:4] == 'gift'", False),
+        ("'gift' if value else ''", False),
+        ("f'{value}!' == 'gift!'", False),
+        ("value.startswith('gift')", False),
+        ("value.kind == 'gift'", False),
+        ("any(v == 'g' for v in value)", False),
+        ("value == 'gift' && value", False),
+        ("int(value, base=16) == 18", False),
+        ("value('gift')", False),
+        ("value == 12", False),
+        ("3 < value", False),
+        ("value is True", False),
+    ],
+)
+async def test_a_condition_that_is_never_true_is_refused(b, when, works):
+    """``value`` is always a text, and what the evaluator fails on is false."""
+    assert any(_eval_condition(when, value) for value in ("gift", "12", "")) is works
+    text = FLOW.replace("value == 'gift'", json.dumps(when))
+    if works:
+        await save(b, text)
+        return
+    with pytest.raises(ManifestError) as refused:
+        await save(b, text)
+    [said] = refused.value.detail
+    assert "when has to" in said["msg"]
+
+
+@pytest.mark.parametrize("guide", ["docs/AGENT_BUILDER.md", "templates/AGENT_BUILDER.md"])
+async def test_an_edit_takes_the_workflows_the_guide_shows(guide):
+    text = (Path(__file__).parents[3] / guide).read_text(encoding="utf-8")
+    shown = [e for e in re.findall(r"```yaml\n(.*?)```", text, re.DOTALL) if "\nsteps:" in f"\n{e}"]
+    assert shown
+    for example in shown:
+        whole = example if "id" in yaml.safe_load(example) else f"id: example\n{example}"
+        texts.parse(yaml.safe_load(whole)["id"], whole)
+
+
+async def test_every_place_that_named_a_renamed_step_is_named(b):
+    text = FLOW.replace("- id: tell", "- id: say")
+    with pytest.raises(ManifestError) as refused:
+        await save(b, text)
+    lines = [_line_of("goto: tell"), _line_of("on_reject: tell")]
+    assert [said["line"] for said in refused.value.detail] == lines
+
+
+async def test_a_line_that_comes_from_an_anchor_is_named_by_its_step(b):
+    shared = "x: &tool {type: tool, tool_name: create_task, on_failure: stop}\n"
+    text = shared + SHIPPED.replace("type: tool\n    tool_name: create_task", "<<: *tool")
+    with pytest.raises(ManifestError) as refused:
+        await save(b, text)
+    [said] = refused.value.detail
+    assert (said["line"], "abort or skip" in said["msg"]) == (10, True)
+
+
+async def test_a_shipped_text_with_such_a_fault_comes_back_as_the_shipped_one_only(instance):
+    b = instance(FLOW.replace("goto: ask", "goto: aks"))
+    await save(b, FLOW)
+    faulty = (await history(b))[-1]
+    await b.engine.texts.restore(WF, faulty["stamp"], ALICE)
+    assert (await read(b))["edited"] is False, "it runs as it did before anybody edited it"
+    await save(b, FLOW)
+    b.data = SHIPPED
+    await b.restart()
+    with pytest.raises(ManifestError) as refused:
+        await b.engine.texts.restore(WF, faulty["stamp"], ALICE)
+    assert "'aks'" in refused.value.detail[0]["msg"]
+    assert (await read(b))["text"] == FLOW
+
+
+async def test_after_a_refusal_the_last_good_edit_runs(b):
+    await save(b, says("new"))
+    with pytest.raises(ManifestError):
+        await save(b, says("newer").replace("steps:", "steps"))
+    assert await run(b) == "new evt"
+    await b.restart()
+    assert await run(b) == "new evt"
+
+
+async def test_another_event_of_a_stream_the_engine_reads_is_heard_at_once(b, vt):
+    await save(b, SHIPPED.replace("order.created", "order.paid"))
+    await b.publish(1)  # an order that was created
+    paid = {b"type": b"platform.order.paid", b"id": b"evt-paid", b"payload": b"{}"}
+    await b.hooks._dispatch(STREAM, b"9-0", paid, b.redis, GROUP)
+    await vt.run_until()
+    assert b.handled() == ["evt-paid"]
+
+
+async def test_the_streams_of_the_text_in_force_need_no_consumer(b):
+    """Redis is away, so the engine reads no stream: an edit of a step is still saved."""
+    b.engine.texts.streams = frozenset()
+    await save(b, says("new"))
+    assert await run(b) == "new evt"
+
+
+@pytest.mark.parametrize(
+    ("workflow_id", "status"),
+    [("another-flow", 404), ("../order-flow", 422), ("", 422), (".history", 422), ("a/b", 422)],
+)
+async def test_an_unknown_workflow(b, workflow_id, status):
+    stamp = "20260101T000000.000000Z"
+    for asked in (
+        b.engine.texts.save(workflow_id, says("new"), ALICE),
+        b.engine.texts.use_shipped(workflow_id, ALICE),
+        b.engine.texts.restore(workflow_id, stamp, ALICE),
+        b.engine.texts.document(workflow_id),
+        b.engine.texts.history(workflow_id),
+        b.engine.texts.version(workflow_id, stamp),
+    ):
+        with pytest.raises(ManifestError) as refused:
+            await asked
+        assert refused.value.status_code == status
+
+
+async def test_a_shipped_workflow_whose_id_is_a_path_is_not_written(instance, engine_config):
+    b = instance(SHIPPED.replace("id: order-flow", "id: ../../outside"))
+    with pytest.raises(ManifestError) as refused:
+        await b.engine.texts.save(
+            "../../outside", says("new").replace("order-flow", "../../outside"), ALICE
+        )
+    assert refused.value.status_code == 422
+    assert not list(engine_config.workspace.parent.rglob("outside.yaml"))
+    assert not (engine_config.workspace / "brain").exists()
+
+
+async def test_a_directory_that_is_a_link_is_not_written_through(b, tmp_path_factory):
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    (b.config.workspace / "brain").mkdir()
+    (b.config.workspace / "brain" / "workflows").symlink_to(elsewhere)
+    await b.restart()
+    with pytest.raises(ManifestError) as refused:
+        await save(b, says("new"))
+    assert refused.value.status_code == 422
+    assert "symbolic link" in refused.value.detail
+    assert (await read(b))["locked"] == refused.value.detail
+    assert list(elsewhere.iterdir()) == []
+    assert await run(b) == "evt"
+
+
+async def test_nothing_is_saved_where_the_history_is_a_link(b, tmp_path_factory):
+    """A save that could not be undone is refused; the edit there is stays in force."""
+    await save(b, says("new"))
+    kept = b.config.workspace / "brain" / "workflows" / ".history"
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    kept.rename(elsewhere / "history")
+    kept.symlink_to(elsewhere / "history")
+    await b.restart()
+    before = sorted(elsewhere.rglob("*"))
+    with pytest.raises(ManifestError) as refused:
+        await save(b, says("newer"))
+    assert refused.value.status_code == 422
+    assert "symbolic link" in refused.value.detail
+    assert sorted(elsewhere.rglob("*")) == before
+    assert await run(b) == "new evt"
+    [row] = await history(b)
+    assert (row["stamp"], row["in_force"]) == ("", True)
+
+
+async def test_a_full_disk_leaves_the_text_in_force(b):
+    await save(b, says("new"))
+    full = patch("robothor.engine.manifest_store.write_atomically", side_effect=OSError(28, "x"))
+    with full, pytest.raises(ManifestError) as refused:
+        await save(b, says("newer"))
+    assert refused.value.status_code == 422
+    assert "not writable" in refused.value.detail
+    assert await run(b) == "new evt"
+    assert [row["actor"] for row in await history(b)] == [ALICE, ""]
+
+
+# ─── Two people at once ──────────────────────────────────────────────
+
+
+async def test_of_two_saves_from_the_same_read_one_is_kept(b):
+    opened = (await read(b))["read_stamp"]
+    saved, refused = await asyncio.gather(
+        save(b, says("mine"), ALICE, written_from=opened),
+        save(b, says("yours"), BOB, written_from=opened),
+        return_exceptions=True,
+    )
+    assert saved is None
+    assert isinstance(refused, ManifestError)
+    assert refused.status_code == 409
+    assert "read it again" in str(refused.detail)
+    assert await run(b) == "mine evt"
+
+
+async def test_a_change_from_a_text_that_is_gone_is_refused(b):
+    opened = (await read(b))["read_stamp"]
+    await save(b, says("new"), written_from=opened)
+    first = (await history(b))[-1]["stamp"]
+    for late in (
+        b.engine.texts.restore(WF, first, BOB, written_from=opened),
+        b.engine.texts.use_shipped(WF, BOB, written_from=opened),
+    ):
+        with pytest.raises(ManifestError) as refused:
+            await late
+        assert refused.value.status_code == 409
+    assert await run(b) == "new evt"
+
+
+async def test_a_request_that_ends_early_leaves_file_and_engine_the_same(b, vt):
+    async def thread(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        result = fn(*args, **kwargs)
+        await asyncio.sleep(0)  # and the loop goes on meanwhile, as with a real one
+        return result
+
+    with patch("asyncio.to_thread", new=thread):  # ends before the clock's own patch does
+        saving = asyncio.create_task(save(b, says("new")))
+        while not edited_file(b).exists():
+            await asyncio.sleep(0)
+        saving.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await saving
+        await vt.settle()
+    assert await run(b) == "new evt"
+
+
+# ─── History ─────────────────────────────────────────────────────────
+
+
+async def test_the_first_version_is_the_shipped_one(b):
+    await save(b, says("one"), ALICE, reason="say one")
+    await save(b, says("two"), BOB)
+    rows = await history(b)
+    assert [(row["actor"], row["reason"], row["shipped"], row["in_force"]) for row in rows] == [
+        (BOB, "", False, True),
+        (ALICE, "say one", False, False),
+        ("", "", True, False),
+    ]
+    assert [row["chars"] for row in rows] == [len(says("two")), len(says("one")), len(SHIPPED)]
+    assert all(row["at"] and row["stamp"] for row in rows)
+    assert await text_of(b, rows[-1]) == SHIPPED
+    assert set(rows[0]) == {"stamp", "actor", "at", "reason", "chars", "shipped", "in_force"}
+    assert set(await b.engine.texts.version(WF, rows[0]["stamp"])) == {
+        *("stamp", "actor", "at", "reason", "shipped", "text")
+    }
+
+
+async def test_a_restored_version_runs_next_and_is_a_version_itself(b):
+    await save(b, says("one"), ALICE)
+    await save(b, says("two"), ALICE)
+    one = (await history(b))[1]
+    await b.engine.texts.restore(WF, one["stamp"], BOB)
+    assert await run(b) == "one evt"
+    newest, *before = await history(b)
+    assert len(before) == 3
+    assert (newest["actor"], newest["in_force"]) == (BOB, True)
+    assert newest["reason"] == "Restored an earlier version"
+
+
+async def test_the_first_edit_can_be_undone_from_the_history(b):
+    await save(b, says("new"))
+    await b.engine.texts.restore(WF, (await history(b))[-1]["stamp"], ALICE)
+    assert await run(b) == "evt"
+    assert (await read(b))["edited"] is False, "it is the shipped text again"
+
+
+async def test_using_the_shipped_version_takes_the_edit_away(b):
+    await save(b, says("new"))
+    await b.engine.texts.use_shipped(WF, BOB)
+    assert await run(b) == "evt"
+    assert not edited_file(b).exists()
+    newest = (await history(b))[0]
+    assert (newest["actor"], newest["shipped"], newest["in_force"]) == (BOB, True, True)
+
+    b.data = says("newer shipped")
+    await b.restart()
+    assert await run(b) == "newer shipped evt", "and updates reach it again"
+
+
+async def test_using_the_shipped_version_when_it_is_in_use_changes_nothing(b):
+    await b.engine.texts.use_shipped(WF, ALICE)
+    assert await history(b) == []
+
+
+async def test_what_an_update_shipped_is_kept_before_the_next_edit(b):
+    await save(b, says("one"))
+    await b.engine.texts.use_shipped(WF, ALICE)
+    b.data = says("newer shipped")
+    await b.restart()
+    in_force = (await history(b))[0]
+    assert (in_force["stamp"], in_force["actor"], in_force["shipped"]) == ("", "", True)
+    assert in_force["in_force"] is True
+    await save(b, says("two"))
+    rows = await history(b)
+    assert [row["shipped"] for row in rows] == [False, True, True, False, True]
+    assert await text_of(b, rows[1]) == says("newer shipped")
+
+
+async def test_a_text_changed_on_the_disk_is_kept_before_it_is_replaced(b):
+    await save(b, says("one"))
+    edited_file(b).write_text(says("by hand"))
+    await save(b, says("two"), BOB)
+    rows = await history(b)
+    assert [row["actor"] for row in rows] == [BOB, "", ALICE, ""]
+    assert await text_of(b, rows[1]) == says("by hand")
+
+
+async def test_fifty_versions_are_kept(b):
+    for n in range(55):
+        await save(b, says(str(n)))
+    rows = await history(b)
+    assert len(rows) == 50
+    assert await text_of(b, rows[-1]) == says("5")
+    folder = b.config.workspace / "brain" / "workflows" / ".history" / WF
+    assert len(list(folder.iterdir())) == 50
+
+
+@pytest.mark.parametrize("stamp", ["../order-flow", "", "20260101T000000.000000Z/../x", "latest"])
+async def test_a_version_that_is_no_stamp(b, stamp):
+    await save(b, says("new"))
+    for asked in (b.engine.texts.version(WF, stamp), b.engine.texts.restore(WF, stamp, ALICE)):
+        with pytest.raises(ManifestError) as refused:
+            await asked
+        assert refused.value.status_code == 422
+
+
+async def test_a_version_that_is_not_there(b):
+    with pytest.raises(ManifestError) as refused:
+        await b.engine.texts.restore(WF, "20260101T000000.000000Z", ALICE)
+    assert refused.value.status_code == 404
+
+
+async def test_an_earlier_version_the_engine_can_no_longer_use_is_not_restored(b):
+    """Its stream was read when it was saved; the agent that needed it is gone since."""
+    b.engine.texts.streams = frozenset({"platform", "billing"})
+    await save(b, SHIPPED.replace("stream: platform", "stream: billing"))
+    await save(b, says("new"))
+    b.engine.texts.streams = frozenset({"platform"})
+    billing = (await history(b))[1]
+    with pytest.raises(ManifestError) as refused:
+        await b.engine.texts.restore(WF, billing["stamp"], ALICE)
+    [said] = refused.value.detail
+    assert "'billing'" in said["msg"]
+    assert await run(b) == "new evt"
+
+
+# ─── What the page and the main agent read ───────────────────────────
+
+
+async def test_it_reads_the_text_in_force_who_saved_it_and_the_shipped_one(b):
+    before = await read(b)
+    assert before == {
+        "workflow_id": WF,
+        "text": SHIPPED,
+        "read_stamp": before["read_stamp"],
+        "edited": False,
+        "last_change": None,
+        "shipped_text": SHIPPED,
+        "newer_shipped": False,
+        "problems": before["problems"],
+        "error": None,
+        "locked": "",
+    }
+    await save(b, says("new"), reason="say new", written_from=before["read_stamp"])
+    now = await read(b)
+    assert (now["text"], now["edited"], now["shipped_text"]) == (says("new"), True, SHIPPED)
+    assert now["last_change"] == (await history(b))[0]
+    assert (now["last_change"]["actor"], now["last_change"]["reason"]) == (ALICE, "say new")
+    assert now["newer_shipped"] is False
+    assert now["read_stamp"] != before["read_stamp"]
+
+
+async def test_a_newer_shipped_version_is_named_beside_the_edit(b):
+    await save(b, says("new"))
+    b.data = says("newer shipped")
+    await b.restart()
+    now = await read(b)
+    assert now["newer_shipped"] is True
+    assert (now["text"], now["shipped_text"]) == (says("new"), says("newer shipped"))
+    await save(b, says("both"), BOB)
+    assert (await read(b))["newer_shipped"] is False, "saved with that one in sight"
+    await b.restart()
+    assert (await read(b))["newer_shipped"] is False
+
+
+async def test_going_back_to_before_an_update_does_not_hide_the_update(b):
+    await save(b, says("one"))
+    b.data = says("newer shipped")
+    await b.restart()
+    await save(b, says("two"))
+    two, one, shipped_then = await history(b)
+    for version, runs, newer in (
+        (one, "one evt", True),
+        (two, "two evt", False),
+        (shipped_then, "evt", True),
+    ):
+        await b.engine.texts.restore(WF, version["stamp"], ALICE)
+        assert await run(b) == runs
+        assert (await read(b))["newer_shipped"] is newer
+        await b.restart()
+        assert (await read(b))["newer_shipped"] is newer
+    await b.engine.texts.use_shipped(WF, ALICE)
+    assert await run(b) == "newer shipped evt"
+    assert (await read(b))["newer_shipped"] is False
+
+
+async def test_an_edit_changed_on_the_disk_has_no_known_author(b):
+    await save(b, says("new"))
+    edited_file(b).write_text(says("by hand"))
+    await b.restart()
+    now = await read(b)
+    assert (now["text"], now["edited"]) == (says("by hand"), True)
+    assert (now["last_change"]["actor"], now["last_change"]["stamp"]) == ("", "")
+    assert now["last_change"]["at"]
+
+
+async def test_a_tool_an_update_removed_is_named_and_the_edit_stays(b):
+    tools = b.engine.runner.registry.registered_tool_names
+    tools.return_value = {"create_task"}
+    await save(b, says("new"))
+    assert (await read(b))["problems"] == []
+    await b.restart()
+    b.engine.runner.registry.registered_tool_names.return_value = {"another_tool"}
+    now = await read(b)
+    assert now["text"] == says("new")
+    [problem] = now["problems"]
+    assert "'claim'" in problem
+    assert "'create_task'" in problem
+
+
+async def test_an_agent_that_does_not_exist_is_named(b):
+    parallel = "  - id: ask\n    type: parallel\n    parallel_steps:\n"
+    parallel += "      - {id: one, type: agent, agent_id: example-agent, message: go}\n"
+    await save(b, SHIPPED + parallel)
+    [problem] = [p for p in (await read(b))["problems"] if "agent" in p]
+    assert "'one'" in problem
+    assert "'example-agent'" in problem
+
+
+async def test_a_schedule_set_on_the_page_is_named_when_the_text_has_another(instance):
+    b = instance(SCHEDULED)
+    await b.engine.edits.set_schedule(WF, "30 14 * * *", "UTC", ALICE)
+    [problem] = [p for p in (await read(b))["problems"] if "schedule" in p]
+    assert "30 14 * * *" in problem

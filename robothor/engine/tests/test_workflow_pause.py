@@ -123,15 +123,23 @@ def vt(kept: Kept) -> Any:
 
 
 class Instance(Burst):
-    """One engine over an instance's files; ``restart`` loads them into a new engine."""
+    """One engine over an instance's files; ``restart`` loads them into a new engine.
 
-    def __init__(self, engine_config: Any, vt: Any, data: dict[str, Any]) -> None:
-        directory = engine_config.workspace / "docs" / "workflows"
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / f"{data['id']}.yaml").write_text(yaml.safe_dump(data))
+    ``data`` is the shipped workflow, or its file's text.
+    """
+
+    def __init__(self, engine_config: Any, vt: Any, data: dict[str, Any] | str) -> None:
+        text = data if isinstance(data, str) else yaml.safe_dump(data)
+        self.shipped = engine_config.workspace / "docs" / "workflows" / f"{WF}.yaml"
+        self.shipped.parent.mkdir(parents=True, exist_ok=True)
+        self.shipped.write_text(text)
         self.data = data
-        super().__init__(engine_config, vt, data)
-        self.engine.load_workflows(directory)
+        super().__init__(engine_config, vt, yaml.safe_load(text))
+        self.engine.load_workflows(self.shipped.parent)
+
+    def new_hooks(self) -> Any:
+        self.engine.texts.streams = frozenset({"platform"})
+        return super().new_hooks()
 
     async def pause(self, by: str = ALICE) -> None:
         await self.engine.edits.pause(WF, by)

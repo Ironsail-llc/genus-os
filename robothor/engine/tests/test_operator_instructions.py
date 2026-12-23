@@ -459,12 +459,14 @@ def test_a_save_never_writes_through_a_linked_version_file(
 ):
     from datetime import UTC, datetime
 
+    from robothor.engine import text_history
+
     outside = tmp_path_factory.mktemp("outside")
     (outside / "target.txt").write_text("Untouched.")
     (outside / "target.json").write_text("Untouched.")
     moment = datetime(2026, 1, 1, tzinfo=UTC)
-    monkeypatch.setattr(store, "_now", lambda: moment)
-    stamp = store._stamp(moment)
+    monkeypatch.setattr(text_history, "now", lambda: moment)
+    stamp = text_history.stamp_of(moment)
     _history(workspace).mkdir(parents=True)
     (_history(workspace) / f"{stamp}.md").symlink_to(outside / "target.txt")
     (_history(workspace) / f"{stamp}.json").symlink_to(outside / "target.json")

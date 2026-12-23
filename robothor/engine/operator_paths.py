@@ -1,10 +1,13 @@
-"""Which files hold an agent's standing instructions, so no agent tool writes them.
+"""Which files an owner or admin keeps through Genus, so no agent tool writes them.
 
 ``brain/agents/<id>.d/operator.md`` is in every prompt of that agent, and the
 ``.history/`` beside it says who wrote it. Both change through
-:mod:`robothor.engine.operator_instructions` only, which keeps every version and
-the name of who saved it. So a tool that writes files or runs commands is
-refused them, whatever the agent and whoever asks. Reading them stays allowed.
+:mod:`robothor.engine.operator_instructions` only. Everything in
+``brain/workflows/`` says what a workflow does, whether it is paused and when it
+runs, and changes through :mod:`robothor.engine.workflow_control` only. Both keep
+who saved it and, of a text, every version. So a tool that writes files or runs
+commands is refused them, whatever the agent and whoever asks. Reading them stays
+allowed.
 
 It follows :mod:`robothor.engine.plugin_paths`: a command is judged by what it
 says. One that names the files, by path, variable, link or wildcard, may only
@@ -52,10 +55,15 @@ _NAME = re.compile(
 )
 #: What makes such a name an agent's: its ``.d``, or the directories above it.
 _WHERE = re.compile(r"\.d(?![\w.-])|\b(?:brain|agents)\b", re.IGNORECASE)
-#: The engine's own code for them, which takes any name for who saved.
-_STORE = re.compile(
-    r"\w\.operator_instructions\b|\bimport\b[\w\s,()]{0,200}?\boperator_instructions\b"
+#: What a name follows that does not say which directory it is in.
+_ALONE = r"(?:^|[^\w./)\]-]|[^\w.-]/)(?:\.{1,2}/)*"
+#: ``brain/workflows``, also in parts: ``Path("brain") / "workflows"``.
+_WORKFLOWS = re.compile(
+    rf"""{_ALONE}brain(?:/+|['"][\s,/()+]{{1,10}}['"]/?)workflows(?![\w.-])""", re.IGNORECASE
 )
+#: The engine's own code for them, which takes any name for who saved.
+_CODE = r"(?:operator_instructions|workflow_edits|workflow_texts|text_history)\b"
+_STORE = re.compile(rf"\w\.{_CODE}|\bimport\b[\w\s,()]{{0,200}}?\b{_CODE}")
 
 #: Commands that change the shell and no file.
 _SHELL = frozenset({"cd", "pushd", "popd", "export", "for", "read", "fi", "exit"})
@@ -68,8 +76,9 @@ _GREPS = frozenset({"grep", "egrep", "fgrep"})
 _INTO = re.compile(r"-\w*[rR]\w*|--.*recurs.*|recurse")
 #: The options that say which names a search is for.
 _FOR_NAMES = frozenset({"-name", "-iname", "--include", "-g", "--glob"})
-#: What a search sees of them: the files, one of the history, an ``<id>.d``.
-_FOUND = (*_FILES, "20260101t000000.000000z.json", "x.d")
+#: What a search sees of them: the files, one of the history, the directories.
+#: Beside these, the names in ``brain/workflows`` (:func:`_set`).
+_FOUND = (*_FILES, "20260101t000000.000000z.json", "x.d", "workflows")
 #: A variable that is set, to no more than a path can have.
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=\S.{0,4096}", re.DOTALL)
 #: ``$(…)``, ``<(…)`` or backticks, with no other of them inside.
@@ -89,13 +98,14 @@ def _refused() -> dict[str, Any]:
 
     return refusal(
         "Refused: this could change an agent's standing instructions "
-        "(brain/agents/<id>.d/operator.md) or their history, which no file tool and no command "
-        "may do. To read them, use read_file or cat. To change other files, name only those.",
+        "(brain/agents/<id>.d/operator.md), what is set for a workflow (brain/workflows) or the "
+        "history of these, which no file tool and no command may do. To read them, use read_file "
+        "or cat. To change other files, name only those.",
         gate="policy",
         name="operator_instructions",
         unlock=(
-            "an owner or admin changes them in the agent's panel in the dashboard, or asks the "
-            "main agent for it in the chat"
+            "an owner or admin changes them in the dashboard, in the agent's panel or under "
+            "Automations, or asks the main agent for it in the chat"
         ),
     )
 
@@ -104,41 +114,59 @@ def _refused() -> dict[str, Any]:
 
 
 class _Place(NamedTuple):
-    """``brain/agents`` in one spelling, and the ``<id>.d`` that are in it. In
+    """``brain/agents`` in one spelling and the ``<id>.d`` that are in it, or
+    ``brain/workflows``, which is theirs as a ``whole``, and the files in that. In
     lower case, for a disk that does not tell the two apart."""
 
     parts: tuple[str, ...]
-    agents: tuple[str, ...]
+    names: tuple[str, ...]
+    whole: bool = False
 
 
 def _places() -> list[_Place]:
-    """``brain/agents`` as written, with links followed, and as a sandbox sees it."""
+    """Both directories as written, with links followed, and as a sandbox sees them."""
     from robothor.engine import manifest_store
     from robothor.engine.sandbox import SANDBOX_WORKDIR
 
-    path = manifest_store.workspace() / "brain" / "agents"
-    agents = tuple(found.name.lower() for found in path.glob("*.d"))
-    spelled = (os.path.normpath(path), os.path.realpath(path), f"{SANDBOX_WORKDIR}/brain/agents")
-    return [_Place(Path(one.lower()).parts, agents) for one in dict.fromkeys(spelled)]
+    brain, places = manifest_store.workspace() / "brain", []
+    for path, those, whole in ((brain / "agents", "*.d", False), (brain / "workflows", "*", True)):
+        names = tuple(found.name.lower() for found in path.glob(those))
+        sandboxed = f"{SANDBOX_WORKDIR}/brain/{path.name}"
+        spelled = dict.fromkeys((os.path.normpath(path), os.path.realpath(path), sandboxed))
+        places += [_Place(Path(one.lower()).parts, names, whole) for one in spelled]
+    return places
 
 
 def _kind(path: str, places: Iterable[_Place]) -> str:
-    """``file`` for the text and its history, ``directory`` for the ``<id>.d``
-    they are in, ``above`` for a directory over that, else ``""``. A wildcard
-    counts for what it can match."""
+    """``file`` for one of the files, ``directory`` for the one they are in, ``above``
+    for one over that, else ``""``. A wildcard counts for what it can match."""
     parts = Path(path.lower()).parts
-    for root, agents in places:
-        if not all(map(fnmatchcase, root, parts)):
-            continue
-        if len(parts) <= len(root):
-            return "above"
-        agent, *rest = parts[len(root) :]
-        if agent.endswith(".d") or any(fnmatchcase(name, agent) for name in agents):
-            if not rest:
-                return "directory"
-            if any(fnmatchcase(name, rest[0]) for name in _FILES):
-                return "file"
+    kinds = {_kind_in(place, parts) for place in places}
+    return next((kind for kind in ("file", "directory", "above") if kind in kinds), "")
+
+
+def _kind_in(place: _Place, parts: tuple[str, ...]) -> str:
+    root = place.parts
+    if not all(map(fnmatchcase, root, parts)):
+        return ""
+    if place.whole and len(parts) >= len(root):
+        # `brain/*` is read or copied as `brain` is.
+        directory = "directory" if parts[-1] == root[-1] else "above"
+        return "file" if len(parts) > len(root) else directory
+    if len(parts) <= len(root):
+        return "above"
+    agent, *rest = parts[len(root) :]
+    if agent.endswith(".d") or any(fnmatchcase(name, agent) for name in place.names):
+        if not rest:
+            return "directory"
+        if any(fnmatchcase(name, rest[0]) for name in _FILES):
+            return "file"
     return ""
+
+
+def _set(places: Iterable[_Place]) -> set[str]:
+    """The names of what is in ``brain/workflows``."""
+    return {name for place in places if place.whole for name in place.names}
 
 
 def path_refusal(path: str | os.PathLike[str]) -> dict[str, Any] | None:
@@ -212,8 +240,12 @@ class _Reading:
     def changes(self, command: str, cwd: str | None) -> bool:
         """Whether *command* may change them."""
         self.read(command, cwd)
+        if self.refused or not self.writes:
+            return self.refused
+        # The command as it is: a path in parts is known by its quotes.
+        named = self.named or bool(_WORKFLOWS.search(command))
         text = _VARIABLE.sub("$", " ".join(self.said))
-        return self.refused or (self.writes and (self.named or _says(text, near=self.near)))
+        return named or _says(text, self.places, near=self.near)
 
     def read(self, command: str, cwd: str | None) -> bool:
         """Goes through *command*; True when it prints what a search turned up."""
@@ -256,7 +288,8 @@ class _Reading:
         holds = given or not self.found.isdisjoint(plain)
         if step.before.endswith("<") and len(words) == 1:
             return out or holds
-        through = bool(kinds & {"directory", "above"}) and not _looks_for_others(verb, words)
+        others = _looks_for_others(verb, words, self.places)
+        through = bool(kinds & {"directory", "above"}) and not others
         if verb == "read" or "xargs" in words:
             fed = fed or holds or any(map(self._pours, steps))
         if verb == "read" and fed:
@@ -363,7 +396,7 @@ def _searches_here(verb: str | None, args: list[str]) -> bool:
     return (verb == "ls" and told == 0) or (verb in _GREPS | {"rg"} and told < 2)
 
 
-def _looks_for_others(verb: str | None, segment: list[str]) -> bool:
+def _looks_for_others(verb: str | None, segment: list[str], places: list[_Place]) -> bool:
     """A search (``find``, ``grep -r``) for names that none of theirs fits, or a
     ``grep`` that goes into no directory."""
     started = _FIND_WRITES & set(segment)  # by a `find`, which does the searching
@@ -373,7 +406,7 @@ def _looks_for_others(verb: str | None, segment: list[str]) -> bool:
     names = [name.lower() for option, name in pairwise(words) if option in _FOR_NAMES]
     if not names or {"!", "-not"} & set(segment):
         return False
-    return not any(fnmatchcase(own, name) for own in _FOUND for name in names)
+    return not any(fnmatchcase(own, name) for own in {*_FOUND, *_set(places)} for name in names)
 
 
 def _takes(
@@ -397,11 +430,14 @@ def _takes(
     return "directory" in kinds or bool(_kinds(over, here, places) - {""})
 
 
-def _says(text: str, *, near: bool) -> bool:
+def _says(text: str, places: list[_Place], *, near: bool) -> bool:
     """Whether *text* names the files, or the engine's own code for them. *near*:
     it is also given a directory they are in."""
     name = _NAME.search(text) and (near or _WHERE.search(text))
-    return bool(name or _STORE.search(text))
+    if (those := _set(places)) and (near or "brain" in text.lower()):
+        one = "|".join(map(re.escape, those))
+        name = name or re.search(rf"{_ALONE}(?:{one})(?![\w.(-])", text, re.IGNORECASE)
+    return bool(name or _WORKFLOWS.search(text) or _STORE.search(text))
 
 
 def code_refusal(code: str, *, cwd: str | None = None) -> dict[str, Any] | None:
@@ -409,8 +445,9 @@ def code_refusal(code: str, *, cwd: str | None = None) -> dict[str, Any] | None:
     command that may change them, else None. The text does not say what it does
     with a name, so a snippet that only reads is refused too. Reads the disk, as
     :func:`command_refusal` does."""
-    kinds = _kinds(_STRING_LITERAL.findall(code), cwd or str(Path.cwd()), _places())
-    if kinds & {"file", "directory"} or _says(code, near="above" in kinds):
+    places = _places()
+    kinds = _kinds(_STRING_LITERAL.findall(code), cwd or str(Path.cwd()), places)
+    if kinds & {"file", "directory"} or _says(code, places, near="above" in kinds):
         return _refused()
     refusals = (command_refusal(command, cwd=cwd) for command in _commands(code))
     return next(filter(None, refusals), None)

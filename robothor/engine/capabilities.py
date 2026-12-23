@@ -21,7 +21,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from robothor.engine.tools.constants import MAIL_REPLY_TOOL, MAIL_SEND_TOOL
+from robothor.engine.tools.constants import (
+    MAIL_REPLY_TOOL,
+    MAIL_SEND_TOOL,
+    OPERATOR_ACCESS_TOOLS,
+    OPERATOR_ACCESS_UNLOCK,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -113,7 +118,7 @@ _SPECS: tuple[_Spec, ...] = (
     _Spec("send_mail", "send and reply to email", (MAIL_SEND_TOOL, MAIL_REPLY_TOOL)),
     _Spec(
         "operator_access",
-        "correct an agent through its standing instructions, pause or reschedule a workflow",
+        "correct an agent through its standing instructions, edit, pause or reschedule a workflow",
         (
             "read_agent_instructions",
             "update_agent_instructions",
@@ -121,6 +126,9 @@ _SPECS: tuple[_Spec, ...] = (
             "pause_workflow",
             "resume_workflow",
             "reschedule_workflow",
+            "read_workflow",
+            "edit_workflow",
+            "restore_workflow",
         ),
         True,
     ),
@@ -133,6 +141,8 @@ def _grant_unlock(facts: Facts, tool: str) -> tuple[str, str]:
 
     from robothor.engine.tools.constants import OPT_IN_TOOLS, SPAWN_TOOLS
 
+    if tool in OPERATOR_ACCESS_TOOLS and facts.agent_id != "main":
+        return "operator_access", OPERATOR_ACCESS_UNLOCK
     path = f"docs/agents/{facts.agent_id}.yaml"
     denied_by = next((p for p in facts.tools_denied if fnmatch(tool, p)), None)
     if denied_by == tool:
@@ -156,6 +166,8 @@ def _grant_unlock(facts: Facts, tool: str) -> tuple[str, str]:
 def manifest_unlock(agent_config: AgentConfig | None, tool_name: str) -> str:
     """The unlock sentence for a tool outside this agent's grant."""
     if agent_config is None:
+        if tool_name in OPERATOR_ACCESS_TOOLS:
+            return OPERATOR_ACCESS_UNLOCK
         return f"an operator adds '{tool_name}' to the agent's tools_allowed"
     return _grant_unlock(_manifest_facts(agent_config), tool_name)[1]
 

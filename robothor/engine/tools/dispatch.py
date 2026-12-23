@@ -14,6 +14,7 @@ import httpx
 from robothor.constants import DEFAULT_TENANT
 from robothor.engine.capability_tier import current_run_tier
 from robothor.engine.private_recall import current_private_reader
+from robothor.engine.tools.constants import OPERATOR_ACCESS_TOOLS, OPERATOR_ACCESS_UNLOCK
 from robothor.engine.tools.response_failure import http_status_failure, tool_response_failure
 from robothor.engine.wrapped_call import MalformedToolCallError
 
@@ -675,6 +676,8 @@ def _rbac_unlock(user_role: str, name: str, denied: str) -> str:
             "not by its rank. An owner changes that rule: an allow row for role "
             f"'{role}' and '{name}' in role_permissions"
         )
+    if name in OPERATOR_ACCESS_TOOLS:
+        return OPERATOR_ACCESS_UNLOCK
     return (
         f"Your role here is '{role}', which may not use '{name}'. An owner or admin can "
         "do it, or grant that role the tool (a role_permissions allow row)"

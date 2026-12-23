@@ -81,18 +81,30 @@ timeout_seconds: 1800
 steps:
   - id: analyze
     type: agent
-    agent: improvement-analyst
+    agent_id: improvement-analyst
+    message: Look for improvements and create a task for each.
     on_failure: abort
+
+  - id: open_tasks
+    type: tool
+    tool_name: list_tasks
+    tool_args:
+      assignedToAgent: overnight-pr
+      status: TODO
 
   - id: check_tasks
     type: condition
-    condition: "has_tasks(assignedToAgent='overnight-pr', status='TODO')"
-    if_true: create_prs
-    if_false: done
+    input: "{{ steps.open_tasks.tool_output.count }}"
+    branches:
+      - when: "int(value) > 0"
+        goto: create_prs
+      - otherwise: true
+        goto: done
 
   - id: create_prs
     type: agent
-    agent: overnight-pr
+    agent_id: overnight-pr
+    message: Open a pull request for each of your tasks.
     on_failure: skip
 
   - id: done

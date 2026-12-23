@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine.refusal import refusal_fields
+from robothor.engine.tools.constants import OPERATOR_ACCESS_TOOLS, OPERATOR_ACCESS_UNLOCK
 from robothor.engine.wrapped_call import inner_call
 
 if TYPE_CHECKING:
@@ -132,6 +133,8 @@ def _gate_for(verdict: ToolVerdict, tool: str, config: AgentConfig | None) -> tu
                 "an operator can change or remove the hook"
             ),
         )
+    if guardrail == "rbac" and tool in OPERATOR_ACCESS_TOOLS:
+        return "role", "rbac", OPERATOR_ACCESS_UNLOCK
     if guardrail == "rbac":
         role = getattr(config, "service_role", "") or "service"
         return (

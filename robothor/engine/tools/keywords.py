@@ -660,7 +660,7 @@ TOOL_HINTS: dict[str, ToolHint] = {
     "restore_agent_instructions": ToolHint(
         keywords=("undo", "revert", "earlier"),
     ),
-    # ── When a workflow runs ──────────────────────────────────────────
+    # ── When a workflow runs, and what it does ────────────────────────
     "pause_workflow": ToolHint(
         keywords=("stop", "hold", "suspend", "disable", "halt", "workflow"),
     ),
@@ -669,6 +669,15 @@ TOOL_HINTS: dict[str, ToolHint] = {
     ),
     "reschedule_workflow": ToolHint(
         keywords=("schedule", "time", "later", "earlier", "cron", "hour", "workflow"),
+    ),
+    "read_workflow": ToolHint(
+        keywords=("text", "step", "steps", "yaml", "definition", "version", "workflow"),
+    ),
+    "edit_workflow": ToolHint(
+        keywords=("change", "update", "rewrite", "step", "message", "text", "workflow"),
+    ),
+    "restore_workflow": ToolHint(
+        keywords=("undo", "revert", "earlier", "back", "version", "shipped", "workflow"),
     ),
 }
 

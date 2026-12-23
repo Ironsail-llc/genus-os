@@ -26,7 +26,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 
 from robothor.engine.manifest_store import ManifestError
-from robothor.engine.operator_instructions import OperatorTextRequest, safe_stamp
+from robothor.engine.operator_instructions import OperatorTextRequest  # noqa: TC001 - FastAPI
+from robothor.engine.text_history import safe_stamp
 from routers import agent_manifests as manifests
 from routers._audit import audited
 from routers._operator import require_tenant_admin

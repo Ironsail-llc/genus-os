@@ -1900,8 +1900,52 @@ audit log has the same events as for the page.
 
 **Which to use.** `pause_workflow` stops a workflow from starting;
 `run_workflow` starts one run now, and is refused while the workflow is paused.
-To change what a workflow does, change its file. See
+To change what a workflow does, use `edit_workflow`, below. See
 [Agents](enterprise/04-agents.md#pausing-running-and-rescheduling-a-workflow).
+
+### Changing a workflow: `read_workflow`, `edit_workflow`, `restore_workflow`
+
+**Edit**, **History** and **Restore** under **Automations**, for the same people
+and with the same check at every call as the three tools above. Migration 201
+denies them to the `service`, `user` and `member` roles.
+
+- `read_workflow(workflow_id)`: the `text` in force, which is the YAML with the
+  workflow's triggers and steps; who edited it and why; whether a newer version
+  has shipped under that edit, and how to use that one; up to ten
+  `earlier_versions`; and a `read_stamp`, which the other two ask for. `problems`
+  says what will fail or be passed over when the text runs, such as a step whose
+  tool or agent is not there. A text that holds something
+  shaped like a password or a key is not returned: the model would see it blanked
+  out and save it that way. It can still be edited in the dashboard.
+- `edit_workflow(workflow_id, text, reason, read_stamp)`: the whole new text, and
+  one sentence that says why. The next run uses it; a run that is going finishes
+  on the text it began with. It is refused, with the reason and where there is
+  one the line, when the text does not load, would run otherwise than it says
+  (a `goto` to a step that is not there, a time with a unit), has another `id` or
+  listens to a stream of events the engine does not read yet, and when somebody
+  changed the text since that read.
+- `restore_workflow(workflow_id, version, read_stamp)`: an earlier version again,
+  saved as a new one, or with the version `shipped` the text the workflow ships
+  with now, in place of the edit. It too is refused when somebody changed the text
+  since.
+
+An edit and a restore answer what the page shows for the workflow afterwards, and
+the `problems` of the text. The audit log has them as `workflow.edit`, with the
+number of characters, `workflow.restore`, with the version, and
+`workflow.use_shipped`, never the text.
+
+An edit is a copy that is used in place of the workflow's file; the file stays as
+it is ([Agent Builder](AGENT_BUILDER.md#what-an-admin-can-set-without-editing-the-file)).
+Its steps run as those of the shipped text do, as `service:workflow:<workflow id>`
+with the `service` role: they can call any tool that role may use and start any
+agent. So whoever may edit a workflow decides what the engine does under that role.
+
+**Which to use.** Use `edit_workflow` for what starts a workflow, for its steps,
+and for what a step tells its agent. For another time only, use
+`reschedule_workflow`: the workflow keeps its shipped text, and with it what
+updates change. What an agent should do every time, in the chat as well, belongs
+in its standing instructions (`update_agent_instructions`, below). A new workflow
+is a file in `docs/workflows/`, which none of these tools adds.
 
 ### Correcting an agent: `read_agent_instructions`, `update_agent_instructions`, `restore_agent_instructions`
 
@@ -1959,8 +2003,10 @@ run, never the text.
 `desktop_launch`, the commands of an experiment or a coding job and the shell of
 `deep_reason` are refused `brain/agents/<id>.d/operator.md` and its `.history/`,
 for every agent and whoever asks (gate `policy`, name `operator_instructions`,
-`robothor/engine/operator_paths.py`). `read_file` reads them, and other files in
-the same directory are written as before. A command is judged by what it says:
+`robothor/engine/operator_paths.py`). The same holds for everything in the
+instance's `brain/workflows/`, which is what an owner or admin set for a workflow.
+`read_file` reads them, and other files in an agent's `.d` directory are written
+as before. A command is judged by what it says:
 
 - One that names them, by path, variable, link, wildcard or after a `cd`, may
   only read (`cat`, `grep`, `ls` and the like). A redirect or a copy in the same
@@ -1989,8 +2035,9 @@ These are the usual ways, and not all of them. What is not seen:
   runs inside the engine
   ([below](#whose-memory-every-entry-point-acts-as-the-callers-tenant)).
 
-Such a change is shown as "changed outside Genus", at once and without a name, and
-Restore undoes it, unless the script rewrote every kept version as well. Give
+Such a change is shown as "changed outside Genus", without a name, and Restore
+undoes it, unless the script rewrote every kept version as well. That of an agent
+counts and is shown at once, that of a workflow from the engine's next start. Give
 these tools only to agents you trust with that.
 
 **Which to use.** Use `update_agent_instructions` for what an agent should do
@@ -2663,7 +2710,7 @@ agent's own allow-set is the authoritative answer. The families:
 | Child tenants | [`org_overview`, and `tenant` / `dry_run` on CRM and run tools](#child-tenants-org_overview-the-tenant-argument-and-dry_run) |
 | A child company's own tools | [`org_tools`, `org_tool_read`, `org_tool_write`](#a-child-companys-own-tools-org_tools-org_tool_read-org_tool_write) |
 | Sub-agents | `spawn_agent`, `spawn_agents` (only with `can_spawn_agents`) |
-| Workflows | [`list_workflows`, `run_workflow`, `workflow_runs`](#workflows-list_workflows-run_workflow-workflow_runs), and the main agent's [`pause_workflow`, `resume_workflow`, `reschedule_workflow`](#pausing-and-rescheduling-a-workflow-pause_workflow-resume_workflow-reschedule_workflow) |
+| Workflows | [`list_workflows`, `run_workflow`, `workflow_runs`](#workflows-list_workflows-run_workflow-workflow_runs), and the main agent's [`pause_workflow`, `resume_workflow`, `reschedule_workflow`](#pausing-and-rescheduling-a-workflow-pause_workflow-resume_workflow-reschedule_workflow) and [`read_workflow`, `edit_workflow`, `restore_workflow`](#changing-a-workflow-read_workflow-edit_workflow-restore_workflow) |
 | Workspaces | [`room_create`, `room_update`, `room_list`, `room_read`, …](#workspaces-room_) (the main agent's) |
 | Vision | `view_image`, `analyze_image` (image files — see above); `look`, `who_is_here` (a real camera) |
 | Desktop | `desktop_*` (a real screen) |

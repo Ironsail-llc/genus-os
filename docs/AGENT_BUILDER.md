@@ -109,18 +109,30 @@ triggers:
 steps:
   - id: analyze
     type: agent
-    agent: improvement-analyst
+    agent_id: improvement-analyst
+    message: Look for improvements and create a task for each.
     on_failure: abort
+
+  - id: open_tasks
+    type: tool
+    tool_name: list_tasks
+    tool_args:
+      assignedToAgent: overnight-pr
+      status: TODO
 
   - id: check_tasks
     type: condition
-    condition: "has_tasks(assignedToAgent='overnight-pr', status='TODO')"
-    if_true: create_prs
-    if_false: done
+    input: "{{ steps.open_tasks.tool_output.count }}"
+    branches:
+      - when: "int(value) > 0"
+        goto: create_prs
+      - otherwise: true
+        goto: done
 
   - id: create_prs
     type: agent
-    agent: overnight-pr
+    agent_id: overnight-pr
+    message: Open a pull request for each of your tasks.
     on_failure: skip
 
   - id: done
@@ -430,12 +442,13 @@ A run resumed after an approval step always waits.
 
 #### What an admin can set without editing the file
 
-An owner or admin pauses, resumes, runs and reschedules a workflow under
+An owner or admin pauses, resumes, runs, reschedules and edits a workflow under
 **Automations**, or by asking the main agent
 ([Agents](enterprise/04-agents.md#pausing-running-and-rescheduling-a-workflow)).
-Nothing in the workflow's file changes. What they set is kept beside it, in
-`brain/workflows/<id>.pause.json` and `<id>.schedule.json`, and holds at once,
-after a restart and after a newer version of the file.
+Nothing in the workflow's file changes. What they set is kept apart from it, in
+the instance's `brain/workflows/`, as `<id>.pause.json`, `<id>.schedule.json` and
+`<id>.yaml`. It holds at once, after a restart and after a newer version of the
+file.
 
 * **Paused.** `WorkflowEngine.execute` starts no run, whoever asks, and answers
   a `skipped` run with the reason. A run in progress finishes, and so does one
@@ -450,16 +463,34 @@ after a restart and after a newer version of the file.
   resume when the new version of the file has no `hook` trigger any more. When
   the workflow is gone or has another id, they are kept, and a warning in the
   engine's log says at every start how many wait for which id.
-* **Another schedule.** It takes the place of every `cron` trigger in the file;
-  the other triggers stay. A workflow without a `cron` trigger cannot be given
-  one, and one whose schedule the deployment sets cannot be given another.
+* **Another schedule.** It takes the place of every `cron` trigger in the file,
+  or in an edit of it; the other triggers stay. A workflow without a `cron`
+  trigger cannot be given one, and one whose schedule the deployment sets cannot
+  be given another.
+* **Another text** ([Changing a workflow](enterprise/04-agents.md#changing-a-workflow)).
+  `<id>.yaml` is a copy that is used in place of the file, also when an update
+  brings a newer one, until an admin goes back to the shipped text. A save is
+  refused unless the engine could start with the text, the `id` is the same, and
+  the engine already reads each `stream` of its `hook` triggers: those are set
+  when it starts. It is also refused for what a run would pass over or fail on: a
+  `goto`, `next` or `on_reject` that names no top-level step, an `on_failure` that
+  is not `abort` or `skip`, a `when` the engine cannot work out (`value` is always
+  a text there: `int(value) > 3`, not `value > 3`), a step or a trigger without a
+  `type` or without what its type needs, such as the `branches` of a `condition`,
+  and a number in quotes or with a unit. A shipped file with such a fault still
+  loads; the page names it beside the text. The next run uses the saved text, and
+  so do the events that were waiting. A run in progress finishes on the text it
+  began with, also one that waits for an approval while the engine restarts. Up to
+  fifty versions are kept in `.history/<id>/`, beginning with the shipped text.
 * **More than one engine.** A change made through one replica holds on the
   others: each reads the files again before it starts a run, and every few
   seconds for the schedule.
 
-A pause file that cannot be read holds the workflow, and the page says so; a
-schedule file that cannot be read leaves the workflow on the schedule in its
-own file, with an error in the log.
+A pause file that cannot be read holds the workflow, and the page says so. So does
+an `<id>.yaml` that does not load when the engine starts: events wait until a text
+that loads is saved or the shipped one is used again. A schedule file that cannot
+be read leaves the workflow on the schedule in its own text, with an error in the
+log.
 
 #### Asking a human mid-workflow
 

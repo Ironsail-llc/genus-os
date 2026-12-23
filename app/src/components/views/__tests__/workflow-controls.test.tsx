@@ -150,6 +150,8 @@ describe("a paused workflow", () => {
     const row = await rowOf(ORDERS);
     expect(row.textContent).toContain("Paused by you, 5 minutes ago");
     expect(row.textContent).toMatch(/3 waiting since .*2026/);
+    // Not "one after another": a workflow may run several at a time.
+    expect(row.textContent).toContain("Events that arrive wait and run once it is resumed.");
     expect(button(row, "Resume").disabled).toBe(false);
     expect(within(row).queryByRole("button", { name: "Pause" })).toBeNull();
     expect(button(row, "Run now").disabled).toBe(true);
