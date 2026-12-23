@@ -578,7 +578,7 @@ class WorkflowTexts:
         ]
 
     def _problems(self, workflow_id: str, tools: set[str]) -> list[str]:
-        """What will fail when the text in force runs, although it loads."""
+        """What will fail or be passed over when the text in force runs, although it loads."""
         from robothor.engine.config import load_agent_config
 
         edit, wf = self.edits.get(workflow_id), self.engine._workflows[workflow_id]

@@ -13,7 +13,7 @@ by.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine import operator_access, workflow_control, workflow_schedule
@@ -176,12 +176,8 @@ async def _edit(engine: WorkflowEngine, workflow_id: str, actor: str, args: dict
 async def _restore(
     engine: WorkflowEngine, workflow_id: str, actor: str, args: dict[str, Any]
 ) -> Done:
-    version, texts, now = (
-        args.get("version"),
-        engine.texts,
-        await engine.texts.document(workflow_id),
-    )
-    newest = version == "shipped"
+    texts, version = engine.texts, args.get("version")
+    now, newest = await texts.document(workflow_id), version == "shipped"
     text = now["shipped_text"] if newest else (await texts.version(workflow_id, version))["text"]
     if text == now["text"]:
         raise ManifestError(
@@ -190,13 +186,13 @@ async def _restore(
             "the earlier_versions that read_workflow lists.",
         )
     if newest:
-        done = Done("workflow.use_shipped")
+        event, details = "workflow.use_shipped", {}
         await texts.use_shipped(workflow_id, actor, written_from=_read_stamp(args))
     else:
-        done = Done("workflow.restore", {"version": version})
+        event, details = "workflow.restore", {"version": version}
         await texts.restore(workflow_id, version, actor, written_from=_read_stamp(args))
     found = await texts.document(workflow_id)
-    return replace(done, answer={"text": found["text"], "problems": _problems(found)})
+    return Done(event, details, {"text": found["text"], "problems": _problems(found)})
 
 
 def _read_stamp(args: dict[str, Any]) -> str:
