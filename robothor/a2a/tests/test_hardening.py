@@ -839,6 +839,67 @@ def test_a2a_opt_in_tools_are_blocked_by_proxy_denylist() -> None:
 
 
 @pytest.mark.asyncio
+async def test_wait_timeout_on_full_background_lane_returns_working_without_blocking(
+    tmp_path: Path, vstore: _VersionedMemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real ExecutionLanes(background_limit=1): a timed-out caller must NOT queue
+    in lend_slot() behind its own callee holding the only background slot."""
+    from robothor.engine import lanes as lanes_mod
+    from robothor.engine.lanes import ExecutionLanes, Lane, run_slot
+
+    monkeypatch.setattr(
+        "robothor.a2a.dispatcher.load_agent_config",
+        lambda aid, *_a, **_kw: _exposed(aid),
+    )
+
+    real_lanes = ExecutionLanes(background_limit=1)
+    monkeypatch.setattr(lanes_mod, "_LANES", real_lanes)
+
+    callee_acquired_slot = asyncio.Event()
+    callee_release = asyncio.Event()
+
+    async def _lane_gated_callee(agent_id: str, message: str, **_kw: Any) -> AgentRun:
+        async with run_slot(Lane.BACKGROUND):
+            callee_acquired_slot.set()
+            await callee_release.wait()
+            return AgentRun(
+                id=str(uuid.uuid4()),
+                agent_id=agent_id,
+                status=RunStatus.COMPLETED,
+                output_text="done",
+            )
+
+    runner = MagicMock()
+    runner.execute = _lane_gated_callee
+    disp = A2ADispatcher(
+        EngineConfig(tenant_id="tenant-a", workspace=tmp_path, manifest_dir=tmp_path), runner
+    )
+
+    try:
+        async with run_slot(Lane.BACKGROUND):
+            # Caller holds the only background slot, lends it to the callee, and
+            # times out after 1s while callee still holds the slot. Must return
+            # WORKING promptly instead of deadlocking inside lend_slot's re-acquire.
+            task = await asyncio.wait_for(
+                disp.send_message(
+                    target_agent_id="agent-beta",
+                    message=Message(role=MessageRole.ROLE_USER, parts=[Part(text="slow")]),
+                    caller_agent_id="agent-alpha",
+                    tenant_id="tenant-a",
+                    wait_seconds=1,
+                ),
+                timeout=2.5,
+            )
+            assert callee_acquired_slot.is_set()
+            assert task.id
+            assert task.status.state == TaskState.TASK_STATE_WORKING
+    finally:
+        callee_release.set()
+        for t in list(disp._active_tasks.values()):
+            await asyncio.gather(t, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_hop_limit_and_loop_prevention(
     tmp_path: Path, vstore: _VersionedMemoryStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
