@@ -9,7 +9,10 @@ from robothor.a2a.models import (
     AgentCard,
     AgentInterface,
     AgentSkill,
+    HTTPAuthSecurityScheme,
+    SecurityRequirement,
     SecurityScheme,
+    StringList,
 )
 from robothor.engine.config import load_all_manifests, manifest_to_agent_config
 
@@ -25,7 +28,7 @@ def compile_agent_card(config: AgentConfig, base_url: str, tenant_id: str) -> Ag
     If ``config.a2a.skills`` is empty, synthesizes a default skill from the
     agent's ``id``, ``name``, ``description``, and ``department``.
     """
-    endpoint_url = f"{base_url.rstrip('/')}/a2a/v1"
+    endpoint_url = f"{base_url.rstrip('/')}/a2a/v1/agents/{config.id}"
     skills: list[AgentSkill] = []
     for skill_cfg in config.a2a.skills:
         tags = list(skill_cfg.tags) or ([config.department] if config.department else ["general"])
@@ -64,20 +67,17 @@ def compile_agent_card(config: AgentConfig, base_url: str, tenant_id: str) -> Ag
                 tenant=tenant_id,
             )
         ],
-        capabilities=AgentCapabilities(
-            streaming=True,
-            push_notifications=False,
-            state_transition_history=True,
-        ),
+        capabilities=AgentCapabilities(streaming=True, push_notifications=False),
         security_schemes={
             "bearerAuth": SecurityScheme(
-                type="http",
-                scheme="bearer",
-                bearer_format="JWT",
-                description="Signed Genus access token",
+                http_auth_security_scheme=HTTPAuthSecurityScheme(
+                    scheme="bearer",
+                    bearer_format="JWT",
+                    description="Signed Genus access token",
+                )
             )
         },
-        security=[{"bearerAuth": []}],
+        security_requirements=[SecurityRequirement(schemes={"bearerAuth": StringList(list=[])})],
         skills=skills,
     )
 

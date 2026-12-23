@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -128,6 +129,10 @@ async def _handle_a2a_delegate(args: dict[str, Any], ctx: ToolContext) -> dict[s
     except (TypeError, ValueError):
         return {"error": "wait_seconds must be an integer"}
 
+    # Auto-generate a UUID idempotency key when omitted so retries can safely replay.
+    idempotency_key = str(args.get("idempotency_key") or "").strip() or str(uuid.uuid4())
+    crm_task_id = str(args.get("crm_task_id") or "").strip() or None
+
     msg = Message(
         role=MessageRole.ROLE_USER,
         parts=parts,
@@ -142,11 +147,12 @@ async def _handle_a2a_delegate(args: dict[str, Any], ctx: ToolContext) -> dict[s
             tenant_id=_tenant(ctx),
             context_id=msg.context_id,
             correlation_id=getattr(ctx, "trace_id", "") or None,
-            idempotency_key=str(args.get("idempotency_key") or "").strip() or None,
+            idempotency_key=idempotency_key,
             skill_id=str(args.get("skill") or "").strip() or None,
+            crm_task_id=crm_task_id,
             wait_seconds=wait_seconds,
         )
-    except A2AError as exc:
+    except (A2AError, ValueError) as exc:
         return {"error": str(exc)}
     return {"task": task.to_wire_dict()}
 
@@ -205,8 +211,9 @@ async def _handle_a2a_reply(args: dict[str, Any], ctx: ToolContext) -> dict[str,
             tenant_id=_tenant(ctx),
             requested_state=requested_state,
             wait_seconds=wait_seconds,
+            allow_privileged=False,
         )
-    except (A2AError, InvalidStateTransitionError) as exc:
+    except (A2AError, InvalidStateTransitionError, PermissionError) as exc:
         return {"error": str(exc)}
     return {"task": task.to_wire_dict()}
 
@@ -221,16 +228,31 @@ async def _handle_a2a_task_status(args: dict[str, Any], ctx: ToolContext) -> dic
     if not task_id:
         return {"error": "task_id is required"}
 
+    caller_agent = getattr(ctx, "agent_id", "") or "unknown"
     cancel = bool(args.get("cancel", False))
     if cancel:
         reason = str(args.get("reason") or "").strip() or None
         try:
-            task = await disp.cancel_task(task_id, tenant_id=_tenant(ctx), reason=reason)
-        except (A2AError, InvalidStateTransitionError) as exc:
+            task = await disp.cancel_task(
+                task_id,
+                caller_agent_id=caller_agent,
+                tenant_id=_tenant(ctx),
+                reason=reason,
+                allow_privileged=False,
+            )
+        except (A2AError, InvalidStateTransitionError, PermissionError) as exc:
             return {"error": str(exc)}
         return {"task": task.to_wire_dict()}
 
-    task_opt = await disp.get_task(task_id, tenant_id=_tenant(ctx))
+    try:
+        task_opt = await disp.get_task(
+            task_id,
+            tenant_id=_tenant(ctx),
+            caller_agent_id=caller_agent,
+            allow_privileged=False,
+        )
+    except PermissionError as exc:
+        return {"error": str(exc)}
     if task_opt is None:
         return {"error": f"unknown task: {task_id}"}
     return {"task": task_opt.to_wire_dict()}

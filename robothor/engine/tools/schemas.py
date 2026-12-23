@@ -6509,7 +6509,11 @@ _A2A_SCHEMAS: dict[str, dict[str, Any]] = {
                     },
                     "idempotency_key": {
                         "type": "string",
-                        "description": "Optional per-tenant idempotency key to prevent duplicate tasks",
+                        "description": "Optional per-caller idempotency key (auto-generated UUID when omitted)",
+                    },
+                    "crm_task_id": {
+                        "type": "string",
+                        "description": "Optional CRM task UUID linking this A2A delegation to a canonical case record",
                     },
                 },
                 "required": ["target", "message"],

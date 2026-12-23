@@ -136,24 +136,31 @@ async def attach_tenant_access(run: Any, tenant_id: str, identity: Any = None) -
 #: attribution, with nobody present.
 REPAIR_RESUME_DETAIL = "repair-resume:"
 
+#: ``trigger_detail`` prefix of A2A delegated callee runs: always confined to
+#: the callee's own tenant so delegation can never pivot across tenants.
+A2A_TRIGGER_DETAIL_PREFIX = "a2a:"
+
 
 def confined_to_own_tenant(run: Any) -> bool:
     """A run that never reaches another tenant, whatever it inherited.
 
-    A sub-agent, a benchmark run, and the repair continuation. The sub-agent
-    trigger and the nesting depth count as well as the parent id, because a
-    child of a ``tracking_disabled`` parent records no parent id. Shared with
-    the per-call check in ``tools/cross_tenant.py``. Confinement only removes
-    reach; it changes nothing a run may do in its own tenant.
+    A sub-agent, a benchmark run, an A2A delegated callee run, and the repair
+    continuation. The sub-agent trigger and the nesting depth count as well as
+    the parent id, because a child of a ``tracking_disabled`` parent records no
+    parent id. Shared with the per-call check in ``tools/cross_tenant.py``.
+    Confinement only removes reach; it changes nothing a run may do in its own
+    tenant.
     """
     from robothor.engine.models import TriggerType
 
+    trigger_detail = str(getattr(run, "trigger_detail", None) or "")
     return bool(
         getattr(run, "is_benchmark", False)
         or getattr(run, "parent_run_id", None)
         or int(getattr(run, "nesting_depth", 0) or 0) > 0
         or getattr(run, "trigger_type", None) == TriggerType.SUB_AGENT
-        or str(getattr(run, "trigger_detail", None) or "").startswith(REPAIR_RESUME_DETAIL)
+        or trigger_detail.startswith(REPAIR_RESUME_DETAIL)
+        or trigger_detail.startswith(A2A_TRIGGER_DETAIL_PREFIX)
     )
 
 

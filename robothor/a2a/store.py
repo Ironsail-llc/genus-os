@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import psycopg2.extras
 
@@ -29,6 +29,9 @@ from robothor.a2a.models import (
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection, tenant_scope
 
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
 _MAX_LIMIT = 200
 
 
@@ -36,7 +39,13 @@ class InvalidStateTransitionError(ValueError):
     """Raised when an A2A task state transition violates ``VALID_TRANSITIONS``."""
 
 
-def _is_valid_uuid(value: str) -> bool:
+class StaleTaskTurnError(RuntimeError):
+    """Raised when a conditional task update sees a newer turn or changed state."""
+
+
+def _is_valid_uuid(value: str | None) -> bool:
+    if not value:
+        return False
     try:
         uuid.UUID(str(value))
         return True
@@ -80,8 +89,6 @@ def _row_to_artifact(row: dict[str, Any]) -> Artifact:
         name=row.get("name"),
         description=row.get("description"),
         parts=_deserialize_parts(row.get("parts")),
-        append=row.get("append"),
-        last_chunk=row.get("last_chunk"),
         metadata=meta if isinstance(meta, dict) and meta else None,
     )
 
@@ -102,7 +109,7 @@ def _hydrate_task(cur: Any, row: dict[str, Any]) -> Task:
     ]
 
     cur.execute(
-        """SELECT artifact_id, name, description, parts, append, last_chunk, metadata, created_at
+        """SELECT artifact_id, name, description, parts, metadata, created_at
              FROM a2a_artifacts
             WHERE task_id = %s
             ORDER BY created_at ASC, id ASC""",
@@ -121,6 +128,7 @@ def _hydrate_task(cur: Any, row: dict[str, Any]) -> Task:
         "calleeAgentId": row.get("callee_agent_id"),
         "calleeTenantId": row.get("callee_tenant_id"),
         "calleeRunId": str(row["callee_run_id"]) if row.get("callee_run_id") else None,
+        "crmTaskId": str(row["crm_task_id"]) if row.get("crm_task_id") else None,
         "correlationId": row.get("correlation_id"),
         "idempotencyKey": row.get("idempotency_key"),
         "direction": row.get("direction"),
@@ -167,36 +175,35 @@ def create_task(
     callee_tenant_id: str | None = None,
     direction: str = "local",
     skill_id: str | None = None,
+    crm_task_id: str | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> tuple[Task, bool]:
     """Create a new A2A task + initial message, or return existing on idempotency match.
 
+    Idempotency is scoped to ``(tenant_id, caller_tenant_id, caller_agent_id,
+    idempotency_key)`` so two distinct callers cannot collide on a shared key.
     Returns ``(task, created)``.
     """
     resolved_context = context_id or message.context_id or str(uuid.uuid4())
+    resolved_caller_tenant = caller_tenant_id or tenant_id
+    resolved_callee_tenant = callee_tenant_id or tenant_id
+    resolved_crm_task_id = crm_task_id if _is_valid_uuid(crm_task_id) else None
+
     with (
         tenant_scope(tenant_id),
         get_connection() as conn,
         conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur,
     ):
-        if idempotency_key:
-            cur.execute(
-                """SELECT * FROM a2a_tasks
-                    WHERE tenant_id = %s AND idempotency_key = %s
-                    LIMIT 1""",
-                (tenant_id, idempotency_key),
-            )
-            existing = cur.fetchone()
-            if existing is not None:
-                return _hydrate_task(cur, dict(existing)), False
-
         cur.execute(
             """INSERT INTO a2a_tasks (
                    tenant_id, context_id, correlation_id, idempotency_key,
                    caller_agent_id, caller_tenant_id, callee_agent_id, callee_tenant_id,
-                   direction, skill_id, state, metadata
+                   crm_task_id, direction, skill_id, state, metadata
                )
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+               ON CONFLICT (tenant_id, caller_tenant_id, caller_agent_id, idempotency_key)
+               WHERE idempotency_key IS NOT NULL
+               DO NOTHING
                RETURNING *""",
             (
                 tenant_id,
@@ -204,16 +211,39 @@ def create_task(
                 correlation_id,
                 idempotency_key,
                 caller_agent_id,
-                caller_tenant_id or tenant_id,
+                resolved_caller_tenant,
                 callee_agent_id,
-                callee_tenant_id or tenant_id,
+                resolved_callee_tenant,
+                resolved_crm_task_id,
                 direction,
                 skill_id,
                 TaskState.TASK_STATE_SUBMITTED.value,
                 json.dumps(metadata or {}),
             ),
         )
-        task_row = dict(cur.fetchone())
+        inserted_row = cur.fetchone()
+        if inserted_row is None:
+            cur.execute(
+                """SELECT * FROM a2a_tasks
+                    WHERE tenant_id = %s
+                      AND caller_tenant_id = %s
+                      AND caller_agent_id = %s
+                      AND idempotency_key = %s
+                    LIMIT 1""",
+                (tenant_id, resolved_caller_tenant, caller_agent_id, idempotency_key),
+            )
+            existing = cur.fetchone()
+            if existing is None:
+                raise RuntimeError(f"Idempotency conflict lookup missed key {idempotency_key!r}")
+            existing_dict = dict(existing)
+            if existing_dict.get("callee_agent_id") != callee_agent_id:
+                raise ValueError(
+                    f"Idempotency key {idempotency_key!r} is already bound to callee "
+                    f"{existing_dict.get('callee_agent_id')!r}, not {callee_agent_id!r}"
+                )
+            return _hydrate_task(cur, existing_dict), False
+
+        task_row = dict(inserted_row)
         task_id = str(task_row["id"])
 
         cur.execute(
@@ -310,9 +340,16 @@ def update_task_state(
     tenant_id: str = DEFAULT_TENANT,
     status_message: str | None = None,
     callee_run_id: str | None = None,
+    expected_state: TaskState | None = None,
+    expected_callee_run_id: str | None = None,
     metadata_patch: dict[str, Any] | None = None,
 ) -> Task:
-    """Transition an A2A task to *new_state*, enforcing ``VALID_TRANSITIONS``."""
+    """Transition an A2A task to *new_state*, enforcing ``VALID_TRANSITIONS``.
+
+    When *expected_state* or *expected_callee_run_id* is given, the row locked
+    under ``FOR UPDATE`` must still match both or :class:`StaleTaskTurnError` is
+    raised — preventing an earlier turn's exit from overwriting a newer turn.
+    """
     if not _is_valid_uuid(task_id):
         raise KeyError(f"Unknown A2A task: {task_id}")
     with (
@@ -329,6 +366,16 @@ def update_task_state(
             raise KeyError(f"Unknown A2A task: {task_id}")
 
         current_state = TaskState(row["state"])
+        if expected_state is not None and current_state != expected_state:
+            raise StaleTaskTurnError(
+                f"A2A task {task_id} state is {current_state}, expected {expected_state}"
+            )
+        current_run_id = str(row["callee_run_id"]) if row.get("callee_run_id") else None
+        if expected_callee_run_id is not None and current_run_id != expected_callee_run_id:
+            raise StaleTaskTurnError(
+                f"A2A task {task_id} callee_run_id changed ({current_run_id} != {expected_callee_run_id})"
+            )
+
         if new_state not in VALID_TRANSITIONS[current_state]:
             raise InvalidStateTransitionError(
                 f"Cannot transition A2A task {task_id} from {current_state} to {new_state}"
@@ -420,8 +467,8 @@ def append_artifact(
                 artifact.name,
                 artifact.description,
                 _serialize_parts(artifact.parts),
-                bool(artifact.append),
-                True if artifact.last_chunk is None else bool(artifact.last_chunk),
+                False,
+                True,
                 json.dumps(artifact.metadata or {}),
             ),
         )
@@ -431,6 +478,50 @@ def append_artifact(
         )
         conn.commit()
         return artifact
+
+
+def reconcile_orphaned_tasks(
+    tenant_id: str = DEFAULT_TENANT,
+    *,
+    active_task_ids: Collection[str] = (),
+    reason: str = "engine restarted while task was in progress",
+) -> int:
+    """Mark any ``SUBMITTED`` or ``WORKING`` tasks not in *active_task_ids* as ``FAILED``.
+
+    Called at engine startup to recover tasks stranded by a crash or restart.
+    """
+    active = [str(tid) for tid in active_task_ids if _is_valid_uuid(tid)]
+    with (
+        tenant_scope(tenant_id),
+        get_connection() as conn,
+        conn.cursor() as cur,
+    ):
+        if active:
+            cur.execute(
+                """UPDATE a2a_tasks
+                      SET state = 'TASK_STATE_FAILED',
+                          status_message = %s,
+                          completed_at = NOW(),
+                          updated_at = NOW()
+                    WHERE tenant_id = %s
+                      AND state IN ('TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING')
+                      AND id::text != ALL(%s)""",
+                (reason, tenant_id, active),
+            )
+        else:
+            cur.execute(
+                """UPDATE a2a_tasks
+                      SET state = 'TASK_STATE_FAILED',
+                          status_message = %s,
+                          completed_at = NOW(),
+                          updated_at = NOW()
+                    WHERE tenant_id = %s
+                      AND state IN ('TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING')""",
+                (reason, tenant_id),
+            )
+        reconciled = int(cur.rowcount or 0)
+        conn.commit()
+        return reconciled
 
 
 def purge_expired_tasks(days: int = 90) -> int:

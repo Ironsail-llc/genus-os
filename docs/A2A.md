@@ -56,16 +56,17 @@ envelope stays strictly A2A v1.0 compliant.
 
 ## Engine HTTP+SSE Surface
 
-Mounted on the Agent Engine under `/a2a/v1` and protected by the engine's
-standard bearer-token middleware (`engine:read` for `GET`, `engine:write` for
-`POST`):
+Mounted on the Agent Engine under `/a2a/v1` and protected by `engine:control`
+(`robothor/engine/auth.py`):
 
 | Method & Path | Description |
 |---|---|
 | `GET /a2a/v1/agents` | List compiled AgentCards for locally exposed agents (`?visibility=` optional) |
 | `GET /a2a/v1/agents/{agent_id}/agent-card` | Fetch one exposed agent's A2A v1.0 AgentCard |
-| `POST /a2a/v1/message:send` | Submit a task (supports `configuration.waitSeconds` up to 120s and `idempotencyKey`) |
-| `POST /a2a/v1/message:stream` | Submit a task and stream `TaskStatusUpdateEvent` / `TaskArtifactUpdateEvent` frames over `text/event-stream` |
+| `POST /a2a/v1/agents/{agent_id}/message:send` | Submit a task and return `SendMessageResponse` (`{"task": <Task>}`); respects `configuration.returnImmediately` (`false` waits up to the bounded timeout, `true` returns immediately) |
+| `POST /a2a/v1/agents/{agent_id}/message:stream` | Submit a task and stream A2A v1.0 `StreamResponse` frames (`{"statusUpdate": ...}` / `{"artifactUpdate": ...}`) over `text/event-stream` |
+| `POST /a2a/v1/message:send` | Generic send endpoint routing via `?agent_id=` or `metadata.targetAgent` |
+| `POST /a2a/v1/message:stream` | Generic SSE stream endpoint routing via `?agent_id=` or `metadata.targetAgent` |
 | `GET /a2a/v1/tasks/{task_id}` | Fetch hydrated task state, message history, and artifacts |
 | `POST /a2a/v1/tasks/{task_id}:reply` | Append a reply (resume `INPUT_REQUIRED` or post a callee prompt) |
 | `POST /a2a/v1/tasks/{task_id}:cancel` | Cancel an in-flight task |
@@ -73,12 +74,16 @@ standard bearer-token middleware (`engine:read` for `GET`, `engine:write` for
 ## Agent Tools
 
 Agents interact with A2A through four built-in tools documented in
-[Tools](TOOLS.md#a2a-agent-to-agent-delegation):
+[Tools](TOOLS.md#a2a-agent-to-agent-delegation). `a2a_discover` is open and
+read-only; `a2a_delegate`, `a2a_reply`, and `a2a_task_status` are `OPT_IN_TOOLS`
+denied to non-operator interactive roles (`user`, `member`) in
+`role_permissions`, and enforce participant ownership (only `caller_agent_id`
+or `callee_agent_id` may read, reply to, or cancel a task):
 
 - `a2a_discover` — read-only discovery of exposed agents and their skills.
 - `a2a_delegate` — submit a durable A2A task with optional `data`, `skill`,
-  `context_id`, `reference_task_ids`, `idempotency_key`, and bounded
-  `wait_seconds`.
+  `context_id`, `reference_task_ids`, `crm_task_id`, `idempotency_key`
+  (auto-generated UUID when omitted), and bounded `wait_seconds`.
 - `a2a_reply` — answer an `INPUT_REQUIRED` task or (as the callee) ask the
   caller for clarification.
 - `a2a_task_status` — inspect task status, messages, and artifacts (read-only
@@ -96,15 +101,26 @@ Callers that delegate asynchronously (`wait_seconds=0`) can subscribe to
 `stream: a2a`, `event_type: task.updated` via manifest `hooks:` with a `match`
 filter on `caller_agent_id` to wake up as soon as the delegated work finishes.
 
-## Tenant Isolation, Retention & Observability
+## Tenant Isolation, Safety Guards, Retention & Observability
 
 - **Row-Level Security**: `a2a_tasks`, `a2a_messages`, and `a2a_artifacts` carry
   `tenant_id` with `ENABLE` + `FORCE ROW LEVEL SECURITY` and the platform's
   `tenant_isolation` policy. All store operations execute inside
   `tenant_scope(tenant_id)`.
-- **Idempotency**: A partial unique index on `(tenant_id, idempotency_key)`
-  ensures retries with the same key return the existing task without spawning
-  duplicate runs.
+- **Callee Tenant Confinement**: Every A2A callee run executes with
+  `accessible_tenant_ids=(tenant_id,)`, `user_id=None`, and `confined_to_own_tenant`
+  enforcement so delegation can never pivot across tenants.
+- **Hop Limit & Loop Prevention**: Delegations track `hopCount` (max `3`) and
+  `callChain` (`tenant:agent`) across nested runs, refusing cycles and overly
+  deep chains.
+- **Busy-Agent Dedup & Restart Recovery**: Callee execution acquires the engine's
+  per-agent dedup lock (failing with retryable status when busy), uses per-turn
+  generation tokens to prevent early-completion races, and reconciles stranded
+  `SUBMITTED`/`WORKING` tasks to `FAILED` on engine startup.
+- **Atomic Idempotency**: A partial unique index on
+  `(tenant_id, caller_tenant_id, caller_agent_id, idempotency_key)` with
+  `ON CONFLICT DO NOTHING` guarantees concurrency-safe replay and rejects
+  conflicting callees.
 - **Retention**: Terminal `a2a_tasks` rows older than 90 days are purged by
   `robothor/engine/retention.py`, cascading to `a2a_messages` and
   `a2a_artifacts`.

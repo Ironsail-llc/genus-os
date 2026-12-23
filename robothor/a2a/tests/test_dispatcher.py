@@ -54,6 +54,7 @@ class _InMemoryA2AStore:
         idempotency_key: str | None = None,
         direction: str = "local",
         skill_id: str | None = None,
+        crm_task_id: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> tuple[Task, bool]:
         if idempotency_key and (tenant_id, idempotency_key) in self.by_idem:
@@ -71,6 +72,8 @@ class _InMemoryA2AStore:
                 "tenantId": tenant_id,
             }
         )
+        if crm_task_id:
+            merged_meta["crmTaskId"] = crm_task_id
         msg_copy = message.model_copy(update={"task_id": tid, "context_id": cid})
         task = Task(
             id=tid,
@@ -101,11 +104,20 @@ class _InMemoryA2AStore:
         tenant_id: str = "default",
         status_message: str | None = None,
         callee_run_id: str | None = None,
+        expected_state: TaskState | None = None,
+        expected_callee_run_id: str | None = None,
         metadata_patch: dict[str, Any] | None = None,
     ) -> Task:
         from robothor.a2a.models import VALID_TRANSITIONS
 
         task = self.tasks[task_id]
+        if expected_state is not None and task.status.state != expected_state:
+            raise store.StaleTaskTurnError("state changed concurrently")
+        if (
+            expected_callee_run_id is not None
+            and (task.metadata or {}).get("calleeRunId") != expected_callee_run_id
+        ):
+            raise store.StaleTaskTurnError("callee_run_id changed concurrently")
         if new_state not in VALID_TRANSITIONS[task.status.state]:
             raise store.InvalidStateTransitionError(
                 f"invalid transition {task.status.state} -> {new_state}"
@@ -146,6 +158,9 @@ class _InMemoryA2AStore:
 
 @pytest.fixture
 def mem_store(monkeypatch: pytest.MonkeyPatch) -> _InMemoryA2AStore:
+    from robothor.engine import dedup
+
+    dedup.clear()
     s = _InMemoryA2AStore()
     monkeypatch.setattr(store, "create_task", s.create_task)
     monkeypatch.setattr(store, "get_task", s.get_task)

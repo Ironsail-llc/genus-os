@@ -1888,6 +1888,16 @@ async def main() -> int:
     except Exception as e:
         logger.warning("Channel-bus debouncer init failed (non-fatal): %s", e)
 
+    # Reconcile any A2A tasks stranded in SUBMITTED/WORKING by a previous restart.
+    try:
+        from robothor.a2a.store import reconcile_orphaned_tasks
+
+        reconciled = await asyncio.to_thread(reconcile_orphaned_tasks, config.tenant_id)
+        if reconciled:
+            logger.info("Reconciled %d orphaned A2A task(s) from prior run", reconciled)
+    except Exception as e:
+        logger.warning("A2A orphan reconciliation skipped (non-fatal): %s", e)
+
     # Federation — start NATS if connections exist (no-op otherwise)
     nats_mgr = await clock.step("federation", _start_federation(config, runner=runner))
 

@@ -1,4 +1,4 @@
-"""Async A2A v1.0 task dispatcher — manages lifecycle, Valkey hooks, SSE, and runner execution.
+"""Async A2A v1.0 task dispatcher — lifecycle, dedup, confinement, hop limits, SSE, and Valkey hooks.
 
 All synchronous PostgreSQL, manifest-read, and Redis-publish calls are executed
 off the asyncio event loop via ``asyncio.to_thread``; audit rows are queued via
@@ -12,6 +12,8 @@ import contextlib
 import json
 import logging
 import time
+import uuid
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from robothor.a2a import store
@@ -27,7 +29,7 @@ from robothor.a2a.models import (
     TaskState,
     TaskStatusUpdateEvent,
 )
-from robothor.engine import metrics
+from robothor.engine import dedup, metrics
 from robothor.engine.config import load_agent_config
 from robothor.engine.models import RunStatus, TriggerType
 
@@ -41,6 +43,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_WAIT_SECONDS = 120
+MAX_A2A_HOPS = 3
+DEFAULT_DEDUP_RETRY_DELAYS: tuple[float, ...] = (0.25, 0.5, 1.0)
+
+#: Task-local A2A execution context inherited by nested ``a2a_delegate`` calls so
+#: hop count and call chain propagate automatically across multi-agent hops.
+_current_a2a_context: ContextVar[dict[str, Any] | None] = ContextVar(
+    "_current_a2a_context", default=None
+)
 
 
 class A2AError(Exception):
@@ -53,6 +63,14 @@ class A2AAgentNotFoundError(A2AError):
 
 class A2AAccessDeniedError(A2AError):
     """Target agent is not exposed or denies the caller."""
+
+
+class A2AHopLimitError(A2AAccessDeniedError):
+    """Delegation exceeded ``MAX_A2A_HOPS``."""
+
+
+class A2ALoopDetectedError(A2AAccessDeniedError):
+    """Delegation would cycle back to an agent already in ``callChain``."""
 
 
 class A2ATaskNotFoundError(A2AError):
@@ -161,6 +179,30 @@ def _build_callee_prompt(task: Task, *, caller_agent_id: str, skill_id: str | No
     return "\n".join(header_lines) + "\n\n" + "\n\n---\n\n".join(turns)
 
 
+def _extract_hop_and_chain(
+    metadata: dict[str, Any] | None,
+) -> tuple[int, list[str], str | None]:
+    """Read hop count, call chain, and inherited CRM task link from metadata or ContextVar."""
+    inherited = _current_a2a_context.get() or {}
+    meta = metadata or {}
+
+    raw_hops = meta.get("hopCount")
+    if raw_hops is None:
+        raw_hops = inherited.get("hop_count", 0)
+    try:
+        hop_count = max(0, int(raw_hops))
+    except (TypeError, ValueError):
+        hop_count = 0
+
+    raw_chain = meta.get("callChain")
+    if not isinstance(raw_chain, list):
+        raw_chain = list(inherited.get("call_chain") or [])
+    chain = [str(entry) for entry in raw_chain if str(entry).strip()]
+
+    inherited_crm = inherited.get("crm_task_id")
+    return hop_count, chain, str(inherited_crm) if inherited_crm else None
+
+
 class A2ADispatcher:
     """Coordinates A2A v1.0 task lifecycle, background runs, SSE streams, and Valkey hooks."""
 
@@ -170,16 +212,21 @@ class A2ADispatcher:
         runner: AgentRunner | None,
         *,
         base_url: str = "",
+        dedup_retry_delays: tuple[float, ...] = DEFAULT_DEDUP_RETRY_DELAYS,
     ) -> None:
         self.config = config
         self.runner = runner
         self.base_url = base_url or f"http://127.0.0.1:{config.port}"
+        self.dedup_retry_delays = dedup_retry_delays
         self._active_tasks: dict[str, asyncio.Task[None]] = {}
+        self._active_generations: dict[str, str] = {}
         self._waiters: dict[str, asyncio.Event] = {}
         self._subscribers: dict[
             str, set[asyncio.Queue[TaskStatusUpdateEvent | TaskArtifactUpdateEvent | None]]
         ] = {}
-        self._run_state_overrides: dict[str, TaskState] = {}
+        # Tracks dedup locks currently owned by a specific generation_id so an
+        # early release on INPUT_REQUIRED never causes double-release of turn 2.
+        self._held_dedup_owners: dict[str, str] = {}
 
     @staticmethod
     def _is_target_allowed(
@@ -201,6 +248,26 @@ class A2ADispatcher:
             )
         return True, ""
 
+    @staticmethod
+    def _assert_participant(
+        task: Task,
+        actor_agent_id: str,
+        *,
+        allow_privileged: bool = False,
+    ) -> None:
+        if allow_privileged:
+            return
+        meta = task.metadata or {}
+        participants = {
+            str(meta.get("callerAgentId") or ""),
+            str(meta.get("calleeAgentId") or ""),
+        }
+        participants.discard("")
+        if not actor_agent_id or actor_agent_id not in participants:
+            raise PermissionError(
+                f"Agent '{actor_agent_id or 'unknown'}' is not a participant in A2A task {task.id}"
+            )
+
     def _notify_subscribers(
         self,
         task_id: str,
@@ -214,14 +281,53 @@ class A2ADispatcher:
             if close:
                 q.put_nowait(None)
 
-    def _signal_waiter(self, task_id: str) -> None:
-        waiter = self._waiters.get(task_id)
+    def _signal_waiter(self, task_id: str, *, remove: bool = False) -> None:
+        waiter = self._waiters.pop(task_id, None) if remove else self._waiters.get(task_id)
         if waiter is not None:
             waiter.set()
 
-    async def get_task(self, task_id: str, *, tenant_id: str | None = None) -> Task | None:
+    async def _acquire_agent_dedup(self, target_agent_id: str, generation_id: str) -> bool:
+        """Acquire the per-agent dedup lock with bounded retry backoff."""
+        if await dedup.try_acquire(target_agent_id):
+            self._held_dedup_owners[generation_id] = target_agent_id
+            return True
+        for delay in self.dedup_retry_delays:
+            await asyncio.sleep(delay)
+            if await dedup.try_acquire(target_agent_id):
+                self._held_dedup_owners[generation_id] = target_agent_id
+                return True
+        return False
+
+    async def _release_agent_dedup(self, generation_id: str) -> None:
+        """Release the dedup lock owned by *generation_id*, if still held."""
+        agent_id = self._held_dedup_owners.pop(generation_id, None)
+        if agent_id is not None:
+            await dedup.release(agent_id)
+
+    async def get_task(
+        self,
+        task_id: str,
+        *,
+        tenant_id: str | None = None,
+        caller_agent_id: str | None = None,
+        allow_privileged: bool = False,
+    ) -> Task | None:
+        """Fetch an A2A task; when *caller_agent_id* is given, enforce participant ownership."""
         resolved_tenant = tenant_id or self.config.tenant_id
-        return await asyncio.to_thread(store.get_task, task_id, tenant_id=resolved_tenant)
+        task = await asyncio.to_thread(store.get_task, task_id, tenant_id=resolved_tenant)
+        if task is not None and caller_agent_id is not None:
+            self._assert_participant(task, caller_agent_id, allow_privileged=allow_privileged)
+        return task
+
+    async def reconcile_orphaned_tasks(self, tenant_id: str | None = None) -> int:
+        """Mark tasks left in ``SUBMITTED`` or ``WORKING`` after a restart as ``FAILED``."""
+        resolved_tenant = tenant_id or self.config.tenant_id
+        active_ids = tuple(self._active_tasks.keys())
+        return await asyncio.to_thread(
+            store.reconcile_orphaned_tasks,
+            resolved_tenant,
+            active_task_ids=active_ids,
+        )
 
     async def send_message(
         self,
@@ -234,6 +340,7 @@ class A2ADispatcher:
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
         skill_id: str | None = None,
+        crm_task_id: str | None = None,
         direction: str = "local",
         wait_seconds: int = 0,
         metadata: dict[str, Any] | None = None,
@@ -250,6 +357,29 @@ class A2ADispatcher:
         if not allowed:
             raise A2AAccessDeniedError(reason)
 
+        # Hop limit & cycle prevention
+        hop_count, chain, inherited_crm = _extract_hop_and_chain(metadata)
+        caller_node = f"{resolved_tenant}:{caller_agent_id}"
+        target_node = f"{resolved_tenant}:{target_agent_id}"
+        if caller_node not in chain:
+            chain.append(caller_node)
+        if target_node in chain:
+            raise A2ALoopDetectedError(
+                f"A2A delegation loop detected: '{target_node}' is already in call chain {chain}"
+            )
+        if hop_count >= MAX_A2A_HOPS:
+            raise A2AHopLimitError(
+                f"A2A hop limit ({MAX_A2A_HOPS}) exceeded for target '{target_agent_id}'"
+            )
+
+        next_hop = hop_count + 1
+        next_chain = [*chain, target_node]
+        resolved_crm_task_id = crm_task_id or inherited_crm
+
+        merged_metadata = dict(metadata or {})
+        merged_metadata["hopCount"] = next_hop
+        merged_metadata["callChain"] = next_chain
+
         task, created = await asyncio.to_thread(
             store.create_task,
             tenant_id=resolved_tenant,
@@ -261,7 +391,8 @@ class A2ADispatcher:
             idempotency_key=idempotency_key,
             direction=direction,
             skill_id=skill_id,
-            metadata=metadata,
+            crm_task_id=resolved_crm_task_id,
+            metadata=merged_metadata,
         )
         if not created:
             return task
@@ -277,6 +408,8 @@ class A2ADispatcher:
                 "callee_agent_id": target_agent_id,
                 "tenant_id": resolved_tenant,
                 "correlation_id": correlation_id,
+                "hop_count": next_hop,
+                "crm_task_id": resolved_crm_task_id,
             },
         )
         await asyncio.to_thread(
@@ -295,7 +428,7 @@ class A2ADispatcher:
             tenant_id=resolved_tenant,
         )
 
-        self._launch_callee_task(
+        await self._launch_callee_task(
             task,
             target_agent_id=target_agent_id,
             caller_agent_id=caller_agent_id,
@@ -303,11 +436,14 @@ class A2ADispatcher:
             correlation_id=correlation_id,
             skill_id=skill_id,
             direction=direction,
+            hop_count=next_hop,
+            call_chain=next_chain,
+            crm_task_id=resolved_crm_task_id,
         )
 
         return await self._await_if_requested(task, wait_seconds, resolved_tenant)
 
-    def _launch_callee_task(
+    async def _launch_callee_task(
         self,
         task: Task,
         *,
@@ -317,13 +453,32 @@ class A2ADispatcher:
         correlation_id: str | None,
         skill_id: str | None,
         direction: str,
+        hop_count: int = 1,
+        call_chain: list[str] | None = None,
+        crm_task_id: str | None = None,
     ) -> None:
+        generation_id = str(uuid.uuid4())
+        # Supersede any prior generation immediately before draining prior task.
+        prior_gen = self._active_generations.get(task.id)
+        self._active_generations[task.id] = generation_id
+        if prior_gen:
+            await self._release_agent_dedup(prior_gen)
+
+        prior_task = self._active_tasks.get(task.id)
+        if prior_task is not None and not prior_task.done():
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(prior_task), timeout=0.05)
+            if not prior_task.done():
+                prior_task.cancel()
+                with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(asyncio.shield(prior_task), timeout=0.05)
+
         waiter = asyncio.Event()
         self._waiters[task.id] = waiter
-        self._run_state_overrides.pop(task.id, None)
         bg = asyncio.create_task(
             self._run_callee(
                 task_id=task.id,
+                generation_id=generation_id,
                 context_id=task.context_id,
                 target_agent_id=target_agent_id,
                 caller_agent_id=caller_agent_id,
@@ -331,6 +486,9 @@ class A2ADispatcher:
                 correlation_id=correlation_id,
                 skill_id=skill_id,
                 direction=direction,
+                hop_count=hop_count,
+                call_chain=list(call_chain or []),
+                crm_task_id=crm_task_id,
             ),
             name=f"a2a-task-{task.id[:8]}",
         )
@@ -357,6 +515,7 @@ class A2ADispatcher:
         self,
         *,
         task_id: str,
+        generation_id: str,
         context_id: str,
         target_agent_id: str,
         caller_agent_id: str,
@@ -364,14 +523,50 @@ class A2ADispatcher:
         correlation_id: str | None,
         skill_id: str | None,
         direction: str,
+        hop_count: int,
+        call_chain: list[str],
+        crm_task_id: str | None,
     ) -> None:
         started = time.monotonic()
+        ctx_token = None
+        is_terminal_done = False
         try:
+            if self._active_generations.get(task_id) != generation_id:
+                return
+
+            acquired = await self._acquire_agent_dedup(target_agent_id, generation_id)
+            if not acquired:
+                if self._active_generations.get(task_id) != generation_id:
+                    return
+                busy_task = await asyncio.to_thread(
+                    store.update_task_state,
+                    task_id,
+                    TaskState.TASK_STATE_FAILED,
+                    tenant_id=tenant_id,
+                    status_message=f"Target agent '{target_agent_id}' is busy (retryable)",
+                    metadata_patch={"retryable": True, "errorCode": "agent_busy"},
+                )
+                is_terminal_done = True
+                await self._finalize_notification(
+                    busy_task,
+                    target_agent_id=target_agent_id,
+                    caller_agent_id=caller_agent_id,
+                    direction=direction,
+                    correlation_id=correlation_id,
+                    tenant_id=tenant_id,
+                    duration_s=time.monotonic() - started,
+                )
+                return
+
+            if self._active_generations.get(task_id) != generation_id:
+                return
+
             working = await asyncio.to_thread(
                 store.update_task_state,
                 task_id,
                 TaskState.TASK_STATE_WORKING,
                 tenant_id=tenant_id,
+                callee_run_id=generation_id,
             )
             self._notify_subscribers(
                 task_id,
@@ -379,7 +574,6 @@ class A2ADispatcher:
                     task_id=task_id,
                     context_id=context_id,
                     status=working.status,
-                    final=False,
                 ),
             )
 
@@ -389,6 +583,16 @@ class A2ADispatcher:
             prompt = _build_callee_prompt(
                 working, caller_agent_id=caller_agent_id, skill_id=skill_id
             )
+            ctx_token = _current_a2a_context.set(
+                {
+                    "task_id": task_id,
+                    "hop_count": hop_count,
+                    "call_chain": call_chain,
+                    "crm_task_id": crm_task_id,
+                }
+            )
+            # CRITICAL SECURITY INVARIANT: every A2A callee run is confined to its
+            # own tenant with user_id=None so delegation can never pivot across tenants.
             run = await self.runner.execute(
                 target_agent_id,
                 prompt,
@@ -396,21 +600,36 @@ class A2ADispatcher:
                 trigger_detail=f"a2a:{task_id}",
                 correlation_id=correlation_id,
                 tenant_id=tenant_id,
+                user_id=None,
+                accessible_tenant_ids=(tenant_id,),
             )
 
-            # Respect explicit callee-requested state (e.g. INPUT_REQUIRED) or cancelation
-            override_state = self._run_state_overrides.pop(task_id, None)
-            if override_state in INTERRUPTED_STATES:
-                self._signal_waiter(task_id)
+            # Guard against early-completion race: only finalize if THIS generation
+            # still owns the task in-memory AND in PostgreSQL (WORKING + callee_run_id).
+            if self._active_generations.get(task_id) != generation_id:
                 return
-
             current = await self.get_task(task_id, tenant_id=tenant_id)
-            if current is None or current.status.state in TERMINAL_STATES | INTERRUPTED_STATES:
-                self._signal_waiter(task_id)
+            if (
+                current is None
+                or current.status.state != TaskState.TASK_STATE_WORKING
+                or (current.metadata or {}).get("calleeRunId") != generation_id
+            ):
                 return
 
             if run.status == RunStatus.COMPLETED:
                 output_text = (run.output_text or "").strip() or "(completed with no text output)"
+                try:
+                    final_task = await asyncio.to_thread(
+                        store.update_task_state,
+                        task_id,
+                        TaskState.TASK_STATE_COMPLETED,
+                        tenant_id=tenant_id,
+                        expected_state=TaskState.TASK_STATE_WORKING,
+                        expected_callee_run_id=generation_id,
+                        callee_run_id=run.id,
+                    )
+                except store.StaleTaskTurnError:
+                    return
                 reply_msg = Message(
                     role=MessageRole.ROLE_AGENT,
                     parts=[Part(text=output_text)],
@@ -423,7 +642,6 @@ class A2ADispatcher:
                 artifact = Artifact(
                     name=f"{target_agent_id}-output",
                     parts=[Part(text=output_text)],
-                    last_chunk=True,
                 )
                 await asyncio.to_thread(
                     store.append_artifact, task_id, artifact, tenant_id=tenant_id
@@ -434,27 +652,28 @@ class A2ADispatcher:
                         task_id=task_id,
                         context_id=context_id,
                         artifact=artifact,
+                        append=False,
                         last_chunk=True,
                     ),
                 )
-                final_task = await asyncio.to_thread(
-                    store.update_task_state,
-                    task_id,
-                    TaskState.TASK_STATE_COMPLETED,
-                    tenant_id=tenant_id,
-                    callee_run_id=run.id,
-                )
+                final_task = await self.get_task(task_id, tenant_id=tenant_id) or final_task
             else:
                 err_msg = run.error_message or f"Agent run ended with status {run.status}"
-                final_task = await asyncio.to_thread(
-                    store.update_task_state,
-                    task_id,
-                    TaskState.TASK_STATE_FAILED,
-                    tenant_id=tenant_id,
-                    status_message=err_msg,
-                    callee_run_id=run.id,
-                )
+                try:
+                    final_task = await asyncio.to_thread(
+                        store.update_task_state,
+                        task_id,
+                        TaskState.TASK_STATE_FAILED,
+                        tenant_id=tenant_id,
+                        status_message=err_msg,
+                        expected_state=TaskState.TASK_STATE_WORKING,
+                        expected_callee_run_id=generation_id,
+                        callee_run_id=run.id,
+                    )
+                except store.StaleTaskTurnError:
+                    return
 
+            is_terminal_done = final_task.status.state in TERMINAL_STATES
             await self._finalize_notification(
                 final_task,
                 target_agent_id=target_agent_id,
@@ -468,28 +687,39 @@ class A2ADispatcher:
             raise
         except Exception as exc:
             logger.exception("A2A task %s execution failed", task_id)
+            if self._active_generations.get(task_id) != generation_id:
+                return
             with contextlib.suppress(Exception):
-                current = await self.get_task(task_id, tenant_id=tenant_id)
-                if current is not None and current.status.state not in TERMINAL_STATES:
+                try:
                     failed_task = await asyncio.to_thread(
                         store.update_task_state,
                         task_id,
                         TaskState.TASK_STATE_FAILED,
                         tenant_id=tenant_id,
                         status_message=f"{type(exc).__name__}: {exc}",
+                        expected_state=TaskState.TASK_STATE_WORKING,
+                        expected_callee_run_id=generation_id,
                     )
-                    await self._finalize_notification(
-                        failed_task,
-                        target_agent_id=target_agent_id,
-                        caller_agent_id=caller_agent_id,
-                        direction=direction,
-                        correlation_id=correlation_id,
-                        tenant_id=tenant_id,
-                        duration_s=time.monotonic() - started,
-                    )
+                except (store.StaleTaskTurnError, store.InvalidStateTransitionError):
+                    return
+                is_terminal_done = True
+                await self._finalize_notification(
+                    failed_task,
+                    target_agent_id=target_agent_id,
+                    caller_agent_id=caller_agent_id,
+                    direction=direction,
+                    correlation_id=correlation_id,
+                    tenant_id=tenant_id,
+                    duration_s=time.monotonic() - started,
+                )
         finally:
-            self._active_tasks.pop(task_id, None)
-            self._signal_waiter(task_id)
+            if ctx_token is not None:
+                _current_a2a_context.reset(ctx_token)
+            await self._release_agent_dedup(generation_id)
+            if self._active_generations.get(task_id) == generation_id:
+                self._active_generations.pop(task_id, None)
+                self._active_tasks.pop(task_id, None)
+                self._signal_waiter(task_id, remove=is_terminal_done)
 
     async def _finalize_notification(
         self,
@@ -511,7 +741,6 @@ class A2ADispatcher:
                 task_id=task.id,
                 context_id=task.context_id,
                 status=task.status,
-                final=is_terminal,
             ),
             close=is_terminal,
         )
@@ -543,7 +772,7 @@ class A2ADispatcher:
             tenant_id=tenant_id,
         )
         if is_terminal or task.status.state in INTERRUPTED_STATES:
-            self._signal_waiter(task.id)
+            self._signal_waiter(task.id, remove=is_terminal)
 
     async def reply_task(
         self,
@@ -554,12 +783,14 @@ class A2ADispatcher:
         tenant_id: str | None = None,
         requested_state: TaskState | None = None,
         wait_seconds: int = 0,
+        allow_privileged: bool = False,
     ) -> Task:
         """Append a reply to an existing A2A task and advance/resume its lifecycle."""
         resolved_tenant = tenant_id or self.config.tenant_id
         task = await self.get_task(task_id, tenant_id=resolved_tenant)
         if task is None:
             raise A2ATaskNotFoundError(f"Unknown A2A task: {task_id}")
+        self._assert_participant(task, caller_agent_id, allow_privileged=allow_privileged)
         if task.status.state in TERMINAL_STATES:
             raise store.InvalidStateTransitionError(
                 f"Cannot reply to terminal A2A task {task_id} ({task.status.state})"
@@ -572,6 +803,9 @@ class A2ADispatcher:
         correlation_id = meta.get("correlationId")
         skill_id = meta.get("skillId")
         direction = str(meta.get("direction") or "local")
+        hop_count = int(meta.get("hopCount") or 1)
+        call_chain = list(meta.get("callChain") or [])
+        crm_task_id = meta.get("crmTaskId")
 
         # Case 1: Explicit state transition (e.g. callee requesting INPUT_REQUIRED)
         if requested_state is not None and requested_state != TaskState.TASK_STATE_WORKING:
@@ -584,7 +818,11 @@ class A2ADispatcher:
                 status_message=status_text,
             )
             if requested_state in INTERRUPTED_STATES:
-                self._run_state_overrides[task_id] = requested_state
+                # Release current generation's dedup lock immediately so a fast caller
+                # reply can launch turn 2 without blocking behind turn 1's unwind.
+                active_gen = self._active_generations.get(task_id)
+                if active_gen:
+                    await self._release_agent_dedup(active_gen)
             is_terminal = requested_state in TERMINAL_STATES
             self._notify_subscribers(
                 task_id,
@@ -592,7 +830,6 @@ class A2ADispatcher:
                     task_id=task_id,
                     context_id=updated.context_id,
                     status=updated.status,
-                    final=is_terminal,
                 ),
                 close=is_terminal,
             )
@@ -612,12 +849,12 @@ class A2ADispatcher:
                 tenant_id=resolved_tenant,
             )
             if requested_state in INTERRUPTED_STATES or is_terminal:
-                self._signal_waiter(task_id)
+                self._signal_waiter(task_id, remove=is_terminal)
             return updated
 
         # Case 2: Caller replying to an interrupted task -> re-dispatch callee with full history
         if task.status.state in INTERRUPTED_STATES and callee_agent_id:
-            self._launch_callee_task(
+            await self._launch_callee_task(
                 task,
                 target_agent_id=callee_agent_id,
                 caller_agent_id=orig_caller,
@@ -625,6 +862,9 @@ class A2ADispatcher:
                 correlation_id=correlation_id,
                 skill_id=skill_id,
                 direction=direction,
+                hop_count=hop_count,
+                call_chain=call_chain,
+                crm_task_id=crm_task_id,
             )
             return await self._await_if_requested(task, wait_seconds, resolved_tenant)
 
@@ -635,14 +875,17 @@ class A2ADispatcher:
         self,
         task_id: str,
         *,
+        caller_agent_id: str = "",
         tenant_id: str | None = None,
         reason: str | None = None,
+        allow_privileged: bool = False,
     ) -> Task:
         """Cancel an in-flight A2A task and transition it to ``TASK_STATE_CANCELED``."""
         resolved_tenant = tenant_id or self.config.tenant_id
         task = await self.get_task(task_id, tenant_id=resolved_tenant)
         if task is None:
             raise A2ATaskNotFoundError(f"Unknown A2A task: {task_id}")
+        self._assert_participant(task, caller_agent_id, allow_privileged=allow_privileged)
 
         canceled = await asyncio.to_thread(
             store.update_task_state,
@@ -653,6 +896,9 @@ class A2ADispatcher:
         )
 
         active = self._active_tasks.pop(task_id, None)
+        gen_id = self._active_generations.pop(task_id, None)
+        if gen_id:
+            await self._release_agent_dedup(gen_id)
         if active is not None and not active.done():
             active.cancel()
 
@@ -669,14 +915,13 @@ class A2ADispatcher:
                 task_id=task_id,
                 context_id=canceled.context_id,
                 status=canceled.status,
-                final=True,
             ),
             close=True,
         )
         _submit_audit(
             "a2a.task.canceled",
             "cancel_task",
-            orig_caller or "unknown",
+            caller_agent_id or orig_caller or "unknown",
             {
                 "task_id": task_id,
                 "reason": reason,
@@ -694,11 +939,11 @@ class A2ADispatcher:
                 "state": TaskState.TASK_STATE_CANCELED.value,
                 "direction": direction,
             },
-            actor=orig_caller or "system",
+            actor=caller_agent_id or orig_caller or "system",
             correlation_id=correlation_id,
             tenant_id=resolved_tenant,
         )
-        self._signal_waiter(task_id)
+        self._signal_waiter(task_id, remove=True)
         return canceled
 
     async def subscribe_task(
@@ -724,7 +969,6 @@ class A2ADispatcher:
                 task_id=current.id,
                 context_id=current.context_id,
                 status=current.status,
-                final=is_terminal,
             )
             if is_terminal:
                 return
@@ -734,7 +978,10 @@ class A2ADispatcher:
                 if event is None:
                     break
                 yield event
-                if isinstance(event, TaskStatusUpdateEvent) and event.final:
+                if (
+                    isinstance(event, TaskStatusUpdateEvent)
+                    and event.status.state in TERMINAL_STATES
+                ):
                     break
         finally:
             subs.discard(queue)

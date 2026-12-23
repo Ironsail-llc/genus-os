@@ -95,8 +95,8 @@ def test_create_task_binds_tenant_scope_and_returns_created_task(
     task_id = str(uuid.uuid4())
     cur = MagicMock()
     cur.__enter__.return_value = cur
-    # 1) idempotency lookup -> None, 2) INSERT task RETURNING *, 3) INSERT message
-    cur.fetchone.side_effect = [None, _sample_task_row(task_id)]
+    # Atomic INSERT ... ON CONFLICT DO NOTHING RETURNING * returns the inserted row
+    cur.fetchone.side_effect = [_sample_task_row(task_id)]
     cur.fetchall.side_effect = [
         [
             {
@@ -129,6 +129,10 @@ def test_create_task_binds_tenant_scope_and_returns_created_task(
     assert len(task.history) == 1
     assert task.history[0].parts[0].text == "hello"
     assert seen == ["tenant-a"]
+    insert_sql = str(cur.execute.call_args_list[0].args[0])
+    assert (
+        "ON CONFLICT (tenant_id, caller_tenant_id, caller_agent_id, idempotency_key)" in insert_sql
+    )
 
 
 def test_create_task_idempotency_key_returns_existing_task(
@@ -137,7 +141,8 @@ def test_create_task_idempotency_key_returns_existing_task(
     existing_id = str(uuid.uuid4())
     cur = MagicMock()
     cur.__enter__.return_value = cur
-    cur.fetchone.side_effect = [_sample_task_row(existing_id, state="TASK_STATE_WORKING")]
+    # 1) INSERT ... ON CONFLICT DO NOTHING RETURNING * -> None (conflict), 2) SELECT existing
+    cur.fetchone.side_effect = [None, _sample_task_row(existing_id, state="TASK_STATE_WORKING")]
     cur.fetchall.side_effect = [[], []]
     _patch_connection(monkeypatch, cur)
 
@@ -153,6 +158,26 @@ def test_create_task_idempotency_key_returns_existing_task(
     assert created is False
     assert task.id == existing_id
     assert task.status.state == TaskState.TASK_STATE_WORKING
+
+
+def test_create_task_idempotency_key_rejects_mismatched_callee(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    existing_id = str(uuid.uuid4())
+    cur = MagicMock()
+    cur.__enter__.return_value = cur
+    cur.fetchone.side_effect = [None, _sample_task_row(existing_id, state="TASK_STATE_WORKING")]
+    _patch_connection(monkeypatch, cur)
+
+    msg = Message(message_id="m-3", role=MessageRole.ROLE_USER, parts=[Part(text="wrong target")])
+    with pytest.raises(ValueError, match="already bound to callee"):
+        store.create_task(
+            tenant_id="tenant-a",
+            caller_agent_id="agent-alpha",
+            callee_agent_id="agent-gamma",
+            message=msg,
+            idempotency_key="idem-1",
+        )
 
 
 def test_get_task_returns_none_for_invalid_uuid(monkeypatch: pytest.MonkeyPatch) -> None:

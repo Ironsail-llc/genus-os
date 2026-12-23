@@ -1,7 +1,13 @@
-"""A2A v1.0 ProtoJSON Pydantic v2 models and task state machine definitions."""
+"""A2A v1.0 ProtoJSON Pydantic v2 models and task state machine definitions.
+
+Every wire model matches the official A2A v1.0 ProtoJSON specification
+(validated against ``a2a-sdk>=1.0.0`` protobuf descriptors with
+``ignore_unknown_fields=False``).
+"""
 
 from __future__ import annotations
 
+import builtins
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -117,7 +123,7 @@ class MessageRole(StrEnum):
 
 
 class Part(_A2AModel):
-    """A2A v1.0 implicit-member content part (no legacy `kind` discriminator)."""
+    """A2A v1.0 implicit-member content part (no legacy ``kind`` discriminator)."""
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 
@@ -145,6 +151,7 @@ class Message(_A2AModel):
     context_id: str | None = None
     task_id: str | None = None
     reference_task_ids: list[str] = Field(default_factory=list)
+    extensions: list[str] | None = None
     metadata: dict[str, Any] | None = None
 
 
@@ -155,8 +162,7 @@ class Artifact(_A2AModel):
     name: str | None = None
     description: str | None = None
     parts: list[Part] = Field(min_length=1)
-    append: bool | None = None
-    last_chunk: bool | None = None
+    extensions: list[str] | None = None
     metadata: dict[str, Any] | None = None
 
 
@@ -172,8 +178,9 @@ class Task(_A2AModel):
     """A2A v1.0 Task wire object.
 
     Platform routing attributes (caller/callee agent ids, correlation id, run id,
-    direction, skill id, tenant id) are carried inside ``metadata`` so the wire
-    payload remains strictly A2A v1.0 compliant.
+    direction, skill id, tenant id, hop count, call chain, CRM task link) are
+    carried inside ``metadata`` so the wire payload remains strictly A2A v1.0
+    compliant.
     """
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
@@ -194,11 +201,49 @@ class AgentInterface(_A2AModel):
 
 
 class AgentCapabilities(_A2AModel):
-    """Protocol capabilities supported by an agent."""
+    """A2A v1.0 AgentCapabilities (no v0.3 ``stateTransitionHistory``)."""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 
     streaming: bool = True
     push_notifications: bool = False
-    state_transition_history: bool = True
+    extended_agent_card: bool | None = None
+    extensions: list[dict[str, Any]] | None = None
+
+
+class StringList(_A2AModel):
+    """A2A v1.0 ProtoJSON StringList wrapper used inside SecurityRequirement."""
+
+    list: builtins.list[str] = Field(default_factory=builtins.list)
+
+
+class SecurityRequirement(_A2AModel):
+    """A2A v1.0 SecurityRequirement referencing named security schemes."""
+
+    schemes: dict[str, StringList] = Field(default_factory=dict)
+
+
+class HTTPAuthSecurityScheme(_A2AModel):
+    """HTTP authentication scheme (e.g. Bearer JWT) inside SecurityScheme."""
+
+    scheme: str = "bearer"
+    bearer_format: str | None = None
+    description: str | None = None
+
+
+class APIKeySecurityScheme(_A2AModel):
+    """API key authentication scheme inside SecurityScheme."""
+
+    name: str
+    location: str = "header"
+    description: str | None = None
+
+
+class SecurityScheme(_A2AModel):
+    """A2A v1.0 SecurityScheme oneof container."""
+
+    http_auth_security_scheme: HTTPAuthSecurityScheme | None = None
+    api_key_security_scheme: APIKeySecurityScheme | None = None
 
 
 class AgentSkill(_A2AModel):
@@ -211,6 +256,7 @@ class AgentSkill(_A2AModel):
     input_modes: list[str] = Field(default_factory=lambda: ["text/plain", "application/json"])
     output_modes: list[str] = Field(default_factory=lambda: ["text/plain", "application/json"])
     examples: list[str] = Field(default_factory=list)
+    security_requirements: list[SecurityRequirement] | None = None
 
     @field_validator("tags")
     @classmethod
@@ -228,17 +274,6 @@ class AgentProvider(_A2AModel):
     url: str | None = None
 
 
-class SecurityScheme(_A2AModel):
-    """OpenAPI-style security scheme entry inside an AgentCard."""
-
-    type: str
-    scheme: str | None = None
-    bearer_format: str | None = None
-    description: str | None = None
-    in_location: str | None = Field(default=None, alias="in")
-    name: str | None = None
-
-
 class AgentCard(_A2AModel):
     """A2A v1.0 AgentCard discovery document."""
 
@@ -246,6 +281,8 @@ class AgentCard(_A2AModel):
     description: str
     version: str = "1.0.0"
     provider: AgentProvider | None = None
+    documentation_url: str | None = None
+    icon_url: str | None = None
     supported_interfaces: list[AgentInterface]
     capabilities: AgentCapabilities = Field(default_factory=AgentCapabilities)
     default_input_modes: list[str] = Field(
@@ -255,36 +292,43 @@ class AgentCard(_A2AModel):
         default_factory=lambda: ["text/plain", "application/json"]
     )
     security_schemes: dict[str, SecurityScheme] = Field(default_factory=dict)
-    security: list[dict[str, list[str]]] = Field(default_factory=list)
+    security_requirements: list[SecurityRequirement] = Field(default_factory=list)
     skills: list[AgentSkill]
     signatures: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SendMessageConfiguration(_A2AModel):
-    """Optional delivery/blocking preferences for SendMessage."""
+    """A2A v1.0 SendMessageConfiguration.
+
+    ``return_immediately=False`` (the A2A v1.0 default) waits up to the server's
+    bounded wait budget for completion or ``INPUT_REQUIRED``; ``True`` returns
+    immediately after persisting the ``SUBMITTED`` task.
+    """
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 
     accepted_output_modes: list[str] = Field(default_factory=list)
-    blocking: bool = False
+    task_push_notification_config: dict[str, Any] | None = None
     history_length: int | None = None
-    wait_seconds: int = Field(default=0, ge=0, le=120)
+    return_immediately: bool = False
 
 
 class SendMessageRequest(_A2AModel):
-    """Request payload for ``POST /a2a/v1/message:send`` and ``:stream``."""
+    """A2A v1.0 SendMessageRequest (strict spec fields only)."""
 
-    target: str | None = None
-    agent_id: str | None = None
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
+
+    tenant: str | None = None
     message: Message
     configuration: SendMessageConfiguration = Field(default_factory=SendMessageConfiguration)
-    skill_id: str | None = None
-    idempotency_key: str | None = None
-    correlation_id: str | None = None
     metadata: dict[str, Any] | None = None
 
-    @property
-    def target_agent_id(self) -> str:
-        """Resolved target agent id from ``target`` or ``agent_id``."""
-        return (self.target or self.agent_id or "").strip()
+
+class SendMessageResponse(_A2AModel):
+    """A2A v1.0 SendMessageResponse oneof wrapper (``{"task": ...}`` or ``{"message": ...}``)."""
+
+    task: Task | None = None
+    message: Message | None = None
 
 
 class ReplyTaskRequest(_A2AModel):
@@ -292,29 +336,33 @@ class ReplyTaskRequest(_A2AModel):
 
     message: Message
     state: TaskState | None = None
-    wait_seconds: int = Field(default=0, ge=0, le=120)
+    configuration: SendMessageConfiguration = Field(default_factory=SendMessageConfiguration)
     metadata: dict[str, Any] | None = None
 
 
 class CancelTaskRequest(_A2AModel):
-    """Request payload for ``POST /a2a/v1/tasks/{task_id}:cancel``."""
+    """A2A v1.0 CancelTaskRequest."""
 
-    reason: str | None = None
+    tenant: str | None = None
+    id: str | None = None
     metadata: dict[str, Any] | None = None
 
 
 class TaskStatusUpdateEvent(_A2AModel):
-    """SSE event emitted when a task transitions state."""
+    """A2A v1.0 TaskStatusUpdateEvent (no v0.3 ``final`` field)."""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 
     task_id: str
     context_id: str
     status: TaskStatus
-    final: bool = False
     metadata: dict[str, Any] | None = None
 
 
 class TaskArtifactUpdateEvent(_A2AModel):
-    """SSE event emitted when a task produces or appends an artifact."""
+    """A2A v1.0 TaskArtifactUpdateEvent."""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 
     task_id: str
     context_id: str
@@ -322,3 +370,12 @@ class TaskArtifactUpdateEvent(_A2AModel):
     append: bool = False
     last_chunk: bool = True
     metadata: dict[str, Any] | None = None
+
+
+class StreamResponse(_A2AModel):
+    """A2A v1.0 SSE frame wrapper (``statusUpdate`` / ``artifactUpdate`` / ``task`` / ``message``)."""
+
+    task: Task | None = None
+    message: Message | None = None
+    status_update: TaskStatusUpdateEvent | None = None
+    artifact_update: TaskArtifactUpdateEvent | None = None

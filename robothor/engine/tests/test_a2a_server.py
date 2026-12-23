@@ -85,6 +85,65 @@ async def test_a2a_endpoints_require_auth_when_not_in_dev_mode(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["member", "viewer"])
+async def test_a2a_endpoints_require_engine_control_and_reject_member_and_viewer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    from robothor.auth import session_standing, tokens
+
+    monkeypatch.delenv("GENUS_INSECURE_DEV_MODE", raising=False)
+    monkeypatch.setenv("ROBOTHOR_ENGINE_HOST", "0.0.0.0")
+    monkeypatch.setenv("GENUS_AUTH_SIGNING_KEY", "test-signing-key-at-least-32-bytes-long-xyz")
+    tokens.reset_signing_key_cache()
+    monkeypatch.setattr(session_standing, "stands", lambda *_a, **_kw: True)
+    _write_manifest(tmp_path, "agent-beta", exposed=True)
+
+    cfg = EngineConfig(tenant_id="tenant-a", workspace=tmp_path, manifest_dir=tmp_path)
+    app = create_health_app(cfg, runner=None, restore_sessions=False)
+    token = tokens.issue_access_token(
+        "alice",
+        "tenant-a",
+        role,
+        audience="genus-engine",
+        scopes=("engine:read", "engine:write"),
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    task_id = str(uuid.uuid4())
+    msg_body = {
+        "tenant": "tenant-a",
+        "message": {"role": "ROLE_USER", "parts": [{"text": "hello"}]},
+        "metadata": {"targetAgent": "agent-beta"},
+    }
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (
+                await client.post("/a2a/v1/message:send", json=msg_body, headers=headers)
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/a2a/v1/agents/agent-beta/message:send", json=msg_body, headers=headers
+                )
+            ).status_code == 403
+            assert (
+                await client.get(f"/a2a/v1/tasks/{task_id}", headers=headers)
+            ).status_code == 403
+            assert (
+                await client.post(
+                    f"/a2a/v1/tasks/{task_id}:reply",
+                    json={"message": {"role": "ROLE_USER", "parts": [{"text": "hi"}]}},
+                    headers=headers,
+                )
+            ).status_code == 403
+            assert (
+                await client.post(f"/a2a/v1/tasks/{task_id}:cancel", json={}, headers=headers)
+            ).status_code == 403
+    finally:
+        tokens.reset_signing_key_cache()
+
+
+@pytest.mark.asyncio
 async def test_a2a_http_and_sse_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GENUS_INSECURE_DEV_MODE", "true")
     monkeypatch.setenv("ROBOTHOR_ENGINE_HOST", "127.0.0.1")

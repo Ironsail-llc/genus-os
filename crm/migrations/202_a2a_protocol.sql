@@ -14,10 +14,11 @@ CREATE TABLE IF NOT EXISTS a2a_tasks (
     correlation_id   TEXT,
     idempotency_key  TEXT,
     caller_agent_id  TEXT NOT NULL,
-    caller_tenant_id TEXT,
+    caller_tenant_id TEXT NOT NULL DEFAULT 'default',
     callee_agent_id  TEXT NOT NULL,
-    callee_tenant_id TEXT,
+    callee_tenant_id TEXT NOT NULL DEFAULT 'default',
     callee_run_id    UUID,
+    crm_task_id      UUID,
     direction        TEXT NOT NULL DEFAULT 'local'
                      CHECK (direction IN ('local', 'outbound', 'inbound')),
     skill_id         TEXT,
@@ -77,8 +78,12 @@ CREATE INDEX IF NOT EXISTS idx_a2a_tasks_tenant_correlation
 CREATE INDEX IF NOT EXISTS idx_a2a_tasks_tenant_callee_state
     ON a2a_tasks (tenant_id, callee_agent_id, state);
 
+CREATE INDEX IF NOT EXISTS idx_a2a_tasks_tenant_crm_task
+    ON a2a_tasks (tenant_id, crm_task_id)
+    WHERE crm_task_id IS NOT NULL;
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_a2a_tasks_tenant_idempotency
-    ON a2a_tasks (tenant_id, idempotency_key)
+    ON a2a_tasks (tenant_id, caller_tenant_id, caller_agent_id, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_a2a_messages_task_created
@@ -115,7 +120,21 @@ CREATE POLICY tenant_isolation ON a2a_artifacts
     WITH CHECK (current_setting('app.tenant_id', true) IS NULL OR current_setting('app.tenant_id', true) = ''
            OR tenant_id = current_setting('app.tenant_id', true));
 
+-- RBAC denies for non-operator interactive roles (matching migration 157):
+-- a2a_delegate, a2a_reply, and a2a_task_status mirror /a2a/v1/* (engine:control)
+-- and are OPT_IN_TOOLS. 'service', 'owner', and 'admin' retain their allow rows;
+-- 'a2a_discover' is a read-only listing and stays open.
+INSERT INTO role_permissions (tenant_id, role, tool_pattern, access)
+SELECT '__default__', role, tool_name, 'deny'
+FROM unnest(ARRAY['user', 'member']) AS role
+CROSS JOIN unnest(ARRAY['a2a_delegate', 'a2a_reply', 'a2a_task_status']) AS tool_name
+ON CONFLICT (tenant_id, role, tool_pattern) DO NOTHING;
+
 -- Rollback:
+--   DELETE FROM role_permissions
+--    WHERE tenant_id = '__default__'
+--      AND role IN ('user', 'member')
+--      AND tool_pattern IN ('a2a_delegate', 'a2a_reply', 'a2a_task_status');
 --   DROP TABLE IF EXISTS a2a_artifacts;
 --   DROP TABLE IF EXISTS a2a_messages;
 --   DROP TABLE IF EXISTS a2a_tasks;

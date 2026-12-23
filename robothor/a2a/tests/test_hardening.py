@@ -213,6 +213,17 @@ def test_migration_scopes_idempotency_index_to_caller_and_adds_crm_task_id() -> 
     sql = MIGRATION_PATH.read_text()
     assert "(tenant_id, caller_tenant_id, caller_agent_id, idempotency_key)" in sql
     assert "crm_task_id" in sql
+    assert "role_permissions" in sql
+    for tool_name in ("a2a_delegate", "a2a_reply", "a2a_task_status"):
+        assert tool_name in sql
+
+
+def test_a2a_write_and_task_tools_are_opt_in() -> None:
+    from robothor.engine.tools.constants import A2A_OPT_IN_TOOLS, OPT_IN_TOOLS
+
+    assert {"a2a_delegate", "a2a_reply", "a2a_task_status"} == A2A_OPT_IN_TOOLS
+    assert A2A_OPT_IN_TOOLS <= OPT_IN_TOOLS
+    assert "a2a_discover" not in OPT_IN_TOOLS
 
 
 def test_confined_to_own_tenant_blocks_a2a_event_runs() -> None:
@@ -223,6 +234,28 @@ def test_confined_to_own_tenant_blocks_a2a_event_runs() -> None:
         trigger_detail="a2a:11111111-1111-4111-8111-111111111111",
     )
     assert confined_to_own_tenant(run) is True
+
+
+@pytest.mark.asyncio
+async def test_attach_tenant_access_confines_a2a_run_even_on_hub_tenant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from robothor.engine.run_identity import attach_tenant_access
+
+    # Even if tenant + manifest both grant child-tenant access on a hub tenant,
+    # an A2A-triggered EVENT run must remain confined strictly to its own tenant.
+    monkeypatch.setattr(
+        "robothor.engine.permissions.resolve_accessible_tenants",
+        lambda *_a, **_kw: ("tenant-hub", "tenant-child-1", "tenant-child-2"),
+    )
+    run = AgentRun(
+        agent_id="main",
+        tenant_id="tenant-hub",
+        trigger_type=TriggerType.EVENT,
+        trigger_detail="a2a:11111111-1111-4111-8111-111111111111",
+    )
+    await attach_tenant_access(run, "tenant-hub", identity=None)
+    assert run.accessible_tenant_ids == ("tenant-hub",)
 
 
 @pytest.mark.asyncio
@@ -384,6 +417,13 @@ async def test_reply_and_cancel_reject_unrelated_third_party_agent(
     )
 
     with pytest.raises(PermissionError):
+        await disp.get_task(
+            task.id,
+            caller_agent_id="agent-intruder",
+            tenant_id="tenant-a",
+        )
+
+    with pytest.raises(PermissionError):
         await disp.reply_task(
             task.id,
             Message(role=MessageRole.ROLE_USER, parts=[Part(text="hijack")]),
@@ -398,9 +438,10 @@ async def test_reply_and_cancel_reject_unrelated_third_party_agent(
             tenant_id="tenant-a",
         )
 
-    # Clean up via legitimate caller
+    # Clean up via legitimate caller and confirm _waiters is cleaned up on terminal state
     canceled = await disp.cancel_task(task.id, caller_agent_id="agent-alpha", tenant_id="tenant-a")
     assert canceled.status.state == TaskState.TASK_STATE_CANCELED
+    assert task.id not in disp._waiters
 
 
 @pytest.mark.asyncio
