@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
-from robothor.engine import operator_access
+from robothor.engine import operator_access, text_history
 from robothor.engine import operator_instructions as instructions
 from robothor.engine.manifest_store import ManifestError, require_manifest
 
@@ -98,7 +98,7 @@ def _read(args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:
         "characters": len(text),
         "saved_by": last["saved_by"],
         "saved_at": last["saved_at"],
-        "read_stamp": instructions.read_stamp(text),
+        "read_stamp": text_history.read_stamp(text),
         "earlier_versions": listed[1 : RECENT_VERSIONS + 1],
     }
     if instructions.pinned(None, agent_id):
