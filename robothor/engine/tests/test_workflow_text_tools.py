@@ -96,7 +96,8 @@ async def test_a_workflow_nobody_edited_reads_as_it_shipped(alice, audit):  # no
     read = await _use(alice, READ, REPORT)
     assert read["text"] == _text()
     assert (read["edited"], read["newer_shipped"], read["earlier_versions"]) == (None, False, [])
-    assert (read["error"], read["locked"], read["problems"]) == (None, "", [])
+    assert (read["locked"], read["problems"]) == ("", [])
+    assert "error" not in read
     assert audit == [], "reading changes nothing"
 
 
@@ -143,13 +144,12 @@ async def test_an_edit_and_a_pause_do_not_undo_each_other(alice):  # noqa: F811
 async def test_a_newer_shipped_version_under_an_edit_is_said(alice):  # noqa: F811
     from dataclasses import replace
 
-    texts = get_workflow_engine().texts
-    await _edit(alice, _named("wait"))
+    texts, edited, newer = get_workflow_engine().texts, _named("wait"), _named("newer")
+    await _edit(alice, edited)
     assert (await _use(alice, READ, REPORT))["newer_shipped"] is False
-    newer = _named("newer")
     texts.shipped[REPORT] = replace(texts.shipped[REPORT], source=newer)
     read = await _use(alice, READ, REPORT)
-    assert (read["newer_shipped"], read["text"]) == (True, _named("wait"))
+    assert (read["newer_shipped"], read["text"]) == (True, edited)
 
 
 async def test_what_will_fail_when_it_runs_is_said_with_the_edit(alice):  # noqa: F811
@@ -184,6 +184,8 @@ async def test_a_text_changed_on_disk_has_no_persons_name(alice):  # noqa: F811
             "does not listen to 'elsewhere'",
         ),
         (lambda text: text.replace("0 6 * * *", "0 25 * * *"), "schedule"),
+        (lambda text: text, "in force now"),
+        (lambda text: text.replace("\n", "\r\n"), "in force now"),
         (lambda text: "", "text"),
         (lambda text: "  \n", "text"),
         (lambda text: None, "text"),

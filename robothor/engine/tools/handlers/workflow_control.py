@@ -1,18 +1,24 @@
-"""``pause_workflow``, ``resume_workflow`` and ``reschedule_workflow``.
+"""Pause, resume, reschedule, read, edit and restore a workflow from the chat.
 
 The buttons of the Automations page, for an owner or admin who asks the main
 agent for it in the chat. Who may is ``operator_access.refusal``, asked before
 anything else. The change, its checks and its audit event are the page's
-(``workflow_control``, ``workflow_schedule``).
+(``workflow_control``, ``workflow_schedule``, ``workflow_texts``).
+
+A model writes a workflow's whole text back, so a text it would be shown with a
+part blanked out is not given to it. An edit or a restore says which read it goes
+by.
 """
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine import operator_access, workflow_control, workflow_schedule
 from robothor.engine.manifest_store import ManifestError
+from robothor.engine.text_history import as_read_back
 from robothor.engine.workflow_registry import get_workflow_engine
 
 if TYPE_CHECKING:
@@ -21,16 +27,30 @@ if TYPE_CHECKING:
     from robothor.engine.tools.dispatch import ToolContext
     from robothor.engine.workflow import WorkflowEngine
 
-    #: Makes the change; answers the audit event and what it adds to the row.
-    Change = Callable[
-        [WorkflowEngine, str, str, dict[str, Any]], Awaitable[tuple[str, dict[str, Any]]]
-    ]
+    Change = Callable[[WorkflowEngine, str, str, dict[str, Any]], Awaitable["Done"]]
 
 HANDLERS: dict[str, Any] = {}
+
+#: How many earlier versions a read lists. The page lists them all.
+RECENT_VERSIONS = 10
+
+_OUTSIDE = "changed outside Genus"
+_SHIPPED = "nobody: it is the text the workflow shipped with"
 
 _UNLOCK = (
     "an owner or admin asks for it in their own chat, or does it under Automations in the dashboard"
 )
+
+
+@dataclass(frozen=True)
+class Done:
+    """What a tool did."""
+
+    #: The audit event and what it adds to the row; a read has none.
+    event: str = ""
+    details: dict[str, Any] = field(default_factory=dict)
+    #: What it answers beside the workflow's row on the page.
+    answer: dict[str, Any] = field(default_factory=dict)
 
 
 def _tool(name: str) -> Callable[[Change], Change]:
@@ -47,11 +67,12 @@ def _tool(name: str) -> Callable[[Change], Change]:
             engine, workflow_id = get_workflow_engine(), str(args.get("workflow_id") or "").strip()
             try:
                 workflow_control.known(engine, workflow_id)
-                event, details = await change(engine, workflow_id, actor, args)
-                _audit(ctx, actor, event, {"workflow_id": workflow_id, **details})
-                return _told(await workflow_control.view(engine, workflow_id))
+                done = await change(engine, workflow_id, actor, args)
+                if done.event:
+                    _audit(ctx, actor, done.event, {"workflow_id": workflow_id, **done.details})
+                return {**_told(await workflow_control.view(engine, workflow_id)), **done.answer}
             except ManifestError as error:
-                return {"error": str(error.detail)}
+                return {"error": _in_words(error.detail)}
 
         HANDLERS[name] = run
         return change
@@ -62,24 +83,24 @@ def _tool(name: str) -> Callable[[Change], Change]:
 @_tool("pause_workflow")
 async def _pause(
     engine: WorkflowEngine, workflow_id: str, actor: str, _args: dict[str, Any]
-) -> tuple[str, dict[str, Any]]:
+) -> Done:
     await workflow_control.pause(engine, workflow_id, actor)
-    return "workflow.pause", {}
+    return Done("workflow.pause")
 
 
 @_tool("resume_workflow")
 async def _resume(
     engine: WorkflowEngine, workflow_id: str, actor: str, _args: dict[str, Any]
-) -> tuple[str, dict[str, Any]]:
+) -> Done:
     if await workflow_control.resume(engine, workflow_id, actor) is None:
         raise ManifestError(409, "This workflow was not paused, so nothing changed.")
-    return "workflow.resume", {}
+    return Done("workflow.resume")
 
 
 @_tool("reschedule_workflow")
 async def _reschedule(
     _engine: WorkflowEngine, workflow_id: str, actor: str, args: dict[str, Any]
-) -> tuple[str, dict[str, Any]]:
+) -> Done:
     cron, timezone = args.get("cron"), args.get("timezone")
     if not isinstance(cron, str):
         raise ManifestError(
@@ -87,9 +108,100 @@ async def _reschedule(
         )
     if not cron.strip():
         await workflow_schedule.use_shipped(None, workflow_id)
-        return "workflow.use_shipped_schedule", {}
+        return Done("workflow.use_shipped_schedule")
     saved = await workflow_schedule.reschedule(None, workflow_id, cron, timezone or "", actor)
-    return "workflow.reschedule", {"cron": saved.cron, "timezone": saved.timezone}
+    return Done("workflow.reschedule", {"cron": saved.cron, "timezone": saved.timezone})
+
+
+@_tool("read_workflow")
+async def _read(
+    engine: WorkflowEngine, workflow_id: str, _actor: str, _args: dict[str, Any]
+) -> Done:
+    from robothor.engine.guardrails import redact_secrets
+    from robothor.secrets.redaction import redact_result_text
+
+    found = await workflow_control.document(engine, workflow_id)
+    text = found["text"]
+    if redact_result_text(text) != text or redact_secrets(text) != text:
+        raise ManifestError(
+            422,
+            "This workflow's text holds something that looks like a password or a key, which "
+            "you are never shown, so you cannot rewrite it. An owner or admin can, under "
+            "Automations in the dashboard.",
+        )
+    versions = await workflow_control.history(engine, workflow_id)
+    answer = {
+        "text": text,
+        "characters": len(text),
+        "read_stamp": found["read_stamp"],
+        "problems": _problems(found),
+        "earlier_versions": [
+            {
+                "version": row["stamp"],
+                "saved_by": row["actor"] or (_SHIPPED if row["shipped"] else _OUTSIDE),
+                "saved_at": row["at"],
+                "characters": row["chars"],
+                "reason": row["reason"],
+                "shipped": row["shipped"],
+            }
+            for row in versions[1 : RECENT_VERSIONS + 1]
+        ],
+    }
+    return Done(answer=answer)
+
+
+@_tool("edit_workflow")
+async def _edit(engine: WorkflowEngine, workflow_id: str, actor: str, args: dict[str, Any]) -> Done:
+    text, reason = args.get("text"), args.get("reason")
+    if not isinstance(text, str) or not text.strip():
+        raise ManifestError(422, "`text` is the whole new text of the workflow.")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ManifestError(422, "`reason` is one sentence: what was wrong and what this changes.")
+    if as_read_back(text) == (await engine.texts.document(workflow_id))["text"]:
+        raise ManifestError(409, "This is the text in force now, so nothing changed.")
+    await engine.texts.save(
+        workflow_id, text, actor, reason=reason.strip(), written_from=_read_stamp(args)
+    )
+    found = await engine.texts.document(workflow_id)
+    return Done("workflow.edit", {"chars": len(text)}, {"problems": _problems(found)})
+
+
+@_tool("restore_workflow")
+async def _restore(
+    engine: WorkflowEngine, workflow_id: str, actor: str, args: dict[str, Any]
+) -> Done:
+    version = args.get("version")
+    text = (await engine.texts.version(workflow_id, version))["text"]
+    if text == (await engine.texts.document(workflow_id))["text"]:
+        raise ManifestError(
+            409,
+            "That version is the text in force now, so nothing would be undone. Take one of "
+            "the earlier_versions that read_workflow lists.",
+        )
+    await engine.texts.restore(workflow_id, version, actor, written_from=_read_stamp(args))
+    found = await engine.texts.document(workflow_id)
+    answer = {"text": found["text"], "problems": _problems(found)}
+    return Done("workflow.restore", {"version": version}, answer)
+
+
+def _read_stamp(args: dict[str, Any]) -> str:
+    """Which read a change goes by; one that names none is refused as too old."""
+    return str(args.get("read_stamp") or "")
+
+
+def _problems(found: dict[str, Any]) -> list[str]:
+    """What is wrong with the text in force, in sentences."""
+    error = found["error"]
+    if error:
+        return [f"It does not load, so nothing starts the workflow: {error['msg']}"]
+    return list(found["problems"])
+
+
+def _in_words(detail: Any) -> str:
+    """A refusal's reason. That of a text is a list, for the page to mark the lines."""
+    if isinstance(detail, list):
+        return "; ".join(str(said["msg"]) for said in detail)
+    return str(detail)
 
 
 def _told(row: dict[str, Any]) -> dict[str, Any]:
@@ -100,12 +212,18 @@ def _told(row: dict[str, Any]) -> dict[str, Any]:
             return {"reason": mark["reason"]}
         return mark and {"by": mark["by_name"] or "an administrator", "at": mark["at"]}
 
-    schedule = row["schedule"]
+    schedule, text, edited = row["schedule"], row["text"], row["text"]["edited"]
+    if edited:
+        by = edited["by_name"] or ("an administrator" if edited["by"] else _OUTSIDE)
+        edited = {"by": by, "at": edited["at"], "reason": edited["reason"]}
     return {
-        **row,
+        **{key: value for key, value in row.items() if key != "text"},
         "paused": who(row["paused"]),
         "resumed": who(row["resumed"]),
         "schedule": schedule and {**schedule, "set": who(schedule["set"])},
+        "edited": edited,
+        "newer_shipped": text["newer_shipped"],
+        "locked": text["locked"],
     }
 
 

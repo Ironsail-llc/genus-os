@@ -113,7 +113,7 @@ _SPECS: tuple[_Spec, ...] = (
     _Spec("send_mail", "send and reply to email", (MAIL_SEND_TOOL, MAIL_REPLY_TOOL)),
     _Spec(
         "operator_access",
-        "correct an agent through its standing instructions, pause or reschedule a workflow",
+        "correct an agent through its standing instructions, edit, pause or reschedule a workflow",
         (
             "read_agent_instructions",
             "update_agent_instructions",
@@ -121,6 +121,9 @@ _SPECS: tuple[_Spec, ...] = (
             "pause_workflow",
             "resume_workflow",
             "reschedule_workflow",
+            "read_workflow",
+            "edit_workflow",
+            "restore_workflow",
         ),
         True,
     ),
