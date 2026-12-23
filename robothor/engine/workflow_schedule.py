@@ -154,29 +154,30 @@ async def use_shipped(
     return await asyncio.shield(change())
 
 
-def apply(owner: CronScheduler, workflow_id: str) -> None:
-    """Move the workflow's job to the schedule now in force, if it is not there."""
+def apply(owner: CronScheduler, workflow_id: str) -> bool:
+    """Move the workflow's job to the schedule now in force. False: it is there."""
     in_force = [p for p in owner.workflow_engine.get_workflows_for_cron() if p[0].id == workflow_id]
     if not in_force or managed(owner, workflow_id):
-        return
+        return False
     wf, trigger = in_force[0]
     try:
         cron = cron_trigger(trigger.cron, timezone=trigger.timezone)
     except Exception:  # noqa: BLE001 - the file's own, reported when the engine started
-        return
+        return False
     job = _job(owner, workflow_id)
     if job is None:
         add_job(owner, wf, trigger)
     elif repr(job.trigger) != repr(cron):
         owner.scheduler.reschedule_job(job.id, trigger=cron)
     else:
-        return
+        return False
     logger.info(
         "Workflow %s: schedule is now %s (%s)",
         sanitize_log(workflow_id),
         sanitize_log(trigger.cron),
         sanitize_log(trigger.timezone),
     )
+    return True
 
 
 # ─── More than one replica ───────────────────────────────────────────
@@ -205,9 +206,5 @@ async def due(owner: CronScheduler, workflow_id: str) -> bool:
         return True
     if not _is_leader():
         return False
-    edits = owner.workflow_engine.edits
-    known = edits.schedule(workflow_id)
-    if (await edits.refresh(workflow_id)).schedule == known:
-        return True
-    apply(owner, workflow_id)  # this was the old time
-    return False
+    await owner.workflow_engine.edits.refresh(workflow_id)
+    return not apply(owner, workflow_id)  # moved now: this was the old time
