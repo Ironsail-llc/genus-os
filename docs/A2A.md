@@ -30,9 +30,11 @@ a2a:
         - "Summarize this week's operational metrics"
 ```
 
-Because `a2a_reply` is an opt-in tool (`OPT_IN_TOOLS`), add `tools_opt_in: [a2a_reply]`
-(or list it in `tools_allowed`) on any exposed callee that may need to pause a
-task with `TASK_STATE_INPUT_REQUIRED`. The dispatcher only injects the
+Because `a2a_reply` is an opt-in tool (`OPT_IN_TOOLS`), any exposed callee that
+may pause a task with `TASK_STATE_INPUT_REQUIRED` must be granted it: if the
+manifest declares a non-empty `tools_allowed` list, include `a2a_reply` in
+`tools_allowed` (`tools_opt_in` is ignored when `tools_allowed` is set);
+otherwise add `tools_opt_in: [a2a_reply]`. The dispatcher only injects the
 `a2a_reply` prompt hint when the tool is offered to the callee.
 
 If `a2a.skills` is omitted or empty, the AgentCard compiler synthesizes a

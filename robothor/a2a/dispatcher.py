@@ -30,8 +30,9 @@ from robothor.a2a.models import (
     TaskState,
     TaskStatusUpdateEvent,
 )
-from robothor.engine import dedup, metrics
+from robothor.engine import agent_mode, dedup, metrics
 from robothor.engine.config import load_agent_config
+from robothor.engine.lanes import lend_slot
 from robothor.engine.models import RunStatus, TriggerType
 
 if TYPE_CHECKING:
@@ -159,14 +160,19 @@ def _render_parts(parts: list[Part]) -> str:
 
 
 def _callee_can_reply(target_cfg: AgentConfig | None) -> bool:
-    """Whether *target_cfg* is offered the opt-in ``a2a_reply`` tool."""
+    """Whether *target_cfg* is offered the opt-in ``a2a_reply`` tool.
+
+    Matches ``ToolRegistry._get_filtered_names``: ``tools_opt_in`` is additive
+    only when ``tools_allowed`` is empty; an explicit ``tools_allowed`` list is
+    strict and must name ``a2a_reply`` directly.
+    """
     if target_cfg is None:
         return False
     if "a2a_reply" in (target_cfg.tools_denied or ()):
         return False
-    return "a2a_reply" in (target_cfg.tools_opt_in or ()) or "a2a_reply" in (
-        target_cfg.tools_allowed or ()
-    )
+    if target_cfg.tools_allowed:
+        return "a2a_reply" in target_cfg.tools_allowed
+    return "a2a_reply" in (target_cfg.tools_opt_in or ())
 
 
 def _build_callee_prompt(
@@ -543,6 +549,9 @@ class A2ADispatcher:
                 with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
                     await asyncio.wait_for(asyncio.shield(prior_task), timeout=0.05)
 
+        # Capture parent agent mode BEFORE entering the fresh Context so a shadow
+        # caller's delegated run stays in shadow mode without leaking other ContextVars.
+        parent_mode = agent_mode.current_mode()
         waiter = asyncio.Event()
         self._waiters[task.id] = waiter
         coro = self._run_callee(
@@ -559,6 +568,7 @@ class A2ADispatcher:
             call_chain=list(call_chain or []),
             crm_task_id=crm_task_id,
             can_reply=can_reply,
+            parent_mode=parent_mode,
         )
         task_name = f"a2a:{task.id}:{generation_id[:8]}"
         # Spawn in a fresh Context so caller ContextVars (deadlines, whitelists,
@@ -586,8 +596,9 @@ class A2ADispatcher:
             return latest or task
         waiter = self._waiters.get(task.id)
         if waiter is not None:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(waiter.wait(), timeout=bounded)
+            async with lend_slot():
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(waiter.wait(), timeout=bounded)
         latest = await self.get_task(task.id, tenant_id=tenant_id)
         return latest or task
 
@@ -607,6 +618,7 @@ class A2ADispatcher:
         call_chain: list[str],
         crm_task_id: str | None,
         can_reply: bool = False,
+        parent_mode: str | None = None,
     ) -> None:
         started = time.monotonic()
         ctx_token = None
@@ -676,17 +688,24 @@ class A2ADispatcher:
                 }
             )
             # CRITICAL SECURITY INVARIANT: every A2A callee run is confined to its
-            # own tenant with user_id=None so delegation can never pivot across tenants.
-            run = await self.runner.execute(
-                target_agent_id,
-                prompt,
-                trigger_type=TriggerType.EVENT,
-                trigger_detail=f"a2a:{task_id}",
-                correlation_id=correlation_id,
-                tenant_id=tenant_id,
-                user_id=None,
-                accessible_tenant_ids=(tenant_id,),
+            # own tenant with user_id=None so delegation can never pivot across tenants,
+            # and inherits a cautious parent mode (e.g. shadow) across the fresh Context.
+            mode_ctx = (
+                agent_mode.mode_scope(parent_mode)
+                if parent_mode is not None
+                else contextlib.nullcontext()
             )
+            with mode_ctx:
+                run = await self.runner.execute(
+                    target_agent_id,
+                    prompt,
+                    trigger_type=TriggerType.EVENT,
+                    trigger_detail=f"a2a:{task_id}",
+                    correlation_id=correlation_id,
+                    tenant_id=tenant_id,
+                    user_id=None,
+                    accessible_tenant_ids=(tenant_id,),
+                )
 
             # Guard against early-completion race: only finalize if THIS generation
             # still owns the task in-memory AND in PostgreSQL (WORKING + callee_run_id).
