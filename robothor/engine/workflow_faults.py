@@ -350,8 +350,9 @@ def _branches(step: _Entry, name: str, steps: _Steps) -> _Found:
             )
             found.append((branch.at("when"), why))
     yield from found
-    asks = any("when" in branch for branch in branches)
-    if asks and not found and all((b.get("goto") or after) == after for b in branches):
+    # With an ``otherwise`` it says that both cases go there.
+    rest = any(branch.get("otherwise") for branch in branches)
+    if not rest and not found and all((b.get("goto") or after) == after for b in branches):
         goes = "ends" if after is None else f"goes on with {after!r}"
         yield step.at(name), f"whatever value is, the run {goes}: a branch has to lead elsewhere"
 

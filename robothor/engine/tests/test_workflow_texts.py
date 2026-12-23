@@ -812,6 +812,10 @@ OTHER_WAYS = {
         ("second", "first"),
     ),
     "one case for all": ("branches: [{otherwise: true, goto: first}]", ("first", "first")),
+    "both cases to the next one, and it says so": (
+        "branches: [{when: value == 'gift', goto: first}, {otherwise: true, goto: first}]",
+        ("first", "first"),
+    ),
 }
 
 
