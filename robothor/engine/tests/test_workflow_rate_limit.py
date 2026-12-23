@@ -126,8 +126,9 @@ def waits(clock):
     seen: list[float] = []
 
     async def wait(seconds: float) -> None:
-        seen.append(seconds)
-        clock.now += seconds
+        if seconds:  # 0 is no wait: everything else gets its turn between two steps
+            seen.append(seconds)
+            clock.now += seconds
 
     with patch("robothor.engine.workflow.asyncio.sleep", side_effect=wait):
         yield seen
