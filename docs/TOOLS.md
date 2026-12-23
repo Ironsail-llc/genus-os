@@ -1945,6 +1945,9 @@ the same directory are written as before. A command is judged by what it says:
   that is not given what was found runs (`ls -la . && mkdir out`).
 - A Python snippet that names them or the directory does not start, even to read.
   A command that it runs is judged like one given to `exec`.
+- A command in backticks counts as one that runs, also in a note that a command
+  writes: one that says "Use `ls` to see what is there" is refused. Write such a
+  note with `write_file`.
 
 These are the usual ways, and not all of them. What is not seen:
 
