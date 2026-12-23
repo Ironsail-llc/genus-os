@@ -369,8 +369,14 @@ def _event_type(trigger: _Entry, name: str, steps: _Steps) -> _Found:
 
 
 def _match(trigger: _Entry, name: str, steps: _Steps) -> _Found:
-    if _trigger_match(trigger) is None:
+    fields = _trigger_match(trigger)
+    if fields is None:
         yield trigger.at(name), "match has to name fields, such as {kind: new}"
+    for field in fields or ():
+        path = field.strip("{} ")
+        if path.startswith("event.payload."):
+            why = f"no event has {field[:200]!r}: write {path.removeprefix('event.payload.')[:200]}"
+            yield trigger[name].at(field), f"match looks in the payload itself, so {why}"
 
 
 def _on_failure(step: _Entry, name: str, steps: _Steps) -> _Found:

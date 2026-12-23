@@ -500,7 +500,8 @@ file.
     * a setting that the engine does not read, or that is there twice;
     * a text without a step, a step or a trigger without a `type` or without what its
       type needs, such as the `branches` of a `condition` and the `input` for a `when`;
-    * an `event_type` that is a pattern or several types;
+    * an `event_type` that is a pattern or several types, and a `match` on
+      `event.payload.kind`: it looks in the payload itself, so the name is `kind`;
     * a name or a message that is no text, such as `id: 3`, and a number in quotes or
       with a unit;
     * a `goto`, `next` or `on_reject` that names no top-level step, and an
