@@ -12,7 +12,15 @@ const URL = "/api/bridge/api/notes/1";
 const OLD = { stamp: "20261120T090000.000000Z", text: "Old." };
 
 function server(text = "In force.") {
-  const held = { text, saves: 0, lose: false, down: false, wait: Promise.resolve() };
+  const held = {
+    text,
+    saves: 0,
+    reads: 0,
+    lose: false,
+    down: false,
+    refuse: null as unknown,
+    wait: Promise.resolve(),
+  };
   const doc = () => ({ text: held.text, read_stamp: `of ${held.text}` });
   const reply = (body: unknown, status = 200) =>
     ({ ok: status < 400, status, json: async () => body }) as Response;
@@ -23,9 +31,15 @@ function server(text = "In force.") {
       const path = String(input).slice(URL.length);
       if (path === "/history") return reply({ history: [] });
       if (path.startsWith("/history/")) return reply(OLD);
-      if (!init?.method) return reply(doc());
+      if (!init?.method) {
+        held.reads += 1;
+        const now = doc();
+        await held.wait;
+        return reply(now);
+      }
       const body = JSON.parse(String(init.body)) as KeptText;
       await held.wait;
+      if (held.refuse) return reply({ detail: held.refuse }, 422);
       if (body.read_stamp !== doc().read_stamp) return reply({ detail: "it changed" }, 409);
       held.text = body.text;
       held.saves += 1;
@@ -36,7 +50,10 @@ function server(text = "In force.") {
 }
 
 async function open() {
-  const { result } = renderHook(() => useKeptText<KeptText, KeptVersion>(URL, "the note"));
+  const { result, rerender } = renderHook(
+    ({ shown }) => useKeptText<KeptText, KeptVersion>(URL, "the note", shown),
+    { initialProps: { shown: true } }
+  );
   await waitFor(() => expect(result.current.saved).not.toBeNull());
   const save = () => {
     const { text } = result.current;
@@ -44,7 +61,11 @@ async function open() {
   };
   const restore = () =>
     result.current.change({ method: "PUT", body: OLD, text: OLD.text, done: () => "Restored." });
-  return { kept: result, save, restore };
+  const reopen = async () => {
+    rerender({ shown: false });
+    await act(async () => rerender({ shown: true }));
+  };
+  return { kept: result, save, restore, reopen };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -52,9 +73,9 @@ afterEach(() => vi.unstubAllGlobals());
 describe("what was typed", () => {
   it("while a save is on its way stays, and the page says it is not saved", async () => {
     const held = server();
+    const { kept, save } = await open();
     let answer = () => {};
     held.wait = new Promise<void>((resolve) => (answer = resolve));
-    const { kept, save } = await open();
     act(() => kept.current.type("First."));
     let saving = Promise.resolve();
     act(() => void (saving = save()));
@@ -89,7 +110,7 @@ describe("what was typed", () => {
     act(() => kept.current.type("Mine."));
     held.down = true;
     await act(save);
-    expect(kept.current.error).toMatch(/could not reach the bridge/);
+    expect(kept.current.error?.msg).toMatch(/could not reach the bridge/);
     expect(kept.current.text).toBe("Mine.");
 
     held.down = false;
@@ -104,7 +125,7 @@ describe("what was typed", () => {
     act(() => kept.current.type("Mine."));
     held.lose = true;
     await act(save);
-    expect(kept.current.error).toBe("Bridge service unavailable");
+    expect(kept.current.error?.msg).toBe("Bridge service unavailable");
 
     held.lose = false;
     await act(save);
@@ -126,6 +147,64 @@ describe("what was typed", () => {
     expect(kept.current.text).toBe("Mine.");
     expect(kept.current.discarded).toBeNull();
   });
+});
+
+describe("reading it", () => {
+  it("happens again when it is opened again", async () => {
+    const held = server();
+    const { kept, reopen } = await open();
+    held.text = "Somebody else's.";
+    await reopen();
+    expect(kept.current.text).toBe("Somebody else's.");
+    expect(held.reads).toBe(2);
+  });
+
+  it("does not happen while it is closed", () => {
+    const held = server();
+    renderHook(() => useKeptText<KeptText, KeptVersion>(URL, "the note", false));
+    expect(held.reads).toBe(0);
+  });
+
+  it("leaves what was typed, which is still not saved over somebody else's text", async () => {
+    const held = server();
+    const { kept, save, reopen } = await open();
+    act(() => kept.current.type("Mine."));
+    held.text = "Somebody else's.";
+    await reopen();
+    expect(kept.current.text).toBe("Mine.");
+    await act(save);
+    expect(held.text).toBe("Somebody else's.");
+    expect(kept.current.newer?.text).toBe("Somebody else's.");
+  });
+
+  it("leaves what is typed before the answer is here", async () => {
+    const held = server();
+    const { kept, save, reopen } = await open();
+    held.text = "Somebody else's.";
+    let answer = () => {};
+    held.wait = new Promise<void>((resolve) => (answer = resolve));
+    await reopen();
+    act(() => kept.current.type("Mine."));
+    await act(async () => answer());
+    expect(kept.current.text).toBe("Mine.");
+    await act(save);
+    expect(held.text).toBe("Somebody else's.");
+  });
+});
+
+it("a refusal names the line it is about, until the next save", async () => {
+  const held = server();
+  const { kept, save } = await open();
+  act(() => kept.current.type("Mine."));
+  held.refuse = [{ msg: "line 8: a colon is missing", line: 8 }];
+  await act(save);
+  expect(kept.current.error).toEqual({ msg: "line 8: a colon is missing", line: 8 });
+  expect(kept.current.text).toBe("Mine.");
+  expect(held.text).toBe("In force.");
+
+  held.refuse = null;
+  await act(save);
+  expect(kept.current.error).toBeNull();
 });
 
 it("a box nobody typed in takes the restored text", async () => {
