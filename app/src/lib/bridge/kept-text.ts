@@ -77,6 +77,12 @@ const isTyped = ({ saved, text }: Kept<KeptText, unknown>) => saved !== null && 
 
 const said = (msg: string): Failure => ({ msg, line: null });
 
+/** An answer that has no text is an empty one: it does not take the page down. */
+const withText = <T extends { text: string }>(answer: T, otherwise = ""): T => ({
+  ...answer,
+  text: answer.text ?? otherwise,
+});
+
 /** One read: the body, or the sentence that says why there is none. */
 async function read<T>(url: string, what: string): Promise<[T, null] | [null, string]> {
   try {
@@ -119,10 +125,11 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
     if (!open) return;
     let live = true;
     const before = changes.current;
-    void read<Doc>(url, name).then(([doc, failed]) => {
+    void read<Doc>(url, name).then(([answer, failed]) => {
       if (!live || before !== changes.current) return;
       setKept((now) => {
         if (failed !== null) return { ...now, error: said(failed) };
+        const doc = withText(answer);
         if (!isTyped(now)) {
           return { ...now, saved: doc, text: doc.text, newer: null, error: null, notice: null };
         }
@@ -180,12 +187,12 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
       });
       const now = res.status === 409 ? await fetch(url) : null;
       if (now?.ok) {
-        const doc = (await now.json()) as Doc;
+        const doc = withText((await now.json()) as Doc);
         // The same text is in force: this was saved before, and only the answer was lost.
         if (doc.text === text) return inForce(doc);
         update(() => ({ newer: doc }));
       } else if (res.ok) {
-        return inForce((await res.json()) as Doc);
+        return inForce(withText((await res.json()) as Doc, text));
       } else {
         const error = { ...(await readRefusal(res)), text };
         update(() => ({ error }));
@@ -205,7 +212,9 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
       "that version"
     );
     update(() =>
-      failed === null ? { compared: { stamp, text: version.text } } : { error: said(failed) }
+      failed === null
+        ? { compared: { stamp, text: withText(version).text } }
+        : { error: said(failed) }
     );
   }
 
