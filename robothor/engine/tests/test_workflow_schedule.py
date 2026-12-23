@@ -13,6 +13,7 @@ import yaml
 
 from robothor.engine import leader
 from robothor.engine import workflow_schedule as schedules
+from robothor.engine import workflow_texts as texts
 from robothor.engine.config import EngineConfig
 from robothor.engine.manifest_store import ManifestError
 from robothor.engine.models import RunStatus
@@ -28,13 +29,23 @@ WF = "nightly-report"
 ALICE = "11111111-1111-4111-8111-111111111111"
 BOB = "22222222-2222-4222-8222-222222222222"
 SHIPPED = {"type": "cron", "cron": "0 6 * * *", "timezone": "America/New_York"}
+NINE = {**SHIPPED, "cron": "15 9 * * *"}
+
+
+def _text(*triggers: dict[str, Any], workflow_id: str = WF) -> str:
+    steps = [{"id": "s", "type": "noop"}]
+    return yaml.safe_dump({"id": workflow_id, "triggers": list(triggers), "steps": steps})
 
 
 def _ship(workspace: Path, *triggers: dict[str, Any], workflow_id: str = WF) -> None:
     path = workspace / "docs" / "workflows" / f"{workflow_id}.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
-    steps = [{"id": "s", "type": "noop"}]
-    path.write_text(yaml.safe_dump({"id": workflow_id, "triggers": list(triggers), "steps": steps}))
+    path.write_text(_text(*triggers, workflow_id=workflow_id))
+
+
+async def _edit(cron: CronScheduler, *triggers: dict[str, Any]) -> None:
+    """An admin saves the workflow's text with these triggers instead."""
+    await texts.save(cron.workflow_engine, WF, _text(*triggers), ALICE, scheduler=cron)
 
 
 async def _start(workspace: Path) -> CronScheduler:
@@ -205,6 +216,77 @@ class TestRefused:
 
 
 @pytest.mark.asyncio
+class TestAnEditedText:
+    """The schedule in a text an admin saved (``workflow_texts``)."""
+
+    async def test_it_fires_at_the_time_in_the_new_text(self, cron, tmp_path):
+        await _edit(cron, NINE)
+        assert _fires(cron) == [("09:15", "America/New_York")]
+        assert _fires(await _start(tmp_path)) == [("09:15", "America/New_York")]
+        await _fire(cron)
+        cron.workflow_engine.execute.assert_awaited_once()
+        await texts.use_shipped(cron.workflow_engine, WF, BOB, scheduler=cron)
+        assert _fires(cron) == [("06:00", "America/New_York")]
+
+    async def test_a_text_without_a_schedule_ends_it(self, cron, tmp_path):
+        await _edit(cron)
+        assert _fires(cron) == []
+        assert _fires(await _start(tmp_path)) == []
+        with pytest.raises(ManifestError) as refused:
+            await schedules.reschedule(cron, WF, "0 7 * * *", "UTC", ALICE)
+        assert refused.value.status_code == 409
+
+    async def test_a_text_can_give_a_workflow_its_first_schedule(self, tmp_path):
+        _ship(tmp_path)
+        cron = await _start(tmp_path)
+        assert _fires(cron) == []
+        await _edit(cron, NINE)
+        assert _fires(cron) == [("09:15", "America/New_York")]
+        await _fire(cron)
+        cron.workflow_engine.execute.assert_awaited_once()
+
+    async def test_the_schedule_set_on_the_page_goes_on(self, cron):
+        await schedules.reschedule(cron, WF, "30 14 * * *", "UTC", ALICE)
+        await _edit(cron, NINE)
+        assert _fires(cron) == [("14:30", "UTC")]
+        await schedules.use_shipped(cron, WF)
+        assert _fires(cron) == [("09:15", "America/New_York")], "the one in its text"
+
+    async def test_a_schedule_opened_before_the_edit_is_not_saved_over_it(self, cron):
+        opened = schedules.stamp(schedules.shipped(cron.workflow_engine.get_workflow(WF)))
+        await _edit(cron, NINE)
+        with pytest.raises(ManifestError) as refused:
+            await schedules.reschedule(cron, WF, "0 7 * * *", "UTC", BOB, written_from=opened)
+        assert refused.value.status_code == 409
+        assert "15 9 * * *" in refused.value.detail
+        assert _fires(cron) == [("09:15", "America/New_York")]
+
+    async def test_a_schedule_saved_while_an_edit_takes_it_away_is_refused(self, cron):
+        edited, refused = await asyncio.gather(
+            _edit(cron),
+            schedules.reschedule(cron, WF, "0 7 * * *", "UTC", BOB),
+            return_exceptions=True,
+        )
+        assert edited is None
+        assert isinstance(refused, ManifestError)
+        assert refused.status_code == 409
+        assert _fires(cron) == []
+        assert cron.workflow_engine.edits.schedule(WF) is None
+
+    async def test_a_workflow_the_deployment_sets_is_not_edited(self, cron, tmp_path):
+        cron.scheduler.get_job(f"workflow:{WF}").modify(func=AsyncMock())
+        engine = cron.workflow_engine
+        for change in (_edit(cron, NINE), texts.use_shipped(engine, WF, ALICE, scheduler=cron)):
+            with pytest.raises(ManifestError) as refused:
+                await change
+            assert refused.value.status_code == 422
+            assert "deployment" in refused.value.detail
+        assert (await texts.document(engine, WF, cron))["locked"] == refused.value.detail
+        assert _fires(cron) == [("06:00", "America/New_York")]
+        assert not (tmp_path / "brain").exists()
+
+
+@pytest.mark.asyncio
 class TestTwoPeopleAtOnce:
     """A change says which schedule it was made from, and never undoes another unseen."""
 
@@ -310,6 +392,26 @@ class TestMoreThanOneReplica:
         assert _fires(cron) == [("14:30", "UTC")]
         await _fire(cron)
         cron.workflow_engine.execute.assert_awaited_once()
+
+    async def test_the_leader_follows_a_text_saved_on_another_replica(self, ha, cron, tmp_path):
+        other = await _start(tmp_path)
+        following = schedules.start_following(cron)
+        await _edit(other, NINE)
+        await _until(lambda: _fires(cron) == [("09:15", "America/New_York")])
+        await _edit(other)
+        await _until(lambda: _fires(cron) == [])
+        await texts.use_shipped(other.workflow_engine, WF, ALICE, scheduler=other)
+        await _until(lambda: _fires(cron) == [("06:00", "America/New_York")])
+        following.cancel()
+
+    async def test_the_old_time_starts_nothing_once_another_replica_changed_the_text(
+        self, ha, cron, tmp_path
+    ):
+        other = await _start(tmp_path)
+        await _edit(other, NINE)
+        await _fire(cron)  # the old time comes round before this replica has looked
+        cron.workflow_engine.execute.assert_not_awaited()
+        assert _fires(cron) == [("09:15", "America/New_York")]
 
     async def test_only_the_leader_runs_the_schedule(self, ha, cron):
         ha.is_leader.return_value = False

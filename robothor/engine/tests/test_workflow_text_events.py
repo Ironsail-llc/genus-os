@@ -18,20 +18,15 @@ from robothor.engine import workflow_texts as texts
 from robothor.engine.hooks import STREAM_PREFIX, EventHooks
 from robothor.engine.manifest_store import ManifestError
 from robothor.engine.models import AgentConfig, RunStatus, WorkflowRun, WorkflowStepStatus
+from robothor.engine.tests import test_workflow_texts as bench
 from robothor.engine.tests.test_hooks_tenancy import FakeStreams
 from robothor.engine.tests.test_workflow_burst_drain import START, _expected, _slow_second_step
 from robothor.engine.tests.test_workflow_pause import ALICE, BOB, DAY, WF, Instance
-from robothor.engine.tests.test_workflow_texts import (  # noqa: F401 - fixtures
-    SHIPPED,
-    edited_file,
-    instance,
-    run,
-    save,
-    says,
-    vt,
-)
+from robothor.engine.tests.test_workflow_texts import SHIPPED, edited_file, read, run, save, says
 
 pytestmark = pytest.mark.asyncio
+
+vt, instance = bench.vt, bench.instance  # its fixtures
 
 STEP = SHIPPED.index("  - id: claim")
 FIRST = SHIPPED[STEP:].replace("{{ event.id }}", "{{ event.id }}:first")
@@ -65,7 +60,7 @@ def events(b: Instance) -> list[str]:
 # ─── Runs in progress ────────────────────────────────────────────────
 
 
-async def test_a_run_in_progress_finishes_on_the_text_it_started_with(instance, vt):  # noqa: F811
+async def test_a_run_in_progress_finishes_on_the_text_it_started_with(instance, vt):
     text = SHIPPED[:STEP] + FIRST.replace("create_task", "slow_step").replace("claim", "first")
     text += SHIPPED[STEP:]
     b = instance(text)
@@ -78,8 +73,9 @@ async def test_a_run_in_progress_finishes_on_the_text_it_started_with(instance, 
     assert b.handled() == ["evt-0:first", "evt-0", "new evt-1:first", "new evt-1"]
 
 
-async def test_a_run_in_progress_is_held_to_the_rate_limit_of_its_own_text(  # noqa: F811
-    instance, vt
+async def test_a_run_in_progress_is_held_to_the_rate_limit_of_its_own_text(
+    instance,
+    vt,
 ):
     text = CONCURRENT[: CONCURRENT.index("  - id: claim")]
     text += FIRST.replace("create_task", "slow_step").replace("claim", "first") + SHIPPED[STEP:]
@@ -97,8 +93,9 @@ async def test_a_run_in_progress_is_held_to_the_rate_limit_of_its_own_text(  # n
     assert at["new evt-1"] >= START + 60
 
 
-async def test_a_run_in_progress_takes_its_agent_the_way_its_own_text_says(  # noqa: F811
-    instance, vt
+async def test_a_run_in_progress_takes_its_agent_the_way_its_own_text_says(
+    instance,
+    vt,
 ):
     """A keyed workflow's run has its own copy of the agent; the edit takes the key away."""
     ask = "  - {id: ask, type: agent, agent_id: example-agent, message: go}\n"
@@ -125,8 +122,10 @@ async def test_a_run_in_progress_takes_its_agent_the_way_its_own_text_says(  # n
 
 
 @pytest.mark.parametrize("change", ["an edit", "a newer shipped file"])
-async def test_a_run_that_waits_for_an_approval_finishes_on_its_own_text(  # noqa: F811
-    instance, vt, change
+async def test_a_run_that_waits_for_an_approval_finishes_on_its_own_text(
+    instance,
+    vt,
+    change,
 ):
     """Over a restart too, and although the new text has no such step any more."""
     gated = SHIPPED.replace("steps:\n", "steps:\n  - {id: ask, type: approval, prompt: Go on?}\n")
@@ -161,7 +160,7 @@ async def test_a_run_that_waits_for_an_approval_finishes_on_its_own_text(  # noq
     assert await run(b) == "new evt"
 
 
-async def test_a_run_suspended_by_an_earlier_release_goes_on(instance, vt):  # noqa: F811
+async def test_a_run_suspended_by_an_earlier_release_goes_on(instance, vt):
     """Its context says nothing of a text."""
     b = instance()
     before = WorkflowRun(
@@ -178,7 +177,7 @@ async def test_a_run_suspended_by_an_earlier_release_goes_on(instance, vt):  # n
 # ─── Events that wait ────────────────────────────────────────────────
 
 
-async def test_events_that_waited_out_a_pause_run_on_the_new_text(instance, vt):  # noqa: F811
+async def test_events_that_waited_out_a_pause_run_on_the_new_text(instance, vt):
     b = instance()
     await b.pause()
     await b.publish(3)
@@ -194,8 +193,12 @@ async def test_events_that_waited_out_a_pause_run_on_the_new_text(instance, vt):
 @pytest.mark.parametrize("restart", [False, True], ids=["", "and a restart"])
 @pytest.mark.parametrize("after", OVERLAPS.values(), ids=OVERLAPS)
 @pytest.mark.parametrize("before", OVERLAPS.values(), ids=OVERLAPS)
-async def test_an_edit_in_the_middle_of_a_burst_runs_each_event_once_in_order(  # noqa: F811
-    instance, vt, before, after, restart
+async def test_an_edit_in_the_middle_of_a_burst_runs_each_event_once_in_order(
+    instance,
+    vt,
+    before,
+    after,
+    restart,
 ):
     b = instance(before)
     await b.publish(300)
@@ -214,8 +217,10 @@ async def test_an_edit_in_the_middle_of_a_burst_runs_each_event_once_in_order(  
 
 
 @pytest.mark.parametrize("before", OVERLAPS.values(), ids=OVERLAPS)
-async def test_an_edit_during_a_pause_runs_what_waited_one_at_a_time(  # noqa: F811
-    instance, vt, before
+async def test_an_edit_during_a_pause_runs_what_waited_one_at_a_time(
+    instance,
+    vt,
+    before,
 ):
     """Whatever the old text allowed: the new one has no two runs at once."""
     b = instance(before)
@@ -237,8 +242,10 @@ async def test_an_edit_during_a_pause_runs_what_waited_one_at_a_time(  # noqa: F
 
 
 @pytest.mark.parametrize("before", ["concurrent", "keyed"])
-async def test_runs_that_overlap_end_before_the_first_that_may_not(  # noqa: F811
-    instance, vt, before
+async def test_runs_that_overlap_end_before_the_first_that_may_not(
+    instance,
+    vt,
+    before,
 ):
     b = instance(OVERLAPS[before])
     calls = slow(b, 30)
@@ -254,8 +261,10 @@ async def test_runs_that_overlap_end_before_the_first_that_may_not(  # noqa: F81
 
 
 @pytest.mark.parametrize("after", ["concurrent", "keyed"])
-async def test_an_edit_that_lets_runs_overlap_is_in_force_at_once(  # noqa: F811
-    instance, vt, after
+async def test_an_edit_that_lets_runs_overlap_is_in_force_at_once(
+    instance,
+    vt,
+    after,
 ):
     b = instance()
     calls = slow(b, 30)
@@ -267,7 +276,7 @@ async def test_an_edit_that_lets_runs_overlap_is_in_force_at_once(  # noqa: F811
     assert max(ended for _, _, ended in calls) - START <= 90, "not one after another"
 
 
-async def test_runs_of_one_key_do_not_overlap_across_an_edit(instance, vt):  # noqa: F811
+async def test_runs_of_one_key_do_not_overlap_across_an_edit(instance, vt):
     b = instance(ONE_KEY)
     calls = slow(b, 30)
     await b.publish(3)
@@ -279,7 +288,7 @@ async def test_runs_of_one_key_do_not_overlap_across_an_edit(instance, vt):  # n
     assert [began - START for _, began, _ in calls] == [0, 30, 60, 90, 120]
 
 
-async def test_a_lower_rate_limit_holds_for_the_next_run(instance, vt):  # noqa: F811
+async def test_a_lower_rate_limit_holds_for_the_next_run(instance, vt):
     b = instance()
     await b.publish(1)
     await vt.run_until()
@@ -292,8 +301,9 @@ async def test_a_lower_rate_limit_holds_for_the_next_run(instance, vt):  # noqa:
     assert times[3] - times[2] >= 60
 
 
-async def test_events_that_wait_run_although_the_new_text_does_not_listen(  # noqa: F811
-    instance, vt
+async def test_events_that_wait_run_although_the_new_text_does_not_listen(
+    instance,
+    vt,
 ):
     """They came while it did; after a restart too."""
     b = instance()
@@ -315,7 +325,7 @@ async def test_events_that_wait_run_although_the_new_text_does_not_listen(  # no
 
 
 @pytest.fixture
-async def broken(instance, vt):  # noqa: F811
+async def broken(instance, vt):
     """Two events arrived after a start that could not use the saved text."""
     b = instance()
     await save(b, says("new"))
@@ -332,12 +342,14 @@ async def test_it_starts_nothing_keeps_the_events_and_says_why(broken):
     why = broken.engine.edits.paused(WF).why()
     assert "does not load" in why
     assert "line 8" in why
-    now = await texts.read(broken.engine, WF)
+    now = await read(broken)
     assert now["text"] == edited_file(broken).read_text(), "to be put right in the editor"
-    assert now["shipped"] == SHIPPED
+    assert (now["edited"], now["shipped_text"]) == (True, SHIPPED)
+    assert now["error"]["line"] == 8
+    assert now["error"]["msg"].startswith("line 8: ")
 
 
-async def test_resuming_does_not_run_the_shipped_text(broken, vt):  # noqa: F811
+async def test_resuming_does_not_run_the_shipped_text(broken, vt):
     with pytest.raises(ManifestError) as refused:
         await broken.resume()
     assert refused.value.status_code == 409
@@ -354,7 +366,7 @@ async def test_resuming_does_not_run_the_shipped_text(broken, vt):  # noqa: F811
     ],
     ids=["a text that loads", "the shipped text"],
 )
-async def test_the_events_run_once_the_text_is_right(broken, vt, change, handled):  # noqa: F811
+async def test_the_events_run_once_the_text_is_right(broken, vt, change, handled):
     await change(broken)
     await broken.publish(1, start=2)
     await vt.run_until()
@@ -363,7 +375,7 @@ async def test_the_events_run_once_the_text_is_right(broken, vt, change, handled
     assert broken.waiting() == (0, None)
 
 
-async def test_the_events_run_after_a_start_that_can_use_it_again(broken, vt):  # noqa: F811
+async def test_the_events_run_after_a_start_that_can_use_it_again(broken, vt):
     """A newer release loads the text, say. Nobody resumed anything."""
     edited_file(broken).write_text(says("new"))
     await broken.restart()
@@ -371,7 +383,7 @@ async def test_the_events_run_after_a_start_that_can_use_it_again(broken, vt):  
     assert broken.handled() == ["new evt-0", "new evt-1"]
 
 
-async def test_a_person_s_pause_outlasts_the_repair(broken, vt):  # noqa: F811
+async def test_a_person_s_pause_outlasts_the_repair(broken, vt):
     await broken.pause(BOB)
     await save(broken, says("newer"))
     await vt.run_until()
@@ -382,7 +394,7 @@ async def test_a_person_s_pause_outlasts_the_repair(broken, vt):  # noqa: F811
     assert broken.handled() == ["newer evt-0", "newer evt-1"]
 
 
-async def test_a_file_that_cannot_be_read_holds_it_too(instance, vt):  # noqa: F811
+async def test_a_file_that_cannot_be_read_holds_it_too(instance, vt):
     b = instance()
     await save(b, says("new"))
     edited_file(b).write_bytes(b"\xff\xfe")
@@ -390,7 +402,8 @@ async def test_a_file_that_cannot_be_read_holds_it_too(instance, vt):  # noqa: F
     await b.publish(1)
     await vt.run_until()
     assert b.handled() == []
-    assert (await texts.read(b.engine, WF))["shipped"] == SHIPPED
+    now = await read(b)
+    assert (now["shipped_text"], now["error"]["line"]) == (SHIPPED, None)
     await save(b, says("newer"))
     await vt.run_until()
     assert b.handled() == ["newer evt-0"]
@@ -399,7 +412,7 @@ async def test_a_file_that_cannot_be_read_holds_it_too(instance, vt):  # noqa: F
 # ─── Which streams the engine reads ──────────────────────────────────
 
 
-async def test_the_engine_reads_the_streams_of_the_edited_text(instance):  # noqa: F811
+async def test_the_engine_reads_the_streams_of_the_edited_text(instance):
     """An agent listened to them when the edit was saved, and is gone since."""
     b = instance()
     b.engine.streams = frozenset({"platform", "billing"})
@@ -420,7 +433,7 @@ async def test_the_engine_reads_the_streams_of_the_edited_text(instance):  # noq
 
 
 @pytest.fixture
-def replicas(instance, monkeypatch) -> tuple[Instance, Instance]:  # noqa: F811
+def replicas(instance, monkeypatch) -> tuple[Instance, Instance]:
     monkeypatch.setenv("ROBOTHOR_HA_LEADER_ENABLED", "1")
     return instance(), instance()
 
@@ -435,12 +448,12 @@ async def test_a_text_saved_on_another_replica_is_the_next_run_s(replicas):
 
 async def test_a_change_from_a_text_replaced_on_another_replica_is_refused(replicas):
     leader, other = replicas
-    opened = (await texts.read(leader.engine, WF))["stamp"]
+    opened = (await read(leader))["read_stamp"]
     await save(other, says("new"))
     with pytest.raises(ManifestError) as refused:
         await save(leader, says("mine"), BOB, written_from=opened)
     assert refused.value.status_code == 409
-    assert (await texts.read(leader.engine, WF))["text"] == says("new")
+    assert (await read(leader))["text"] == says("new")
 
 
 async def test_a_text_put_right_on_another_replica_lets_the_leader_go_on(replicas):

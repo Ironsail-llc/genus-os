@@ -137,6 +137,10 @@ class Instance(Burst):
         super().__init__(engine_config, vt, yaml.safe_load(text))
         self.engine.load_workflows(self.shipped.parent)
 
+    def new_hooks(self) -> Any:
+        self.engine.streams = frozenset({"platform"})
+        return super().new_hooks()
+
     async def pause(self, by: str = ALICE) -> None:
         await self.engine.edits.pause(WF, by)
 
