@@ -301,12 +301,41 @@ def _split_csv(raw: str | None) -> list[str]:
     return [item.strip() for item in str(raw).split(",") if item.strip()]
 
 
+def _load_json_schema_arg(raw: str | None, flag_name: str) -> dict[str, object] | None:
+    if not raw or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    if text.startswith("@"):
+        from pathlib import Path
+
+        path = Path(text[1:])
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            from robothor.a2a.grants import HandoffGrantError
+
+            raise HandoffGrantError(f"could not read {flag_name} file {path}: {exc}") from None
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        from robothor.a2a.grants import HandoffGrantError
+
+        raise HandoffGrantError(f"{flag_name} must be valid JSON: {exc}") from None
+    if not isinstance(parsed, dict):
+        from robothor.a2a.grants import HandoffGrantError
+
+        raise HandoffGrantError(f"{flag_name} must be a JSON Schema object")
+    return parsed
+
+
 def _cmd_grant_handoff(args: argparse.Namespace) -> int:
     """Create or update a cross-tenant A2A handoff grant."""
     from robothor.a2a import grants
     from robothor.cli import cli_actor
 
     try:
+        input_schema = _load_json_schema_arg(getattr(args, "input_schema", None), "--input-schema")
+        reply_schema = _load_json_schema_arg(getattr(args, "reply_schema", None), "--reply-schema")
         grant = grants.upsert_handoff_grant(
             from_tenant_id=args.source_tenant,
             to_tenant_id=args.target_tenant,
@@ -315,6 +344,9 @@ def _cmd_grant_handoff(args: argparse.Namespace) -> int:
             allowed_target_agents=_split_csv(args.allowed_target_agents),
             allowed_skills=_split_csv(getattr(args, "allowed_skills", "")),
             data_classification=getattr(args, "data_classification", "non_phi"),
+            input_schema=input_schema,
+            reply_schema=reply_schema,
+            allow_input_required=bool(getattr(args, "allow_input_required", False)),
             required_attestations=_split_csv(getattr(args, "required_attestations", "")),
             allow_unattended=bool(getattr(args, "allow_unattended", False)),
             max_rpm=int(getattr(args, "max_rpm", 30)),

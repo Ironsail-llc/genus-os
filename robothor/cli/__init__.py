@@ -1637,6 +1637,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum permitted data classification (default: non_phi)",
     )
     tenant_grant_handoff.add_argument(
+        "--input-schema",
+        default=None,
+        help="Optional Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning request data parts",
+    )
+    tenant_grant_handoff.add_argument(
+        "--reply-schema",
+        default=None,
+        help="Optional Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning reply data parts",
+    )
+    tenant_grant_handoff.add_argument(
+        "--allow-input-required",
+        action="store_true",
+        help="Allow multi-turn replies on non_phi grants when no reply_schema is set",
+    )
+    tenant_grant_handoff.add_argument(
         "--allow-unattended",
         action="store_true",
         help="Permit unattended (cron/event/workflow) cross-tenant handoffs",

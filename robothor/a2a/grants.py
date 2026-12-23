@@ -12,12 +12,14 @@ All database functions here are synchronous; async callers MUST run them via
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+import jsonschema
 import psycopg2.extras
 
 from robothor.db.connection import get_connection
@@ -65,6 +67,9 @@ class HandoffGrant:
     allowed_target_agents: tuple[str, ...]
     allowed_skills: tuple[str, ...] = ()
     data_classification: str = "non_phi"
+    input_schema: dict[str, Any] | None = None
+    reply_schema: dict[str, Any] | None = None
+    allow_input_required: bool = False
     required_attestations: tuple[str, ...] = ()
     allow_unattended: bool = False
     max_rpm: int = 30
@@ -84,6 +89,9 @@ class HandoffGrant:
             "allowed_target_agents": list(self.allowed_target_agents),
             "allowed_skills": list(self.allowed_skills),
             "data_classification": self.data_classification,
+            "input_schema": self.input_schema,
+            "reply_schema": self.reply_schema,
+            "allow_input_required": self.allow_input_required,
             "required_attestations": list(self.required_attestations),
             "allow_unattended": self.allow_unattended,
             "max_rpm": self.max_rpm,
@@ -150,6 +158,29 @@ def _clean_allowlist(
     return tuple(cleaned)
 
 
+def _validate_json_schema(
+    schema: Any,
+    field_name: str,
+    *,
+    require_closed: bool,
+) -> dict[str, Any] | None:
+    if schema is None:
+        return None
+    if not isinstance(schema, dict):
+        raise HandoffGrantError(f"{field_name} must be a JSON Schema object")
+    try:
+        jsonschema.Draft202012Validator.check_schema(schema)
+    except jsonschema.SchemaError as exc:
+        raise HandoffGrantError(
+            f"{field_name} is not a valid Draft 2020-12 JSON Schema: {exc.message}"
+        ) from None
+    if require_closed and schema.get("additionalProperties") is not False:
+        raise HandoffGrantError(
+            f"{field_name} for 'non_phi' grant must set 'additionalProperties': false"
+        )
+    return schema
+
+
 def validate_grant_spec(
     *,
     from_tenant_id: str,
@@ -159,6 +190,9 @@ def validate_grant_spec(
     allowed_target_agents: Iterable[str],
     allowed_skills: Iterable[str] = (),
     data_classification: str = "non_phi",
+    input_schema: dict[str, Any] | None = None,
+    reply_schema: dict[str, Any] | None = None,
+    allow_input_required: bool = False,
     required_attestations: Iterable[str] = (),
     max_rpm: int = 30,
 ) -> dict[str, Any]:
@@ -186,6 +220,14 @@ def validate_grant_spec(
     if not isinstance(max_rpm, int) or isinstance(max_rpm, bool) or max_rpm <= 0:
         raise HandoffGrantError("max_rpm must be a positive integer")
 
+    require_closed = cls_norm == "non_phi"
+    checked_input_schema = _validate_json_schema(
+        input_schema, "input_schema", require_closed=require_closed
+    )
+    checked_reply_schema = _validate_json_schema(
+        reply_schema, "reply_schema", require_closed=require_closed
+    )
+
     callers = _clean_allowlist(allowed_caller_agents, "allowed_caller_agents", allow_empty=False)
     targets = _clean_allowlist(allowed_target_agents, "allowed_target_agents", allow_empty=False)
     skills = _clean_allowlist(allowed_skills, "allowed_skills", allow_empty=True)
@@ -201,6 +243,9 @@ def validate_grant_spec(
         "allowed_target_agents": targets,
         "allowed_skills": skills,
         "data_classification": cls_norm,
+        "input_schema": checked_input_schema,
+        "reply_schema": checked_reply_schema,
+        "allow_input_required": bool(allow_input_required),
         "required_attestations": attestations,
         "max_rpm": max_rpm,
     }
@@ -267,6 +312,15 @@ def _check_root_authority(command: str, roots: set[str], expected_root: str | No
         raise HandoffGrantError(refusal)
 
 
+def _parse_schema_col(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    return dict(raw) if isinstance(raw, dict) else None
+
+
 def _row_to_grant(row: dict[str, Any]) -> HandoffGrant:
     return HandoffGrant(
         id=str(row["id"]),
@@ -277,6 +331,9 @@ def _row_to_grant(row: dict[str, Any]) -> HandoffGrant:
         allowed_target_agents=tuple(row.get("allowed_target_agents") or ()),
         allowed_skills=tuple(row.get("allowed_skills") or ()),
         data_classification=str(row.get("data_classification") or "non_phi"),
+        input_schema=_parse_schema_col(row.get("input_schema")),
+        reply_schema=_parse_schema_col(row.get("reply_schema")),
+        allow_input_required=bool(row.get("allow_input_required", False)),
         required_attestations=tuple(row.get("required_attestations") or ()),
         allow_unattended=bool(row.get("allow_unattended", False)),
         max_rpm=int(row.get("max_rpm") or 30),
@@ -296,6 +353,9 @@ def upsert_handoff_grant(
     allowed_target_agents: Iterable[str],
     allowed_skills: Iterable[str] = (),
     data_classification: str = "non_phi",
+    input_schema: dict[str, Any] | None = None,
+    reply_schema: dict[str, Any] | None = None,
+    allow_input_required: bool = False,
     required_attestations: Iterable[str] = (),
     allow_unattended: bool = False,
     max_rpm: int = 30,
@@ -311,6 +371,9 @@ def upsert_handoff_grant(
         allowed_target_agents=allowed_target_agents,
         allowed_skills=allowed_skills,
         data_classification=data_classification,
+        input_schema=input_schema,
+        reply_schema=reply_schema,
+        allow_input_required=allow_input_required,
         required_attestations=required_attestations,
         max_rpm=max_rpm,
     )
@@ -328,15 +391,19 @@ def upsert_handoff_grant(
             """INSERT INTO tenant_handoff_grants (
                    from_tenant_id, to_tenant_id, direction,
                    allowed_caller_agents, allowed_target_agents, allowed_skills,
-                   data_classification, required_attestations, allow_unattended,
+                   data_classification, input_schema, reply_schema, allow_input_required,
+                   required_attestations, allow_unattended,
                    max_rpm, active, created_by
                )
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, TRUE, %s)
                ON CONFLICT (from_tenant_id, to_tenant_id, direction) DO UPDATE SET
                    allowed_caller_agents = EXCLUDED.allowed_caller_agents,
                    allowed_target_agents = EXCLUDED.allowed_target_agents,
                    allowed_skills = EXCLUDED.allowed_skills,
                    data_classification = EXCLUDED.data_classification,
+                   input_schema = EXCLUDED.input_schema,
+                   reply_schema = EXCLUDED.reply_schema,
+                   allow_input_required = EXCLUDED.allow_input_required,
                    required_attestations = EXCLUDED.required_attestations,
                    allow_unattended = EXCLUDED.allow_unattended,
                    max_rpm = EXCLUDED.max_rpm,
@@ -352,6 +419,9 @@ def upsert_handoff_grant(
                 list(spec["allowed_target_agents"]),
                 list(spec["allowed_skills"]),
                 spec["data_classification"],
+                json.dumps(spec["input_schema"]) if spec["input_schema"] is not None else None,
+                json.dumps(spec["reply_schema"]) if spec["reply_schema"] is not None else None,
+                spec["allow_input_required"],
                 list(spec["required_attestations"]),
                 bool(allow_unattended),
                 spec["max_rpm"],
@@ -486,6 +556,8 @@ def evaluate_handoff(
     has_free_text: bool = False,
     has_structured_data: bool = False,
     has_non_data_parts: bool = False,
+    data_payloads: Collection[Any] = (),
+    is_reply: bool = False,
     check_skill: bool = True,
     child_data_access_checker: Callable[[str], bool] | None = None,
 ) -> HandoffDecision:
@@ -565,6 +637,42 @@ def evaluate_handoff(
                 "undeclared message classification from regulated tenant denied by 'non_phi' grant",
                 resolved,
             )
+        if is_reply:
+            if resolved.reply_schema is not None:
+                validator = jsonschema.Draft202012Validator(
+                    resolved.reply_schema,
+                    format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+                )
+                for payload in data_payloads:
+                    try:
+                        validator.validate(payload)
+                    except jsonschema.ValidationError as exc:
+                        return HandoffDecision(
+                            False,
+                            f"non_phi_schema_violation: {exc.message}",
+                            resolved,
+                        )
+            elif not resolved.allow_input_required:
+                return HandoffDecision(
+                    False,
+                    "non_phi_replies_disabled: non_phi grant does not allow replies without "
+                    "reply_schema or allow_input_required",
+                    resolved,
+                )
+        elif resolved.input_schema is not None:
+            validator = jsonschema.Draft202012Validator(
+                resolved.input_schema,
+                format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+            )
+            for payload in data_payloads:
+                try:
+                    validator.validate(payload)
+                except jsonschema.ValidationError as exc:
+                    return HandoffDecision(
+                        False,
+                        f"non_phi_schema_violation: {exc.message}",
+                        resolved,
+                    )
     elif resolved.data_classification == "standard" and msg_cls == "phi":
         return HandoffDecision(
             False,
