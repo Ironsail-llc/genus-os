@@ -679,6 +679,17 @@ class TestValidate:
         assert body["ok"] is False
         assert any(issue["code"] == "bad_cron" for issue in body["errors"])
 
+    def test_a_schedule_is_judged_as_the_engine_reads_it(self, client, workspace, fake_engine):
+        """Sunday may be written as 7, and an agent that has it does run then."""
+        for days, accepted in (("7", True), ("5-7", True), ("8", False)):
+            schedule = {"cron": f"0 9 * * {days}", "timezone": "UTC"}
+            body = client.post(
+                "/api/agent-manifests/validate",
+                json={"manifest": {**EXISTING, "schedule": schedule}},
+            ).json()
+            refused = [issue["code"] for issue in body["errors"] if "cron" in issue["path"]]
+            assert (refused == []) is accepted, (days, body["errors"])
+
 
 # ─── Wrong-typed manifests ───────────────────────────────────────────
 
