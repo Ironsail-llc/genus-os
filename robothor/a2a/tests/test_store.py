@@ -10,9 +10,9 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from robothor.a2a.models import Artifact, Message, MessageRole, Part, TaskState
 
 from robothor.a2a import store
+from robothor.a2a.models import Artifact, Message, MessageRole, Part, TaskState
 from robothor.db.connection import current_tenant_scope
 
 REPO_ROOT = Path(__file__).resolve().parents[3]

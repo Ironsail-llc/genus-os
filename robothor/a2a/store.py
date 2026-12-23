@@ -1,0 +1,453 @@
+"""Synchronous PostgreSQL ledger CRUD for A2A v1.0 tasks, messages, and artifacts.
+
+Every function opens its connection inside ``tenant_scope(tenant_id)`` so
+PostgreSQL RLS policies enforce tenant isolation alongside explicit
+``tenant_id`` WHERE predicates. Async callers MUST invoke these helpers through
+``asyncio.to_thread(...)``.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+import psycopg2.extras
+
+from robothor.a2a.models import (
+    TERMINAL_STATES,
+    VALID_TRANSITIONS,
+    Artifact,
+    Message,
+    MessageRole,
+    Part,
+    Task,
+    TaskState,
+    TaskStatus,
+)
+from robothor.constants import DEFAULT_TENANT
+from robothor.db.connection import get_connection, tenant_scope
+
+_MAX_LIMIT = 200
+
+
+class InvalidStateTransitionError(ValueError):
+    """Raised when an A2A task state transition violates ``VALID_TRANSITIONS``."""
+
+
+def _is_valid_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(str(value))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _deserialize_parts(raw_parts: Any) -> list[Part]:
+    if isinstance(raw_parts, str):
+        raw_parts = json.loads(raw_parts)
+    if not isinstance(raw_parts, list):
+        return []
+    return [Part.model_validate(item) for item in raw_parts]
+
+
+def _serialize_parts(parts: list[Part]) -> str:
+    return json.dumps([p.model_dump(by_alias=True, exclude_none=True, mode="json") for p in parts])
+
+
+def _row_to_message(row: dict[str, Any], *, task_id: str, context_id: str) -> Message:
+    meta = row.get("metadata")
+    if isinstance(meta, str):
+        meta = json.loads(meta)
+    return Message(
+        message_id=str(row["message_id"]),
+        role=MessageRole(row["role"]),
+        parts=_deserialize_parts(row.get("parts")),
+        context_id=context_id,
+        task_id=task_id,
+        reference_task_ids=list(row.get("reference_task_ids") or []),
+        metadata=meta if isinstance(meta, dict) and meta else None,
+    )
+
+
+def _row_to_artifact(row: dict[str, Any]) -> Artifact:
+    meta = row.get("metadata")
+    if isinstance(meta, str):
+        meta = json.loads(meta)
+    return Artifact(
+        artifact_id=str(row["artifact_id"]),
+        name=row.get("name"),
+        description=row.get("description"),
+        parts=_deserialize_parts(row.get("parts")),
+        append=row.get("append"),
+        last_chunk=row.get("last_chunk"),
+        metadata=meta if isinstance(meta, dict) and meta else None,
+    )
+
+
+def _hydrate_task(cur: Any, row: dict[str, Any]) -> Task:
+    task_id = str(row["id"])
+    context_id = str(row["context_id"])
+
+    cur.execute(
+        """SELECT message_id, role, parts, reference_task_ids, metadata, created_at
+             FROM a2a_messages
+            WHERE task_id = %s
+            ORDER BY created_at ASC, id ASC""",
+        (task_id,),
+    )
+    history = [
+        _row_to_message(dict(r), task_id=task_id, context_id=context_id) for r in cur.fetchall()
+    ]
+
+    cur.execute(
+        """SELECT artifact_id, name, description, parts, append, last_chunk, metadata, created_at
+             FROM a2a_artifacts
+            WHERE task_id = %s
+            ORDER BY created_at ASC, id ASC""",
+        (task_id,),
+    )
+    artifacts = [_row_to_artifact(dict(r)) for r in cur.fetchall()]
+
+    raw_meta = row.get("metadata")
+    if isinstance(raw_meta, str):
+        raw_meta = json.loads(raw_meta)
+    meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+    routing_meta = {
+        "tenantId": row.get("tenant_id"),
+        "callerAgentId": row.get("caller_agent_id"),
+        "callerTenantId": row.get("caller_tenant_id"),
+        "calleeAgentId": row.get("callee_agent_id"),
+        "calleeTenantId": row.get("callee_tenant_id"),
+        "calleeRunId": str(row["callee_run_id"]) if row.get("callee_run_id") else None,
+        "correlationId": row.get("correlation_id"),
+        "idempotencyKey": row.get("idempotency_key"),
+        "direction": row.get("direction"),
+        "skillId": row.get("skill_id"),
+    }
+    meta.update({key: val for key, val in routing_meta.items() if val is not None})
+
+    status_msg_text = row.get("status_message")
+    status_msg = (
+        Message(
+            role=MessageRole.ROLE_AGENT,
+            parts=[Part(text=str(status_msg_text))],
+            context_id=context_id,
+            task_id=task_id,
+        )
+        if status_msg_text
+        else None
+    )
+    timestamp = row.get("updated_at") or row.get("created_at") or datetime.now(UTC)
+    return Task(
+        id=task_id,
+        context_id=context_id,
+        status=TaskStatus(
+            state=TaskState(row["state"]),
+            message=status_msg,
+            timestamp=timestamp,
+        ),
+        artifacts=artifacts,
+        history=history,
+        metadata=meta or None,
+    )
+
+
+def create_task(
+    *,
+    tenant_id: str = DEFAULT_TENANT,
+    caller_agent_id: str,
+    callee_agent_id: str,
+    message: Message,
+    context_id: str | None = None,
+    correlation_id: str | None = None,
+    idempotency_key: str | None = None,
+    caller_tenant_id: str | None = None,
+    callee_tenant_id: str | None = None,
+    direction: str = "local",
+    skill_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[Task, bool]:
+    """Create a new A2A task + initial message, or return existing on idempotency match.
+
+    Returns ``(task, created)``.
+    """
+    resolved_context = context_id or message.context_id or str(uuid.uuid4())
+    with (
+        tenant_scope(tenant_id),
+        get_connection() as conn,
+        conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur,
+    ):
+        if idempotency_key:
+            cur.execute(
+                """SELECT * FROM a2a_tasks
+                    WHERE tenant_id = %s AND idempotency_key = %s
+                    LIMIT 1""",
+                (tenant_id, idempotency_key),
+            )
+            existing = cur.fetchone()
+            if existing is not None:
+                return _hydrate_task(cur, dict(existing)), False
+
+        cur.execute(
+            """INSERT INTO a2a_tasks (
+                   tenant_id, context_id, correlation_id, idempotency_key,
+                   caller_agent_id, caller_tenant_id, callee_agent_id, callee_tenant_id,
+                   direction, skill_id, state, metadata
+               )
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+               RETURNING *""",
+            (
+                tenant_id,
+                resolved_context,
+                correlation_id,
+                idempotency_key,
+                caller_agent_id,
+                caller_tenant_id or tenant_id,
+                callee_agent_id,
+                callee_tenant_id or tenant_id,
+                direction,
+                skill_id,
+                TaskState.TASK_STATE_SUBMITTED.value,
+                json.dumps(metadata or {}),
+            ),
+        )
+        task_row = dict(cur.fetchone())
+        task_id = str(task_row["id"])
+
+        cur.execute(
+            """INSERT INTO a2a_messages (
+                   tenant_id, task_id, message_id, role, parts, reference_task_ids, metadata
+               )
+               VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s::jsonb)""",
+            (
+                tenant_id,
+                task_id,
+                message.message_id,
+                message.role.value,
+                _serialize_parts(message.parts),
+                list(message.reference_task_ids),
+                json.dumps(message.metadata or {}),
+            ),
+        )
+        task = _hydrate_task(cur, task_row)
+        conn.commit()
+        return task, True
+
+
+def get_task(task_id: str, *, tenant_id: str = DEFAULT_TENANT) -> Task | None:
+    """Fetch a single A2A task hydrated with messages and artifacts."""
+    if not _is_valid_uuid(task_id):
+        return None
+    with (
+        tenant_scope(tenant_id),
+        get_connection() as conn,
+        conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur,
+    ):
+        cur.execute(
+            "SELECT * FROM a2a_tasks WHERE id = %s AND tenant_id = %s",
+            (task_id, tenant_id),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return _hydrate_task(cur, dict(row))
+
+
+def list_tasks(
+    *,
+    tenant_id: str = DEFAULT_TENANT,
+    agent_id: str | None = None,
+    state: str | None = None,
+    context_id: str | None = None,
+    correlation_id: str | None = None,
+    direction: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[Task]:
+    """List tenant-scoped A2A tasks matching optional filters (newest first)."""
+    clauses: list[str] = ["tenant_id = %s"]
+    params: list[Any] = [tenant_id]
+    if agent_id:
+        clauses.append("(caller_agent_id = %s OR callee_agent_id = %s)")
+        params.extend([agent_id, agent_id])
+    if state:
+        clauses.append("state = %s")
+        params.append(state)
+    if context_id:
+        clauses.append("context_id = %s")
+        params.append(context_id)
+    if correlation_id:
+        clauses.append("correlation_id = %s")
+        params.append(correlation_id)
+    if direction:
+        clauses.append("direction = %s")
+        params.append(direction)
+
+    safe_limit = max(1, min(int(limit), _MAX_LIMIT))
+    safe_offset = max(0, int(offset))
+    sql = (
+        f"SELECT * FROM a2a_tasks WHERE {' AND '.join(clauses)} "  # noqa: S608
+        "ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s"
+    )
+    params.extend([safe_limit, safe_offset])
+
+    with (
+        tenant_scope(tenant_id),
+        get_connection() as conn,
+        conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur,
+    ):
+        cur.execute(sql, tuple(params))
+        rows = [dict(r) for r in cur.fetchall()]
+        return [_hydrate_task(cur, row) for row in rows]
+
+
+def update_task_state(
+    task_id: str,
+    new_state: TaskState,
+    *,
+    tenant_id: str = DEFAULT_TENANT,
+    status_message: str | None = None,
+    callee_run_id: str | None = None,
+    metadata_patch: dict[str, Any] | None = None,
+) -> Task:
+    """Transition an A2A task to *new_state*, enforcing ``VALID_TRANSITIONS``."""
+    if not _is_valid_uuid(task_id):
+        raise KeyError(f"Unknown A2A task: {task_id}")
+    with (
+        tenant_scope(tenant_id),
+        get_connection() as conn,
+        conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur,
+    ):
+        cur.execute(
+            "SELECT * FROM a2a_tasks WHERE id = %s AND tenant_id = %s FOR UPDATE",
+            (task_id, tenant_id),
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise KeyError(f"Unknown A2A task: {task_id}")
+
+        current_state = TaskState(row["state"])
+        if new_state not in VALID_TRANSITIONS[current_state]:
+            raise InvalidStateTransitionError(
+                f"Cannot transition A2A task {task_id} from {current_state} to {new_state}"
+            )
+
+        sets = ["state = %s", "updated_at = NOW()"]
+        params: list[Any] = [new_state.value]
+        if new_state in TERMINAL_STATES:
+            sets.append("completed_at = NOW()")
+        if status_message is not None:
+            sets.append("status_message = %s")
+            params.append(status_message)
+        if callee_run_id is not None and _is_valid_uuid(callee_run_id):
+            sets.append("callee_run_id = %s")
+            params.append(callee_run_id)
+        if metadata_patch:
+            sets.append("metadata = metadata || %s::jsonb")
+            params.append(json.dumps(metadata_patch))
+
+        params.extend([task_id, tenant_id])
+        cur.execute(
+            f"UPDATE a2a_tasks SET {', '.join(sets)} "  # noqa: S608
+            "WHERE id = %s AND tenant_id = %s RETURNING *",
+            tuple(params),
+        )
+        updated_row = dict(cur.fetchone())
+        task = _hydrate_task(cur, updated_row)
+        conn.commit()
+        return task
+
+
+def append_message(
+    task_id: str,
+    message: Message,
+    *,
+    tenant_id: str = DEFAULT_TENANT,
+) -> Message:
+    """Append a message turn to an existing A2A task."""
+    with (
+        tenant_scope(tenant_id),
+        get_connection() as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            """INSERT INTO a2a_messages (
+                   tenant_id, task_id, message_id, role, parts, reference_task_ids, metadata
+               )
+               VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s::jsonb)""",
+            (
+                tenant_id,
+                task_id,
+                message.message_id,
+                message.role.value,
+                _serialize_parts(message.parts),
+                list(message.reference_task_ids),
+                json.dumps(message.metadata or {}),
+            ),
+        )
+        cur.execute(
+            "UPDATE a2a_tasks SET updated_at = NOW() WHERE id = %s AND tenant_id = %s",
+            (task_id, tenant_id),
+        )
+        conn.commit()
+        return message.model_copy(update={"task_id": task_id})
+
+
+def append_artifact(
+    task_id: str,
+    artifact: Artifact,
+    *,
+    tenant_id: str = DEFAULT_TENANT,
+) -> Artifact:
+    """Persist an output artifact on an existing A2A task."""
+    with (
+        tenant_scope(tenant_id),
+        get_connection() as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            """INSERT INTO a2a_artifacts (
+                   tenant_id, task_id, artifact_id, name, description,
+                   parts, append, last_chunk, metadata
+               )
+               VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb)""",
+            (
+                tenant_id,
+                task_id,
+                artifact.artifact_id,
+                artifact.name,
+                artifact.description,
+                _serialize_parts(artifact.parts),
+                bool(artifact.append),
+                True if artifact.last_chunk is None else bool(artifact.last_chunk),
+                json.dumps(artifact.metadata or {}),
+            ),
+        )
+        cur.execute(
+            "UPDATE a2a_tasks SET updated_at = NOW() WHERE id = %s AND tenant_id = %s",
+            (task_id, tenant_id),
+        )
+        conn.commit()
+        return artifact
+
+
+def purge_expired_tasks(days: int = 90) -> int:
+    """Delete terminal A2A tasks older than *days* (cascades messages & artifacts)."""
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """DELETE FROM a2a_tasks
+                WHERE state IN (
+                    'TASK_STATE_COMPLETED',
+                    'TASK_STATE_FAILED',
+                    'TASK_STATE_CANCELED',
+                    'TASK_STATE_REJECTED'
+                )
+                  AND completed_at IS NOT NULL
+                  AND completed_at < NOW() - make_interval(days => %s)""",
+            (int(days),),
+        )
+        deleted = int(cur.rowcount or 0)
+        conn.commit()
+        return deleted

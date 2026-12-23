@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
+
+from robothor.a2a import store
 from robothor.a2a.dispatcher import (
     A2AAccessDeniedError,
     A2AAgentNotFoundError,
@@ -25,8 +27,6 @@ from robothor.a2a.models import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
-
-from robothor.a2a import store
 from robothor.engine.config import EngineConfig
 from robothor.engine.models import A2AConfig, AgentConfig, AgentRun, RunStatus
 from robothor.engine.tests.test_offloop_sync_calls import SlowProbe, warm_executor

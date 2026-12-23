@@ -302,6 +302,29 @@ class AmbientConfig:
     tiers: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class A2ASkillConfig:
+    """One skill advertised on an agent's A2A v1.0 AgentCard."""
+
+    id: str
+    name: str
+    description: str = ""
+    tags: tuple[str, ...] = ()
+    input_modes: tuple[str, ...] = ("text/plain", "application/json")
+    output_modes: tuple[str, ...] = ("text/plain", "application/json")
+    examples: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class A2AConfig:
+    """The manifest's ``a2a:`` block — A2A v1.0 exposure and delegation policy."""
+
+    exposed: bool = False
+    visibility: str = "local"  # local | federation | public
+    accepts_from: tuple[str, ...] = ()
+    skills: tuple[A2ASkillConfig, ...] = ()
+
+
 @dataclass
 class AgentConfig:
     """Configuration for a single agent, loaded from YAML manifest."""
@@ -469,6 +492,9 @@ class AgentConfig:
 
     # Ambient follow-ups — stalled threads and digests (opt-in per manifest)
     ambient: AmbientConfig | None = None
+
+    # A2A v1.0 exposure and skill advertisement
+    a2a: A2AConfig = field(default_factory=A2AConfig)
 
     # ── v2 enhancements (all default off for backward compat) ──
     # Sub-agent spawning

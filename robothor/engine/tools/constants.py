@@ -150,6 +150,9 @@ DESKTOP_TOOLS = frozenset(
 # Federation tools
 FEDERATION_TOOLS = frozenset({"federation_query", "federation_trigger", "federation_sync_status"})
 
+# A2A v1.0 agent delegation & discovery tools
+A2A_TOOLS = frozenset({"a2a_discover", "a2a_delegate", "a2a_reply", "a2a_task_status"})
+
 # Skill tools
 SKILL_TOOLS = frozenset({"invoke_skill", "list_skills", "create_skill", "update_skill"})
 
@@ -588,6 +591,9 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         # Federation read-only tools
         "federation_query",
         "federation_sync_status",
+        # A2A v1.0 read-only discovery (`a2a_task_status` is conditionally
+        # read-only when cancel is false; see wrapped_call._read_only_by_arguments).
+        "a2a_discover",
         # Git read-only tools
         "git_status",
         "git_diff",

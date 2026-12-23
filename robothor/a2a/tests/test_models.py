@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from pydantic import ValidationError
+
 from robothor.a2a.models import (
     INTERRUPTED_STATES,
     TERMINAL_STATES,

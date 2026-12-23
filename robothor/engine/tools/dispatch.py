@@ -325,6 +325,7 @@ def builtin_handlers() -> dict[str, Any]:
     plugin loader — that is what makes it safe for the loader to call.
     """
     from robothor.engine.tools.handlers import (  # noqa: E501
+        a2a,
         approvals,
         ask_user,
         attachments,
@@ -388,6 +389,7 @@ def builtin_handlers() -> dict[str, Any]:
 
     all_handlers: dict[str, Any] = {}
     for mod in [
+        a2a,
         memory,
         memory_vault,
         intents,

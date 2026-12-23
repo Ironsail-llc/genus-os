@@ -18,6 +18,8 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from robothor.engine.models import (
+    A2AConfig,
+    A2ASkillConfig,
     AgentConfig,
     AgentHook,
     ChannelBusConfig,
@@ -579,6 +581,55 @@ def _parse_ambient(raw: Any) -> Any:
     return parse_ambient(raw)
 
 
+def _str_tuple(raw: Any, default: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Normalize a list/tuple/string manifest field to a deduplicated tuple of strings."""
+    if raw is None:
+        return default
+    items = [raw] if isinstance(raw, str) else raw if isinstance(raw, list | tuple) else []
+    cleaned = tuple(dict.fromkeys(str(item).strip() for item in items if str(item).strip()))
+    return cleaned or default
+
+
+def _parse_a2a(raw: Any) -> A2AConfig:
+    """Parse the manifest's ``a2a:`` block into an :class:`A2AConfig`."""
+    if not isinstance(raw, dict):
+        return A2AConfig()
+    visibility = str(raw.get("visibility") or "local").strip().lower()
+    if visibility not in {"local", "federation", "public"}:
+        visibility = "local"
+    accepts_from = _str_tuple(raw.get("accepts_from"))
+    skills: list[A2ASkillConfig] = []
+    raw_skills = raw.get("skills")
+    if isinstance(raw_skills, list):
+        for entry in raw_skills:
+            if not isinstance(entry, dict):
+                continue
+            skill_id = str(entry.get("id") or "").strip()
+            if not skill_id:
+                continue
+            skills.append(
+                A2ASkillConfig(
+                    id=skill_id,
+                    name=str(entry.get("name") or skill_id).strip(),
+                    description=str(entry.get("description") or "").strip(),
+                    tags=_str_tuple(entry.get("tags")),
+                    input_modes=_str_tuple(
+                        entry.get("input_modes"), default=("text/plain", "application/json")
+                    ),
+                    output_modes=_str_tuple(
+                        entry.get("output_modes"), default=("text/plain", "application/json")
+                    ),
+                    examples=_str_tuple(entry.get("examples")),
+                )
+            )
+    return A2AConfig(
+        exposed=bool(raw.get("exposed", False)),
+        visibility=visibility,
+        accepts_from=accepts_from,
+        skills=tuple(skills),
+    )
+
+
 def _run_model_settings(model: dict[str, Any]) -> dict[str, Any]:
     """The ``model:`` keys a run carries with it rather than sends as a model id."""
     return {
@@ -804,6 +855,7 @@ def manifest_to_agent_config(manifest: dict[str, Any]) -> AgentConfig:
         worker=worker,
         channel_bus=channel_bus_config,
         ambient=_parse_ambient(manifest.get("ambient")),
+        a2a=_parse_a2a(manifest.get("a2a")),
         # Safety cap — optional max iterations (0 = disabled unless manifest opts in)
         safety_cap=int(schedule.get("safety_cap", v2.get("safety_cap", 0))),
         **_spawn_options(v2),

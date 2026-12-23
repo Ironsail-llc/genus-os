@@ -140,6 +140,8 @@ def _read_only_by_arguments(name: str, arguments: dict[str, Any]) -> bool:
     if name == "org_tool_write":
         # A dry run passes every check in the child and executes nothing.
         return arguments.get("dry_run") is True
+    if name == "a2a_task_status":
+        return not bool(arguments.get("cancel"))
     return False
 
 

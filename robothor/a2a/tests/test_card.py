@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import yaml
-from robothor.a2a.card import compile_agent_card, list_exposed_agent_cards
 
+from robothor.a2a.card import compile_agent_card, list_exposed_agent_cards
 from robothor.engine.models import A2AConfig, A2ASkillConfig, AgentConfig
 
 if TYPE_CHECKING:
