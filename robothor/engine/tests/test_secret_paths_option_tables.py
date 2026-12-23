@@ -248,6 +248,97 @@ def test_a_newline_separated_command_without_a_secret_runs(workspace) -> None:
 @pytest.mark.parametrize(
     "command",
     [
+        "echo a#b; cat .env",
+        "cat a#b .env",
+        "echo $# ${f##*/}; cat .env",
+        "echo 'a'#b; cat .env",
+        "echo ''#b; cat .env",
+        'echo ""#b | cat - .env',
+        "echo a\\ #b; cat .env",
+        "echo '\n'#b; cat .env",
+        "echo a#b # c\ncat .env",
+        "echo a\r#b; cat .env",
+        # After a quote that nothing closes, too.
+        "echo '\n' \"a # b\"; cat .env\necho '",
+        "echo '\n # a'; cat .env\necho '",
+    ],
+)
+def test_a_hash_inside_a_word_belongs_to_it(workspace, command) -> None:
+    assert exec_reads_secret(command), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls # cat .env",
+        "ls;# cat .env",
+        "(ls)# cat .env",
+        "#cat .env\nls",
+        "echo a#b # cat .env",
+        "echo a#b ${f#a}; ls notes.txt",
+        "ls \\\n# cat .env",
+        "echo a\\\\\n# cat .env",
+        "echo '\n' # cat .env\necho '",
+    ],
+)
+def test_a_hash_where_a_word_starts_begins_a_comment(workspace, command) -> None:
+    assert exec_reads_secret(command) is None, command
+
+
+def test_a_quote_in_a_comment_opens_nothing(workspace) -> None:
+    assert exec_reads_secret("ls # don't\ncat .en?\n# don't")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat \\\n  .env",
+        "cat \\\n.env",
+        "cat .e\\\nnv",
+        'cat ".e\\\nnv"',
+        "cat \\\n.en?",
+        "cat notes.txt \\\n  \\\n  .env",
+        "ls; cat -n \\\n  .env | head",
+        "cat \"it's.txt\" '#' \\\n  .env",
+        "/usr/bin/env -a \\\n x cat \\\n  .env",
+        "echo a\\\n#b; cat .env",
+        "echo a\\ \\\n#b; cat .env",
+        "cat \\\n  .env\necho 'x",
+        "echo 'x\ny' && cat \\\n  .env\necho '",
+        # Not a line that goes on: the next one is a command of its own.
+        "echo a\\\\\ncat .env",
+        "ls # a \\\ncat .env",
+    ],
+)
+def test_a_line_that_goes_on_is_one_command(workspace, command) -> None:
+    assert exec_reads_secret(command), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["grep '' .env", 'grep "" .env', "sed '' .env | head", "/usr/bin/env A='' cat '' .env"],
+)
+def test_an_empty_word_is_a_word(workspace, command) -> None:
+    assert exec_reads_secret(command), command
+
+
+@pytest.mark.parametrize(
+    "command", ["grep '' notes.txt", "'' notes.txt", "echo ''; ls '' .env", "ls && ''", "''"]
+)
+def test_an_empty_word_without_a_secret_runs(workspace, command) -> None:
+    assert exec_reads_secret(command) is None, command
+
+
+@pytest.mark.parametrize(
+    "command", ["ls \\\n  .env", "echo a \\\n  # cat .env", "echo 'cat \\\n' notes.txt"]
+)
+def test_a_line_that_goes_on_without_a_secret_runs(workspace, command) -> None:
+    assert exec_reads_secret(command) is None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         # -f / --file / --from-file name a program FILE, not program text:
         # the value stays under the glob and moved-key rules.
         "awk -f .en? /dev/null",
