@@ -1,8 +1,8 @@
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import { lineDiff } from "@/lib/agents/manifests";
+import { lineDiff, type DiffLine } from "@/lib/agents/manifests";
 import type { KeptVersion } from "@/lib/bridge/kept-text";
 import { cn } from "@/lib/utils";
 
@@ -50,8 +50,45 @@ export function DiscardButton({
   );
 }
 
+/** How many unchanged lines are shown before and after a change. */
+const AROUND = 3;
+
+const LINE_STYLE = {
+  same: "text-muted-foreground before:content-['_']",
+  added: "text-success before:content-['+']",
+  removed: "text-destructive line-through before:content-['-']",
+  "left-out": "text-muted-foreground italic",
+};
+
+interface ShownLine {
+  kind: keyof typeof LINE_STYLE;
+  text: string;
+}
+
+/** The lines that change with a few around them; in place of the rest, how many they are. */
+function shownLines(lines: DiffLine[]): ShownLine[] {
+  const shown: ShownLine[] = [];
+  let at = 0;
+  while (at < lines.length) {
+    let end = at;
+    while (end < lines.length && lines[end].kind === "same") end += 1;
+    const from = at === 0 ? 0 : at + AROUND;
+    const to = end === lines.length ? end : end - AROUND;
+    if (to - from > 1) {
+      shown.push(...lines.slice(at, from));
+      shown.push({ kind: "left-out", text: `${NUMBER.format(to - from)} unchanged lines` });
+      shown.push(...lines.slice(to, end));
+    } else {
+      shown.push(...lines.slice(at, end));
+    }
+    for (; end < lines.length && lines[end].kind !== "same"; end += 1) shown.push(lines[end]);
+    at = end;
+  }
+  return shown;
+}
+
 /** What going from `before` to `after` changes, line by line. */
-export function LineDiff({
+export const LineDiff = memo(function LineDiff({
   before,
   after,
   testId,
@@ -60,29 +97,26 @@ export function LineDiff({
   after: string;
   testId: string;
 }) {
+  if (before === after) {
+    return (
+      <p data-testid={testId} className="text-xs text-muted-foreground">
+        No difference.
+      </p>
+    );
+  }
   return (
     <pre
       data-testid={testId}
       className="max-h-64 overflow-auto rounded-md border border-border bg-card p-2.5 font-mono text-[11px]"
     >
-      {lineDiff(before, after).map((line, index) => (
-        <div
-          key={index}
-          data-kind={line.kind}
-          className={
-            line.kind === "added"
-              ? "text-success"
-              : line.kind === "removed"
-                ? "text-destructive line-through"
-                : "text-muted-foreground"
-          }
-        >
+      {shownLines(lineDiff(before, after)).map((line, index) => (
+        <div key={index} data-kind={line.kind} className={LINE_STYLE[line.kind]}>
           {line.text}
         </div>
       ))}
     </pre>
   );
-}
+});
 
 /** Somebody else changed the text since it was read here, so nothing was saved. */
 export function ChangedMeanwhile({
