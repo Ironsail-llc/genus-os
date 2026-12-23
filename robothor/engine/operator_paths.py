@@ -9,16 +9,20 @@ refused them, whatever the agent and whoever asks. Reading them stays allowed.
 It follows :mod:`robothor.engine.plugin_paths`: a command is judged by what it
 says. One that names the files, by path, variable, link or wildcard, may only
 read. None may remove, move or copy over a directory they are in, or change what
-a search through one turns up. A command that gets to them without saying so,
-through a script written earlier or an archive, is not seen here.
+a search through one turns up. That holds for the usual ways to write it. What
+gets to them without saying so, through a script written earlier, an archive or
+a loop in Python, is not seen here: the history then shows the change without a
+name, and it can be undone.
 """
 
 from __future__ import annotations
 
+import ast
 import os
 import re
+import shlex
 from fnmatch import fnmatchcase
-from itertools import dropwhile, pairwise
+from itertools import dropwhile, groupby, pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -34,7 +38,7 @@ from robothor.engine.plugin_paths import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
 __all__ = ["code_refusal", "command_refusal", "path_refusal"]
 
@@ -53,16 +57,27 @@ _STORE = re.compile(
 )
 
 #: Commands that change the shell and no file.
-_SHELL = frozenset({"cd", "pushd", "popd", "read", "fi", "exit"})
+_SHELL = frozenset({"cd", "pushd", "popd", "export", "for", "read", "fi", "exit"})
+#: The last word of a loop or a group. A pipe after it takes all that it printed.
+_ENDS = frozenset({"done", "fi", "esac", "}"})
 #: What starts another command on the files it is given or finds.
 _STARTS = frozenset({"xargs", "-exec", "-execdir", "-ok", "-okdir"})
+#: ``grep`` goes into a directory with one of these only.
+_GREPS = frozenset({"grep", "egrep", "fgrep"})
+_INTO = re.compile(r"-\w*[rR]\w*|--.*recurs.*|recurse")
 #: The options that say which names a search is for.
 _FOR_NAMES = frozenset({"-name", "-iname", "--include", "-g", "--glob"})
 #: What a search sees of them: the files, one of the history, an ``<id>.d``.
 _FOUND = (*_FILES, "20260101t000000.000000z.json", "x.d")
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=\S")
-#: What the text does not say: a variable still there, or ``$(…)``.
-_UNSAID = re.compile(r"\$(?:\{?[A-Za-z_]|$)")
+#: ``$(…)``, ``<(…)`` or backticks, with no other of them inside.
+_INNER = re.compile(
+    r"""[$<]\(((?:\\.|[^\\()'"`]|'[^']*'|"(?:\\.|[^\\"])*")*)\)|`([^`]*)`""", re.DOTALL
+)
+#: How many of them inside each other are told apart.
+_DEEPEST = 20
+#: What starts a command from Python.
+_RUNS = re.compile(r"\bsubprocess\b|\bos\.(?:system|popen)\b|\bcreate_subprocess_\w+")
 
 
 def _refused() -> dict[str, Any]:
@@ -150,67 +165,159 @@ def _kinds(words: Iterable[str], here: str | None, places: list[_Place]) -> set[
 def command_refusal(command: str, *, cwd: str | None = None) -> dict[str, Any] | None:
     """The refusal for a shell command that may change them, else None. Reads
     the disk to follow links: call it off the event loop."""
-    command = command.replace("`", " ; ")  # what is in backticks is a command of its own
-    return _refused() if _changes(command, cwd or str(Path.cwd()), _places()) else None
+    inner: dict[str, str] = {}
+
+    def name(match: re.Match[str]) -> str:
+        inner[f"_inner{len(inner)}"] = match[1] or match[2] or ""
+        return f"${{_inner{len(inner) - 1}}}"
+
+    for _ in range(_DEEPEST):
+        command = _INNER.sub(name, command)
+    reading = _Reading(_places(), inner)
+    return _refused() if reading.changes(command, cwd or str(Path.cwd())) else None
 
 
-def _changes(command: str, cwd: str | None, places: list[_Place], depth: int = 0) -> bool:
-    said: list[str] = []
-    named = near = searched = handed = writes = False
-    for segment, here in _steps(command, cwd):
-        if _is_sink(segment):
-            continue
-        for script in filter(_is_script, segment):
+class _Step(NamedTuple):
+    """One command of a line, or the file of a redirect: the operator before it,
+    its words, and the directory it runs in (None when the text does not say)."""
+
+    before: str
+    words: list[str]
+    here: str | None
+
+    @property
+    def redirected(self) -> bool:
+        return "<" in self.before or ">" in self.before
+
+
+class _Reading:
+    """What a command has said so far, while it is read.
+
+    A search through a directory of theirs turns up their names. ``found`` is
+    what holds these then: a ``$(…)``, a variable, a file. A command that writes
+    is refused them; one that only reads hands them on through its pipe.
+    """
+
+    def __init__(self, places: list[_Place], inner: dict[str, str], depth: int = 0) -> None:
+        self.places, self.inner, self.depth = places, inner, depth
+        self.said: list[str] = []
+        self.found: set[str] = set()
+        self.named = self.near = self.writes = self.refused = False
+
+    def changes(self, command: str, cwd: str | None) -> bool:
+        """Whether *command* may change them."""
+        self.read(command, cwd)
+        text = _VARIABLE.sub("$", " ".join(self.said))
+        return self.refused or (self.writes and (self.named or _says(text, near=self.near)))
+
+    def read(self, command: str, cwd: str | None) -> bool:
+        """Goes through *command*; True when it prints what a search turned up."""
+        steps = _steps(command, cwd, self.inner)
+        fed = out = printed = False
+        last = ""
+        for step in steps:
+            if _is_sink(step.words):
+                continue
+            if not step.redirected:
+                # A pipe, or the rest of a `find` after its `-exec … \\;`.
+                piped = "|" in step.before.replace("||", "") or step.words[0].startswith("-")
+                printed |= out and not piped
+                whole = ")" in step.before or last in _ENDS
+                fed = piped and (out or (whole and printed))
+                last = step.words[0]
+            out = self._take(step, steps, fed=fed, out=out)
+        return printed or out
+
+    def _take(self, step: _Step, steps: list[_Step], *, fed: bool, out: bool) -> bool:
+        """Judges one step. *fed*: its pipe brings what a search turned up. *out*:
+        the command before a redirect prints that. The answer: whether this one does."""
+        words, here = step.words, step.here
+        for script in filter(_is_script, words):
             # `sh -c '…'` hands a whole script over as one word: judged as one.
-            if depth == _MAX_NESTING or _changes(script, here, places, depth + 1):
-                return True
-        words = [word for word in segment if not _is_script(word)]
-        said += words
-        verb, args = _started(segment)
-        kinds = _kinds(segment, here, places)
-        named |= "file" in kinds
+            within = _Reading(self.places, self.inner, self.depth + 1)
+            self.refused |= self.depth == _MAX_NESTING or within.changes(script, here)
+        plain = [word for word in words if not _is_script(word)]
+        self.said += plain
+        kinds = _kinds(words, here, self.places)
+        self.named |= "file" in kinds
+        given = self._given(plain, here)
+        holds = given or not self.found.isdisjoint(plain)
+        if step.before.endswith("<") and len(words) == 1:
+            return out or holds
+        verb, args = ("", words) if step.redirected else _started(words)
+        through = bool(kinds & {"directory", "above"}) and not _looks_for_others(verb, words)
+        if verb == "read" or "xargs" in words:
+            fed = fed or holds or any(map(self._pours, steps))
+        if verb == "read" and fed:
+            self.found.update(f"${arg}" for arg in args)
+        elif verb == "for":
+            self.near |= through
+            self.found.update(f"${arg}" for arg in args[:1] if through or given)
         if verb is None or verb in _SHELL:
-            continue
-        through = bool(kinds & {"directory", "above"}) and not _looks_for_others(words)
-        near |= through
+            return fed and verb is None
+        self.near |= through
         actions = _FIND_WRITES & set(words)
-        if verb == "for" or (_only_reads(verb, args) and actions <= _STARTS):
-            searched |= through
-            continue
-        if _takes(verb, args, kinds, here, places):
-            return True
-        searched |= through and bool(actions)
-        # Given what a search or a loop turned up, not what the text says.
-        handed |= bool(actions) or "xargs" in words or any(map(_UNSAID.search, words[1:]))
-        writes = True
-    text = _VARIABLE.sub("$", " ".join(said))
-    return writes and (named or (searched and handed) or _says(text, near=near))
+        if _only_reads(verb, args) and actions <= _STARTS:
+            return verb != "wc" and (through or fed or holds)
+        self.writes = True
+        if step.redirected:
+            handed = self._given([words[0].rsplit("/", 1)[-1]], here)
+            self.found.update(words[:1] if out else ())
+        else:
+            handed = self._given(plain[1:], here) or (fed and "xargs" in words)
+            handed |= bool(actions) and (through or fed)
+        self.refused |= handed or _takes(verb, args, kinds, here, self.places)
+        return fed or holds
+
+    def _given(self, words: list[str], here: str | None) -> bool:
+        """Whether a variable or a ``$(…)`` in *words* holds what a search turned up."""
+        names = [match[1] or match[2] for word in words for match in _VARIABLE.finditer(word)]
+        for name in names:
+            if name in self.inner and self.read(self.inner.pop(name), here):
+                self.found.add(f"${name}")
+        return any(f"${name}" in self.found for name in names)
+
+    def _pours(self, step: _Step) -> bool:
+        """Whether *step* is ``< …`` with what a search turned up."""
+        file = step.words[:1] if step.before.endswith("<") else []
+        return self._given(file, step.here) or not self.found.isdisjoint(file)
 
 
-def _steps(command: str, cwd: str | None) -> list[tuple[list[str], str | None]]:
-    """The commands in one, each with the directory it runs in, and with the
-    variables put in that the command itself or the environment sets."""
-    from robothor.engine.secret_paths import _segment_dirs, _segments
+def _steps(command: str, cwd: str | None, inner: dict[str, str]) -> list[_Step]:
+    """The commands in one, with the variables put in that the command itself or
+    the environment sets."""
+    from robothor.engine.secret_paths import _segment_dirs, _tokens
     from robothor.settings.env import process_env_get
 
     own: dict[str, str] = {}
 
     def value(match: re.Match[str]) -> str:
         name = match[1] or match[2]
+        if name in inner:  # what is in it sees the same variables
+            inner[name] = _VARIABLE.sub(value, inner[name])
+            return match[0]
         if name == "PWD":
             return "$PWD"
         return own.get(name) or process_env_get(name, "") or match[0]
 
-    segments = []
-    for segment in _segments(command):
-        filled = [_VARIABLE.sub(value, word) for word in segment]
-        own.update(word.partition("=")[::2] for word in filled if _ASSIGNMENT.match(word))
-        segments.append(filled)
-    dirs = _segment_dirs(segments, cwd, command)
+    cut: list[tuple[str, list[str]]] = []
+    before = ""
+    for operator, tokens in groupby(_tokens(command), _is_operator):
+        if operator:
+            before = "".join(tokens)
+            continue
+        words = [_VARIABLE.sub(value, token) for token in tokens]
+        own.update(word.partition("=")[::2] for word in words if _ASSIGNMENT.match(word))
+        cut.append((before, words))
+    dirs = _segment_dirs([words for _, words in cut], cwd, command)
     return [
-        ([word.replace("$PWD", here or "$PWD") for word in segment], here)
-        for segment, here in zip(segments, dirs, strict=True)
+        _Step(before, [word.replace("$PWD", here or "$PWD") for word in words], here)
+        for (before, words), here in zip(cut, dirs, strict=True)
     ]
+
+
+def _is_operator(token: str) -> bool:
+    return bool(token) and not token.strip("|&;()<>\n")
 
 
 def _is_script(word: str) -> bool:
@@ -220,10 +327,11 @@ def _is_script(word: str) -> bool:
 def _started(segment: list[str]) -> tuple[str | None, list[str]]:
     """The command of a segment and its arguments: for ``xargs`` and ``find
     -exec`` the one they start."""
-    from robothor.engine.secret_paths import _command_word
+    from robothor.engine.secret_paths import _SHELL_KEYWORDS, _command_word
 
-    if segment[0] == "for":
-        return "for", segment[1:]
+    loop = list(dropwhile(lambda word: word in _SHELL_KEYWORDS - {"for"}, segment))
+    if loop[:1] == ["for"]:
+        return "for", loop[1:]
     for i, word in enumerate(segment):
         if word in _STARTS:  # and past its options: `-0`, `-n 1`, `-I {}`
             rest = segment[i + 1 :]
@@ -232,8 +340,11 @@ def _started(segment: list[str]) -> tuple[str | None, list[str]]:
     return _command_word(segment)
 
 
-def _looks_for_others(segment: list[str]) -> bool:
-    """A search (``find``, ``grep -r``) for names that none of theirs fits."""
+def _looks_for_others(verb: str | None, segment: list[str]) -> bool:
+    """A search (``find``, ``grep -r``) for names that none of theirs fits, or a
+    ``grep`` that goes into no directory."""
+    if verb in _GREPS and not any(map(_INTO.fullmatch, segment)):
+        return True
     words = [part for word in segment for part in word.split("=", 1)]
     names = [name.lower() for option, name in pairwise(words) if option in _FOR_NAMES]
     if not names or {"!", "-not"} & set(segment):
@@ -270,9 +381,32 @@ def _says(text: str, *, near: bool) -> bool:
 
 
 def code_refusal(code: str, *, cwd: str | None = None) -> dict[str, Any] | None:
-    """The refusal for Python source that names them or their directory, else
-    None. The text does not say what it does with them, so a snippet that only
-    reads is refused too. Reads the disk, as :func:`command_refusal` does."""
+    """The refusal for Python source that names them or their directory, or runs a
+    command that may change them, else None. The text does not say what it does
+    with a name, so a snippet that only reads is refused too. Reads the disk, as
+    :func:`command_refusal` does."""
     kinds = _kinds(_STRING_LITERAL.findall(code), cwd or str(Path.cwd()), _places())
-    named = kinds & {"file", "directory"} or _says(code, near="above" in kinds)
-    return _refused() if named else None
+    if kinds & {"file", "directory"} or _says(code, near="above" in kinds):
+        return _refused()
+    refusals = (command_refusal(command, cwd=cwd) for command in _commands(code))
+    return next(filter(None, refusals), None)
+
+
+def _commands(code: str) -> Iterator[str]:
+    """What Python source that starts commands may start: each text in it, and each
+    list of words. A value put into a text at run time is ``$x``."""
+    try:
+        tree = ast.parse(code if _RUNS.search(code) else "")
+    except (SyntaxError, ValueError):
+        return  # it does not run either
+    for node in ast.walk(tree):
+        if isinstance(node, ast.List | ast.Tuple):
+            yield shlex.join(filter(None, map(_text, node.elts)))
+        elif text := _text(node):
+            yield text
+
+
+def _text(node: ast.AST) -> str:
+    if isinstance(node, ast.JoinedStr):
+        return "".join(_text(part) or "$x" for part in node.values)
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
