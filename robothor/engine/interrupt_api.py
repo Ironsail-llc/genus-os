@@ -35,8 +35,11 @@ def interrupt_session(run_id: str, message: str | None = None) -> bool:
     return True
 
 
-def steer_session(run_id: str, text: str) -> bool:
-    """Inject ``text`` as a steer for the live session with ``run_id``."""
+def steer_session(run_id: str, text: str, *, by_sender: bool = False) -> bool:
+    """Inject ``text`` as a steer for the live session with ``run_id``.
+
+    ``by_sender`` as in ``AgentSession.steer``: a run id is no proof of it.
+    """
     session = session_registry.lookup(run_id)
     if session is None:
         logger.debug("steer_session: no active session for run_id=%s", sanitize_log(run_id))
@@ -45,7 +48,7 @@ def steer_session(run_id: str, text: str) -> bool:
 
     # Masked before it is stored anywhere: a person's steer is text they typed.
     text = protect_if_human_chat(text, getattr(session.run, "trigger_type", None))
-    session.steer(text)
+    session.steer(text, by_sender=by_sender)
     _record_intervention(session, "steer", text)
     return True
 

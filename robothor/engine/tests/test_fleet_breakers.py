@@ -16,6 +16,7 @@ from robothor.auth import tokens
 from robothor.engine import budget_stops
 from robothor.engine.config import EngineConfig
 from robothor.engine.models import AgentConfig, AgentRun, DeliveryMode, RunStatus, StepType
+from robothor.engine.workflow_edits import WorkflowEdits
 
 
 class _FakeClock:
@@ -966,7 +967,9 @@ class TestSchedulerAndHooksWiring:
         mock_seed.assert_called_once_with(tenant_id="test-tenant")
 
     @pytest.mark.asyncio
-    async def test_workflow_backlog_drain_blocks_queued_entries_when_tripped(self, monkeypatch):
+    async def test_workflow_backlog_drain_blocks_queued_entries_when_tripped(
+        self, monkeypatch, tmp_path
+    ):
         import asyncio
 
         from robothor.engine import workflow_backlog
@@ -1026,6 +1029,7 @@ class TestSchedulerAndHooksWiring:
         wf_obj = SimpleNamespace(id="demo", concurrent=False, concurrency_key="", triggers=[])
         wf_engine = MagicMock()
         wf_engine.get_workflow.return_value = wf_obj
+        wf_engine.edits = WorkflowEdits(tmp_path)
         wf_engine.first_step_free_slots.return_value = None
         wf_engine.first_step_rate_wait.return_value = 0.0
         wf_engine.reserve_first_step.return_value = None
@@ -1170,6 +1174,7 @@ class TestBreakersOperatorAPI:
 
         config = EngineConfig(workspace=tmp_path, manifest_dir=tmp_path, tenant_id="test-tenant")
         wf_engine = MagicMock()
+        wf_engine.edits = WorkflowEdits(tmp_path)
         wf_engine.execute = AsyncMock(
             return_value=SimpleNamespace(
                 id="wf-run-1",

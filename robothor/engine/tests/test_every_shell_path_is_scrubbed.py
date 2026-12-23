@@ -1,7 +1,7 @@
 """Every shell a MODEL can compose goes through the same environment builder.
 
 Review finding I5. The scrub was wired into ``exec`` and into ``Sandbox.exec``,
-and three other paths ran ``subprocess.run(command, shell=True)`` with no
+and two other paths ran ``subprocess.run(command, shell=True)`` with no
 ``env=`` at all — outside the ladder, invisible under ``observe``, and each one
 driven by text a model produced:
 
@@ -10,13 +10,12 @@ driven by text a model produced:
   on the reference box.
 * ``experiment_measure``'s metric and revert commands — read from an experiment
   definition, which an agent writes.
-* ``thread_pool.run_accept`` — acceptance commands read out of a task body.
 
 An agent denied ``exec`` but holding ``deep_reason`` had the whole credential
 set back. So the guard at the bottom is the part that matters in a year: it
 walks the source of every module under ``robothor/`` and fails on a
-``subprocess`` call with ``shell=True`` and no ``env=``. A list of three call
-sites would drift the moment somebody added a fourth.
+``subprocess`` call with ``shell=True`` and no ``env=``. A list of two call
+sites would drift the moment somebody added a third.
 """
 
 from __future__ import annotations
@@ -79,13 +78,6 @@ def test_the_experiment_metric_command_does_not_inherit_the_credential(tmp_path)
 
     leaked = _leaked(_run_metric_command(_dump(), workspace=str(tmp_path)))
     assert not leaked, "an experiment metric command inherited the engine's environment"
-
-
-def test_the_acceptance_command_does_not_inherit_the_credential(tmp_path):
-    from robothor.engine.thread_pool import _run_acceptance_command
-
-    leaked = _leaked(_run_acceptance_command(_dump(), cwd=tmp_path, timeout=30).stdout)
-    assert not leaked, "an acceptance command from a task body inherited the environment"
 
 
 # ── the guard ────────────────────────────────────────────────────────────────

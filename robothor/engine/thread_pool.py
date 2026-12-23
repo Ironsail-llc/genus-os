@@ -20,15 +20,12 @@ from __future__ import annotations
 
 import logging
 import re
-import subprocess
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from robothor.constants import DEFAULT_TENANT
 
 if TYPE_CHECKING:
-    import os
-
     from robothor.engine.models import AgentConfig
 
 logger = logging.getLogger(__name__)
@@ -43,15 +40,6 @@ MAX_LINE_CHARS = 140
 STALL1_DAYS = 1
 STALL2_DAYS = 2
 STALL3_DAYS = 3
-
-# Acceptance blocks: fenced ```accept … ``` inside a task body.
-# Each non-blank, non-comment line is an independent shell command run
-# via subprocess. ALL must exit 0 for acceptance to pass.
-_ACCEPT_BLOCK_RE = re.compile(
-    r"```accept\s*\n(?P<body>.*?)\n```",
-    re.DOTALL,
-)
-ACCEPT_TIMEOUT_SECONDS = 30
 
 # Pending-sub-agent marker — inserted into a thread body by Main when it
 # spawns a sub-agent to advance the thread. Filters out the thread from
@@ -273,88 +261,6 @@ def _thread_pool_context(config: AgentConfig) -> str | None:
     except Exception as exc:
         logger.debug("Thread pool hook failed: %s", exc)
         return None
-
-
-# ─── Acceptance blocks (Stage 2) ──────────────────────────────────────
-
-
-def parse_accept_block(body: str | None) -> list[str]:
-    """Extract shell commands from a ``` ```accept … ``` ``` fenced block in a
-    task body.
-
-    Non-blank, non-comment (``#``-prefixed) lines become individual commands.
-    Returns an empty list if no accept block is present.
-    """
-    if not body:
-        return []
-    m = _ACCEPT_BLOCK_RE.search(body)
-    if not m:
-        return []
-    return [
-        line.strip()
-        for line in m.group("body").splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
-
-
-def _run_acceptance_command(
-    command: str, *, cwd: object = None, timeout: int = 60
-) -> subprocess.CompletedProcess[str]:
-    """Run one acceptance command, with a scrubbed environment.
-
-    The commands come out of a TASK BODY, which an agent writes — model-composed
-    text running a shell, exactly like an agent's ``exec``, and until now the
-    only one of the three that ran with the engine's entire environment while
-    sitting outside the ladder that governs ``exec``.
-
-    Named and module-level so the suite can drive it without a task, a pool or
-    a database.
-    """
-    from robothor.engine.exec_env import build_exec_env
-
-    return subprocess.run(
-        command,
-        shell=True,
-        cwd=str(cwd) if cwd else None,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=build_exec_env(agent_id="", mode=None).env,
-    )
-
-
-def run_accept(
-    commands: list[str],
-    cwd: str | os.PathLike[str] | None = None,
-    timeout: int = ACCEPT_TIMEOUT_SECONDS,
-) -> dict[str, object]:
-    """Execute an acceptance block.
-
-    Each command runs in its own shell. All must exit 0 for ``passed: True``.
-    Returns a dict suitable for recording in ``crm_task_history.metadata``.
-    """
-    if not commands:
-        return {"passed": True, "failures": [], "ran": 0}
-
-    failures: list[dict[str, object]] = []
-    for cmd in commands:
-        try:
-            result = _run_acceptance_command(cmd, cwd=cwd, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            failures.append(
-                {"command": cmd, "exit_code": None, "error": f"timeout after {timeout}s"}
-            )
-            continue
-        if result.returncode != 0:
-            failures.append(
-                {
-                    "command": cmd,
-                    "exit_code": result.returncode,
-                    "stdout": (result.stdout or "")[-400:],
-                    "stderr": (result.stderr or "")[-400:],
-                }
-            )
-    return {"passed": not failures, "failures": failures, "ran": len(commands)}
 
 
 # ─── Pending sub-agent marker (Stage 2) ───────────────────────────────

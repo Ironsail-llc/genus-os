@@ -12,6 +12,7 @@ import {
   stepTally,
   type WorkflowRun,
 } from "@/lib/automations/workflow-runs";
+import { person } from "@/lib/automations/workflow-state";
 import { useBridgePoll } from "@/lib/bridge/use-bridge-poll";
 import { absoluteTime, relativeTime } from "@/lib/inbox/pending";
 
@@ -25,9 +26,12 @@ import { absoluteTime, relativeTime } from "@/lib/inbox/pending";
  */
 export function WorkflowRunsList({
   workflowId,
+  you = "",
   onOpenRun,
 }: {
   workflowId: string;
+  /** The signed-in account, so that a run can say "started by you". */
+  you?: string;
   onOpenRun: (runId: string) => void;
 }) {
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
@@ -85,6 +89,11 @@ export function WorkflowRunsList({
                 >
                   {relativeTime(r.started_at)}
                 </time>
+              ) : null}
+              {r.started_by ? (
+                <span className="text-muted-foreground">
+                  started by {person(r.started_by, r.started_by_name, you)}
+                </span>
               ) : null}
               {duration ? <span className="font-mono text-muted-foreground">{duration}</span> : null}
               {tally ? (

@@ -74,6 +74,9 @@ async function setupMocks(page: Page, n8nBody: unknown): Promise<void> {
   );
   await page.route("**/api/bridge/api/approvals", (route) => json(route, { count: 0, pending: [] }));
   await page.route("**/api/bridge/api/workflows", (route) => json(route, []));
+  await page.route("**/api/bridge/api/workflows/state", (route) =>
+    json(route, { workflows: [], you: "" })
+  );
   await page.route("**/api/bridge/api/automations", (route) =>
     json(route, { automations: [], count: 0 })
   );

@@ -36,6 +36,10 @@ class FleetSnapshot:
             raise ReleaseError("Document is not part of the verified fleet snapshot")
         return yaml.safe_load(dict(self._files)[path])
 
+    def has_agent(self, agent_id: str) -> bool:
+        """Whether this release pins *agent_id*."""
+        return f"docs/agents/{agent_id}.yaml" in self._agents
+
     def agent(self, agent_id: str) -> Any:
         """Fresh native config with captured knowledge; no ambient config merge."""
         from robothor.engine.config import manifest_to_agent_config

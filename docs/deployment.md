@@ -578,6 +578,30 @@ readable; only new and changed schedules stop reaching the table until you roll
 forward. There is no reverse migration, because restoring the old key would
 mean choosing which tenant's row survives.
 
+**What an admin set in the running engine does not go back with it.** An older
+release may not read it yet. The files and rows are kept, and apply again once
+you roll forward. Until then:
+
+| Set by an admin | Under a release that does not read it |
+|---|---|
+| An agent's standing instructions (`brain/agents/<id>.d/operator.md`) | They are missing from its prompt from the next run on, without an error. |
+| A workflow's edited text (`brain/workflows/<id>.yaml`) or its schedule (`<id>.schedule.json`) | The shipped text runs, at the times in it. |
+| A pause (`<id>.pause.json`) | The workflow runs at its next event or time. The events kept during the pause stay in `workflow_waiting_events`, unread. |
+
+So before the older engine starts:
+
+1. Resume every paused workflow and let its events run, unless it has to stay off.
+2. Where a workflow has to stay off, or its shipped text must not run, take the
+   `triggers` out of its file in the workflow directory (`docs/workflows/` in the
+   workspace, or `ROBOTHOR_WORKFLOW_DIR`). It still loads, and no event or time
+   starts it. Do not delete the file: the next `genus plugin sync` writes a
+   plugin's file again where it is missing, and leaves a changed one alone.
+3. Where an agent must not work without its standing instructions, add them to
+   the end of its instruction file.
+
+Once you have rolled forward, delete the files you changed and run `genus plugin
+sync`, which writes the plugin's own again. Put a file of your own back by hand.
+
 The rule lives in the release you roll back **to**. Rolling back to a release
 older than it still refuses a newer ledger, and the migration Job fails; roll
 forward again, or restore the database to a point before the newer release

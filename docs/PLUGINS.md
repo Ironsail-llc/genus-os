@@ -1020,7 +1020,13 @@ Three drop-in locations make the rest composable without a shared file:
 * **Instruction fragments:** ship `brain/agents/<agent>/…` or
   `brain/agents/<agent>.d/<distribution>.md` as a `files:` entry (allowed for an
   agent the plugin patches) and `append` it to the agent's `bootstrap_files`;
-  bootstrap files are read on every run.
+  bootstrap files are read on every run. `brain/agents/<agent>.d/operator.md`
+  and everything under `brain/agents/<agent>.d/.history/` are reserved for the
+  operator's standing instructions, edited in the dashboard
+  ([Agent Builder](AGENT_BUILDER.md#standing-instructions-from-the-operator)),
+  and the instance's `brain/workflows/` for what an admin sets for a workflow
+  ([Agent Builder](AGENT_BUILDER.md#what-an-admin-can-set-without-editing-the-file)):
+  a plugin may not write them, and install, upgrade and remove leave them alone.
 * **Webhook channels:** ship `docs/webhooks.d/<distribution>.yaml` (same shape
   as `docs/webhooks.yaml`, a `channels:` mapping). The engine merges every
   `*.yaml` there, in name order, after `docs/webhooks.yaml`. Install refuses a
@@ -1231,6 +1237,10 @@ keeps the operator's settings. Anything the new release no longer declares is
 retired as a removal would. A patch is re-applied from the new `install:`
 section; a key an older release set and the new one does not mention stays
 until the plugin is removed.
+
+What an admin set for one of the plugin's workflows, a pause or another
+schedule, is not in the workflow's file and stays through an upgrade; see
+[Agents](enterprise/04-agents.md#pausing-running-and-rescheduling-a-workflow).
 
 The first time a plugin overwrites a file it did not create — a `files:`
 destination, an agent it patches — the original is kept beside it as `<file>.pre-<distribution>`. Only

@@ -288,7 +288,7 @@ def test_create_task_rejects_invalid_person_id():
     with pytest.raises(ValidationError, match="personId must be a valid UUID"):
         CreateTaskRequest(
             title="Test",
-            personId=':content".:company{"domainName": "valhallams.com"}"',
+            personId=':content".:company{"domainName": "example.com"}"',
         )
 
 

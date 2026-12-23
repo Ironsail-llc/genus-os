@@ -25,6 +25,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redis.exceptions import DataError, WatchError
 
 from robothor.engine import dedup
 from robothor.engine.guardrails import DEFAULT_RATE_LIMIT
@@ -102,6 +103,7 @@ class FakeRedis:
         self.hashes: dict[str, dict[str, int]] = {}
         self.ttls: dict[str, int] = {}
         self.maps: dict[str, dict[bytes, bytes]] = {}
+        self.scores: dict[str, dict[bytes, float]] = {}
         self.acked: list[bytes] = []
         self._seq = itertools.count()
         self.on_retry: Any = None  # the consumer reading an engine's retry stream
@@ -179,6 +181,32 @@ class FakeRedis:
         held = self.maps.get(key, {})
         return sum(1 for f in fields if held.pop(self._b(f), None) is not None)
 
+    async def hkeys(self, key: str) -> list[bytes]:
+        return list(self.maps.get(key, {}))
+
+    # Sorted sets (the events a backlog has taken).
+    async def zadd(self, key: str, scores: dict[Any, float]) -> int:
+        self.scores.setdefault(key, {}).update({self._b(m): s for m, s in scores.items()})
+        return len(scores)
+
+    async def zscore(self, key: str, member: Any) -> float | None:
+        return self.scores.get(key, {}).get(self._b(member))
+
+    async def zmscore(self, key: str, members: list[Any]) -> list[float | None]:
+        if not members:
+            raise DataError("ZMSCORE members must be a non-empty list")
+        return [await self.zscore(key, m) for m in members]
+
+    async def zremrangebyscore(self, key: str, low: Any, high: Any) -> int:
+        held = self.scores.get(key, {})
+        gone = [m for m, s in held.items() if float(low) <= s <= float(high)]
+        for member in gone:
+            del held[member]
+        return len(gone)
+
+    def pipeline(self, transaction: bool = True) -> FakePipeline:
+        return FakePipeline(self)
+
     async def scan_iter(self, match: str = "*", **kw: Any) -> Any:
         prefix = match.rstrip("*")
         for key in [k for k in self.streams if k.startswith(prefix)]:
@@ -186,6 +214,47 @@ class FakeRedis:
 
     def dlq(self) -> int:
         return len(self.streams.get(f"{STREAM}:dlq", []))
+
+
+class FakePipeline:
+    """MULTI/EXEC: the commands queue up, and all of them happen at ``execute``,
+    or none when a key watched since has changed (sorted sets only)."""
+
+    def __init__(self, redis: FakeRedis) -> None:
+        self._redis = redis
+        self._queued: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self._watched: dict[str, dict[bytes, float]] = {}
+        self._direct = False  # between watch() and multi() a command answers at once
+
+    async def __aenter__(self) -> FakePipeline:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        self._queued.clear()
+
+    async def watch(self, *keys: str) -> None:
+        self._watched = {k: dict(self._redis.scores.get(k, {})) for k in keys}
+        self._direct = True
+
+    def multi(self) -> None:
+        self._direct = False
+
+    def __getattr__(self, name: str) -> Any:
+        if self._direct:
+            return getattr(self._redis, name)
+
+        def queue(*args: Any, **kwargs: Any) -> FakePipeline:
+            self._queued.append((name, args, kwargs))
+            return self
+
+        return queue
+
+    async def execute(self) -> list[Any]:
+        queued, self._queued = self._queued, []
+        for key, seen in self._watched.items():
+            if self._redis.scores.get(key, {}) != seen:
+                raise WatchError("a watched key changed")
+        return [await getattr(self._redis, name)(*a, **kw) for name, a, kw in queued]
 
 
 def _definition(**extra: Any) -> dict[str, Any]:
@@ -264,6 +333,11 @@ class Burst:
         return [ref for ref, _ in self.calls]
 
 
+async def _inline(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+    """``asyncio.to_thread`` on the virtual clock, which no real thread is on."""
+    return fn(*args, **kwargs)
+
+
 @contextlib.contextmanager
 def virtual_time() -> Any:
     """Every sleep, the limiter's clock and the backlog's clock on one virtual clock."""
@@ -271,6 +345,7 @@ def virtual_time() -> Any:
     fake_time = SimpleNamespace(monotonic=clock.monotonic, time=clock.time)
     with contextlib.ExitStack() as stack:
         stack.enter_context(patch("asyncio.sleep", new=clock.sleep))
+        stack.enter_context(patch("asyncio.to_thread", new=_inline))
         stack.enter_context(patch("robothor.engine.guardrails.time", fake_time))
         with contextlib.suppress(ImportError):
             importlib.import_module("robothor.engine.workflow_backlog")
@@ -445,6 +520,23 @@ class TestHighAvailability:
 
 
 class TestRedisTrouble:
+    @pytest.mark.asyncio
+    async def test_an_event_whose_claim_got_no_answer_still_runs(self, engine_config, vt):
+        """Redis had marked it as started when the connection broke."""
+        b = Burst(engine_config, vt, _definition())
+        real, tries = b.redis.hsetnx, itertools.count()
+
+        async def answer_lost(*args: Any) -> int:
+            won = await real(*args)
+            if next(tries) == 0:
+                raise ConnectionError("connection reset by peer")
+            return won
+
+        b.redis.hsetnx = answer_lost  # type: ignore[method-assign]
+        await b.publish(3)
+        await vt.run_until()
+        assert b.handled() == _expected(3)
+
     @pytest.mark.asyncio
     async def test_a_redis_error_mid_drain_neither_stalls_nor_repeats(self, engine_config, vt):
         b = Burst(engine_config, vt, _definition())

@@ -320,7 +320,7 @@ blocks when it regresses more than it improves at its own p < 0.20. With the
 8B model the dev split's cross_tenant (1 / 3, p = 0.63) and long_tenure
 (3 / 6, p = 0.51) are lower but do not block.
 
-**The ticket's criterion, said plainly.** GEN-902 asks for a significant gain
+**The criterion, said plainly.** The change had to show a significant gain
 with no stratum regressing on the default configuration, which answers with
 the 8B model. It is met on the held-out split with both answer models and on
 the dev split with the 32b model. Before the review fixes, on the dev split

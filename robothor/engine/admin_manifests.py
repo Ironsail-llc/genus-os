@@ -33,6 +33,7 @@ from fastapi import APIRouter, HTTPException, Request
 from robothor.engine import manifest_listing
 from robothor.engine import manifest_store as store
 from robothor.engine import manifest_validation as validation
+from robothor.engine import operator_instructions as standing
 from robothor.engine.manifest_context import validation_context
 from robothor.engine.manifest_rows import _broken, _chat_fields, _summary
 from robothor.engine.manifest_store import (
@@ -339,4 +340,5 @@ def register(app: FastAPI, scheduler: Any = None, runner: Any = None) -> None:
         scan = await asyncio.to_thread(store.scan)
         return {"manifests": list(scan.manifests), "broken": _broken(scan)}
 
+    standing.add_routes(router, scheduler)
     app.include_router(router)

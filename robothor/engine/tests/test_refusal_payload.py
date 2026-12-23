@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from robothor.engine.models import AgentConfig, TriggerType
+from robothor.engine.tools.constants import OPERATOR_ACCESS_TOOLS
 
 GATES = {"role", "flag", "allowlist", "runtime", "policy"}
 NEW_KEYS = {"refused", "gate", "gate_name", "unlock"}
@@ -137,16 +138,16 @@ async def _guardrail():
         return await _admit(guardrail_engine=engine)
 
 
-async def _system_rbac():
+async def _system_rbac(tool: str = "write_file"):
     with (
         patch("robothor.engine.feature_flags.rbac_enforcement_mode", return_value="enforce"),
         patch(
             "robothor.engine.permissions.classify_system_tool_access",
-            return_value=("block", "Role 'service' denied 'write_file'"),
+            return_value=("block", f"Role 'service' denied '{tool}'"),
         ),
         patch("robothor.engine.tracking.log_guardrail_event"),
     ):
-        return await _admit(session=_session(trigger=TriggerType.CRON))
+        return await _admit(tool=tool, session=_session(trigger=TriggerType.CRON))
 
 
 ADMISSION_CASES = [
@@ -220,6 +221,46 @@ class TestDispatchRefusals:
         assert out is not None
         assert out["denied_by_whitelist"] is True
         _assert_gated(out, "allowlist")
+
+
+class TestWhatOnlyAnOwnerOrAdminMayAskFor:
+    """The tools that change an agent or a workflow ask who the person is
+    (``operator_access.py``), so an allow row or a manifest entry does not open
+    them, and no refusal says that it would."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool", sorted(OPERATOR_ACCESS_TOOLS))
+    async def test_the_advice_is_who_may_ask(self, tool) -> None:
+        from robothor.engine.tool_verdict import wrapped_allowlist_refusal
+        from robothor.engine.tools.dispatch import _refuse_before_handler
+
+        denied = f"Role 'member' denied '{tool}'"
+        with patch("robothor.engine.permissions.check_tool_permission", return_value=denied):
+            member = await _refuse_before_handler(
+                tool, agent_id="main", tenant_id="t-1", user_id="u-1", user_role="member"
+            )
+        assert member is not None and member["error"] == denied
+        another_agent = await _admit(tool=tool, allowed_tool_set=frozenset({"read_file"}))
+        advice = [
+            member["unlock"],
+            (await _system_rbac(tool)).unlock,
+            another_agent.unlock,
+            wrapped_allowlist_refusal(tool, "no-such-agent")["unlock"],
+        ]
+        for unlock in advice:
+            assert "owner or admin" in unlock and "main agent" in unlock
+            for useless in ("role_permissions", "tools_allowed", "grant"):
+                assert useless not in unlock
+
+    @pytest.mark.asyncio
+    async def test_a_rule_that_does_stop_an_admin_is_still_named(self) -> None:
+        """A deny row for their own role, or one in the main agent's manifest."""
+        from robothor.engine.capabilities import manifest_unlock
+        from robothor.engine.tools.dispatch import _rbac_unlock
+
+        assert "role_permissions" in _rbac_unlock("admin", "pause_workflow", "a row")
+        main = AgentConfig(id="main", name="Main", tools_denied=["pause_workflow"])
+        assert "tools_denied" in manifest_unlock(main, "pause_workflow")
 
 
 # ── Handler refusals ──────────────────────────────────────────────────

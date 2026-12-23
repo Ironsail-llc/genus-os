@@ -59,6 +59,7 @@ that cannot run commands does not get a way to run commands.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import shutil
@@ -194,6 +195,7 @@ def _run_scratch_root(ctx: ToolContext) -> str:
 async def _execute_code(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from robothor.engine.code_exec_guards import harden_this_process, preflight
     from robothor.engine.code_exec_rpc import ToolRpcServer
+    from robothor.engine.operator_paths import code_refusal
     from robothor.engine.tool_proxy import get_tool_proxy
 
     proxy = get_tool_proxy()
@@ -203,6 +205,9 @@ async def _execute_code(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
         # condition says so to the type checker, which cannot read that from
         # the other module.
         return refusal or {"error": "execute_code is only available inside an agent run."}
+    code = str(args.get("code") or "")
+    if denied := await asyncio.to_thread(code_refusal, code, cwd=ctx.workspace or None):
+        return denied
     # After the refusals and before the spawn: nothing exists yet that could
     # read this process, and everything after this line can.
     harden_this_process()
@@ -228,7 +233,7 @@ async def _execute_code(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     # on this box runs as the engine uid, so file permissions exclude nobody
     # that matters; `ToolRpcServer.bind_to_session` is what stops one run's
     # snippet driving another run's proxy.
-    code = str(args.get("code") or "")
+    #
     # Where this snippet's proxied calls start in the turn's ledger. A turn may
     # hold two `execute_code` calls in sequence, and the second one's count of
     # unread responses must not inherit the first one's.

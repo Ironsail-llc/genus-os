@@ -1,4 +1,4 @@
-# The Helm — app.robothor.ai
+# The Helm
 
 Genus OS's command center. Live dashboard and chat interface in a two-panel Dockview layout: canvas (65%) + chat (35%).
 

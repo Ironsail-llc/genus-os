@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
@@ -22,7 +22,12 @@ from robothor.engine.models import (
     WorkflowTriggerDef,
 )
 from robothor.engine.tools.dispatch import ToolContext
+from robothor.engine.workflow import WorkflowEngine
+from robothor.engine.workflow_edits import WorkflowEdits
 from robothor.engine.workflow_registry import get_workflow_engine, set_workflow_engine
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 TENANT = "test-tenant"
 
@@ -30,12 +35,16 @@ TENANT = "test-tenant"
 class FakeEngine:
     """Just enough of WorkflowEngine for the tools: definitions + execute."""
 
+    triggers = WorkflowEngine.triggers
+
     def __init__(
         self,
+        workspace: Path,
         status: RunStatus = RunStatus.COMPLETED,
         error_message: str | None = None,
         delay: float = 0.0,
     ) -> None:
+        self.edits = WorkflowEdits(workspace)
         self._workflows = {
             "daily-report": WorkflowDef(
                 id="daily-report",
@@ -123,8 +132,8 @@ class FakeDB:
 
 
 @pytest.fixture
-def engine():
-    fake = FakeEngine()
+def engine(tmp_path: Path):
+    fake = FakeEngine(tmp_path)
     previous = get_workflow_engine()
     set_workflow_engine(fake)
     yield fake
@@ -223,6 +232,23 @@ async def test_run_already_running(engine: FakeEngine) -> None:
     engine.error_message = "Skipped: workflow already running"
     out = await _handlers()["run_workflow"]({"workflow_id": "daily-report"}, _ctx())
     assert out == {"status": "already_running"}
+
+
+@pytest.mark.asyncio
+async def test_run_a_paused_workflow_says_why_it_does_not_start(engine: FakeEngine) -> None:
+    mark = await engine.edits.pause("daily-report", "alice")
+
+    async def refuse(workflow_id: str, **kwargs: Any) -> WorkflowRun:
+        return WorkflowRun(
+            workflow_id=workflow_id,
+            status=RunStatus.SKIPPED,
+            paused=True,
+            error_message=mark.why(),
+        )
+
+    engine.execute = refuse  # type: ignore[method-assign]
+    out = await _handlers()["run_workflow"]({"workflow_id": "daily-report"}, _ctx())
+    assert out == {"status": "paused", "reason": mark.why()}
 
 
 @pytest.mark.asyncio
@@ -358,7 +384,10 @@ async def test_list_workflows_merges_run_facts_for_the_tenant(engine: FakeEngine
     daily = by_id["daily-report"]
     assert daily["name"] == "Daily report"
     assert daily["description"] == "Summarise the day"
-    assert daily["triggers"] == [{"type": "cron", "cron": "0 7 * * *"}]
+    assert daily["triggers"] == [
+        {"type": "cron", "cron": "0 7 * * *", "timezone": "America/New_York"}
+    ]
+    assert daily["paused"] is None
     assert daily["last_run"] == {
         "status": "failed",
         "started_at": started.isoformat(),
@@ -375,6 +404,20 @@ async def test_list_workflows_merges_run_facts_for_the_tenant(engine: FakeEngine
     for sql, params in db.queries:
         assert "tenant_id" in sql
         assert TENANT in params
+
+
+@pytest.mark.asyncio
+async def test_list_workflows_shows_the_schedule_in_force_and_a_pause(engine: FakeEngine) -> None:
+    await engine.edits.set_schedule("daily-report", "30 14 * * *", "Europe/London", "alice")
+    mark = await engine.edits.pause("on-signup", "alice")
+    with _patch_db(FakeDB([[]])):
+        out = await _handlers()["list_workflows"]({}, _ctx())
+    by_id = {w["id"]: w for w in out["workflows"]}
+    assert by_id["daily-report"]["triggers"] == [
+        {"type": "cron", "cron": "30 14 * * *", "timezone": "Europe/London"}
+    ]
+    assert by_id["daily-report"]["paused"] is None
+    assert by_id["on-signup"]["paused"] == mark.why()
 
 
 # ── workflow_runs ────────────────────────────────────────────────────────

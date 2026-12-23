@@ -194,7 +194,11 @@ def seeded_unit_test_permissions(
     roles remain denied, so the security invariant is still exercised.
     """
 
-    if request.path.name in {"test_permissions.py", "test_rbac_service_role.py"}:
+    if request.path.name in {
+        "test_permissions.py",
+        "test_rbac_service_role.py",
+        "test_operator_instructions_tools_db.py",
+    }:
         return
 
     from robothor.engine import permissions

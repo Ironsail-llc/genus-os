@@ -109,23 +109,44 @@ triggers:
 steps:
   - id: analyze
     type: agent
-    agent: improvement-analyst
+    agent_id: improvement-analyst
+    message: Look for improvements and create a task for each.
     on_failure: abort
+
+  - id: open_tasks
+    type: tool
+    tool_name: list_tasks
+    tool_args:
+      assignedToAgent: overnight-pr
+      status: TODO
 
   - id: check_tasks
     type: condition
-    condition: "has_tasks(assignedToAgent='overnight-pr', status='TODO')"
-    if_true: create_prs
-    if_false: done
+    input: "{{ steps.open_tasks.tool_output.count }}"
+    branches:
+      - when: "int(value) > 0"
+        goto: create_prs
+      - otherwise: true
+        goto: done
 
   - id: create_prs
     type: agent
-    agent: overnight-pr
+    agent_id: overnight-pr
+    message: Open a pull request for each of your tasks.
     on_failure: skip
 
   - id: done
     type: noop
 ```
+
+A step has no condition of its own: a `when:` on a step is not read, so put a
+`condition` step before it. Its first branch whose `when` is true is taken, or else
+the one with `otherwise: true`; without that one the run goes on with the next step.
+In a `when`, `value` is the `input` as a text. A yes/no field of an event reads
+`True` or `False` there, with a capital letter, so `value == 'True'` is right, and
+`when: "value"` is always taken. A workflow cannot wait: steps that lead back to an
+earlier one repeat at once, until a condition changes or the run's `timeout_seconds`
+are up. For "again tomorrow", use a schedule.
 
 Independent steps need not queue. A `parallel` step carries nested full step
 definitions; branches run concurrently (optionally capped by
@@ -152,8 +173,10 @@ steps:
   - id: brief
     type: agent
     agent_id: morning-briefing
-    message: "Email: {{ steps.gather.email.output_text }} Calendar: {{ steps.gather.calendar.tool_output }}"
+    message: "Email: {{ steps['gather.email'].output_text }} Calendar: {{ steps['gather.calendar'].tool_output }}"
 ```
+
+An id with a dot or a hyphen in it is written in brackets, as above.
 
 Branches may be any step type except `condition`, `approval`, and nested
 `parallel` — flow control stays at the top level, enforced at load.
@@ -237,6 +260,8 @@ A trigger may add `match:`, payload fields the event must carry with those
 exact values (dotted paths allowed), to run the workflow for some events of
 the type only. A list field such as `tags` matches when it holds the value
 (`match: {tags: example-tag}`); see [Event Bus](event-bus.md#webhook-ingress).
+Several values ask for a list with all of them; for one of them, write one trigger
+for each.
 
 ```yaml
 id: order-events
@@ -428,6 +453,82 @@ is the signal. Each at most once an hour, an undelivered page every ten
 minutes; see [Deployment](deployment.md#what-it-checks).
 A run resumed after an approval step always waits.
 
+#### What an admin can set without editing the file
+
+An owner or admin pauses, resumes, runs, reschedules and edits a workflow under
+**Automations**, or by asking the main agent
+([Agents](enterprise/04-agents.md#pausing-running-and-rescheduling-a-workflow)).
+Nothing in the workflow's file changes. What they set is kept apart from it, in
+the instance's `brain/workflows/`, as `<id>.pause.json`, `<id>.schedule.json` and
+`<id>.yaml`. It holds at once, after a restart and after a newer version of the
+file.
+
+* **Paused.** `WorkflowEngine.execute` starts no run, whoever asks, and answers
+  a `skipped` run with the reason. A run in progress finishes, and so does one
+  that waits for an approval. The workflow's events are kept in the database
+  (`workflow_waiting_events`), without a limit, before the engine acknowledges
+  them; this also holds for a workflow that otherwise drops events while it is
+  busy. While the database does not answer they are put aside in Redis
+  (`robothor:workflow:aside:<tenant>:<workflow>`) and written to it afterwards.
+  Those already in its backlog in Redis stay there. On resume the backlog runs
+  on, then the kept events go back to it, oldest first. Events that arrived while
+  the workflow was paused run then, also when an edit has narrowed its trigger in
+  between.
+* **Changed by an update while paused.** The waiting events still run after the
+  resume when the new version of the file has no `hook` trigger any more. When
+  the workflow is gone or has another id, they are kept, and a warning in the
+  engine's log says at every start how many wait for which id.
+* **Another schedule.** It takes the place of every `cron` trigger in the file,
+  or in an edit of it; the other triggers stay. A workflow without a `cron`
+  trigger cannot be given one, and one whose schedule the deployment sets cannot
+  be given another.
+* **Another text** ([Changing a workflow](enterprise/04-agents.md#changing-a-workflow)).
+  `<id>.yaml` is a copy that is used in place of the file, also when an update
+  brings a newer one, until an admin goes back to the shipped text. The next run
+  uses the saved text, and so do the events that were waiting. A run in progress
+  finishes on the text it began with, also one that waits for an approval while
+  the engine restarts. Up to fifty versions are kept in `.history/<id>/`,
+  beginning with the shipped text.
+* **What a save refuses.** A text that the engine could not start with, another
+  `id`, a `hook` trigger on a `stream` that the engine does not read yet (those are
+  set when it starts), and what a run would pass over or fail on. The check belongs
+  to the save: a shipped file with such a fault still loads, and so does an edit from
+  before the engine knew that fault; the page and `read_workflow` name it beside the
+  text. Named there too, and not refused, are steps that go round in a circle (some of
+  them end), several values for one field in a `match`, and a `delivery`, which no run
+  reads: a workflow sends only what one of its steps sends. Refused are:
+    * a setting that the engine does not read, or that is there twice;
+    * a text without a step, a step or a trigger without a `type` or without what its
+      type needs, such as the `branches` of a `condition` and the `input` for a `when`;
+    * an `event_type` that is a pattern or several types, and a `match` on
+      `event.payload.kind`: it looks in the payload itself, so the name is `kind`;
+    * a name or a message that is no text, such as `id: 3`, and a number in quotes or
+      with a unit;
+    * a `goto`, `next` or `on_reject` that names no top-level step, and an
+      `on_failure` that is not `abort` or `skip`;
+    * a `when` that the engine cannot work out (`int(value) > 3`, not `value > 3`),
+      an `otherwise` that is not the last branch with only `true` and a `goto`, and,
+      without an `otherwise`, branches that all lead to the next step;
+    * a `{{ … }}` that the engine cannot work out. It knows `event` and `steps`, in
+      a `concurrency_key` only `event`, and no filters, methods or `{% … %}`. A step has
+      only `status`, `output_text`, `tool_output`, `condition_branch`, `agent_run_id` and
+      `mode`; which fields an event has, a save cannot know. A name such as
+      `from` needs brackets: `{{ event.payload['from'] }}`. In `tool_args` only a text
+      directly under it is filled in, not one inside a list or a mapping. A word
+      alone, such as `{{ name }}`, and what another program works out, such as
+      `{{.Names}}`, go out as they are;
+    * an `input` or `expression` that names a field without the braces, such as
+      `event.payload.kind`.
+* **More than one engine.** A change made through one replica holds on the
+  others: each reads the files again before it starts a run, and every few
+  seconds for the schedule.
+
+A pause file that cannot be read holds the workflow, and the page says so. So does
+an `<id>.yaml` that does not load when the engine starts: events wait until a text
+that loads is saved or the shipped one is used again. A schedule file that cannot
+be read leaves the workflow on the schedule in its own text, with an error in the
+log.
+
 #### Asking a human mid-workflow
 
 An `approval` step suspends the run until a person decides. The run stops
@@ -478,13 +579,13 @@ not a multi-turn tool loop — use `type: llm` or `type: classify`:
   - id: triage
     type: classify
     model: fast
-    prompt: "Classify this message: {{ trigger.body }}"
+    prompt: "Classify this message: {{ event.payload.body }}"
     categories: [billing, support, spam]
 
   - id: summarize
     type: llm
     model: fast
-    prompt: "Summarize in one sentence: {{ trigger.body }}"
+    prompt: "Summarize in one sentence: {{ event.payload.body }}"
     max_tokens: 128
 ```
 
@@ -963,7 +1064,7 @@ steps:
     type: tool
     tool_name: update_task
     tool_args:
-      id: "{{ trigger.task_id }}"
+      id: "{{ event.payload.task_id }}"
       resolution: "draft ran in {{ steps.draft.mode }} mode"
 ```
 
@@ -1001,6 +1102,8 @@ unchanged, the validator's codes included.
 | `POST /api/agent-manifests/{id}/enable` \| `/disable` | Sets `schedule.enabled`. Disabling drops the cron, heartbeat and worker jobs on the next reconcile without retiring the agent |
 | `DELETE /api/agent-manifests/{id}` | Body `{"confirm": "<id>"}`. Moves the manifest to the instance's own `docs/agents/retired/` — nothing is unlinked, and the instruction file stays |
 | `POST /api/agent-manifests/{id}/run` | Fires one run now, through the same in-engine function as `POST /api/agents/{id}/trigger` (`robothor/engine/manual_trigger.py`) |
+| `GET` \| `PUT /api/agent-manifests/{id}/operator-instructions` | The agent's [standing instructions](#standing-instructions-from-the-operator). `PUT` body `{"text": "...", "read_stamp": "..."}` with the `read_stamp` the read answered (plus `restored_from: <stamp>` for a restore); answers `{id, text, read_stamp, updated_at, pinned}`. `409` when somebody changed the text since that read, and when the stamp is missing. The read adds `readable`, `reason` and `last_change` (the first row of the history), and answers `readable: false` rather than an error when the file cannot be read |
+| `GET /api/agent-manifests/{id}/operator-instructions/history` \| `/history/{stamp}` | The kept versions, newest first (`stamp`, `actor`, `at`, `reason`, `chars`, `nothing_yet`), and one version's text. A text in force that was changed outside Genus comes first, with an empty `stamp` and `actor` |
 
 Every write answers with a `reconcile` block, from a reconcile the engine runs
 in-process right after the write. `applied: false` (with an `error`, such as
@@ -1046,6 +1149,88 @@ Everything else in the document survives untouched, including keys the platform
 has never heard of — a hand-written `model.temperature` or a plugin's own
 `v2.*` key is not collateral for renaming an agent. List-valued paths REPLACE
 rather than union, so removing a fallback model or a tool actually removes it.
+
+#### Standing instructions from the operator
+
+An agent's instruction file is the one it ships with, and for an agent a
+plugin installed it is the plugin's: editing it in place stops it receiving
+the plugin's updates. So the agent panel shows it read-only, and beneath it a
+**Standing instructions** box for the operator's own words.
+
+There are two ways to correct an agent, and both change the same text:
+
+* **On the page.** Choose **Agents** in the menu and press **Edit** beside the
+  agent. Change the text under **Standing instructions** and save.
+* **In the chat.** Tell the main agent what the agent did wrong, in your own
+  words: "the reporter sent the summary before the numbers were in; it should
+  wait for them". The main agent looks at that run, reads the text there is,
+  rewrites it as a whole, saves it and says what it changed. To undo a change,
+  ask it to put the earlier text back. Its tools are described in
+  [TOOLS.md](TOOLS.md#correcting-an-agent-read_agent_instructions-update_agent_instructions-restore_agent_instructions).
+
+What holds for both:
+
+* **Where they live.** `brain/agents/<id>.d/operator.md` in the instance
+  workspace, one file per agent. Saving an empty box writes an empty file.
+* **Where they sit in the prompt.** After the security preamble, the
+  behavioural rules, the instruction file and every `bootstrap_files` entry,
+  under the heading "Standing instructions from the operator"; the capability
+  block and the skill catalogue follow as before. An empty or missing file
+  adds nothing. An agent running from a pinned fleet release keeps its pinned
+  prompt and does not read the file; the routes answer `pinned: true` for it
+  and the panel says so instead of promising the next run.
+* **Symbolic links.** Where any part of `brain/agents/<id>.d/` is reached
+  through a symbolic link, the engine neither reads nor writes the file: the
+  agent runs without the section, the read answers `readable: false` with the
+  reason, and a save is refused with a `422` naming it, as instruction-file
+  writes and plugin installs already refuse to write through a link. Make the
+  directory a real one inside the workspace to use them.
+* **When they apply.** From the agent's next run: the prompt cache checks the
+  file's modification time, so no restart or reconcile is needed.
+* **Limits.** At most 20,000 characters, and a save is refused (`422`) if it
+  would push the agent's prompt past the engine's total limit
+  (`BOOTSTRAP_TOTAL_MAX_CHARS`), which would otherwise stop the agent at its
+  next run. Over 4,000 characters the main agent saves the text and says that it
+  is long: the agent reads all of it on every run and follows a short text better.
+* **Two people at once.** A save or a restore is refused when somebody changed
+  the text after it was read there. The page then says who changed it and when,
+  keeps what was typed and shows the new text on request. The main agent reads
+  the text again and makes its change in that one.
+* **History.** Every save is kept, fifty deep, in
+  `brain/agents/<id>.d/.history/`: one file for each version, with the text, who
+  saved it and when, and the reason for one made in the chat. The first save
+  also keeps that there was nothing before, so it can be undone too. Like the
+  file itself, the history is never read or written through a symbolic link. The
+  panel's History list shows the person's name and compares any version with the
+  current text, and Restore saves that version again as a normal save.
+* **Changed outside Genus.** A text that was edited on the server or by a script
+  is shown as that, on the page, in History and to the main agent: at once, with
+  the time of the file and nobody's name. The next save keeps it as a version.
+  Each version also holds a stamp of its text, so one that was edited in the
+  history no longer stands under the name of who saved it. The stamp is not a
+  signature: a script that makes a new stamp as well can put a name on a text.
+  The audit log has who saved what.
+* **Plugins never touch them.** A plugin may not declare
+  `brain/agents/<id>.d/operator.md` or anything under
+  `brain/agents/<id>.d/.history/` as a `files:` destination (install
+  refuses it before pip runs), and installing, upgrading or removing a plugin
+  leaves the file as it is.
+* **Agents do not write them.** `write_file`, `exec` and the other tools that
+  write files or run commands are refused the file and its history in the usual
+  ways, for every agent and whoever asks; reading them is allowed. What gets
+  through all the same, such as a script that goes through every file, is shown
+  as changed outside Genus and can be undone. What a command is judged by, and
+  what that does not see, is in
+  [TOOLS.md](TOOLS.md#correcting-an-agent-read_agent_instructions-update_agent_instructions-restore_agent_instructions).
+* **Who may change them.** A tenant owner or admin: on the page, like every
+  other route here, and in the chat only while the main agent answers a message
+  they sent it themselves in a chat of their own, in the dashboard, on Telegram
+  or in the IDE. An owner or admin of a company above who switched in may too. A
+  member is refused with the reason, and so are another agent, a sub-agent, a
+  schedule, a webhook, a workflow, a benchmark, and a shared workspace or a group
+  chat, where other people write too. Each save is audited as
+  `helm.agent_manifest.operator_instructions` with the character count, never
+  the text.
 
 **Turning an agent off.** `schedule.enabled: false` is the switch:
 

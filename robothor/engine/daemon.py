@@ -3083,4 +3083,8 @@ def run() -> None:
 
 
 if __name__ == "__main__":
-    run()
+    # `python -m` runs this file as `__main__`, and whoever imports it gets another
+    # copy. Run that one, so that they find what main() leaves in the module.
+    from robothor.engine.daemon import run as run_engine
+
+    run_engine()

@@ -313,7 +313,10 @@ def _shell(command: str, *, workspace: str = "", agent_id: str = "", verbose: bo
     import subprocess
 
     from robothor.engine.exec_env import build_exec_env
+    from robothor.engine.operator_paths import command_refusal
 
+    if refused := command_refusal(command, cwd=workspace or None):
+        return f"ERROR: {refused['error']}"
     try:
         result = subprocess.run(
             command,

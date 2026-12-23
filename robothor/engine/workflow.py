@@ -3,7 +3,8 @@ Declarative Workflow Engine — multi-step agent pipelines with conditional rout
 
 Workflows are defined in YAML files (docs/workflows/*.yaml) alongside agent
 manifests. The engine loads them at startup and executes them when triggered
-by hooks, cron, or manual invocation.
+by hooks, cron, or manual invocation. An admin's edit of one takes its place
+while the engine runs (``workflow_texts``).
 
 Step types:
   - agent:     Run an existing agent via runner.execute()
@@ -29,6 +30,7 @@ import math
 import operator as _op
 import re
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -75,6 +77,10 @@ IN_FLIGHT_STEP_KEY = "_in_flight_steps"
 #: first dispatch does not pay for a close-out UPDATE that can only ever match
 #: zero rows. Survives suspend/resume with the rest of the context.
 DISPATCHED_STEPS_KEY = "_dispatched_steps"
+
+#: Run-context key with the text of the workflow a run started with, while the run
+#: waits for an approval: it finishes on that one, whatever is in force by then.
+STARTED_WITH_KEY = "_definition"
 
 #: Ceiling on the JSON stored for one step's ``tool_input`` or ``tool_output``.
 #: A larger payload is replaced by a truncation marker carrying a preview, so
@@ -298,7 +304,9 @@ def _retry_delay(attempt: int) -> int:
 def _render_template(template: str, context: dict[str, Any]) -> str:
     """Render {{ expr }} templates against context dict.
 
-    Safe because workflow YAMLs are checked into git (same trust as agent manifests).
+    The template comes from the workflow's text, which only a shipped file, an
+    instance's operator, or an owner or admin (``workflow_texts``) writes; the
+    context is data and is never evaluated.
     """
 
     def _replace(match: re.Match[str]) -> str:
@@ -567,14 +575,37 @@ WORKFLOW_FAILURE_PAGE_THRESHOLD = 3
 WORKFLOW_FAILURE_PAGE_COOLDOWN_SECONDS = 6 * 3600
 
 
+def why_no_agent(agent_id: str, manifest_dir: Path) -> str:
+    """Why a step cannot use the agent, or ""."""
+    from robothor.engine.config import _manifest_path, load_agent_config
+
+    broken = "whose manifest does not load"
+    try:
+        if load_agent_config(agent_id, manifest_dir) is not None:
+            return ""
+    except Exception as e:  # the schema refuses it, or a value in it cannot be converted
+        logger.debug("The manifest of %s does not load: %s", _sanitize(agent_id), _sanitize(e))
+        return broken
+    path = _manifest_path(manifest_dir, agent_id)
+    return broken if path is not None and path.is_file() else "which does not exist"
+
+
 class WorkflowEngine:
     """Executes declarative multi-step workflows."""
 
     def __init__(self, config: EngineConfig, runner: AgentRunner) -> None:
+        # Not at the top: CI checks manifests with PyYAML alone installed.
+        from robothor.engine.workflow_edits import WorkflowEdits
+        from robothor.engine.workflow_texts import WorkflowTexts
 
         self.config: EngineConfig = config
         self.runner: AgentRunner = runner
+        #: The definitions in force: what the next run of each workflow uses.
         self._workflows: dict[str, WorkflowDef] = {}
+        #: What an admin set: which workflows are paused, and their schedules.
+        self.edits = WorkflowEdits(config.workspace)
+        #: What an admin wrote in place of a shipped file.
+        self.texts = WorkflowTexts(self)
         self._consecutive_failures: dict[tuple[str, str], int] = {}
         self._last_failure_page_at: dict[tuple[str, str], float] = {}
 
@@ -586,7 +617,8 @@ class WorkflowEngine:
         return slots
 
     def load_workflows(self, workflow_dir: Path) -> int:
-        """Load all workflow YAML files from a directory."""
+        """Load all workflow YAML files from a directory, and what an admin set for them."""
+        self.edits.load()
         if not workflow_dir.is_dir():
             logger.warning("Workflow directory not found: %s", workflow_dir)
             return 0
@@ -594,11 +626,11 @@ class WorkflowEngine:
         loaded = 0
         for f in sorted(workflow_dir.glob("*.yaml")):
             try:
-                with f.open() as fh:
-                    data = yaml.safe_load(fh)
+                text = f.read_text(encoding="utf-8")
+                data = yaml.safe_load(text)
                 if data and isinstance(data, dict) and "id" in data:
-                    wf = parse_workflow(data)
-                    self._workflows[wf.id] = wf
+                    self.texts.load(replace(parse_workflow(data), source=text), f)
+                    wf = self._workflows[data["id"]]
                     loaded += 1
                     logger.info("Loaded workflow: %s (%d steps)", wf.id, len(wf.steps))
                     self._warn_dangling_agent_refs(wf)
@@ -619,23 +651,17 @@ class WorkflowEngine:
         [...]') so it lands in the startup log and validation surfaces.
         Warn-only: the workflow still loads.
         """
-        from robothor.engine.config import load_agent_config
-
         for step in wf.steps:
             if step.type != WorkflowStepType.AGENT or not step.agent_id:
                 continue
-            try:
-                found = load_agent_config(step.agent_id, self.config.manifest_dir) is not None
-            except Exception as e:
-                logger.debug("Agent-ref check failed for %s: %s", _sanitize(step.agent_id), e)
-                continue
-            if not found:
+            why = why_no_agent(step.agent_id, self.config.manifest_dir)
+            if why:
                 logger.warning(
-                    "Config validation [workflow:%s]: step '%s' references agent "
-                    "'%s' with no registered agent config",
+                    "Config validation [workflow:%s]: step '%s' references agent '%s', %s",
                     _sanitize(wf.id),
                     _sanitize(step.id),
                     _sanitize(step.agent_id),
+                    why,
                 )
 
     def _warn_budget_inversions(self, wf: WorkflowDef) -> None:
@@ -708,12 +734,22 @@ class WorkflowEngine:
                     break
         return matches
 
+    def triggers(self, wf: WorkflowDef) -> list[WorkflowTriggerDef]:
+        """The workflow's triggers in force: a schedule an admin set takes the
+        place of the one in its text."""
+        crons = [t for t in wf.triggers if t.type == "cron" and t.cron]
+        own = self.edits.schedule(wf.id)
+        if own is None or not crons:
+            return wf.triggers
+        others = [t for t in wf.triggers if t.type != "cron"]
+        return [*others, replace(crons[0], cron=own.cron, timezone=own.timezone)]
+
     def get_workflows_for_cron(self) -> list[tuple[WorkflowDef, WorkflowTriggerDef]]:
         """Find workflows with cron triggers, returning (workflow, trigger) pairs."""
         return [
             (wf, trigger)
             for wf in self._workflows.values()
-            for trigger in wf.triggers
+            for trigger in self.triggers(wf)
             if trigger.type == "cron" and trigger.cron
         ]
 
@@ -753,6 +789,11 @@ class WorkflowEngine:
         (``robothor.engine.workflow_backlog``) passes it. A run that does not
         start leaves the slot with the caller, to release.
 
+        A paused workflow starts no run, whoever asks (:meth:`_paused_run`). A run
+        in progress is not touched, and neither is one that waits for an approval.
+        The run keeps the definition it starts with, whatever an admin saves
+        meanwhile.
+
         ``on_start`` is awaited once the run holds its lane slot, right before
         its first step. Returning False means the run must not start (another
         engine already started this event's run): it ends ``skipped`` with no
@@ -761,6 +802,7 @@ class WorkflowEngine:
         """
         from robothor.engine.dedup import release
 
+        await self.texts.refresh(workflow_id)
         wf = self._workflows.get(workflow_id)
         if not wf:
             run = WorkflowRun(
@@ -778,6 +820,10 @@ class WorkflowEngine:
         if isinstance(identity, WorkflowRun):
             return identity
         effective_user_id, effective_user_role = identity
+
+        paused = await self._paused_run(workflow_id, trigger_type, trigger_detail, *identity)
+        if paused is not None:
+            return paused
 
         key = render_concurrency_key(wf.concurrency_key, {"steps": {}, **(initial_context or {})})
         if wf.concurrency_key and key is None:
@@ -828,10 +874,8 @@ class WorkflowEngine:
                 # The lane slot before the clock: queue time is not run time. A
                 # concurrent or keyed workflow's runs overlap by design: their own lane.
                 async with run_slot(Lane.HOOKS if _overlaps(wf) else Lane.BACKGROUND):
-                    if on_start is not None and not await on_start():
-                        run.status = RunStatus.SKIPPED
-                        run.error_message = "Skipped: this event's run was already started"
-                    else:
+                    if await self._may_start(run, on_start):
+                        wf = run.definition = self._as_it_starts(wf)
                         self._mark_run_running(run)
                         with workflow_budget.workflow_deadline(workflow_id, wf.timeout_seconds):
                             async with asyncio.timeout(wf.timeout_seconds):
@@ -896,21 +940,7 @@ class WorkflowEngine:
                 len(run.step_results),
             )
 
-            # Cron pipelines run unattended — track consecutive failures so
-            # transient single-run glitches log as warnings while repeated
-            # failures escalate to a plain-English critical page.
-            if run.status == RunStatus.COMPLETED:
-                self._record_run_success(
-                    run.workflow_id,
-                    tenant_id=run.tenant_id,
-                    trigger_type=run.trigger_type,
-                )
-            elif run.trigger_type == "cron" and run.status in (
-                RunStatus.FAILED,
-                RunStatus.TIMEOUT,
-            ):
-                self._notify_run_failure(run)
-
+            self._count_outcome(run)
             return run
         finally:
             # A slot the first call never took (the run ended first) stays
@@ -918,6 +948,79 @@ class WorkflowEngine:
             self._rate_slots.pop(run.id, None)
             if dedup_key is not None:
                 await release(dedup_key)
+
+    async def _paused_run(
+        self,
+        workflow_id: str,
+        trigger_type: str,
+        trigger_detail: str,
+        user_id: str,
+        user_role: str,
+    ) -> WorkflowRun | None:
+        """What a paused workflow answers instead of running: a ``skipped`` run
+        marked ``paused``, with the reason, that is not recorded. None: it is not
+        paused."""
+        paused = await self.edits.pause_of(workflow_id)
+        if paused is None:
+            return None
+        logger.info(
+            "Workflow %s is paused, not started (trigger=%s)",
+            _sanitize(workflow_id),
+            _sanitize(trigger_type),
+        )
+        return WorkflowRun(
+            workflow_id=workflow_id,
+            tenant_id=self.config.tenant_id,
+            user_id=user_id,
+            user_role=user_role,
+            trigger_type=trigger_type,
+            trigger_detail=trigger_detail,
+            status=RunStatus.SKIPPED,
+            error_message=paused.why(),
+            paused=True,
+        )
+
+    async def _may_start(
+        self, run: WorkflowRun, on_start: Callable[[], Awaitable[bool]] | None
+    ) -> bool:
+        """Whether the run, which holds its lane slot now, does its first step.
+
+        Not if the workflow was paused while it waited, nor if ``on_start`` says
+        that this event's run was started before: it is ``skipped``, with why.
+        """
+        paused = await self.edits.pause_of(run.workflow_id)
+        if paused is not None:
+            run.error_message, run.paused = paused.why(), True
+        elif on_start is not None and not await on_start():
+            run.error_message = "Skipped: this event's run was already started"
+        else:
+            return True
+        run.status = RunStatus.SKIPPED
+        return False
+
+    def _as_it_starts(self, wf: WorkflowDef) -> WorkflowDef:
+        """The definition for a run that holds its lane slot now: an edit saved while
+        it waited, unless that says otherwise which runs may overlap; the run was let
+        in on what ``wf`` says about it."""
+        now = self._workflows.get(wf.id, wf)
+        same = (now.concurrent, now.concurrency_key) == (wf.concurrent, wf.concurrency_key)
+        return now if same else wf
+
+    def _count_outcome(self, run: WorkflowRun) -> None:
+        """Cron pipelines run unattended — track consecutive failures so
+        transient single-run glitches log as warnings while repeated
+        failures escalate to a plain-English critical page."""
+        if run.status == RunStatus.COMPLETED:
+            self._record_run_success(
+                run.workflow_id,
+                tenant_id=run.tenant_id,
+                trigger_type=run.trigger_type,
+            )
+        elif run.trigger_type == "cron" and run.status in (
+            RunStatus.FAILED,
+            RunStatus.TIMEOUT,
+        ):
+            self._notify_run_failure(run)
 
     def _resolve_identity(
         self,
@@ -992,6 +1095,7 @@ class WorkflowEngine:
             # and duration_ms all read `running` and started_at.
             status=RunStatus.PENDING,
             context={"steps": {}, **(context or {})},
+            definition=wf,
         )
         if run_id:
             run.id = run_id
@@ -1387,6 +1491,8 @@ class WorkflowEngine:
             if result.status == WorkflowStepStatus.WAITING:
                 run.status = RunStatus.AWAITING_APPROVAL
                 run.context["_resume_step"] = step.id
+                if wf.source:
+                    run.context[STARTED_WITH_KEY] = wf.source
                 logger.info(
                     "Workflow %s suspended at step %s awaiting approval (run=%s)",
                     _sanitize(run.workflow_id),
@@ -1439,6 +1545,12 @@ class WorkflowEngine:
             else:
                 # Sequential
                 current_idx += 1
+
+            # Everything else gets its turn between two steps. Steps that go back to
+            # an earlier one and never wait would otherwise keep the engine from
+            # looking at the run's time limit, a pause, the health check or a stop.
+            if current_idx < len(wf.steps):
+                await asyncio.sleep(0)
 
     async def _execute_parallel(
         self, step: WorkflowStepDef, run: WorkflowRun, wf: WorkflowDef
@@ -1737,7 +1849,7 @@ class WorkflowEngine:
         """
         from robothor.engine.dedup import release, try_acquire
 
-        wf = self._workflows.get(run.workflow_id)
+        wf = run.definition or self._workflows.get(run.workflow_id)
         if wf is not None and wf.concurrency_key and isolated:
             own = f"wfrun:{run.id}:{step.id}:{step.agent_id}"
             return own if await try_acquire(own) else None
@@ -1825,7 +1937,7 @@ class WorkflowEngine:
         rendered_args = result.tool_input
 
         # ── [GUARDRAILS] Pre-execution check (workflow steps are otherwise unguarded) ──
-        wf = self._workflows.get(run.workflow_id)
+        wf = run.definition or self._workflows.get(run.workflow_id)
         guardrails = self._workflow_guardrails(wf.rate_limit_per_minute if wf else 0)
         # A blocked call is only early. Replaying the event would run every
         # earlier step again, so a step waits in place for the limiter (the
@@ -1964,8 +2076,13 @@ class WorkflowEngine:
         )
         run.status = RunStatus.RUNNING
         run.context.pop("_resume_step", None)
+        started_with = run.context.pop(STARTED_WITH_KEY, "")
 
         try:
+            if started_with:
+                data = await asyncio.to_thread(yaml.safe_load, started_with)
+                wf = replace(parse_workflow(data), source=started_with)
+            run.definition = wf
             # A resumed run gets a fresh budget (the approval wait is not work),
             # and the same deadline its steps' LLM chains must respect.
             async with run_slot(Lane.BACKGROUND):

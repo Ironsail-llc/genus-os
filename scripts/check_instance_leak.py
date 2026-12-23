@@ -20,10 +20,8 @@ from pathlib import Path
 # Paths that are instance-specific — never scan these
 INSTANCE_PATHS = {
     "brain/",
-    "docs/agents/",
     "local/",
     ".robothor/",
-    "templates/",
     ".env",
     "CHANGELOG.md",
     # Dated agent session transcripts — they quote the operator's shell history
@@ -73,9 +71,9 @@ LEAK_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 # the vendor. tests/test_core_instance_boundary.py is the same gate at CI
 # scope; this is the pre-commit half, so a name is caught before it lands.
 #
-# Scoped to VENDOR_SCANNED_ROOTS below rather than the whole tree: docs/ and
-# scripts/ carry dated incident write-ups and probe records naming these
-# vendors as historical fact, and rewriting history is not the goal.
+# Scoped to VENDOR_SCANNED_ROOTS below rather than the whole tree: the rest of
+# docs/ and scripts/ carry dated incident write-ups and probe records naming
+# these vendors as historical fact, and rewriting history is not the goal.
 RETIRED_VENDOR_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(r"apollo", re.IGNORECASE),
@@ -94,7 +92,8 @@ RETIRED_VENDOR_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 # Platform roots the vendor patterns apply to. Mirrors PLATFORM_ROOTS in
 # tests/test_core_instance_boundary.py — keep the two in step;
 # test_the_roots_match_the_boundary_test asserts it. `agents/skills/` is in
-# scope because a skill is executable instruction, not documentation.
+# scope because a skill is executable instruction, not documentation;
+# `docs/workflows/` and `docs/agents/` because the engine runs what is in them.
 VENDOR_SCANNED_ROOTS = (
     "robothor/",
     "crm/",
@@ -103,6 +102,35 @@ VENDOR_SCANNED_ROOTS = (
     "helm/",
     "templates/",
     "agents/skills/",
+    "docs/workflows/",
+    "docs/agents/",
+)
+
+# Two names this repository shows by itself: its organization, in its public
+# address, and the ticket key that ends every commit subject. Anywhere else the
+# first is a private repository, a host, a namespace or a secret path, and the
+# second is a ticket, so what a reader or an instance gets uses neither: every
+# Markdown file and SHIPPED_ROOTS. The release workflows and the deployment's
+# own chart values name the real deployment because they run it.
+OWN_NAME_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            r"ironsail(?!-llc/(?:genus-os|charts)(?![\w-])|-llc\.github\.io\b)", re.IGNORECASE
+        ),
+        "names the organization outside this repository's public address — use a made-up name",
+    ),
+    (
+        re.compile(r"\bGEN-\d+\b"),
+        "names a ticket — say what changed instead",
+    ),
+]
+SHIPPED_ROOTS = (
+    "docs/",
+    "templates/",
+    "agents/",
+    "examples/",
+    "helm/genus-os/templates/",
+    "helm/genus-os/values.yaml",
 )
 
 # systemd-tmpfiles.d(5) / sysusers.d(5) row: TYPE PATH MODE USER GROUP AGE ARG.
@@ -168,6 +196,7 @@ def _check_file(path: str, content: str, allowlist: set[str]) -> list[str]:
     """Check a file's content for instance data leaks. Returns list of warnings."""
     warnings = []
     scan_vendors = path.startswith(VENDOR_SCANNED_ROOTS)
+    scan_own_names = path.endswith(".md") or path.startswith(SHIPPED_ROOTS)
 
     for line_num, line in enumerate(content.splitlines(), 1):
         # Vendor names are checked BEFORE the documentation-comment skip
@@ -177,10 +206,9 @@ def _check_file(path: str, content: str, allowlist: set[str]) -> list[str]:
         #
         # THE TWO HALVES OF THIS GATE ARE NOT EQUIVALENT, and vendor names are
         # where they diverge most. The pre-commit half loads
-        # instance_leak_allowlist.yaml, which carries a bare vendor domain
-        # token for the operational scripts that legitimately mail it — any
-        # line containing that substring is skipped here, vendor patterns
-        # included. `--ci` also loads the allowlist, but
+        # instance_leak_allowlist.yaml, and any line containing one of its
+        # strings is skipped here, vendor patterns included. `--ci` also
+        # loads the allowlist, but
         # tests/test_instance_leak_check.py calls this with an EMPTY one, so a
         # line the hook waves through can still fail a test. That is the
         # intended direction (the stricter check is the one that gates), but
@@ -190,6 +218,13 @@ def _check_file(path: str, content: str, allowlist: set[str]) -> list[str]:
                 if pattern.search(line):
                     warnings.append(f"  {path}:{line_num} — {message}")
                     break
+
+        # No allowlist here: its `github.com/` entry would let the address of
+        # a private repository through.
+        if scan_own_names:
+            for pattern, message in OWN_NAME_PATTERNS:
+                if pattern.search(line):
+                    warnings.append(f"  {path}:{line_num} — {message}")
 
         # Skip comments that are clearly documentation references
         stripped = line.strip()

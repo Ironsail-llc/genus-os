@@ -21,6 +21,7 @@ from httpx import ASGITransport, AsyncClient
 from robothor.engine import live_control, session_registry
 from robothor.engine.chat import _sessions, init_chat, router
 from robothor.engine.chat_steer import router as steer_router
+from robothor.engine.interrupt_api import steer_session
 from robothor.engine.loop_guards import GuardState, check_iteration_guards
 from robothor.engine.models import RunStatus, TriggerType
 from robothor.engine.request_runtime import observe_request
@@ -155,6 +156,23 @@ async def test_a_steer_mid_run_lands_once_at_the_next_iteration_boundary(
     assert _steering_turns(fake.session) == ["[operator steering update]\nuse the EU region"]
     done = [d for e, d in _events(sent.text) if e == "done"]
     assert done and done[0]["status"] == RunStatus.COMPLETED.value
+
+
+@pytest.mark.asyncio
+async def test_a_steer_here_is_known_to_be_the_senders_own(client, mock_runner):
+    """Only the person who sent the turn can reach it, unlike a steer by run id."""
+    fake, task = await _start(client, mock_runner)
+
+    res = await client.post(
+        "/chat/steer", json={"session_key": KEY, "text": "use the EU region", "request_id": RID_A}
+    )
+    assert res.json()["found"] is True
+    assert fake.session.steered_by_others is False
+    assert steer_session(fake.session.run_id, "use another region")
+    assert fake.session.steered_by_others is True
+
+    fake.release.set()
+    await task
 
 
 @pytest.mark.asyncio

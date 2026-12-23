@@ -143,6 +143,17 @@ class TestSharedAssessment:
         assert keys == sorted(keys, key=keys.index)  # stable, declared order
         assert {"exec", "write_files"} <= {c.key for c in first if c.available}
 
+    def test_what_an_owner_or_admin_has_to_ask_for_is_one_line(self) -> None:
+        """The block is in every prompt, so its rule is not said twice."""
+        from robothor.engine.capabilities import Facts, assess, render
+        from robothor.engine.tools.constants import OPERATOR_ACCESS_TOOLS
+
+        facts = Facts(agent_id="main")
+        block = render(assess(OPERATOR_ACCESS_TOOLS, facts), facts)
+        assert block.count("only when an owner or admin asks in their own chat") == 1
+        [line] = [text for text in block.splitlines() if "`pause_workflow`" in text]
+        assert all(f"`{tool}`" in line for tool in OPERATOR_ACCESS_TOOLS)
+
     def test_a_missing_token_fact_gates_git_pr(self) -> None:
         from robothor.engine.capabilities import Facts, assess
 

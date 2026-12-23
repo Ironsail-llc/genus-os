@@ -17,7 +17,7 @@ What is already known (memory, 2026-08-24 sweep):
   blocker; **installability is**. The bench attempt found two fresh-install defects the
   box hid (container could not make an LLM call; fresh DB denied every agent every tool).
 - Standing goal: Genus OS a front-runner vs OpenClaw / Hermes / DeepSeek harness; plugin
-  architecture is the next cycle; Apollo/Impetus/PF must leave core.
+  architecture is the next cycle; the instance-only integrations must leave core.
 - The operator decides from clickable mockups, not abstract questions.
 
 ## Summary (read this first)
@@ -630,10 +630,10 @@ on `/api/actions/execute` must not sit in front of settings pages.
 
 ### Workstream C — Reach and ecosystem (channels, plugins, docs, distribution)
 
-**Corrections found while designing:** Apollo and Princess Freya are ALREADY out of core
+**Corrections found while designing:** two instance-only integrations are ALREADY out of core
 (only empty comment headers at `engine/tools/schemas.py:1266,2329`, a comment at
-`detectors.py:620`, and hardcoded `impetus_*` names in `tools/handlers/benchmark.py:182-192`).
-Impetus One is already an instance-land MCP adapter YAML (`~/.config/robothor/adapters/`)
+`detectors.py:620`, and hardcoded tool names in `tools/handlers/benchmark.py:182-192`).
+The third is already an instance-land MCP adapter YAML (`~/.config/robothor/adapters/`)
 pinned to `python -m robothor.connectors.rest_mcp_bridge` with `tools_allowed`; the only
 live-workflow constraint is: never move that module path without a shim. Slack ALREADY
 registers a sender (`engine/slack.py:110-124`) that `delivery.py:510-513` never calls
@@ -695,13 +695,13 @@ wheel + `--sha256`). Install pipeline: verify signature → sha256 → bounded e
 channels → at least `review`; subprocess/eval/base64 heuristics) → injection screen
 on bundled prompt text → verdict safe/review/blocked; `review` needs `--accept-review`.
 `/api/plugins` engine route + doctor section; plugin failure never blocks `/ready`.
-Hosting: GitHub Pages from a new `Ironsail-llc/genus-plugins` repo (canonical),
+Hosting: GitHub Pages from a new public plugins repo (canonical),
 programmaticresources.com mirrors the same index (its `HubClient` already does
 sha256-pinned downloads). **RFC #267: close and supersede** with
 `docs/rfcs/0002-plugin-distribution-and-channels.md` documenting what shipped.
 First five: (1) genus-hostinfo as first index entry, (2) `genus-rest-connector`
-packaging `rest_mcp_bridge` with a re-export shim + `genus adapter migrate impetus-one`
-that rewrites `command` and writes `command_sha256`, (3) Apollo/PF/Impetus vestige
+packaging `rest_mcp_bridge` with a re-export shim + `genus adapter migrate <name>`
+that rewrites `command` and writes `command_sha256`, (3) instance-integration vestige
 cleanup + grep gate in `tests/test_core_instance_boundary.py`, (4) `genus-teams`,
 (5) `genus-discord` as second `genus.channels` implementer (or an OpenClaw importer).
 
@@ -751,7 +751,7 @@ check for feat/fix PRs.
 | C4 | feat(channels): Slack as delivery target with verify and `genus channel` CLI | M |
 | C5 | feat(plugins): lockfile, enable/disable, info, doctor, remove, genus.channels group | M |
 | C6 | feat(plugins): signed registry index, scan verdict, `genus plugin install`; RFC 0002 supersedes #267 | L |
-| C7 | refactor(core): Apollo/PF/Impetus vestiges out; genus-rest-connector package; `genus adapter migrate` | M |
+| C7 | refactor(core): instance-integration vestiges out; genus-rest-connector package; `genus adapter migrate` | M |
 | C8 | feat(channels): access policy, pairing, generic identity table, bridge routes | M |
 | C9 | feat(webchat): per-user sessions on, WebchatChannel, ask over SSE | M |
 | C10 | feat(tools): ask_user tool and escalation over Channel.ask | M |
@@ -795,7 +795,7 @@ index-key custody; flipping per-user sessions must not change the owner's experi
    `delivery.mode: summary|full` before tightening.
 6. **`genus` is the documented verb** (A1); C1's doc-command checker accepts all three
    names; C17 generates the CLI reference from the same parser.
-7. **Impetus stays untouched** until `genus adapter migrate` (C7); A11's systemd substrate
+7. **The existing adapter stays untouched** until `genus adapter migrate` (C7); A11's systemd substrate
    is checkout-only this cycle and never rewrites adapter YAML.
 
 ## Sequence (what ships first and why)

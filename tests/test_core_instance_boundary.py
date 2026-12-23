@@ -19,6 +19,7 @@ test failure; removing one means deleting its line here.
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 HANDLERS = Path(__file__).resolve().parents[1] / "robothor" / "engine" / "tools" / "handlers"
@@ -81,31 +82,31 @@ def test_the_grandfather_list_does_not_go_stale():
 # also leaves prose: dead schema headers, fixture tool names, example URLs,
 # flag-manifest soak notes. That residue is how a vendor walks back in --
 # someone greps for the name, finds it still in core, and concludes the
-# integration is supported. This gate reads every file under the platform
-# roots and fails on the name itself.
+# integration is supported. This gate reads every tracked file under the
+# platform roots and fails on the name itself.
 
 #: Platform roots. Everything here ships to every instance, so nothing here
-#: may name one operator's vendors. ``docs/`` and ``scripts/`` are out of
-#: scope on purpose: they carry dated incident write-ups and probe records
-#: that are historical fact, not shipped behaviour.
+#: may name one operator's vendors. The rest of ``docs/`` and ``scripts/`` are
+#: out of scope on purpose: they carry dated incident write-ups and probe
+#: records that are historical fact, not shipped behaviour.
+#:
+#: ``docs/workflows`` and ``docs/agents`` are in scope because the engine runs
+#: what is in them.
 #:
 #: ``agents/skills`` is in scope because a skill is EXECUTABLE instruction,
 #: not documentation. ``crm-lookup`` told every agent to call
 #: ``apollo_search_people`` for months after that tool left core -- prose that
 #: reads as a plan and dead-ends at a tool nobody has.
-PLATFORM_ROOTS = ("robothor", "crm", "app/src", "infra", "helm", "templates", "agents/skills")
-
-#: Directories never worth reading -- build output and vendored dependencies.
-SKIP_DIRS = frozenset(
-    {
-        "__pycache__",
-        ".next",
-        ".venv",
-        "build",
-        "dist",
-        "node_modules",
-        "test-results",
-    }
+PLATFORM_ROOTS = (
+    "robothor",
+    "crm",
+    "app/src",
+    "infra",
+    "helm",
+    "templates",
+    "agents/skills",
+    "docs/workflows",
+    "docs/agents",
 )
 
 #: The vendor names, as case-insensitive regexes.
@@ -131,18 +132,27 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _platform_files() -> list[Path]:
-    files: list[Path] = []
-    for root in PLATFORM_ROOTS:
-        base = _REPO_ROOT / root
-        if not base.is_dir():
-            continue
-        for path in base.rglob("*"):
-            if path.is_symlink() or not path.is_file():
-                continue
-            if SKIP_DIRS & set(path.relative_to(_REPO_ROOT).parts):
-                continue
-            files.append(path)
-    return files
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z", "--", *PLATFORM_ROOTS],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=_REPO_ROOT,
+    ).stdout.split("\0")
+    paths = [_REPO_ROOT / rel for rel in tracked if rel]
+    return [path for path in paths if path.is_file() and not path.is_symlink()]
+
+
+def test_an_instances_own_files_are_not_read(tmp_path, monkeypatch):
+    """An instance keeps its own agents in ``docs/agents``, untracked."""
+    agents = tmp_path / "docs" / "agents"
+    agents.mkdir(parents=True)
+    (agents / "shipped.yaml").write_text("id: shipped\n")
+    (agents / "own.yaml").write_text("id: own\n")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "docs/agents/shipped.yaml"], cwd=tmp_path, check=True)
+    monkeypatch.setattr(f"{__name__}._REPO_ROOT", tmp_path)
+    assert [path.name for path in _platform_files()] == ["shipped.yaml"]
 
 
 def _vendor_hits() -> list[str]:

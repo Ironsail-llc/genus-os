@@ -69,7 +69,7 @@ async def chat_steer(request: Request) -> JSONResponse:
     key = webchat_run_key(auth, target.key, body["request_id"])
     # Off the loop: the steer is recorded as an operator signal in the database.
     found = await asyncio.to_thread(
-        live_control.steer_conversation, key, text, tenant_id=auth.tenant_id
+        live_control.steer_conversation, key, text, tenant_id=auth.tenant_id, by_sender=True
     )
     return JSONResponse(target.echo({"ok": found, "found": found}))
 

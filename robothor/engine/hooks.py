@@ -879,6 +879,13 @@ class EventHooks:
         self._event_triggers = build_event_triggers(self.config.manifest_dir, manifests)
         for platform_stream in platform_streams():
             self._event_triggers.setdefault(platform_stream, [])
+        if self.workflow_engine:
+            # An admin's edit may listen to a stream that its shipped file does not.
+            for wf in self.workflow_engine.list_workflows():
+                for trigger in wf.triggers:
+                    if trigger.type == "hook" and trigger.stream:
+                        self._event_triggers.setdefault(trigger.stream, [])
+            self.workflow_engine.texts.streams = frozenset(self._event_triggers)
         bare_streams = list(self._event_triggers.keys())
 
         # Build prefixed stream keys and a reverse lookup
@@ -1046,12 +1053,14 @@ class EventHooks:
                 for wf in self.workflow_engine.get_workflows_for_event(bare_stream, event_type)
                 if _workflow_matches(wf, bare_stream, event_type, decoded)
             ]
+            entry_id = msg_id.decode() if isinstance(msg_id, bytes) else str(msg_id)
+            source = f"{stream}:{entry_id}"
             async with self._enqueue_order:
                 for wf in matching_workflows:
                     if retry_workflows and wf.id not in retry_workflows:
                         continue
                     await self._run_workflow(
-                        wf, bare_stream, event_type, decoded, redis_client, stream
+                        wf, bare_stream, event_type, decoded, redis_client, stream, source
                     )
 
         failed_agents: list[str] = []
@@ -1407,6 +1416,7 @@ class EventHooks:
         envelope: dict[str, Any],
         redis_client: Any,
         prefixed_stream: str,
+        source: str = "",
     ) -> None:
         """Hand an event to the workflow's backlog, which runs it in turn.
 
@@ -1416,10 +1426,19 @@ class EventHooks:
         its old contract: an event
         that arrives while a run of it is in flight is dropped. Every other
         event waits in the backlog, in arrival order, for as long as the
-        workflow is busy or the tool-call rate limit is full.
+        workflow is busy or the tool-call rate limit is full. While the workflow
+        is paused every event is kept, whatever its trigger says.
+
+        ``source`` names the event: the stream and the entry it was read as.
         """
         workflow_id = wf.id
         from robothor.engine.fleet_breakers import is_workflow_breaker_blocked
+
+        if await self.backlog.keep(redis_client, wf, stream, event_type, envelope, source):
+            logger.info(
+                "Workflow %s: %s:%s waits for the end of its pause", workflow_id, stream, event_type
+            )
+            return
 
         if is_workflow_breaker_blocked(f"workflow:{workflow_id}"):
             logger.warning(
@@ -1445,7 +1464,9 @@ class EventHooks:
             return
         logger.info("Hook triggering workflow: %s via %s:%s", workflow_id, stream, event_type)
         try:
-            accepted = await self.backlog.enqueue(redis_client, wf, stream, event_type, envelope)
+            accepted = await self.backlog.enqueue(
+                redis_client, wf, stream, event_type, envelope, source
+            )
         except Exception as e:
             # Redis refused the write: run it now, as before the backlog, so
             # the event is not left to the restart replay alone.
@@ -1457,7 +1478,7 @@ class EventHooks:
                 e,
             )
             get_task_registry().spawn(
-                self.backlog.run_now(wf, stream, event_type, envelope),
+                self.backlog.run_now(wf, stream, event_type, envelope, source),
                 name=f"hook-workflow:{workflow_id}:{stream}:{event_type}",
             )
             return
@@ -1476,14 +1497,11 @@ class EventHooks:
             )
 
     async def resume_workflow_backlog(self, redis_client: Any) -> None:
-        """Pick up the backlog a previous engine left, for every loaded hook workflow."""
+        """Pick up the backlog a previous engine left, for every loaded workflow: an
+        update or an edit may have taken its event trigger away since."""
         if not self.workflow_engine:
             return
-        ids = [
-            wf.id
-            for wf in self.workflow_engine.list_workflows()
-            if any(t.type == "hook" for t in wf.triggers)
-        ]
+        ids = [wf.id for wf in self.workflow_engine.list_workflows()]
         await self.backlog.resume(redis_client, ids)
 
     async def stop_workflow_backlog(self) -> None:

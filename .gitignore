@@ -245,7 +245,7 @@ scripts/seed_dev_team_identities.py
 
 # Instance binaries / runtime
 /yolov8n.pt
-/valhalla_vitality_pipeline.html
+/*_pipeline.html
 /workspace/
 
 # brain/.opencode (instance editor state)

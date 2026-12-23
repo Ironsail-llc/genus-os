@@ -361,7 +361,10 @@ can template it, and its trigger takes the same `requeue_if_busy` option, or
 different keys at once. A workflow's event is written to
 that workflow's backlog in Redis before it is acknowledged, and runs from there
 in arrival order, at the workflow's tool-call rate limit, across restarts,
-rather than being re-added after a pause. See
+rather than being re-added after a pause. While an admin has the workflow
+paused, its events wait in the database instead, without a limit, and run in
+the same order once it is resumed; while the database does not answer they wait
+in Redis, so they hold up nobody else's events. See
 [Agent Builder](AGENT_BUILDER.md#triggered-by-an-event).
 
 ### Running the webhook receiver separately

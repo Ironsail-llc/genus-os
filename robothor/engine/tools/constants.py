@@ -320,6 +320,31 @@ ROOM_TOOLS = frozenset(
     }
 )
 
+# Tools that change how an agent or a workflow behaves, for an owner or admin who
+# asks in the chat (robothor/engine/operator_access.py; each handler asks that
+# rule first).
+# The main agent has them and no other agent can: naming one in a manifest adds
+# nothing (registry._get_filtered_names).
+OPERATOR_ACCESS_TOOLS = frozenset(
+    {
+        # An agent's standing instructions (handlers/operator_instructions.py).
+        "read_agent_instructions",
+        "update_agent_instructions",
+        "restore_agent_instructions",
+        # A workflow's pause, schedule and text (handlers/workflow_control.py).
+        "pause_workflow",
+        "resume_workflow",
+        "reschedule_workflow",
+        "read_workflow",
+        "edit_workflow",
+        "restore_workflow",
+    }
+)
+
+#: What a refusal of one of them advises: neither an allow row for the role nor an
+#: entry in a manifest opens it.
+OPERATOR_ACCESS_UNLOCK = "an owner or admin asks the main agent for it in a chat of their own"
+
 # Branches that agents are NEVER allowed to push to or commit on
 PROTECTED_BRANCHES = frozenset({"main", "master"})
 
@@ -544,6 +569,9 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         "config_get",
         # What each installed plugin contributes (tools, agents, workflows...).
         "plugins_overview",
+        # An agent's standing instructions, a workflow's text, and their history.
+        "read_agent_instructions",
+        "read_workflow",
         # Every reachable tenant's health (handlers/org.py); SELECT-only.
         "org_overview",
         # A child company's tool catalogue, and one of its read tools, through
