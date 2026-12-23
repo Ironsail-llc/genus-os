@@ -196,8 +196,19 @@ def _kinds(words: Iterable[str], here: str | None, places: list[_Place]) -> set[
 
 
 def command_refusal(command: str, *, cwd: str | None = None) -> dict[str, Any] | None:
-    """The refusal for a shell command that may change them, else None. Reads
-    the disk to follow links: call it off the event loop."""
+    """The refusal for a shell command that may change them, else None:
+    :func:`_command_refusal`'s for one of the command's readings. Reads the disk
+    to follow links: call it off the event loop."""
+    from robothor.engine.secret_paths import _readings
+
+    judged = (_command_refusal(text, cwd=cwd) for text in _readings(command))
+    return next(filter(None, judged), None)
+
+
+def _command_refusal(command: str, *, cwd: str | None) -> dict[str, Any] | None:
+    from robothor.engine.secret_paths import _Run
+
+    run = isinstance(command, _Run)
     inner: dict[str, str] = {}
 
     def name(match: re.Match[str]) -> str:
@@ -206,7 +217,7 @@ def command_refusal(command: str, *, cwd: str | None = None) -> dict[str, Any] |
 
     for _ in range(_DEEPEST):
         command = _INNER.sub(name, command)
-    reading = _Reading(_places(), inner)
+    reading = _Reading(_places(), inner, run)
     return _refused() if reading.changes(command, cwd or str(Path.cwd())) else None
 
 
@@ -229,10 +240,13 @@ class _Reading:
     A search through a directory of theirs turns up their names. ``found`` is
     what holds these then: a ``$(…)``, a variable, a file. A command that writes
     is refused them; one that only reads hands them on through its pipe.
+    ``run``: it is read as the shell runs it, and so is a script or a ``$(…)`` in it.
     """
 
-    def __init__(self, places: list[_Place], inner: dict[str, str], depth: int = 0) -> None:
-        self.places, self.inner, self.depth = places, inner, depth
+    def __init__(
+        self, places: list[_Place], inner: dict[str, str], run: bool, depth: int = 0
+    ) -> None:
+        self.places, self.inner, self.run, self.depth = places, inner, run, depth
         self.said: list[str] = []
         self.found: set[str] = set()
         self.named = self.near = self.writes = self.refused = False
@@ -249,7 +263,9 @@ class _Reading:
 
     def read(self, command: str, cwd: str | None) -> bool:
         """Goes through *command*; True when it prints what a search turned up."""
-        steps = _steps(command, cwd, self.inner)
+        from robothor.engine.secret_paths import _as_run
+
+        steps = _steps(_as_run(command) if self.run else command, cwd, self.inner)
         fed = out = printed = False
         last = [""]
         for step in steps:
@@ -275,7 +291,7 @@ class _Reading:
         verb, args = ("", words) if step.redirected else _started(words)
         for script in filter(_is_script, words):
             # `sh -c '…'` hands a whole script over as one word: judged as one.
-            within = _Reading(self.places, self.inner, self.depth + 1)
+            within = _Reading(self.places, self.inner, self.run, self.depth + 1)
             self.refused |= self.depth == _MAX_NESTING or within.changes(script, here)
         plain = [word for word in words if not _is_script(word)]
         self.said += plain
