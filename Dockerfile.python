@@ -173,6 +173,14 @@ COPY crm/bridge/requirements.txt /tmp/bridge-requirements.txt
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install -r /tmp/bridge-requirements.txt
 
+# Pillow's ImageMath can be crashed by a crafted image (CVE-2026-137940) and no
+# release has the fix yet. Nothing here or in Pillow itself imports it, so the
+# image goes without it. Delete this step once uv.lock has a fixed Pillow.
+RUN cd "$("$VIRTUAL_ENV/bin/python" -c 'import PIL; print(PIL.__path__[0])')" \
+    && rm ImageMath.py _imagingmath.* \
+    && "$VIRTUAL_ENV/bin/python" -c 'from PIL import Image; Image.init()' \
+    && ! "$VIRTUAL_ENV/bin/python" -c 'import PIL.ImageMath' 2>/dev/null
+
 # ─── dev — editable install for docker-compose bind-mounts ───────────────────
 # Source IS copied in (so the image is self-contained for a fresh build), but
 # the install is editable — when compose bind-mounts ../robothor over
