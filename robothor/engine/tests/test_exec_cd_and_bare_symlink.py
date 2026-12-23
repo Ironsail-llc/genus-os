@@ -248,6 +248,8 @@ def test_a_glob_that_cannot_name_a_key_is_allowed(home: Path, command: str) -> N
         "! cd ~; cat server.key",
         "eval cd ~; cat server.key",
         "xargs cd <<< ~; cat server.key",
+        "echo a#b; xargs cd <<< ~; cat server.key",
+        "echo 'a'#b; xargs cd <<< ~; cat server.key",
     ],
 )
 def test_a_wrapped_cd_home_then_a_key_file_is_refused(home: Path, command: str) -> None:

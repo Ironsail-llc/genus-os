@@ -547,7 +547,7 @@ def test_the_position_free_reading_is_judged_whenever_its_text_differs(
 ) -> None:
     """Its text is judged even when it lexes to the same words as the other
     readings: the inner gate also reads the raw text, quotes included."""
-    command = "cat notes.txt # don't /usr/bin/env it's"
+    command = "cat notes.txt '/usr/bin/env'"
     respelled = secret_paths._respelled(command)
     unpathed = secret_paths._wrappers_unpathed(command)
     assert unpathed not in (command, respelled)
