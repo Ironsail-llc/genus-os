@@ -200,7 +200,8 @@ async def engine_request(
             for k, v in mapping.items():
                 if k.lower() != "authorization" and v is not None:
                     req_headers[k] = str(v)
-    req_headers["Authorization"] = f"Bearer {_engine_token(tenant, scopes=scopes)}"
+    token = _engine_token(tenant) if scopes is None else _engine_token(tenant, scopes=scopes)
+    req_headers["Authorization"] = f"Bearer {token}"
     req_kwargs: dict[str, Any] = {"json": json, "headers": req_headers}
     if params:
         req_kwargs["params"] = params
