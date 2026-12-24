@@ -220,19 +220,24 @@ def validate_grant_spec(
     if not isinstance(max_rpm, int) or isinstance(max_rpm, bool) or max_rpm <= 0:
         raise HandoffGrantError("max_rpm must be a positive integer")
 
+    callers = _clean_allowlist(allowed_caller_agents, "allowed_caller_agents", allow_empty=False)
+    targets = _clean_allowlist(allowed_target_agents, "allowed_target_agents", allow_empty=False)
+    skills = _clean_allowlist(allowed_skills, "allowed_skills", allow_empty=True)
+    attestations = _clean_allowlist(
+        required_attestations, "required_attestations", allow_empty=True
+    )
+
+    if cls_norm == "non_phi" and input_schema is None:
+        raise HandoffGrantError(
+            "non_phi grants require a closed input_schema (with additionalProperties: false)"
+        )
+
     require_closed = cls_norm == "non_phi"
     checked_input_schema = _validate_json_schema(
         input_schema, "input_schema", require_closed=require_closed
     )
     checked_reply_schema = _validate_json_schema(
         reply_schema, "reply_schema", require_closed=require_closed
-    )
-
-    callers = _clean_allowlist(allowed_caller_agents, "allowed_caller_agents", allow_empty=False)
-    targets = _clean_allowlist(allowed_target_agents, "allowed_target_agents", allow_empty=False)
-    skills = _clean_allowlist(allowed_skills, "allowed_skills", allow_empty=True)
-    attestations = _clean_allowlist(
-        required_attestations, "required_attestations", allow_empty=True
     )
 
     return {
@@ -635,6 +640,12 @@ def evaluate_handoff(
             return HandoffDecision(
                 False,
                 "undeclared message classification from regulated tenant denied by 'non_phi' grant",
+                resolved,
+            )
+        if not is_reply and resolved.input_schema is None:
+            return HandoffDecision(
+                False,
+                "non_phi_schema_required: non_phi grants require a pinned input_schema",
                 resolved,
             )
         if is_reply and resolved.reply_schema is None and not resolved.allow_input_required:

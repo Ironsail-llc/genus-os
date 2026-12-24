@@ -772,6 +772,19 @@ class TestRound1ReviewHardening:
         monkeypatch.setattr(a2a_handlers, "_resolve_parent_tenant_sync", lambda _t: "tenant-root")
         monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
 
+        escalate_schema = {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string"},
+                "case": {"type": "object"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "caseKey": {"type": ["string", "null"]},
+                "personId": {"type": ["string", "null"]},
+                "companyId": {"type": ["string", "null"]},
+            },
+            "required": ["summary", "case"],
+            "additionalProperties": False,
+        }
         grant = HandoffGrant(
             id="11111111-1111-4111-8111-111111111111",
             from_tenant_id="tenant-a",
@@ -781,6 +794,7 @@ class TestRound1ReviewHardening:
             allowed_target_agents=("main",),
             allowed_skills=("escalate",),
             data_classification="non_phi",
+            input_schema=escalate_schema,
             allow_unattended=True,
             max_rpm=30,
         )
@@ -810,6 +824,7 @@ class TestRound1ReviewHardening:
                 has_free_text=has_free_text,
                 has_structured_data=has_struct,
                 has_non_data_parts=has_non_data,
+                data_payloads=[p.data for p in msg.parts if p.data is not None],
             )
             evaluated_decisions.append(decision)
             if not decision.allowed:
@@ -891,6 +906,19 @@ class TestRound1ReviewHardening:
             allowed_target_agents=("main",),
             allowed_skills=("escalate",),
             data_classification="non_phi",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string"},
+                    "case": {"type": "object"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "caseKey": {"type": ["string", "null"]},
+                    "personId": {"type": ["string", "null"]},
+                    "companyId": {"type": ["string", "null"]},
+                },
+                "required": ["summary", "case"],
+                "additionalProperties": False,
+            },
             allow_input_required=True,
             allow_unattended=True,
             max_rpm=30,

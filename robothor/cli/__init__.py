@@ -1547,6 +1547,16 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="*",
         help="Email domains (e.g. example.com); none clears the tenant's claim",
     )
+    tenant_phi = tenant_sub.add_parser(
+        "set-phi",
+        help="Mark or unmark a tenant as regulated (sets contains_phi in tenant settings)",
+    )
+    tenant_phi.add_argument("tenant_id", help="Tenant ID")
+    tenant_phi.add_argument(
+        "--contains-phi",
+        required=True,
+        help="Whether the tenant holds regulated data ('true' or 'false')",
+    )
     tenant_move = tenant_sub.add_parser(
         "move-account",
         help="Move an account and every row linked to it to another tenant",
@@ -1639,7 +1649,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tenant_grant_handoff.add_argument(
         "--input-schema",
         default=None,
-        help="Optional Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning request data parts",
+        help="Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning request data parts (required for non_phi grants with additionalProperties: false)",
     )
     tenant_grant_handoff.add_argument(
         "--reply-schema",
