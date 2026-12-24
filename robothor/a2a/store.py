@@ -236,10 +236,14 @@ def create_task(
             if existing is None:
                 raise RuntimeError(f"Idempotency conflict lookup missed key {idempotency_key!r}")
             existing_dict = dict(existing)
-            if existing_dict.get("callee_agent_id") != callee_agent_id:
+            if (
+                existing_dict.get("callee_agent_id") != callee_agent_id
+                or existing_dict.get("callee_tenant_id") != resolved_callee_tenant
+            ):
                 raise ValueError(
                     f"Idempotency key {idempotency_key!r} is already bound to callee "
-                    f"{existing_dict.get('callee_agent_id')!r}, not {callee_agent_id!r}"
+                    f"{existing_dict.get('callee_tenant_id')!r}:{existing_dict.get('callee_agent_id')!r}, "
+                    f"not {resolved_callee_tenant!r}:{callee_agent_id!r}"
                 )
             return _hydrate_task(cur, existing_dict), False
 

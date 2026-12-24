@@ -427,6 +427,7 @@ async def test_multitenant_a2a_rls_cli_schema_ownership_hops_audit_and_revocatio
 
     turn_counts: dict[str, int] = {}
     recorded_exec_kwargs: list[dict[str, Any]] = []
+    pause_ctx_id = str(uuid.uuid4())
 
     async def _deterministic_callee_execute(
         agent_id: str,
@@ -441,7 +442,7 @@ async def test_multitenant_a2a_rls_cli_schema_ownership_hops_audit_and_revocatio
 
         # First turn on a multi-turn defect pauses with INPUT_REQUIRED;
         # second turn completes cleanly.
-        if turn == 1 and "PAUSE_FOR_CONFIRM" in prompt:
+        if turn == 1 and pause_ctx_id in prompt:
             disp = disp_mod.get_dispatcher()
             assert disp is not None
             await disp.reply_task(
@@ -581,6 +582,27 @@ async def test_multitenant_a2a_rls_cli_schema_ownership_hops_audit_and_revocatio
         assert r_bad_uuid.status_code == 422
         assert r_bad_uuid.json()["error"] == "non_phi_schema_violation"
 
+        r_bad_ctx = await bridge_client.post(
+            "/api/a2a/v1/message:send",
+            headers=lead_headers,
+            json={
+                "tenant": tenant_b,
+                "attended": False,
+                "metadata": {
+                    "targetAgent": "agent-triage",
+                    "skillId": "report-defect",
+                    "dataClassification": "non_phi",
+                },
+                "message": {
+                    "role": "ROLE_USER",
+                    "contextId": "non-uuid-context",
+                    "parts": [{"data": {"category": "defect", "correlation_ref": valid_ref}}],
+                },
+            },
+        )
+        assert r_bad_ctx.status_code == 422
+        assert r_bad_ctx.json()["error"] == "non_phi_invalid_context_id"
+
         # ── 7) Cross-tenant ownership enforcement (403 on local & other-caller tasks) ──
         target_local_task, _ = a2a_store.create_task(
             tenant_id=tenant_b,
@@ -617,8 +639,7 @@ async def test_multitenant_a2a_rls_cli_schema_ownership_hops_audit_and_revocatio
             assert r_cancel.status_code == 403
 
         # ── 8a) Valid structured delegation -> INPUT_REQUIRED -> reply -> COMPLETED ──
-        # Use a category/ref payload; trigger turn-1 INPUT_REQUIRED via context_id marker
-        # (context_id is rendered in the callee prompt, keeping the data payload schema-pure!).
+        # Use a valid UUID context_id matching pause_ctx_id so turn 1 pauses cleanly.
         corr_id = f"corr-pg-e2e-{uuid.uuid4().hex[:8]}"
         ctx = ToolContext(agent_id="agent-lead", tenant_id=tenant_a, trace_id=corr_id)
         del_res = await a2a_handlers.HANDLERS["a2a_delegate"](
@@ -627,7 +648,7 @@ async def test_multitenant_a2a_rls_cli_schema_ownership_hops_audit_and_revocatio
                 "message": "",
                 "data": {"category": "defect", "correlation_ref": valid_ref},
                 "skill": "report-defect",
-                "context_id": "ctx-PAUSE_FOR_CONFIRM",
+                "context_id": pause_ctx_id,
                 "data_classification": "non_phi",
                 "wait_seconds": 5,
             },
@@ -790,6 +811,22 @@ async def test_multitenant_a2a_rls_cli_schema_ownership_hops_audit_and_revocatio
             },
         )
         assert r_revoked.status_code == 403
+
+        # ── 8d) Verify migration 204 seeded platform_triage role_permissions in real PG16 ──
+        from robothor.engine import permissions
+
+        permissions.invalidate_permission_cache()
+        for allowed_tool in (
+            "jira_search",
+            "jira_create_issue",
+            "create_task",
+            "update_task",
+            "resolve_task",
+        ):
+            assert (
+                permissions.check_tool_permission("platform_triage", tenant_b, allowed_tool) is None
+            )
+        assert permissions.check_tool_permission("platform_triage", tenant_b, "exec") is not None
     finally:
         active_disp = disp_mod.get_dispatcher()
         if active_disp is not None and active_disp._active_tasks:

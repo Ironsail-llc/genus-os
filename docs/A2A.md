@@ -214,8 +214,11 @@ Policy invariants enforced on every handoff:
   (`/api/a2a/v1/callback`), never to caller-supplied headers or metadata.
 - **Cross-tenant escalations**: When an agent's `escalates_to` names a
   cross-tenant target (`parent:<agent>` or `<tenant>:<agent>`), `escalate_case`
-  delegates via `a2a_delegate` using a structured `data`-only payload and
-  `skill="escalate"` so default `non_phi` grants admit escalations cleanly.
+  delegates via `a2a_delegate` with `skill="escalate"` and a structured `data`
+  payload carrying `summary`, `case`, `tags`, `caseKey`, `personId`, and
+  `companyId`. Because `summary` and `case` carry free-text context, cross-tenant
+  `escalate_case` from a regulated tenant requires a `phi` grant with
+  `--required-attestations baa` rather than a `non_phi` grant.
 
 ### Managing Grants & Regulated Tenants via CLI
 
@@ -226,18 +229,18 @@ genus tenant set-phi tenant-a --contains-phi true
 
 genus tenant grant-handoff \
   --source-tenant tenant-a \
-  --target-tenant tenant-root \
-  --direction child_to_parent \
+  --target-tenant tenant-b \
+  --direction sibling \
   --allowed-caller-agents agent-alpha \
-  --allowed-target-agents main \
-  --allowed-skills escalate \
+  --allowed-target-agents platform-triage \
+  --allowed-skills file-platform-bug \
   --data-classification non_phi \
-  --input-schema '{"type":"object","properties":{"category":{"type":"string","enum":["billing","ops"]},"correlation_ref":{"type":"string","format":"uuid"}},"required":["category","correlation_ref"],"additionalProperties":false}' \
+  --input-schema '{"type":"object","properties":{"component":{"type":"string","enum":["bridge","engine","ui","auth"]},"severity":{"type":"string","enum":["low","medium","high","critical"]},"error_code":{"type":"string","pattern":"^[A-Z0-9_.-]{2,64}$"},"correlation_ref":{"type":"string","format":"uuid"}},"required":["component","severity","error_code","correlation_ref"],"additionalProperties":false}' \
   --allow-unattended \
   --max-rpm 30
 
 genus tenant list-handoffs --json
-genus tenant revoke-handoff --source-tenant tenant-a --target-tenant tenant-root --direction child_to_parent
+genus tenant revoke-handoff --source-tenant tenant-a --target-tenant tenant-b --direction sibling
 ```
 
 ### Bridge Multi-Tenant A2A Surface

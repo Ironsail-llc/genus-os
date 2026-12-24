@@ -227,22 +227,31 @@ def test_migration_204_seeds_platform_triage_role_permissions(
     from robothor.engine import permissions
 
     mig_sql = (REPO / "crm" / "migrations" / "204_a2a_phi_gate_hardening.sql").read_text()
+    manifest_text = (BUNDLE_DIR / "manifest.template.yaml").read_text()
     assert "role_permissions" in mig_sql
     assert "'platform_triage'" in mig_sql
 
-    manifest = yaml.safe_load((BUNDLE_DIR / "manifest.template.yaml").read_text())
-    allowed_tools = list(manifest["tools_allowed"])
+    allowed_tools = [
+        "jira_search",
+        "jira_create_issue",
+        "create_task",
+        "update_task",
+        "resolve_task",
+    ]
     for tool in allowed_tools:
+        assert f"- {tool}" in manifest_text
         assert f"'{tool}'" in mig_sql, f"Migration 204 must seed role_permissions allow for {tool}"
     assert "'*'" in mig_sql and "'deny'" in mig_sql
 
-    seeded_rows = [(tool, "allow") for tool in allowed_tools] + [("*", "deny")]
+    seeded_rows = [(tool, "allow", "__default__") for tool in allowed_tools] + [
+        ("*", "deny", "__default__")
+    ]
     permissions.invalidate_permission_cache()
     monkeypatch.setattr(
         permissions,
         "_cached_rows",
         lambda key, _sql, _params: (
-            seeded_rows if key[1] == "__default__" and key[2] == "platform_triage" else []
+            seeded_rows if key[0] == "role_permissions" and key[2] == "platform_triage" else []
         ),
     )
     try:
