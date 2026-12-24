@@ -723,7 +723,7 @@ async def test_multitenant_a2a_rls_cli_schema_ownership_hops_audit_and_revocatio
         )
         assert hop4_resp.status_code == 409
 
-        # ── 8b-2) Target-tenant PHI callee-response gating on non_phi grant ──
+        # ── 8b-2) Target-tenant PHI callee-response redaction on non_phi grant ──
         assert cmd_tenant(_parse_cli("set-phi", tenant_b, "--contains-phi", "true")) == 0
         assert bridge_a2a_router._tenant_is_phi(tenant_b) is True
         r_target_phi_text = await bridge_client.post(
@@ -745,8 +745,17 @@ async def test_multitenant_a2a_rls_cli_schema_ownership_hops_audit_and_revocatio
                 },
             },
         )
-        assert r_target_phi_text.status_code == 422
-        assert r_target_phi_text.json()["error"] == "non_phi_response_contains_text"
+        assert r_target_phi_text.status_code == 200
+        redacted_task = r_target_phi_text.json()["task"]
+        _assert_valid_a2a_sdk_task(redacted_task)
+        assert redacted_task["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert "Defect triaged and closed." not in str(redacted_task)
+        assert redacted_task["artifacts"] == []
+        assert all(
+            p.get("data") is not None and p.get("text") is None
+            for m in redacted_task["history"]
+            for p in m.get("parts") or []
+        )
         assert cmd_tenant(_parse_cli("set-phi", tenant_b, "--contains-phi", "false")) == 0
 
         # ── 8c) Immediate revocation -> 403 ──
