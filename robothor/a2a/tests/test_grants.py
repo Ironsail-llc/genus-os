@@ -137,6 +137,18 @@ class TestGrantValidation:
                 data_classification="top_secret",
             )
 
+    def test_non_phi_grant_rejects_missing_input_schema(self) -> None:
+        with pytest.raises(HandoffGrantError, match="input_schema"):
+            validate_grant_spec(
+                from_tenant_id="tenant-a",
+                to_tenant_id="tenant-b",
+                direction="sibling",
+                allowed_caller_agents=["agent-alpha"],
+                allowed_target_agents=["agent-beta"],
+                data_classification="non_phi",
+                input_schema=None,
+            )
+
     def test_non_phi_grant_requires_additional_properties_false_and_valid_json_schema(self) -> None:
         # Missing additionalProperties: false rejected for non_phi
         with pytest.raises(HandoffGrantError, match="additionalProperties"):
@@ -531,6 +543,22 @@ class TestEvaluateHandoff:
             message_classification="phi",
         )
         assert d_phi_ok.allowed is True
+
+    def test_evaluate_handoff_fails_closed_when_non_phi_grant_has_no_input_schema(self) -> None:
+        schemaless_grant = _make_grant(data_classification="non_phi", input_schema=None)
+        decision = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=schemaless_grant,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[{"count": 1}],
+        )
+        assert decision.allowed is False
+        assert decision.reason.startswith("non_phi_schema_required:")
 
     def test_non_phi_pinned_input_and_reply_schema_enforcement(self) -> None:
         input_schema = {

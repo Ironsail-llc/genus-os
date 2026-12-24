@@ -653,6 +653,38 @@ class TestBridgeA2ARouting:
             assert r_reply_blocked.status_code == 422
             assert r_reply_blocked.json()["error"] == "non_phi_replies_disabled"
 
+    def test_bridge_returns_422_non_phi_schema_required_when_grant_lacks_input_schema(
+        self, strict_auth
+    ) -> None:
+        client = TestClient(app)
+        schemaless_grant = _grant(
+            data_classification="non_phi",
+            input_schema=None,
+            max_rpm=10,
+        )
+
+        async def _fake_engine(method, path, **kwargs):
+            return 200, {"task": _sample_task(REMOTE_TASK_ID).to_wire_dict()}
+
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=schemaless_grant),
+            patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
+            patch("routers.a2a._tenant_is_phi", return_value=False),
+            patch("routers.a2a.audited"),
+        ):
+            r = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {"role": "ROLE_USER", "parts": [{"data": {"count": 1}}]},
+                },
+            )
+            assert r.status_code == 422
+            assert r.json()["error"] == "non_phi_schema_required"
+
     def test_cross_tenant_reply_propagates_wait_seconds_timeout_to_engine_request(
         self, strict_auth
     ) -> None:
