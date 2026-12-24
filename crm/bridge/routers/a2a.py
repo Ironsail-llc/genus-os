@@ -1046,13 +1046,18 @@ async def proxy_cross_tenant_cancel(task_id: str, request: Request) -> JSONRespo
         raise HTTPException(status_code=403, detail="caller agent not permitted by grant")
 
     corr = _correlation_id(request)
-    forward_body = {
-        k: v for k, v in body.items() if k not in {"targetTenant", "target_tenant", "reason"}
-    }
-    if body.get("reason"):
-        meta = dict(forward_body.get("metadata") or {})
-        meta.setdefault("reason", str(body["reason"]))
-        forward_body["metadata"] = meta
+    if grant.data_classification == "non_phi":
+        # Never forward caller free-text `reason` or arbitrary metadata across a
+        # non_phi boundary (callee would persist `reason` into `status_message`).
+        forward_body: dict[str, Any] = {"metadata": {}}
+    else:
+        forward_body = {
+            k: v for k, v in body.items() if k not in {"targetTenant", "target_tenant", "reason"}
+        }
+        if body.get("reason"):
+            meta = dict(forward_body.get("metadata") or {})
+            meta.setdefault("reason", str(body["reason"]))
+            forward_body["metadata"] = meta
 
     status, answer = await _engine_client.engine_request(
         "POST",

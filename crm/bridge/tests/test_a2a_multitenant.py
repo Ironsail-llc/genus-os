@@ -1525,3 +1525,53 @@ class TestEndToEndMultiCellAuditCorrelation:
                 f"Missing {required_event} in captured audit events: {list(by_type)}"
             )
             assert by_type[required_event]["details"]["correlation_id"] == corr_id
+
+
+def test_non_phi_cancel_strips_caller_reason_and_arbitrary_metadata(strict_auth) -> None:
+    """On non_phi grants, :cancel must drop caller free-text reason and metadata."""
+    client = TestClient(app)
+    grant = _grant(
+        from_tenant_id=CHILD_A,
+        to_tenant_id=ROOT,
+        direction="child_to_parent",
+        allowed_caller_agents=("agent-alpha",),
+        allowed_target_agents=("agent-beta",),
+        allowed_skills=("file-platform-bug",),
+        data_classification="non_phi",
+        input_schema={
+            "type": "object",
+            "properties": {"category": {"type": "string", "enum": ["defect"]}},
+            "required": ["category"],
+            "additionalProperties": False,
+        },
+        allow_unattended=True,
+    )
+    forwarded: list[dict[str, Any]] = []
+
+    async def _fake_engine(method, path, **kwargs):
+        forwarded.append({"method": method, "path": path, **kwargs})
+        canceled = _sample_task(
+            REMOTE_TASK_ID,
+            status=TaskStatus(state=TaskState.TASK_STATE_CANCELED, timestamp=datetime.now(UTC)),
+        )
+        return 200, canceled.to_wire_dict()
+
+    with (
+        patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+        patch("routers.a2a._tenant_is_phi", return_value=False),
+        patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
+        patch("routers.a2a.audited"),
+    ):
+        resp = client.post(
+            f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:cancel",
+            headers=_service_headers(CHILD_A, "agent-alpha"),
+            json={
+                "targetTenant": ROOT,
+                "reason": "sensitive free-text cancel reason must not cross non_phi boundary",
+                "metadata": {"free_text_key": "must-be-dropped"},
+            },
+        )
+
+    assert resp.status_code == 200
+    assert len(forwarded) == 1
+    assert forwarded[0]["json"] == {"metadata": {}}
