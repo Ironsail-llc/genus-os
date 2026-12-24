@@ -40,7 +40,9 @@ INSERT INTO role_permissions (tenant_id, role, tool_pattern, access)
 SELECT '__default__', 'platform_triage', tool, 'allow'
 FROM unnest(ARRAY[
     'jira_search',
+    'jira_get_issue',
     'jira_create_issue',
+    'jira_add_comment',
     'create_task',
     'update_task',
     'resolve_task'

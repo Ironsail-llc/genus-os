@@ -133,10 +133,14 @@ def test_install_renders_clean_manifest_instructions_and_passes_schema(
     ]
     assert engine_issues == [], f"Engine manifest schema issues: {engine_issues}"
 
-    # Verify instructions carry dedup + non-PHI contract guidance
+    # Verify instructions carry one-open-bug dedup, comment, status-check, & non-PHI contract guidance
     for expected_token in (
         "jira_search",
+        "jira_get_issue",
         "jira_create_issue",
+        "jira_add_comment",
+        "check-platform-bug",
+        "statusCategory != Done",
         "correlation_ref",
         "component",
         "severity",
@@ -170,7 +174,9 @@ def test_install_with_default_variables_and_verify_least_privilege_and_a2a_card(
     # Least-privilege tools_allowed
     assert cfg.tools_allowed == [
         "jira_search",
+        "jira_get_issue",
         "jira_create_issue",
+        "jira_add_comment",
         "create_task",
         "update_task",
         "resolve_task",
@@ -189,19 +195,25 @@ def test_install_with_default_variables_and_verify_least_privilege_and_a2a_card(
     assert cfg.a2a.exposed is True
     assert cfg.a2a.visibility == "org"
     assert cfg.a2a.accepts_from == ()
-    assert len(cfg.a2a.skills) == 1
+    assert len(cfg.a2a.skills) == 2
+    skill_ids = [s.id for s in cfg.a2a.skills]
+    assert skill_ids == ["file-platform-bug", "check-platform-bug"]
     skill = cfg.a2a.skills[0]
     assert skill.id == "file-platform-bug"
     assert skill.name == "File Platform Bug"
     assert skill.tags == ("engineering", "triage", "bugs")
     assert skill.input_modes == ("application/json",)
     assert skill.output_modes == ("application/json",)
+    check_skill = cfg.a2a.skills[1]
+    assert check_skill.id == "check-platform-bug"
+    assert check_skill.input_modes == ("application/json",)
+    assert check_skill.output_modes == ("application/json",)
 
     # Compiled AgentCard passes strict a2a-sdk v1.0 protobuf validation
     card = compile_agent_card(cfg, base_url="https://engine.example.com", tenant_id="tenant-a")
     wire = card.to_wire_dict()
     assert wire["name"] == "Platform Triage"
-    assert wire["skills"][0]["id"] == "file-platform-bug"
+    assert [s["id"] for s in wire["skills"]] == ["file-platform-bug", "check-platform-bug"]
     assert wire["skills"][0]["tags"] == ["engineering", "triage", "bugs"]
     assert wire["skills"][0]["inputModes"] == ["application/json"]
     assert wire["skills"][0]["outputModes"] == ["application/json"]
@@ -233,7 +245,9 @@ def test_migration_204_seeds_platform_triage_role_permissions(
 
     allowed_tools = [
         "jira_search",
+        "jira_get_issue",
         "jira_create_issue",
+        "jira_add_comment",
         "create_task",
         "update_task",
         "resolve_task",

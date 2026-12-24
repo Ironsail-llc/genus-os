@@ -1,6 +1,6 @@
 id: platform-triage
 name: Platform Triage
-description: Intakes structured non-PHI platform defect reports via A2A, deduplicates by correlation reference, and files engineering bug tickets
+description: Intakes structured non-PHI platform defect reports via A2A, keeps one open engineering bug per error_code + component (adding new correlation references as comments), and checks bug status
 version: "{{ version }}"
 department: engineering
 role: platform_triage
@@ -20,8 +20,14 @@ a2a:
   skills:
     - id: file-platform-bug
       name: File Platform Bug
-      description: Intake structured non-PHI platform defect reports, deduplicate by correlation_ref, and file an engineering bug ticket.
+      description: Intake structured non-PHI platform defect reports, keep one open engineering bug per error_code + component, and append new correlation_ref occurrences as comments.
       tags: [engineering, triage, bugs]
+      input_modes: [application/json]
+      output_modes: [application/json]
+    - id: check-platform-bug
+      name: Check Platform Bug Status
+      description: Return the structured non-PHI status and resolution state of an existing engineering bug ticket by key.
+      tags: [engineering, triage, status]
       input_modes: [application/json]
       output_modes: [application/json]
 
@@ -37,7 +43,9 @@ delivery:
 
 tools_allowed:
   - jira_search
+  - jira_get_issue
   - jira_create_issue
+  - jira_add_comment
   - create_task
   - update_task
   - resolve_task
