@@ -40,7 +40,7 @@ def _grant(**overrides: Any) -> HandoffGrant:
         "allowed_caller_agents": ("agent-alpha",),
         "allowed_target_agents": ("agent-beta",),
         "allowed_skills": (),
-        "data_classification": "standard",
+        "data_classification": "phi",
         "required_attestations": (),
         "allow_unattended": True,
         "max_rpm": 30,
@@ -76,6 +76,7 @@ def strict_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GENUS_INSECURE_DEV_MODE", "false")
     monkeypatch.setenv("ROBOTHOR_BRIDGE_HOST", "0.0.0.0")
     monkeypatch.setattr("routers._operator.PLATFORM_TENANT", ROOT)
+    monkeypatch.setattr("routers.a2a._tenant_is_phi", lambda _tid: False)
 
 
 def _service_headers(
@@ -222,7 +223,7 @@ class TestBridgeA2ARouting:
         client = TestClient(app)
         grant = _grant(
             required_attestations=("baa",),
-            data_classification="standard",
+            data_classification="phi",
         )
         forwarded: list[dict[str, Any]] = []
         audit_calls: list[dict[str, Any]] = []
@@ -525,6 +526,12 @@ class TestBridgeA2ARouting:
             input_schema={
                 "type": "object",
                 "properties": {"quarter": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            reply_schema={
+                "type": "object",
+                "properties": {"quarter": {"type": "string"}},
+                "required": ["quarter"],
                 "additionalProperties": False,
             },
             allow_input_required=True,
@@ -943,7 +950,7 @@ class TestBridgeA2ARouting:
         self, strict_auth
     ) -> None:
         client = TestClient(app)
-        grant = _grant(data_classification="standard", max_rpm=10)
+        grant = _grant(data_classification="phi", max_rpm=10)
         seen: list[dict[str, Any]] = []
 
         async def _fake_engine(method, path, **kwargs):
@@ -969,7 +976,7 @@ class TestBridgeA2ARouting:
         assert len(seen) == 1
         assert seen[0]["timeout"] == 105.0
 
-    def test_bridge_enforces_pinned_input_schema_on_standard_grant(self, strict_auth) -> None:
+    def test_bridge_enforces_pinned_input_schema_on_phi_grant(self, strict_auth) -> None:
         client = TestClient(app)
         schema = {
             "type": "object",
@@ -977,7 +984,7 @@ class TestBridgeA2ARouting:
             "required": ["count"],
             "additionalProperties": False,
         }
-        grant = _grant(data_classification="standard", input_schema=schema, max_rpm=10)
+        grant = _grant(data_classification="phi", input_schema=schema, max_rpm=10)
 
         async def _fake_engine(method, path, **kwargs):
             return 200, {"task": _sample_task(REMOTE_TASK_ID).to_wire_dict()}
@@ -1012,7 +1019,7 @@ class TestBridgeA2ARouting:
 
     def test_message_send_rejects_non_numeric_wait_seconds_with_422(self, strict_auth) -> None:
         client = TestClient(app)
-        grant = _grant(data_classification="standard")
+        grant = _grant(data_classification="phi")
 
         with (
             patch("robothor.a2a.grants.get_active_grant", return_value=grant),
@@ -1069,7 +1076,7 @@ class TestBridgeA2ARouting:
     ) -> None:
         """Bridge must never forward Host-derived X-A2A-Callback-Url or caller pushCallbackUrl."""
         client = TestClient(app)
-        grant = _grant(data_classification="standard")
+        grant = _grant(data_classification="phi")
         forwarded: list[dict[str, Any]] = []
 
         async def _fake_engine(method, path, **kwargs):

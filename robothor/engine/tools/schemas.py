@@ -3270,7 +3270,7 @@ _ESCALATION_SCHEMAS: dict[str, dict[str, Any]] = {
                     },
                     "data_classification": {
                         "type": "string",
-                        "enum": ["non_phi", "standard", "phi"],
+                        "enum": ["non_phi", "phi"],
                         "description": "Optional data classification declaration for cross-tenant escalations (required from regulated tenants on non_phi grants)",
                     },
                 },
@@ -6528,7 +6528,7 @@ _A2A_SCHEMAS: dict[str, dict[str, Any]] = {
                     },
                     "data_classification": {
                         "type": "string",
-                        "enum": ["non_phi", "phi", "standard"],
+                        "enum": ["non_phi", "phi"],
                         "description": "Optional data classification declaration for cross-tenant handoffs",
                     },
                 },
@@ -6576,7 +6576,7 @@ _A2A_SCHEMAS: dict[str, dict[str, Any]] = {
                     },
                     "data_classification": {
                         "type": "string",
-                        "enum": ["non_phi", "standard", "phi"],
+                        "enum": ["non_phi", "phi"],
                         "description": "Optional data classification declaration for cross-tenant replies",
                     },
                 },

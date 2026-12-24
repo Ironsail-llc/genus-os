@@ -160,28 +160,36 @@ Policy invariants enforced on every handoff:
   identifiers (no `*`, `?`, `[`, or `]`).
 - **Attestations**: Bridge attaches `GENUS_ORG_REMOTE_ATTESTATIONS` and checks
   that `required_attestations` is a subset of presented attestations.
-- **Data classification & pinned JSON Schemas**: `data_classification`
-  (`non_phi`, `standard`, or `phi`) restricts payload flow. A `non_phi` grant
-  enforces system-level part validation on caller-to-callee messages (callee
-  output is returned as text): it accepts **only** structured `data` parts
-  (rejecting any message containing `text`, `url`, or `raw` parts with
-  `non_phi_structured_data_only`, regardless of caller-supplied metadata
-  labels), refuses payloads marked `phi`, and requires explicit `non_phi`
-  declaration from regulated tenants (tenants marked via
-  `genus tenant set-phi <tenant_id> --contains-phi true`, which sets
-  `{"contains_phi": true}` in `crm_tenants.settings`; callers from regulated
-  tenants must explicitly pass `data_classification="non_phi"` on
-  `a2a_delegate`, `a2a_reply`, or `escalate_case`, or use a `phi` grant).
-  Every `non_phi` grant **requires** a closed Draft 2020-12 JSON Schema
-  (`--input-schema` with `"additionalProperties": false`); creating a `non_phi`
-  grant without `input_schema` is rejected, and runtime evaluation fails closed
-  with HTTP `422` (`non_phi_schema_required`) if a `non_phi` grant lacks one.
-  Pinned `input_schema` and `reply_schema` validate structured `data` parts
-  across **all** grant classifications (`non_phi`, `standard`, and `phi`) so
-  unknown fields or unapproved values fail closed with HTTP `422`
-  (`non_phi_schema_violation` / `schema_violation`). On `non_phi` grants
-  without a `reply_schema`, multi-turn replies are disabled by default
-  (`non_phi_replies_disabled`) unless `--allow-input-required` is set.
+- **Data classification, BAA attestation & pinned JSON Schemas**:
+  `data_classification` accepts only `non_phi` or `phi`.
+  - A `non_phi` grant enforces system-level part validation on caller-to-callee
+    messages: it accepts **only** structured `data` parts (rejecting any message
+    containing `text`, `url`, or `raw` parts with `non_phi_structured_data_only`,
+    regardless of caller-supplied metadata labels), refuses payloads marked
+    `phi`, and requires explicit `non_phi` declaration from regulated tenants
+    (tenants marked via `genus tenant set-phi <tenant_id> --contains-phi true`,
+    which sets `{"contains_phi": true}` in `crm_tenants.settings`; callers from
+    regulated tenants must explicitly pass `data_classification="non_phi"` on
+    `a2a_delegate`, `a2a_reply`, or `escalate_case`, or use a `phi` grant).
+    Every `non_phi` grant **requires** a closed Draft 2020-12 JSON Schema
+    (`--input-schema` with `"additionalProperties": false`); creating a
+    `non_phi` grant without `input_schema` is rejected, and runtime evaluation
+    fails closed with HTTP `422` (`non_phi_schema_required`) if a `non_phi`
+    grant lacks one. Multi-turn replies on `non_phi` grants require a closed
+    `--reply-schema` (setting `--allow-input-required` without `--reply-schema`
+    is rejected, and runtime replies without a `reply_schema` fail closed with
+    `non_phi_replies_disabled`). When the **target** tenant is regulated
+    (`contains_phi: true`), Bridge also gates callee responses across send,
+    status, reply, and callback paths, rejecting free-text / `url` / `raw`
+    callee output with HTTP `422` (`non_phi_response_contains_text`) while
+    allowing structured `data`-only responses; non-regulated targets continue
+    returning normal text output.
+  - A `phi` grant touching any regulated tenant (source or target) **requires**
+    `'baa'` in `required_attestations` (rejected at creation and denied at
+    runtime with HTTP `403` `phi_grant_requires_baa_attestation`). Pinned
+    `input_schema` and `reply_schema` are validated across both `non_phi` and
+    `phi` grants, failing closed with HTTP `422` (`non_phi_schema_violation` /
+    `schema_violation`).
 - **Target `accepts_from` allowlist**: For cross-tenant inbound callers,
   `a2a.accepts_from` matches tenant-qualified `<tenant>:<agent>` entries (never
   bare local agent names); an empty `accepts_from` list accepts any caller

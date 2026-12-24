@@ -915,6 +915,12 @@ class TestRound1ReviewHardening:
                 "required": ["summary", "case"],
                 "additionalProperties": False,
             },
+            reply_schema={
+                "type": "object",
+                "properties": {"confirmed": {"type": "boolean"}},
+                "required": ["confirmed"],
+                "additionalProperties": False,
+            },
             allow_input_required=True,
             allow_unattended=True,
             max_rpm=30,

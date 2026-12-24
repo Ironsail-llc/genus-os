@@ -1643,7 +1643,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tenant_grant_handoff.add_argument(
         "--data-classification",
         default="non_phi",
-        choices=["non_phi", "phi", "standard"],
+        choices=["non_phi", "phi"],
         help="Maximum permitted data classification (default: non_phi)",
     )
     tenant_grant_handoff.add_argument(
@@ -1659,7 +1659,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tenant_grant_handoff.add_argument(
         "--allow-input-required",
         action="store_true",
-        help="Allow multi-turn replies on non_phi grants when no reply_schema is set",
+        help="Allow multi-turn replies (requires a closed --reply-schema on non_phi grants)",
     )
     tenant_grant_handoff.add_argument(
         "--allow-unattended",
