@@ -1069,22 +1069,43 @@ async def _reject_task(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
 async def _send_notification(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from robothor.crm.dal import send_notification
 
+    from_agent = args.get("fromAgent", ctx.agent_id)
+    to_agent = args.get("toAgent", "")
+    notification_type = args.get("notificationType", "")
+
     nid = await asyncio.to_thread(
         send_notification,
-        from_agent=args.get("fromAgent", ctx.agent_id),
-        to_agent=args.get("toAgent", ""),
-        notification_type=args.get("notificationType", ""),
+        from_agent=from_agent,
+        to_agent=to_agent,
+        notification_type=notification_type,
         subject=args.get("subject", ""),
         body=args.get("body"),
         metadata=args.get("metadata"),
         task_id=args.get("taskId"),
         tenant_id=ctx.tenant_id,
     )
-    return (
-        {"id": nid, "subject": args.get("subject", "")}
-        if nid
-        else {"error": "Failed to send notification"}
-    )
+    if nid:
+        try:
+            from robothor.events.bus import publish
+
+            await asyncio.to_thread(
+                publish,
+                "agent",
+                "notification.sent",
+                {
+                    "notification_id": nid,
+                    "from_agent": from_agent,
+                    "to_agent": to_agent,
+                    "type": notification_type,
+                    "tenant_id": ctx.tenant_id,
+                },
+                source="engine",
+                tenant_id=ctx.tenant_id,
+            )
+        except Exception as e:
+            logger.debug("Best-effort notification.sent event publish failed: %s", e)
+        return {"id": nid, "subject": args.get("subject", "")}
+    return {"error": "Failed to send notification"}
 
 
 @_handler("get_inbox")

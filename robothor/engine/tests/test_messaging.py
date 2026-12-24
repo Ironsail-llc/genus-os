@@ -100,6 +100,73 @@ class TestAgentMessenger:
         assert '"key": "val"' in cur.execute.call_args[0][1][5]
 
 
+class TestMessengerAudit:
+    def _mock_conn(self, message_id="11111111-1111-1111-1111-111111111111", fail=False):
+        conn = MagicMock()
+        cur = MagicMock()
+        if fail:
+            cur.execute.side_effect = RuntimeError("db down")
+        cur.fetchone.return_value = [message_id]
+        conn.cursor.return_value = cur
+        cm = MagicMock()
+        cm.__enter__ = MagicMock(return_value=conn)
+        cm.__exit__ = MagicMock(return_value=False)
+        return cm, conn, cur
+
+    def test_send_emits_ipc_message_audit_without_raw_content(self, monkeypatch):
+        cm, _, _ = self._mock_conn(message_id="msg-uuid-1")
+        monkeypatch.setattr("robothor.db.connection.get_connection", lambda **_kw: cm)
+        submitted: list[tuple] = []
+        writer = MagicMock()
+        writer.submit.side_effect = lambda fn, *a, **kw: submitted.append((fn, a, kw))
+        monkeypatch.setattr("robothor.engine.event_writer.get_event_writer", lambda: writer)
+
+        secret_body = "sensitive-payload-must-not-appear-in-audit"
+        m = AgentMessenger(redis_client=False)
+        assert (
+            m.send(
+                "agent-alpha",
+                "agent-beta",
+                secret_body,
+                team_id="team-1",
+                tenant_id="tenant-a",
+            )
+            is True
+        )
+
+        assert len(submitted) == 1
+        _fn, _args, kw = submitted[0]
+        assert kw["event_type"] == "ipc.message"
+        assert kw["tenant_id"] == "tenant-a"
+        details = kw["details"]
+        assert details["from_agent"] == "agent-alpha"
+        assert details["to_agent"] == "agent-beta"
+        assert details["team_id"] == "team-1"
+        assert details["message_id"] == "msg-uuid-1"
+        assert details["content_length"] == len(secret_body)
+        assert secret_body not in repr(kw)
+
+    def test_failed_send_does_not_emit_audit(self, monkeypatch):
+        cm, _, _ = self._mock_conn(fail=True)
+        monkeypatch.setattr("robothor.db.connection.get_connection", lambda **_kw: cm)
+        writer = MagicMock()
+        monkeypatch.setattr("robothor.engine.event_writer.get_event_writer", lambda: writer)
+
+        m = AgentMessenger(redis_client=False)
+        assert m.send("agent-alpha", "agent-beta", "hello", tenant_id="tenant-a") is False
+        writer.submit.assert_not_called()
+
+    def test_send_succeeds_even_if_audit_raises(self, monkeypatch):
+        cm, _, _ = self._mock_conn()
+        monkeypatch.setattr("robothor.db.connection.get_connection", lambda **_kw: cm)
+        writer = MagicMock()
+        writer.submit.side_effect = RuntimeError("audit down")
+        monkeypatch.setattr("robothor.engine.event_writer.get_event_writer", lambda: writer)
+
+        m = AgentMessenger(redis_client=False)
+        assert m.send("agent-alpha", "agent-beta", "hello", tenant_id="tenant-a") is True
+
+
 class TestMessengerSingleton:
     def test_init_and_get(self):
         from robothor.engine.messaging import get_messenger

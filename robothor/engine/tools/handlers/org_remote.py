@@ -100,6 +100,8 @@ def _audit(
     *,
     dry_run: bool = False,
     reason: str = "",
+    request_id: str | None = None,
+    correlation_id: str | None = None,
 ) -> None:
     from robothor.engine.tools.cross_tenant import audit_cross_tenant
 
@@ -113,6 +115,8 @@ def _audit(
         dry_run=dry_run,
         reason=reason,
         remote_tool=remote_tool,
+        request_id=request_id,
+        correlation_id=correlation_id,
     )
 
 
@@ -280,15 +284,18 @@ def _bridge_url(path: str) -> str:
     return get_service_url("bridge", path) or f"{get_config().bridge_url}{path}"
 
 
-def _headers(ctx: ToolContext) -> dict[str, str]:
+def _headers(ctx: ToolContext, *, correlation_id: str | None = None) -> dict[str, str]:
     from robothor.engine.tools.service_client import bridge_headers
 
-    return bridge_headers(
+    headers = bridge_headers(
         f"engine:{ctx.agent_id}",
         ctx.tenant_id,
         scopes=_BRIDGE_SCOPES,
         agent_id=ctx.agent_id,
     )
+    if correlation_id:
+        headers["X-Correlation-Id"] = correlation_id
+    return headers
 
 
 async def _send(
@@ -298,6 +305,7 @@ async def _send(
     *,
     params: dict[str, str] | None = None,
     body: dict[str, Any] | None = None,
+    correlation_id: str | None = None,
 ) -> tuple[int, Any]:
     """One request to the bridge: ``(status, body)``, or ``(0, exc)`` when none came back.
 
@@ -305,7 +313,7 @@ async def _send(
     """
     from robothor.http_clients import shared_async_client
 
-    headers = await asyncio.to_thread(_headers, ctx)
+    headers = await asyncio.to_thread(_headers, ctx, correlation_id=correlation_id)
     client = shared_async_client("service_client")
     try:
         response = await client.request(
@@ -389,22 +397,48 @@ def _failure(status: int, answer: Any, *, write: bool) -> tuple[dict[str, Any], 
     return result, "denied" if refused else "error"
 
 
-def _request_id() -> str:
-    """The home effect ledger's id for this write; a fresh one outside the ledger."""
-    from robothor.engine.runtime import effects
+def _correlation_id(ctx: ToolContext) -> str:
+    """Correlation id for cross-cell tracing: ctx -> active run -> fresh UUID."""
+    from robothor.tenancy.remote_contract import valid_correlation_id
 
-    record = effects.active_effect.get()
-    if record and record.get("id"):
-        return str(record["id"])
-    return uuid.uuid4().hex
+    ctx_cid = valid_correlation_id(getattr(ctx, "correlation_id", None))
+    if ctx_cid is not None:
+        return ctx_cid
+    run = _session_run(ctx)
+    run_cid = valid_correlation_id(getattr(run, "correlation_id", None))
+    if run_cid is not None:
+        return run_cid
+    return str(uuid.uuid4())
+
+
+def _request_id(*, write: bool) -> str:
+    """The home effect ledger's id for a write, else a fresh UUID."""
+    if write:
+        from robothor.engine.runtime import effects
+
+        record = effects.active_effect.get()
+        if record and record.get("id"):
+            return str(record["id"])
+    return str(uuid.uuid4())
 
 
 async def _call(name: str, args: dict[str, Any], ctx: ToolContext, access: str) -> dict[str, Any]:
     remote = _remote_name(args)
+    correlation_id = _correlation_id(ctx)
+    request_id = _request_id(write=access == ACCESS_WRITE)
     try:
         target = _admit(name, args, ctx, access)
     except _RefusalError as refused:
-        _audit(name, ctx, refused.target, "denied", remote, reason=str(refused.result["error"]))
+        _audit(
+            name,
+            ctx,
+            refused.target,
+            "denied",
+            remote,
+            reason=str(refused.result["error"]),
+            request_id=request_id,
+            correlation_id=correlation_id,
+        )
         return refused.result
 
     dry_run = access == ACCESS_WRITE and args.get("dry_run") is True
@@ -414,12 +448,15 @@ async def _call(name: str, args: dict[str, Any], ctx: ToolContext, access: str) 
         "args": args.get("args") or {},
         "access": access,
         "dry_run": dry_run,
-        "request_id": _request_id() if access == ACCESS_WRITE else None,
+        "request_id": request_id,
+        "correlation_id": correlation_id,
         "requested_by": _requested_by(ctx),
         "agent_id": ctx.agent_id,
     }
     try:
-        status, answer = await _send("POST", _CALL_PATH, ctx, body=body)
+        status, answer = await _send(
+            "POST", _CALL_PATH, ctx, body=body, correlation_id=correlation_id
+        )
     except BaseException as exc:
         # Cancelled mid-request, or a failure no answer describes: the call
         # may have reached the child. Audited, then left to the dispatcher.
@@ -431,6 +468,8 @@ async def _call(name: str, args: dict[str, Any], ctx: ToolContext, access: str) 
             remote,
             dry_run=dry_run,
             reason=f"interrupted ({type(exc).__name__}); the call may have reached the child",
+            request_id=request_id,
+            correlation_id=correlation_id,
         )
         raise
     if status == 200 and access == ACCESS_WRITE and not is_known_answer(answer):
@@ -445,6 +484,8 @@ async def _call(name: str, args: dict[str, Any], ctx: ToolContext, access: str) 
             remote,
             dry_run=dry_run,
             reason=_reason(result, status=status, outcome=outcome),
+            request_id=request_id,
+            correlation_id=correlation_id,
         )
         return {"tenant": target, "tool": args["tool"], **result}
 
@@ -507,6 +548,8 @@ async def _call(name: str, args: dict[str, Any], ctx: ToolContext, access: str) 
             if outcome == OUTCOME_ERROR
             else ""
         ),
+        request_id=request_id,
+        correlation_id=correlation_id,
     )
     return result
 
@@ -536,12 +579,19 @@ async def _org_tool_write(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
 
 
 async def _catalogue_of(
-    target: str, tool: str | None, ctx: ToolContext, remote: str | None
+    target: str,
+    tool: str | None,
+    ctx: ToolContext,
+    remote: str | None,
+    *,
+    correlation_id: str | None = None,
 ) -> dict[str, Any]:
     params = {"tenant": target, **({"tool": tool} if tool else {})}
-    status, answer = await _send("GET", _CATALOGUE_PATH, ctx, params=params)
+    status, answer = await _send(
+        "GET", _CATALOGUE_PATH, ctx, params=params, correlation_id=correlation_id
+    )
     if status == 200 and isinstance(answer, dict):
-        _audit(CATALOGUE_TOOL, ctx, target, "ok", remote)
+        _audit(CATALOGUE_TOOL, ctx, target, "ok", remote, correlation_id=correlation_id)
         return {"tenant_id": target, "status": "ok", **answer}
     result, outcome = _failure(status, answer, write=False)
     _audit(
@@ -551,6 +601,7 @@ async def _catalogue_of(
         outcome,
         remote,
         reason=_reason(result, status=status, outcome=outcome),
+        correlation_id=correlation_id,
     )
     return {"tenant_id": target, "status": "error", **result}
 
@@ -559,6 +610,7 @@ async def _org_tools(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from robothor.engine.tools.cross_tenant import reachable_tenants
 
     remote = _remote_name(args)
+    correlation_id = _correlation_id(ctx)
     try:
         target = _admit(CATALOGUE_TOOL, args, ctx, ACCESS_READ)
     except _RefusalError as refused:
@@ -569,15 +621,18 @@ async def _org_tools(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             "denied",
             remote,
             reason=str(refused.result["error"]),
+            correlation_id=correlation_id,
         )
         return refused.result
     tool = args.get("tool") if isinstance(args.get("tool"), str) else None
     if target:
-        return await _catalogue_of(target, tool, ctx, remote)
+        return await _catalogue_of(target, tool, ctx, remote, correlation_id=correlation_id)
     others = reachable_tenants(ctx)[1:]
     if not others:
         return {"tenants": [], "note": NO_REACH_NOTE}
-    entries = await asyncio.gather(*(_catalogue_of(t, None, ctx, None) for t in others))
+    entries = await asyncio.gather(
+        *(_catalogue_of(t, None, ctx, None, correlation_id=correlation_id) for t in others)
+    )
     return {"tenants": list(entries)}
 
 

@@ -51,6 +51,7 @@ def declare(
     bootstrap: bool = False,
     since: str = "legacy",
     governed: bool = False,
+    ge: int | float | None = None,
 ) -> Any:
     """Declare one setting.
 
@@ -94,6 +95,7 @@ def declare(
         default=default,
         description=description,
         validation_alias=AliasChoices(env, *aliases),
+        ge=ge,
         json_schema_extra={
             "env": env,
             "restart_required": restart_required,
@@ -1700,6 +1702,16 @@ class EngineSettings(SettingsGroup):
         "is read as that threshold.",
         restart_required=False,
         restart_units=(),
+        since="unreleased",
+    )
+    team_ttl_seconds: int = declare(
+        604800,
+        "ROBOTHOR_TEAM_TTL_SECONDS",
+        "Time-to-live in seconds applied to tenant-scoped team metadata and "
+        "scratchpad hashes in Redis on creation and scratchpad writes. Minimum "
+        "1 second; defaults to seven days (604800).",
+        ge=1,
+        restart_required=False,
         since="unreleased",
     )
 

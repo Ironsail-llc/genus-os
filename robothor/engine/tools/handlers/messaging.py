@@ -83,7 +83,7 @@ async def _handle_create_team(args: dict[str, Any], ctx: ToolContext) -> dict[st
     if ctx.agent_id and ctx.agent_id not in members:
         members.append(ctx.agent_id)
 
-    team = tm.create_team(team_id, members, objective)
+    team = tm.create_team(team_id, members, objective, tenant_id=ctx.tenant_id)
     if team is None:
         return {"error": "Failed to create team"}
 
@@ -109,7 +109,7 @@ async def _handle_team_scratchpad_write(args: dict[str, Any], ctx: ToolContext) 
     if not team_id or not key:
         return {"error": "team_id and key are required"}
 
-    ok = tm.scratchpad_write(team_id, key, value, agent_id=ctx.agent_id)
+    ok = tm.scratchpad_write(team_id, key, value, agent_id=ctx.agent_id, tenant_id=ctx.tenant_id)
     return {"written": ok, "team_id": team_id, "key": key}
 
 
@@ -126,7 +126,7 @@ async def _handle_team_scratchpad_read(args: dict[str, Any], ctx: ToolContext) -
         return {"error": "team_id is required"}
 
     key = args.get("key")  # None = read all
-    data = tm.scratchpad_read(team_id, key)
+    data = tm.scratchpad_read(team_id, key, tenant_id=ctx.tenant_id)
     return {"team_id": team_id, "data": data}
 
 
