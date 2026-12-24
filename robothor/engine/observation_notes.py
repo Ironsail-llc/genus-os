@@ -37,6 +37,7 @@ import logging
 from typing import Any
 
 from robothor.engine.act_observe import act_observe_note
+from robothor.engine.analytics import is_benchmark_run
 from robothor.engine.observation_ledger import LEDGER_ATTR, MAX_QUOTED, ledger_for
 
 logger = logging.getLogger(__name__)
@@ -300,7 +301,9 @@ def record_observation_verdicts(run: Any, session: Any, workspace: Any = None) -
         for root in roots:
             prune_run_spills(root, run_id)
 
-    if ledger is None:
+    if ledger is None or is_benchmark_run(  # a graded run is not promotion evidence
+        getattr(run, "trigger_detail", None), is_benchmark=getattr(run, "is_benchmark", False)
+    ):
         return
     truncation_mode = truncation_ledger_mode()
     if truncation_mode != "off":
