@@ -96,6 +96,19 @@ RETENTION_POLICY: OrderedDict[str, dict[str, Any]] = OrderedDict(
             "delphi_estimates",
             {"days": 90, "timestamp_col": "ts", "batch_size": 5000},
         ),
+        (
+            "a2a_tasks",
+            {
+                "days": 90,
+                "timestamp_col": "completed_at",
+                "batch_size": 1000,
+                "extra_where": (
+                    "state IN ('TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', "
+                    "'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED') "
+                    "AND completed_at IS NOT NULL"
+                ),
+            },
+        ),
         # ── Cool tier (180 days) — summary-level records ──
         # Parent tables last — CASCADE will take remaining children
         (

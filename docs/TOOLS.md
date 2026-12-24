@@ -3220,6 +3220,29 @@ file. What the agent reads is therefore also what the step row keeps —
 including the per-image token and cost ledger, which a head-and-tail cut would
 destroy.
 
+## A2A (Agent-to-Agent) delegation
+
+Four built-in tools implement [A2A v1.0](A2A.md) delegation between exposed
+agents:
+
+| Tool | Read-only? | What it does |
+|---|---|---|
+| `a2a_discover` | Yes | Lists locally exposed agents (`a2a.exposed: true`) and their advertised skills; filter by `tag`, `agent_id`, or `scope`. |
+| `a2a_delegate` | No | Creates a durable A2A task for `target` with `message`, optional structured `data`, `skill`, `context_id`, `reference_task_ids`, `idempotency_key`, and bounded `wait_seconds` (0–120). Timing out on `wait_seconds` returns the current `WORKING` task without cancelling background execution. |
+| `a2a_reply` | No | Appends a turn to an existing A2A task. Callers use it to answer `TASK_STATE_INPUT_REQUIRED`; callees use it with `state="TASK_STATE_INPUT_REQUIRED"` to request missing inputs mid-run. |
+| `a2a_task_status` | Yes unless `cancel=true` | Returns the task's current state, message history, and artifacts. Passing `cancel=true` aborts an in-flight task and transitions it to `TASK_STATE_CANCELED`. |
+
+### Choosing between `a2a_delegate`, `spawn_agent`, `create_task`, and `escalate_case`
+
+Pick the delegation mechanism that matches the lifecycle and contract you need:
+
+| You want | Use | Why |
+|---|---|---|
+| Durable, typed handoff to an exposed specialist agent with artifacts, idempotency, or multi-turn `INPUT_REQUIRED` back-and-forth | `a2a_delegate` (+ `a2a_reply`, `a2a_task_status`) | Persisted in `a2a_tasks` with an explicit state machine, structured artifacts, idempotency keys, and `a2a:task.updated` wake hooks. |
+| Fast in-tree sub-task inside the same run's budget and nesting tree | `spawn_agent` / `spawn_agents` | Shares the parent run's budget, cancellation, and trace tree; lightweight fan-out without a separate A2A contract. |
+| Tracked backlog work item visible to operators or scheduled worker loops | `create_task` | Lives on the CRM task board for asynchronous triage, planning beats, or human review (`requiresHuman: true`). |
+| Hand off an incident or policy exception to the manifest's designated escalation owner | `escalate_case` | Routes directly to `escalates_to` with standardized `escalation` tagging and operator visibility. |
+
 ## See also
 
 * [Agents](enterprise/04-agents.md) — manifests, and what an agent is allowed

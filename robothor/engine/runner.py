@@ -108,6 +108,7 @@ from robothor.engine.run_deadline import (
 from robothor.engine.run_finalizer import RunFinalizationMixin
 from robothor.engine.run_identity import _is_service_caller as _is_service_caller
 from robothor.engine.run_identity import (
+    apply_tenant_confinement,
     follow_up_preamble,
     resolve_run_identity_off_loop,
     seat_session,
@@ -563,8 +564,9 @@ class AgentRunner(
         execution_mode: bool = False,
         deep_plan: bool = False,
         tenant_id: str | None = None,
-        user_id: str = "",
+        user_id: str | None = "",
         user_role: str = "",
+        accessible_tenant_ids: tuple[str, ...] | None = None,
         identity: IdentityContext | None = None,
         live_inbox: LiveInbox | None = None,
         user_images: list[dict[str, Any]] | None = None,
@@ -600,8 +602,7 @@ class AgentRunner(
         # binding refuses, and the refusal arrives as an opaque
         # InsufficientPrivilege at INSERT time. See test_nested_run_tenant.py.
         resolved_tenant = tenant_id or current_tenant_scope() or self.config.tenant_id
-
-        readonly_mode, execution_mode, identity, user_id, user_role = await restored_context(
+        readonly_mode, execution_mode, identity, user_id_str, user_role = await restored_context(
             resume_from_run_id,
             agent_id,
             resolved_tenant,
@@ -609,7 +610,7 @@ class AgentRunner(
             readonly_mode,
             execution_mode,
             identity,
-            user_id,
+            user_id or "",
             user_role,
         )
 
@@ -627,7 +628,7 @@ class AgentRunner(
             agent_config,
             agent_id,
             trigger_type,
-            user_id,
+            user_id_str,
             user_role,
             spawn_context,
             _SYSTEM_TRIGGER_TYPES,
@@ -683,6 +684,7 @@ class AgentRunner(
             trigger_detail,
             resolved_tenant,
         )
+        apply_tenant_confinement(session.run, accessible_tenant_ids, resolved_tenant)
 
         # Build system prompt + warmup in parallel where possible.
         # Both involve sync I/O so we run them concurrently in the executor.
@@ -1505,7 +1507,7 @@ class AgentRunner(
         context_override: str | None = None,
         trigger_type: TriggerType = TriggerType.MANUAL,
         tenant_id: str | None = None,
-        user_id: str = "",
+        user_id: str | None = "",
         user_role: str = "",
         identity: IdentityContext | None = None,
     ) -> AgentRun:

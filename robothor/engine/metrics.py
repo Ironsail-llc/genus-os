@@ -301,3 +301,44 @@ def record_spend_usd(agent_id: str, cost_usd: float) -> None:
         SPEND_USD_TOTAL.labels(agent_id=str(agent_id or "unknown")).inc(float(cost_usd))
     except Exception:  # pragma: no cover - metrics are never load-bearing
         logger.debug("Could not record spend metric", exc_info=True)
+
+
+# ── A2A Protocol ────────────────────────────────────────────────────────
+
+A2A_TASKS_TOTAL = Counter(
+    "robothor_a2a_tasks_total",
+    "Total A2A tasks by agent, direction, and state",
+    ["agent_id", "direction", "state"],
+)
+
+A2A_TASK_DURATION = Histogram(
+    "robothor_a2a_task_duration_seconds",
+    "A2A task execution duration in seconds",
+    ["agent_id", "direction"],
+    buckets=[0.5, 1, 5, 15, 30, 60, 120, 300, 600],
+)
+
+
+def record_a2a_task(agent_id: str, direction: str, state: str) -> None:
+    """Increment the A2A task counter. Never raises."""
+    try:
+        A2A_TASKS_TOTAL.labels(
+            agent_id=str(agent_id or "unknown"),
+            direction=str(direction or "local"),
+            state=str(state or "TASK_STATE_UNSPECIFIED"),
+        ).inc()
+    except Exception:  # pragma: no cover - metrics are never load-bearing
+        logger.debug("Could not record A2A task metric", exc_info=True)
+
+
+def record_a2a_task_duration(agent_id: str, direction: str, duration_seconds: float) -> None:
+    """Observe an A2A task's execution duration in seconds. Never raises."""
+    if duration_seconds < 0:
+        return
+    try:
+        A2A_TASK_DURATION.labels(
+            agent_id=str(agent_id or "unknown"),
+            direction=str(direction or "local"),
+        ).observe(float(duration_seconds))
+    except Exception:  # pragma: no cover - metrics are never load-bearing
+        logger.debug("Could not record A2A task duration metric", exc_info=True)

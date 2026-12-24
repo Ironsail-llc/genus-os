@@ -40,6 +40,7 @@ def _default_tenant() -> str:
 
 
 from middleware import BridgeMiddleware
+from routers.a2a import router as a2a_router
 from routers.agent_manifests import router as agent_manifests_router
 from routers.agent_operator_instructions import router as agent_operator_instructions_router
 from routers.agent_tools import router as agent_tools_router
@@ -245,6 +246,7 @@ app.include_router(settings_router)
 app.include_router(secrets_router)
 app.include_router(fleet_router)
 app.include_router(runs_router)
+app.include_router(a2a_router)
 app.include_router(system_health_router)
 # journald, for an operator who is not on the box. Beside system_health because
 # both answer "what is this appliance doing right now" — one as numbers, one as

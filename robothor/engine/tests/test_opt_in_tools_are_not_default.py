@@ -67,6 +67,7 @@ def test_tools_denied_still_beats_an_explicit_request(registry):
 def test_the_opt_in_list_cannot_drift_from_the_sales_package():
     """A hand-maintained name list drifted once already (2026-08-22)."""
     from robothor.engine.tools.constants import (
+        A2A_OPT_IN_TOOLS,
         CLAUDE_CODE_TOOLS,
         DATADOG_TOOLS,
         GITHUB_REVIEW_WRITE_TOOLS,
@@ -80,6 +81,7 @@ def test_the_opt_in_list_cannot_drift_from_the_sales_package():
     assert set(SALES_SCHEMAS) < OPT_IN_TOOLS
     assert OPT_IN_TOOLS - set(SALES_SCHEMAS) == (
         {"web_render"}
+        | A2A_OPT_IN_TOOLS
         | CLAUDE_CODE_TOOLS
         | DATADOG_TOOLS
         | GITHUB_REVIEW_WRITE_TOOLS

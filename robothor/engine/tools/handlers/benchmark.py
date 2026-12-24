@@ -357,6 +357,10 @@ _BENCHMARK_EXCLUDED_TOOLS: frozenset[str] = _BENCHMARK_WITHHELD_READS | frozense
         # Task-system writes beyond the sandbox CRM set.
         "approve_task",
         "reject_task",
+        # A2A delegation spawns live agent runs and mutates task state.
+        "a2a_delegate",
+        "a2a_reply",
+        "a2a_task_status",
         # Starts another agent through its task.assigned hook.
         "escalate_case",
         # Durable goals can schedule real work outside the benchmark sandbox.

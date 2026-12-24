@@ -372,6 +372,11 @@ def _mount_subsystem_routers(
 
     register_breakers(app)
 
+    # A2A v1.0 HTTP+SSE protocol server and process-wide task dispatcher.
+    from robothor.engine.a2a_server import register as register_a2a
+
+    register_a2a(app, config, runner)
+
 
 async def _sales_runtime_readiness(scheduler: Any) -> str:
     runtime = getattr(scheduler, "sales_runtime", None)

@@ -74,6 +74,7 @@ _BASE_STREAMS = {
     "system",
     "channel",
     "operations",
+    "a2a",
     # Run metrics and budget stops for the dashboards (engine/telemetry.py,
     # engine/budget_stops.py); docs/OBSERVABILITY.md names the stream.
     "telemetry",
