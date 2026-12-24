@@ -1,3 +1,9 @@
+## [1.157.1](https://github.com/Ironsail-llc/genus-os/compare/v1.157.0...v1.157.1) (2026-12-24)
+
+### Bug Fixes
+
+* **engine:** size short_answer_kwargs for thinking endpoints (GEN-1457) ([#1065](https://github.com/Ironsail-llc/genus-os/issues/1065)) ([98a5b65](https://github.com/Ironsail-llc/genus-os/commit/98a5b659abffc5490f69dbc08ec94047eac88d57))
+
 ## [1.157.0](https://github.com/Ironsail-llc/genus-os/compare/v1.156.2...v1.157.0) (2026-12-24)
 
 ### Features
