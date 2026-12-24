@@ -15,6 +15,7 @@ from robothor.a2a.card import compile_agent_card
 from robothor.engine import manifest_schema
 from robothor.engine.config import load_agent_config
 from robothor.engine.models import DeliveryMode
+from robothor.engine.tools.registry import builtin_schema_names
 from robothor.templates.catalog import Catalog
 from robothor.templates.installer import install
 from robothor.templates.manifest_checks import load_schema, validate_agent
@@ -104,11 +105,26 @@ def test_install_renders_clean_manifest_instructions_and_passes_schema(
         f"Unresolved placeholder in instructions: {instruction_text}"
     )
 
-    # Validate against both template schema checks and engine manifest_schema
+    # Fleet defaults (what `genus init` writes; templates name no model)
+    (workspace / "docs" / "agents" / "_defaults.yaml").write_text(
+        "model:\n  primary: openrouter/openai/gpt-5.4\n  fallbacks: []\n",
+        encoding="utf-8",
+    )
+
+    # Validate against both template manifest_checks and engine manifest_schema
     raw_manifest = yaml.safe_load(manifest_text)
-    schema = load_schema(workspace / "docs" / "agents" / "schema.yaml")
-    template_check = validate_agent(manifest_path, schema, workspace=workspace)
-    assert template_check.errors == [], f"Template schema errors: {template_check.errors}"
+    _schema, required_fields, departments = load_schema(SCHEMA_PATH)
+    assert required_fields
+    assert raw_manifest.get("department") in departments
+
+    results = validate_agent(
+        raw_manifest,
+        all_manifests={"platform-triage": raw_manifest},
+        registered_tools=builtin_schema_names(),
+        repo_root=workspace,
+    )
+    failures = [(r.check_id, r.message, r.details) for r in results if r.status == "FAIL"]
+    assert failures == [], f"Template manifest checks failed: {failures}"
 
     engine_issues = [
         i
