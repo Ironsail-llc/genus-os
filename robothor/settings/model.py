@@ -1704,16 +1704,6 @@ class EngineSettings(SettingsGroup):
         restart_units=(),
         since="unreleased",
     )
-    team_ttl_seconds: int = declare(
-        604800,
-        "ROBOTHOR_TEAM_TTL_SECONDS",
-        "Time-to-live in seconds applied to tenant-scoped team metadata and "
-        "scratchpad hashes in Redis on creation and scratchpad writes. Minimum "
-        "1 second; defaults to seven days (604800).",
-        ge=1,
-        restart_required=False,
-        since="unreleased",
-    )
 
 
 # ---------------------------------------------------------------------------

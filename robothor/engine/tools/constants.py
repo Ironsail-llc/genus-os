@@ -162,16 +162,11 @@ MCP_CLIENT_TOOLS = frozenset(
     {"mcp_list_servers", "mcp_list_tools", "mcp_call_tool", "mcp_read_resource"}
 )
 
-# Messaging and team tools
+# Workflow approval relay tools (delivery agent relays operator decisions from
+# chat into the engine; legacy agent_messages/team_scratchpad tools retired in
+# favor of A2A_TOOLS).
 MESSAGING_TOOLS = frozenset(
     {
-        "send_agent_message",
-        "receive_agent_messages",
-        "create_team",
-        "team_scratchpad_write",
-        "team_scratchpad_read",
-        # Workflow approvals: a delivery agent relays the operator's decision
-        # from chat into the engine.
         "list_pending_approvals",
         "approve_workflow_step",
         "reject_workflow_step",
@@ -606,13 +601,6 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         "desktop_screenshot",
         "desktop_window_list",
         "desktop_describe",
-        # Messaging read-only tools.
-        # `receive_agent_messages` is deliberately NOT here: `Messenger.receive`
-        # is an `rpop`, so "reading" the inbox destroys it. Classified read-only
-        # until 2026-08-21, which let plan mode — and, once the benchmark
-        # allow-list started deriving from this set, benchmark sub-agents —
-        # drain a live agent's Redis inbox.
-        "team_scratchpad_read",
         # Experiment read-only tools
         "experiment_status",
         # Benchmark read-only tools
@@ -825,8 +813,10 @@ OUTWARD_TOOLS: frozenset[str] = frozenset(
         # A person, reached directly.
         "make_call",
         "send_file",
-        # An escalation starts another agent on the case.
+        # An escalation or A2A handoff starts or messages another agent (often in another cell).
         "escalate_case",
+        "a2a_delegate",
+        "a2a_reply",
         # Another system's tools: an MCP server, a connected instance, a child
         # tenant's write tools. Each may itself send.
         "mcp_call_tool",

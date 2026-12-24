@@ -52,6 +52,8 @@ class _InMemoryA2AStore:
         context_id: str | None = None,
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
+        caller_tenant_id: str | None = None,
+        callee_tenant_id: str | None = None,
         direction: str = "local",
         skill_id: str | None = None,
         crm_task_id: str | None = None,
@@ -65,7 +67,9 @@ class _InMemoryA2AStore:
         merged_meta.update(
             {
                 "callerAgentId": caller_agent_id,
+                "callerTenantId": caller_tenant_id or tenant_id,
                 "calleeAgentId": callee_agent_id,
+                "calleeTenantId": callee_tenant_id or tenant_id,
                 "correlationId": correlation_id,
                 "direction": direction,
                 "skillId": skill_id,
@@ -140,6 +144,26 @@ class _InMemoryA2AStore:
         )
         self.tasks[task_id] = updated
         return updated.model_copy(deep=True)
+
+    def reset_outbound_for_retry(self, task_id: str, *, tenant_id: str = "default") -> Task:
+        task = self.tasks[task_id]
+        meta = task.metadata or {}
+        if meta.get("direction") != "outbound" or task.status.state not in {
+            TaskState.TASK_STATE_FAILED,
+            TaskState.TASK_STATE_REJECTED,
+        }:
+            raise store.InvalidStateTransitionError(
+                f"cannot reset {task_id} ({meta.get('direction')}, {task.status.state})"
+            )
+        reset = task.model_copy(
+            update={
+                "status": TaskStatus(
+                    state=TaskState.TASK_STATE_SUBMITTED, message=None, timestamp=datetime.now(UTC)
+                )
+            }
+        )
+        self.tasks[task_id] = reset
+        return reset.model_copy(deep=True)
 
     def append_message(
         self, task_id: str, message: Message, *, tenant_id: str = "default"
@@ -521,3 +545,100 @@ async def test_dispatcher_runs_store_calls_off_the_event_loop(
 
     await probe.settle()
     probe.assert_loop_free()
+
+
+@pytest.mark.asyncio
+async def test_json_output_mode_emits_structured_data_part_when_output_is_json_object(
+    tmp_path: Path,
+    mem_store: _InMemoryA2AStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a skill's output_modes prefers application/json (or omits text/plain)
+    and the callee returns a valid JSON object, emit Part(data=...) instead of Part(text=...).
+    """
+    from robothor.engine.models import A2ASkillConfig
+
+    monkeypatch.setattr("robothor.events.bus.publish", lambda *_a, **_kw: "1-0")
+    monkeypatch.setattr("robothor.audit.logger.log_event", lambda **_kw: None)
+
+    json_agent = AgentConfig(
+        id="agent-json",
+        name="JSON Agent",
+        a2a=A2AConfig(
+            exposed=True,
+            visibility="org",
+            skills=(
+                A2ASkillConfig(
+                    id="file-defect",
+                    name="File Defect",
+                    input_modes=("application/json",),
+                    output_modes=("application/json",),
+                ),
+            ),
+        ),
+    )
+    text_agent = AgentConfig(
+        id="agent-text",
+        name="Text Agent",
+        a2a=A2AConfig(
+            exposed=True,
+            visibility="org",
+            skills=(
+                A2ASkillConfig(
+                    id="summarize",
+                    name="Summarize",
+                    input_modes=("text/plain", "application/json"),
+                    output_modes=("text/plain", "application/json"),
+                ),
+            ),
+        ),
+    )
+    agents = {"agent-json": json_agent, "agent-text": text_agent}
+    monkeypatch.setattr(
+        "robothor.a2a.dispatcher.load_agent_config",
+        lambda agent_id, *_a, **_kw: agents.get(agent_id),
+    )
+
+    runner = MagicMock()
+
+    async def _json_execute(agent_id: str, message: str, **_kw: Any) -> AgentRun:
+        return AgentRun(
+            id=str(uuid.uuid4()),
+            agent_id=agent_id,
+            status=RunStatus.COMPLETED,
+            output_text='{"ticket_id": "ENG-42", "deduplicated": false}',
+        )
+
+    runner.execute = _json_execute
+    dispatcher = A2ADispatcher(_make_config(tmp_path), runner)
+
+    # 1) application/json-only skill -> Part(data=...) on both message and artifact
+    t_json = await dispatcher.send_message(
+        target_agent_id="agent-json",
+        message=Message(role=MessageRole.ROLE_USER, parts=[Part(data={"ref": "r-1"})]),
+        caller_agent_id="agent-alpha",
+        tenant_id="tenant-a",
+        skill_id="file-defect",
+        wait_seconds=5,
+    )
+    assert t_json.status.state == TaskState.TASK_STATE_COMPLETED
+    assert len(t_json.artifacts) == 1
+    art_part = t_json.artifacts[0].parts[0]
+    assert art_part.data == {"ticket_id": "ENG-42", "deduplicated": False}
+    assert art_part.text is None
+    agent_msgs = [m for m in t_json.history if m.role == MessageRole.ROLE_AGENT]
+    assert agent_msgs[-1].parts[0].data == {"ticket_id": "ENG-42", "deduplicated": False}
+    assert agent_msgs[-1].parts[0].text is None
+
+    # 2) text/plain-first skill -> keeps Part(text=...) for backwards compatibility
+    t_text = await dispatcher.send_message(
+        target_agent_id="agent-text",
+        message=Message(role=MessageRole.ROLE_USER, parts=[Part(text="hi")]),
+        caller_agent_id="agent-alpha",
+        tenant_id="tenant-a",
+        skill_id="summarize",
+        wait_seconds=5,
+    )
+    assert t_text.status.state == TaskState.TASK_STATE_COMPLETED
+    assert t_text.artifacts[0].parts[0].text == '{"ticket_id": "ENG-42", "deduplicated": false}'
+    assert t_text.artifacts[0].parts[0].data is None

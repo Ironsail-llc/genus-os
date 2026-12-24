@@ -733,7 +733,6 @@ def extract_claims(text: str | None) -> list[Claim]:
 _MESSAGE_SEND_TOOLS = frozenset(
     {
         "send_notification",
-        "send_agent_message",
         "telegram_send",
         "send_message",
         "send_telegram",

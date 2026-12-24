@@ -58,7 +58,8 @@ KNOWN_LARGE: dict[str, int] = {
     # `_contact_360_schemas`, and the five company-structure tools were added
     # as `_affiliation_schemas`. They cost this function two lines and paid
     # down 57.
-    "tools/schemas.py::get_engine_schemas": 3153,
+    # 3153 -> 3101: retired legacy messaging and team tool schemas removed.
+    "tools/schemas.py::get_engine_schemas": 3101,
     # -29: every subsystem router mount extracted to _mount_subsystem_routers,
     # which is what made room for the /api/admin registration rather than
     # raising this number for it.
@@ -133,7 +134,8 @@ KNOWN_LARGE: dict[str, int] = {
     # 331 -> 326: the MCP pre-warm left for `_spawn_mcp_prewarm`.
     # 326 -> 324: the config log lines left for `_announce_config`, which paid
     # for main's lockfile claim.
-    "daemon.py::main": 324,
+    # 324 -> 288: retired legacy messaging and team startup init removed.
+    "daemon.py::main": 288,
     # 384 -> 338: the post-reply persist-and-map closure left for
     # telegram_delivery.persist_and_map. 338 -> 314: the ten-second tool-status
     # edits went with the only streaming path; telegram_progress.deliver_reply

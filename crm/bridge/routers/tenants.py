@@ -114,6 +114,27 @@ def _changes_sso_domains(tenant_id: str, settings: dict | None) -> bool:
     return incoming != stored
 
 
+def _changes_phi_classification(tenant_id: str, settings: dict | None) -> bool:
+    """Whether saving ``settings`` would add, change, or drop PHI classification flags.
+
+    ``crm_tenants.settings.contains_phi`` and ``data_classification`` drive A2A
+    PHI gates and are governed by root (``genus tenant set-phi``), so a child
+    admin PATCHing settings cannot clear or alter them.
+    """
+    if settings is None:
+        return False
+    stored_settings = (crm_dal.get_tenant(tenant_id) or {}).get("settings") or {}
+    if not isinstance(stored_settings, dict):
+        stored_settings = {}
+    stored_phi = stored_settings.get("contains_phi")
+    incoming_phi = settings.get("contains_phi")
+    return (
+        type(stored_phi) is not type(incoming_phi)
+        or stored_phi != incoming_phi
+        or stored_settings.get("data_classification") != settings.get("data_classification")
+    )
+
+
 def _domain_error(exc: ValueError) -> JSONResponse:
     """409 for a domain another tenant claims, 422 for a malformed one.
 
@@ -233,6 +254,7 @@ def api_update_tenant(tenant_id: str, body: UpdateTenantRequest, request: Reques
         new_parent is not None
         or new_active is not None
         or _changes_sso_domains(tenant_id, body.settings)
+        or _changes_phi_classification(tenant_id, body.settings)
     )
     if reshapes:
         if not _is_root_tenant_operator(request):

@@ -18,6 +18,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from robothor.a2a import store
+from robothor.a2a.grants import CROSS_TENANT_VISIBILITIES, SCOPE_A2A_BRIDGE
 from robothor.a2a.models import (
     INTERRUPTED_STATES,
     TERMINAL_STATES,
@@ -53,6 +54,55 @@ DEFAULT_DEDUP_RETRY_DELAYS: tuple[float, ...] = (0.25, 0.5, 1.0)
 _current_a2a_context: ContextVar[dict[str, Any] | None] = ContextVar(
     "_current_a2a_context", default=None
 )
+
+
+def _trusted_bridge_callback_url() -> str:
+    """Resolve the Bridge callback URL strictly from the callee engine's own config."""
+    try:
+        from robothor.config import get_config
+        from robothor.services import get_service_url
+
+        return (
+            get_service_url("bridge", "/api/a2a/v1/callback")
+            or f"{get_config().bridge_url.rstrip('/')}/api/a2a/v1/callback"
+        )
+    except Exception:
+        return ""
+
+
+async def _send_push_callback(
+    url: str,
+    payload: dict[str, Any],
+    tenant_id: str,
+    agent_id: str,
+) -> None:
+    """Deliver an async off-loop HTTP POST callback to Bridge for an inbound A2A task."""
+    try:
+        from robothor.engine.tools.service_client import bridge_headers
+        from robothor.http_clients import shared_async_client
+
+        headers = await asyncio.to_thread(
+            bridge_headers,
+            f"engine:{agent_id}",
+            tenant_id,
+            scopes=("bridge:read", "bridge:write", SCOPE_A2A_BRIDGE),
+            agent_id=agent_id,
+        )
+        client = shared_async_client("service_client")
+        resp = await client.post(url, json=payload, headers=headers, timeout=10.0)
+        if resp.status_code >= 400:
+            logger.warning(
+                "A2A push callback to %s returned HTTP %d for task %s",
+                url,
+                resp.status_code,
+                payload.get("task_id"),
+            )
+    except Exception as exc:
+        logger.warning(
+            "A2A push callback failed for task %s (%s)",
+            payload.get("task_id"),
+            type(exc).__name__,
+        )
 
 
 class A2AError(Exception):
@@ -145,6 +195,41 @@ def _publish_a2a_event_sync(
         return None
 
 
+def _prefers_json_output(agent_cfg: Any, skill_id: str | None) -> bool:
+    """Return True when the matched A2A skill prefers ``application/json`` output."""
+    a2a_cfg = getattr(agent_cfg, "a2a", None)
+    skills = getattr(a2a_cfg, "skills", None) or ()
+    if not skills:
+        return False
+    matched = None
+    if skill_id:
+        for sk in skills:
+            if getattr(sk, "id", None) == skill_id:
+                matched = sk
+                break
+    elif len(skills) == 1:
+        matched = skills[0]
+    if matched is None:
+        return False
+    raw_modes = getattr(matched, "output_modes", None) or ()
+    modes = [str(m).strip().lower() for m in raw_modes if str(m).strip()]
+    return "application/json" in modes and (
+        "text/plain" not in modes or modes[0] == "application/json"
+    )
+
+
+def _build_completion_parts(output_text: str, *, prefer_json: bool) -> list[Part]:
+    """Build reply/artifact Parts, emitting structured ``Part(data=...)`` when preferred."""
+    if prefer_json:
+        try:
+            parsed = json.loads(output_text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            return [Part(data=parsed, media_type="application/json")]
+    return [Part(text=output_text)]
+
+
 def _render_parts(parts: list[Part]) -> str:
     """Format A2A message parts as readable prompt text for the callee agent."""
     chunks: list[str] = []
@@ -215,6 +300,7 @@ async def reconcile_orphaned_tasks_for_tenant(
         tenant_id,
         active_task_ids=active_task_ids,
     )
+    callback_coros = []
     for row in rows:
         _submit_audit(
             "a2a.task.state_changed",
@@ -247,6 +333,36 @@ async def reconcile_orphaned_tasks_for_tenant(
             correlation_id=row.get("correlation_id"),
             tenant_id=tenant_id,
         )
+        if row.get("direction") == "inbound":
+            push_url = _trusted_bridge_callback_url()
+            if push_url:
+                raw_meta = row.get("metadata")
+                meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+                callee_tenant = str(row.get("tenant_id") or tenant_id)
+                payload = {
+                    "task_id": row["id"],
+                    "caller_task_id": meta.get("callerTaskId"),
+                    "caller_tenant_id": row.get("caller_tenant_id") or meta.get("callerTenantId"),
+                    "caller_agent_id": row["caller_agent_id"],
+                    "callee_tenant_id": callee_tenant,
+                    "callee_agent_id": row["callee_agent_id"],
+                    "state": TaskState.TASK_STATE_FAILED.value,
+                    "status_message": "engine restarted while task was in progress",
+                    "artifacts": [],
+                    "history": [],
+                    "correlation_id": row.get("correlation_id"),
+                    "grant_id": meta.get("grantId"),
+                }
+                callback_coros.append(
+                    _send_push_callback(
+                        push_url,
+                        payload,
+                        callee_tenant,
+                        str(row.get("callee_agent_id") or "unknown"),
+                    )
+                )
+    if callback_coros:
+        await asyncio.gather(*callback_coros, return_exceptions=True)
     return rows
 
 
@@ -305,18 +421,24 @@ class A2ADispatcher:
         caller_agent_id: str,
         *,
         require_exposed: bool = True,
+        caller_tenant_id: str | None = None,
+        direction: str = "local",
     ) -> tuple[bool, str]:
         if require_exposed and not target_cfg.a2a.exposed:
             return False, f"Agent '{target_cfg.id}' is not exposed for A2A delegation"
-        if (
-            target_cfg.a2a.accepts_from
-            and "*" not in target_cfg.a2a.accepts_from
-            and caller_agent_id not in target_cfg.a2a.accepts_from
-        ):
-            return (
-                False,
-                f"Agent '{target_cfg.id}' does not accept A2A tasks from '{caller_agent_id}'",
+        if target_cfg.a2a.accepts_from and "*" not in target_cfg.a2a.accepts_from:
+            # Cross-tenant inbound calls must match a tenant-qualified entry
+            # (e.g. "tenant-a:main"), never a bare local agent name like "main".
+            effective_caller = (
+                f"{caller_tenant_id}:{caller_agent_id}"
+                if direction == "inbound" and caller_tenant_id
+                else caller_agent_id
             )
+            if effective_caller not in target_cfg.a2a.accepts_from:
+                return (
+                    False,
+                    f"Agent '{target_cfg.id}' does not accept A2A tasks from '{effective_caller}'",
+                )
         return True, ""
 
     @staticmethod
@@ -410,6 +532,8 @@ class A2ADispatcher:
         message: Message,
         caller_agent_id: str,
         tenant_id: str | None = None,
+        caller_tenant_id: str | None = None,
+        callee_tenant_id: str | None = None,
         context_id: str | None = None,
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
@@ -427,13 +551,24 @@ class A2ADispatcher:
         if target_cfg is None:
             raise A2AAgentNotFoundError(f"Unknown target agent: {target_agent_id}")
 
-        allowed, reason = self._is_target_allowed(target_cfg, caller_agent_id, require_exposed=True)
+        allowed, reason = self._is_target_allowed(
+            target_cfg,
+            caller_agent_id,
+            require_exposed=True,
+            caller_tenant_id=caller_tenant_id,
+            direction=direction,
+        )
         if not allowed:
             raise A2AAccessDeniedError(reason)
+        if direction == "inbound" and target_cfg.a2a.visibility not in CROSS_TENANT_VISIBILITIES:
+            raise A2AAccessDeniedError(
+                f"Agent '{target_agent_id}' visibility '{target_cfg.a2a.visibility}' "
+                "does not allow cross-tenant A2A delegation"
+            )
 
         # Hop limit & cycle prevention
         hop_count, chain, inherited_crm = _extract_hop_and_chain(metadata)
-        caller_node = f"{resolved_tenant}:{caller_agent_id}"
+        caller_node = f"{caller_tenant_id or resolved_tenant}:{caller_agent_id}"
         target_node = f"{resolved_tenant}:{target_agent_id}"
         if caller_node not in chain:
             chain.append(caller_node)
@@ -454,20 +589,25 @@ class A2ADispatcher:
         merged_metadata["hopCount"] = next_hop
         merged_metadata["callChain"] = next_chain
 
-        task, created = await asyncio.to_thread(
-            store.create_task,
-            tenant_id=resolved_tenant,
-            caller_agent_id=caller_agent_id,
-            callee_agent_id=target_agent_id,
-            message=message,
-            context_id=context_id,
-            correlation_id=correlation_id,
-            idempotency_key=idempotency_key,
-            direction=direction,
-            skill_id=skill_id,
-            crm_task_id=resolved_crm_task_id,
-            metadata=merged_metadata,
-        )
+        create_kwargs: dict[str, Any] = {
+            "tenant_id": resolved_tenant,
+            "caller_agent_id": caller_agent_id,
+            "callee_agent_id": target_agent_id,
+            "message": message,
+            "context_id": context_id,
+            "correlation_id": correlation_id,
+            "idempotency_key": idempotency_key,
+            "direction": direction,
+            "skill_id": skill_id,
+            "crm_task_id": resolved_crm_task_id,
+            "metadata": merged_metadata,
+        }
+        if caller_tenant_id is not None:
+            create_kwargs["caller_tenant_id"] = caller_tenant_id
+        if callee_tenant_id is not None:
+            create_kwargs["callee_tenant_id"] = callee_tenant_id
+
+        task, created = await asyncio.to_thread(store.create_task, **create_kwargs)
         if not created:
             return task
 
@@ -724,15 +864,22 @@ class A2ADispatcher:
 
             if run.status == RunStatus.COMPLETED:
                 output_text = (run.output_text or "").strip() or "(completed with no text output)"
+                target_cfg = await asyncio.to_thread(
+                    load_agent_config, target_agent_id, self.config.manifest_dir
+                )
+                completion_parts = _build_completion_parts(
+                    output_text,
+                    prefer_json=_prefers_json_output(target_cfg, skill_id),
+                )
                 reply_msg = Message(
                     role=MessageRole.ROLE_AGENT,
-                    parts=[Part(text=output_text)],
+                    parts=completion_parts,
                     context_id=context_id,
                     task_id=task_id,
                 )
                 artifact = Artifact(
                     name=f"{target_agent_id}-output",
-                    parts=[Part(text=output_text)],
+                    parts=completion_parts,
                 )
                 try:
                     final_task = await asyncio.to_thread(
@@ -870,8 +1017,47 @@ class A2ADispatcher:
             correlation_id=correlation_id,
             tenant_id=tenant_id,
         )
+        await self._maybe_push_callback(task, tenant_id=tenant_id)
         if is_terminal or task.status.state in INTERRUPTED_STATES:
             self._signal_waiter(task.id, remove=is_terminal)
+
+    async def _maybe_push_callback(self, task: Task, *, tenant_id: str) -> None:
+        """Notify Bridge via push callback for inbound tasks entering terminal/INPUT_REQUIRED.
+
+        Always dials the callee engine's own trusted Bridge URL — never a
+        caller-supplied header or task metadata field.
+        """
+        meta = task.metadata or {}
+        if meta.get("direction") != "inbound":
+            return
+        if task.status.state not in (TERMINAL_STATES | {TaskState.TASK_STATE_INPUT_REQUIRED}):
+            return
+        push_url = _trusted_bridge_callback_url()
+        if not push_url:
+            return
+        status_text = (
+            _render_parts(task.status.message.parts) if task.status.message is not None else None
+        )
+        payload = {
+            "task_id": task.id,
+            "caller_task_id": meta.get("callerTaskId"),
+            "caller_tenant_id": meta.get("callerTenantId"),
+            "caller_agent_id": meta.get("callerAgentId"),
+            "callee_tenant_id": tenant_id,
+            "callee_agent_id": str(meta.get("calleeAgentId") or ""),
+            "state": task.status.state.value,
+            "status_message": status_text,
+            "artifacts": [a.to_wire_dict() for a in task.artifacts],
+            "history": [m.to_wire_dict() for m in task.history],
+            "correlation_id": meta.get("correlationId"),
+            "grant_id": meta.get("grantId"),
+        }
+        await _send_push_callback(
+            push_url,
+            payload,
+            tenant_id,
+            str(meta.get("calleeAgentId") or "unknown"),
+        )
 
     async def reply_task(
         self,
@@ -947,6 +1133,7 @@ class A2ADispatcher:
                 correlation_id=correlation_id,
                 tenant_id=resolved_tenant,
             )
+            await self._maybe_push_callback(updated, tenant_id=resolved_tenant)
             if requested_state in INTERRUPTED_STATES or is_terminal:
                 self._signal_waiter(task_id, remove=is_terminal)
             return updated
@@ -1046,6 +1233,7 @@ class A2ADispatcher:
             correlation_id=correlation_id,
             tenant_id=resolved_tenant,
         )
+        await self._maybe_push_callback(canceled, tenant_id=resolved_tenant)
         self._signal_waiter(task_id, remove=True)
         return canceled
 

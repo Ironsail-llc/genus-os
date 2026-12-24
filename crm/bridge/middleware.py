@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from robothor.auth.deps import AuthContext
+from robothor.a2a.grants import SCOPE_A2A_BRIDGE
 from robothor.events.capabilities import check_endpoint_access, load_capabilities
 from robothor.tenancy.remote_contract import SCOPE_ORG_REMOTE
 
@@ -389,6 +390,9 @@ class BridgeMiddleware:
             if _is_remote_tool_call(auth, request.url.path):
                 request.state.agent_id = agent_id
                 return _remote_endpoint_denial(request, str(agent_id or ""))
+            if _is_a2a_service_call(auth, request.url.path):
+                request.state.agent_id = agent_id
+                return None
             if auth.is_service and agent_id not in _known_agent_ids():
                 return _deny(
                     request,
@@ -423,6 +427,32 @@ def _is_remote_tool_call(auth: AuthContext, path: str) -> bool:
     """
     return (
         auth.is_service and path.startswith(_ORG_REMOTE_PREFIX) and auth.has_scope(SCOPE_ORG_REMOTE)
+    )
+
+
+_A2A_PREFIX = "/api/a2a/v1/"
+_A2A_SERVICE_ONLY_PATHS = frozenset(
+    {"/api/a2a/v1/agents", "/api/a2a/v1/message:send", "/api/a2a/v1/callback"}
+)
+
+
+def _is_a2a_service_only_path(method: str, path: str) -> bool:
+    if path in _A2A_SERVICE_ONLY_PATHS:
+        return True
+    return (
+        method.upper() == "POST"
+        and path.startswith("/api/a2a/v1/tasks/")
+        and (path.endswith(":reply") or path.endswith(":cancel"))
+    )
+
+
+def _is_a2a_service_call(auth: AuthContext, path: str) -> bool:
+    """An engine's cross-tenant A2A call: authorised by ``a2a:bridge`` + handoff grants."""
+    return (
+        auth.is_service
+        and path.startswith(_A2A_PREFIX)
+        and not path.startswith("/api/a2a/v1/grants")
+        and auth.has_scope(SCOPE_A2A_BRIDGE)
     )
 
 
@@ -560,6 +590,19 @@ def _authorization_denial(auth: AuthContext, method: str, path: str) -> str | No
         auth.is_service and auth.has_scope(SCOPE_ORG_REMOTE)
     ):
         return "remote tool access not authorized"
+
+    # Cross-cell A2A routes: engine-only (a2a:bridge scope), never human callers.
+    if _is_a2a_service_only_path(method, path) and not (
+        auth.is_service and auth.has_scope(SCOPE_A2A_BRIDGE)
+    ):
+        return "a2a bridge access not authorized"
+
+    # Cross-tenant A2A handoff grant administration: root human operator only.
+    if path == "/api/a2a/v1/grants" or path.startswith("/api/a2a/v1/grants/"):
+        from routers._operator import is_root
+
+        if auth.is_service or auth.role not in {"owner", "admin"} or not is_root(auth):
+            return "a2a grant administration not authorized"
 
     integration_scope = _integration_scope(method, path)
     if integration_scope:

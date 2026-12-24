@@ -62,11 +62,13 @@ def _worth_one_retry(method: str, error: httpx.HTTPError) -> bool:
 #: move the request to a different server, or past the engine's own
 #: ``/api/admin`` scope gate — neither of which is a thing a proxy should be
 #: able to be talked into. One check at the sink, so no caller has to remember.
-_SAFE_ENGINE_PATH = re.compile(r"/api/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*/?")
+_SAFE_ENGINE_PATH = re.compile(
+    r"/(?:api/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*/?|a2a/v1/[A-Za-z0-9._~:-]+(?:/[A-Za-z0-9._~:-]+)*)"
+)
 
 
 def _checked_path(path: str) -> str:
-    """Return *path* if it is a literal engine API path, else refuse.
+    """Return *path* if it is a literal engine API or A2A path, else refuse.
 
     ``.`` and ``..`` are rejected as whole segments and not left to the regex:
     they are spelled out of characters the regex allows, and httpx NORMALISES
@@ -80,7 +82,7 @@ def _checked_path(path: str) -> str:
     if not _SAFE_ENGINE_PATH.fullmatch(path) or any(
         segment in {".", ".."} for segment in path.split("/")
     ):
-        raise ValueError("engine path must be a literal /api/... path")
+        raise ValueError("engine path must be a literal /api/... or /a2a/v1/... path")
     return path
 
 
@@ -140,7 +142,11 @@ async def _send_pooled(
     return await client.request(method, url, **kwargs)
 
 
-def _engine_token(tenant: str | None = None) -> str:
+def _engine_token(
+    tenant: str | None = None,
+    *,
+    scopes: tuple[str, ...] | None = None,
+) -> str:
     # ``require_existing_key=False``: the guard is for a CLI or a doctor on a
     # box whose vault may be unreadable, where minting would generate and
     # upsert a signing key. A bridge process that could not resolve the key
@@ -149,7 +155,18 @@ def _engine_token(tenant: str | None = None) -> str:
     #
     # Minted for the tenant being CALLED: each tenant's engine refuses a token
     # for any tenant but its own (``engine/auth.py``).
-    return control_token(SERVICE_ID, _target(tenant), require_existing_key=False)
+    if scopes is None:
+        return control_token(SERVICE_ID, _target(tenant), require_existing_key=False)
+    from robothor.auth.tokens import issue_service_token
+    from robothor.engine.auth import ENGINE_AUDIENCE
+
+    return issue_service_token(
+        SERVICE_ID,
+        _target(tenant),
+        audience=ENGINE_AUDIENCE,
+        scopes=scopes,
+        ttl_seconds=TOKEN_TTL_SECONDS,
+    )
 
 
 async def engine_request(
@@ -157,9 +174,12 @@ async def engine_request(
     path: str,
     *,
     json: dict[str, Any] | None = None,
+    params: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    scopes: tuple[str, ...] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     tenant: str | None = None,
-    headers: dict[str, str] | None = None,
 ) -> tuple[int, Any]:
     """Call one route on *tenant*'s engine, returning ``(status_code, decoded body)``.
 
@@ -174,21 +194,26 @@ async def engine_request(
     actionable instead of a 500 and a traceback.
     """
     url = f"{engine_base_url(tenant)}{_checked_path(path)}"
-    req_headers: dict[str, str] = {
-        **{k: v for k, v in (headers or {}).items() if k.lower() != "authorization"},
-        "Authorization": f"Bearer {_engine_token(tenant)}",
-    }
+    req_headers: dict[str, str] = {}
+    for mapping in (headers, extra_headers):
+        if mapping:
+            for k, v in mapping.items():
+                if k.lower() != "authorization" and v is not None:
+                    req_headers[k] = str(v)
+    token = _engine_token(tenant) if scopes is None else _engine_token(tenant, scopes=scopes)
+    req_headers["Authorization"] = f"Bearer {token}"
+    req_kwargs: dict[str, Any] = {"json": json, "headers": req_headers}
+    if params:
+        req_kwargs["params"] = params
     shared = _shared_client()
     try:
         if shared is not None:
             # One pool for every engine call: a new client per call was a new
             # connection (and handshake) per proxied request.
-            response = await _send_pooled(
-                shared, method, url, json=json, headers=req_headers, timeout=timeout
-            )
+            response = await _send_pooled(shared, method, url, timeout=timeout, **req_kwargs)
         else:
             async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.request(method, url, json=json, headers=req_headers)
+                response = await client.request(method, url, **req_kwargs)
     except httpx.HTTPError as exc:
         # ``path`` is sanitized because it is no longer always a literal: the
         # agent-manifest routes build one from an id the caller supplied, and a

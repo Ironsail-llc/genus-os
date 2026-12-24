@@ -214,3 +214,5 @@ crm/199_agent_instructions_tool_denies.sql
 crm/200_workflow_pause.sql
 crm/201_workflow_text_tool_denies.sql
 crm/202_a2a_protocol.sql
+crm/203_tenant_handoff_grants.sql
+crm/204_a2a_phi_gate_hardening.sql

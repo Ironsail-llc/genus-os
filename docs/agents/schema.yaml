@@ -473,13 +473,13 @@ optional:
       description: Whether this agent is advertised via A2A v1.0 discovery and accepts delegated tasks.
     visibility:
       type: string
-      enum: [local, federation, public]
+      enum: [local, org, federated, federation, public]
       default: local
       description: Discovery scope for this agent's AgentCard.
     accepts_from:
       type: list[string]
       default: []
-      description: Optional allowlist of caller agent IDs permitted to delegate tasks (empty = any local caller).
+      description: Optional allowlist of caller agent IDs permitted to delegate tasks (use "<tenant>:<agent>" for cross-tenant inbound callers; empty accepts any local caller or any cross-tenant caller permitted by tenant_handoff_grants).
     skills:
       type: list[object]
       default: []

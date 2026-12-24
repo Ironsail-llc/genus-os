@@ -1649,7 +1649,7 @@ Usage: `genus import [platform] [--source SOURCE] [--tenant TENANT]`
 
 Create, list, and inspect tenants; claim SSO domains; move accounts and workloads.
 
-Usage: `genus tenant {create,list,status,set-domains,move-account,move-workload}`
+Usage: `genus tenant {create,list,status,set-domains,set-phi,move-account,move-workload,grant-handoff,list-handoffs,revoke-handoff}`
 
 ### `genus tenant create`
 
@@ -1694,6 +1694,20 @@ Usage: `genus tenant set-domains <tenant_id> [domains]`
 | `tenant_id` | yes | Tenant ID |
 | `domains` | no | Email domains (e.g. example.com); none clears the tenant's claim |
 
+### `genus tenant set-phi`
+
+Mark or unmark a tenant as regulated (sets contains_phi in tenant settings).
+
+Usage: `genus tenant set-phi <tenant_id> [--contains-phi CONTAINS_PHI]`
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `tenant_id` | yes | Tenant ID |
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--contains-phi` | `CONTAINS_PHI` | — | Whether the tenant holds regulated data ('true' or 'false') |
+
 ### `genus tenant move-account`
 
 Move an account and every row linked to it to another tenant.
@@ -1724,6 +1738,56 @@ Usage: `genus tenant move-workload [--from FROM_TENANT] [--to TO] [--agent AGENT
 | `--workflow` | `WORKFLOW` | `[]` | Workflow ID to move (repeatable) |
 | `--dry-run` | — | off | Show what would move; change nothing |
 | `--json` | — | off | Print the report as JSON |
+
+### `genus tenant grant-handoff`
+
+Create or update a cross-tenant A2A handoff grant (root shell required).
+
+Usage: `genus tenant grant-handoff [--source-tenant SOURCE_TENANT] [--target-tenant TARGET_TENANT] [--direction DIRECTION] [--allowed-caller-agents ALLOWED_CALLER_AGENTS] [--allowed-target-agents ALLOWED_TARGET_AGENTS] [--allowed-skills ALLOWED_SKILLS] [--data-classification DATA_CLASSIFICATION] [--input-schema INPUT_SCHEMA] [--reply-schema REPLY_SCHEMA] [--allow-input-required] [--allow-unattended] [--required-attestations REQUIRED_ATTESTATIONS] [--max-rpm MAX_RPM] [--json]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--source-tenant` | `SOURCE_TENANT` | — | Source (caller) tenant ID |
+| `--target-tenant` | `TARGET_TENANT` | — | Target (callee) tenant ID |
+| `--direction` | `parent_to_child` \| `child_to_parent` \| `sibling` | — | Topological handoff direction |
+| `--allowed-caller-agents` | `ALLOWED_CALLER_AGENTS` | — | Comma-separated list of permitted caller agent IDs (no wildcards) |
+| `--allowed-target-agents` | `ALLOWED_TARGET_AGENTS` | — | Comma-separated list of permitted target agent IDs (no wildcards) |
+| `--allowed-skills` | `ALLOWED_SKILLS` | — | Optional comma-separated list of permitted A2A skill IDs (no wildcards) |
+| `--data-classification` | `non_phi` \| `phi` | `non_phi` | Maximum permitted data classification (default: non_phi) |
+| `--input-schema` | `INPUT_SCHEMA` | — | Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning request data parts (required for non_phi grants with additionalProperties: false) |
+| `--reply-schema` | `REPLY_SCHEMA` | — | Optional Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning reply data parts |
+| `--allow-input-required` | — | off | Allow multi-turn replies (requires a closed --reply-schema on non_phi grants) |
+| `--allow-unattended` | — | off | Permit unattended (cron/event/workflow) cross-tenant handoffs |
+| `--required-attestations` | `REQUIRED_ATTESTATIONS` | — | Optional comma-separated list of required bridge attestations |
+| `--max-rpm` | `MAX_RPM` | `30` | Maximum requests per minute for this grant (default: 30) |
+| `--json` | — | off | Print the grant as JSON |
+
+### `genus tenant list-handoffs`
+
+List cross-tenant A2A handoff grants.
+
+Usage: `genus tenant list-handoffs [--source-tenant SOURCE_TENANT] [--target-tenant TARGET_TENANT] [--direction DIRECTION] [--include-revoked] [--json]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--source-tenant` | `SOURCE_TENANT` | — | Filter by source tenant ID |
+| `--target-tenant` | `TARGET_TENANT` | — | Filter by target tenant ID |
+| `--direction` | `parent_to_child` \| `child_to_parent` \| `sibling` | — | Filter by direction |
+| `--include-revoked` | — | off | Include revoked (inactive) grants |
+| `--json` | — | off | Print grants as a JSON array |
+
+### `genus tenant revoke-handoff`
+
+Revoke a cross-tenant A2A handoff grant (root shell required).
+
+Usage: `genus tenant revoke-handoff [--source-tenant SOURCE_TENANT] [--target-tenant TARGET_TENANT] [--direction DIRECTION] [--json]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--source-tenant` | `SOURCE_TENANT` | — | Source (caller) tenant ID |
+| `--target-tenant` | `TARGET_TENANT` | — | Target (callee) tenant ID |
+| `--direction` | `parent_to_child` \| `child_to_parent` \| `sibling` | — | Topological handoff direction |
+| `--json` | — | off | Print revocation result as JSON |
 
 ## `genus run`
 

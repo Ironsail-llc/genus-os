@@ -1,0 +1,9 @@
+{
+  "name": "Platform Triage",
+  "id": "platform-triage",
+  "version": "2026-12-24",
+  "format": "robothor-native/v1",
+  "department": "engineering",
+  "description": "Intakes structured non-PHI platform defect reports via A2A, deduplicates by correlation_ref, and files engineering bug tickets",
+  "tags": ["engineering", "triage", "bugs", "a2a"]
+}

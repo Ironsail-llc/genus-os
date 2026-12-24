@@ -39,9 +39,14 @@ def _sample_task(task_id: str = TASK_ID) -> Task:
     )
 
 
-def test_a2a_router_is_strictly_read_only() -> None:
-    methods = {m for route in a2a_router.router.routes for m in getattr(route, "methods", set())}
-    assert methods <= {"GET", "HEAD", "OPTIONS"}
+def test_a2a_router_exposes_expected_phase_1_and_phase_2_routes() -> None:
+    paths = {getattr(route, "path", "") for route in a2a_router.router.routes}
+    assert "/api/a2a/v1/tasks" in paths
+    assert "/api/a2a/v1/tasks/{task_id}" in paths
+    assert "/api/a2a/v1/agents" in paths
+    assert "/api/a2a/v1/message:send" in paths
+    assert "/api/a2a/v1/callback" in paths
+    assert "/api/a2a/v1/grants" in paths
 
 
 def test_list_tasks_requires_tenant_admin(

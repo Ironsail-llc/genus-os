@@ -236,10 +236,14 @@ def create_task(
             if existing is None:
                 raise RuntimeError(f"Idempotency conflict lookup missed key {idempotency_key!r}")
             existing_dict = dict(existing)
-            if existing_dict.get("callee_agent_id") != callee_agent_id:
+            if (
+                existing_dict.get("callee_agent_id") != callee_agent_id
+                or existing_dict.get("callee_tenant_id") != resolved_callee_tenant
+            ):
                 raise ValueError(
                     f"Idempotency key {idempotency_key!r} is already bound to callee "
-                    f"{existing_dict.get('callee_agent_id')!r}, not {callee_agent_id!r}"
+                    f"{existing_dict.get('callee_tenant_id')!r}:{existing_dict.get('callee_agent_id')!r}, "
+                    f"not {resolved_callee_tenant!r}:{callee_agent_id!r}"
                 )
             return _hydrate_task(cur, existing_dict), False
 
@@ -600,9 +604,11 @@ def reconcile_orphaned_tasks(
                           completed_at = NOW(),
                           updated_at = NOW()
                     WHERE tenant_id = %s
+                      AND direction <> 'outbound'
                       AND state IN ('TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING')
                       AND id::text != ALL(%s)
-                RETURNING id, context_id, caller_agent_id, callee_agent_id, direction, correlation_id""",
+                RETURNING id, context_id, caller_agent_id, callee_agent_id, direction, correlation_id,
+                          caller_tenant_id, tenant_id, metadata""",
                 (reason, tenant_id, active),
             )
         else:
@@ -613,23 +619,82 @@ def reconcile_orphaned_tasks(
                           completed_at = NOW(),
                           updated_at = NOW()
                     WHERE tenant_id = %s
+                      AND direction <> 'outbound'
                       AND state IN ('TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING')
-                RETURNING id, context_id, caller_agent_id, callee_agent_id, direction, correlation_id""",
+                RETURNING id, context_id, caller_agent_id, callee_agent_id, direction, correlation_id,
+                          caller_tenant_id, tenant_id, metadata""",
                 (reason, tenant_id),
             )
-        rows = [
-            {
-                "id": str(r["id"]),
-                "context_id": str(r["context_id"]),
-                "caller_agent_id": str(r.get("caller_agent_id") or ""),
-                "callee_agent_id": str(r.get("callee_agent_id") or ""),
-                "direction": str(r.get("direction") or "local"),
-                "correlation_id": r.get("correlation_id"),
-            }
-            for r in cur.fetchall()
-        ]
+        rows: list[dict[str, Any]] = []
+        for r in cur.fetchall():
+            raw_meta = r.get("metadata")
+            if isinstance(raw_meta, str):
+                raw_meta = json.loads(raw_meta)
+            rows.append(
+                {
+                    "id": str(r["id"]),
+                    "context_id": str(r["context_id"]),
+                    "caller_agent_id": str(r.get("caller_agent_id") or ""),
+                    "caller_tenant_id": r.get("caller_tenant_id"),
+                    "callee_agent_id": str(r.get("callee_agent_id") or ""),
+                    "tenant_id": str(r.get("tenant_id") or tenant_id),
+                    "direction": str(r.get("direction") or "local"),
+                    "correlation_id": r.get("correlation_id"),
+                    "metadata": dict(raw_meta) if isinstance(raw_meta, dict) else {},
+                }
+            )
         conn.commit()
         return rows
+
+
+def reset_outbound_for_retry(
+    task_id: str,
+    *,
+    tenant_id: str = DEFAULT_TENANT,
+) -> Task:
+    """Reset a FAILED or REJECTED local outbound proxy task to SUBMITTED for an idempotent retry.
+
+    Preserves the original ``idempotency_key`` so the remote callee cell's unique
+    index deduplicates cleanly if the prior attempt actually reached the callee
+    before a transport drop. Never allowed on non-outbound or COMPLETED/CANCELED rows.
+    """
+    if not _is_valid_uuid(task_id):
+        raise KeyError(f"Unknown A2A task: {task_id}")
+    with (
+        tenant_scope(tenant_id),
+        get_connection() as conn,
+        conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur,
+    ):
+        cur.execute(
+            "SELECT * FROM a2a_tasks WHERE id = %s AND tenant_id = %s FOR UPDATE",
+            (task_id, tenant_id),
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise KeyError(f"Unknown A2A task: {task_id}")
+        current_state = TaskState(row["state"])
+        if row.get("direction") != "outbound" or current_state not in {
+            TaskState.TASK_STATE_FAILED,
+            TaskState.TASK_STATE_REJECTED,
+        }:
+            raise InvalidStateTransitionError(
+                f"Cannot reset A2A task {task_id} (direction={row.get('direction')}, "
+                f"state={current_state}) for retry"
+            )
+        cur.execute(
+            """UPDATE a2a_tasks
+                  SET state = %s,
+                      status_message = NULL,
+                      completed_at = NULL,
+                      updated_at = NOW()
+                WHERE id = %s AND tenant_id = %s
+            RETURNING *""",
+            (TaskState.TASK_STATE_SUBMITTED.value, task_id, tenant_id),
+        )
+        updated_row = dict(cur.fetchone())
+        task = _hydrate_task(cur, updated_row)
+        conn.commit()
+        return task
 
 
 def purge_expired_tasks(days: int = 90) -> int:

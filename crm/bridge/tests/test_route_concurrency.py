@@ -238,6 +238,18 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         # buffered. Both vault reads it needs to authenticate go through
         # asyncio.to_thread ahead of that stream.
         ("POST", "/api/integrations/instantly/{tenant_id}/webhook"),
+        # Cross-tenant A2A routing & root-admin grant CRUD: every handler awaits
+        # either remote tenant engine HTTP calls, request.json(), or
+        # asyncio.to_thread() around its psycopg2 ledger/grant operations.
+        ("GET", "/api/a2a/v1/agents"),
+        ("GET", "/api/a2a/v1/tasks/{task_id}"),
+        ("POST", "/api/a2a/v1/message:send"),
+        ("POST", "/api/a2a/v1/tasks/{task_id}:reply"),
+        ("POST", "/api/a2a/v1/tasks/{task_id}:cancel"),
+        ("POST", "/api/a2a/v1/callback"),
+        ("GET", "/api/a2a/v1/grants"),
+        ("POST", "/api/a2a/v1/grants"),
+        ("DELETE", "/api/a2a/v1/grants"),
     }
 
 

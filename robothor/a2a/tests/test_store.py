@@ -180,6 +180,33 @@ def test_create_task_idempotency_key_rejects_mismatched_callee(
         )
 
 
+def test_create_task_idempotency_conflict_on_different_callee_tenant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    existing_id = str(uuid.uuid4())
+    cur = MagicMock()
+    cur.__enter__.return_value = cur
+    existing_row = {
+        **_sample_task_row(existing_id, state="TASK_STATE_WORKING"),
+        "callee_tenant_id": "tenant-b",
+        "callee_agent_id": "main",
+    }
+    cur.fetchone.side_effect = [None, existing_row]
+    _patch_connection(monkeypatch, cur)
+
+    msg = Message(message_id="m-4", role=MessageRole.ROLE_USER, parts=[Part(data={"k": 1})])
+    with pytest.raises(ValueError, match="already bound to callee"):
+        store.create_task(
+            tenant_id="tenant-a",
+            caller_agent_id="agent-alpha",
+            caller_tenant_id="tenant-a",
+            callee_agent_id="main",  # same agent name, different target tenant!
+            callee_tenant_id="tenant-c",
+            message=msg,
+            idempotency_key="k-cross",
+        )
+
+
 def test_get_task_returns_none_for_invalid_uuid(monkeypatch: pytest.MonkeyPatch) -> None:
     cur = MagicMock()
     _patch_connection(monkeypatch, cur)
@@ -346,3 +373,72 @@ def test_reconcile_orphaned_tasks_returns_reconciled_row_metadata(
         "RETURNING id, context_id, caller_agent_id, callee_agent_id, direction, correlation_id"
         in sql
     )
+
+
+def test_reconcile_orphaned_tasks_excludes_outbound_in_both_branches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restarting a caller engine must NEVER fail in-flight cross-tenant outbound tasks."""
+    cur_no_active = MagicMock()
+    cur_no_active.__enter__.return_value = cur_no_active
+    cur_no_active.fetchall.return_value = []
+    _patch_connection(monkeypatch, cur_no_active)
+
+    store.reconcile_orphaned_tasks("tenant-a")
+    sql_no_active = str(cur_no_active.execute.call_args_list[0].args[0])
+    assert "direction <> 'outbound'" in sql_no_active
+
+    cur_with_active = MagicMock()
+    cur_with_active.__enter__.return_value = cur_with_active
+    cur_with_active.fetchall.return_value = []
+    _patch_connection(monkeypatch, cur_with_active)
+
+    store.reconcile_orphaned_tasks("tenant-a", active_task_ids=(str(uuid.uuid4()),))
+    sql_with_active = str(cur_with_active.execute.call_args_list[0].args[0])
+    assert "direction <> 'outbound'" in sql_with_active
+    assert "metadata" in sql_with_active
+    assert "caller_tenant_id" in sql_with_active
+
+
+def test_reset_outbound_for_retry_resets_failed_and_rejects_completed_or_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tid = str(uuid.uuid4())
+    cur = MagicMock()
+    cur.__enter__.return_value = cur
+    failed_outbound = {
+        **_sample_task_row(tid, state="TASK_STATE_FAILED"),
+        "direction": "outbound",
+    }
+    reset_outbound = {
+        **_sample_task_row(tid, state="TASK_STATE_SUBMITTED"),
+        "direction": "outbound",
+    }
+    cur.fetchone.side_effect = [failed_outbound, reset_outbound]
+    cur.fetchall.side_effect = [[], []]
+    _patch_connection(monkeypatch, cur)
+
+    task = store.reset_outbound_for_retry(tid, tenant_id="tenant-a")
+    assert task.status.state == TaskState.TASK_STATE_SUBMITTED
+
+    # Must refuse resetting a COMPLETED outbound task
+    cur_done = MagicMock()
+    cur_done.__enter__.return_value = cur_done
+    cur_done.fetchone.return_value = {
+        **_sample_task_row(tid, state="TASK_STATE_COMPLETED"),
+        "direction": "outbound",
+    }
+    _patch_connection(monkeypatch, cur_done)
+    with pytest.raises(store.InvalidStateTransitionError):
+        store.reset_outbound_for_retry(tid, tenant_id="tenant-a")
+
+    # Must refuse resetting a local FAILED task
+    cur_local = MagicMock()
+    cur_local.__enter__.return_value = cur_local
+    cur_local.fetchone.return_value = {
+        **_sample_task_row(tid, state="TASK_STATE_FAILED"),
+        "direction": "local",
+    }
+    _patch_connection(monkeypatch, cur_local)
+    with pytest.raises(store.InvalidStateTransitionError):
+        store.reset_outbound_for_retry(tid, tenant_id="tenant-a")
