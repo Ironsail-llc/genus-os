@@ -213,8 +213,34 @@ def _discover_local_sync(
     return results
 
 
+def _listing(entry: dict[str, Any]) -> dict[str, Any]:
+    """One agent as a line in a list of colleagues: who it is and what to ask it.
+
+    A full card is about a thousand characters of protocol detail, so a handful of them
+    outgrew what a model is shown of a tool's answer and the rest went unseen.
+    """
+    card = entry.get("card")
+    if not isinstance(card, dict):
+        return entry
+    line = {key: value for key, value in entry.items() if key != "card"}
+    line["name"] = card.get("name")
+    skills = [
+        {"id": skill.get("id"), "description": skill.get("description") or skill.get("name")}
+        for skill in card.get("skills") or []
+        if isinstance(skill, dict)
+    ]
+    if skills:
+        line["skills"] = skills
+    else:
+        line["description"] = card.get("description")
+    return line
+
+
 async def _handle_a2a_discover(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    """List exposed A2A agents locally and/or across granted org tenants."""
+    """List exposed A2A agents locally and/or across granted org tenants.
+
+    A list names each agent and what to ask it; ``agent_id`` answers that agent's full card.
+    """
     scope = str(args.get("scope") or "local").strip().lower()
     if scope not in {"local", "org", "federation", "all"}:
         return {
@@ -238,7 +264,8 @@ async def _handle_a2a_discover(args: dict[str, Any], ctx: ToolContext) -> dict[s
             tag=tag,
             agent_id=agent_id,
         )
-        agents.extend(local_agents)
+        asker = _caller_agent(ctx)
+        agents.extend(a for a in local_agents if agent_id or a["agent_id"] != asker)
 
     if scope in {"org", "all"}:
         params: dict[str, str] = {}
@@ -277,6 +304,8 @@ async def _handle_a2a_discover(args: dict[str, Any], ctx: ToolContext) -> dict[s
             )
             return {"error": f"cross-tenant A2A discovery failed: {detail}"}
 
+    if agent_id is None:
+        agents = [_listing(entry) for entry in agents]
     return {"scope": scope, "agents": agents}
 
 
