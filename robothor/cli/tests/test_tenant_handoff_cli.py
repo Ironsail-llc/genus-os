@@ -222,3 +222,149 @@ def test_grant_handoff_accepts_input_schema_reply_schema_and_allow_input_require
     assert payload[0]["input_schema"] == input_schema
     assert payload[0]["reply_schema"] == reply_schema
     assert payload[0]["allow_input_required"] is True
+
+
+def test_grant_handoff_non_phi_without_input_schema_exits_nonzero(capsys) -> None:
+    args = _parse(
+        "grant-handoff",
+        "--source-tenant",
+        "tenant-a",
+        "--target-tenant",
+        "tenant-root",
+        "--direction",
+        "child_to_parent",
+        "--allowed-caller-agents",
+        "agent-alpha",
+        "--allowed-target-agents",
+        "agent-beta",
+        "--data-classification",
+        "non_phi",
+    )
+    rc = cmd_tenant(args)
+    assert rc == 1
+    assert "input_schema" in capsys.readouterr().err
+
+
+def test_set_phi_true_false_validation_root_shell_and_missing_tenant(capsys) -> None:
+    tenant_a = {
+        "id": "tenant-a",
+        "displayName": "Tenant A",
+        "parentTenantId": "tenant-root",
+        "settings": {"theme": "dark"},
+        "active": True,
+    }
+    tenant_root = {
+        "id": "tenant-root",
+        "displayName": "Tenant Root",
+        "parentTenantId": None,
+        "settings": {},
+        "active": True,
+    }
+
+    def _get(tid: str) -> dict[str, Any] | None:
+        return {"tenant-a": tenant_a, "tenant-root": tenant_root}.get(tid)
+
+    # 1) set-phi true (case-insensitive) from root shell
+    with (
+        patch("robothor.crm.dal.get_tenant", side_effect=_get),
+        patch("robothor.crm.dal.update_tenant", return_value=True) as mock_upd,
+        patch("robothor.tenancy.root_shell.shell_tenant", return_value="tenant-root"),
+    ):
+        rc = cmd_tenant(_parse("set-phi", "tenant-a", "--contains-phi", "TRUE"))
+    assert rc == 0
+    assert mock_upd.call_args.args == ("tenant-a",)
+    assert mock_upd.call_args.kwargs["settings"] == {"theme": "dark", "contains_phi": True}
+    assert "yes" in capsys.readouterr().out.lower() or "true" in capsys.readouterr().out.lower()
+
+    # 2) set-phi false from root shell
+    with (
+        patch("robothor.crm.dal.get_tenant", side_effect=_get),
+        patch("robothor.crm.dal.update_tenant", return_value=True) as mock_upd,
+        patch("robothor.tenancy.root_shell.shell_tenant", return_value="tenant-root"),
+    ):
+        rc = cmd_tenant(_parse("set-phi", "tenant-a", "--contains-phi", "False"))
+    assert rc == 0
+    assert mock_upd.call_args.kwargs["settings"] == {"theme": "dark", "contains_phi": False}
+    capsys.readouterr()
+
+    # 3) Non-root shell refusal
+    with (
+        patch("robothor.crm.dal.get_tenant", side_effect=_get),
+        patch("robothor.crm.dal.update_tenant") as mock_upd,
+        patch("robothor.tenancy.root_shell.shell_tenant", return_value="tenant-a"),
+    ):
+        rc = cmd_tenant(_parse("set-phi", "tenant-a", "--contains-phi", "true"))
+    assert rc == 1
+    mock_upd.assert_not_called()
+    assert "root shell" in capsys.readouterr().err
+
+    # 4) Missing tenant
+    with (
+        patch("robothor.crm.dal.get_tenant", return_value=None),
+        patch("robothor.crm.dal.update_tenant") as mock_upd,
+        patch("robothor.tenancy.root_shell.shell_tenant", return_value="tenant-root"),
+    ):
+        rc = cmd_tenant(_parse("set-phi", "missing-tenant", "--contains-phi", "true"))
+    assert rc == 1
+    mock_upd.assert_not_called()
+    assert "not found" in capsys.readouterr().err.lower()
+
+    # 5) Invalid --contains-phi value exits non-zero (1 or SystemExit(2))
+    try:
+        bad_args = _parse("set-phi", "tenant-a", "--contains-phi", "maybe")
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        with (
+            patch("robothor.crm.dal.get_tenant", side_effect=_get),
+            patch("robothor.crm.dal.update_tenant") as mock_upd,
+            patch("robothor.tenancy.root_shell.shell_tenant", return_value="tenant-root"),
+        ):
+            rc = cmd_tenant(bad_args)
+        assert rc == 1
+        mock_upd.assert_not_called()
+
+
+def test_tenant_status_and_list_surface_contains_phi(capsys) -> None:
+    phi_tenant = {
+        "id": "tenant-a",
+        "displayName": "Tenant A",
+        "parentTenantId": "tenant-root",
+        "settings": {"contains_phi": True},
+        "active": True,
+    }
+    plain_tenant = {
+        "id": "tenant-b",
+        "displayName": "Tenant B",
+        "parentTenantId": "tenant-root",
+        "settings": {},
+        "active": True,
+    }
+
+    with (
+        patch("robothor.crm.dal.get_tenant", return_value=phi_tenant),
+        patch("robothor.memory.blocks.list_blocks", side_effect=RuntimeError("no db")),
+        patch("robothor.db.get_connection", side_effect=RuntimeError("no db")),
+    ):
+        assert cmd_tenant(_parse("status", "tenant-a")) == 0
+    status_out = capsys.readouterr().out
+    assert "Contains PHI: yes" in status_out
+
+    with (
+        patch("robothor.crm.dal.get_tenant", return_value=plain_tenant),
+        patch("robothor.memory.blocks.list_blocks", side_effect=RuntimeError("no db")),
+        patch("robothor.db.get_connection", side_effect=RuntimeError("no db")),
+    ):
+        assert cmd_tenant(_parse("status", "tenant-b")) == 0
+    status_out_plain = capsys.readouterr().out
+    assert "Contains PHI: no" in status_out_plain
+
+    with patch("robothor.crm.dal.list_tenants", return_value=[phi_tenant, plain_tenant]):
+        assert cmd_tenant(_parse("list")) == 0
+    list_lines = capsys.readouterr().out.splitlines()
+    assert "PHI" in list_lines[0]
+    row_a = next(line for line in list_lines if line.startswith("tenant-a"))
+    row_b = next(line for line in list_lines if line.startswith("tenant-b"))
+    assert "yes" in row_a.split()
+    assert row_a.split().count("yes") == 2  # Active=yes and PHI=yes
+    assert "no" in row_b.split()  # PHI=no
