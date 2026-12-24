@@ -718,6 +718,227 @@ class TestBridgeA2ARouting:
         ):
             assert a2a_router._tenant_is_phi(CHILD_A) is False
 
+    def test_bridge_denies_phi_grant_without_baa_when_target_is_phi(self, strict_auth) -> None:
+        client = TestClient(app)
+        phi_grant_no_baa = _grant(
+            data_classification="phi",
+            required_attestations=(),
+            max_rpm=10,
+        )
+
+        async def _fake_engine(method, path, **kwargs):
+            return 200, {"task": _sample_task(REMOTE_TASK_ID).to_wire_dict()}
+
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=phi_grant_no_baa),
+            patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
+            patch("routers.a2a._tenant_is_phi", side_effect=lambda tid: tid == ROOT),
+            patch("routers.a2a.audited"),
+        ):
+            r = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {"dataClassification": "phi"},
+                    "message": {"role": "ROLE_USER", "parts": [{"text": "regulated payload"}]},
+                },
+            )
+            assert r.status_code == 403
+            assert r.json()["error"] == "phi_grant_requires_baa_attestation"
+
+    def test_bridge_gates_callee_text_responses_on_non_phi_grant_targeting_phi_tenant(
+        self, strict_auth
+    ) -> None:
+        client = TestClient(app)
+        closed_schema = {
+            "type": "object",
+            "properties": {"ref": {"type": "string"}},
+            "required": ["ref"],
+            "additionalProperties": False,
+        }
+        grant = _grant(
+            data_classification="non_phi",
+            input_schema=closed_schema,
+            reply_schema=closed_schema,
+            allow_input_required=True,
+            max_rpm=30,
+        )
+
+        text_task = {
+            "id": REMOTE_TASK_ID,
+            "contextId": "ctx-1",
+            "status": {"state": "TASK_STATE_COMPLETED"},
+            "artifacts": [
+                {"artifactId": "a-1", "name": "out", "parts": [{"text": "leaked free text"}]}
+            ],
+            "history": [],
+        }
+        data_task = {
+            "id": REMOTE_TASK_ID,
+            "contextId": "ctx-1",
+            "status": {"state": "TASK_STATE_COMPLETED"},
+            "artifacts": [
+                {"artifactId": "a-2", "name": "out", "parts": [{"data": {"status": "ok"}}]}
+            ],
+            "history": [
+                {
+                    "messageId": "m-2",
+                    "role": "ROLE_AGENT",
+                    "parts": [{"data": {"status": "ok"}}],
+                }
+            ],
+        }
+        next_response = [text_task]
+
+        async def _fake_engine(method, path, **kwargs):
+            payload = next_response[0]
+            if path.endswith("message:send"):
+                return 200, {"task": payload}
+            return 200, payload
+
+        # Target ROOT is PHI -> text response blocked (422) on send, get, reply, callback; data passes (200)
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+            patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
+            patch("routers.a2a._tenant_is_phi", side_effect=lambda tid: tid == ROOT),
+            patch("routers.a2a.audited"),
+        ):
+            send_body = {
+                "targetTenant": ROOT,
+                "target": "agent-beta",
+                "metadata": {"dataClassification": "non_phi"},
+                "message": {"role": "ROLE_USER", "parts": [{"data": {"ref": "r-1"}}]},
+            }
+            next_response[0] = text_task
+            r_send_text = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json=send_body,
+            )
+            assert r_send_text.status_code == 422
+            assert r_send_text.json()["error"] == "non_phi_response_contains_text"
+
+            r_get_text = client.get(
+                f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}",
+                params={"target_tenant": ROOT},
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+            )
+            assert r_get_text.status_code == 422
+            assert r_get_text.json()["error"] == "non_phi_response_contains_text"
+
+            r_reply_text = client.post(
+                f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:reply",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {"role": "ROLE_USER", "parts": [{"data": {"ref": "r-2"}}]},
+                },
+            )
+            assert r_reply_text.status_code == 422
+            assert r_reply_text.json()["error"] == "non_phi_response_contains_text"
+
+            # Callback with text artifact or status_message -> 422 before touching store
+            with patch("routers.a2a._apply_callback_sync") as mock_apply:
+                r_cb_text = client.post(
+                    "/api/a2a/v1/callback",
+                    headers=_service_headers(ROOT, "agent-beta"),
+                    json={
+                        "task_id": REMOTE_TASK_ID,
+                        "caller_task_id": TASK_ID,
+                        "caller_tenant_id": CHILD_A,
+                        "state": "TASK_STATE_COMPLETED",
+                        "artifacts": [{"artifactId": "a-1", "parts": [{"text": "leaked"}]}],
+                    },
+                )
+                assert r_cb_text.status_code == 422
+                assert r_cb_text.json()["error"] == "non_phi_response_contains_text"
+                mock_apply.assert_not_called()
+
+                r_cb_status_msg = client.post(
+                    "/api/a2a/v1/callback",
+                    headers=_service_headers(ROOT, "agent-beta"),
+                    json={
+                        "task_id": REMOTE_TASK_ID,
+                        "caller_task_id": TASK_ID,
+                        "caller_tenant_id": CHILD_A,
+                        "state": "TASK_STATE_INPUT_REQUIRED",
+                        "status_message": "Free text status leak",
+                    },
+                )
+                assert r_cb_status_msg.status_code == 422
+                assert r_cb_status_msg.json()["error"] == "non_phi_response_contains_text"
+                mock_apply.assert_not_called()
+
+            # Structured data-only responses succeed (200) across send, get, reply, callback
+            next_response[0] = data_task
+            assert (
+                client.post(
+                    "/api/a2a/v1/message:send",
+                    headers=_service_headers(CHILD_A, "agent-alpha"),
+                    json=send_body,
+                ).status_code
+                == 200
+            )
+            assert (
+                client.get(
+                    f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}",
+                    params={"target_tenant": ROOT},
+                    headers=_service_headers(CHILD_A, "agent-alpha"),
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(
+                    f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:reply",
+                    headers=_service_headers(CHILD_A, "agent-alpha"),
+                    json={
+                        "targetTenant": ROOT,
+                        "metadata": {"dataClassification": "non_phi"},
+                        "message": {"role": "ROLE_USER", "parts": [{"data": {"ref": "r-3"}}]},
+                    },
+                ).status_code
+                == 200
+            )
+            with patch(
+                "routers.a2a._apply_callback_sync", return_value=_sample_task(TASK_ID)
+            ) as mock_apply:
+                r_cb_data = client.post(
+                    "/api/a2a/v1/callback",
+                    headers=_service_headers(ROOT, "agent-beta"),
+                    json={
+                        "task_id": REMOTE_TASK_ID,
+                        "caller_task_id": TASK_ID,
+                        "caller_tenant_id": CHILD_A,
+                        "state": "TASK_STATE_COMPLETED",
+                        "artifacts": [{"artifactId": "a-2", "parts": [{"data": {"ok": True}}]}],
+                    },
+                )
+                assert r_cb_data.status_code == 200
+                mock_apply.assert_called_once()
+
+        # When target ROOT is NOT PHI -> normal text response passes unchanged (200)
+        next_response[0] = text_task
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+            patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
+            patch("routers.a2a._tenant_is_phi", return_value=False),
+            patch("routers.a2a.audited"),
+        ):
+            r_non_phi_target = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {"role": "ROLE_USER", "parts": [{"data": {"ref": "r-4"}}]},
+                },
+            )
+            assert r_non_phi_target.status_code == 200
+
     def test_cross_tenant_reply_propagates_wait_seconds_timeout_to_engine_request(
         self, strict_auth
     ) -> None:

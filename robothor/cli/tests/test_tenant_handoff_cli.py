@@ -368,3 +368,53 @@ def test_tenant_status_and_list_surface_contains_phi(capsys) -> None:
     assert "yes" in row_a.split()
     assert row_a.split().count("yes") == 2  # Active=yes and PHI=yes
     assert "no" in row_b.split()  # PHI=no
+
+
+def test_grant_handoff_rejects_standard_and_allow_input_required_without_reply_schema(
+    capsys,
+) -> None:
+    with pytest.raises(SystemExit):
+        _parse(
+            "grant-handoff",
+            "--source-tenant",
+            "tenant-a",
+            "--target-tenant",
+            "tenant-root",
+            "--direction",
+            "child_to_parent",
+            "--allowed-caller-agents",
+            "agent-alpha",
+            "--allowed-target-agents",
+            "agent-beta",
+            "--data-classification",
+            "standard",
+        )
+
+    closed_input = json.dumps(
+        {
+            "type": "object",
+            "properties": {"ref": {"type": "string"}},
+            "additionalProperties": False,
+        }
+    )
+    args = _parse(
+        "grant-handoff",
+        "--source-tenant",
+        "tenant-a",
+        "--target-tenant",
+        "tenant-root",
+        "--direction",
+        "child_to_parent",
+        "--allowed-caller-agents",
+        "agent-alpha",
+        "--allowed-target-agents",
+        "agent-beta",
+        "--data-classification",
+        "non_phi",
+        "--input-schema",
+        closed_input,
+        "--allow-input-required",
+    )
+    rc = cmd_tenant(args)
+    assert rc == 1
+    assert "reply_schema" in capsys.readouterr().err

@@ -67,6 +67,17 @@ class TestMigration203:
         manifest = (REPO_ROOT / "robothor" / "migrations" / "manifest.txt").read_text().splitlines()
         assert "crm/203_tenant_handoff_grants.sql" in [line.strip() for line in manifest]
 
+    def test_migration_204_narrows_data_classification_to_phi_or_non_phi(self) -> None:
+        mig = REPO_ROOT / "crm" / "migrations" / "204_a2a_phi_gate_hardening.sql"
+        assert mig.exists(), "crm/migrations/204_a2a_phi_gate_hardening.sql must exist"
+        sql = mig.read_text()
+        assert "tenant_handoff_grants" in sql
+        assert "'standard'" in sql
+        assert "IN ('phi', 'non_phi')" in sql
+
+        manifest = (REPO_ROOT / "robothor" / "migrations" / "manifest.txt").read_text().splitlines()
+        assert "crm/204_a2a_phi_gate_hardening.sql" in [line.strip() for line in manifest]
+
 
 class TestGrantValidation:
     def test_rejects_self_grant(self) -> None:
@@ -127,14 +138,34 @@ class TestGrantValidation:
             )
 
     def test_rejects_invalid_data_classification(self) -> None:
-        with pytest.raises(HandoffGrantError, match="data_classification"):
+        for bad_cls in ("top_secret", "standard"):
+            with pytest.raises(HandoffGrantError, match="data_classification"):
+                validate_grant_spec(
+                    from_tenant_id="tenant-a",
+                    to_tenant_id="tenant-b",
+                    direction="sibling",
+                    allowed_caller_agents=["agent-alpha"],
+                    allowed_target_agents=["agent-beta"],
+                    data_classification=bad_cls,
+                )
+
+    def test_non_phi_grant_with_allow_input_required_requires_closed_reply_schema(self) -> None:
+        closed_input = {
+            "type": "object",
+            "properties": {"category": {"type": "string"}},
+            "additionalProperties": False,
+        }
+        with pytest.raises(HandoffGrantError, match="reply_schema"):
             validate_grant_spec(
                 from_tenant_id="tenant-a",
                 to_tenant_id="tenant-b",
                 direction="sibling",
                 allowed_caller_agents=["agent-alpha"],
                 allowed_target_agents=["agent-beta"],
-                data_classification="top_secret",
+                data_classification="non_phi",
+                input_schema=closed_input,
+                allow_input_required=True,
+                reply_schema=None,
             )
 
     def test_non_phi_grant_rejects_missing_input_schema(self) -> None:
@@ -577,6 +608,140 @@ class TestEvaluateHandoff:
         )
         assert decision.allowed is False
         assert decision.reason.startswith("non_phi_schema_required:")
+
+    def test_evaluate_handoff_rejects_legacy_standard_classification_at_runtime(self) -> None:
+        legacy_grant = _make_grant(data_classification="standard")
+        decision = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=legacy_grant,
+        )
+        assert decision.allowed is False
+        assert "data_classification" in decision.reason
+
+    def test_phi_grant_touching_regulated_tenant_requires_baa_on_create_and_evaluate(self) -> None:
+        anc = {
+            "tenant-root": ["tenant-root"],
+            "tenant-a": ["tenant-a", "tenant-root"],
+            "tenant-b": ["tenant-b", "tenant-root"],
+        }
+
+        def _fake_conn_with_settings(settings_by_tenant: dict[str, Any]) -> Any:
+            cur = MagicMock()
+            last_tid: list[str] = []
+
+            def _exec(sql: str, params: tuple[Any, ...] = ()) -> None:
+                if "FROM crm_tenants" in sql and params:
+                    last_tid.clear()
+                    last_tid.append(str(params[0]))
+
+            def _fetchone() -> dict[str, Any] | None:
+                if last_tid and last_tid[0] in settings_by_tenant:
+                    return {"settings": settings_by_tenant[last_tid[0]]}
+                return None
+
+            cur.execute.side_effect = _exec
+            cur.fetchone.side_effect = _fetchone
+            conn = MagicMock()
+            conn.__enter__ = MagicMock(return_value=conn)
+            conn.__exit__ = MagicMock(return_value=False)
+            conn.cursor.return_value.__enter__ = MagicMock(return_value=cur)
+            conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+            return conn
+
+        # 1) Creating a phi grant touching a contains_phi tenant without 'baa' MUST fail
+        conn_phi_target = _fake_conn_with_settings(
+            {"tenant-a": {"contains_phi": False}, "tenant-b": {"contains_phi": True}}
+        )
+        with (
+            patch("robothor.a2a.grants.get_connection", return_value=conn_phi_target),
+            patch("robothor.a2a.grants.tenant_ancestry", side_effect=lambda _c, t: anc.get(t, [])),
+            patch("robothor.tenancy.root_shell.shell_tenant", return_value="tenant-root"),
+            pytest.raises(HandoffGrantError, match="baa"),
+        ):
+            upsert_handoff_grant(
+                from_tenant_id="tenant-a",
+                to_tenant_id="tenant-b",
+                direction="sibling",
+                allowed_caller_agents=["agent-alpha"],
+                allowed_target_agents=["agent-beta"],
+                data_classification="phi",
+                required_attestations=(),
+            )
+
+        # 2) Runtime evaluate_handoff denies phi grant lacking 'baa' when source OR target is PHI
+        phi_no_baa = _make_grant(data_classification="phi", required_attestations=())
+        d_src = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=phi_no_baa,
+            source_tenant_phi=True,
+            target_tenant_phi=False,
+        )
+        assert d_src.allowed is False
+        assert d_src.reason.startswith("phi_grant_requires_baa_attestation")
+
+        d_dst = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=phi_no_baa,
+            source_tenant_phi=False,
+            target_tenant_phi=True,
+        )
+        assert d_dst.allowed is False
+        assert d_dst.reason.startswith("phi_grant_requires_baa_attestation")
+
+        # 3) With 'baa' in required_attestations and presented_attestations -> allowed
+        phi_with_baa = _make_grant(data_classification="phi", required_attestations=("baa",))
+        d_ok = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            presented_attestations=("baa",),
+            grant=phi_with_baa,
+            source_tenant_phi=False,
+            target_tenant_phi=True,
+        )
+        assert d_ok.allowed is True
+
+    def test_non_phi_reply_always_requires_reply_schema_even_if_allow_input_required_true(
+        self,
+    ) -> None:
+        grant = _make_grant(
+            data_classification="non_phi",
+            input_schema={
+                "type": "object",
+                "properties": {"ref": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            reply_schema=None,
+            allow_input_required=True,
+        )
+        d = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=grant,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[{"ok": True}],
+            is_reply=True,
+        )
+        assert d.allowed is False
+        assert d.reason.startswith("non_phi_replies_disabled")
 
     def test_non_phi_pinned_input_and_reply_schema_enforcement(self) -> None:
         input_schema = {

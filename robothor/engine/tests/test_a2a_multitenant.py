@@ -866,16 +866,12 @@ class TestRound1ReviewHardening:
         from robothor.a2a.tests.test_dispatcher import _InMemoryA2AStore
         from robothor.engine.tools.schemas import get_engine_schemas
 
-        # Schema check: both escalate_case and a2a_reply advertise data_classification
+        # Schema check: delegate, escalate_case, and a2a_reply advertise data_classification in (non_phi, phi) only
         all_schemas = get_engine_schemas()
-        assert (
-            "data_classification"
-            in all_schemas["escalate_case"]["function"]["parameters"]["properties"]
-        )
-        assert (
-            "data_classification"
-            in all_schemas["a2a_reply"]["function"]["parameters"]["properties"]
-        )
+        for tool_name in ("a2a_delegate", "a2a_reply", "escalate_case"):
+            props = all_schemas[tool_name]["function"]["parameters"]["properties"]
+            assert "data_classification" in props
+            assert set(props["data_classification"]["enum"]) == {"non_phi", "phi"}
 
         reset_rate_limiter()
         mem = _InMemoryA2AStore()
