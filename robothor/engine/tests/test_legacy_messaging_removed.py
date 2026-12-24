@@ -103,3 +103,15 @@ def test_messaging_module_retains_only_retention_purge(monkeypatch):
     assert "DELETE FROM agent_messages" in sql
     assert params == (7, 30)
     conn.commit.assert_called_once()
+
+
+def test_warmup_and_settings_have_no_legacy_messenger_or_team_ttl():
+    from robothor.engine import warmup
+    from robothor.settings.model import EngineSettings
+
+    warmup_src = inspect.getsource(warmup)
+    for forbidden in ("get_messenger", "AgentMessenger", "_build_unread_messages_section"):
+        assert forbidden not in warmup_src, f"warmup.py still references {forbidden!r}"
+
+    assert not hasattr(EngineSettings, "team_ttl_seconds")
+    assert "ROBOTHOR_TEAM_TTL_SECONDS" not in inspect.getsource(EngineSettings)

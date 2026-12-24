@@ -755,7 +755,7 @@ class TestBridgeA2ARouting:
             assert r.status_code == 403
             assert r.json()["error"] == "phi_grant_requires_baa_attestation"
 
-    def test_bridge_gates_callee_text_responses_on_non_phi_grant_targeting_phi_tenant(
+    def test_bridge_redacts_callee_text_responses_on_non_phi_grant_targeting_phi_tenant(
         self, strict_auth
     ) -> None:
         client = TestClient(app)
@@ -773,31 +773,47 @@ class TestBridgeA2ARouting:
             max_rpm=30,
         )
 
-        text_task = {
+        mixed_text_task = {
             "id": REMOTE_TASK_ID,
             "contextId": "ctx-1",
-            "status": {"state": "TASK_STATE_COMPLETED"},
+            "status": {
+                "state": "TASK_STATE_COMPLETED",
+                "message": {
+                    "messageId": "sm-1",
+                    "role": "ROLE_AGENT",
+                    "parts": [{"text": "leaked status text"}],
+                },
+            },
             "artifacts": [
-                {"artifactId": "a-1", "name": "out", "parts": [{"text": "leaked free text"}]}
-            ],
-            "history": [],
-        }
-        data_task = {
-            "id": REMOTE_TASK_ID,
-            "contextId": "ctx-1",
-            "status": {"state": "TASK_STATE_COMPLETED"},
-            "artifacts": [
-                {"artifactId": "a-2", "name": "out", "parts": [{"data": {"status": "ok"}}]}
+                {
+                    "artifactId": "a-1",
+                    "name": "out",
+                    "parts": [
+                        {"text": "leaked free text"},
+                        {"url": "https://example.com/secret.pdf"},
+                        {"data": {"status": "ok"}},
+                    ],
+                },
+                {
+                    "artifactId": "a-text-only",
+                    "name": "notes",
+                    "parts": [{"text": "pure text artifact"}],
+                },
             ],
             "history": [
                 {
+                    "messageId": "m-1",
+                    "role": "ROLE_USER",
+                    "parts": [{"data": {"ref": "r-1"}}],
+                },
+                {
                     "messageId": "m-2",
                     "role": "ROLE_AGENT",
-                    "parts": [{"data": {"status": "ok"}}],
-                }
+                    "parts": [{"text": "leaked history reply"}],
+                },
             ],
         }
-        next_response = [text_task]
+        next_response = [mixed_text_task]
 
         async def _fake_engine(method, path, **kwargs):
             payload = next_response[0]
@@ -805,7 +821,7 @@ class TestBridgeA2ARouting:
                 return 200, {"task": payload}
             return 200, payload
 
-        # Target ROOT is PHI -> text response blocked (422) on send, get, reply, callback; data passes (200)
+        # Target ROOT is PHI -> text/url/raw redacted (NEVER 422-dropped), data & terminal state preserved
         with (
             patch("robothor.a2a.grants.get_active_grant", return_value=grant),
             patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
@@ -818,24 +834,41 @@ class TestBridgeA2ARouting:
                 "metadata": {"dataClassification": "non_phi"},
                 "message": {"role": "ROLE_USER", "parts": [{"data": {"ref": "r-1"}}]},
             }
-            next_response[0] = text_task
-            r_send_text = client.post(
+            next_response[0] = mixed_text_task
+
+            def _assert_redacted_task(task_dict: dict[str, Any]) -> None:
+                raw_dump = str(task_dict)
+                assert "leaked free text" not in raw_dump
+                assert "pure text artifact" not in raw_dump
+                assert "leaked history reply" not in raw_dump
+                assert "leaked status text" not in raw_dump
+                assert "secret.pdf" not in raw_dump
+                assert task_dict["status"]["state"] == "TASK_STATE_COMPLETED"
+                assert task_dict["status"]["message"]["parts"] == [
+                    {"text": "non_phi_response_redacted"}
+                ]
+                assert len(task_dict["artifacts"]) == 1
+                assert task_dict["artifacts"][0]["parts"] == [{"data": {"status": "ok"}}]
+                assert len(task_dict["history"]) == 1
+                assert task_dict["history"][0]["parts"] == [{"data": {"ref": "r-1"}}]
+
+            r_send = client.post(
                 "/api/a2a/v1/message:send",
                 headers=_service_headers(CHILD_A, "agent-alpha"),
                 json=send_body,
             )
-            assert r_send_text.status_code == 422
-            assert r_send_text.json()["error"] == "non_phi_response_contains_text"
+            assert r_send.status_code == 200
+            _assert_redacted_task(r_send.json()["task"])
 
-            r_get_text = client.get(
+            r_get = client.get(
                 f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}",
                 params={"target_tenant": ROOT},
                 headers=_service_headers(CHILD_A, "agent-alpha"),
             )
-            assert r_get_text.status_code == 422
-            assert r_get_text.json()["error"] == "non_phi_response_contains_text"
+            assert r_get.status_code == 200
+            _assert_redacted_task(r_get.json())
 
-            r_reply_text = client.post(
+            r_reply = client.post(
                 f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:reply",
                 headers=_service_headers(CHILD_A, "agent-alpha"),
                 json={
@@ -844,75 +877,16 @@ class TestBridgeA2ARouting:
                     "message": {"role": "ROLE_USER", "parts": [{"data": {"ref": "r-2"}}]},
                 },
             )
-            assert r_reply_text.status_code == 422
-            assert r_reply_text.json()["error"] == "non_phi_response_contains_text"
+            assert r_reply.status_code == 200
+            _assert_redacted_task(r_reply.json())
 
-            # Callback with text artifact or status_message -> 422 before touching store
-            with patch("routers.a2a._apply_callback_sync") as mock_apply:
-                r_cb_text = client.post(
-                    "/api/a2a/v1/callback",
-                    headers=_service_headers(ROOT, "agent-beta"),
-                    json={
-                        "task_id": REMOTE_TASK_ID,
-                        "caller_task_id": TASK_ID,
-                        "caller_tenant_id": CHILD_A,
-                        "state": "TASK_STATE_COMPLETED",
-                        "artifacts": [{"artifactId": "a-1", "parts": [{"text": "leaked"}]}],
-                    },
-                )
-                assert r_cb_text.status_code == 422
-                assert r_cb_text.json()["error"] == "non_phi_response_contains_text"
-                mock_apply.assert_not_called()
-
-                r_cb_status_msg = client.post(
-                    "/api/a2a/v1/callback",
-                    headers=_service_headers(ROOT, "agent-beta"),
-                    json={
-                        "task_id": REMOTE_TASK_ID,
-                        "caller_task_id": TASK_ID,
-                        "caller_tenant_id": CHILD_A,
-                        "state": "TASK_STATE_INPUT_REQUIRED",
-                        "status_message": "Free text status leak",
-                    },
-                )
-                assert r_cb_status_msg.status_code == 422
-                assert r_cb_status_msg.json()["error"] == "non_phi_response_contains_text"
-                mock_apply.assert_not_called()
-
-            # Structured data-only responses succeed (200) across send, get, reply, callback
-            next_response[0] = data_task
-            assert (
-                client.post(
-                    "/api/a2a/v1/message:send",
-                    headers=_service_headers(CHILD_A, "agent-alpha"),
-                    json=send_body,
-                ).status_code
-                == 200
-            )
-            assert (
-                client.get(
-                    f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}",
-                    params={"target_tenant": ROOT},
-                    headers=_service_headers(CHILD_A, "agent-alpha"),
-                ).status_code
-                == 200
-            )
-            assert (
-                client.post(
-                    f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:reply",
-                    headers=_service_headers(CHILD_A, "agent-alpha"),
-                    json={
-                        "targetTenant": ROOT,
-                        "metadata": {"dataClassification": "non_phi"},
-                        "message": {"role": "ROLE_USER", "parts": [{"data": {"ref": "r-3"}}]},
-                    },
-                ).status_code
-                == 200
-            )
+            # Callback MUST apply redacted terminal state transition (never strand outbound task!)
+            completed_sample = _sample_task(TASK_ID)
+            completed_sample.status.state = TaskState.TASK_STATE_COMPLETED
             with patch(
-                "routers.a2a._apply_callback_sync", return_value=_sample_task(TASK_ID)
+                "routers.a2a._apply_callback_sync", return_value=completed_sample
             ) as mock_apply:
-                r_cb_data = client.post(
+                r_cb = client.post(
                     "/api/a2a/v1/callback",
                     headers=_service_headers(ROOT, "agent-beta"),
                     json={
@@ -920,14 +894,34 @@ class TestBridgeA2ARouting:
                         "caller_task_id": TASK_ID,
                         "caller_tenant_id": CHILD_A,
                         "state": "TASK_STATE_COMPLETED",
-                        "artifacts": [{"artifactId": "a-2", "parts": [{"data": {"ok": True}}]}],
+                        "status_message": "Free text status leak",
+                        "artifacts": [
+                            {
+                                "artifactId": "a-1",
+                                "parts": [
+                                    {"text": "leaked"},
+                                    {"data": {"ok": True}},
+                                ],
+                            },
+                            {"artifactId": "a-drop", "parts": [{"text": "only text"}]},
+                        ],
+                        "history": [
+                            {"messageId": "m-drop", "role": "ROLE_AGENT", "parts": [{"text": "x"}]},
+                        ],
                     },
                 )
-                assert r_cb_data.status_code == 200
+                assert r_cb.status_code == 200
                 mock_apply.assert_called_once()
+                cb_kw = mock_apply.call_args.kwargs
+                assert cb_kw["new_state"] == TaskState.TASK_STATE_COMPLETED
+                assert cb_kw["status_message"] == "non_phi_response_redacted"
+                assert cb_kw["raw_artifacts"] == [
+                    {"artifactId": "a-1", "parts": [{"data": {"ok": True}}]}
+                ]
+                assert cb_kw["raw_history"] == []
 
         # When target ROOT is NOT PHI -> normal text response passes unchanged (200)
-        next_response[0] = text_task
+        next_response[0] = mixed_text_task
         with (
             patch("robothor.a2a.grants.get_active_grant", return_value=grant),
             patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
@@ -945,6 +939,7 @@ class TestBridgeA2ARouting:
                 },
             )
             assert r_non_phi_target.status_code == 200
+            assert "leaked free text" in str(r_non_phi_target.json())
 
     def test_cross_tenant_reply_propagates_wait_seconds_timeout_to_engine_request(
         self, strict_auth
