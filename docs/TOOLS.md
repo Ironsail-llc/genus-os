@@ -3227,7 +3227,7 @@ agents:
 
 | Tool | Read-only? | What it does |
 |---|---|---|
-| `a2a_discover` | Yes | Lists exposed agents (`a2a.exposed: true`) and their advertised skills; filter by `tag`, `agent_id`, `tenant`, or `scope` (`local`, `org`, `federation`, `all`). `org` and `all` query granted cross-tenant agents via the Bridge. |
+| `a2a_discover` | Yes | Lists the other exposed agents (`a2a.exposed: true`) by id, name and what to ask each one; `agent_id` returns that agent's full card. Filter by `tag`, `agent_id`, `tenant`, or `scope` (`local`, `org`, `federation`, `all`). `org` and `all` query granted cross-tenant agents via the Bridge. |
 | `a2a_delegate` | No | Creates a durable A2A task for `target` (`<agent>`, `parent:<agent>`, or `<tenant>:<agent>`) with `message`, optional structured `data`, `skill`, `context_id`, `reference_task_ids`, `idempotency_key` (auto-generated if omitted), `data_classification`, and bounded `wait_seconds` (0–120). Timing out on `wait_seconds` returns the current `WORKING` task without cancelling background execution. |
 | `a2a_reply` | No | Appends a turn to an existing A2A task (proxying through the Bridge automatically for outbound cross-tenant tasks). Callers use it to answer `TASK_STATE_INPUT_REQUIRED`; callees use it with `state="TASK_STATE_INPUT_REQUIRED"` to request missing inputs mid-run. |
 | `a2a_task_status` | Yes unless `cancel=true` | Returns the task's current state, message history, and artifacts (proxying through the Bridge for outbound cross-tenant tasks). Passing `cancel=true` aborts an in-flight task and transitions it to `TASK_STATE_CANCELED`. |

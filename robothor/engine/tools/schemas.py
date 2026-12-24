@@ -6356,8 +6356,9 @@ _A2A_SCHEMAS: dict[str, dict[str, Any]] = {
         "function": {
             "name": "a2a_discover",
             "description": (
-                "Discover A2A v1.0 exposed agents and their advertised skills. "
-                "Read-only; filter optionally by tag, agent_id, or scope."
+                "List the other agents you can ask for help and what to ask each one. "
+                "Read-only; filter optionally by tag or scope. Give agent_id for one "
+                "agent's full A2A v1.0 card."
             ),
             "parameters": {
                 "type": "object",
@@ -6368,7 +6369,7 @@ _A2A_SCHEMAS: dict[str, dict[str, Any]] = {
                     },
                     "agent_id": {
                         "type": "string",
-                        "description": "Inspect a specific exposed agent by id",
+                        "description": "One exposed agent by id: answers its full card",
                     },
                     "tenant": {
                         "type": "string",

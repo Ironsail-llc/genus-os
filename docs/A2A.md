@@ -90,7 +90,8 @@ denied to non-operator interactive roles (`user`, `member`) in
 `role_permissions`, and enforce participant ownership (only `caller_agent_id`
 or `callee_agent_id` may read, reply to, or cancel a task):
 
-- `a2a_discover` — read-only discovery of exposed agents and their skills.
+- `a2a_discover` — read-only list of the other exposed agents and what to ask each
+  one; with `agent_id`, that agent's full card.
 - `a2a_delegate` — submit a durable A2A task with optional `data`, `skill`,
   `context_id`, `reference_task_ids`, `crm_task_id`, `idempotency_key`
   (auto-generated UUID when omitted), and bounded `wait_seconds`.

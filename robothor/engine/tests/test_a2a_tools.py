@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -91,6 +92,73 @@ async def test_a2a_discover_filters_by_tag_and_agent_id(tmp_path: Path) -> None:
 
         by_id = await a2a_handlers.HANDLERS["a2a_discover"]({"agent_id": "agent-gamma"}, ctx)
         assert [a["agent_id"] for a in by_id["agents"]] == ["agent-gamma"]
+    finally:
+        disp_mod.set_dispatcher(None)
+
+
+def _write_exposed_agent(folder: Path, agent_id: str) -> None:
+    (folder / f"{agent_id}.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "id": agent_id,
+                "name": agent_id.title(),
+                "description": f"Worker {agent_id}. " + "Handles a wide range of requests. " * 4,
+                "version": "2026-01-01",
+                "department": "operations",
+                "a2a": {
+                    "exposed": True,
+                    "skills": [
+                        {
+                            "id": f"{agent_id}-skill",
+                            "name": "Skill",
+                            "description": f"Ask {agent_id} about its own area of work. " * 4,
+                            "tags": ["ops"],
+                        }
+                    ],
+                },
+            }
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_a2a_discover_names_every_colleague_within_what_a_model_is_shown(
+    tmp_path: Path,
+) -> None:
+    """An agent that looks for a colleague sees all of them, not the first few of a cut answer."""
+    names = [f"agent-{n:02d}" for n in range(10)]
+    for name in names:
+        _write_exposed_agent(tmp_path, name)
+    fake_disp = MagicMock()
+    fake_disp.config = EngineConfig(tenant_id="tenant-a", workspace=tmp_path, manifest_dir=tmp_path)
+    fake_disp.base_url = "http://127.0.0.1:18800"
+    disp_mod.set_dispatcher(fake_disp)
+    ctx = ToolContext(agent_id="agent-00", tenant_id="tenant-a", workspace=str(tmp_path))
+    try:
+        listed = await a2a_handlers.HANDLERS["a2a_discover"]({}, ctx)
+        shown = json.dumps(listed)[:4000]
+        for name in names[1:]:
+            assert f'"agent_id": "{name}"' in shown
+            assert f"Ask {name} about" in shown
+
+        one = await a2a_handlers.HANDLERS["a2a_discover"]({"agent_id": "agent-03"}, ctx)
+        assert one["agents"][0]["card"]["skills"][0]["id"] == "agent-03-skill"
+    finally:
+        disp_mod.set_dispatcher(None)
+
+
+@pytest.mark.asyncio
+async def test_a2a_discover_does_not_offer_the_asker_to_itself(tmp_path: Path) -> None:
+    for name in ("agent-alpha", "agent-beta"):
+        _write_exposed_agent(tmp_path, name)
+    fake_disp = MagicMock()
+    fake_disp.config = EngineConfig(tenant_id="tenant-a", workspace=tmp_path, manifest_dir=tmp_path)
+    fake_disp.base_url = "http://127.0.0.1:18800"
+    disp_mod.set_dispatcher(fake_disp)
+    ctx = ToolContext(agent_id="agent-alpha", tenant_id="tenant-a", workspace=str(tmp_path))
+    try:
+        listed = await a2a_handlers.HANDLERS["a2a_discover"]({}, ctx)
+        assert [a["agent_id"] for a in listed["agents"]] == ["agent-beta"]
     finally:
         disp_mod.set_dispatcher(None)
 
