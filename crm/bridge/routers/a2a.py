@@ -118,70 +118,136 @@ def _classify_decision_denial(reason: str) -> tuple[int, str]:
     return 403, "handoff_denied"
 
 
-def _parts_contain_non_data(parts: Any) -> bool:
+_NON_PHI_REDACTED_STATUS = "non_phi_response_redacted"
+
+
+def _redact_parts(parts: Any) -> tuple[list[dict[str, Any]], bool]:
+    """Keep only structured ``data`` parts; strip any ``text``, ``url``, or ``raw`` fields."""
     if not isinstance(parts, list):
-        return False
+        return [], False
+    clean: list[dict[str, Any]] = []
+    redacted = False
     for part in parts:
         if not isinstance(part, dict):
-            return True
+            redacted = True
+            continue
+        if part.get("data") is None:
+            redacted = True
+            continue
         if (
             part.get("text") is not None
             or part.get("url") is not None
             or part.get("raw") is not None
-            or part.get("data") is None
         ):
-            return True
-    return False
+            clean.append({k: v for k, v in part.items() if k not in {"text", "url", "raw"}})
+            redacted = True
+        else:
+            clean.append(dict(part))
+    return clean, redacted
 
 
-def _status_message_contains_text(status_msg: Any) -> bool:
+def _redact_status_message(status_msg: Any) -> tuple[Any, bool]:
+    """Replace non-empty free-text status messages with ``_NON_PHI_REDACTED_STATUS``."""
     if status_msg is None:
-        return False
+        return None, False
     if isinstance(status_msg, str):
-        return bool(status_msg.strip())
+        if status_msg.strip() and status_msg != _NON_PHI_REDACTED_STATUS:
+            return _NON_PHI_REDACTED_STATUS, True
+        return status_msg, False
     if isinstance(status_msg, dict):
-        return _parts_contain_non_data(status_msg.get("parts"))
-    return True
+        parts = status_msg.get("parts")
+        clean_parts, redacted = _redact_parts(parts)
+        if not redacted:
+            return dict(status_msg), False
+        if clean_parts:
+            return {**status_msg, "parts": clean_parts}, True
+        return {**status_msg, "parts": [{"text": _NON_PHI_REDACTED_STATUS}]}, True
+    return _NON_PHI_REDACTED_STATUS, True
 
 
-def _task_response_violates_non_phi(payload: Any) -> bool:
-    """Return True if a callee Task/SendMessageResponse carries non-data parts."""
+def _redact_container_list(items: Any) -> tuple[list[dict[str, Any]], bool]:
+    """Strip non-data parts from artifacts or history messages; drop items with no data left."""
+    if not isinstance(items, list):
+        return [], False
+    cleaned: list[dict[str, Any]] = []
+    redacted = False
+    for item in items:
+        if not isinstance(item, dict):
+            redacted = True
+            continue
+        clean_parts, item_redacted = _redact_parts(item.get("parts"))
+        if item_redacted:
+            redacted = True
+        if clean_parts:
+            cleaned.append({**item, "parts": clean_parts})
+        elif item.get("parts"):
+            redacted = True
+    return cleaned, redacted
+
+
+def _redact_non_phi_task_response(payload: Any) -> tuple[Any, bool]:
+    """Redact non-data fields from a regulated callee's Task / SendMessageResponse.
+
+    Preserves task state, IDs, metadata, and structured ``data`` parts so callers
+    always observe terminal transitions without any free-text leakage.
+    """
     if not isinstance(payload, dict):
-        return False
-    inner = payload.get("task")
-    task = inner if isinstance(inner, dict) else payload
+        return payload, False
+    wrapped = isinstance(payload.get("task"), dict)
+    raw_task = payload["task"] if wrapped else payload
+    task = dict(raw_task)
+    redacted = False
+
     status_obj = task.get("status")
-    if isinstance(status_obj, dict) and _status_message_contains_text(status_obj.get("message")):
-        return True
-    for art in task.get("artifacts") or []:
-        if isinstance(art, dict) and _parts_contain_non_data(art.get("parts")):
-            return True
-    for msg in task.get("history") or []:
-        if isinstance(msg, dict) and _parts_contain_non_data(msg.get("parts")):
-            return True
-    return False
+    if isinstance(status_obj, dict) and status_obj.get("message") is not None:
+        clean_sm, sm_redacted = _redact_status_message(status_obj.get("message"))
+        if sm_redacted:
+            redacted = True
+            task["status"] = {**status_obj, "message": clean_sm}
+
+    if "artifacts" in task:
+        clean_arts, arts_redacted = _redact_container_list(task.get("artifacts"))
+        if arts_redacted:
+            redacted = True
+        task["artifacts"] = clean_arts
+
+    for field in ("history", "messages"):
+        if field in task:
+            clean_msgs, msgs_redacted = _redact_container_list(task.get(field))
+            if msgs_redacted:
+                redacted = True
+            task[field] = clean_msgs
+
+    if wrapped:
+        return {**payload, "task": task}, redacted
+    return task, redacted
 
 
-def _callback_violates_non_phi(body: dict[str, Any]) -> bool:
-    """Return True if a callee callback payload carries non-data parts or status text."""
-    if _status_message_contains_text(body.get("status_message")):
-        return True
-    for art in body.get("artifacts") or []:
-        if isinstance(art, dict) and _parts_contain_non_data(art.get("parts")):
-            return True
-    for msg in body.get("history") or []:
-        if isinstance(msg, dict) and _parts_contain_non_data(msg.get("parts")):
-            return True
-    return False
+def _redact_non_phi_callback_body(body: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Redact non-data fields from a regulated callee's callback while preserving state."""
+    cleaned = dict(body)
+    redacted = False
 
+    if body.get("status_message") is not None:
+        clean_sm, sm_redacted = _redact_status_message(body.get("status_message"))
+        if sm_redacted:
+            redacted = True
+            cleaned["status_message"] = clean_sm
 
-_NON_PHI_RESPONSE_ERROR = {
-    "error": "non_phi_response_contains_text",
-    "message": (
-        "callee response from regulated tenant on non_phi grant must contain "
-        "structured data parts only"
-    ),
-}
+    if "artifacts" in body:
+        clean_arts, arts_redacted = _redact_container_list(body.get("artifacts"))
+        if arts_redacted:
+            redacted = True
+        cleaned["artifacts"] = clean_arts
+
+    for field in ("history", "messages"):
+        if field in body:
+            clean_msgs, msgs_redacted = _redact_container_list(body.get(field))
+            if msgs_redacted:
+                redacted = True
+            cleaned[field] = clean_msgs
+
+    return cleaned, redacted
 
 
 def _classify_message_parts(message: Message) -> tuple[bool, bool, bool]:
@@ -341,12 +407,25 @@ async def get_a2a_task(
         )
         if status == 200 and grant.data_classification == "non_phi":
             target_phi = await asyncio.to_thread(_tenant_is_phi, target_tenant)
-            if target_phi and _task_response_violates_non_phi(body):
-                return JSONResponse(
-                    status_code=422,
-                    content=_NON_PHI_RESPONSE_ERROR,
-                    headers={"Cache-Control": "no-store"},
-                )
+            if target_phi:
+                body, redacted = _redact_non_phi_task_response(body)
+                if redacted:
+                    logger.warning(
+                        "Redacted non-data callee response fields on GET task %s (%s -> %s)",
+                        task_id,
+                        auth.tenant_id,
+                        target_tenant,
+                    )
+                    audited(
+                        request,
+                        "a2a.bridge.task_read",
+                        action=f"{auth.tenant_id}->{target_tenant}:{task_id}",
+                        status="ok",
+                        grant_id=grant.id,
+                        task_id=task_id,
+                        correlation_id=corr,
+                        response_redacted=True,
+                    )
         return JSONResponse(status_code=status, content=body, headers={"Cache-Control": "no-store"})
 
     require_tenant_admin(request)
@@ -680,25 +759,16 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         )
 
     task_id = _extract_task_id(answer)
-    if (
-        status == 200
-        and grant.data_classification == "non_phi"
-        and target_phi
-        and _task_response_violates_non_phi(answer)
-    ):
-        audited(
-            request,
-            "a2a.bridge.route",
-            action=f"{caller_tenant}->{target_tenant}:{target_agent}",
-            status="denied",
-            grant_id=grant.id,
-            task_id=task_id or None,
-            correlation_id=corr,
-            from_tenant_id=caller_tenant,
-            to_tenant_id=target_tenant,
-            reason="non_phi_response_contains_text",
-        )
-        return JSONResponse(status_code=422, content=_NON_PHI_RESPONSE_ERROR)
+    response_redacted = False
+    if status == 200 and grant.data_classification == "non_phi" and target_phi:
+        answer, response_redacted = _redact_non_phi_task_response(answer)
+        if response_redacted:
+            logger.warning(
+                "Redacted non-data callee response fields on message:send task %s (%s -> %s)",
+                task_id,
+                caller_tenant,
+                target_tenant,
+            )
 
     audited(
         request,
@@ -711,6 +781,7 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         from_tenant_id=caller_tenant,
         to_tenant_id=target_tenant,
         http_status=status,
+        response_redacted=True if response_redacted else None,
     )
     return JSONResponse(status_code=status, content=answer)
 
@@ -839,23 +910,16 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
         timeout=reply_timeout,
         tenant=target_tenant,
     )
-    if (
-        status == 200
-        and matched_grant.data_classification == "non_phi"
-        and target_phi
-        and _task_response_violates_non_phi(answer)
-    ):
-        audited(
-            request,
-            "a2a.bridge.reply",
-            action=f"{auth.tenant_id}->{target_tenant}:{task_id}",
-            status="denied",
-            grant_id=matched_grant.id,
-            task_id=task_id,
-            correlation_id=corr,
-            reason="non_phi_response_contains_text",
-        )
-        return JSONResponse(status_code=422, content=_NON_PHI_RESPONSE_ERROR)
+    response_redacted = False
+    if status == 200 and matched_grant.data_classification == "non_phi" and target_phi:
+        answer, response_redacted = _redact_non_phi_task_response(answer)
+        if response_redacted:
+            logger.warning(
+                "Redacted non-data callee response fields on reply task %s (%s -> %s)",
+                task_id,
+                auth.tenant_id,
+                target_tenant,
+            )
     audited(
         request,
         "a2a.bridge.reply",
@@ -865,6 +929,7 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
         task_id=task_id,
         correlation_id=corr,
         http_status=status,
+        response_redacted=True if response_redacted else None,
     )
     return JSONResponse(status_code=status, content=answer)
 
@@ -1038,6 +1103,7 @@ async def receive_callee_callback(request: Request) -> JSONResponse:
 
     corr = _correlation_id(request, fallback=body.get("correlation_id"))
     callee_phi = await asyncio.to_thread(_tenant_is_phi, auth.tenant_id)
+    response_redacted = False
     if callee_phi:
         try:
             cb_grant = await asyncio.to_thread(
@@ -1045,20 +1111,15 @@ async def receive_callee_callback(request: Request) -> JSONResponse:
             )
         except Exception:
             cb_grant = None
-        if (cb_grant is None or cb_grant.data_classification == "non_phi") and (
-            _callback_violates_non_phi(body)
-        ):
-            audited(
-                request,
-                "a2a.bridge.callback",
-                action=f"{auth.tenant_id}->{caller_tenant}:{proxy_task_id}",
-                status="denied",
-                audit_tenant_id=caller_tenant,
-                task_id=proxy_task_id,
-                correlation_id=corr,
-                reason="non_phi_response_contains_text",
-            )
-            return JSONResponse(status_code=422, content=_NON_PHI_RESPONSE_ERROR)
+        if cb_grant is None or cb_grant.data_classification == "non_phi":
+            body, response_redacted = _redact_non_phi_callback_body(body)
+            if response_redacted:
+                logger.warning(
+                    "Redacted non-data callee callback fields on task %s (%s -> %s)",
+                    proxy_task_id,
+                    auth.tenant_id,
+                    caller_tenant,
+                )
 
     updated = await asyncio.to_thread(
         _apply_callback_sync,
@@ -1081,6 +1142,7 @@ async def receive_callee_callback(request: Request) -> JSONResponse:
         task_id=proxy_task_id,
         state=updated.status.state.value,
         correlation_id=corr,
+        response_redacted=True if response_redacted else None,
     )
     return JSONResponse({"ok": True, "task_id": proxy_task_id, "state": updated.status.state.value})
 

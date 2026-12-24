@@ -179,11 +179,15 @@ Policy invariants enforced on every handoff:
     `--reply-schema` (setting `--allow-input-required` without `--reply-schema`
     is rejected, and runtime replies without a `reply_schema` fail closed with
     `non_phi_replies_disabled`). When the **target** tenant is regulated
-    (`contains_phi: true`), Bridge also gates callee responses across send,
-    status, reply, and callback paths, rejecting free-text / `url` / `raw`
-    callee output with HTTP `422` (`non_phi_response_contains_text`) while
-    allowing structured `data`-only responses; non-regulated targets continue
-    returning normal text output.
+    (`contains_phi: true`), Bridge also **redacts** callee responses across
+    send, status, reply, and callback paths: any `text`, `url`, or `raw` parts
+    are stripped (keeping structured `data` parts intact), non-empty status
+    messages are replaced with `"non_phi_response_redacted"`, and terminal
+    state transitions are still applied cleanly so outbound tasks never strand
+    in `WORKING`; non-regulated targets continue returning normal text output.
+    Skills declaring JSON-first or JSON-only `output_modes` (e.g.
+    `[application/json]`) automatically emit `Part(data=...)` when their
+    completion output parses as a JSON object.
   - A `phi` grant touching any regulated tenant (source or target) **requires**
     `'baa'` in `required_attestations` (rejected at creation and denied at
     runtime with HTTP `403` `phi_grant_requires_baa_attestation`). Pinned
