@@ -1135,3 +1135,77 @@ class TestEvaluateHandoff:
                 attended=True,
                 grant=grant,
             ).allowed
+
+    def test_schema_violation_reason_never_echoes_untrusted_values_or_keys(self) -> None:
+        """Rejected payload values and smuggled keys must never leak into reason / audit_log."""
+        grant = _make_grant(
+            data_classification="non_phi",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["category", "correlation_ref"],
+                "properties": {
+                    "category": {"type": "string", "enum": ["billing", "platform"]},
+                    "correlation_ref": {"type": "string", "format": "uuid"},
+                },
+            },
+        )
+        valid_uuid = "11111111-2222-4333-8444-555555555555"
+
+        # Bad enum value must not appear in reason
+        bad_enum = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=grant,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[{"category": "SENSITIVE_ENUM_VALUE_999", "correlation_ref": valid_uuid}],
+        )
+        assert bad_enum.allowed is False
+        assert bad_enum.reason.startswith("non_phi_schema_violation:")
+        assert "SENSITIVE_ENUM_VALUE_999" not in bad_enum.reason
+        assert "properties.category.enum" in bad_enum.reason
+
+        # Bad UUID value must not appear in reason
+        bad_uuid = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=grant,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[{"category": "billing", "correlation_ref": "SENSITIVE_UUID_VALUE_777"}],
+        )
+        assert bad_uuid.allowed is False
+        assert bad_uuid.reason.startswith("non_phi_schema_violation:")
+        assert "SENSITIVE_UUID_VALUE_777" not in bad_uuid.reason
+        assert "properties.correlation_ref.format" in bad_uuid.reason
+
+        # Smuggled extra key and its value must not appear in reason
+        smuggled_key = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            attended=True,
+            grant=grant,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[
+                {
+                    "category": "billing",
+                    "correlation_ref": valid_uuid,
+                    "SENSITIVE_KEY_888": "SENSITIVE_VAL_888",
+                }
+            ],
+        )
+        assert smuggled_key.allowed is False
+        assert smuggled_key.reason.startswith("non_phi_schema_violation:")
+        assert "SENSITIVE_KEY_888" not in smuggled_key.reason
+        assert "SENSITIVE_VAL_888" not in smuggled_key.reason
+        assert "additionalProperties" in smuggled_key.reason

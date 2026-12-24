@@ -191,6 +191,17 @@ def _assert_closed_objects(node: Any, path: str) -> None:
                 _assert_closed_objects(sub, f"{path}.{list_key}[{idx}]")
 
 
+def _format_schema_violation(exc: jsonschema.ValidationError) -> str:
+    """Format a value-free schema violation strictly from the trusted schema path.
+
+    Never echoes untrusted payload values or keys so rejected data from regulated
+    tenants cannot leak into HTTP 422 responses or ``audit_log`` entries.
+    """
+    schema_loc = ".".join(str(part) for part in exc.schema_path) or "$"
+    rule = str(exc.validator or "schema")
+    return f"rule={rule} schema_path={schema_loc}"
+
+
 def _validate_json_schema(
     schema: Any,
     field_name: str,
@@ -770,7 +781,7 @@ def evaluate_handoff(
             except jsonschema.ValidationError as exc:
                 return HandoffDecision(
                     False,
-                    f"{err_prefix}: {exc.message}",
+                    f"{err_prefix}: {_format_schema_violation(exc)}",
                     resolved,
                 )
 
