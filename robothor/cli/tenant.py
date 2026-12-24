@@ -4,10 +4,36 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import argparse
+
+
+def _tenant_has_phi(tenant: dict[str, Any]) -> bool:
+    settings = tenant.get("settings")
+    if not isinstance(settings, dict):
+        return False
+    return bool(
+        settings.get("contains_phi") is True
+        or str(settings.get("data_classification") or "").strip().lower() == "phi"
+    )
+
+
+def _resolve_root_tenant_id(tenant: dict[str, Any], get_tenant_fn: Any) -> str:
+    current_id = str(tenant["id"])
+    parent_id = tenant.get("parentTenantId") or tenant.get("parent_tenant_id")
+    seen = {current_id}
+    depth = 0
+    while parent_id and parent_id not in seen and depth < 32:
+        seen.add(parent_id)
+        current_id = str(parent_id)
+        depth += 1
+        parent_row = get_tenant_fn(current_id)
+        if not isinstance(parent_row, dict):
+            break
+        parent_id = parent_row.get("parentTenantId") or parent_row.get("parent_tenant_id")
+    return current_id
 
 
 def cmd_tenant(args: argparse.Namespace) -> int:
@@ -21,6 +47,8 @@ def cmd_tenant(args: argparse.Namespace) -> int:
         return _cmd_status(args)
     if subcmd == "set-domains":
         return _cmd_set_domains(args)
+    if subcmd == "set-phi":
+        return _cmd_set_phi(args)
     if subcmd == "move-account":
         return _cmd_move_account(args)
     if subcmd == "move-workload":
@@ -34,7 +62,7 @@ def cmd_tenant(args: argparse.Namespace) -> int:
 
     print(
         "Usage: robothor tenant "
-        "{create|list|status|set-domains|move-account|move-workload|"
+        "{create|list|status|set-domains|set-phi|move-account|move-workload|"
         "grant-handoff|list-handoffs|revoke-handoff}"
     )
     return 1
@@ -96,13 +124,14 @@ def _cmd_list() -> int:
         print("No tenants found.")
         return 0
 
-    print(f"{'ID':<25} {'Name':<30} {'Active':<8} {'Parent'}")
-    print("-" * 80)
+    print(f"{'ID':<25} {'Name':<30} {'Active':<8} {'PHI':<5} {'Parent'}")
+    print("-" * 86)
     for t in tenants:
         # list_tenants returns the API shape (models.tenant_to_dict).
         active = "yes" if t.get("active", True) else "no"
+        phi = "yes" if _tenant_has_phi(t) else "no"
         parent = t.get("parentTenantId") or "-"
-        print(f"{t['id']:<25} {t.get('displayName') or '':<30} {active:<8} {parent}")
+        print(f"{t['id']:<25} {t.get('displayName') or '':<30} {active:<8} {phi:<5} {parent}")
     return 0
 
 
@@ -123,6 +152,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     print(f"  Name:   {tenant.get('displayName') or '-'}")
     print(f"  Active: {tenant.get('active', True)}")
     print(f"  Parent: {tenant.get('parentTenantId') or '-'}")
+    print(f"  Contains PHI: {'yes' if _tenant_has_phi(tenant) else 'no'}")
     print(f"  SSO domains: {', '.join(sso_domains_of(tenant)) or '-'}")
 
     # Read the tenant's rows in ITS scope. With RLS on, a root shell's own
@@ -189,6 +219,40 @@ def _cmd_set_domains(args: argparse.Namespace) -> int:
         print(f"Error: could not update tenant '{args.tenant_id}'.", file=sys.stderr)
         return 1
     print(f"Tenant '{args.tenant_id}' SSO domains: {', '.join(domains) or '(none)'}")
+    return 0
+
+
+def _cmd_set_phi(args: argparse.Namespace) -> int:
+    """Mark or unmark a tenant as holding regulated data (contains_phi)."""
+    from robothor.crm import dal
+    from robothor.tenancy.root_shell import root_shell_refusal
+
+    raw = str(getattr(args, "contains_phi", "")).strip().lower()
+    if raw not in {"true", "false"}:
+        print(
+            f"Error: --contains-phi must be 'true' or 'false' (got {args.contains_phi!r}).",
+            file=sys.stderr,
+        )
+        return 1
+    contains_phi = raw == "true"
+
+    tenant = dal.get_tenant(args.tenant_id)
+    if not tenant:
+        print(f"Tenant '{args.tenant_id}' not found.", file=sys.stderr)
+        return 1
+
+    root_id = _resolve_root_tenant_id(tenant, dal.get_tenant)
+    refusal = root_shell_refusal("genus tenant set-phi", {root_id})
+    if refusal is not None:
+        print(f"Error: {refusal}", file=sys.stderr)
+        return 1
+
+    settings = {**(tenant.get("settings") or {}), "contains_phi": contains_phi}
+    ok = dal.update_tenant(args.tenant_id, settings=settings)
+    if not ok:
+        print(f"Error: could not update tenant '{args.tenant_id}'.", file=sys.stderr)
+        return 1
+    print(f"Tenant '{args.tenant_id}' contains_phi: {'yes' if contains_phi else 'no'}")
     return 0
 
 

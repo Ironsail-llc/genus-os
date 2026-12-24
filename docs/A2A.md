@@ -167,16 +167,18 @@ Policy invariants enforced on every handoff:
   (rejecting any message containing `text`, `url`, or `raw` parts with
   `non_phi_structured_data_only`, regardless of caller-supplied metadata
   labels), refuses payloads marked `phi`, and requires explicit `non_phi`
-  declaration from regulated tenants (tenants whose `crm_tenants.settings`
-  JSONB sets `{"contains_phi": true}` or `{"data_classification": "phi"}`;
-  callers from regulated tenants must explicitly pass
-  `data_classification="non_phi"` on `a2a_delegate`, `a2a_reply`, or
-  `escalate_case`, or use a `phi` grant). Operators can further pin Draft
-  2020-12 JSON Schemas (`input_schema` and `reply_schema`, requiring
-  `"additionalProperties": false` on `non_phi` grants) via `--input-schema` /
-  `--reply-schema`; pinned schemas validate structured `data` parts across
-  **all** grant classifications (`non_phi`, `standard`, and `phi`) so unknown
-  fields or unapproved values fail closed with HTTP `422`
+  declaration from regulated tenants (tenants marked via
+  `genus tenant set-phi <tenant_id> --contains-phi true`, which sets
+  `{"contains_phi": true}` in `crm_tenants.settings`; callers from regulated
+  tenants must explicitly pass `data_classification="non_phi"` on
+  `a2a_delegate`, `a2a_reply`, or `escalate_case`, or use a `phi` grant).
+  Every `non_phi` grant **requires** a closed Draft 2020-12 JSON Schema
+  (`--input-schema` with `"additionalProperties": false`); creating a `non_phi`
+  grant without `input_schema` is rejected, and runtime evaluation fails closed
+  with HTTP `422` (`non_phi_schema_required`) if a `non_phi` grant lacks one.
+  Pinned `input_schema` and `reply_schema` validate structured `data` parts
+  across **all** grant classifications (`non_phi`, `standard`, and `phi`) so
+  unknown fields or unapproved values fail closed with HTTP `422`
   (`non_phi_schema_violation` / `schema_violation`). On `non_phi` grants
   without a `reply_schema`, multi-turn replies are disabled by default
   (`non_phi_replies_disabled`) unless `--allow-input-required` is set.
@@ -203,11 +205,13 @@ Policy invariants enforced on every handoff:
   delegates via `a2a_delegate` using a structured `data`-only payload and
   `skill="escalate"` so default `non_phi` grants admit escalations cleanly.
 
-### Managing Grants via CLI
+### Managing Grants & Regulated Tenants via CLI
 
-Run grant mutations from the root tenant shell:
+Run tenant PHI classification and grant mutations from the root tenant shell:
 
 ```bash
+genus tenant set-phi tenant-a --contains-phi true
+
 genus tenant grant-handoff \
   --source-tenant tenant-a \
   --target-tenant tenant-root \
@@ -216,6 +220,7 @@ genus tenant grant-handoff \
   --allowed-target-agents main \
   --allowed-skills escalate \
   --data-classification non_phi \
+  --input-schema '{"type":"object","properties":{"category":{"type":"string","enum":["billing","ops"]},"correlation_ref":{"type":"string","format":"uuid"}},"required":["category","correlation_ref"],"additionalProperties":false}' \
   --allow-unattended \
   --max-rpm 30
 

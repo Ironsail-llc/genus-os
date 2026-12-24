@@ -321,7 +321,16 @@ class TestBridgeA2ARouting:
 
     def test_message_send_enforces_non_phi_classification_and_rate_limit(self, strict_auth) -> None:
         client = TestClient(app)
-        grant = _grant(data_classification="non_phi", max_rpm=1)
+        grant = _grant(
+            data_classification="non_phi",
+            input_schema={
+                "type": "object",
+                "properties": {"count": {"type": "integer"}},
+                "required": ["count"],
+                "additionalProperties": False,
+            },
+            max_rpm=1,
+        )
 
         async def _fake_engine(method, path, **kwargs):
             return 200, {"task": _sample_task(REMOTE_TASK_ID).to_wire_dict()}
@@ -511,7 +520,16 @@ class TestBridgeA2ARouting:
         self, strict_auth
     ) -> None:
         client = TestClient(app)
-        grant = _grant(data_classification="non_phi", allow_input_required=True, max_rpm=5)
+        grant = _grant(
+            data_classification="non_phi",
+            input_schema={
+                "type": "object",
+                "properties": {"quarter": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            allow_input_required=True,
+            max_rpm=5,
+        )
         forwarded: list[dict[str, Any]] = []
 
         async def _fake_engine(method, path, **kwargs):
@@ -684,6 +702,21 @@ class TestBridgeA2ARouting:
             )
             assert r.status_code == 422
             assert r.json()["error"] == "non_phi_schema_required"
+
+    def test_tenant_is_phi_fails_closed_on_db_error_or_missing_tenant(self) -> None:
+        from routers import a2a as a2a_router
+
+        with patch("robothor.crm.dal.get_tenant", side_effect=RuntimeError("db down")):
+            assert a2a_router._tenant_is_phi(CHILD_A) is True
+
+        with patch("robothor.crm.dal.get_tenant", return_value=None):
+            assert a2a_router._tenant_is_phi(CHILD_A) is True
+
+        with patch(
+            "robothor.crm.dal.get_tenant",
+            return_value={"id": CHILD_A, "settings": {"contains_phi": False}},
+        ):
+            assert a2a_router._tenant_is_phi(CHILD_A) is False
 
     def test_cross_tenant_reply_propagates_wait_seconds_timeout_to_engine_request(
         self, strict_auth
@@ -1117,6 +1150,15 @@ class TestEndToEndMultiCellAuditCorrelation:
             allowed_target_agents=("agent-beta",),
             allowed_skills=("escalate",),
             data_classification="non_phi",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "ticket": {"type": "string"},
+                    "summary": {"type": "string"},
+                },
+                "required": ["ticket", "summary"],
+                "additionalProperties": False,
+            },
             allow_unattended=True,
         )
 

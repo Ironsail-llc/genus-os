@@ -106,6 +106,7 @@ def _classify_decision_denial(reason: str) -> tuple[int, str]:
         return 429, "rate_limited"
     for prefix in (
         "non_phi_structured_data_only",
+        "non_phi_schema_required",
         "non_phi_schema_violation",
         "non_phi_replies_disabled",
         "schema_violation",
@@ -144,13 +145,21 @@ def _attestations() -> list[str]:
 
 
 def _tenant_is_phi(tenant_id: str) -> bool:
-    """Return True if *tenant_id*'s settings flag it as holding PHI / regulated data."""
+    """Return True if *tenant_id*'s settings flag it as holding PHI / regulated data.
+
+    Fails closed (returns True) if the tenant row is missing/unreadable or the
+    database lookup raises so an outage cannot downgrade a regulated tenant.
+    """
     try:
         from robothor.crm.dal import get_tenant
 
         row = get_tenant(tenant_id)
         if not isinstance(row, dict):
-            return False
+            logger.warning(
+                "A2A _tenant_is_phi: tenant %r not found or unreadable; failing closed as PHI",
+                tenant_id,
+            )
+            return True
         settings = row.get("settings")
         if not isinstance(settings, dict):
             return False
@@ -159,7 +168,12 @@ def _tenant_is_phi(tenant_id: str) -> bool:
             or str(settings.get("data_classification") or "").strip().lower() == "phi"
         )
     except Exception:
-        return False
+        logger.warning(
+            "A2A _tenant_is_phi: DB lookup failed for %r; failing closed as PHI",
+            tenant_id,
+            exc_info=True,
+        )
+        return True
 
 
 def _parse_hop_headers(request: Request) -> tuple[int, list[str]]:

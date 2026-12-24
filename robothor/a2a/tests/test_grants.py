@@ -268,6 +268,12 @@ class TestTopologyValidation:
                 direction="child_to_parent",
                 allowed_caller_agents=["agent-alpha"],
                 allowed_target_agents=["agent-beta"],
+                data_classification="non_phi",
+                input_schema={
+                    "type": "object",
+                    "properties": {"ref": {"type": "string"}},
+                    "additionalProperties": False,
+                },
             )
 
 
@@ -440,7 +446,16 @@ class TestEvaluateHandoff:
         assert attended_ok.allowed is True
 
     def test_strict_data_classification_enforcement(self) -> None:
-        non_phi_grant = _make_grant(data_classification="non_phi")
+        closed_schema = {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": False,
+        }
+        non_phi_grant = _make_grant(
+            data_classification="non_phi",
+            input_schema=closed_schema,
+        )
 
         # Explicit phi message refused on non_phi grant
         d_phi = evaluate_handoff(
@@ -467,6 +482,7 @@ class TestEvaluateHandoff:
             source_tenant_phi=True,
             has_structured_data=True,
             has_free_text=False,
+            data_payloads=[{"ok": True}],
         )
         assert d_unmarked_regulated.allowed is False
 
@@ -496,6 +512,7 @@ class TestEvaluateHandoff:
             source_tenant_phi=False,
             has_free_text=False,
             has_structured_data=True,
+            data_payloads=[{"ok": True}],
         )
         assert d_struct.allowed is True
 
@@ -527,6 +544,7 @@ class TestEvaluateHandoff:
             source_tenant_phi=True,
             has_free_text=False,
             has_structured_data=True,
+            data_payloads=[{"ok": True}],
         )
         assert d_explicit.allowed is True
 

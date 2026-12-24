@@ -1649,7 +1649,7 @@ Usage: `genus import [platform] [--source SOURCE] [--tenant TENANT]`
 
 Create, list, and inspect tenants; claim SSO domains; move accounts and workloads.
 
-Usage: `genus tenant {create,list,status,set-domains,move-account,move-workload,grant-handoff,list-handoffs,revoke-handoff}`
+Usage: `genus tenant {create,list,status,set-domains,set-phi,move-account,move-workload,grant-handoff,list-handoffs,revoke-handoff}`
 
 ### `genus tenant create`
 
@@ -1693,6 +1693,20 @@ Usage: `genus tenant set-domains <tenant_id> [domains]`
 | --- | --- | --- |
 | `tenant_id` | yes | Tenant ID |
 | `domains` | no | Email domains (e.g. example.com); none clears the tenant's claim |
+
+### `genus tenant set-phi`
+
+Mark or unmark a tenant as regulated (sets contains_phi in tenant settings).
+
+Usage: `genus tenant set-phi <tenant_id> [--contains-phi CONTAINS_PHI]`
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `tenant_id` | yes | Tenant ID |
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--contains-phi` | `CONTAINS_PHI` | — | Whether the tenant holds regulated data ('true' or 'false') |
 
 ### `genus tenant move-account`
 
@@ -1740,7 +1754,7 @@ Usage: `genus tenant grant-handoff [--source-tenant SOURCE_TENANT] [--target-ten
 | `--allowed-target-agents` | `ALLOWED_TARGET_AGENTS` | — | Comma-separated list of permitted target agent IDs (no wildcards) |
 | `--allowed-skills` | `ALLOWED_SKILLS` | — | Optional comma-separated list of permitted A2A skill IDs (no wildcards) |
 | `--data-classification` | `non_phi` \| `phi` \| `standard` | `non_phi` | Maximum permitted data classification (default: non_phi) |
-| `--input-schema` | `INPUT_SCHEMA` | — | Optional Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning request data parts |
+| `--input-schema` | `INPUT_SCHEMA` | — | Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning request data parts (required for non_phi grants with additionalProperties: false) |
 | `--reply-schema` | `REPLY_SCHEMA` | — | Optional Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning reply data parts |
 | `--allow-input-required` | — | off | Allow multi-turn replies on non_phi grants when no reply_schema is set |
 | `--allow-unattended` | — | off | Permit unattended (cron/event/workflow) cross-tenant handoffs |
