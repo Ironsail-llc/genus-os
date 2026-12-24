@@ -39,7 +39,7 @@ MAX_A2A_HOPS = 3
 VALID_DIRECTIONS: frozenset[str] = frozenset({"parent_to_child", "child_to_parent", "sibling"})
 
 #: Allowed data classification levels for cross-tenant handoffs.
-VALID_CLASSIFICATIONS: frozenset[str] = frozenset({"phi", "non_phi", "standard"})
+VALID_CLASSIFICATIONS: frozenset[str] = frozenset({"phi", "non_phi"})
 
 #: Visibilities permitted for cross-tenant org A2A discovery and inbound calls.
 CROSS_TENANT_VISIBILITIES: frozenset[str] = frozenset({"org", "federated", "federation", "public"})
@@ -231,6 +231,10 @@ def validate_grant_spec(
         raise HandoffGrantError(
             "non_phi grants require a closed input_schema (with additionalProperties: false)"
         )
+    if cls_norm == "non_phi" and allow_input_required and reply_schema is None:
+        raise HandoffGrantError(
+            "non_phi grants with allow_input_required require a closed reply_schema"
+        )
 
     require_closed = cls_norm == "non_phi"
     checked_input_schema = _validate_json_schema(
@@ -303,6 +307,29 @@ def validate_topology(
             )
 
     return {from_anc[-1], to_anc[-1]}
+
+
+def _tenant_is_phi_cur(cur: Any, tenant_id: str) -> bool:
+    """Read ``crm_tenants.settings`` on *cur* and fail closed (True) if unreadable."""
+    try:
+        cur.execute("SELECT settings FROM crm_tenants WHERE id = %s", (tenant_id,))
+        row = cur.fetchone()
+    except Exception:
+        return True
+    if not isinstance(row, dict):
+        return True
+    raw_settings = row.get("settings")
+    if isinstance(raw_settings, str):
+        try:
+            raw_settings = json.loads(raw_settings)
+        except ValueError:
+            return True
+    if not isinstance(raw_settings, dict):
+        return False
+    return bool(
+        raw_settings.get("contains_phi") is True
+        or str(raw_settings.get("data_classification") or "").strip().lower() == "phi"
+    )
 
 
 def _check_root_authority(command: str, roots: set[str], expected_root: str | None) -> None:
@@ -391,6 +418,14 @@ def upsert_handoff_grant(
             cur, spec["from_tenant_id"], spec["to_tenant_id"], spec["direction"]
         )
         _check_root_authority("genus tenant grant-handoff", roots, expected_root)
+
+        if spec["data_classification"] == "phi":
+            src_phi = _tenant_is_phi_cur(cur, spec["from_tenant_id"])
+            dst_phi = _tenant_is_phi_cur(cur, spec["to_tenant_id"])
+            if (src_phi or dst_phi) and "baa" not in spec["required_attestations"]:
+                raise HandoffGrantError(
+                    "phi grants touching a regulated tenant require 'baa' in required_attestations"
+                )
 
         cur.execute(
             """INSERT INTO tenant_handoff_grants (
@@ -558,6 +593,7 @@ def evaluate_handoff(
     check_rate_limit: bool = True,
     message_classification: str | None = None,
     source_tenant_phi: bool = False,
+    target_tenant_phi: bool = False,
     has_free_text: bool = False,
     has_structured_data: bool = False,
     has_non_data_parts: bool = False,
@@ -612,6 +648,25 @@ def evaluate_handoff(
             resolved,
         )
 
+    if resolved.data_classification not in VALID_CLASSIFICATIONS:
+        return HandoffDecision(
+            False,
+            f"unsupported grant data_classification '{resolved.data_classification}'",
+            resolved,
+        )
+
+    if (
+        resolved.data_classification == "phi"
+        and (source_tenant_phi or target_tenant_phi)
+        and "baa" not in resolved.required_attestations
+    ):
+        return HandoffDecision(
+            False,
+            "phi_grant_requires_baa_attestation: phi grants touching a regulated tenant "
+            "require 'baa' in required_attestations",
+            resolved,
+        )
+
     missing_att = set(resolved.required_attestations) - set(presented_attestations)
     if missing_att:
         return HandoffDecision(
@@ -648,19 +703,13 @@ def evaluate_handoff(
                 "non_phi_schema_required: non_phi grants require a pinned input_schema",
                 resolved,
             )
-        if is_reply and resolved.reply_schema is None and not resolved.allow_input_required:
+        if is_reply and resolved.reply_schema is None:
             return HandoffDecision(
                 False,
-                "non_phi_replies_disabled: non_phi grant does not allow replies without "
-                "reply_schema or allow_input_required",
+                "non_phi_replies_disabled: non_phi grants require a closed reply_schema "
+                "for replies",
                 resolved,
             )
-    elif resolved.data_classification == "standard" and msg_cls == "phi":
-        return HandoffDecision(
-            False,
-            "message data classification 'phi' is denied by 'standard' grant",
-            resolved,
-        )
 
     # Pinned JSON Schema enforcement applies to ALL grant classifications (non_phi, standard, phi).
     pinned_schema = resolved.reply_schema if is_reply else resolved.input_schema

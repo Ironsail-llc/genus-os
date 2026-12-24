@@ -104,6 +104,8 @@ def _classify_decision_denial(reason: str) -> tuple[int, str]:
     """Map an ``evaluate_handoff`` denial reason to ``(http_status, error_code)``."""
     if "rate limit" in reason.lower():
         return 429, "rate_limited"
+    if reason.startswith("phi_grant_requires_baa_attestation"):
+        return 403, "phi_grant_requires_baa_attestation"
     for prefix in (
         "non_phi_structured_data_only",
         "non_phi_schema_required",
@@ -114,6 +116,72 @@ def _classify_decision_denial(reason: str) -> tuple[int, str]:
         if reason.startswith(prefix):
             return 422, prefix
     return 403, "handoff_denied"
+
+
+def _parts_contain_non_data(parts: Any) -> bool:
+    if not isinstance(parts, list):
+        return False
+    for part in parts:
+        if not isinstance(part, dict):
+            return True
+        if (
+            part.get("text") is not None
+            or part.get("url") is not None
+            or part.get("raw") is not None
+            or part.get("data") is None
+        ):
+            return True
+    return False
+
+
+def _status_message_contains_text(status_msg: Any) -> bool:
+    if status_msg is None:
+        return False
+    if isinstance(status_msg, str):
+        return bool(status_msg.strip())
+    if isinstance(status_msg, dict):
+        return _parts_contain_non_data(status_msg.get("parts"))
+    return True
+
+
+def _task_response_violates_non_phi(payload: Any) -> bool:
+    """Return True if a callee Task/SendMessageResponse carries non-data parts."""
+    if not isinstance(payload, dict):
+        return False
+    inner = payload.get("task")
+    task = inner if isinstance(inner, dict) else payload
+    status_obj = task.get("status")
+    if isinstance(status_obj, dict) and _status_message_contains_text(status_obj.get("message")):
+        return True
+    for art in task.get("artifacts") or []:
+        if isinstance(art, dict) and _parts_contain_non_data(art.get("parts")):
+            return True
+    for msg in task.get("history") or []:
+        if isinstance(msg, dict) and _parts_contain_non_data(msg.get("parts")):
+            return True
+    return False
+
+
+def _callback_violates_non_phi(body: dict[str, Any]) -> bool:
+    """Return True if a callee callback payload carries non-data parts or status text."""
+    if _status_message_contains_text(body.get("status_message")):
+        return True
+    for art in body.get("artifacts") or []:
+        if isinstance(art, dict) and _parts_contain_non_data(art.get("parts")):
+            return True
+    for msg in body.get("history") or []:
+        if isinstance(msg, dict) and _parts_contain_non_data(msg.get("parts")):
+            return True
+    return False
+
+
+_NON_PHI_RESPONSE_ERROR = {
+    "error": "non_phi_response_contains_text",
+    "message": (
+        "callee response from regulated tenant on non_phi grant must contain "
+        "structured data parts only"
+    ),
+}
 
 
 def _classify_message_parts(message: Message) -> tuple[bool, bool, bool]:
@@ -271,6 +339,14 @@ async def get_a2a_task(
             scopes=_ENGINE_A2A_SCOPES,
             tenant=target_tenant,
         )
+        if status == 200 and grant.data_classification == "non_phi":
+            target_phi = await asyncio.to_thread(_tenant_is_phi, target_tenant)
+            if target_phi and _task_response_violates_non_phi(body):
+                return JSONResponse(
+                    status_code=422,
+                    content=_NON_PHI_RESPONSE_ERROR,
+                    headers={"Cache-Control": "no-store"},
+                )
         return JSONResponse(status_code=status, content=body, headers={"Cache-Control": "no-store"})
 
     require_tenant_admin(request)
@@ -498,6 +574,7 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
     has_free_text, has_non_data_parts, has_structured_data = _classify_message_parts(message)
     attestations = _attestations()
     source_phi = await asyncio.to_thread(_tenant_is_phi, caller_tenant)
+    target_phi = await asyncio.to_thread(_tenant_is_phi, target_tenant)
 
     decision = await asyncio.to_thread(
         a2a_grants.evaluate_handoff,
@@ -510,6 +587,7 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         attended=attended,
         message_classification=str(msg_classification) if msg_classification is not None else None,
         source_tenant_phi=source_phi,
+        target_tenant_phi=target_phi,
         has_free_text=has_free_text,
         has_structured_data=has_structured_data,
         has_non_data_parts=has_non_data_parts,
@@ -602,6 +680,26 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         )
 
     task_id = _extract_task_id(answer)
+    if (
+        status == 200
+        and grant.data_classification == "non_phi"
+        and target_phi
+        and _task_response_violates_non_phi(answer)
+    ):
+        audited(
+            request,
+            "a2a.bridge.route",
+            action=f"{caller_tenant}->{target_tenant}:{target_agent}",
+            status="denied",
+            grant_id=grant.id,
+            task_id=task_id or None,
+            correlation_id=corr,
+            from_tenant_id=caller_tenant,
+            to_tenant_id=target_tenant,
+            reason="non_phi_response_contains_text",
+        )
+        return JSONResponse(status_code=422, content=_NON_PHI_RESPONSE_ERROR)
+
     audited(
         request,
         "a2a.bridge.route",
@@ -657,6 +755,7 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
     has_free_text, has_non_data_parts, has_structured_data = _classify_message_parts(reply_message)
     attestations = _attestations()
     source_phi = await asyncio.to_thread(_tenant_is_phi, auth.tenant_id)
+    target_phi = await asyncio.to_thread(_tenant_is_phi, target_tenant)
     attended = bool(body.get("attended", False))
 
     grant = await asyncio.to_thread(a2a_grants.get_active_grant, auth.tenant_id, target_tenant)
@@ -682,6 +781,7 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
         grant=grant,
         message_classification=str(msg_classification) if msg_classification is not None else None,
         source_tenant_phi=source_phi,
+        target_tenant_phi=target_phi,
         has_free_text=has_free_text,
         has_structured_data=has_structured_data,
         has_non_data_parts=has_non_data_parts,
@@ -739,6 +839,23 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
         timeout=reply_timeout,
         tenant=target_tenant,
     )
+    if (
+        status == 200
+        and matched_grant.data_classification == "non_phi"
+        and target_phi
+        and _task_response_violates_non_phi(answer)
+    ):
+        audited(
+            request,
+            "a2a.bridge.reply",
+            action=f"{auth.tenant_id}->{target_tenant}:{task_id}",
+            status="denied",
+            grant_id=matched_grant.id,
+            task_id=task_id,
+            correlation_id=corr,
+            reason="non_phi_response_contains_text",
+        )
+        return JSONResponse(status_code=422, content=_NON_PHI_RESPONSE_ERROR)
     audited(
         request,
         "a2a.bridge.reply",
@@ -920,6 +1037,29 @@ async def receive_callee_callback(request: Request) -> JSONResponse:
         raise HTTPException(status_code=422, detail=f"invalid task state: {raw_state!r}") from None
 
     corr = _correlation_id(request, fallback=body.get("correlation_id"))
+    callee_phi = await asyncio.to_thread(_tenant_is_phi, auth.tenant_id)
+    if callee_phi:
+        try:
+            cb_grant = await asyncio.to_thread(
+                a2a_grants.get_active_grant, caller_tenant, auth.tenant_id
+            )
+        except Exception:
+            cb_grant = None
+        if (cb_grant is None or cb_grant.data_classification == "non_phi") and (
+            _callback_violates_non_phi(body)
+        ):
+            audited(
+                request,
+                "a2a.bridge.callback",
+                action=f"{auth.tenant_id}->{caller_tenant}:{proxy_task_id}",
+                status="denied",
+                audit_tenant_id=caller_tenant,
+                task_id=proxy_task_id,
+                correlation_id=corr,
+                reason="non_phi_response_contains_text",
+            )
+            return JSONResponse(status_code=422, content=_NON_PHI_RESPONSE_ERROR)
+
     updated = await asyncio.to_thread(
         _apply_callback_sync,
         callee_tenant_id=auth.tenant_id,

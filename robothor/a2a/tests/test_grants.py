@@ -30,7 +30,7 @@ def _make_grant(**overrides: Any) -> HandoffGrant:
         "allowed_caller_agents": ("agent-alpha",),
         "allowed_target_agents": ("agent-beta",),
         "allowed_skills": (),
-        "data_classification": "standard",
+        "data_classification": "phi",
         "required_attestations": (),
         "allow_unattended": True,
         "max_rpm": 30,
@@ -882,7 +882,7 @@ class TestEvaluateHandoff:
         assert bad_reply.allowed is False
         assert bad_reply.reason.startswith("non_phi_schema_violation:")
 
-    def test_standard_and_phi_grants_enforce_pinned_input_and_reply_schemas(self) -> None:
+    def test_phi_grants_enforce_pinned_input_and_reply_schemas(self) -> None:
         input_schema = {
             "type": "object",
             "properties": {"count": {"type": "integer", "minimum": 1}},
@@ -895,20 +895,22 @@ class TestEvaluateHandoff:
             "required": ["ack"],
             "additionalProperties": False,
         }
-        std_grant = _make_grant(
-            data_classification="standard",
+        phi_grant = _make_grant(
+            data_classification="phi",
+            required_attestations=("baa",),
             input_schema=input_schema,
             reply_schema=reply_schema,
         )
 
-        # Invalid data part rejected on standard grant with schema_violation
+        # Invalid data part rejected on phi grant with schema_violation
         bad = evaluate_handoff(
             from_tenant="tenant-a",
             to_tenant="tenant-root",
             caller_agent="agent-alpha",
             target_agent="agent-beta",
+            presented_attestations=("baa",),
             attended=True,
-            grant=std_grant,
+            grant=phi_grant,
             has_structured_data=True,
             data_payloads=[{"count": "wrong-type"}],
         )
@@ -921,8 +923,9 @@ class TestEvaluateHandoff:
             to_tenant="tenant-root",
             caller_agent="agent-alpha",
             target_agent="agent-beta",
+            presented_attestations=("baa",),
             attended=True,
-            grant=std_grant,
+            grant=phi_grant,
             has_free_text=True,
             has_structured_data=False,
             data_payloads=[],
@@ -930,27 +933,29 @@ class TestEvaluateHandoff:
         assert no_data.allowed is False
         assert no_data.reason.startswith("schema_violation:")
 
-        # Valid data part accepted on standard grant
+        # Valid data part accepted on phi grant
         good = evaluate_handoff(
             from_tenant="tenant-a",
             to_tenant="tenant-root",
             caller_agent="agent-alpha",
             target_agent="agent-beta",
+            presented_attestations=("baa",),
             attended=True,
-            grant=std_grant,
+            grant=phi_grant,
             has_structured_data=True,
             data_payloads=[{"count": 5}],
         )
         assert good.allowed is True
 
-        # Reply schema also enforced on standard grant
+        # Reply schema also enforced on phi grant
         bad_rep = evaluate_handoff(
             from_tenant="tenant-a",
             to_tenant="tenant-root",
             caller_agent="agent-alpha",
             target_agent="agent-beta",
+            presented_attestations=("baa",),
             attended=True,
-            grant=std_grant,
+            grant=phi_grant,
             has_structured_data=True,
             data_payloads=[{"ack": "yes"}],
             is_reply=True,
@@ -963,8 +968,9 @@ class TestEvaluateHandoff:
             to_tenant="tenant-root",
             caller_agent="agent-alpha",
             target_agent="agent-beta",
+            presented_attestations=("baa",),
             attended=True,
-            grant=std_grant,
+            grant=phi_grant,
             has_structured_data=True,
             data_payloads=[{"ack": True}],
             is_reply=True,

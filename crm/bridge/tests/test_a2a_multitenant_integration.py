@@ -316,7 +316,8 @@ async def test_multitenant_a2a_rls_cli_schema_ownership_hops_audit_and_revocatio
     assert bridge_a2a_router._tenant_is_phi(tenant_a) is True
     assert bridge_a2a_router._tenant_is_phi(tenant_b) is False
 
-    # ── 3) Reject creating a non_phi grant without input_schema ──
+    # ── 3) Reject non_phi without input_schema, non_phi allow_input_required
+    #       without reply_schema, and phi touching regulated tenant without 'baa' ──
     rc_no_schema = cmd_tenant(
         _parse_cli(
             "grant-handoff",
@@ -338,6 +339,51 @@ async def test_multitenant_a2a_rls_cli_schema_ownership_hops_audit_and_revocatio
         )
     )
     assert rc_no_schema == 1
+
+    rc_no_reply_schema = cmd_tenant(
+        _parse_cli(
+            "grant-handoff",
+            "--source-tenant",
+            tenant_a,
+            "--target-tenant",
+            tenant_b,
+            "--direction",
+            "sibling",
+            "--allowed-caller-agents",
+            "agent-lead",
+            "--allowed-target-agents",
+            "agent-triage",
+            "--allowed-skills",
+            "report-defect",
+            "--data-classification",
+            "non_phi",
+            "--input-schema",
+            json.dumps(INPUT_SCHEMA),
+            "--allow-input-required",
+            "--allow-unattended",
+        )
+    )
+    assert rc_no_reply_schema == 1
+
+    rc_phi_no_baa = cmd_tenant(
+        _parse_cli(
+            "grant-handoff",
+            "--source-tenant",
+            tenant_a,
+            "--target-tenant",
+            tenant_b,
+            "--direction",
+            "sibling",
+            "--allowed-caller-agents",
+            "agent-lead",
+            "--allowed-target-agents",
+            "agent-triage",
+            "--data-classification",
+            "phi",
+            "--allow-unattended",
+        )
+    )
+    assert rc_phi_no_baa == 1
     assert a2a_grants.list_handoff_grants(from_tenant_id=tenant_a, to_tenant_id=tenant_b) == []
 
     # ── 4) Create non_phi sibling grant with closed input_schema + reply_schema ──
@@ -676,6 +722,32 @@ async def test_multitenant_a2a_rls_cli_schema_ownership_hops_audit_and_revocatio
             },
         )
         assert hop4_resp.status_code == 409
+
+        # ── 8b-2) Target-tenant PHI callee-response gating on non_phi grant ──
+        assert cmd_tenant(_parse_cli("set-phi", tenant_b, "--contains-phi", "true")) == 0
+        assert bridge_a2a_router._tenant_is_phi(tenant_b) is True
+        r_target_phi_text = await bridge_client.post(
+            "/api/a2a/v1/message:send",
+            headers=lead_headers,
+            json={
+                "tenant": tenant_b,
+                "attended": False,
+                "configuration": {"returnImmediately": False},
+                "metadata": {
+                    "targetAgent": "agent-triage",
+                    "skillId": "report-defect",
+                    "dataClassification": "non_phi",
+                    "waitSeconds": 5,
+                },
+                "message": {
+                    "role": "ROLE_USER",
+                    "parts": [{"data": {"category": "ops", "correlation_ref": str(uuid.uuid4())}}],
+                },
+            },
+        )
+        assert r_target_phi_text.status_code == 422
+        assert r_target_phi_text.json()["error"] == "non_phi_response_contains_text"
+        assert cmd_tenant(_parse_cli("set-phi", tenant_b, "--contains-phi", "false")) == 0
 
         # ── 8c) Immediate revocation -> 403 ──
         rc_revoke = cmd_tenant(

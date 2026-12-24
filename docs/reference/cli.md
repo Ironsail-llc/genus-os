@@ -1753,10 +1753,10 @@ Usage: `genus tenant grant-handoff [--source-tenant SOURCE_TENANT] [--target-ten
 | `--allowed-caller-agents` | `ALLOWED_CALLER_AGENTS` | — | Comma-separated list of permitted caller agent IDs (no wildcards) |
 | `--allowed-target-agents` | `ALLOWED_TARGET_AGENTS` | — | Comma-separated list of permitted target agent IDs (no wildcards) |
 | `--allowed-skills` | `ALLOWED_SKILLS` | — | Optional comma-separated list of permitted A2A skill IDs (no wildcards) |
-| `--data-classification` | `non_phi` \| `phi` \| `standard` | `non_phi` | Maximum permitted data classification (default: non_phi) |
+| `--data-classification` | `non_phi` \| `phi` | `non_phi` | Maximum permitted data classification (default: non_phi) |
 | `--input-schema` | `INPUT_SCHEMA` | — | Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning request data parts (required for non_phi grants with additionalProperties: false) |
 | `--reply-schema` | `REPLY_SCHEMA` | — | Optional Draft 2020-12 JSON Schema (inline JSON or @filepath) pinning reply data parts |
-| `--allow-input-required` | — | off | Allow multi-turn replies on non_phi grants when no reply_schema is set |
+| `--allow-input-required` | — | off | Allow multi-turn replies (requires a closed --reply-schema on non_phi grants) |
 | `--allow-unattended` | — | off | Permit unattended (cron/event/workflow) cross-tenant handoffs |
 | `--required-attestations` | `REQUIRED_ATTESTATIONS` | — | Optional comma-separated list of required bridge attestations |
 | `--max-rpm` | `MAX_RPM` | `30` | Maximum requests per minute for this grant (default: 30) |
