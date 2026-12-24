@@ -1014,6 +1014,7 @@ class TestEvaluateHandoff:
             required_attestations=("baa",),
             input_schema=input_schema,
             reply_schema=reply_schema,
+            allow_input_required=True,
         )
 
         # Invalid data part rejected on phi grant with schema_violation
@@ -1090,6 +1091,84 @@ class TestEvaluateHandoff:
             is_reply=True,
         )
         assert good_rep.allowed is True
+
+    def test_allow_input_required_false_blocks_replies_even_with_reply_schema(self) -> None:
+        reply_schema = {
+            "type": "object",
+            "properties": {"ack": {"type": "boolean"}},
+            "required": ["ack"],
+            "additionalProperties": False,
+        }
+        non_phi_grant = _make_grant(
+            data_classification="non_phi",
+            input_schema=reply_schema,
+            reply_schema=reply_schema,
+            allow_input_required=False,
+        )
+        res_non_phi = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            presented_attestations=(),
+            attended=True,
+            grant=non_phi_grant,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[{"ack": True}],
+            is_reply=True,
+        )
+        assert res_non_phi.allowed is False
+        assert res_non_phi.reason.startswith("non_phi_replies_disabled:")
+
+        phi_grant = _make_grant(
+            data_classification="phi",
+            required_attestations=("baa",),
+            reply_schema=reply_schema,
+            allow_input_required=False,
+        )
+        res_phi = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            presented_attestations=("baa",),
+            attended=True,
+            grant=phi_grant,
+            has_structured_data=True,
+            data_payloads=[{"ack": True}],
+            is_reply=True,
+        )
+        assert res_phi.allowed is False
+        assert res_phi.reason.startswith("replies_disabled:")
+
+    def test_non_phi_empty_allowed_skills_rejects_arbitrary_skill_id(self) -> None:
+        closed_schema = {
+            "type": "object",
+            "properties": {"ref": {"type": "string"}},
+            "required": ["ref"],
+            "additionalProperties": False,
+        }
+        grant = _make_grant(
+            data_classification="non_phi",
+            allowed_skills=(),
+            input_schema=closed_schema,
+        )
+        blocked = evaluate_handoff(
+            from_tenant="tenant-a",
+            to_tenant="tenant-root",
+            caller_agent="agent-alpha",
+            target_agent="agent-beta",
+            skill_id="Patient Alice Smith DOB 1980-01-01",
+            presented_attestations=(),
+            attended=True,
+            grant=grant,
+            message_classification="non_phi",
+            has_structured_data=True,
+            data_payloads=[{"ref": "r-1"}],
+        )
+        assert blocked.allowed is False
+        assert blocked.reason.startswith("non_phi_skill_not_allowlisted:")
 
     def test_sliding_window_rpm_rate_limiter(self) -> None:
         grant = _make_grant(max_rpm=2)

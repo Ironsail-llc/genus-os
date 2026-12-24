@@ -414,7 +414,7 @@ class TestBridgeA2ARouting:
 
     def test_cross_tenant_get_task_and_reply_proxy_to_target_engine(self, strict_auth) -> None:
         client = TestClient(app)
-        grant = _grant()
+        grant = _grant(allow_input_required=True)
         seen: list[dict[str, Any]] = []
 
         async def _fake_engine(method, path, **kwargs):
@@ -986,6 +986,8 @@ class TestBridgeA2ARouting:
         grant = _grant(
             data_classification="non_phi",
             input_schema=closed_schema,
+            reply_schema=closed_schema,
+            allow_input_required=True,
             max_rpm=30,
         )
         forwarded: list[dict[str, Any]] = []
@@ -1019,8 +1021,65 @@ class TestBridgeA2ARouting:
             assert r_bad_ctx.json()["error"] == "non_phi_invalid_context_id"
             assert forwarded == []
 
-            # 2) Valid UUID contextId accepted, but arbitrary metadata keys are stripped!
+            # 2) Non-allowlisted skillId on empty allowed_skills non_phi grant -> 422
+            r_bad_skill = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {
+                        "dataClassification": "non_phi",
+                        "skillId": "Alice Smith free text skill",
+                    },
+                    "message": {
+                        "role": "ROLE_USER",
+                        "parts": [{"data": {"ref": "r-1"}}],
+                    },
+                },
+            )
+            assert r_bad_skill.status_code == 422
+            assert r_bad_skill.json()["error"] == "non_phi_skill_not_allowlisted"
+            assert forwarded == []
+
+            # 3) Non-UUID referenceTaskIds rejected on send and reply -> 422
+            r_bad_ref_send = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {
+                        "role": "ROLE_USER",
+                        "referenceTaskIds": ["not-a-uuid-Alice-Smith"],
+                        "parts": [{"data": {"ref": "r-1"}}],
+                    },
+                },
+            )
+            assert r_bad_ref_send.status_code == 422
+            assert r_bad_ref_send.json()["error"] == "non_phi_invalid_reference_task_ids"
+
+            r_bad_ref_reply = client.post(
+                f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:reply",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {
+                        "role": "ROLE_USER",
+                        "referenceTaskIds": ["not-a-uuid-reply-leak"],
+                        "parts": [{"data": {"ref": "r-1"}}],
+                    },
+                },
+            )
+            assert r_bad_ref_reply.status_code == 422
+            assert r_bad_ref_reply.json()["error"] == "non_phi_invalid_reference_task_ids"
+            assert forwarded == []
+
+            # 4) Valid UUID contextId/referenceTaskIds accepted; metadata stripped & idempotencyKey hashed!
             valid_ctx = "55555555-5555-4555-8555-555555555555"
+            valid_ref_tid = "66666666-6666-4666-8666-666666666666"
             r_ok = client.post(
                 "/api/a2a/v1/message:send",
                 headers=_service_headers(CHILD_A, "agent-alpha"),
@@ -1029,11 +1088,13 @@ class TestBridgeA2ARouting:
                     "target": "agent-beta",
                     "metadata": {
                         "dataClassification": "non_phi",
+                        "idempotencyKey": "refill-Alice-Smith-1980-01-01",
                         "smuggledNote": "Alice Smith 1980-01-01",
                     },
                     "message": {
                         "role": "ROLE_USER",
                         "contextId": valid_ctx,
+                        "referenceTaskIds": [valid_ref_tid],
                         "metadata": {
                             "dataClassification": "non_phi",
                             "extraLeak": "secret text",
@@ -1048,13 +1109,77 @@ class TestBridgeA2ARouting:
             assert "smuggledNote" not in (sent.get("metadata") or {})
             assert "extraLeak" not in (sent.get("message", {}).get("metadata") or {})
             assert "Alice Smith" not in str(sent)
+            assert "Alice-Smith" not in str(sent)
             assert "secret text" not in str(sent)
+            assert sent["metadata"]["idempotencyKey"] != "refill-Alice-Smith-1980-01-01"
+            assert len(sent["metadata"]["idempotencyKey"]) == 32
+
+    def test_child_admin_cannot_clear_or_modify_contains_phi_via_tenant_patch(
+        self, strict_auth
+    ) -> None:
+        from robothor.auth import tokens
+
+        client = TestClient(app)
+        child_tok = tokens.issue_access_token(
+            "child-admin",
+            CHILD_A,
+            "admin",
+            home_tenant_id=CHILD_A,
+        )
+        root_tok = tokens.issue_access_token(
+            "root-admin",
+            ROOT,
+            "owner",
+            home_tenant_id=ROOT,
+        )
+        phi_tenant = {
+            "id": CHILD_A,
+            "displayName": "Child A",
+            "parentTenantId": ROOT,
+            "active": True,
+            "settings": {"contains_phi": True, "theme": "light"},
+        }
+        with (
+            patch("robothor.crm.dal.get_tenant", return_value=phi_tenant),
+            patch("routers.tenants.update_tenant", return_value=True) as mock_upd,
+            patch(
+                "robothor.engine.permissions.resolve_accessible_tenants",
+                return_value={CHILD_A},
+            ),
+        ):
+            # Child admin omitting contains_phi is refused (403)
+            r_drop = client.patch(
+                f"/api/tenants/{CHILD_A}",
+                headers={"Authorization": f"Bearer {child_tok}"},
+                json={"settings": {"theme": "dark"}},
+            )
+            assert r_drop.status_code == 403
+            mock_upd.assert_not_called()
+
+            # Child admin preserving contains_phi=True while changing theme succeeds
+            r_keep = client.patch(
+                f"/api/tenants/{CHILD_A}",
+                headers={"Authorization": f"Bearer {child_tok}"},
+                json={"settings": {"contains_phi": True, "theme": "dark"}},
+            )
+            assert r_keep.status_code == 200
+            mock_upd.assert_called_once()
+
+            # Root operator CAN change contains_phi
+            mock_upd.reset_mock()
+            r_root = client.patch(
+                f"/api/tenants/{CHILD_A}",
+                headers={"Authorization": f"Bearer {root_tok}"},
+                json={"settings": {"contains_phi": False, "theme": "dark"}},
+            )
+            assert r_root.status_code == 200
+            mock_upd.assert_called_once()
 
     def test_cross_tenant_reply_propagates_wait_seconds_timeout_to_engine_request(
         self, strict_auth
     ) -> None:
         client = TestClient(app)
-        grant = _grant(data_classification="phi", max_rpm=10)
+        grant = _grant(data_classification="phi", max_rpm=10, allow_input_required=True)
         seen: list[dict[str, Any]] = []
 
         async def _fake_engine(method, path, **kwargs):

@@ -683,21 +683,38 @@ def evaluate_handoff(
             resolved,
         )
 
-    if (
-        check_skill
-        and resolved.allowed_skills
-        and (not skill_id or skill_id not in resolved.allowed_skills)
-    ):
-        return HandoffDecision(
-            False,
-            f"skill '{skill_id or ''}' is not in grant allowed_skills",
-            resolved,
-        )
+    if check_skill:
+        if resolved.allowed_skills:
+            if not skill_id or skill_id not in resolved.allowed_skills:
+                return HandoffDecision(
+                    False,
+                    f"skill '{skill_id or ''}' is not in grant allowed_skills",
+                    resolved,
+                )
+        elif resolved.data_classification == "non_phi" and skill_id:
+            return HandoffDecision(
+                False,
+                "non_phi_skill_not_allowlisted: non_phi grants with empty allowed_skills "
+                "reject arbitrary skillId values",
+                resolved,
+            )
 
     if resolved.data_classification not in VALID_CLASSIFICATIONS:
         return HandoffDecision(
             False,
             f"unsupported grant data_classification '{resolved.data_classification}'",
+            resolved,
+        )
+
+    if is_reply and not resolved.allow_input_required:
+        prefix = (
+            "non_phi_replies_disabled"
+            if resolved.data_classification == "non_phi"
+            else "replies_disabled"
+        )
+        return HandoffDecision(
+            False,
+            f"{prefix}: grant does not enable allow_input_required for multi-turn replies",
             resolved,
         )
 

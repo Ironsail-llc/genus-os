@@ -20,6 +20,7 @@ Root-admin grant CRUD routes (``require_root_operator``):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import uuid
@@ -48,6 +49,7 @@ from robothor.a2a.models import (
     TaskState,
 )
 from robothor.a2a.store import InvalidStateTransitionError
+from robothor.sanitize import sanitize_log
 from routers import _engine_client
 from routers._audit import audited
 from routers._operator import require_root_operator, require_tenant_admin
@@ -106,11 +108,14 @@ def _classify_decision_denial(reason: str) -> tuple[int, str]:
         return 429, "rate_limited"
     if reason.startswith("phi_grant_requires_baa_attestation"):
         return 403, "phi_grant_requires_baa_attestation"
+    if reason.startswith("replies_disabled"):
+        return 403, "replies_disabled"
     for prefix in (
         "non_phi_structured_data_only",
         "non_phi_schema_required",
         "non_phi_schema_violation",
         "non_phi_replies_disabled",
+        "non_phi_skill_not_allowlisted",
         "schema_violation",
     ):
         if reason.startswith(prefix):
@@ -291,7 +296,7 @@ def _tenant_is_phi(tenant_id: str) -> bool:
         if not isinstance(row, dict):
             logger.warning(
                 "A2A _tenant_is_phi: tenant %r not found or unreadable; failing closed as PHI",
-                tenant_id,
+                sanitize_log(tenant_id),
             )
             return True
         settings = row.get("settings")
@@ -304,7 +309,7 @@ def _tenant_is_phi(tenant_id: str) -> bool:
     except Exception:
         logger.warning(
             "A2A _tenant_is_phi: DB lookup failed for %r; failing closed as PHI",
-            tenant_id,
+            sanitize_log(tenant_id),
             exc_info=True,
         )
         return True
@@ -420,9 +425,9 @@ async def get_a2a_task(
                 if redacted:
                     logger.warning(
                         "Redacted non-data callee response fields on GET task %s (%s -> %s)",
-                        task_id,
-                        auth.tenant_id,
-                        target_tenant,
+                        sanitize_log(task_id),
+                        sanitize_log(auth.tenant_id),
+                        sanitize_log(target_tenant),
                     )
                     audited(
                         request,
@@ -720,6 +725,26 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
             },
         )
 
+    if grant.data_classification == "non_phi" and any(
+        not _is_valid_uuid_str(str(tid)) for tid in (message.reference_task_ids or [])
+    ):
+        audited(
+            request,
+            "a2a.bridge.route",
+            action=f"{caller_tenant}->{target_tenant}:{target_agent}",
+            status="denied",
+            grant_id=grant.id,
+            correlation_id=corr,
+            reason="non_phi_invalid_reference_task_ids",
+        )
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": "non_phi_invalid_reference_task_ids",
+                "message": "non_phi grants require referenceTaskIds entries to be valid UUIDs",
+            },
+        )
+
     caller_hop = f"{caller_tenant}:{caller_agent}"
     forwarded_chain = list(call_chain)
     if not forwarded_chain or forwarded_chain[-1] != caller_hop:
@@ -761,7 +786,11 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
 
     forward_meta["correlationId"] = corr
     if idempotency_key:
-        forward_meta["idempotencyKey"] = idempotency_key
+        forward_meta["idempotencyKey"] = (
+            hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:32]
+            if grant.data_classification == "non_phi"
+            else idempotency_key
+        )
     if skill_id:
         forward_meta["skillId"] = skill_id
     if caller_task_id:
@@ -811,9 +840,9 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         if response_redacted:
             logger.warning(
                 "Redacted non-data callee response fields on message:send task %s (%s -> %s)",
-                task_id,
-                caller_tenant,
-                target_tenant,
+                sanitize_log(task_id),
+                sanitize_log(caller_tenant),
+                sanitize_log(target_tenant),
             )
 
     audited(
@@ -946,6 +975,26 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
                 "message": "non_phi grants require contextId to be a valid UUID",
             },
         )
+    if matched_grant.data_classification == "non_phi" and any(
+        not _is_valid_uuid_str(str(tid)) for tid in (reply_message.reference_task_ids or [])
+    ):
+        audited(
+            request,
+            "a2a.bridge.reply",
+            action=f"{auth.tenant_id}->{target_tenant}:{task_id}",
+            status="denied",
+            grant_id=matched_grant.id,
+            task_id=task_id,
+            correlation_id=corr,
+            reason="non_phi_invalid_reference_task_ids",
+        )
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": "non_phi_invalid_reference_task_ids",
+                "message": "non_phi grants require referenceTaskIds entries to be valid UUIDs",
+            },
+        )
     raw_cfg = body.get("configuration")
     cfg_dict: dict[str, Any] = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
     return_immediately = bool(cfg_dict.get("returnImmediately", False))
@@ -999,9 +1048,9 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
         if response_redacted:
             logger.warning(
                 "Redacted non-data callee response fields on reply task %s (%s -> %s)",
-                task_id,
-                auth.tenant_id,
-                target_tenant,
+                sanitize_log(task_id),
+                sanitize_log(auth.tenant_id),
+                sanitize_log(target_tenant),
             )
     audited(
         request,
@@ -1080,9 +1129,9 @@ async def proxy_cross_tenant_cancel(task_id: str, request: Request) -> JSONRespo
             if response_redacted:
                 logger.warning(
                     "Redacted non-data callee response fields on cancel task %s (%s -> %s)",
-                    task_id,
-                    auth.tenant_id,
-                    target_tenant,
+                    sanitize_log(task_id),
+                    sanitize_log(auth.tenant_id),
+                    sanitize_log(target_tenant),
                 )
     audited(
         request,
@@ -1217,9 +1266,9 @@ async def receive_callee_callback(request: Request) -> JSONResponse:
             if response_redacted:
                 logger.warning(
                     "Redacted non-data callee callback fields on task %s (%s -> %s)",
-                    proxy_task_id,
-                    auth.tenant_id,
-                    caller_tenant,
+                    sanitize_log(proxy_task_id),
+                    sanitize_log(auth.tenant_id),
+                    sanitize_log(caller_tenant),
                 )
 
     updated = await asyncio.to_thread(
