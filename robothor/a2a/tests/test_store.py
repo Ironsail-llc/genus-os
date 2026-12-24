@@ -180,6 +180,33 @@ def test_create_task_idempotency_key_rejects_mismatched_callee(
         )
 
 
+def test_create_task_idempotency_conflict_on_different_callee_tenant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    existing_id = str(uuid.uuid4())
+    cur = MagicMock()
+    cur.__enter__.return_value = cur
+    existing_row = {
+        **_sample_task_row(existing_id, state="TASK_STATE_WORKING"),
+        "callee_tenant_id": "tenant-b",
+        "callee_agent_id": "main",
+    }
+    cur.fetchone.side_effect = [None, existing_row]
+    _patch_connection(monkeypatch, cur)
+
+    msg = Message(message_id="m-4", role=MessageRole.ROLE_USER, parts=[Part(data={"k": 1})])
+    with pytest.raises(ValueError, match="already bound to callee"):
+        store.create_task(
+            tenant_id="tenant-a",
+            caller_agent_id="agent-alpha",
+            caller_tenant_id="tenant-a",
+            callee_agent_id="main",  # same agent name, different target tenant!
+            callee_tenant_id="tenant-c",
+            message=msg,
+            idempotency_key="k-cross",
+        )
+
+
 def test_get_task_returns_none_for_invalid_uuid(monkeypatch: pytest.MonkeyPatch) -> None:
     cur = MagicMock()
     _patch_connection(monkeypatch, cur)

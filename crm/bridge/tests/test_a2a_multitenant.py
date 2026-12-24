@@ -880,6 +880,38 @@ class TestBridgeA2ARouting:
             assert r_reply.status_code == 200
             _assert_redacted_task(r_reply.json())
 
+            # :cancel MUST also redact regulated callee text/history while preserving TASK_STATE_CANCELED
+            canceled_text_task = {
+                **mixed_text_task,
+                "status": {
+                    "state": "TASK_STATE_CANCELED",
+                    "message": {
+                        "messageId": "sm-c",
+                        "role": "ROLE_AGENT",
+                        "parts": [{"text": "leaked cancel reason"}],
+                    },
+                },
+            }
+            next_response[0] = canceled_text_task
+            r_cancel = client.post(
+                f"/api/a2a/v1/tasks/{REMOTE_TASK_ID}:cancel",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={"targetTenant": ROOT},
+            )
+            assert r_cancel.status_code == 200
+            canceled_body = r_cancel.json()
+            assert canceled_body["status"]["state"] == "TASK_STATE_CANCELED"
+            assert "leaked cancel reason" not in str(canceled_body)
+            assert "leaked free text" not in str(canceled_body)
+            assert "leaked history reply" not in str(canceled_body)
+            assert canceled_body["status"]["message"]["parts"] == [
+                {"text": "non_phi_response_redacted"}
+            ]
+            assert canceled_body["artifacts"] == [
+                {"artifactId": "a-1", "name": "out", "parts": [{"data": {"status": "ok"}}]}
+            ]
+            next_response[0] = mixed_text_task
+
             # Callback MUST apply redacted terminal state transition (never strand outbound task!)
             completed_sample = _sample_task(TASK_ID)
             completed_sample.status.state = TaskState.TASK_STATE_COMPLETED
@@ -940,6 +972,83 @@ class TestBridgeA2ARouting:
             )
             assert r_non_phi_target.status_code == 200
             assert "leaked free text" in str(r_non_phi_target.json())
+
+    def test_non_phi_grant_validates_uuid_context_id_and_strips_arbitrary_metadata(
+        self, strict_auth
+    ) -> None:
+        client = TestClient(app)
+        closed_schema = {
+            "type": "object",
+            "properties": {"ref": {"type": "string"}},
+            "required": ["ref"],
+            "additionalProperties": False,
+        }
+        grant = _grant(
+            data_classification="non_phi",
+            input_schema=closed_schema,
+            max_rpm=30,
+        )
+        forwarded: list[dict[str, Any]] = []
+
+        async def _fake_engine(method, path, **kwargs):
+            forwarded.append(kwargs["json"])
+            return 200, {"task": _sample_task(REMOTE_TASK_ID).to_wire_dict()}
+
+        with (
+            patch("robothor.a2a.grants.get_active_grant", return_value=grant),
+            patch("routers.a2a._engine_client.engine_request", new=_fake_engine),
+            patch("routers.a2a._tenant_is_phi", return_value=False),
+            patch("routers.a2a.audited"),
+        ):
+            # 1) Non-UUID contextId rejected with 422 non_phi_invalid_context_id
+            r_bad_ctx = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {"dataClassification": "non_phi"},
+                    "message": {
+                        "role": "ROLE_USER",
+                        "contextId": "free-text-context-not-a-uuid",
+                        "parts": [{"data": {"ref": "r-1"}}],
+                    },
+                },
+            )
+            assert r_bad_ctx.status_code == 422
+            assert r_bad_ctx.json()["error"] == "non_phi_invalid_context_id"
+            assert forwarded == []
+
+            # 2) Valid UUID contextId accepted, but arbitrary metadata keys are stripped!
+            valid_ctx = "55555555-5555-4555-8555-555555555555"
+            r_ok = client.post(
+                "/api/a2a/v1/message:send",
+                headers=_service_headers(CHILD_A, "agent-alpha"),
+                json={
+                    "targetTenant": ROOT,
+                    "target": "agent-beta",
+                    "metadata": {
+                        "dataClassification": "non_phi",
+                        "smuggledNote": "Alice Smith 1980-01-01",
+                    },
+                    "message": {
+                        "role": "ROLE_USER",
+                        "contextId": valid_ctx,
+                        "metadata": {
+                            "dataClassification": "non_phi",
+                            "extraLeak": "secret text",
+                        },
+                        "parts": [{"data": {"ref": "r-1"}}],
+                    },
+                },
+            )
+            assert r_ok.status_code == 200
+            assert len(forwarded) == 1
+            sent = forwarded[0]
+            assert "smuggledNote" not in (sent.get("metadata") or {})
+            assert "extraLeak" not in (sent.get("message", {}).get("metadata") or {})
+            assert "Alice Smith" not in str(sent)
+            assert "secret text" not in str(sent)
 
     def test_cross_tenant_reply_propagates_wait_seconds_timeout_to_engine_request(
         self, strict_auth

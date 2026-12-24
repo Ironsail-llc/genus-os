@@ -218,3 +218,37 @@ def test_install_with_default_variables_and_verify_least_privilege_and_a2a_card(
     json_format.ParseDict(wire, proto_card, ignore_unknown_fields=False)
     assert proto_card.name == "Platform Triage"
     assert proto_card.skills[0].id == "file-platform-bug"
+
+
+def test_migration_204_seeds_platform_triage_role_permissions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Migration 204 seeds narrow __default__ role_permissions for platform_triage."""
+    from robothor.engine import permissions
+
+    mig_sql = (REPO / "crm" / "migrations" / "204_a2a_phi_gate_hardening.sql").read_text()
+    assert "role_permissions" in mig_sql
+    assert "'platform_triage'" in mig_sql
+
+    manifest = yaml.safe_load((BUNDLE_DIR / "manifest.template.yaml").read_text())
+    allowed_tools = list(manifest["tools_allowed"])
+    for tool in allowed_tools:
+        assert f"'{tool}'" in mig_sql, f"Migration 204 must seed role_permissions allow for {tool}"
+    assert "'*'" in mig_sql and "'deny'" in mig_sql
+
+    seeded_rows = [(tool, "allow") for tool in allowed_tools] + [("*", "deny")]
+    permissions.invalidate_permission_cache()
+    monkeypatch.setattr(
+        permissions,
+        "_cached_rows",
+        lambda key, _sql, _params: (
+            seeded_rows if key[1] == "__default__" and key[2] == "platform_triage" else []
+        ),
+    )
+    try:
+        for tool in allowed_tools:
+            assert permissions.check_tool_permission("platform_triage", "tenant-a", tool) is None
+        denial = permissions.check_tool_permission("platform_triage", "tenant-a", "exec")
+        assert denial is not None and "denied" in denial.lower()
+    finally:
+        permissions.invalidate_permission_cache()

@@ -226,6 +226,120 @@ class TestGrantValidation:
         )
         assert spec["input_schema"] == valid_schema
 
+    def test_non_phi_schema_requires_object_root_and_recursive_additional_properties_false(
+        self,
+    ) -> None:
+        base_kw: dict[str, Any] = {
+            "from_tenant_id": "tenant-a",
+            "to_tenant_id": "tenant-b",
+            "direction": "sibling",
+            "allowed_caller_agents": ["agent-alpha"],
+            "allowed_target_agents": ["agent-beta"],
+            "data_classification": "non_phi",
+        }
+
+        # 1) Non-object top-level schema rejected
+        with pytest.raises(HandoffGrantError, match="type.*object"):
+            validate_grant_spec(**base_kw, input_schema={"type": "string"})
+
+        # 2) Nested object in properties without additionalProperties: false rejected
+        with pytest.raises(HandoffGrantError, match="additionalProperties"):
+            validate_grant_spec(
+                **base_kw,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "meta": {"type": "object", "properties": {"k": {"type": "string"}}}
+                    },
+                    "additionalProperties": False,
+                },
+            )
+
+        # 3) Nested object in items without additionalProperties: false rejected
+        with pytest.raises(HandoffGrantError, match="additionalProperties"):
+            validate_grant_spec(
+                **base_kw,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "rows": {
+                            "type": "array",
+                            "items": {"type": "object", "properties": {"id": {"type": "string"}}},
+                        }
+                    },
+                    "additionalProperties": False,
+                },
+            )
+
+        # 4) Nested object in $defs without additionalProperties: false rejected
+        with pytest.raises(HandoffGrantError, match="additionalProperties"):
+            validate_grant_spec(
+                **base_kw,
+                input_schema={
+                    "type": "object",
+                    "$defs": {
+                        "entry": {"type": "object", "properties": {"code": {"type": "string"}}}
+                    },
+                    "properties": {"item": {"$ref": "#/$defs/entry"}},
+                    "additionalProperties": False,
+                },
+            )
+
+        # 5) Nested object in anyOf / oneOf without additionalProperties: false rejected
+        for combiner in ("anyOf", "oneOf"):
+            with pytest.raises(HandoffGrantError, match="additionalProperties"):
+                validate_grant_spec(
+                    **base_kw,
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "choice": {
+                                combiner: [
+                                    {"type": "object", "properties": {"a": {"type": "string"}}},
+                                    {"type": "null"},
+                                ]
+                            }
+                        },
+                        "additionalProperties": False,
+                    },
+                )
+
+        # 6) Fully closed nested schema accepted
+        closed_nested = {
+            "type": "object",
+            "$defs": {
+                "entry": {
+                    "type": "object",
+                    "properties": {"code": {"type": "string"}},
+                    "additionalProperties": False,
+                }
+            },
+            "properties": {
+                "meta": {
+                    "type": "object",
+                    "properties": {"k": {"type": "string"}},
+                    "additionalProperties": False,
+                },
+                "rows": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/entry"},
+                },
+                "choice": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {"a": {"type": "string"}},
+                            "additionalProperties": False,
+                        },
+                        {"type": "null"},
+                    ]
+                },
+            },
+            "additionalProperties": False,
+        }
+        spec = validate_grant_spec(**base_kw, input_schema=closed_nested)
+        assert spec["input_schema"] == closed_nested
+
 
 class TestTopologyValidation:
     @staticmethod
