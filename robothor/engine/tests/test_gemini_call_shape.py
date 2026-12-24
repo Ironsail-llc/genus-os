@@ -231,6 +231,14 @@ def test_short_answer_on_thinking_endpoint_adds_headroom_and_effort(monkeypatch)
                         "supports_thinking": False,
                         "models": ["plain-m"],
                     },
+                    {
+                        "id": "small",
+                        "protocol": "openai",
+                        "base_url": "http://example.invalid/v1",
+                        "supports_thinking": True,
+                        "max_output_tokens": 4096,
+                        "models": ["small-m"],
+                    },
                 ]
             }
         ),
@@ -250,6 +258,10 @@ def test_short_answer_on_thinking_endpoint_adds_headroom_and_effort(monkeypatch)
         }
         assert short_answer_kwargs("endpoint/plain/plain-m", 300) == {
             "max_tokens": 300,
+        }
+        assert short_answer_kwargs("endpoint/small/small-m", 500) == {
+            "max_tokens": 4096,
+            "reasoning_effort": "low",
         }
     finally:
         monkeypatch.delenv("ROBOTHOR_INFERENCE_ENDPOINTS", raising=False)
