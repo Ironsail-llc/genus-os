@@ -154,3 +154,107 @@ class TestObservationVerdictsRecordNoEvidence:
 
         names = sorted(c.kwargs["guardrail_name"] for c in event.call_args_list)
         assert names == ([] if is_benchmark else ["act_observe", "truncation_ledger"])
+
+
+class _HookSpawns(_Spawns):
+    """Like ``_Spawns``, but keeps the end hook so a test can run it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.end_hooks: list[Any] = []
+
+    def spawn(self, coro: Any, *, name: str | None = None) -> None:
+        if (name or "").startswith("agent-end-hook:"):
+            self.names.append(name or "")
+            self.end_hooks.append(coro)
+            return
+        super().spawn(coro, name=name)
+
+
+class _Debouncer:
+    def __init__(self) -> None:
+        self._main_running = False
+        self.started = 0
+
+    def mark_main_started(self) -> None:
+        self._main_running = True
+        self.started += 1
+
+    async def mark_main_finished(self) -> None:
+        self._main_running = False
+
+
+class TestStartAndEndHooksStayPaired:
+    """A run that fires AGENT_START and not AGENT_END leaves the main agent's
+    channel-bus busy flag set, so every later wake is parked. A benchmark run
+    fires neither; an ordinary run fires both."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_benchmark", [True, False])
+    async def test_main_busy_flag_is_clear_after_the_run(self, is_benchmark: bool) -> None:
+        from robothor.engine.daemon import _register_channel_bus_main_hooks
+        from robothor.engine.hook_registry import HookEvent, HookRegistry, LifecycleHook
+        from robothor.engine.request_runtime import start_hooks
+
+        registry = HookRegistry()
+        _register_channel_bus_main_hooks(registry)
+        for event, handler in (
+            (HookEvent.AGENT_START, "channel_bus.main_started"),
+            (HookEvent.AGENT_END, "channel_bus.main_finished"),
+        ):
+            registry.register(
+                LifecycleHook(
+                    event=event,
+                    handler_type="python",
+                    handler=handler,
+                    blocking=True,  # inline, so the test can read the flag after
+                    filter={"agent_id": "main"},
+                    scope="global",
+                )
+            )
+        run = _run(is_benchmark=is_benchmark)
+        run.agent_id = "main"
+        session = MagicMock()
+        session.run = run
+        config = MagicMock()
+        config.id = "main"
+        debouncer = _Debouncer()
+        spawns = _HookSpawns()
+        with (
+            benchmark_run_scope(is_benchmark, agent_id="main", run_id=run.id),
+            patch("robothor.engine.channel_bus.get_debouncer", return_value=debouncer),
+            patch("robothor.engine.hook_registry.get_hook_registry", return_value=registry),
+            patch("robothor.engine.task_registry.get_task_registry", return_value=spawns),
+        ):
+            assert await start_hooks(config, session) is registry
+            AgentRunner(EngineConfig())._finish_run(run)
+            for hook in spawns.end_hooks:
+                await hook
+
+        assert debouncer._main_running is False
+        assert debouncer.started == (0 if is_benchmark else 1)
+
+
+class TestMetricTrendCheckRecordsNoEvidence:
+    @pytest.mark.parametrize("is_benchmark", [True, False])
+    def test_guardrail_event_and_alert_only_for_an_ordinary_run(self, is_benchmark: bool) -> None:
+        run = _run(is_benchmark=is_benchmark)
+        run.output_text = "Score: 52.8% (down 0.5pp week on week)"
+        claim = MagicMock(delta=-0.5)
+        violation = MagicMock(label="Score", detail="last figure was 48.6%")
+        with (
+            benchmark_run_scope(is_benchmark, agent_id=run.agent_id, run_id=run.id),
+            patch("robothor.engine.feature_flags.run_verification_mode", return_value="alert"),
+            patch("robothor.engine.stat_verification.extract_metric_claims", return_value=[claim]),
+            patch(
+                "robothor.engine.stat_verification.check_trend_consistency",
+                return_value=[violation],
+            ),
+            patch.object(AgentRunner, "_previous_delivered_output", return_value="Score: 48.6%"),
+            patch("robothor.engine.tracking.log_guardrail_event") as event,
+            patch("robothor.engine.feature_flags.notify_guardrail_alert") as notify,
+        ):
+            AgentRunner(EngineConfig())._verify_metric_trends(run)
+
+        assert event.called is not is_benchmark
+        assert notify.called is not is_benchmark
