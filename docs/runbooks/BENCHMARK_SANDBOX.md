@@ -360,6 +360,21 @@ Two cases need more than the current task's context:
   `benchmark_digest` and lost a real page, so graded runs never enter the batch
   at all — they report immediately, into their own digest.
 
+### When a benchmark run finishes
+
+The run's own row is written as usual, including its claim-verification
+verdict. A run with `is_benchmark` set (or a `benchmark:` trigger) writes no
+`run_verification`, `metric_trend_consistency`, `truncation_ledger` or
+`act_observe` row to `agent_guardrail_events` and raises no alert from them, so
+graded traffic never counts as promotion evidence. A `model_breaker` row is
+still written: it records a real provider failure, and the breaker protects
+production traffic too.
+
+It fires neither `AGENT_START` nor `AGENT_END`. The two are a pair, so operator
+shell hooks, the main agent's channel-bus busy flag and the task counter never
+hear of the run. A benchmark run killed by the stall watchdog does not start
+the post-stall memory consolidation either.
+
 ### Checking an instance
 
 `genus doctor` runs `benchmark.isolation`: it fails when an enabled schedule

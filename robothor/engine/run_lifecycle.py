@@ -35,6 +35,7 @@ from robothor.engine.models import (
     SpawnContext,
     StepType,
 )
+from robothor.engine.run_context import in_benchmark_run
 
 # ── Log-injection sanitizer ──
 # CodeQL py/log-injection: user-controlled values (model names, error
@@ -125,12 +126,13 @@ def spawn_post_stall_autodream(agent_id: str, tenant_id: str = "") -> None:
 
     Lives here rather than inline in ``runner.execute`` because "recovery
     helper spawns" is this module's own contract, and the runner is the
-    god-object the decomposition ratchet exists to shrink.
+    god-object the decomposition ratchet exists to shrink. A benchmark run's
+    stall is not the instance's memory, so it starts nothing.
     """
     try:
         from robothor.engine.autodream import is_cooled_down, run_autodream
 
-        if is_cooled_down():
+        if is_cooled_down() and not in_benchmark_run():
             from robothor.engine.task_registry import get_task_registry
 
             get_task_registry().spawn(

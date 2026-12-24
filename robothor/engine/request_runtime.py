@@ -74,6 +74,7 @@ def prepare_loop(
 
 async def start_hooks(agent_config: Any, session: Any) -> Any:
     # ── v2: Lifecycle hooks ──
+    from robothor.engine.analytics import is_benchmark_run
     from robothor.engine.hook_registry import (
         HookContext,
         HookEvent,
@@ -81,9 +82,15 @@ async def start_hooks(agent_config: Any, session: Any) -> Any:
     )
 
     hook_registry = get_hook_registry()
+    run = getattr(session, "run", None)
 
-    # Dispatch AGENT_START hook
-    if hook_registry:
+    # Dispatch AGENT_START hook. Not for a benchmark run, which fires no
+    # AGENT_END either (run_finalizer): the two are a pair for every listener.
+    benchmark = is_benchmark_run(
+        getattr(run, "trigger_detail", None),
+        is_benchmark=getattr(run, "is_benchmark", False) is True,
+    )
+    if hook_registry and not benchmark:
         try:
             start_ctx = HookContext(
                 event=HookEvent.AGENT_START,
