@@ -184,13 +184,17 @@ def app_role(db_conn, monkeypatch: pytest.MonkeyPatch):
     proxy = conftest_integration._session_fake_get_connection
     monkeypatch.setitem(conftest_integration._current_holder, "real", scoped)
     monkeypatch.setitem(conftest_integration._current_holder, "conn", None)
+    # Keep connection.get_connection pointing at the session proxy (never at
+    # the test-local ``scoped`` closure), so modules imported mid-test such as
+    # ``robothor.engine.chat_store`` bind the shared proxy and automatically
+    # see the restored connection after this test tears down.
+    monkeypatch.setattr(connection, "get_connection", proxy)
     for name, module in list(sys.modules.items()):
         if module is None or not name.startswith(("robothor.", "routers.", "crm.")):
             continue
         local = getattr(module, "get_connection", None)
-        if local is not None and local in (real, proxy, connection.get_connection):
-            monkeypatch.setattr(module, "get_connection", scoped)
-    monkeypatch.setattr(connection, "get_connection", scoped)
+        if local is not None and local is real:
+            monkeypatch.setattr(module, "get_connection", proxy)
     monkeypatch.setattr(audit_logger, "_conn_factory", audit_conn_factory)
     monkeypatch.setattr(audit_logger, "_release_connection", lambda c: c.close())
     monkeypatch.setattr(
