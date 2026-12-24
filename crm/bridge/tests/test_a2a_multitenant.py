@@ -1156,6 +1156,15 @@ class TestBridgeA2ARouting:
             assert r_drop.status_code == 403
             mock_upd.assert_not_called()
 
+            # Child admin substituting int 1 for bool True is also refused (403; 1 is not True)
+            r_int = client.patch(
+                f"/api/tenants/{CHILD_A}",
+                headers={"Authorization": f"Bearer {child_tok}"},
+                json={"settings": {"contains_phi": 1, "theme": "dark"}},
+            )
+            assert r_int.status_code == 403
+            mock_upd.assert_not_called()
+
             # Child admin preserving contains_phi=True while changing theme succeeds
             r_keep = client.patch(
                 f"/api/tenants/{CHILD_A}",

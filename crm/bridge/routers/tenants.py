@@ -126,9 +126,13 @@ def _changes_phi_classification(tenant_id: str, settings: dict | None) -> bool:
     stored_settings = (crm_dal.get_tenant(tenant_id) or {}).get("settings") or {}
     if not isinstance(stored_settings, dict):
         stored_settings = {}
-    return stored_settings.get("contains_phi") != settings.get(
-        "contains_phi"
-    ) or stored_settings.get("data_classification") != settings.get("data_classification")
+    stored_phi = stored_settings.get("contains_phi")
+    incoming_phi = settings.get("contains_phi")
+    return (
+        type(stored_phi) is not type(incoming_phi)
+        or stored_phi != incoming_phi
+        or stored_settings.get("data_classification") != settings.get("data_classification")
+    )
 
 
 def _domain_error(exc: ValueError) -> JSONResponse:

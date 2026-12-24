@@ -429,7 +429,16 @@ def _cmd_grant_handoff(args: argparse.Namespace) -> int:
     print(f"  Grant ID:       {grant.id}")
     print(f"  Caller agents:  {', '.join(grant.allowed_caller_agents)}")
     print(f"  Target agents:  {', '.join(grant.allowed_target_agents)}")
-    print(f"  Skills:         {', '.join(grant.allowed_skills) or '(any)'}")
+    skills_label = (
+        ", ".join(grant.allowed_skills)
+        if grant.allowed_skills
+        else (
+            "(none: calls naming a skill are refused)"
+            if grant.data_classification == "non_phi"
+            else "(any)"
+        )
+    )
+    print(f"  Skills:         {skills_label}")
     print(f"  Classification: {grant.data_classification}")
     print(f"  Unattended:     {'yes' if grant.allow_unattended else 'no'}")
     print(f"  Max RPM:        {grant.max_rpm}")
