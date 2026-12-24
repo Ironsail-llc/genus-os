@@ -195,6 +195,41 @@ def _publish_a2a_event_sync(
         return None
 
 
+def _prefers_json_output(agent_cfg: Any, skill_id: str | None) -> bool:
+    """Return True when the matched A2A skill prefers ``application/json`` output."""
+    a2a_cfg = getattr(agent_cfg, "a2a", None)
+    skills = getattr(a2a_cfg, "skills", None) or ()
+    if not skills:
+        return False
+    matched = None
+    if skill_id:
+        for sk in skills:
+            if getattr(sk, "id", None) == skill_id:
+                matched = sk
+                break
+    elif len(skills) == 1:
+        matched = skills[0]
+    if matched is None:
+        return False
+    raw_modes = getattr(matched, "output_modes", None) or ()
+    modes = [str(m).strip().lower() for m in raw_modes if str(m).strip()]
+    return "application/json" in modes and (
+        "text/plain" not in modes or modes[0] == "application/json"
+    )
+
+
+def _build_completion_parts(output_text: str, *, prefer_json: bool) -> list[Part]:
+    """Build reply/artifact Parts, emitting structured ``Part(data=...)`` when preferred."""
+    if prefer_json:
+        try:
+            parsed = json.loads(output_text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            return [Part(data=parsed, media_type="application/json")]
+    return [Part(text=output_text)]
+
+
 def _render_parts(parts: list[Part]) -> str:
     """Format A2A message parts as readable prompt text for the callee agent."""
     chunks: list[str] = []
@@ -829,15 +864,22 @@ class A2ADispatcher:
 
             if run.status == RunStatus.COMPLETED:
                 output_text = (run.output_text or "").strip() or "(completed with no text output)"
+                target_cfg = await asyncio.to_thread(
+                    load_agent_config, target_agent_id, self.config.manifest_dir
+                )
+                completion_parts = _build_completion_parts(
+                    output_text,
+                    prefer_json=_prefers_json_output(target_cfg, skill_id),
+                )
                 reply_msg = Message(
                     role=MessageRole.ROLE_AGENT,
-                    parts=[Part(text=output_text)],
+                    parts=completion_parts,
                     context_id=context_id,
                     task_id=task_id,
                 )
                 artifact = Artifact(
                     name=f"{target_agent_id}-output",
-                    parts=[Part(text=output_text)],
+                    parts=completion_parts,
                 )
                 try:
                     final_task = await asyncio.to_thread(

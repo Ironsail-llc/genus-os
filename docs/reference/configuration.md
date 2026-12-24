@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-560 settings in 18 groups.
+559 settings in 18 groups.
 
 ## autonomy
 
@@ -384,7 +384,6 @@ The agent execution layer: bind address, concurrency, pacing, sandbox.
 | `ROBOTHOR_SANDBOX_START_RETRIES` | int | `1` | `robothor-engine` | no | legacy | Retries when the sandbox container fails to start. |
 | `ROBOTHOR_SANDBOX_START_RETRY_SECONDS` | int | `3` | `robothor-engine` | no | legacy | Seconds between sandbox container start retries. |
 | `ROBOTHOR_STUCK_LOOP_THRESHOLD` | int | `5` | no | no | unreleased | Consecutive identical (tool, arguments, result) calls with zero state progress before the stuck-loop circuit-breaker stops the run (0 disables). |
-| `ROBOTHOR_TEAM_TTL_SECONDS` | int | `604800` | no | no | unreleased | Time-to-live in seconds applied to tenant-scoped team metadata and scratchpad hashes in Redis on creation and scratchpad writes. Minimum 1 second; defaults to seven days (604800). |
 | `ROBOTHOR_TIMEZONE` | str | `America/New_York` | `robothor-engine` | no | legacy | IANA timezone schedules and human-facing timestamps are rendered in. |
 | `ROBOTHOR_TRAJECTORY_SAMPLE` | float | `0.0` | no | no | legacy | Fraction of runs (0.0-1.0) whose full trajectory is recorded for later analysis. Clamped into range. |
 | `ROBOTHOR_WEBHOOKS_CONFIG` | str | _(empty)_ | `robothor-engine` | no | unreleased | Where the webhook ingress reads its channels: a YAML file (its sibling <stem>.d/ drop-ins are merged after it), or a directory holding webhooks.yaml and webhooks.d/. Read by the engine and by the standalone receiver (python -m robothor.engine.hooks_server). Empty means <workspace>/docs/webhooks.yaml. |
