@@ -1,3 +1,9 @@
+## [1.156.2](https://github.com/Ironsail-llc/genus-os/compare/v1.156.1...v1.156.2) (2026-12-24)
+
+### Bug Fixes
+
+* **engine:** benchmark runs leave no guardrail rows, hooks or autodream (GEN-1441) ([#1063](https://github.com/Ironsail-llc/genus-os/issues/1063)) ([bf6e0c0](https://github.com/Ironsail-llc/genus-os/commit/bf6e0c05b105cd34712edbb3e9a163611f0ca45f))
+
 ## [1.156.1](https://github.com/Ironsail-llc/genus-os/compare/v1.156.0...v1.156.1) (2026-12-24)
 
 ### Bug Fixes
