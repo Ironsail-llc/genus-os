@@ -190,3 +190,113 @@ async def test_planner_sizes_its_call_for_the_model(captured, model, cap):
     await generate_plan("Say PONG", ["lookup"], model)
     assert captured[-1]["max_tokens"] == cap
     assert ("reasoning_effort" in captured[-1]) is (model == OPENAI_MODEL)
+
+
+def test_short_answer_on_thinking_endpoint_adds_headroom_and_effort(monkeypatch):
+    import json
+
+    from robothor.engine.endpoints import reset_endpoints_cache
+
+    monkeypatch.setenv(
+        "ROBOTHOR_INFERENCE_ENDPOINTS",
+        json.dumps(
+            {
+                "endpoints": [
+                    {
+                        "id": "oa",
+                        "protocol": "openai",
+                        "base_url": "http://example.invalid/v1",
+                        "supports_thinking": True,
+                        "models": ["think-oa"],
+                    },
+                    {
+                        "id": "ol",
+                        "protocol": "ollama",
+                        "base_url": "http://example.invalid/v1",
+                        "supports_thinking": True,
+                        "models": ["think-ol"],
+                    },
+                    {
+                        "id": "qt",
+                        "protocol": "openai",
+                        "base_url": "http://example.invalid/v1",
+                        "reasoning_dialect": "qwen_template",
+                        "supports_thinking": True,
+                        "models": ["think-qt"],
+                    },
+                    {
+                        "id": "plain",
+                        "protocol": "openai",
+                        "base_url": "http://example.invalid/v1",
+                        "supports_thinking": False,
+                        "models": ["plain-m"],
+                    },
+                    {
+                        "id": "small",
+                        "protocol": "openai",
+                        "base_url": "http://example.invalid/v1",
+                        "supports_thinking": True,
+                        "max_output_tokens": 4096,
+                        "models": ["small-m"],
+                    },
+                ]
+            }
+        ),
+    )
+    reset_endpoints_cache()
+    try:
+        assert short_answer_kwargs("endpoint/oa/think-oa", 500) == {
+            "max_tokens": 500 + REASONING_ANSWER_HEADROOM,
+            "reasoning_effort": "low",
+        }
+        assert short_answer_kwargs("endpoint/ol/think-ol", 300) == {
+            "max_tokens": 300 + REASONING_ANSWER_HEADROOM,
+            "reasoning_effort": "low",
+        }
+        assert short_answer_kwargs("endpoint/qt/think-qt", 300) == {
+            "max_tokens": 300 + REASONING_ANSWER_HEADROOM,
+        }
+        assert short_answer_kwargs("endpoint/plain/plain-m", 300) == {
+            "max_tokens": 300,
+        }
+        assert short_answer_kwargs("endpoint/small/small-m", 500) == {
+            "max_tokens": 4096,
+            "reasoning_effort": "low",
+        }
+    finally:
+        monkeypatch.delenv("ROBOTHOR_INFERENCE_ENDPOINTS", raising=False)
+        reset_endpoints_cache()
+
+
+async def test_planner_sizes_call_for_thinking_endpoint(monkeypatch, captured):
+    import json
+
+    from robothor.engine.endpoints import reset_endpoints_cache
+    from robothor.engine.planner import generate_plan
+
+    monkeypatch.setenv(
+        "ROBOTHOR_INFERENCE_ENDPOINTS",
+        json.dumps(
+            {
+                "endpoints": [
+                    {
+                        "id": "gw",
+                        "protocol": "openai",
+                        "base_url": "http://example.invalid/v1",
+                        "locality": "self_hosted_cloud",
+                        "supports_thinking": True,
+                        "models": ["primary-model"],
+                    }
+                ]
+            }
+        ),
+    )
+    reset_endpoints_cache()
+    try:
+        await generate_plan("Say PONG", ["lookup"], "endpoint/gw/primary-model")
+        sent = captured[-1]
+        assert sent["max_tokens"] == 500 + REASONING_ANSWER_HEADROOM
+        assert sent["reasoning_effort"] == "low"
+    finally:
+        monkeypatch.delenv("ROBOTHOR_INFERENCE_ENDPOINTS", raising=False)
+        reset_endpoints_cache()
