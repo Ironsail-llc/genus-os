@@ -1,3 +1,9 @@
+## [1.157.0](https://github.com/Ironsail-llc/genus-os/compare/v1.156.2...v1.157.0) (2026-12-24)
+
+### Features
+
+* **a2a:** implement a2a v1.0 protocol, server, and tools (GEN-1444) ([#1061](https://github.com/Ironsail-llc/genus-os/issues/1061)) ([d476659](https://github.com/Ironsail-llc/genus-os/commit/d4766593523b99e10b73a8e16e43004ff64f4ebf))
+
 ## [1.156.2](https://github.com/Ironsail-llc/genus-os/compare/v1.156.1...v1.156.2) (2026-12-24)
 
 ### Bug Fixes
