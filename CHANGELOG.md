@@ -1,3 +1,13 @@
+## [1.156.0](https://github.com/Ironsail-llc/genus-os/compare/v1.155.3...v1.156.0) (2026-12-23)
+
+### Features
+
+* **engine:** correct agents and change workflows while Genus runs (GEN-1412) ([#1058](https://github.com/Ironsail-llc/genus-os/issues/1058)) ([3e6a9d9](https://github.com/Ironsail-llc/genus-os/commit/3e6a9d9f0b532436ef1706b71cc7da527f2778fc)), closes [#1040](https://github.com/Ironsail-llc/genus-os/issues/1040) [#1054](https://github.com/Ironsail-llc/genus-os/issues/1054) [#1055](https://github.com/Ironsail-llc/genus-os/issues/1055) [#1057](https://github.com/Ironsail-llc/genus-os/issues/1057) [#1050](https://github.com/Ironsail-llc/genus-os/issues/1050) [#1056](https://github.com/Ironsail-llc/genus-os/issues/1056) [#1048](https://github.com/Ironsail-llc/genus-os/issues/1048) [#1053](https://github.com/Ironsail-llc/genus-os/issues/1053) [#1054](https://github.com/Ironsail-llc/genus-os/issues/1054) [#1055](https://github.com/Ironsail-llc/genus-os/issues/1055) [#1056](https://github.com/Ironsail-llc/genus-os/issues/1056) [#1053](https://github.com/Ironsail-llc/genus-os/issues/1053)
+
+### Bug Fixes
+
+* **docker:** delete the flawed Pillow module from the image (GEN-1408) ([#1059](https://github.com/Ironsail-llc/genus-os/issues/1059)) ([e2b0bdd](https://github.com/Ironsail-llc/genus-os/commit/e2b0bdd619935be4be3e4d04c954bfe04a1a3f71))
+
 ## [1.155.3](https://github.com/Ironsail-llc/genus-os/compare/v1.155.2...v1.155.3) (2026-12-23)
 
 ### Bug Fixes

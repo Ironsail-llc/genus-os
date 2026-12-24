@@ -78,14 +78,17 @@ time-bounded disposition must be documented here and approved through security
 review, with an expiry date; an entry past its expiry date must be removed or
 renewed through the same review, never left in place.
 
-Current temporary dispositions:
+An advisory whose flawed code is deleted from the image is not a temporary
+disposition: the flaw is not shipped, so the entry needs no expiry date. The
+build must fail if the deleted code is still there.
 
-| Package | Advisories | Why it cannot be fixed now | Expires |
-|---------|-----------|----------------------------|---------|
-| `pillow` 13.0.0 | CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) | Medium severity, published 2026-12-22 with no fixed release: the newest `pillow` (13.0.0) is still affected. The crash needs an integer divide or modulo through `PIL.ImageMath`; nothing in this repository or in the locked runtime set imports that module, and images are only opened, resized and re-encoded. The fix is merged upstream and due in 13.1.0 (milestone 2027-01-02); the expiry leaves time for a late release. The gate ignores only this id. Raise the floor and delete this row as soon as a fixed release exists. | 2027-01-29 |
+Current temporary dispositions: none.
 
-The gate itself fails from the day after a disposition's expiry date, whether or
-not the entry was removed.
+Flawed code deleted from the image:
+
+| Package | Advisory | What is deleted |
+|---------|----------|-----------------|
+| `pillow` 13.0.0 | CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) | `PIL.ImageMath` and its C module, the only code the flaw is in, removed in `Dockerfile.python`. Nothing in this repository, the locked runtime set or the rest of Pillow imports it. No Pillow release has the fix yet, and `pip-audit` judges by version, so CI ignores this one id. An install without the image still has the module, unused. Once a fixed release is locked, delete the removal step, the ignored id and this row. |
 
 ## Scope
 

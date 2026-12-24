@@ -18,7 +18,6 @@ process, and a fake ``httpx.AsyncClient``.
 from __future__ import annotations
 
 import asyncio
-import time
 from typing import Any
 from unittest.mock import patch
 
@@ -45,6 +44,10 @@ class _Counters:
         self.starts: dict[str, int] = {}
         self.latency: dict[str, float] = {}
         self.list_latency: dict[str, float] = {}
+        # When set, no session starts until this many are starting. Connects
+        # that run one after another never meet and time out, however fast the
+        # machine; a stopwatch could not tell them from a busy CI runner.
+        self.meet: asyncio.Barrier | None = None
 
 
 def _install_fake_stdio(monkeypatch: pytest.MonkeyPatch) -> _Counters:
@@ -55,6 +58,8 @@ def _install_fake_stdio(monkeypatch: pytest.MonkeyPatch) -> _Counters:
         async def start(self) -> None:
             name = self.config.name
             counters.starts[name] = counters.starts.get(name, 0) + 1
+            if counters.meet is not None:
+                await counters.meet.wait()
             delay = counters.latency.get(name, 0.0)
             if delay:
                 await asyncio.sleep(delay)
@@ -219,22 +224,15 @@ class TestToolListCache:
 
 class TestParallelConnect:
     @pytest.mark.asyncio
-    async def test_three_slow_adapters_cost_one_latency(
+    async def test_three_slow_adapters_connect_at_the_same_time(
         self, monkeypatch: pytest.MonkeyPatch, pool: Any
     ) -> None:
         counters = _install_fake_stdio(monkeypatch)
-        latency = 0.4
         names = ["alpha", "bravo", "charlie"]
-        for n in names:
-            counters.latency[n] = latency
-        adapters = [_adapter(n) for n in names]
+        counters.meet = asyncio.Barrier(len(names))
 
-        t0 = time.perf_counter()
-        registry = await _register(adapters)
-        elapsed = time.perf_counter() - t0
+        registry = await _register([_adapter(n) for n in names])
 
-        # Sequential is 3 x latency; concurrent is ~1 x.
-        assert elapsed < latency * 1.75, f"took {elapsed:.2f}s"
         for n in names:
             assert registry.get_adapter_route(f"{n}_tool") == n
 
@@ -243,17 +241,12 @@ class TestParallelConnect:
         self, monkeypatch: pytest.MonkeyPatch, pool: Any
     ) -> None:
         counters = _install_fake_stdio(monkeypatch)
-        monkeypatch.setattr(mcp_client, "ADAPTER_CONNECT_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(mcp_client, "ADAPTER_CONNECT_TIMEOUT_S", 2.0)
         counters.latency["hung"] = 30.0
-        counters.latency["alpha"] = 0.05
-        counters.latency["bravo"] = 0.05
-        adapters = [_adapter("hung"), _adapter("alpha"), _adapter("bravo")]
+        counters.meet = asyncio.Barrier(3)
 
-        t0 = time.perf_counter()
-        registry = await _register(adapters)
-        elapsed = time.perf_counter() - t0
+        registry = await _register([_adapter("hung"), _adapter("alpha"), _adapter("bravo")])
 
-        assert elapsed < 0.6, f"took {elapsed:.2f}s"
         assert registry.get_adapter_route("alpha_tool") == "alpha"
         assert registry.get_adapter_route("bravo_tool") == "bravo"
         assert registry.get_adapter_route("hung_tool") is None
