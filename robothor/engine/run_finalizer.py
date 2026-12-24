@@ -594,7 +594,7 @@ class RunFinalizationMixin:
         from robothor.engine.feature_flags import run_verification_mode
 
         mode = run_verification_mode()
-        if mode == "off" or not run.output_text:
+        if mode == "off" or not run.output_text or _is_benchmark(run):
             return
         try:
             from robothor.engine.stat_verification import (
