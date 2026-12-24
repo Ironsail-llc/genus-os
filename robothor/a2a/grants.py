@@ -158,6 +158,39 @@ def _clean_allowlist(
     return tuple(cleaned)
 
 
+def _assert_closed_objects(node: Any, path: str) -> None:
+    """Recursively verify every object schema sets ``additionalProperties: false``."""
+    if not isinstance(node, dict):
+        return
+    node_type = node.get("type")
+    is_object = (
+        node_type == "object"
+        or (isinstance(node_type, list) and "object" in node_type)
+        or "properties" in node
+        or "patternProperties" in node
+    )
+    if is_object and node.get("additionalProperties") is not False:
+        raise HandoffGrantError(
+            f"{path} for 'non_phi' grant must set 'additionalProperties': false"
+        )
+    for map_key in ("properties", "patternProperties", "$defs", "definitions"):
+        mapping = node.get(map_key)
+        if isinstance(mapping, dict):
+            for k, sub in mapping.items():
+                _assert_closed_objects(sub, f"{path}.{map_key}.{k}")
+    items = node.get("items")
+    if isinstance(items, dict):
+        _assert_closed_objects(items, f"{path}.items")
+    elif isinstance(items, list):
+        for idx, sub in enumerate(items):
+            _assert_closed_objects(sub, f"{path}.items[{idx}]")
+    for list_key in ("prefixItems", "anyOf", "oneOf", "allOf"):
+        entries = node.get(list_key)
+        if isinstance(entries, list):
+            for idx, sub in enumerate(entries):
+                _assert_closed_objects(sub, f"{path}.{list_key}[{idx}]")
+
+
 def _validate_json_schema(
     schema: Any,
     field_name: str,
@@ -174,10 +207,12 @@ def _validate_json_schema(
         raise HandoffGrantError(
             f"{field_name} is not a valid Draft 2020-12 JSON Schema: {exc.message}"
         ) from None
-    if require_closed and schema.get("additionalProperties") is not False:
-        raise HandoffGrantError(
-            f"{field_name} for 'non_phi' grant must set 'additionalProperties': false"
-        )
+    if require_closed:
+        if schema.get("type") != "object":
+            raise HandoffGrantError(
+                f"{field_name} for 'non_phi' grant must set top-level 'type': 'object'"
+            )
+        _assert_closed_objects(schema, field_name)
     return schema
 
 

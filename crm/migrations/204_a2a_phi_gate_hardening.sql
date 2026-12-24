@@ -35,7 +35,24 @@ ALTER TABLE tenant_handoff_grants
     ADD CONSTRAINT tenant_handoff_grants_data_classification_check
     CHECK (data_classification IN ('phi', 'non_phi'));
 
+-- Narrow RBAC for the platform-triage A2A receiver template (matches manifest tools_allowed).
+INSERT INTO role_permissions (tenant_id, role, tool_pattern, access)
+SELECT '__default__', 'platform_triage', tool, 'allow'
+FROM unnest(ARRAY[
+    'jira_search',
+    'jira_create_issue',
+    'create_task',
+    'update_task',
+    'resolve_task'
+]) AS tool
+ON CONFLICT DO NOTHING;
+
+INSERT INTO role_permissions (tenant_id, role, tool_pattern, access)
+VALUES ('__default__', 'platform_triage', '*', 'deny')
+ON CONFLICT DO NOTHING;
+
 -- Rollback:
+--   DELETE FROM role_permissions WHERE tenant_id = '__default__' AND role = 'platform_triage';
 --   ALTER TABLE tenant_handoff_grants DROP CONSTRAINT IF EXISTS tenant_handoff_grants_data_classification_check;
 --   ALTER TABLE tenant_handoff_grants ADD CONSTRAINT tenant_handoff_grants_data_classification_check
 --       CHECK (data_classification IN ('phi', 'non_phi', 'standard'));

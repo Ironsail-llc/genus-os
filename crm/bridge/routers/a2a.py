@@ -335,6 +335,14 @@ def _check_uuid(task_id: str) -> str:
     return task_id
 
 
+def _is_valid_uuid_str(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+        return True
+    except (ValueError, AttributeError):
+        return False
+
+
 def _extract_task_id(answer: Any) -> str:
     """Extract task ID from ``SendMessageResponse`` (``{"task": {"id": ...}}``) or bare Task."""
     if not isinstance(answer, dict):
@@ -690,6 +698,28 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
         )
 
     grant = decision.grant
+    if (
+        grant.data_classification == "non_phi"
+        and message.context_id
+        and not _is_valid_uuid_str(message.context_id)
+    ):
+        audited(
+            request,
+            "a2a.bridge.route",
+            action=f"{caller_tenant}->{target_tenant}:{target_agent}",
+            status="denied",
+            grant_id=grant.id,
+            correlation_id=corr,
+            reason="non_phi_invalid_context_id",
+        )
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": "non_phi_invalid_context_id",
+                "message": "non_phi grants require contextId to be a valid UUID",
+            },
+        )
+
     caller_hop = f"{caller_tenant}:{caller_agent}"
     forwarded_chain = list(call_chain)
     if not forwarded_chain or forwarded_chain[-1] != caller_hop:
@@ -710,9 +740,25 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
     if traceparent:
         forward_headers["X-Traceparent"] = traceparent
 
-    forward_meta = {
-        k: v for k, v in req_meta.items() if k not in {"pushCallbackUrl", "push_callback_url"}
-    }
+    if grant.data_classification == "non_phi":
+        # Allowlist-only metadata forwarding: never pass arbitrary caller-supplied
+        # free-text metadata keys across a non_phi boundary.
+        forward_meta: dict[str, Any] = {}
+        if msg_classification:
+            forward_meta["dataClassification"] = str(msg_classification)
+        crm_tid = str(req_meta.get("crmTaskId") or "").strip()
+        if crm_tid and _is_valid_uuid_str(crm_tid):
+            forward_meta["crmTaskId"] = crm_tid
+        safe_msg_meta = (
+            {"dataClassification": str(msg_classification)} if msg_classification else None
+        )
+        forwarded_message = message.model_copy(update={"metadata": safe_msg_meta})
+    else:
+        forward_meta = {
+            k: v for k, v in req_meta.items() if k not in {"pushCallbackUrl", "push_callback_url"}
+        }
+        forwarded_message = message
+
     forward_meta["correlationId"] = corr
     if idempotency_key:
         forward_meta["idempotencyKey"] = idempotency_key
@@ -725,7 +771,7 @@ async def route_cross_tenant_message(request: Request) -> JSONResponse:
 
     strict_request = SendMessageRequest(
         tenant=target_tenant,
-        message=message,
+        message=forwarded_message,
         configuration=configuration,
         metadata=forward_meta,
     )
@@ -878,6 +924,28 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
         )
 
     matched_grant = decision.grant
+    if (
+        matched_grant.data_classification == "non_phi"
+        and reply_message.context_id
+        and not _is_valid_uuid_str(reply_message.context_id)
+    ):
+        audited(
+            request,
+            "a2a.bridge.reply",
+            action=f"{auth.tenant_id}->{target_tenant}:{task_id}",
+            status="denied",
+            grant_id=matched_grant.id,
+            task_id=task_id,
+            correlation_id=corr,
+            reason="non_phi_invalid_context_id",
+        )
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": "non_phi_invalid_context_id",
+                "message": "non_phi grants require contextId to be a valid UUID",
+            },
+        )
     raw_cfg = body.get("configuration")
     cfg_dict: dict[str, Any] = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
     return_immediately = bool(cfg_dict.get("returnImmediately", False))
@@ -896,6 +964,21 @@ async def proxy_cross_tenant_reply(task_id: str, request: Request) -> JSONRespon
         for k, v in body.items()
         if k not in {"targetTenant", "target_tenant", "target", "targetAgent", "attended"}
     }
+    if matched_grant.data_classification == "non_phi":
+        safe_reply_meta: dict[str, Any] = {}
+        if parsed_wait is not None:
+            safe_reply_meta["waitSeconds"] = parsed_wait
+        if effective_target:
+            safe_reply_meta["targetAgent"] = effective_target
+        if msg_classification:
+            safe_reply_meta["dataClassification"] = str(msg_classification)
+        forward_body["metadata"] = safe_reply_meta
+        safe_msg_meta = (
+            {"dataClassification": str(msg_classification)} if msg_classification else None
+        )
+        forward_body["message"] = reply_message.model_copy(
+            update={"metadata": safe_msg_meta}
+        ).to_wire_dict()
     status, answer = await _engine_client.engine_request(
         "POST",
         f"/a2a/v1/tasks/{task_id}:reply",
@@ -984,6 +1067,18 @@ async def proxy_cross_tenant_cancel(task_id: str, request: Request) -> JSONRespo
         scopes=_ENGINE_A2A_SCOPES,
         tenant=target_tenant,
     )
+    response_redacted = False
+    if status == 200 and grant.data_classification == "non_phi":
+        target_phi = await asyncio.to_thread(_tenant_is_phi, target_tenant)
+        if target_phi:
+            answer, response_redacted = _redact_non_phi_task_response(answer)
+            if response_redacted:
+                logger.warning(
+                    "Redacted non-data callee response fields on cancel task %s (%s -> %s)",
+                    task_id,
+                    auth.tenant_id,
+                    target_tenant,
+                )
     audited(
         request,
         "a2a.bridge.cancel",
@@ -993,6 +1088,7 @@ async def proxy_cross_tenant_cancel(task_id: str, request: Request) -> JSONRespo
         task_id=task_id,
         correlation_id=corr,
         http_status=status,
+        response_redacted=True if response_redacted else None,
     )
     return JSONResponse(status_code=status, content=answer)
 
