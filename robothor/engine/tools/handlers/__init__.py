@@ -22,7 +22,6 @@ from robothor.engine.tools.handlers import (  # noqa: F401
     jira,
     mcp_client,
     memory,
-    messaging,
     observability,
     org_remote,
     pdf,

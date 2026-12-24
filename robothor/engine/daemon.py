@@ -1802,16 +1802,6 @@ async def main() -> int:
 
     _init_fleet_capacity(config)
 
-    # Initialize inter-agent messaging + teams so the send_agent_message /
-    # receive_agent_messages / create_team / team_scratchpad_* tools work
-    # (their handlers no-op with "not initialized" until these are called).
-    from robothor.engine.messaging import init_messenger
-    from robothor.engine.teams import init_team_manager
-
-    init_messenger()
-    init_team_manager()
-    logger.info("Inter-agent messaging + teams initialized")
-
     # HA: scheduler leadership elector (no-op / always-leader when HA off).
     from robothor.engine.leader import LeaderElector, ha_leader_enabled, set_elector
 

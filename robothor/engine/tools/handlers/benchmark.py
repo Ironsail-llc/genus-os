@@ -442,13 +442,6 @@ _BENCHMARK_EXCLUDED_TOOLS: frozenset[str] = _BENCHMARK_WITHHELD_READS | frozense
         "create_pull_request",
         "git_commit",
         "git_push",
-        # Team / agent-to-agent messaging. `receive_agent_messages` is an
-        # `rpop`: reading the inbox destroys it, so a benchmark sub-run would
-        # eat the real agent's messages.
-        "create_team",
-        "send_agent_message",
-        "receive_agent_messages",
-        "team_scratchpad_write",
         *CHAT_SEND_TOOLS,
         # Vision enrolment and mode.
         "enroll_face_from_image",

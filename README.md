@@ -371,17 +371,16 @@ v2:
 
 Child agents inherit the parent's remaining budget (never exceed it), delivery is forced to `none`, and dedup keys are namespaced under the parent run. The `spawn_agents` tool runs multiple sub-agents concurrently (up to 3).
 
-### Inter-Agent Messaging
+### Inter-Agent Collaboration (A2A)
 
-Agents can communicate directly without spawning sub-agents:
+Agents collaborate asynchronously across tasks and artifacts using the A2A protocol tools:
 
 | Tool | Purpose |
 |------|---------|
-| `send_agent_message` | Send a typed message to another agent |
-| `receive_agent_messages` | Check inbox for messages from other agents |
-| `create_team` | Form a dynamic team for multi-agent collaboration |
-| `team_scratchpad_write` | Write to a shared team scratchpad |
-| `team_scratchpad_read` | Read from a shared team scratchpad |
+| `a2a_discover` | List exposed peer agents and their advertised skills |
+| `a2a_delegate` | Create a durable A2A task for another agent (sync wait or async wake) |
+| `a2a_reply` | Continue a multi-turn A2A task or attach an artifact |
+| `a2a_task_status` | Inspect or cancel an A2A task and read its messages and artifacts |
 
 ### MCP Client
 

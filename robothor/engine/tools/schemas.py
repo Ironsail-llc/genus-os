@@ -2531,41 +2531,6 @@ _DATADOG_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
-_TEAM_SCRATCHPAD_SCHEMAS: dict[str, dict[str, Any]] = {
-    "team_scratchpad_read": {
-        "type": "function",
-        "function": {
-            "name": "team_scratchpad_read",
-            "description": "Read a team's shared scratchpad (omit key to read all).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "team_id": {"type": "string", "description": "Team id"},
-                    "key": {"type": "string", "description": "Specific key (optional)"},
-                },
-                "required": ["team_id"],
-            },
-        },
-    },
-    "team_scratchpad_write": {
-        "type": "function",
-        "function": {
-            "name": "team_scratchpad_write",
-            "description": "Write a key/value to a team's shared scratchpad.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "team_id": {"type": "string", "description": "Team id"},
-                    "key": {"type": "string", "description": "Scratchpad key"},
-                    "value": {"type": "string", "description": "Value to store"},
-                },
-                "required": ["team_id", "key"],
-            },
-        },
-    },
-}
-
-
 # ── Workspaces (`room_*`, robothor/engine/tools/handlers/rooms.py) ──────────
 # One contiguous block: the workspace tools of every lane go here.
 
@@ -6195,28 +6160,7 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
         },
     }
 
-    # ── Merged-in harden tools (messaging/teams, procedural memory, search, cron) ──
-    schemas["create_team"] = {
-        "type": "function",
-        "function": {
-            "name": "create_team",
-            "description": "Form a team of agents with a shared objective and scratchpad.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "team_id": {"type": "string", "description": "Unique team id"},
-                    "members": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Agent ids on the team (you are added automatically)",
-                    },
-                    "objective": {"type": "string", "description": "What the team is working on"},
-                },
-                "required": ["team_id", "members"],
-            },
-        },
-    }
-
+    # ── Merged-in harden tools (procedural memory, search, cron) ──
     schemas["find_procedure"] = {
         "type": "function",
         "function": {
@@ -6268,20 +6212,6 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
                     },
                 },
                 "required": ["content"],
-            },
-        },
-    }
-
-    schemas["receive_agent_messages"] = {
-        "type": "function",
-        "function": {
-            "name": "receive_agent_messages",
-            "description": "Read messages from your inbox (sent by other agents).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "limit": {"type": "integer", "description": "Max messages (default 10)"},
-                },
             },
         },
     }
@@ -6410,26 +6340,9 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
         },
     }
 
-    schemas["send_agent_message"] = {
-        "type": "function",
-        "function": {
-            "name": "send_agent_message",
-            "description": "Send a direct message to another agent's inbox.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "to_agent": {"type": "string", "description": "Recipient agent id"},
-                    "content": {"type": "string", "description": "Message body"},
-                    "metadata": {"type": "object", "description": "Optional structured metadata"},
-                },
-                "required": ["to_agent", "content"],
-            },
-        },
-    }
-
     schemas.update(_HUMAN_IN_THE_LOOP_SCHEMAS | _OPERATOR_ACCESS_SCHEMAS)
     schemas.update(_ROOM_EDITION_SCHEMAS | _ROOM_RUN_SCHEMAS | _ROOM_PERIOD_SCHEMAS)
-    schemas.update(_TEAM_SCRATCHPAD_SCHEMAS | _A2A_SCHEMAS)
+    schemas.update(_A2A_SCHEMAS)
 
     from robothor.goals.tools import schemas as pursuit_schemas
 
