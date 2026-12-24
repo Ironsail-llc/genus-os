@@ -1,3 +1,9 @@
+## [1.158.0](https://github.com/Ironsail-llc/genus-os/compare/v1.157.1...v1.158.0) (2026-12-24)
+
+### Features
+
+* **a2a:** multi-tenant handoffs, PHI gate hardening, platform-triage template, and legacy messaging cleanup (GEN-1445) ([#1062](https://github.com/Ironsail-llc/genus-os/issues/1062)) ([7c3ac8c](https://github.com/Ironsail-llc/genus-os/commit/7c3ac8c81628427c9679a9ea7cdefb01aa5b8617)), closes [#1061](https://github.com/Ironsail-llc/genus-os/issues/1061) [#1061](https://github.com/Ironsail-llc/genus-os/issues/1061)
+
 ## [1.157.1](https://github.com/Ironsail-llc/genus-os/compare/v1.157.0...v1.157.1) (2026-12-24)
 
 ### Bug Fixes
