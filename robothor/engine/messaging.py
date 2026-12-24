@@ -130,6 +130,8 @@ class AgentMessenger:
             team_id=team_id,
             metadata=metadata or {},
         )
+        effective_tenant = tenant_id or DEFAULT_TENANT
+        message_id = ""
         try:
             from robothor.db.connection import get_connection
 
@@ -138,9 +140,10 @@ class AgentMessenger:
                 cur.execute(
                     """INSERT INTO agent_messages
                        (tenant_id, from_agent, to_agent, content, team_id, metadata)
-                       VALUES (%s, %s, %s, %s, %s, %s)""",
+                       VALUES (%s, %s, %s, %s, %s, %s)
+                       RETURNING id""",
                     (
-                        tenant_id or DEFAULT_TENANT,
+                        effective_tenant,
                         from_agent,
                         to_agent,
                         content,
@@ -148,12 +151,58 @@ class AgentMessenger:
                         json.dumps(metadata or {}),
                     ),
                 )
+                row = cur.fetchone()
+                if row:
+                    message_id = str(row[0])
                 conn.commit()
         except Exception as e:
             logger.error("Failed to store message to %s: %s", to_agent, e)
             return False
         self._wake(msg)
+        self._audit_send(
+            from_agent=from_agent,
+            to_agent=to_agent,
+            team_id=team_id,
+            message_id=message_id,
+            content_length=len(content),
+            tenant_id=effective_tenant,
+        )
         return True
+
+    @staticmethod
+    def _audit_send(
+        *,
+        from_agent: str,
+        to_agent: str,
+        team_id: str,
+        message_id: str,
+        content_length: int,
+        tenant_id: str,
+    ) -> None:
+        """Record an ``ipc.message`` audit row off-loop. Never raises."""
+        try:
+            from robothor.audit.logger import COLUMN_LIMITS, log_event
+            from robothor.engine.event_writer import get_event_writer
+
+            get_event_writer().submit(
+                log_event,
+                event_type="ipc.message",
+                action="send",
+                category="ipc",
+                actor=(from_agent or "unknown")[: COLUMN_LIMITS["actor"]],
+                target=to_agent[: COLUMN_LIMITS["target"]],
+                details={
+                    "from_agent": from_agent,
+                    "to_agent": to_agent,
+                    "team_id": team_id,
+                    "message_id": message_id,
+                    "content_length": content_length,
+                },
+                status="ok",
+                tenant_id=tenant_id,
+            )
+        except Exception as e:
+            logger.debug("IPC message audit failed: %s", e)
 
     def receive(
         self,

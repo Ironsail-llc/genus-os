@@ -519,3 +519,56 @@ async def test_breaker_reset_updates_schedule_state_off_the_loop(monkeypatch):
     assert response.status_code == 200
     await probe.settle()
     probe.assert_loop_free()
+
+
+# ── messaging.py: IPC message audit row off-loop ─────────────────────────
+
+
+async def test_agent_messenger_send_audits_off_the_loop(monkeypatch):
+    from robothor.engine.messaging import AgentMessenger
+
+    conn = MagicMock()
+    cur = MagicMock()
+    cur.fetchone.return_value = ["msg-offloop-1"]
+    conn.cursor.return_value = cur
+    cm = MagicMock()
+    cm.__enter__ = MagicMock(return_value=conn)
+    cm.__exit__ = MagicMock(return_value=False)
+    monkeypatch.setattr("robothor.db.connection.get_connection", lambda **_kw: cm)
+
+    probe = SlowProbe(asyncio.get_running_loop())
+    monkeypatch.setattr("robothor.audit.logger.log_event", probe)
+
+    messenger = AgentMessenger(redis_client=False)
+    started = time.monotonic()
+    ok = messenger.send("agent-alpha", "agent-beta", "hello", tenant_id="tenant-a")
+    returned_after = time.monotonic() - started
+
+    assert ok is True
+    assert returned_after < MAX_LAG_SECONDS, "IPC audit blocked its caller"
+    await probe.settle()
+    probe.assert_loop_free()
+    _, kwargs = probe.calls[0]
+    assert kwargs["event_type"] == "ipc.message"
+
+
+# ── handlers/crm.py: send_notification event publish off-loop ────────────
+
+
+async def test_send_notification_publishes_event_off_the_loop(monkeypatch):
+    from robothor.engine.tools.dispatch import ToolContext
+    from robothor.engine.tools.handlers.crm import _send_notification
+
+    monkeypatch.setattr("robothor.crm.dal.send_notification", lambda **kw: "notif-offloop-1")
+    probe = SlowProbe(asyncio.get_running_loop(), result="1-0")
+    monkeypatch.setattr("robothor.events.bus.publish", probe)
+
+    ctx = ToolContext(agent_id="agent-alpha", tenant_id="tenant-a")
+    res = await _send_notification(
+        {"toAgent": "agent-beta", "notificationType": "info", "subject": "Ping"},
+        ctx,
+    )
+
+    assert res["id"] == "notif-offloop-1"
+    await probe.settle()
+    probe.assert_loop_free()

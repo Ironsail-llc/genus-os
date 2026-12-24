@@ -63,7 +63,7 @@ def _accessible(tenant, role=None, **_kwargs):
     return {ROOT: (ROOT, CHILD_A), CHILD_A: (CHILD_A,)}[tenant]
 
 
-async def _engine(method, path, *, json=None, timeout=30.0, tenant=None):
+async def _engine(method, path, *, json=None, timeout=30.0, tenant=None, headers=None):
     return 200, {"outcome": "ok", "request_id": None, "tool": "t", "result": {}, "would": None}
 
 

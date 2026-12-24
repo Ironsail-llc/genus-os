@@ -90,3 +90,34 @@ def test_every_home_row_fits(writer, outcome) -> None:
     [row] = writer.rows
     _fits(row)
     assert row["status"] in rc.AUDIT_STATUSES
+
+
+def test_audit_cross_tenant_records_request_id_and_correlation_id_when_present(writer) -> None:
+    from robothor.engine.tools.cross_tenant import audit_cross_tenant
+
+    audit_cross_tenant(
+        home_tenant="tenant-a",
+        target_tenant="tenant-b",
+        user_id="alice",
+        agent_id="agent-alpha",
+        tool="org_tool_read",
+        outcome="ok",
+        remote_tool="example_read",
+        request_id="req-123",
+        correlation_id="corr-456",
+    )
+
+    [row] = writer.rows
+    assert row["details"]["request_id"] == "req-123"
+    assert row["details"]["correlation_id"] == "corr-456"
+
+    audit_cross_tenant(
+        home_tenant="tenant-a",
+        target_tenant="tenant-b",
+        user_id="alice",
+        agent_id="agent-alpha",
+        tool="org_tool_read",
+        outcome="ok",
+    )
+    assert "request_id" not in writer.rows[1]["details"]
+    assert "correlation_id" not in writer.rows[1]["details"]

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Request  # noqa: TC002 - FastAPI resolves the annotation at runtime
@@ -84,9 +85,20 @@ def register(app: FastAPI) -> None:
             body = json.loads(await request.body() or b"{}")
         except ValueError:
             body = None
+        correlation_id = (
+            rc.valid_correlation_id(request.headers.get("x-correlation-id"))
+            or (
+                rc.valid_correlation_id(body.get("correlation_id"))
+                if isinstance(body, dict)
+                else None
+            )
+            or str(uuid.uuid4())
+        )
         if not is_bridge(auth):
             # Audited too: a call that reached here from anyone else is a fact.
             fields = body if isinstance(body, dict) else {}
+            raw_rid = fields.get("request_id")
+            req_id = raw_rid[:200] if isinstance(raw_rid, str) and raw_rid.strip() else None
             remote_tools.audit(
                 tenant_id=auth.tenant_id,
                 home_tenant=str(fields.get("home_tenant") or "")[:128],
@@ -96,14 +108,17 @@ def register(app: FastAPI) -> None:
                 access=str(fields.get("access") or "")[:16],
                 outcome=rc.ERR_CALLER_FORBIDDEN,
                 dry_run=fields.get("dry_run") is True,
-                request_id=None,
+                request_id=req_id,
+                correlation_id=correlation_id,
                 args=fields.get("args"),
             )
             return refused(403, rc.ERR_CALLER_FORBIDDEN)
         if not isinstance(body, dict):
             return refused(422, rc.ERR_BAD_ARGUMENTS)
         try:
-            status, payload = await remote_tools.execute(auth.tenant_id, body)
+            status, payload = await remote_tools.execute(
+                auth.tenant_id, body, correlation_id=correlation_id
+            )
         except Exception:
             logger.exception("remote tool call failed")
             return JSONResponse(

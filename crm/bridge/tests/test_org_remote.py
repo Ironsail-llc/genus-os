@@ -65,9 +65,16 @@ class _Engine:
         self.answers: dict[str, tuple[int, Any]] = {}
         self.hang: set[str] = set()  # tenants whose engine never answers
 
-    async def __call__(self, method, path, *, json=None, timeout=30.0, tenant=None):
+    async def __call__(self, method, path, *, json=None, timeout=30.0, tenant=None, headers=None):
         self.calls.append(
-            {"method": method, "path": path, "json": json, "timeout": timeout, "tenant": tenant}
+            {
+                "method": method,
+                "path": path,
+                "json": json,
+                "timeout": timeout,
+                "tenant": tenant,
+                "headers": headers,
+            }
         )
         if tenant in self.hang:
             import asyncio
@@ -426,11 +433,76 @@ def test_a_write_is_sent_as_asked(engine):
     assert [c["json"]["request_id"] for c in _forwards(engine)] == ["eff-1", "eff-2"]
 
 
-def test_a_read_is_forwarded_without_a_request_id(engine):
+def test_a_read_preserves_request_id_for_auditing(engine, audit_rows):
     response = _engine_client().post(CALL, json=_body(request_id="eff-9"))
 
     assert response.status_code == 200
-    assert _forwards(engine)[0]["json"]["request_id"] is None
+    assert _forwards(engine)[0]["json"]["request_id"] == "eff-9"
+    (row,) = [r for r in audit_rows if r["event_type"] == "org.remote_call"]
+    assert row["details"]["request_id"] == "eff-9"
+
+
+def test_incoming_correlation_id_is_forwarded_and_audited(engine, audit_rows):
+    response = _engine_client().post(
+        CALL,
+        json=_body(request_id="read-req-1"),
+        headers={"X-Correlation-Id": "corr-incoming-123"},
+    )
+
+    assert response.status_code == 200
+    forward = _forwards(engine)[0]
+    assert forward["headers"]["X-Correlation-Id"] == "corr-incoming-123"
+    (row,) = [r for r in audit_rows if r["event_type"] == "org.remote_call"]
+    assert row["details"]["correlation_id"] == "corr-incoming-123"
+    assert row["details"]["request_id"] == "read-req-1"
+
+
+def test_missing_correlation_id_is_minted_forwarded_and_audited(engine, audit_rows):
+    response = _engine_client().post(CALL, json=_body(request_id="read-req-2"))
+
+    assert response.status_code == 200
+    forward = _forwards(engine)[0]
+    minted = (forward["headers"] or {}).get("X-Correlation-Id")
+    assert isinstance(minted, str) and len(minted) >= 8
+    (row,) = [r for r in audit_rows if r["event_type"] == "org.remote_call"]
+    assert row["details"]["correlation_id"] == minted
+
+
+@pytest.mark.parametrize(
+    "bad_cid",
+    [
+        "corr-café-1",
+        "corr\r\nX-Injected: evil",
+        "corr\nnewline",
+        "corr with spaces",
+        "x" * 129,
+    ],
+)
+def test_invalid_correlation_id_is_replaced_with_fresh_uuid(engine, audit_rows, bad_cid):
+    import re
+    import uuid
+    from types import SimpleNamespace
+
+    from routers import org_remote
+
+    # Direct helper check covers CR/LF & non-ASCII even where HTTP clients reject raw headers.
+    fake_req = SimpleNamespace(headers={"x-correlation-id": bad_cid})
+    sanitized = org_remote._correlation_id(fake_req)  # type: ignore[arg-type]
+    assert sanitized != bad_cid
+    assert re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", sanitized)
+    uuid.UUID(sanitized)
+
+    # Also verify through the route via body fallback.
+    response = _engine_client().post(
+        CALL, json=_body(request_id="read-req-bad", correlation_id=bad_cid)
+    )
+    assert response.status_code == 200
+    forwarded = (_forwards(engine)[0]["headers"] or {}).get("X-Correlation-Id")
+    assert forwarded != bad_cid
+    assert re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", forwarded)
+    uuid.UUID(forwarded)
+    (row,) = [r for r in audit_rows if r["event_type"] == "org.remote_call"]
+    assert row["details"]["correlation_id"] == forwarded
 
 
 # ── The catalogue ───────────────────────────────────────────────────────────

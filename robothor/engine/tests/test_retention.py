@@ -33,13 +33,21 @@ class TestRetentionPolicy:
             assert policy["days"] > 0, f"{table} days must be positive"
 
     def test_children_before_parents(self):
-        """Child tables (steps, checkpoints) must appear before parent (agent_runs)."""
+        """Child tables (steps, checkpoints, tool_events) must appear before parent (agent_runs)."""
         tables = list(RETENTION_POLICY.keys())
         steps_idx = tables.index("agent_run_steps")
+        tool_events_idx = tables.index("agent_tool_events")
         checkpoints_idx = tables.index("agent_run_checkpoints")
         runs_idx = tables.index("agent_runs")
         assert steps_idx < runs_idx, "agent_run_steps must come before agent_runs"
+        assert tool_events_idx < runs_idx, "agent_tool_events must come before agent_runs"
         assert checkpoints_idx < runs_idx, "agent_run_checkpoints must come before agent_runs"
+
+    def test_agent_tool_events_policy(self):
+        policy = RETENTION_POLICY["agent_tool_events"]
+        assert policy["days"] == 30
+        assert policy["timestamp_col"] == "created_at"
+        assert policy.get("action", "delete") == "delete"
 
     def test_parent_tables_have_status_filter(self):
         """Parent tables should only delete terminal-status runs."""

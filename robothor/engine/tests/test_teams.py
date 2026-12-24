@@ -52,6 +52,7 @@ class TestTeamManager:
         r.hget = MagicMock(side_effect=hget)
         r.keys = MagicMock(side_effect=keys)
         r.delete = MagicMock(side_effect=delete)
+        r.expire = MagicMock(return_value=True)
         r._store = store
         return r
 
@@ -146,3 +147,120 @@ class TestTeamManagerSingleton:
 
         tm = init_team_manager(redis_client=MagicMock())
         assert get_team_manager() is tm
+
+
+class TestTeamTenantIsolationAndTTL:
+    def _mock_redis(self):
+        return TestTeamManager()._mock_redis()
+
+    def test_keys_are_scoped_by_tenant_id(self):
+        from robothor.constants import DEFAULT_TENANT
+
+        r = self._mock_redis()
+        tm = TeamManager(redis_client=r)
+        tm.create_team("alpha", ["agent-alpha"], "research", tenant_id="tenant-a")
+        tm.scratchpad_write("alpha", "k1", "v1", agent_id="agent-alpha", tenant_id="tenant-a")
+        tm.create_team("beta", ["agent-beta"], "ops")
+
+        assert "robothor:tenant-a:team:alpha" in r._store
+        assert "robothor:tenant-a:team:alpha:scratchpad" in r._store
+        assert f"robothor:{DEFAULT_TENANT}:team:beta" in r._store
+
+    def test_teams_and_scratchpad_isolated_across_tenants(self):
+        r = self._mock_redis()
+        tm = TeamManager(redis_client=r)
+        tm.create_team("shared-name", ["agent-alpha"], "tenant-a goal", tenant_id="tenant-a")
+        tm.scratchpad_write(
+            "shared-name", "note", "secret-a", agent_id="agent-alpha", tenant_id="tenant-a"
+        )
+
+        assert tm.get_team("shared-name", tenant_id="tenant-b") is None
+        assert tm.list_teams(tenant_id="tenant-b") == []
+        assert tm.get_agent_teams("agent-alpha", tenant_id="tenant-b") == []
+        assert tm.scratchpad_read("shared-name", tenant_id="tenant-b") == {}
+
+        # Dissolving in tenant-b must not affect tenant-a.
+        tm.dissolve_team("shared-name", tenant_id="tenant-b")
+        team_a = tm.get_team("shared-name", tenant_id="tenant-a")
+        assert team_a is not None
+        assert team_a.objective == "tenant-a goal"
+        assert (
+            tm.scratchpad_read("shared-name", "note", tenant_id="tenant-a")["note"]["value"]
+            == "secret-a"
+        )
+
+    def test_default_ttl_applied_on_create_and_scratchpad_write(self, monkeypatch):
+        from pydantic import ValidationError
+
+        from robothor.engine import teams as teams_mod
+        from robothor.settings import get_settings, reset_settings
+
+        assert not hasattr(teams_mod, "TEAM_PREFIX")
+        assert not hasattr(teams_mod, "TEAM_TTL_SECONDS")
+
+        monkeypatch.delenv("ROBOTHOR_TEAM_TTL_SECONDS", raising=False)
+        reset_settings()
+        try:
+            assert get_settings().engine.team_ttl_seconds == 604800
+            r = self._mock_redis()
+            tm = TeamManager(redis_client=r)
+            tm.create_team("alpha", ["agent-alpha"], tenant_id="tenant-a")
+            tm.scratchpad_write("alpha", "k", "v", agent_id="agent-alpha", tenant_id="tenant-a")
+
+            r.expire.assert_any_call("robothor:tenant-a:team:alpha", 604800)
+            r.expire.assert_any_call("robothor:tenant-a:team:alpha:scratchpad", 604800)
+
+            monkeypatch.setenv("ROBOTHOR_TEAM_TTL_SECONDS", "3600")
+            reset_settings()
+            r2 = self._mock_redis()
+            tm2 = TeamManager(redis_client=r2)
+            tm2.create_team("beta", ["agent-alpha"], tenant_id="tenant-a")
+            r2.expire.assert_any_call("robothor:tenant-a:team:beta", 3600)
+
+            for bad in ("0", "-10", "not-an-int"):
+                monkeypatch.setenv("ROBOTHOR_TEAM_TTL_SECONDS", bad)
+                reset_settings()
+                try:
+                    get_settings()
+                except ValidationError:
+                    pass
+                else:
+                    raise AssertionError(
+                        f"Expected ValidationError for ROBOTHOR_TEAM_TTL_SECONDS={bad!r}"
+                    )
+        finally:
+            monkeypatch.delenv("ROBOTHOR_TEAM_TTL_SECONDS", raising=False)
+            reset_settings()
+
+    async def test_messaging_handlers_pass_tenant_id(self, monkeypatch):
+        from robothor.engine.tools.dispatch import ToolContext
+        from robothor.engine.tools.handlers import messaging as handlers
+
+        r = self._mock_redis()
+        tm = TeamManager(redis_client=r)
+        monkeypatch.setattr("robothor.engine.teams.get_team_manager", lambda: tm)
+
+        ctx_a = ToolContext(agent_id="agent-alpha", tenant_id="tenant-a")
+        ctx_b = ToolContext(agent_id="agent-beta", tenant_id="tenant-b")
+
+        created = await handlers._handle_create_team(
+            {"team_id": "t1", "members": ["agent-alpha"], "objective": "sync"}, ctx_a
+        )
+        assert created["team_id"] == "t1"
+        assert "robothor:tenant-a:team:t1" in r._store
+
+        written = await handlers._handle_team_scratchpad_write(
+            {"team_id": "t1", "key": "status", "value": "ready"}, ctx_a
+        )
+        assert written["written"] is True
+        assert "robothor:tenant-a:team:t1:scratchpad" in r._store
+
+        read_a = await handlers._handle_team_scratchpad_read(
+            {"team_id": "t1", "key": "status"}, ctx_a
+        )
+        assert read_a["data"]["status"]["value"] == "ready"
+
+        read_b = await handlers._handle_team_scratchpad_read(
+            {"team_id": "t1", "key": "status"}, ctx_b
+        )
+        assert read_b["data"] == {}

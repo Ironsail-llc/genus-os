@@ -31,6 +31,10 @@ RETENTION_POLICY: OrderedDict[str, dict[str, Any]] = OrderedDict(
             {"days": 30, "timestamp_col": "created_at", "batch_size": 5000},
         ),
         (
+            "agent_tool_events",
+            {"days": 30, "timestamp_col": "created_at", "batch_size": 5000},
+        ),
+        (
             "delphi_market_snapshots",
             # Delphi shadow-pipeline collector: ~60-95k rows/day of orderbook
             # JSONB with no unbounded-history consumer. Instance-land table —
