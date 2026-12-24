@@ -145,7 +145,6 @@ WORKSPACE_TOOLS: frozenset[str] = frozenset(
         "write_file",
         "search_files",
         "todo_write",
-        "team_scratchpad_read",
     }
 )
 

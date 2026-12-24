@@ -154,9 +154,7 @@ def harness(monkeypatch: pytest.MonkeyPatch, fleet: Path) -> Iterator[_Harness]:
     import robothor.engine.channel_bus  # noqa: F401
     import robothor.engine.hook_registry  # noqa: F401
     import robothor.engine.leader  # noqa: F401
-    import robothor.engine.messaging  # noqa: F401
     import robothor.engine.repair_recovery  # noqa: F401
-    import robothor.engine.teams  # noqa: F401
     import robothor.engine.tools  # noqa: F401
     from robothor.engine import config as config_mod
     from robothor.engine.config import EngineConfig
@@ -277,8 +275,6 @@ def harness(monkeypatch: pytest.MonkeyPatch, fleet: Path) -> Iterator[_Harness]:
     m("robothor.engine.repair_recovery.recover", _noop)
     m(daemon, "_start_coding_jobs", slow_step)
     m(daemon, "_init_fleet_capacity", lambda _c: None)
-    m("robothor.engine.messaging.init_messenger", lambda: None)
-    m("robothor.engine.teams.init_team_manager", lambda: None)
     m("robothor.engine.leader.LeaderElector", FakeElector)
     # main() installs its elector process-wide (leader.set_elector); restore the
     # real one after the test, or a later test asks the fake whether it leads.
