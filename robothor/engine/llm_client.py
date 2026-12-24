@@ -768,11 +768,33 @@ def _is_gemini_thinking_model(model: str) -> bool:
 def short_answer_kwargs(model: str, answer_tokens: int) -> dict[str, Any]:
     """``max_tokens`` (and the effort) for a short JSON answer from ``model``.
 
+    For a configured inference endpoint whose spec declares
+    ``supports_thinking``: headroom plus ``reasoning_effort="low"`` on OpenAI
+    and Ollama reasoning dialects (and headroom only on dialects that do not
+    take ``reasoning_effort``).
     For an OpenAI reasoning model: ``reasoning_effort="low"`` plus headroom.
     For a Gemini thinking model: headroom only — litellm's bundled catalog
     may not know the model reasons and then refuses any reasoning parameter,
     so the ceiling is what moves. Every other model: ``answer_tokens``.
     """
+    from robothor.engine.endpoints import ReasoningDialect, resolve_endpoint
+
+    resolved = resolve_endpoint(model)
+    if resolved is not None:
+        spec, _ = resolved
+        thinking = spec.supports_thinking or spec.reasoning_dialect in (
+            ReasoningDialect.QWEN_TEMPLATE,
+            ReasoningDialect.ANTHROPIC,
+        )
+        if not thinking:
+            return {"max_tokens": answer_tokens}
+        cap = min(answer_tokens + REASONING_ANSWER_HEADROOM, spec.max_output_tokens)
+        if spec.reasoning_dialect in (ReasoningDialect.OPENAI, ReasoningDialect.OLLAMA):
+            return {
+                "max_tokens": cap,
+                "reasoning_effort": "low",
+            }
+        return {"max_tokens": cap}
     if is_openai_reasoning_model(model):
         return {
             "max_tokens": answer_tokens + REASONING_ANSWER_HEADROOM,
