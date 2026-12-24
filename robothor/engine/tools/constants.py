@@ -813,8 +813,10 @@ OUTWARD_TOOLS: frozenset[str] = frozenset(
         # A person, reached directly.
         "make_call",
         "send_file",
-        # An escalation starts another agent on the case.
+        # An escalation or A2A handoff starts or messages another agent (often in another cell).
         "escalate_case",
+        "a2a_delegate",
+        "a2a_reply",
         # Another system's tools: an MCP server, a connected instance, a child
         # tenant's write tools. Each may itself send.
         "mcp_call_tool",
