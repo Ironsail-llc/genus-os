@@ -1,3 +1,9 @@
+## [1.156.1](https://github.com/Ironsail-llc/genus-os/compare/v1.156.0...v1.156.1) (2026-12-24)
+
+### Bug Fixes
+
+* **engine:** isolate teams and correlate cross-cell calls (GEN-1443) ([#1060](https://github.com/Ironsail-llc/genus-os/issues/1060)) ([eb2ecda](https://github.com/Ironsail-llc/genus-os/commit/eb2ecda408af95aa12247c8d4cdd43a29c0040f5))
+
 ## [1.156.0](https://github.com/Ironsail-llc/genus-os/compare/v1.155.3...v1.156.0) (2026-12-23)
 
 ### Features
