@@ -167,9 +167,16 @@ _PURSUIT = (
 )
 _OPERATIONS = "the tenant's durable-operations ledger, keyed by job, not by agent or workflow"
 _SALES = "the tenant's sales pipeline, keyed by prospect and request, not by agent"
+_A2A = (
+    "inter-agent A2A exchange between two agents, one of which may stay behind "
+    "or live in another tenant; history stays with the tenant where it occurred"
+)
 
 #: table -> why a workload's move leaves its rows where they are.
 UNTOUCHED_TABLES: dict[str, str] = {
+    "a2a_artifacts": _A2A,
+    "a2a_messages": _A2A,
+    "a2a_tasks": _A2A,
     "audit_log": "the audit trail keeps the tenant each row was written under (RLS-exempt)",
     "agent_memory_blocks": _MEMORY,
     "agent_messages": "inter-agent mail between two agents, one of which may stay behind",

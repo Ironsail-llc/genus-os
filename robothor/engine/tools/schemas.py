@@ -6424,9 +6424,170 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
 
     schemas.update(_HUMAN_IN_THE_LOOP_SCHEMAS | _OPERATOR_ACCESS_SCHEMAS)
     schemas.update(_ROOM_EDITION_SCHEMAS | _ROOM_RUN_SCHEMAS | _ROOM_PERIOD_SCHEMAS)
-    schemas.update(_TEAM_SCRATCHPAD_SCHEMAS)
+    schemas.update(_TEAM_SCRATCHPAD_SCHEMAS | _A2A_SCHEMAS)
 
     from robothor.goals.tools import schemas as pursuit_schemas
 
     schemas.update(pursuit_schemas())
     return schemas | SALES_SCHEMAS | _ROOM_SCHEMAS | _ROOM_TASK_SCHEMAS
+
+
+_A2A_SCHEMAS: dict[str, dict[str, Any]] = {
+    "a2a_discover": {
+        "type": "function",
+        "function": {
+            "name": "a2a_discover",
+            "description": (
+                "Discover A2A v1.0 exposed agents and their advertised skills. "
+                "Read-only; filter optionally by tag, agent_id, or scope."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tag": {
+                        "type": "string",
+                        "description": "Filter agents to those advertising a skill with this tag",
+                    },
+                    "agent_id": {
+                        "type": "string",
+                        "description": "Inspect a specific exposed agent by id",
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["local", "federation", "all"],
+                        "description": "Discovery scope (default: 'local')",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    "a2a_delegate": {
+        "type": "function",
+        "function": {
+            "name": "a2a_delegate",
+            "description": (
+                "Delegate a durable A2A v1.0 task to an exposed agent. Supports "
+                "structured JSON payloads, idempotency keys, multi-turn context, "
+                "and bounded inline waiting (wait_seconds up to 120)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Target exposed agent id",
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Instruction or request text for the target agent",
+                    },
+                    "data": {
+                        "type": "object",
+                        "description": "Optional structured JSON payload attached as a data part",
+                    },
+                    "skill": {
+                        "type": "string",
+                        "description": "Optional skill id from the target agent's AgentCard",
+                    },
+                    "context_id": {
+                        "type": "string",
+                        "description": "Optional A2A context id grouping related tasks",
+                    },
+                    "reference_task_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional prior A2A task ids referenced by this delegation",
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "description": (
+                            "Seconds to wait inline for completion or INPUT_REQUIRED (0-120; "
+                            "0 returns immediately; timeout never cancels background work)"
+                        ),
+                    },
+                    "idempotency_key": {
+                        "type": "string",
+                        "description": "Optional per-caller idempotency key (auto-generated UUID when omitted)",
+                    },
+                    "crm_task_id": {
+                        "type": "string",
+                        "description": "Optional CRM task UUID linking this A2A delegation to a canonical case record",
+                    },
+                },
+                "required": ["target", "message"],
+            },
+        },
+    },
+    "a2a_reply": {
+        "type": "function",
+        "function": {
+            "name": "a2a_reply",
+            "description": (
+                "Reply to an existing A2A v1.0 task — either as the caller answering an "
+                "INPUT_REQUIRED prompt or as the callee requesting additional input."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "UUID of the A2A task",
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Reply text",
+                    },
+                    "data": {
+                        "type": "object",
+                        "description": "Optional structured JSON payload attached as a data part",
+                    },
+                    "state": {
+                        "type": "string",
+                        "enum": [
+                            "TASK_STATE_WORKING",
+                            "TASK_STATE_INPUT_REQUIRED",
+                            "TASK_STATE_AUTH_REQUIRED",
+                            "TASK_STATE_COMPLETED",
+                            "TASK_STATE_FAILED",
+                        ],
+                        "description": "Optional state transition (e.g. TASK_STATE_INPUT_REQUIRED)",
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "description": "Optional bounded wait in seconds when resuming a task (0-120)",
+                    },
+                },
+                "required": ["task_id", "message"],
+            },
+        },
+    },
+    "a2a_task_status": {
+        "type": "function",
+        "function": {
+            "name": "a2a_task_status",
+            "description": (
+                "Read an A2A v1.0 task's status, message history, and artifacts. "
+                "Read-only unless cancel=true, which cancels an in-flight task."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "UUID of the A2A task",
+                    },
+                    "cancel": {
+                        "type": "boolean",
+                        "description": "When true, cancel the in-flight task (default: false)",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional cancellation reason when cancel=true",
+                    },
+                },
+                "required": ["task_id"],
+            },
+        },
+    },
+}

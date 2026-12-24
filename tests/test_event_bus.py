@@ -96,8 +96,9 @@ class TestPublish:
         assert msg_id is None
 
     def test_valid_streams(self):
-        """All 10 expected streams exist."""
+        """All 11 expected streams exist."""
         expected = {
+            "a2a",
             "email",
             "calendar",
             "crm",

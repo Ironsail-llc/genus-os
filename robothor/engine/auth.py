@@ -68,6 +68,9 @@ _CONTROL_PATHS = (
     re.compile(r"^/api/workflows/runs/[^/]+$"),
     # Operator circuit-breaker kill-switch and reset controls (allows slash-containing model IDs).
     re.compile(r"^/api/breakers/.+/(?:reset|trip)$"),
+    # A2A v1.0 protocol endpoints: agent delegation, task payloads, replies and cancels
+    # carry execution authority and task history, so require engine:control.
+    re.compile(r"^/a2a/v1(?:/.*)?$"),
 )
 
 
