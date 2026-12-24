@@ -365,8 +365,10 @@ Two cases need more than the current task's context:
 The run's own row is written as usual, including its claim-verification
 verdict, and nothing else is. A run with `is_benchmark` set (or a
 `benchmark:` trigger) writes no `run_verification` row to
-`agent_guardrail_events` and raises no alert from it, so graded traffic never
-counts as promotion evidence. It fires no `AGENT_END` hook, so operator shell
+`agent_guardrail_events` and raises no alert from it, and no
+`truncation_ledger` or `act_observe` row either, so graded traffic never counts
+as promotion evidence. A `model_breaker` row is still written: it records a
+real provider failure, and the breaker protects production traffic too. It fires no `AGENT_END` hook, so operator shell
 hooks, the main agent's busy flag and the task counter never hear of it. A
 benchmark run killed by the stall watchdog does not start the post-stall memory
 consolidation either.

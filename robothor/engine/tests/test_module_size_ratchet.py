@@ -580,7 +580,9 @@ CAPS = {
     # 339 -> 362: `observation_note_parts` (each note its own message — folded
     # into the deadline blob, the measured run read two instructions as one)
     # and the stop-time hold firing on its own latch rather than the note's.
-    "robothor/engine/observation_notes.py": 349,
+    # 349 -> 352: a benchmark run writes no observation rows (the shared
+    # benchmark predicate, its import and the wrapped condition).
+    "robothor/engine/observation_notes.py": 352,
     "robothor/engine/skill_contract.py": 73,
     # 116 -> 117: the sandbox playground lets an owner or admin's snippet run
     # on the host; one import, and the decision is sandbox_policy's.
