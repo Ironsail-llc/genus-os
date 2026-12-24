@@ -121,3 +121,36 @@ class TestNoPostStallConsolidation:
             spawn_post_stall_autodream("example-agent", "test-tenant")
 
         assert bool(spawns.names) is not is_benchmark
+
+
+class TestObservationVerdictsRecordNoEvidence:
+    """``truncation_ledger`` and ``act_observe`` rows are flag-promotion
+    evidence too (``robothor/flags/evidence.py``), written by the same
+    end-of-run hook as the verification verdict."""
+
+    @pytest.mark.parametrize("is_benchmark", [True, False])
+    def test_rows_only_for_an_ordinary_run(self, is_benchmark: bool) -> None:
+        from robothor.engine.observation_ledger import LEDGER_ATTR
+        from robothor.engine.observation_notes import record_observation_verdicts
+
+        entry = MagicMock()
+        entry.sentence.return_value = "a truncated result was never read back"
+        ledger = MagicMock()
+        ledger.spill_workspaces.return_value = []
+        ledger.unresolved.return_value = [entry]
+        ledger.unobserved_changes.return_value = ["a change"]
+        session = MagicMock()
+        setattr(session, LEDGER_ATTR, ledger)
+        run = _run(is_benchmark=is_benchmark)
+        with (
+            benchmark_run_scope(is_benchmark, agent_id=run.agent_id, run_id=run.id),
+            patch("robothor.engine.feature_flags.truncation_ledger_mode", return_value="observe"),
+            patch("robothor.engine.feature_flags.act_observe_mode", return_value="observe"),
+            patch("robothor.engine.observation_notes.act_observe_note", return_value="note"),
+            patch("robothor.engine.exec_spill.prune_run_spills"),
+            patch("robothor.engine.tracking.log_guardrail_event") as event,
+        ):
+            record_observation_verdicts(run, session)
+
+        names = sorted(c.kwargs["guardrail_name"] for c in event.call_args_list)
+        assert names == ([] if is_benchmark else ["act_observe", "truncation_ledger"])
