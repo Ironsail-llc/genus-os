@@ -1,0 +1,49 @@
+# Local embedding sidecar — llama.cpp serving Qwen3-Embedding-0.6B.
+#
+# This is the local tier of the memory-embedding path: when the hosted embedding
+# endpoint is unavailable the engine still needs somewhere to embed, and this
+# unit is that somewhere. It was hand-written into /etc/systemd/system and never
+# mirrored, so `genus doctor` reported host.unit_drift:no-template — a rebuilt or
+# restored box lost the unit silently and came back without its embedding tier.
+#
+# Rendered by scripts/render-unit.sh (see infra/systemd/README.md):
+#   User=robothor  -> $ROBOTHOR_SERVICE_USER
+#   Group=robothor -> $ROBOTHOR_SERVICE_GROUP
+#
+# INSTANCE-SPECIFIC — these values are this box's, not portable defaults:
+#   --model    an Ollama content-addressed blob digest. A new box pulls the same
+#              model and gets a different digest, or points at its own path.
+#   --port 8001 must match the engine's embedding endpoint config.
+#   The description names CUDA SM121; the flags are otherwise arch-neutral.
+# Install-units.sh installs every robothor-*.service but does not enable it, so
+# a box without the model or the GPU simply leaves this disabled (same pattern as
+# robothor-xvfb.service / robothor-autonomy.service).
+[Unit]
+Description=Robothor Local Embedding Sidecar (llama.cpp CUDA SM121 — Qwen3-Embedding-0.6B)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=robothor
+Group=robothor
+Environment=LD_LIBRARY_PATH=/opt/llama.cpp/bin
+ExecStart=/opt/llama.cpp/bin/llama-server \
+  --model /usr/share/ollama/.ollama/models/blobs/sha256-06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439 \
+  --alias qwen3-embedding:0.6b \
+  --host 127.0.0.1 \
+  --port 8001 \
+  --embeddings \
+  --pooling last \
+  --parallel 8 \
+  --ctx-size 32768 \
+  --ubatch-size 4096 \
+  --batch-size 4096 \
+  --metrics
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
