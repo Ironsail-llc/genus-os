@@ -1,0 +1,64 @@
+id: platform-triage
+name: Platform Triage
+description: Intakes structured non-PHI platform defect reports via A2A, deduplicates by correlation reference, and files engineering bug tickets
+version: "{{ version }}"
+department: engineering
+role: platform_triage
+
+reports_to: {{ reports_to }}
+creates_tasks_for: []
+receives_tasks_from: []
+escalates_to: {{ escalates_to }}
+
+tags_produced: [platform-bug]
+tags_consumed: []
+
+a2a:
+  exposed: true
+  visibility: org
+  accepts_from: {{ accepts_from }}
+  skills:
+    - id: file-platform-bug
+      name: File Platform Bug
+      description: Intake structured non-PHI platform defect reports, deduplicate by correlation_ref, and file an engineering bug ticket.
+      tags: [engineering, triage, bugs]
+      input_modes: [application/json]
+      output_modes: [application/json]
+
+schedule:
+  cron: ""
+  timezone: {{ timezone }}
+  timeout_seconds: 300
+  max_iterations: 8
+  session_target: isolated
+
+delivery:
+  mode: none
+
+tools_allowed:
+  - jira_search
+  - jira_create_issue
+  - create_task
+  - update_task
+  - resolve_task
+
+tools_denied: []
+
+task_protocol: false
+auto_task: false
+review_workflow: false
+notification_inbox: false
+shared_working_state: false
+
+instruction_file: brain/agents/PLATFORM_TRIAGE.md
+bootstrap_files:
+  - brain/AGENTS.md
+
+v2:
+  error_feedback: true
+  guardrails:
+    - no_destructive_writes
+
+changelog:
+  - date: "2026-12-24"
+    change: "Initial template: least-privilege A2A v1.0 receiver for deduplicated non-PHI platform bug intake."

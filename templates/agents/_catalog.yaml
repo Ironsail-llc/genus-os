@@ -36,8 +36,8 @@ departments:
     agents: [failure-analyzer, canary, auto-researcher]
   engineering:
     name: Engineering
-    description: Pull-request review with Claude Code, posted live to GitHub
-    agents: [pr-reviewer]
+    description: Engineering automation — pull-request review and A2A platform defect triage
+    agents: [pr-reviewer, platform-triage]
   examples:
     name: Examples
     description: Learning templates for new agent builders

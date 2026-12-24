@@ -1,0 +1,30 @@
+# Platform Triage — template setup
+agent_id: platform-triage
+version: "2026-12-24"
+instruction_file_path: brain/agents/PLATFORM_TRIAGE.md
+
+variables:
+  version:
+    type: string
+    default: "2026-12-24"
+    description: Manifest version date (YYYY-MM-DD)
+  jira_project:
+    type: string
+    default: "ENG"
+    description: Target issue-tracker project key for filed platform bug tickets
+  accepts_from:
+    type: list
+    default: []
+    description: Allowlist of authorized "<tenant>:<agent>" A2A callers (empty accepts any caller permitted by tenant handoff grants)
+  timezone:
+    type: string
+    default: "UTC"
+    description: Timezone for schedule metadata and timestamps
+  reports_to:
+    type: string
+    default: "main"
+    description: Agent to report to
+  escalates_to:
+    type: string
+    default: "main"
+    description: Agent to escalate to
