@@ -120,6 +120,9 @@ class TestClassification:
             "make_call",
             "mcp_call_tool",
             "run_workflow",
+            "escalate_case",
+            "a2a_delegate",
+            "a2a_reply",
         ):
             assert name in OUTWARD_TOOLS, name
 
