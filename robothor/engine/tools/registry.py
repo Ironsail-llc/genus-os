@@ -1165,7 +1165,7 @@ class ToolRegistry:
                     ", ".join(sorted(unresolved)),
                 )
                 self._escalate_unresolved(config.id, sorted(unresolved))
-            names.extend(n for n in GOAL_TOOLS if n in self._schemas and n not in names)
+            names.extend(n for n in sorted(GOAL_TOOLS) if n in self._schemas and n not in names)
         else:
             # "Everything" excludes the opt-in families. A sales subsystem the
             # instance never deployed, and a headless browser, are not what an
@@ -1201,7 +1201,9 @@ class ToolRegistry:
 
         # A workspace run exists to publish: its tool is part of the toolset
         # for the agent the workspace uses (a manifest deny still wins).
-        names.extend(n for n in _room_run_tools(config.id) if n in self._schemas and n not in names)
+        names.extend(
+            n for n in sorted(_room_run_tools(config.id)) if n in self._schemas and n not in names
+        )
 
         if config.tools_denied:
             # Support glob patterns (e.g. "mcp_*", "gws_*") in tools_denied

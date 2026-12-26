@@ -105,10 +105,14 @@ def _take_task_record(content: str, *, include_recent_context: bool = True) -> t
         record, end = json.JSONDecoder().raw_decode(content, instruction_end + 1)
     except ValueError:
         return content, ""
-    if not include_recent_context and isinstance(record, dict) and "recent_context" in record:
-        trimmed = {k: v for k, v in record.items() if k != "recent_context"}
+    if isinstance(record, dict):
+        wire_obj = (
+            {k: v for k, v in record.items() if k != "recent_context"}
+            if not include_recent_context and "recent_context" in record
+            else record
+        )
         header = content[start : instruction_end + 1]
-        wire_record = (header + json.dumps(trimmed, ensure_ascii=False)).strip()
+        wire_record = (header + json.dumps(wire_obj, ensure_ascii=False, sort_keys=True)).strip()
     else:
         wire_record = content[start:end].strip()
     return content[:start] + content[end:], wire_record
