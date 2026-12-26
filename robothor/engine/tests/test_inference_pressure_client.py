@@ -183,6 +183,25 @@ async def test_incomplete_stream_never_sets_pressure(monkeypatch):
     reset_endpoints_cache()
 
 
+@pytest.mark.asyncio
+async def test_advisory_parse_failure_does_not_fail_completed_turn(monkeypatch):
+    import robothor.engine.inference_pressure as pressure_module
+
+    def broken_advice(*_args):
+        raise ValueError("malformed advisory")
+
+    monkeypatch.setattr(pressure_module, "served_pressure", broken_advice)
+    with PressureServer() as server:
+        model = _configure(monkeypatch, server.url)
+        session = AgentSession("test-agent", tenant_id="test-tenant")
+        response = await LLMClient()._call_llm(
+            [{"role": "user", "content": "hello"}], [model], [], session=session
+        )
+        assert response is not None
+        assert session.fresh_inference_pressure() is None
+    reset_endpoints_cache()
+
+
 def test_pressure_expires_with_monotonic_clock(monkeypatch):
     import robothor.engine.session as session_module
 
