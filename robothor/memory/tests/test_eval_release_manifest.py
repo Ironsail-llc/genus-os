@@ -367,3 +367,59 @@ def test_callback_cannot_read_gold_or_mutate_scored_context():
     adv.run_adversarial_suite(inspect, scenarios=(scenario,))
     assert observed == [({}, False)]
     assert dict(scenario.query_context) == initial
+
+
+def test_release_review_reports_paired_failure_buckets_not_only_totals():
+    manifest = _passing_manifest()
+    before = manifest["baseline_report"]["records"]
+    events = manifest["risk_events"]["baseline"]
+    events[0]["scope_leak"] = True
+    events[1]["stale_error"] = False
+    before[1]["packing_loss"] = True
+    result = diag.review_release_manifest(manifest)
+    buckets = result["failure_buckets"]
+    assert buckets["baseline"]["failed"] == 12
+    assert buckets["baseline"]["counts"]["stale_supersede_leak"] == 10
+    assert buckets["baseline"]["examples"]["scope_leak"] == ["q0"]
+    assert buckets["baseline"]["examples"]["packing_loss"] == ["q1"]
+    assert buckets["candidate"]["failed"] == 0
+    assert buckets["evidence"]["failed"] == 0
+
+
+def test_saved_rerank_flag_matches_the_serving_default():
+    for raw, on in (
+        ("(unset)", True),
+        ("true", True),
+        (" YES ", True),
+        ("false", False),
+        (" OFF ", False),
+        ("no", False),
+    ):
+        report = _report(rerank="scored" if on else "not_run")
+        report["params"]["product_flags"]["env"]["MEMORY_RERANK_ENABLED"] = raw
+        assert diag.verify_benchmark_report(report)["valid"], raw
+    report = _report()
+    report["params"]["product_flags"]["env"].clear()
+    assert not diag.verify_benchmark_report(report)["valid"]
+
+
+def test_saved_failure_runner_needs_no_model_or_database(tmp_path, capsys):
+    source = tmp_path / "diagnostics.json"
+    report = _report()
+    report["records"][9].update(evidence_recall=0.5)
+    source.write_text(json.dumps(report))
+    args = _build_parser().parse_args(["memory-eval", "--failure-report", str(source)])
+    assert cmd_memory_eval(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["failed"] == 6 and result["counts"]["multi_hop_gap"] == 1
+    assert result["counts"]["answer_error"] == 5
+    for invalid in (
+        [],
+        {},
+        {"records": []},
+        {"records": [{"score": 1, "hops": []}]},
+        {"records": [{"score": "broken"}]},
+    ):
+        source.write_text(json.dumps(invalid))
+        assert cmd_memory_eval(args) == 3
+        capsys.readouterr()

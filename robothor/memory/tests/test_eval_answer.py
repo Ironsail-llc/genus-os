@@ -610,3 +610,20 @@ def test_untyped_gold_may_restate_the_question_subject() -> None:
         case, _answer("The project lead boards at North pier."), values, {"project lead": "role"}
     )
     assert v is not None and v.correct and not v.confident_wrong
+
+
+@pytest.mark.parametrize(
+    "message,right",
+    [
+        ("Bay 81, in Lakeside", True),
+        ("Bay 81 or loading bay 47", False),
+        ("Loading bay 81 or loading bay 47", False),
+    ],
+)
+def test_short_alias_preserves_the_kind_of_the_full_reference(message, right):
+    case = _case(question="Where should the parcel arrive?", gold=("loading bay 81", "bay 81"))
+    kinds = {"loading bay 81": "location", "loading bay 47": "location", "lakeside": "city"}
+    decision = ea.judge_rules(case, _answer(message), frozenset(kinds), kinds)
+    assert (
+        decision is not None and decision.correct is right and decision.confident_wrong is not right
+    )
