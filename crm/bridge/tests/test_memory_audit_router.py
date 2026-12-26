@@ -134,3 +134,87 @@ def test_a_service_token_cannot_read_even_an_empty_memory_page(controls_client_a
 
 def test_invalid_page_is_rejected_for_an_authenticated_operator(controls_client_as_operator):
     assert controls_client_as_operator.get(AUDIT, params={"limit": 0}).status_code == 422
+
+
+@pytest.mark.parametrize("checkout", [True, False])
+def test_page_reads_use_only_the_host_or_checked_out_tenant(monkeypatch, checkout):
+    from unittest.mock import MagicMock
+
+    from robothor.db.connection import tenant_scope
+    from robothor.memory import rls_binding
+    from routers import memory_audit
+
+    monkeypatch.setattr(rls_binding, "_rls_enabled", lambda: checkout)
+    monkeypatch.setattr(rls_binding, "process_tenant", lambda: "parent" if checkout else "reader")
+    conn = MagicMock()
+    conn.__enter__.return_value = conn
+    cur = conn.cursor.return_value
+    with tenant_scope("reader"), patch.object(memory_audit, "get_connection", return_value=conn):
+        memory_audit._fetch_page(
+            tenant_id="reader", target_id=None, action=None, cursor=None, limit=1
+        )
+    calls = cur.execute.call_args_list
+    if checkout:
+        assert len(calls) == 1
+    else:
+        assert len(calls) == 2
+        assert calls[0].args == ("SELECT set_config('app.tenant_id', %s, true)", ("reader",))
+    assert "current_setting('app.tenant_id', true)" in calls[-1].args[0]
+
+
+def test_foreign_host_tenant_cannot_be_overridden_by_a_query(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from fastapi import HTTPException
+    from robothor.memory import rls_binding
+    from routers import memory_audit
+
+    monkeypatch.setattr(rls_binding, "_rls_enabled", lambda: False)
+    monkeypatch.setattr(rls_binding, "process_tenant", lambda: "owner")
+    conn = MagicMock()
+    conn.__enter__.return_value = conn
+    with (
+        patch.object(memory_audit, "get_connection", return_value=conn),
+        pytest.raises(HTTPException) as err,
+    ):
+        memory_audit._fetch_page(
+            tenant_id="reader", target_id=None, action=None, cursor=None, limit=1
+        )
+    assert err.value.status_code == 403
+    conn.cursor.return_value.execute.assert_not_called()
+
+
+def test_audit_projection_excludes_unstructured_values_even_under_known_keys(
+    controls_client_as_operator,
+):
+    claim = "private travel plans"
+    row = {
+        "id": 11,
+        "tenant_id": "default",
+        "target_id": "proc:12",
+        "replacement_id": claim,
+        "action": "remember_rejected",
+        "payload": {
+            key: claim
+            for key in (
+                "actor_id",
+                "agent_id",
+                "reason",
+                "procedure_name",
+                "source_ref",
+                "visibility",
+                "supporting_count",
+                "at",
+                "requested_authority",
+            )
+        },
+        "recorded_at": "2026-01-03T00:00:00Z",
+    }
+    row["payload"].update(cascade=True, effective_at="2026-01-02T10:00:00+00:00")
+    with patch("routers.memory_audit._fetch_page", return_value=[row]):
+        response = controls_client_as_operator.get(AUDIT)
+    assert response.status_code == 200
+    assert claim not in response.text
+    event = response.json()["events"][0]
+    assert event["replacement_id"] is None and event["target_id"] == "proc:12"
+    assert event["payload"] == {"cascade": True, "effective_at": "2026-01-02T10:00:00+00:00"}
