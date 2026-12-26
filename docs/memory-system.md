@@ -2710,3 +2710,27 @@ if not is_already_ingested("email", "msg-123", h):
 ## Memory Blocks
 
 Named text blocks for structured agent working memory. Predefined blocks: `persona`, `user_profile`, `working_context`, `operational_findings`, `contacts_summary`. Each has a `max_chars` limit and usage tracking. Accessed via MCP tools (`memory_block_read`, `memory_block_write`) or direct SQL.
+
+## Scoped evidence contracts
+
+`robothor.memory.contracts` defines classes for a verified reader, typed evidence
+and operation results. The contracts are available for integration tests. They
+do not activate new stores, change the default search path or authorize a
+transfer.
+
+- Construct `ScopeContext` at a trusted reader boundary from authenticated IDs,
+  immutable tiers and live grants. Keep the principal and grants outside
+  model-controlled arguments. Derive a new scope for each delegation. Empty
+  intersections stay empty. Workspace access requires explicit inheritance.
+- Call `scope.authorize(item)` before disclosing an item and recheck validity at
+  the requested time. Authorize shared changes separately using
+  `scope.authorize_mutation(item)`.
+- Cross-product access requires both a boundary grant and an item-specific
+  `share:<projection-id>` grant. Even with both, only a current verified fact
+  or a promoted procedure can cross. Each source host must authorize the
+  exact recipient and provide a minimal projection without private history.
+- Use `adapt_plugin_provider` with a mapping containing `scoped_search` and
+  `invalidate`. For every search, resolve access again and return a mapping
+  containing `reauth_status` set to `verified` and a list of typed `items`.
+  The consumer authorizes each row again. A failed check yields no such rows.
+  Return the boolean `True` only when invalidation succeeded.
