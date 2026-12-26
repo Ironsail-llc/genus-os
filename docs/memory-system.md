@@ -156,8 +156,13 @@ source ("leg") implements is in `robothor/memory/recall.py`.
    default (`MEMORY_TEMPORAL_COHERENCE`) and touches `decision` facts only; a
    changed value is ordered after the blend instead (step 8). Then
    near-duplicates are dropped, here and in the head, the reserved picks and
-   the budget fill: a row whose words overlap a kept row's by 75% or more, or
-   contain or are inside them, whatever the two rows' kinds. A fact is a
+   the budget fill. One row can contain the other, or at least 75% of
+   their combined words can be shared. When each row also has a distinct
+   code containing both letters and digits, both remain eligible. For
+   example, two identical routing rules for queues H304 and H305 still
+   describe different queues. The comparison uses lowercase ASCII words,
+   so punctuation splits a code. Exact duplicates and contained rows
+   still collapse across kinds. A fact is a
    summary of the conversation it came from, so a fact and its segment often
    collapse to whichever ranks first. Comparing rows only within their kind,
    and dropping only the contained row across kinds, were both measured and
