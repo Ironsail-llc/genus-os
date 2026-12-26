@@ -80,3 +80,19 @@ def test_operator_validator_rejects_nonrepository_and_hidden_sources(
         report = json.loads(capsys.readouterr().out)
         assert report["error"] == "structural manifest invalid"
         assert "Synthetic service owns" not in json.dumps(report)
+
+
+def test_free_text_record_id_cannot_reach_stale_id_output(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    source, manifest = _fixture(tmp_path)
+    raw = json.loads(manifest.read_text())
+    raw["records"][0]["id"] = "synthetic private note: keep this out of logs"
+    manifest.write_text(json.dumps(raw))
+    source.write_text("Changed source.\n")
+    monkeypatch.setattr(validate_structural_memory, "operator_workspace", lambda: tmp_path)
+
+    assert validate_structural_memory.main() == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["error"] == "structural manifest invalid"
+    assert "private note" not in json.dumps(report)
