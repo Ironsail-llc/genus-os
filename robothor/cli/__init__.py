@@ -809,6 +809,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to the eval suite YAML",
     )
     memeval_parser.add_argument(
+        "--release-manifest",
+        default=None,
+        help="Review a saved held-out evidence bundle without a database or model calls",
+    )
+    memeval_parser.add_argument(
         "--tenant",
         default=None,
         help="Isolated eval tenant (default: memory-eval; memory-eval-world with --world)",

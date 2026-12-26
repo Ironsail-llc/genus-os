@@ -53,6 +53,8 @@ def cmd_memory_eval(args: argparse.Namespace) -> int:
     eval sit broken behind row-level security while still looking like an
     ordinary failing test.
     """
+    if getattr(args, "release_manifest", None):
+        return _cmd_release_manifest(args.release_manifest)
     if getattr(args, "extraction", False):
         if getattr(args, "world", False) or getattr(args, "answers", False):
             print("memory-eval cannot run: --extraction runs on its own, not with --world")
@@ -118,6 +120,25 @@ def cmd_memory_eval(args: argparse.Namespace) -> int:
             print("warning: could not record the result to benchmark_results")
 
     return exit_code_for(report, None)
+
+
+def _cmd_release_manifest(path: str) -> int:
+    """Review saved, case-level evidence without touching a model or database."""
+    import json
+
+    from robothor.memory.eval_diagnostics import review_release_manifest
+
+    try:
+        manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("release manifest must be a JSON object")
+        result = review_release_manifest(manifest)
+    except (OSError, ValueError) as exc:
+        print(f"memory-eval release review cannot run: {exc}")
+        return 3
+    print(json.dumps(result, indent=2, sort_keys=True))
+    print("PASS" if result["all_gates_passed"] else "FAIL")
+    return 0 if result["all_gates_passed"] else 2
 
 
 def _cmd_world(args: argparse.Namespace) -> int:
