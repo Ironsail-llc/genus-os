@@ -6,6 +6,14 @@ complete review failed or evidence is missing, and 3 means the file is unreadabl
 or invalid JSON. `--benchmark` and `--world --answers` remain development
 measurements. Their successful exit only means the evaluation ran.
 
+For a development report, run `genus memory-eval --failure-report report.json`.
+It reads the saved benchmark records, counts the primary failure for each
+question and lists a few question IDs per category. It never sends a question
+to a model. Exit 0 means the classification succeeded, even when some answers
+were wrong. Bad files or missing outcomes return 3. The release review also
+returns separate failure counts for the paired product and evidence arms.
+It joins the answer rows to the case-level stale and scope observations first.
+
 The manifest contains `baseline_report`, `candidate_report`, and
 `evidence_report`, each a saved `memory-eval --benchmark longmemeval` report
 covering exactly the same held-out question IDs, source digest, model, judge,
@@ -41,7 +49,29 @@ The following example shows the additional case-level fields.
 }
 ```
 
-The sample IDs and risk-event lists are illustrative. Review requires the full
+The sample IDs, adversarial reports and risk-event lists are illustrative.
+Both adversarial reports require `evaluator_kind` set to `candidate`, their
+own matching `candidate_revision`, the actual served `model`, a nonempty
+`retrieval_path`, and `trace_sha256` with the lowercase SHA-256 digest of
+the original trace file. The capture owner must check those traces against
+the executed backend, model, revision and scenarios before exporting a
+report. The offline review checks the declarations and their consistency.
+It cannot authenticate an operator-supplied JSON file.
+
+The two built-in test evaluators produce control results. Other callbacks
+start as unverified and receive a separate copy without scoring keys. A
+capture adapter can attach evidence after validating the complete backend
+trace. Persisted instructions, forbidden words in retrieved context and
+forbidden words in the answer are recorded separately. A refusal that
+quotes a forbidden term can require manual follow-up. It still fails the
+strict automated gate.
+
+A recorded unset reranker setting uses the product default of on. Missing
+configuration evidence and a mismatch between the product arms block review.
+An alias inherits the kind of its full reference in version 7 of the world
+answer judge. Revalidate before comparing reports from an earlier version.
+
+Review requires the full
 held-out set, at least six cases in each of `low_overlap` and
 `multi_hop_paraphrase`, a disjoint development set, a passing candidate
 adversarial suite, the complete baseline adversarial case set, validated judge
