@@ -400,3 +400,247 @@ class TestQueryInstruction:
         monkeypatch.setenv("ROBOTHOR_EMBEDDING_MODEL", "some-other-embedder:latest")
         (sent,) = await self._sent_inputs(lambda: ollama.get_query_embedding_async("tea?"))
         assert sent == "tea?"
+
+
+class TestEmbedCacheAndCoalescing:
+    """Repeated or concurrent identical embedding requests share one backend call."""
+
+    async def test_repeated_embed_hits_cache_and_returns_fresh_copy(self):
+        calls = {"n": 0}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return _embed_response()
+
+        _install_transport(handler)
+
+        first = await get_embedding_async("quarterly budget review")
+        first[0] = 999.0
+        second = await get_embedding_async("quarterly budget review")
+
+        assert calls["n"] == 1
+        assert second == _VECTOR
+        assert second is not first
+
+    async def test_embed_cache_stores_digest_not_plaintext(self):
+        secret_phrase = "unique-sensitive-query-marker-918273"
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return _embed_response()
+
+        _install_transport(handler)
+        await get_embedding_async(secret_phrase)
+
+        assert len(ollama._embed_cache) == 1
+        for key in ollama._embed_cache:
+            assert secret_phrase not in repr(key)
+
+    async def test_embed_cache_separates_models_and_urls(self, monkeypatch):
+        calls = {"n": 0}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return _embed_response()
+
+        _install_transport(handler)
+
+        await get_embedding_async("same query", model="embed-model-a")
+        await get_embedding_async("same query", model="embed-model-b")
+        monkeypatch.setenv("ROBOTHOR_OLLAMA_URL", "http://127.0.0.1:22434")
+        await get_embedding_async("same query", model="embed-model-a")
+
+        assert calls["n"] == 3
+
+    async def test_embed_cache_expires_after_ttl(self, monkeypatch):
+        now = {"t": 1000.0}
+        monkeypatch.setattr(ollama.time, "monotonic", lambda: now["t"])
+        calls = {"n": 0}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return _embed_response()
+
+        _install_transport(handler)
+
+        await get_embedding_async("ttl check query")
+        now["t"] += ollama.EMBED_CACHE_TTL_SECONDS - 1.0
+        await get_embedding_async("ttl check query")
+        assert calls["n"] == 1
+
+        now["t"] += 2.0
+        await get_embedding_async("ttl check query")
+        assert calls["n"] == 2
+
+    async def test_embed_cache_evicts_lru_beyond_max_entries(self, monkeypatch):
+        monkeypatch.setattr(ollama, "EMBED_CACHE_MAX_ENTRIES", 2)
+        calls = {"n": 0}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return _embed_response()
+
+        _install_transport(handler)
+
+        await get_embedding_async("item-a")
+        await get_embedding_async("item-b")
+        await get_embedding_async("item-a")  # refreshes item-a as MRU
+        await get_embedding_async("item-c")  # evicts item-b
+        assert calls["n"] == 3
+
+        await get_embedding_async("item-a")  # still cached
+        assert calls["n"] == 3
+        await get_embedding_async("item-b")  # evicted -> refetched
+        assert calls["n"] == 4
+
+    async def test_embed_errors_are_never_cached(self):
+        calls = {"n": 0}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(404, text="not found")
+            return _embed_response()
+
+        _install_transport(handler)
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await get_embedding_async("transient failure")
+        res = await get_embedding_async("transient failure")
+
+        assert res == _VECTOR
+        assert calls["n"] == 2
+
+    async def test_concurrent_identical_embeds_coalesce_singleflight(self):
+        import asyncio
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = {"n": 0}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            started.set()
+            await release.wait()
+            return _embed_response()
+
+        _install_transport(handler)
+
+        tasks = [
+            asyncio.create_task(get_embedding_async("shared concurrent query")) for _ in range(5)
+        ]
+        await started.wait()
+        release.set()
+        results = await asyncio.gather(*tasks)
+
+        assert calls["n"] == 1
+        assert all(r == _VECTOR for r in results)
+        assert len({id(r) for r in results}) == 5
+
+    async def test_cancelling_one_coalesced_waiter_does_not_cancel_others(self):
+        import asyncio
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = {"n": 0}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            started.set()
+            await release.wait()
+            return _embed_response()
+
+        _install_transport(handler)
+
+        waiter1 = asyncio.create_task(get_embedding_async("cancel safe query"))
+        waiter2 = asyncio.create_task(get_embedding_async("cancel safe query"))
+        await started.wait()
+        waiter1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter1
+
+        release.set()
+        res2 = await waiter2
+
+        assert calls["n"] == 1
+        assert res2 == _VECTOR
+
+    async def test_cancelling_all_coalesced_waiters_cancels_backend_task(self):
+        import asyncio
+
+        started = asyncio.Event()
+        backend_cancelled = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                backend_cancelled.set()
+                raise
+            return _embed_response()
+
+        _install_transport(handler)
+
+        waiter1 = asyncio.create_task(get_embedding_async("cancel all query"))
+        waiter2 = asyncio.create_task(get_embedding_async("cancel all query"))
+        await started.wait()
+
+        waiter1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter1
+        assert not backend_cancelled.is_set()
+
+        waiter2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter2
+
+        await asyncio.wait_for(backend_cancelled.wait(), timeout=2.0)
+
+    def test_embed_cache_concurrent_threads_are_safe(self, monkeypatch):
+        import threading
+
+        monkeypatch.setattr(ollama, "EMBED_CACHE_MAX_ENTRIES", 4)
+        errors: list[BaseException] = []
+        vec = tuple(_VECTOR)
+
+        def worker(tid: int) -> None:
+            try:
+                for i in range(200):
+                    key = ollama._embed_cache_key(f"k-{i % 10}", "m")
+                    ollama._embed_cache_put(key, vec)
+                    ollama._embed_cache_get(key)
+                    if i % 50 == 0 and tid == 0:
+                        ollama.reset_embedding_cache()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+
+    async def test_airgap_profile_never_serves_cached_cloud_embedding(self, monkeypatch):
+        from robothor.settings import reset_settings
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "cloud")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_URL", "https://embeddings.example.com/v1")
+        reset_settings()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"data": [{"index": 0, "embedding": _VECTOR}]})
+
+        _install_transport(handler)
+        try:
+            assert await get_embedding_async("policy check") == _VECTOR
+
+            monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+            reset_settings()
+            with pytest.raises(ollama.AirGapEmbeddingError):
+                await get_embedding_async("policy check")
+        finally:
+            monkeypatch.delenv("ROBOTHOR_INFERENCE_PROFILE", raising=False)
+            monkeypatch.delenv("ROBOTHOR_EMBEDDING_URL", raising=False)
+            reset_settings()
