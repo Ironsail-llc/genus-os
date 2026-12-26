@@ -564,6 +564,64 @@ class TestEmbedCacheAndCoalescing:
         assert calls["n"] == 1
         assert res2 == _VECTOR
 
+    async def test_cancelling_all_coalesced_waiters_cancels_backend_task(self):
+        import asyncio
+
+        started = asyncio.Event()
+        backend_cancelled = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                backend_cancelled.set()
+                raise
+            return _embed_response()
+
+        _install_transport(handler)
+
+        waiter1 = asyncio.create_task(get_embedding_async("cancel all query"))
+        waiter2 = asyncio.create_task(get_embedding_async("cancel all query"))
+        await started.wait()
+
+        waiter1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter1
+        assert not backend_cancelled.is_set()
+
+        waiter2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter2
+
+        await asyncio.wait_for(backend_cancelled.wait(), timeout=2.0)
+
+    def test_embed_cache_concurrent_threads_are_safe(self, monkeypatch):
+        import threading
+
+        monkeypatch.setattr(ollama, "EMBED_CACHE_MAX_ENTRIES", 4)
+        errors: list[BaseException] = []
+        vec = tuple(_VECTOR)
+
+        def worker(tid: int) -> None:
+            try:
+                for i in range(200):
+                    key = ollama._embed_cache_key(f"k-{i % 10}", "m")
+                    ollama._embed_cache_put(key, vec)
+                    ollama._embed_cache_get(key)
+                    if i % 50 == 0 and tid == 0:
+                        ollama.reset_embedding_cache()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+
     async def test_airgap_profile_never_serves_cached_cloud_embedding(self, monkeypatch):
         from robothor.settings import reset_settings
 
