@@ -1300,3 +1300,26 @@ def test_invalid_model_input_window_keeps_endpoint_default(monkeypatch, bad):
     monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps([spec]))
     assert get_model_limits("endpoint/local-qwen4/bad").max_input_tokens == 262_144
     assert get_model_limits("endpoint/local-qwen4/good").max_input_tokens == 12_000
+
+
+def test_openai_endpoint_reserves_output_for_each_model_on_retry(monkeypatch):
+    from robothor.engine.llm_client import LLMClient
+
+    spec = {
+        "id": "shared",
+        "protocol": "openai",
+        "base_url": "http://localhost:8080/v1",
+        "max_input_tokens": 32_768,
+        "default_output_tokens": 4_096,
+        "model_max_input_tokens": {"primary": 131_072},
+    }
+    monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps([spec]))
+    messages = [{"role": "user", "content": "Hello"}]
+    # Only the fallback is near its limit. Neither call should change the next one.
+    for name, budget in (("primary", 4_096), ("primary-backup", 768), ("primary", 4_096)):
+        kwargs = LLMClient._build_llm_kwargs(
+            "endpoint/shared/" + name, messages, [], 32_000, 0.3, stream=True
+        )
+        assert kwargs["model"] == "openai/" + name
+        assert kwargs["max_tokens"] == budget
+        assert "num_ctx" not in kwargs
