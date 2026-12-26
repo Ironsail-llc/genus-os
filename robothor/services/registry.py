@@ -143,22 +143,35 @@ def _settings_url(name: str) -> str:
         return ""
 
 
+def get_service_url_override(name: str) -> str | None:
+    """The endpoint a declared setting or environment override names, or None.
+
+    Unlike :func:`get_service_url`, this never falls back to
+    ``robothor-services.json``. Callers that need to tell "this deployment
+    pointed the service somewhere" from "the manifest's localhost default" --
+    the doctor deciding whether a split deployment deploys vision at all, or
+    whether the bridge it checks runs on this host -- ask here.
+    """
+    configured = _settings_url(name)
+    if configured:
+        return configured.rstrip("/")
+
+    for env_key in _ENV_OVERRIDES.get(name, ()):
+        env_val = os.environ.get(env_key)
+        if env_val:
+            return env_val.rstrip("/")
+    return None
+
+
 def get_service_url(name: str, path: str = "") -> str | None:
     """Get the base URL for a service, optionally with a path appended.
 
     A declared setting wins, then an environment override, then the manifest.
     Returns None if service is unknown.
     """
-    configured = _settings_url(name)
-    if configured:
-        base = configured.rstrip("/")
+    base = get_service_url_override(name)
+    if base:
         return f"{base}{path}" if path else base
-
-    for env_key in _ENV_OVERRIDES.get(name, ()):
-        env_val = os.environ.get(env_key)
-        if env_val:
-            base = env_val.rstrip("/")
-            return f"{base}{path}" if path else base
 
     service = get_service(name)
     if service is None:
