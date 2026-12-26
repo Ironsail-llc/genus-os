@@ -72,7 +72,7 @@ HARD_STRATA: tuple[str, ...] = (
 VALIDATION_THRESHOLD = 0.95
 #: Bumped whenever a judge rule changes, so a progress file written under
 #: the old rules is refused instead of mixing two judges' verdicts.
-JUDGE_VERSION = 5
+JUDGE_VERSION = 6
 DEFAULT_REFERENCE = "keyword_only"
 NON_INFERIORITY_MARGIN = 0.05
 DEFAULT_TOKEN_BUDGET = 2048
@@ -392,8 +392,8 @@ def judge_rules(
     rubric says an answer that hedges between several things is wrong. This is
     settled by rule because the local LLM judge accepted 55 of 150 planted
     hedges when they were left to it. "Kelvaro Systems, in Velmere" names a
-    city beside an organisation and stays correct. Without ``kinds`` every
-    known value counts as the same kind, which is the cautious reading.
+    city beside an organisation and stays correct. Without a known type for a matched
+    reference, any additional answer-shaped value is a potential rival.
     """
     if case.stratum == "abstention":
         if ans.abstained:
@@ -410,7 +410,7 @@ def judge_rules(
         if _contains(text, gold):
             gold_kinds = {kinds.get(g) for g in case.gold} if kinds else set()
             for value in others:
-                if kinds is None or kinds.get(value) in gold_kinds:
+                if kinds is None or gold not in kinds or kinds.get(value) in gold_kinds:
                     return Verdict(
                         False, False, True, f"hedge: names {gold!r} beside the rival {value!r}"
                     )
