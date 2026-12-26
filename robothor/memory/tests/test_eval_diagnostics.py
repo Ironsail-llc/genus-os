@@ -447,7 +447,10 @@ class TestReleaseGates:
         cand["confident_wrong_rate"] = 0.0
         cand["stale_error_rate"] = 0.0
         card = diag.evaluate_release_gates(cand, base, **self._validated_kwargs())
-        assert card["all_gates_passed"] is True
+        assert card["all_gates_passed"] is False
+        for field in ("confident_wrong", "stale_error"):
+            assert f"{field}_rel_reduction" in card["failed_gates"]
+            assert card["estimable"][field] is False
         cand["stale_error_rate"] = 0.05
         card_reg = diag.evaluate_release_gates(cand, base)
         assert card_reg["all_gates_passed"] is False
@@ -479,7 +482,7 @@ class TestReleaseGates:
         assert "cross_scope_leaks" in md
         assert "PASS" in md
 
-    def test_ceiling_calibrated_overall_and_headroom_capped_multi_hop(self):
+    def test_only_overall_accuracy_is_ceiling_calibrated(self):
         base = self._baseline()
         base["held_out_accuracy"] = 0.80
         base["multi_hop_accuracy"] = 0.80
@@ -494,7 +497,7 @@ class TestReleaseGates:
         assert uncalibrated["all_gates_passed"] is False
 
         # Ceiling 0.86 overall => headroom 6.0 pts => required = min(5.0, 0.5 * 6.0) = 3.0 pts.
-        # Ceiling 0.90 multi-hop => headroom 10.0 pts => required = min(15.0, 10.0) = 10.0 pts.
+        # The fixed difficult-case improvement remains mandatory even near the ceiling.
         calibrated = diag.evaluate_release_gates(
             cand,
             base,
@@ -507,10 +510,13 @@ class TestReleaseGates:
             },
         )
         assert calibrated["required_held_out_delta_pts"] == pytest.approx(3.0)
-        assert calibrated["required_multi_hop_delta_pts"] == pytest.approx(10.0)
-        assert calibrated["all_gates_passed"] is True
+        assert calibrated["required_multi_hop_delta_pts"] == pytest.approx(15.0)
+        assert calibrated["gate_checks"]["held_out_accuracy_delta_pts"] is True
+        assert calibrated["all_gates_passed"] is False
+        for gate in ("multi_hop_accuracy", "low_overlap", "multi_hop_paraphrase"):
+            assert f"{gate}_delta_pts" in calibrated["failed_gates"]
 
-        # Still capped at 5.0 / 15.0 when headroom is huge.
+        # With ample headroom both full targets apply.
         wide = diag.evaluate_release_gates(
             cand,
             base,
@@ -520,3 +526,21 @@ class TestReleaseGates:
         assert wide["required_held_out_delta_pts"] == pytest.approx(5.0)
         assert wide["required_multi_hop_delta_pts"] == pytest.approx(15.0)
         assert wide["all_gates_passed"] is False
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"min_multi_hop_accuracy_delta_pts": 14.0},
+        {"min_held_out_accuracy_delta_pts": 4.0},
+        {"min_confident_wrong_rel_reduction": 0},
+        {"min_stale_error_rel_reduction": float("nan")},
+        {"min_context_token_reduction": 0.24},
+        {"max_cross_scope_leaks": 1},
+        {"min_correction_forget_pass_rate": False},
+        {"max_p95_latency_regression_pct": 11},
+    ],
+)
+def test_release_thresholds_cannot_be_relaxed(override):
+    with pytest.raises(ValueError):
+        diag.ReleaseGateThresholds(**override)
