@@ -563,3 +563,26 @@ class TestEmbedCacheAndCoalescing:
 
         assert calls["n"] == 1
         assert res2 == _VECTOR
+
+    async def test_airgap_profile_never_serves_cached_cloud_embedding(self, monkeypatch):
+        from robothor.settings import reset_settings
+
+        monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "cloud")
+        monkeypatch.setenv("ROBOTHOR_EMBEDDING_URL", "https://embeddings.example.com/v1")
+        reset_settings()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"data": [{"index": 0, "embedding": _VECTOR}]})
+
+        _install_transport(handler)
+        try:
+            assert await get_embedding_async("policy check") == _VECTOR
+
+            monkeypatch.setenv("ROBOTHOR_INFERENCE_PROFILE", "local")
+            reset_settings()
+            with pytest.raises(ollama.AirGapEmbeddingError):
+                await get_embedding_async("policy check")
+        finally:
+            monkeypatch.delenv("ROBOTHOR_INFERENCE_PROFILE", raising=False)
+            monkeypatch.delenv("ROBOTHOR_EMBEDDING_URL", raising=False)
+            reset_settings()
