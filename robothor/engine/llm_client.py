@@ -399,18 +399,46 @@ class _SlotStream:
         return self._iterator
 
 
-def _note_served_pressure(
-    session: AgentSession | None, model: str, served_model: str | None, headers: Any
-) -> None:
-    """An advisory can never turn a completed model response into a failed turn."""
+def _begin_pressure_turn(session: AgentSession | None) -> None:
+    """Direct callers and lightweight run contexts need no pressure support."""
+    clear = getattr(session, "clear_inference_pressure", None)
+    if callable(clear):
+        clear()
+
+
+def _finish_response(
+    session: AgentSession | None,
+    model: str,
+    response: Any,
+    stream: Any = None,
+    chunks: list[Any] | None = None,
+    *,
+    breaker: Any = None,
+) -> Any:
+    """Record success for both transports, accepting advice only on a complete reply."""
+    # Interactive success must also clear a previously tripped circuit breaker.
+    (get_model_breaker() if breaker is None else breaker).record_success(model)
+    _record_execution_mode(model)
     if session is None:
-        return
+        return response
+    # Optional telemetry cannot invalidate an otherwise usable answer.
     with contextlib.suppress(Exception):
         from robothor.engine.inference_pressure import served_pressure
 
-        category = served_pressure(model, served_model, headers)
+        if chunks is not None and not any(
+            getattr(choice, "finish_reason", None)
+            for chunk in chunks
+            for choice in getattr(chunk, "choices", ())
+        ):
+            return response
+        category = served_pressure(
+            model,
+            getattr(response, "_served_model", None),
+            getattr(stream if stream is not None else response, "_response_headers", None),
+        )
         if category is not None:
             session.note_inference_pressure(category, model=model)
+    return response
 
 
 def _resolve_gate_lane(lane: Any = None) -> Any:
@@ -2080,7 +2108,6 @@ class LLMClient:
         on_stream_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> Any:
         """Dispatch to streaming or non-streaming LLM call."""
-        session.clear_inference_pressure()
         # Batch-shaped runs (cron/workflow) get the higher non-interactive
         # per-model timeout; interactive triggers keep the default.
         timeout_override: float | None = None
@@ -2855,6 +2882,7 @@ class LLMClient:
         failures — timeouts and 5xx — before the chain advances, so a single
         provider blip no longer burns a model's only attempt.
         """
+        _begin_pressure_turn(session)
         models = _resolve_models_for_dispatch(models, messages)
         input_est = await self._prepare_llm_call(messages, models, broken_models)
         last_error: Exception | None = None
@@ -2964,15 +2992,7 @@ class LLMClient:
                         raise EmptyCompletionError(
                             f"{model} returned no content and no tool call ({shape.describe()})"
                         )
-                    breaker.record_success(model)
-                    _record_execution_mode(model)
-                    _note_served_pressure(
-                        session,
-                        model,
-                        getattr(result, "_served_model", None),
-                        getattr(result, "_response_headers", None),
-                    )
-                    return result
+                    return _finish_response(session, model, result, breaker=breaker)
                 except asyncio.CancelledError as ce:
                     # A run-deadline cancel, a stall kill or an operator — not
                     # a provider failure, and not an Exception, so the handler
@@ -3111,6 +3131,7 @@ class LLMClient:
         - ``{"type": "usage", "input_tokens": N, "output_tokens": N}``
         - ``{"type": "message_stop"}``
         """
+        _begin_pressure_turn(session)
         models = _resolve_models_for_dispatch(models, messages)
         input_est = await self._prepare_llm_call(messages, models, broken_models)
         last_error: Exception | None = None
@@ -3251,24 +3272,7 @@ class LLMClient:
                     if shape.no_answer:
                         last_error = _streamed_without_an_answer(model, shape)
                         break
-                    # The interactive path proves a model healthy more often
-                    # than any cron does; without this only failures ever
-                    # reach the breaker, so it can open and never clear.
-                    get_model_breaker().record_success(model)
-                    _record_execution_mode(model)
-                    stream_finished = any(
-                        getattr(choice, "finish_reason", None)
-                        for chunk in chunks
-                        for choice in getattr(chunk, "choices", [])
-                    )
-                    if stream_finished:
-                        _note_served_pressure(
-                            session,
-                            model,
-                            getattr(rebuilt, "_served_model", None),
-                            getattr(stream, "_response_headers", None),
-                        )
-                    return rebuilt
+                    return _finish_response(session, model, rebuilt, stream, chunks)
                 except (DurableStopError, RuntimeDeadlineError):
                     raise  # A committed stop or deadline never advances to another model.
                 except RequestBudgetError as exc:
