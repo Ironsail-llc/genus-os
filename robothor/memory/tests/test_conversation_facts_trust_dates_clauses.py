@@ -212,3 +212,43 @@ def test_first_person_and_preserves_compound_fact_negation() -> None:
     )
     assert len(flipped) == 1
     assert flipped[0]["speaker_role"] != "user"
+
+
+def _stated(text: str, fact: str, at: datetime) -> bool:
+    window = [ConversationTurn(ref=1, role="user", text=text, at=at)]
+    parsed = parse_conversation_response(_user_fact(fact), window)
+    assert len(parsed) == 1
+    return parsed[0]["speaker_role"] == "user"
+
+
+def test_month_offset_must_resolve_to_the_actual_calendar_month() -> None:
+    text = "I switched from an old diesel hatchback to an electric car last month."
+    fact = "The user switched from an old diesel hatchback to an electric car in {}."
+    june = datetime(2026, 6, 1, tzinfo=UTC)
+    january = datetime(2026, 1, 2, tzinfo=UTC)
+    assert _stated(text, fact.format("May 2026"), june)
+    assert not _stated(text, fact.format("May 2027"), june)
+    assert not _stated(text, fact.format("June 2026"), june)
+    assert _stated(text, fact.format("December 2025"), january)
+    assert not _stated(text, fact.format("December 2026"), january)
+
+
+def test_unspecified_past_season_cannot_supply_a_year() -> None:
+    june = datetime(2026, 6, 1, tzinfo=UTC)
+    for year in (2025, 2026, 2027):
+        assert not _stated(
+            "I got married in the summer.", f"The user got married in summer {year}.", june
+        )
+    assert _stated("I got married last year.", "The user got married in 2025.", june)
+    assert not _stated("I got married last year.", "The user got married in 1987.", june)
+
+
+def test_negation_cannot_move_between_two_preferences() -> None:
+    at = datetime(2026, 6, 1, tzinfo=UTC)
+    text = "I don't drink coffee and I love green tea in the morning."
+    assert not _stated(
+        text, "The user drinks coffee and doesn't love green tea in the morning.", at
+    )
+    assert _stated(
+        text, "The user loves green tea in the morning and doesn't drink coffee.", at
+    )
