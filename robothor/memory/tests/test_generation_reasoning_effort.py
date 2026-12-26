@@ -118,7 +118,7 @@ def test_settings_registry_declares_reasoning_effort_setting() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("effort", ["low", "high"])
+@pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high"])
 async def test_explicit_reasoning_effort_payload_and_thinking_budget(
     monkeypatch: pytest.MonkeyPatch, effort: str
 ) -> None:
@@ -246,3 +246,41 @@ async def test_served_model_tracks_local_fallback_distinctly_from_remote(
     assert generation.remote_fallback_count == 1
     assert generation.get_last_served_model() == "ollama:local-qwen-test"
     assert generation.get_served_model_counts()["ollama:local-qwen-test"] == 1
+
+
+@pytest.mark.asyncio
+async def test_invalid_reasoning_effort_warns_once_and_is_ignored(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv(generation.PROVIDER_ENV, "openai_compat")
+    monkeypatch.setenv(generation.BASE_URL_ENV, "http://127.0.0.1:8000/v1")
+    monkeypatch.setenv(generation.REMOTE_MODEL_ENV, "example-alias")
+    monkeypatch.setenv("ROBOTHOR_MEMORY_GENERATION_REASONING_EFFORT", "hgih")
+    reset_settings()
+
+    client = _install_client(
+        monkeypatch,
+        _FakeResponse(
+            {
+                "model": "example-served",
+                "choices": [{"message": {"content": '{"ok": 1}'}, "finish_reason": "stop"}],
+            }
+        ),
+        _FakeResponse(
+            {
+                "model": "example-served",
+                "choices": [{"message": {"content": '{"ok": 2}'}, "finish_reason": "stop"}],
+            }
+        ),
+    )
+
+    with caplog.at_level("WARNING", logger=generation.logger.name):
+        await generation.generate(prompt="First", max_tokens=64, think=False)
+        await generation.generate(prompt="Second", max_tokens=64, think=False)
+
+    assert len(client.posts) == 2
+    for post in client.posts:
+        assert "reasoning_effort" not in post["json"]
+        assert post["json"]["chat_template_kwargs"] == {"enable_thinking": False}
+    warnings = [r for r in caplog.records if "hgih" in r.getMessage()]
+    assert len(warnings) == 1

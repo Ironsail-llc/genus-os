@@ -1,5 +1,4 @@
-"""Tests for relative month/season year normalization, first-person 'and' clause splitting,
-and same-language extraction prompt guidance."""
+"""Tests for relative month/season year resolution and first-person 'and' clause scoping."""
 
 from __future__ import annotations
 
@@ -102,3 +101,114 @@ def test_first_person_and_clause_does_not_bleed_negation() -> None:
     parsed = parse_conversation_response(_user_fact("The user is vegetarian."), window)
     assert len(parsed) == 1
     assert parsed[0]["speaker_role"] == "user"
+
+
+def test_month_or_season_does_not_exempt_invented_numbers_or_off_years() -> None:
+    cases = [
+        (
+            "My budget for the trip in May is tight.",
+            "The user's budget for the trip in May is 2000 euros.",
+            datetime(2026, 6, 1, tzinfo=UTC),
+        ),
+        (
+            "My budget for the trip in May is tight.",
+            "The user's budget for the trip in May is 2026 euros.",
+            datetime(2026, 6, 1, tzinfo=UTC),
+        ),
+        (
+            "We moved in September.",
+            "The user moved in September 2019.",
+            datetime(2026, 6, 1, tzinfo=UTC),
+        ),
+        (
+            "I got married in the summer.",
+            "The user got married in summer 2009.",
+            datetime(2026, 6, 1, tzinfo=UTC),
+        ),
+        (
+            "My birthday is in March.",
+            "The user was born in March 1987.",
+            datetime(2026, 6, 1, tzinfo=UTC),
+        ),
+        (
+            "I quit smoking last spring.",
+            "The user quit smoking in spring 2003.",
+            datetime(2026, 6, 1, tzinfo=UTC),
+        ),
+        (
+            "We moved in September.",
+            "The user moved in September 2026.",
+            None,
+        ),
+    ]
+    for user_text, fact_text, turn_at in cases:
+        window = [
+            ConversationTurn(ref=1, role="user", text=user_text, at=turn_at),
+            ConversationTurn(ref=2, role="assistant", text="Got it.", at=turn_at),
+        ]
+        parsed = parse_conversation_response(_user_fact(fact_text), window)
+        assert len(parsed) == 1
+        assert parsed[0]["speaker_role"] != "user", f"unexpectedly accepted: {fact_text}"
+
+
+def test_first_person_and_preserves_reported_speech_and_irrealis_scope() -> None:
+    cases = [
+        (
+            "My doctor thinks I have diabetes and I need insulin.",
+            "The user needs insulin.",
+        ),
+        (
+            "If I get the offer and I move to Berlin, I'll sell the car.",
+            "The user is moving to Berlin.",
+        ),
+        (
+            "I wish I owned a house and I lived in Lakeside.",
+            "The user lives in Lakeside.",
+        ),
+        (
+            "I'm vegetarian and I wish I lived in Lakeside.",
+            "The user lives in Lakeside.",
+        ),
+    ]
+    for user_text, fact_text in cases:
+        window = [
+            ConversationTurn(
+                ref=1, role="user", text=user_text, at=datetime(2026, 6, 1, tzinfo=UTC)
+            ),
+            ConversationTurn(
+                ref=2, role="assistant", text="Understood.", at=datetime(2026, 6, 1, tzinfo=UTC)
+            ),
+        ]
+        parsed = parse_conversation_response(_user_fact(fact_text), window)
+        assert len(parsed) == 1
+        assert parsed[0]["speaker_role"] != "user", f"unexpectedly accepted: {fact_text}"
+
+
+def test_first_person_and_preserves_compound_fact_negation() -> None:
+    window = [
+        ConversationTurn(
+            ref=1,
+            role="user",
+            text="I don't drink coffee and I love green tea in the morning.",
+            at=datetime(2026, 6, 1, tzinfo=UTC),
+        ),
+        ConversationTurn(
+            ref=2,
+            role="assistant",
+            text="Green tea is great.",
+            at=datetime(2026, 6, 1, tzinfo=UTC),
+        ),
+    ]
+    kept = parse_conversation_response(
+        _user_fact("The user doesn't drink coffee and loves green tea in the morning."),
+        window,
+    )
+    assert len(kept) == 1
+    assert kept[0]["speaker_role"] == "user"
+
+    flipped = parse_conversation_response(
+        _user_fact("The user drinks coffee and loves green tea in the morning."),
+        window,
+    )
+    assert len(flipped) == 1
+    assert flipped[0]["speaker_role"] != "user"
