@@ -221,3 +221,45 @@ def test_audit_projection_excludes_unstructured_values_even_under_known_keys(
     event = response.json()["events"][0]
     assert event["replacement_id"] is None and event["target_id"] == "proc:12"
     assert event["payload"] == {"cascade": True, "effective_at": "2026-01-02T10:00:00+00:00"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("checkout", [False, True])
+def test_audit_operator_page_under_app_role(
+    db_conn, controls_client_as_other_tenant_owner, monkeypatch, checkout
+):
+    """Sibling writes share a target. Only the acting tenant and safe codes survive."""
+    import uuid
+    from contextlib import nullcontext
+
+    from routers import memory_audit
+
+    from robothor.memory import rls_binding
+
+    marker = uuid.uuid4().hex
+    with db_conn.cursor() as cur:
+        for tenant in ("acme-corp", "sibling"):
+            cur.execute(
+                "INSERT INTO memory_orchestrator_audit(tenant_id,action,target_id,payload) "
+                "VALUES (%s,'forget',%s,%s::jsonb)",
+                (tenant, marker, '{"reason":"private text","cascade":true}'),
+            )
+        cur.execute("SET LOCAL ROLE robothor_app")
+        cur.execute(
+            "SELECT set_config('app.tenant_id',%s,true)", ("acme-corp" if checkout else "",)
+        )
+    monkeypatch.setattr(rls_binding, "_rls_enabled", lambda: checkout)
+    monkeypatch.setattr(
+        rls_binding, "process_tenant", lambda: "parent" if checkout else "acme-corp"
+    )
+    monkeypatch.setattr(memory_audit, "get_connection", lambda: nullcontext(db_conn))
+    client = controls_client_as_other_tenant_owner
+    res = client.get(AUDIT, params={"target_id": marker})
+    assert res.status_code == 200
+    assert res.json()["count"] == 1
+    assert res.json()["events"][0]["payload"] == {"cascade": True}
+    assert "private text" not in res.text
+    if checkout:
+        with db_conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.tenant_id','sibling',true)")
+        assert client.get(AUDIT, params={"target_id": marker}).json()["events"] == []
