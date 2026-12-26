@@ -1,3 +1,9 @@
+## [1.159.0](https://github.com/Ironsail-llc/genus-os/compare/v1.158.1...v1.159.0) (2026-12-26)
+
+### Features
+
+* **memory:** support reasoning_effort and trust clause fixes (GEN-1483) ([#1069](https://github.com/Ironsail-llc/genus-os/issues/1069)) ([c298bb0](https://github.com/Ironsail-llc/genus-os/commit/c298bb0a68ba0e020dec684c3bc8395bd373f22c))
+
 ## [1.158.1](https://github.com/Ironsail-llc/genus-os/compare/v1.158.0...v1.158.1) (2026-12-26)
 
 ### Bug Fixes
