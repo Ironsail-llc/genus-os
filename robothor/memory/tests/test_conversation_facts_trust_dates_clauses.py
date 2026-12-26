@@ -7,7 +7,6 @@ from datetime import UTC, datetime
 
 from robothor.memory.conversation_facts import (
     ConversationTurn,
-    build_conversation_prompt,
     parse_conversation_response,
 )
 
@@ -103,16 +102,3 @@ def test_first_person_and_clause_does_not_bleed_negation() -> None:
     parsed = parse_conversation_response(_user_fact("The user is vegetarian."), window)
     assert len(parsed) == 1
     assert parsed[0]["speaker_role"] == "user"
-
-
-def test_prompt_preserves_speaker_language_and_wording() -> None:
-    window = [
-        ConversationTurn(
-            ref=1,
-            role="user",
-            text="Bonjour, je préfère le thé vert.",
-            at=datetime(2026, 6, 1, tzinfo=UTC),
-        ),
-    ]
-    prompt = build_conversation_prompt(window)
-    assert "same language" in prompt.lower()

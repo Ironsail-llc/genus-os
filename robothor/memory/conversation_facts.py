@@ -701,9 +701,6 @@ How to write each fact:
   a fact about "the user" ("The user prefers dark roast coffee."), with
   about_user true. It needs no other named entity. Write a relative date in the
   sentence as the absolute date it means ("on 2023-05-19", not "yesterday").
-  Write fact_text in the same language as the turn it comes from (do not
-  translate non-English turns), and keep the speaker's own wording where
-  possible (for example, keep "cannot stand" rather than paraphrasing).
 - speaker: who said it, "user" or "assistant". A suggestion, recommendation or
   claim made by the assistant is the assistant's, even when it is about the
   user; never present it as something the user said. A user turn labelled with
