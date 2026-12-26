@@ -861,11 +861,13 @@ Usage: `genus legacy-goal remove-target <target_id> [--json]`
 
 Run the memory retrieval benchmark suite.
 
-Usage: `genus memory-eval [--suite SUITE] [--tenant TENANT] [--keep] [--json] [--record] [--triggered-by TRIGGERED_BY] [--world] [--world-seed WORLD_SEED] [--world-size WORLD_SIZE] [--split SPLIT] [--answers] [--systems SYSTEMS] [--reference REFERENCE] [--token-budget TOKEN_BUDGET] [--repeats REPEATS] [--answer-model ANSWER_MODEL] [--judge-model JUDGE_MODEL] [--limit-per-stratum LIMIT_PER_STRATUM] [--concurrency CONCURRENCY] [--cache-dir CACHE_DIR] [--report REPORT] [--progress PROGRESS] [--extraction] [--fixtures FIXTURES] [--baseline BASELINE] [--from-report FROM_REPORT] [--extraction-model EXTRACTION_MODEL] [--record-baseline] [--benchmark BENCHMARK] [--benchmark-path BENCHMARK_PATH] [--limit LIMIT] [--limit-per-type LIMIT_PER_TYPE] [--abstention-stratum] [--half HALF] [--split-seed SPLIT_SEED] [--ingest INGEST] [--context-tokens CONTEXT_TOKENS] [--cells CELLS] [--answer-models ANSWER_MODELS] [--bench-dir BENCH_DIR] [--carry-forward CARRY_FORWARD] [--include-adversarial] [--extract-concurrency EXTRACT_CONCURRENCY] [--dry-run] [--rescore RESCORE]`
+Usage: `genus memory-eval [--suite SUITE] [--failure-report FAILURE_REPORT] [--release-manifest RELEASE_MANIFEST] [--tenant TENANT] [--keep] [--json] [--record] [--triggered-by TRIGGERED_BY] [--world] [--world-seed WORLD_SEED] [--world-size WORLD_SIZE] [--split SPLIT] [--answers] [--systems SYSTEMS] [--reference REFERENCE] [--token-budget TOKEN_BUDGET] [--repeats REPEATS] [--answer-model ANSWER_MODEL] [--judge-model JUDGE_MODEL] [--limit-per-stratum LIMIT_PER_STRATUM] [--concurrency CONCURRENCY] [--cache-dir CACHE_DIR] [--report REPORT] [--progress PROGRESS] [--extraction] [--fixtures FIXTURES] [--baseline BASELINE] [--from-report FROM_REPORT] [--extraction-model EXTRACTION_MODEL] [--record-baseline] [--benchmark BENCHMARK] [--benchmark-path BENCHMARK_PATH] [--limit LIMIT] [--limit-per-type LIMIT_PER_TYPE] [--abstention-stratum] [--half HALF] [--split-seed SPLIT_SEED] [--ingest INGEST] [--context-tokens CONTEXT_TOKENS] [--cells CELLS] [--answer-models ANSWER_MODELS] [--bench-dir BENCH_DIR] [--carry-forward CARRY_FORWARD] [--include-adversarial] [--extract-concurrency EXTRACT_CONCURRENCY] [--dry-run] [--rescore RESCORE]`
 
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
 | `--suite` | `SUITE` | `docs/benchmarks/memory/suite.yaml` | Path to the eval suite YAML |
+| `--failure-report` | `FAILURE_REPORT` | — | Classify failures in saved benchmark records without database or model calls |
+| `--release-manifest` | `RELEASE_MANIFEST` | — | Review a saved held-out evidence bundle without a database or model calls |
 | `--tenant` | `TENANT` | — | Isolated eval tenant (default: memory-eval; memory-eval-world with --world) |
 | `--keep` | — | off | Skip cleanup of seeded facts (debugging) |
 | `--json` | — | off | Output JSON |
