@@ -717,10 +717,12 @@ class SearchMemoryToolSystem:
         import asyncio
 
         from robothor.db.connection import tenant_scope
-        from robothor.engine.private_recall import PrivateReader
+        from robothor.engine.models import TriggerType
+        from robothor.engine.private_recall import private_reader_for_run
         from robothor.engine.session import AgentSession
         from robothor.engine.tools.dispatch import ToolContext
         from robothor.engine.tools.handlers import memory as tool_memory
+        from robothor.identity.context import IdentityContext
         from robothor.memory import segments
 
         tenant = world_handle.tenant_id
@@ -734,11 +736,32 @@ class SearchMemoryToolSystem:
             maintenance_ms = (time.perf_counter() - maintenance_started) * 1000
         started = time.perf_counter()
         reader = getattr(world_handle.seeded, "reader_person_id", None)
+        # Exercise the same run-to-person binding as an authenticated conversation.
+        # An unbound private reader would hide all personal transcript evidence.
+        user = "benchmark-reader" if reader else ""
+        identity = (
+            IdentityContext(
+                tenant_id=tenant,
+                channel="webchat",
+                identifier=user,
+                verified=True,
+                user_account_id=user,
+                person_id=reader,
+                role="user",
+            )
+            if reader
+            else None
+        )
         ctx = ToolContext(
             agent_id="memory-eval",
             tenant_id=tenant,
             is_benchmark=True,
-            private_reader=PrivateReader(person_id=reader, user_id=None) if reader else None,
+            identity=identity,
+            user_id=user,
+            person_driven=bool(reader),
+            private_reader=private_reader_for_run(
+                TriggerType.WEBCHAT, f"webchat:agent:memory-eval:user:{user}", user, identity
+            ),
         )
         args = {"query": case.question}
         with tenant_scope(tenant):
