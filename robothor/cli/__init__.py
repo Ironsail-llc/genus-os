@@ -35,6 +35,7 @@ from typing import Any, cast
 from robothor.cli.admin import REQUIRED_TABLES as REQUIRED_TABLES  # noqa: F401
 from robothor.cli.admin import cmd_tui as _cmd_tui
 from robothor.cli.agent import _cmd_agent_setup as _cmd_agent_setup_impl
+from robothor.memory.eval_bench_data import BENCHMARKS
 from robothor.secrets.redaction import redact, redact_unrecognized_arguments
 
 
@@ -942,7 +943,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     memeval_parser.add_argument(
         "--benchmark",
-        choices=["longmemeval", "locomo"],
+        choices=BENCHMARKS,
         default=None,
         help="Run a public long-memory benchmark from --benchmark-path instead of the suite",
     )

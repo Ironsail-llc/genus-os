@@ -895,7 +895,7 @@ Usage: `genus memory-eval [--suite SUITE] [--failure-report FAILURE_REPORT] [--r
 | `--from-report` | `FROM_REPORT` | — | With --extraction --record-baseline: record from this saved run report (repeatable) |
 | `--extraction-model` | `EXTRACTION_MODEL` | — | With --extraction: the local model that extracts (default: the generation model) |
 | `--record-baseline` | — | off | Write the report as the recorded baseline (world: under docs/benchmarks/memory/; extraction: to --baseline, or beside the fixtures) |
-| `--benchmark` | `longmemeval` \| `locomo` | — | Run a public long-memory benchmark from --benchmark-path instead of the suite |
+| `--benchmark` | `longmemeval` \| `longmemeval_v2` \| `ama_bench` \| `nolima` \| `locomo` | — | Run a public long-memory benchmark from --benchmark-path instead of the suite |
 | `--benchmark-path` | `BENCHMARK_PATH` | — | Local benchmark file (downloaded, never committed) |
 | `--limit` | `LIMIT` | — | With --benchmark: at most this many questions, stratified by type |
 | `--limit-per-type` | `LIMIT_PER_TYPE` | — | With --benchmark: at most this many questions per type |

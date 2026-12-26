@@ -316,6 +316,19 @@ The baselines run by default through `--systems`; there is no separate
 `--baselines` flag. `--reference` defaults to `keyword_only`. Answer mode runs in
 `memory-eval-world`, like world mode.
 
+For reader controls, set `--systems no_memory,evidence_only`. With those
+controls alone, the answer runner skips database cleanup, seeding and embedding.
+`no_memory` gives the reader an empty context. `evidence_only` supplies each
+distinct supporting fact or dated turn from the primary world in label order.
+It omits the gold answers. Missing support IDs fail the case. An abstention
+case with no supports gets an empty context. Both controls ignore the token
+budget and are excluded from equal-budget comparisons.
+
+Use `search_memory_tool` to measure what the agent sees. The reader receives
+the delivered tool message including redaction and framing. Its estimated
+token cost includes that framing. Start a fresh progress file when switching
+from a run that reconstructed the message from raw rows.
+
 1. **Retrieve.** Each system (`robothor/memory/eval_systems.py`) turns the case
    into a `ContextBundle`: ordered items with world ids and kinds, filled best
    first up to `--token-budget` (tokens are `block_budget.estimate_tokens`,
