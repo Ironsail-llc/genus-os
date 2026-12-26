@@ -239,3 +239,20 @@ async def test_parity_retrieves_after_every_harness_cell_of_its_history(tool, mo
     assert order == ["plain_first", "search_memory_tool"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["p-1", None])
+async def test_product_parity_reader_passes_the_real_run_identity_check(tool, reader):
+
+    calls, _ = tool
+    (q,) = _bench(1).questions
+    await es.SearchMemoryToolSystem().retrieve(q, world_handle=_handle(reader), token_budget=512)
+    ctx = calls[0]["ctx"]
+    bound = ctx.private_reader
+    if reader:
+        assert bound is not None and bound.person_id == reader
+        assert ctx.user_id == ctx.identity.user_account_id == bound.user_id
+        assert ctx.person_driven and ctx.identity.verified
+        assert ctx.identity.tenant_id == ctx.tenant_id
+        assert ctx.identity.role not in ("owner", "admin")
+    else:
+        assert bound is None and ctx.identity is None and not ctx.user_id
