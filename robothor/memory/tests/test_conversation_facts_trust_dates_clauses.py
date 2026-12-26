@@ -249,6 +249,20 @@ def test_negation_cannot_move_between_two_preferences() -> None:
     assert not _stated(
         text, "The user drinks coffee and doesn't love green tea in the morning.", at
     )
-    assert _stated(
-        text, "The user loves green tea in the morning and doesn't drink coffee.", at
+    assert _stated(text, "The user loves green tea in the morning and doesn't drink coffee.", at)
+
+
+def test_shared_verb_cannot_carry_negation_between_preferences() -> None:
+    at = datetime(2026, 6, 1, tzinfo=UTC)
+    text = "I don't drink coffee and I drink green tea."
+    assert not _stated(text, "The user drinks coffee and doesn't drink green tea.", at)
+    assert _stated(text, "The user drinks green tea and doesn't drink coffee.", at)
+
+
+def test_a_separate_plan_cannot_date_a_recollection() -> None:
+    at = datetime(2026, 6, 1, tzinfo=UTC)
+    assert not _stated(
+        "I got married in summer and I will be in France in December.",
+        "The user got married in summer 2026.",
+        at,
     )
