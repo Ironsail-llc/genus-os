@@ -296,6 +296,29 @@ class TestExperimentMatrixAndBudgets:
 
 
 class TestOpenAICompatibleEndpointConfig:
+    @pytest.mark.parametrize(
+        "api_base",
+        [
+            "https://user:secret@gateway.example.invalid/v1",
+            "https://gateway.example.invalid/v1?api_key=secret",
+            "https://gateway.example.invalid/v1#secret",
+        ],
+    )
+    def test_endpoint_fingerprint_rejects_credentials_in_url(self, api_base):
+        with pytest.raises(ValueError, match="api_base"):
+            eh.EndpointConfig(model="openai/pinned-eval-model", api_base=api_base)
+
+    def test_extra_body_fingerprint_is_distinct_without_serializing_contents(self):
+        first = eh.EndpointConfig(
+            model="openai/pinned-eval-model", extra_body={"custom": {"secret": "token-one"}},
+        )
+        second = eh.EndpointConfig(
+            model="openai/pinned-eval-model", extra_body={"custom": {"secret": "token-two"}},
+        )
+        assert first.to_fingerprint() != second.to_fingerprint()
+        assert "token-one" not in json.dumps(first.to_fingerprint())
+        assert "token-two" not in json.dumps(second.to_fingerprint())
+
     @pytest.mark.asyncio
     async def test_custom_endpoint_passes_sampling_and_reasoning_effort(self, monkeypatch):
         calls: list[dict[str, Any]] = []
