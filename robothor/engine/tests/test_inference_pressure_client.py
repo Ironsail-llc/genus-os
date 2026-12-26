@@ -230,3 +230,17 @@ def test_pressure_expires_with_monotonic_clock(monkeypatch):
     assert session.fresh_inference_pressure() == "normal"
     clock[0] += 60
     assert session.fresh_inference_pressure() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_missing_advice_does_not_reuse_previous_turn(monkeypatch, stream):
+    with PressureServer(pressure="unrecognized") as server:
+        model = _configure(monkeypatch, server.url)
+        session = AgentSession("test-agent", tenant_id="test-tenant")
+        session.note_inference_pressure("high", model=model)
+        client = LLMClient()
+        call = client._call_llm_streaming if stream else client._call_llm
+        assert await call([{"role": "user", "content": "hello"}], [model], [], session=session)
+        assert session.fresh_inference_pressure() is None
+    reset_endpoints_cache()
