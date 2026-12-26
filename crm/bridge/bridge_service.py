@@ -60,6 +60,7 @@ from routers.installed_agents import router as installed_agents_router
 from routers.integration import router as integration_router
 from routers.logs import router as logs_router
 from routers.memory import router as memory_router
+from routers.memory_audit import router as memory_audit_router
 from routers.memory_facts import router as memory_facts_router
 from routers.n8n import router as n8n_router
 from routers.notes_tasks import router as notes_tasks_router
@@ -216,6 +217,7 @@ app.include_router(memory_router)
 # is operator-only, where the subsystem proxy above is agent-reachable under
 # ``_memory_admin_scope``.
 app.include_router(memory_facts_router)
+app.include_router(memory_audit_router)
 app.include_router(routines_router)
 app.include_router(notifications_router)
 app.include_router(tenants_router)
