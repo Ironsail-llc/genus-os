@@ -1262,3 +1262,41 @@ class TestUniversalEndpointProtocols:
             lane="interactive",
         )
         assert c85[0] == "endpoint/local-qwen4/Qwen4-35B-A3B"
+
+
+def test_model_input_windows_follow_the_selected_model(monkeypatch):
+    from robothor.engine.context_fit import fit_for
+    from robothor.engine.endpoints import endpoint_model_limits
+    from robothor.engine.model_registry import get_model_limits
+
+    spec = {
+        "id": "shared",
+        "protocol": "ollama",
+        "base_url": "http://localhost:11434",
+        "max_input_tokens": 32_768,
+        "models": ["team/long", "fallback"],
+        "model_max_input_tokens": {"team/long": 524_288, "unlisted": 65_536},
+    }
+    monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps([spec]))
+    declared = endpoint_model_limits()
+    for name, window in (("team/long", 524_288), ("fallback", 32_768), ("unlisted", 65_536)):
+        model = "endpoint/shared/" + name
+        assert get_model_limits(model).max_input_tokens == window
+        assert fit_for(model).window == window
+        if name in spec["models"]:
+            assert declared[model].max_input_tokens == window
+        kwargs = {}
+        apply_endpoint_kwargs(model, kwargs)
+        assert kwargs["num_ctx"] == window
+    assert get_endpoints()["shared"].max_input_tokens == 32_768
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "many", None, []])
+def test_invalid_model_input_window_keeps_endpoint_default(monkeypatch, bad):
+    from robothor.engine.model_registry import get_model_limits
+
+    spec = _sample_endpoints_payload()[0]
+    spec["model_max_input_tokens"] = {"bad": bad, "good": 12_000}
+    monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps([spec]))
+    assert get_model_limits("endpoint/local-qwen4/bad").max_input_tokens == 262_144
+    assert get_model_limits("endpoint/local-qwen4/good").max_input_tokens == 12_000
