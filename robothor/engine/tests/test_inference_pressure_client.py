@@ -159,6 +159,24 @@ async def test_pressure_from_real_json_and_sse_transport(monkeypatch, stream):
 
 
 @pytest.mark.asyncio
+async def test_caller_local_only_constraint_survives_hybrid_endpoint_translation(monkeypatch):
+    from robothor.engine.pooled_completion import acompletion
+
+    with PressureServer() as server:
+        model = _configure(monkeypatch, server.url, profile="hybrid", locality="self_hosted_cloud")
+        response = await acompletion(
+            model=model,
+            messages=[{"role": "user", "content": "hello"}],
+            extra_headers={"X-Inference-Local-Only": "true", "X-Trace": "synthetic"},
+        )
+        assert response is not None
+        wire = {key.lower(): value for key, value in server.requests[0]["headers"].items()}
+        assert wire.get("x-inference-local-only") == "true"
+        assert wire.get("x-trace") == "synthetic"
+    reset_endpoints_cache()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pressure,served", [("extreme", "local-model"), ("high", "other-model")])
 async def test_untrusted_or_wrong_model_header_is_ignored(monkeypatch, pressure, served):
     with PressureServer(pressure=pressure, served_model=served) as server:
