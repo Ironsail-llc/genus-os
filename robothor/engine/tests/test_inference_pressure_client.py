@@ -15,9 +15,12 @@ from robothor.engine.session import AgentSession
 
 
 class PressureServer:
-    def __init__(self, *, pressure: str = "high", served_model: str = "local-model") -> None:
+    def __init__(
+        self, *, pressure: str = "high", served_model: str = "local-model", complete: bool = True
+    ) -> None:
         self.pressure = pressure
         self.served_model = served_model
+        self.complete = complete
         self.requests: list[dict[str, Any]] = []
         server = self
 
@@ -35,11 +38,10 @@ class PressureServer:
                 if body.get("stream"):
                     self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
-                    for delta, finish in (
-                        ({"role": "assistant"}, None),
-                        ({"content": "ok"}, None),
-                        ({}, "stop"),
-                    ):
+                    events = [({"role": "assistant"}, None), ({"content": "ok"}, None)]
+                    if server.complete:
+                        events.append(({}, "stop"))
+                    for delta, finish in events:
                         chunk = {
                             "id": "stub",
                             "object": "chat.completion.chunk",
@@ -48,7 +50,10 @@ class PressureServer:
                             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
                         }
                         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
-                    self.wfile.write(b"data: [DONE]\n\n")
+                    if server.complete:
+                        self.wfile.write(b"data: [DONE]\n\n")
+                    else:
+                        self.wfile.write(b"data: {broken-json\n\n")
                 else:
                     payload = {
                         "id": "stub",
@@ -160,6 +165,18 @@ async def test_untrusted_or_wrong_model_header_is_ignored(monkeypatch, pressure,
         model = _configure(monkeypatch, server.url)
         session = AgentSession("test-agent", tenant_id="test-tenant")
         assert await LLMClient()._call_llm(
+            [{"role": "user", "content": "hello"}], [model], [], session=session
+        )
+        assert session.fresh_inference_pressure() is None
+    reset_endpoints_cache()
+
+
+@pytest.mark.asyncio
+async def test_incomplete_stream_never_sets_pressure(monkeypatch):
+    with PressureServer(complete=False) as server:
+        model = _configure(monkeypatch, server.url)
+        session = AgentSession("test-agent", tenant_id="test-tenant")
+        await LLMClient()._call_llm_streaming(
             [{"role": "user", "content": "hello"}], [model], [], session=session
         )
         assert session.fresh_inference_pressure() is None
