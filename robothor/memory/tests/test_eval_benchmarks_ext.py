@@ -304,7 +304,7 @@ class TestOpenAICompatibleEndpointConfig:
     @pytest.mark.parametrize(
         "api_base",
         [
-            "https://user:secret@gateway.example.invalid/v1",
+            "https://user:secret@example.com/v1",
             "https://gateway.example.invalid/v1?api_key=secret",
             "https://gateway.example.invalid/v1#secret",
         ],
