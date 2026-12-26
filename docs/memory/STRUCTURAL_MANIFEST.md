@@ -47,7 +47,8 @@ such as named pipes, hidden and known secret paths, and citations outside
 `repos/`. It reads at most 256 KiB per
 source file and 1 MiB for the manifest, with at most 64 records. An expired,
 changed or missing citation marks its record stale. Output never includes
-summaries or source bytes.
+summaries or source bytes. Record IDs must be opaque identifiers without spaces
+or free text because stale IDs appear in the command output.
 
 This release adds the **validation tool only**. Scoped agent retrieval and
 automatic ingestion require separate authorization and release review.

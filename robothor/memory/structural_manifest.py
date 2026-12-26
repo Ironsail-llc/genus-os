@@ -28,6 +28,7 @@ from robothor.memory.structural import (
 )
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_ID = re.compile(r"[A-Za-z0-9_.:-]{1,200}\Z")
 _SCOPED = re.compile(r"(?:agent|person|user|workspace):[A-Za-z0-9][A-Za-z0-9_.:-]*\Z")
 _MAX_SOURCE_BYTES = 256 * 1024
 _MAX_MANIFEST_BYTES = 1 * 1024 * 1024
@@ -160,6 +161,8 @@ class StructuralManifestProvider:
             if not isinstance(entry, dict):
                 raise ValueError("structural record must be an object")
             rid = _text(entry.get("id"), "id", 200)
+            if not _ID.fullmatch(rid):
+                raise ValueError("structural record id must be an opaque identifier")
             if rid in records:
                 raise ValueError("duplicate structural record id")
             scope = entry.get("scope")
