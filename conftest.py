@@ -355,3 +355,13 @@ def _fresh_permission_and_stop_caches():
     yield
     permissions.invalidate_permission_cache()
     controls.invalidate_stop_cache()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_embedding_cache():
+    """Never let one test's cached embedding answer the next test."""
+    from robothor.llm.ollama import reset_embedding_cache
+
+    reset_embedding_cache()
+    yield
+    reset_embedding_cache()

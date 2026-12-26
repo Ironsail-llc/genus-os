@@ -30,6 +30,7 @@ import logging
 import math
 import os
 import random
+import threading
 import time
 from collections import OrderedDict
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -1006,23 +1007,38 @@ async def analyze_image(
 EMBED_CACHE_MAX_ENTRIES = 512
 EMBED_CACHE_TTL_SECONDS = 300.0
 _EmbedCacheKey = tuple[str, str, str, str, str, str, str, bytes]
+
+
+class _InflightEmbed:
+    """Singleflight task plus active waiter count on one event loop."""
+
+    __slots__ = ("task", "waiters")
+
+    def __init__(self, task: asyncio.Task[tuple[float, ...]]) -> None:
+        self.task = task
+        self.waiters = 0
+
+
 _embed_cache: OrderedDict[_EmbedCacheKey, tuple[float, tuple[float, ...]]] = OrderedDict()
-_embed_inflight: dict[tuple[int, _EmbedCacheKey], asyncio.Task[tuple[float, ...]]] = {}
+_embed_cache_lock = threading.Lock()
+_embed_inflight: dict[tuple[int, _EmbedCacheKey], _InflightEmbed] = {}
 _embed_cache_transport: object = None
 
 
 def reset_embedding_cache() -> None:
     """Clear the in-process embedding cache (for tests and isolated runs)."""
     global _embed_cache_transport
-    _embed_cache.clear()
-    _embed_cache_transport = _transport
+    with _embed_cache_lock:
+        _embed_cache.clear()
+        _embed_cache_transport = _transport
 
 
 def _sync_embed_cache_transport() -> None:
     global _embed_cache_transport
-    if _transport is not _embed_cache_transport:
-        _embed_cache.clear()
-        _embed_cache_transport = _transport
+    with _embed_cache_lock:
+        if _transport is not _embed_cache_transport:
+            _embed_cache.clear()
+            _embed_cache_transport = _transport
 
 
 def _embed_cache_key(text: str, model_name: str) -> _EmbedCacheKey:
@@ -1050,24 +1066,26 @@ def _embed_cache_key(text: str, model_name: str) -> _EmbedCacheKey:
 
 
 def _embed_cache_get(key: _EmbedCacheKey) -> tuple[float, ...] | None:
-    entry = _embed_cache.get(key)
-    if entry is None:
-        return None
-    expires_at, vector = entry
-    if time.monotonic() >= expires_at:
-        _embed_cache.pop(key, None)
-        return None
-    _embed_cache.move_to_end(key)
-    return vector
+    with _embed_cache_lock:
+        entry = _embed_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, vector = entry
+        if time.monotonic() >= expires_at:
+            _embed_cache.pop(key, None)
+            return None
+        _embed_cache.move_to_end(key)
+        return vector
 
 
 def _embed_cache_put(key: _EmbedCacheKey, vector: tuple[float, ...]) -> None:
     if EMBED_CACHE_MAX_ENTRIES <= 0 or EMBED_CACHE_TTL_SECONDS <= 0:
         return
-    _embed_cache[key] = (time.monotonic() + EMBED_CACHE_TTL_SECONDS, vector)
-    _embed_cache.move_to_end(key)
-    while len(_embed_cache) > EMBED_CACHE_MAX_ENTRIES:
-        _embed_cache.popitem(last=False)
+    with _embed_cache_lock:
+        _embed_cache[key] = (time.monotonic() + EMBED_CACHE_TTL_SECONDS, vector)
+        _embed_cache.move_to_end(key)
+        while len(_embed_cache) > EMBED_CACHE_MAX_ENTRIES:
+            _embed_cache.popitem(last=False)
 
 
 async def _fetch_validated_embedding(
@@ -1118,23 +1136,35 @@ async def get_embedding_async(
 
     loop = asyncio.get_running_loop()
     inflight_key = (id(loop), cache_key)
-    task = _embed_inflight.get(inflight_key)
-    if task is None or task.done():
+    entry = _embed_inflight.get(inflight_key)
+    if entry is None or entry.task.done() or entry.waiters <= 0:
         current_transport = _transport
         task = loop.create_task(
             _fetch_validated_embedding(text, model_name, max_retries, cache_key, current_transport)
         )
-        _embed_inflight[inflight_key] = task
+        entry = _InflightEmbed(task)
+        _embed_inflight[inflight_key] = entry
 
-        def _cleanup(done_task: asyncio.Task[tuple[float, ...]]) -> None:
-            if _embed_inflight.get(inflight_key) is done_task:
+        def _cleanup(
+            done_task: asyncio.Task[tuple[float, ...]],
+            _entry: _InflightEmbed = entry,
+        ) -> None:
+            if _embed_inflight.get(inflight_key) is _entry:
                 _embed_inflight.pop(inflight_key, None)
             if not done_task.cancelled():
                 done_task.exception()
 
         task.add_done_callback(_cleanup)
 
-    return list(await asyncio.shield(task))
+    entry.waiters += 1
+    try:
+        return list(await asyncio.shield(entry.task))
+    except asyncio.CancelledError:
+        if entry.waiters <= 1 and not entry.task.done():
+            entry.task.cancel()
+        raise
+    finally:
+        entry.waiters -= 1
 
 
 async def _embed_single_call(text: str, model_name: str, max_retries: int) -> list[float]:
