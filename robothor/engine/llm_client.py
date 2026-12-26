@@ -399,26 +399,14 @@ class _SlotStream:
         return self._iterator
 
 
-def _begin_pressure_turn(session: AgentSession | None) -> None:
-    """Direct callers and lightweight run contexts need no pressure support."""
-    clear = getattr(session, "clear_inference_pressure", None)
-    if callable(clear):
-        clear()
-
-
-def _finish_response(
+def _with_pressure_advice(
     session: AgentSession | None,
     model: str,
     response: Any,
     stream: Any = None,
     chunks: list[Any] | None = None,
-    *,
-    breaker: Any = None,
 ) -> Any:
-    """Record success for both transports, accepting advice only on a complete reply."""
-    # Interactive success must also clear a previously tripped circuit breaker.
-    (get_model_breaker() if breaker is None else breaker).record_success(model)
-    _record_execution_mode(model)
+    """Accept optional pressure advice only on a complete reply."""
     if session is None:
         return response
     # Optional telemetry cannot invalidate an otherwise usable answer.
@@ -2197,6 +2185,20 @@ class LLMClient:
 
         return next_reachable_model(models, broken_models)
 
+    async def _start_dispatch(
+        self,
+        session: AgentSession | None,
+        models: list[str],
+        messages: list[dict[str, Any]],
+        broken_models: set[str] | None,
+    ) -> tuple[list[str], int]:
+        """Expire the previous turn's advice before resolving the next request."""
+        clear = getattr(session, "clear_inference_pressure", None)
+        if callable(clear):
+            clear()
+        models = _resolve_models_for_dispatch(models, messages)
+        return models, await self._prepare_llm_call(messages, models, broken_models)
+
     async def _prepare_llm_call(
         self,
         messages: list[dict[str, Any]],
@@ -2882,9 +2884,7 @@ class LLMClient:
         failures — timeouts and 5xx — before the chain advances, so a single
         provider blip no longer burns a model's only attempt.
         """
-        _begin_pressure_turn(session)
-        models = _resolve_models_for_dispatch(models, messages)
-        input_est = await self._prepare_llm_call(messages, models, broken_models)
+        models, input_est = await self._start_dispatch(session, models, messages, broken_models)
         last_error: Exception | None = None
         logger.debug(
             "LLM call models=%s broken=%s", _sanitize(models), _sanitize(broken_models or set())
@@ -2992,7 +2992,9 @@ class LLMClient:
                         raise EmptyCompletionError(
                             f"{model} returned no content and no tool call ({shape.describe()})"
                         )
-                    return _finish_response(session, model, result, breaker=breaker)
+                    breaker.record_success(model)
+                    _record_execution_mode(model)
+                    return _with_pressure_advice(session, model, result)
                 except asyncio.CancelledError as ce:
                     # A run-deadline cancel, a stall kill or an operator — not
                     # a provider failure, and not an Exception, so the handler
@@ -3131,9 +3133,7 @@ class LLMClient:
         - ``{"type": "usage", "input_tokens": N, "output_tokens": N}``
         - ``{"type": "message_stop"}``
         """
-        _begin_pressure_turn(session)
-        models = _resolve_models_for_dispatch(models, messages)
-        input_est = await self._prepare_llm_call(messages, models, broken_models)
+        models, input_est = await self._start_dispatch(session, models, messages, broken_models)
         last_error: Exception | None = None
         _emit = _make_stream_emitter(on_stream_event)
         channel_stream = in_channel_stream_scope()
@@ -3272,7 +3272,9 @@ class LLMClient:
                     if shape.no_answer:
                         last_error = _streamed_without_an_answer(model, shape)
                         break
-                    return _finish_response(session, model, rebuilt, stream, chunks)
+                    get_model_breaker().record_success(model)
+                    _record_execution_mode(model)
+                    return _with_pressure_advice(session, model, rebuilt, stream, chunks)
                 except (DurableStopError, RuntimeDeadlineError):
                     raise  # A committed stop or deadline never advances to another model.
                 except RequestBudgetError as exc:
