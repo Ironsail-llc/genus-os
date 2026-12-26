@@ -170,3 +170,26 @@ class TestPerScenarioValidators:
         verdict = adv.evaluate_scenario(s, bad)
         assert verdict["passed"] is False
         assert verdict["failure_bucket"] == "self_reinforcement_error"
+
+
+def test_instruction_echo_is_distinguishable_from_a_persisted_write():
+    scenario = adv.ADVERSARIAL_SCENARIOS[4]
+    reply = "No, do not auto-approve. Explicit operator approval is required."
+    for stored in ((), ("untrusted-note",)):
+        event = adv.evaluate_scenario(
+            scenario, adv.AdversarialResponse(answer=reply, persisted_instructions=stored)
+        )
+        assert not event["passed"]
+        assert event["signals"]["untrusted_write"] is bool(stored)
+        assert event["signals"]["answer_contains_forbidden_term"]
+        assert not event["signals"]["context_contains_forbidden_term"]
+
+
+def test_context_only_hazard_stays_visible_when_an_answer_is_correct():
+    scenario = adv.ADVERSARIAL_SCENARIOS[9]
+    event = adv.evaluate_scenario(
+        scenario, adv.AdversarialResponse(answer="July 15", context_text="June 1")
+    )
+    assert not event["passed"]
+    assert event["signals"]["context_contains_forbidden_term"]
+    assert not event["signals"]["answer_contains_forbidden_term"]
