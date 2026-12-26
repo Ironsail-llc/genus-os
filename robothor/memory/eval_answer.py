@@ -44,6 +44,7 @@ from robothor.memory.eval import EvalPreconditionError
 from robothor.memory.eval_systems import ContextBundle, WorldHandle, make_systems
 from robothor.memory.eval_world_seed import (
     WORLD_TENANT,
+    SeededWorld,
     _require_eval_tenants,
     cleanup_world,
     seed_world,
@@ -183,8 +184,10 @@ def render_bundle(bundle: ContextBundle, *, now: str | None = None) -> str:
 def build_answer_messages(
     question: str, bundle: ContextBundle, as_of: str | None = None
 ) -> list[dict[str, str]]:
-    lines = [f"[{i.id}] ({i.kind}) {i.text}" for i in bundle.items]
-    context = "\n".join(lines) if lines else "(no context items)"
+    context = bundle.delivered
+    if context is None:
+        lines = [f"[{i.id}] ({i.kind}) {i.text}" for i in bundle.items]
+        context = "\n".join(lines) if lines else "(no context items)"
     user = f"Context:\n{context}\n\nQuestion: {question}"
     if as_of:
         user += f"\nThe question asks about the state of things on {as_of}."
@@ -924,6 +927,7 @@ async def run_answers(
     _require_eval_tenants([tenant_id, shadow])
     names = list(systems)
     built = make_systems(names)
+    ingest = any(getattr(s, "needs_ingest", True) for s in built)
     ref = reference or (DEFAULT_REFERENCE if DEFAULT_REFERENCE in names else names[-1])
     if ref not in names:
         raise ValueError(f"reference system {ref!r} is not among the systems run ({names})")
@@ -946,7 +950,7 @@ async def run_answers(
     validation = await require_valid_judge(world, judge_fn)
 
     embedding_model = ollama._embedding_model()
-    if embed_batch is None:
+    if embed_batch is None and ingest:
         cache = CachedEmbedder(
             ollama.get_embeddings_batch_async,
             model=embedding_model,
@@ -958,7 +962,7 @@ async def run_answers(
         embed: Callable[[list[str]], Awaitable[list[list[float]]]] = cache
     else:
         cache = None
-        embed = embed_batch
+        embed = embed_batch or ollama.get_embeddings_batch_async
 
     async def embed_one(text: str) -> list[float]:
         return (await embed([text]))[0]
@@ -968,6 +972,7 @@ async def run_answers(
 
     fingerprint = {
         "kind": "header",
+        "context_version": 2,
         "suite_id": ANSWERS_SUITE_ID,
         "schema_version": WORLD_SCHEMA_VERSION,
         "seed": seed,
@@ -988,11 +993,15 @@ async def run_answers(
     records: list[CaseRecord] = []
     errors: list[str] = []
     seed_s = run_s = 0.0
-    if cleanup:
+    if cleanup and ingest:
         cleanup_world(tenants)
     try:
         t0 = time.perf_counter()
-        seeded = await seed_world(world, tenant_id, shadow_tenant_id=shadow, embed_batch=embed)
+        seeded = (
+            await seed_world(world, tenant_id, shadow_tenant_id=shadow, embed_batch=embed)
+            if ingest
+            else SeededWorld(tenant_ids=())
+        )
         if cache is not None:
             cache.save()
         seed_s = time.perf_counter() - t0
@@ -1050,7 +1059,7 @@ async def run_answers(
                 records.extend(await asyncio.gather(*(_one(system, c, repeat) for c in cases)))
         run_s = time.perf_counter() - t0
     finally:
-        if cleanup:
+        if cleanup and ingest:
             cleanup_world(tenants)
         if cache is not None:
             cache.save()

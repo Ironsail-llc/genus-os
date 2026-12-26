@@ -25,6 +25,7 @@ provider reports for each call.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -142,22 +143,74 @@ def _retire_if_credential_failure(model: str, key: str, exc: Exception) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class EndpointConfig:
+    """Reproducible OpenAI-compatible endpoint, pinned model, and sampling config.
+
+    Credentials are referenced by environment variable name only (``api_key_env``)
+    and never serialized into fingerprints, logs, caches, or reports.
+    """
+
+    model: str
+    api_base: str | None = None
+    api_key_env: str | None = None
+    temperature: float | None = 0.0
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    presence_penalty: float | None = None
+    repetition_penalty: float | None = None
+    seed: int | None = None
+    reasoning_effort: str | None = None
+    max_tokens: int | None = None
+    extra_body: dict[str, Any] = field(default_factory=dict)
+
+    def to_fingerprint(self) -> dict[str, Any]:
+        """Credential-free dict safe for cache keys, progress headers, and reports."""
+        fp: dict[str, Any] = {
+            "model": self.model,
+            "api_base": self.api_base,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "min_p": self.min_p,
+            "presence_penalty": self.presence_penalty,
+            "repetition_penalty": self.repetition_penalty,
+            "seed": self.seed,
+            "reasoning_effort": self.reasoning_effort,
+            "max_tokens": self.max_tokens,
+        }
+        if self.extra_body:
+            fp["extra_body"] = dict(self.extra_body)
+        return {k: v for k, v in fp.items() if v is not None}
+
+
 async def hosted_chat(
     messages: list[dict[str, str]],
     *,
     model: str,
-    temperature: float = 0.0,
+    temperature: float | None = 0.0,
     max_tokens: int = 512,
     think: bool = False,
+    api_base: str | None = None,
+    api_key_env: str | None = None,
+    top_p: float | None = None,
+    top_k: int | None = None,
+    min_p: float | None = None,
+    presence_penalty: float | None = None,
+    repetition_penalty: float | None = None,
+    seed: int | None = None,
+    reasoning_effort: str | None = None,
+    extra_body: dict[str, Any] | None = None,
     **_ignored: Any,
 ) -> Any:
-    """One hosted chat completion; returns ``eval_bench.ChatResult``.
+    """One hosted or OpenAI-compatible chat completion; returns ``eval_bench.ChatResult``.
 
     A reasoning model takes no sampling temperature and gets
     ``REASONING_HEADROOM`` on top of ``max_tokens`` (``think`` is a local
     switch and is ignored: a hosted model reasons as its provider runs it).
-    Rate limits and transient server errors back off exponentially; anything
-    else raises.
+    Sampling parameters and ``reasoning_effort`` are forwarded cleanly for
+    reproducible evaluation runs without ever logging credentials.
     """
     import litellm
 
@@ -166,15 +219,40 @@ async def hosted_chat(
     kwargs: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": max_tokens}
     if is_reasoning(model):
         kwargs["max_tokens"] = max_tokens + REASONING_HEADROOM
-    else:
+    elif temperature is not None:
         kwargs["temperature"] = temperature
+    if top_p is not None:
+        kwargs["top_p"] = top_p
+    if presence_penalty is not None:
+        kwargs["presence_penalty"] = presence_penalty
+    if seed is not None:
+        kwargs["seed"] = seed
+    if reasoning_effort is not None:
+        kwargs["reasoning_effort"] = reasoning_effort
+
+    merged_extra: dict[str, Any] = dict(extra_body or {})
+    if top_k is not None:
+        merged_extra["top_k"] = top_k
+    if min_p is not None:
+        merged_extra["min_p"] = min_p
+    if repetition_penalty is not None:
+        merged_extra["repetition_penalty"] = repetition_penalty
+    if merged_extra:
+        kwargs["extra_body"] = merged_extra
+
     from robothor.engine.key_pool import api_key_for_model
     from robothor.settings.env import process_env_get
 
-    base = process_env_get("OPENAI_API_BASE", None) or process_env_get("OPENAI_BASE_URL", None)
+    base = (
+        api_base
+        or process_env_get("OPENAI_API_BASE", None)
+        or process_env_get("OPENAI_BASE_URL", None)
+    )
     if base:
         kwargs["api_base"] = base
-    key = api_key_for_model(model)
+    key: str | None = (
+        process_env_get(api_key_env, None) if api_key_env else api_key_for_model(model)
+    )
     if key is not None:
         kwargs["api_key"] = key
     gate = _gate_for_loop()
@@ -190,7 +268,11 @@ async def hosted_chat(
             # does not refill an account, and the next call rotates. With no
             # pooled key left (litellm read the environment), a spent account
             # still raises at once.
-            if key is not None and _retire_if_credential_failure(model, key, exc):
+            if (
+                key is not None
+                and not api_key_env
+                and _retire_if_credential_failure(model, key, exc)
+            ):
                 raise
             if _out_of_credit(exc):
                 raise
@@ -206,7 +288,41 @@ async def hosted_chat(
         spend: float | None = cost_usd(model, tin, tout)
     except ValueError:
         spend = None
-    return ChatResult(text, tin, tout, spend)
+    return ChatResult(text, tin, tout, spend, str(getattr(response, "model", "") or ""))
+
+
+def make_endpoint_chat(config: EndpointConfig) -> Callable[..., Awaitable[Any]]:
+    """Build a chat callable pinned to an :class:`EndpointConfig`."""
+
+    async def _call(
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int = 512,
+        think: bool = False,
+        **extra: Any,
+    ) -> Any:
+        return await hosted_chat(
+            messages,
+            model=model or config.model,
+            temperature=config.temperature if temperature is None else temperature,
+            max_tokens=config.max_tokens if config.max_tokens is not None else max_tokens,
+            think=think,
+            api_base=config.api_base,
+            api_key_env=config.api_key_env,
+            top_p=config.top_p,
+            top_k=config.top_k,
+            min_p=config.min_p,
+            presence_penalty=config.presence_penalty,
+            repetition_penalty=config.repetition_penalty,
+            seed=config.seed,
+            reasoning_effort=config.reasoning_effort,
+            extra_body=config.extra_body or None,
+            **extra,
+        )
+
+    return _call
 
 
 def chat_for(model: str) -> Callable[..., Awaitable[Any]]:

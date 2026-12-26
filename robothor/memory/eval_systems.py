@@ -26,8 +26,9 @@ Built in:
                             defaults, as the conversation's owner, after the product's
                             retention as of the question date; the answer model reads the
                             tool message itself
-    evidence_only           a bound, no retrieval: the question's evidence sessions, whole,
-                            in date order (the answering step's ceiling)
+    no_memory               answer with an empty context
+    evidence_only           primary world supports, or whole evidence sessions in
+                            date order on an imported benchmark
     full_history            a bound, no retrieval: every session of the history, whole
 
 Tokens are estimated with the repo's ``block_budget.estimate_tokens``
@@ -42,6 +43,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from robothor.memory.block_budget import _CHARS_PER_TOKEN
@@ -95,9 +97,13 @@ class ContextBundle:
     #: The exact text the answer model is handed, when the system produces it
     #: itself (a tool message); None to render the items.
     delivered: str | None = None
+    #: Benchmark setup work, excluded from the product tool-call duration.
+    maintenance_ms: float = 0.0
 
     @property
     def tokens(self) -> int:
+        if self.delivered is not None:
+            return estimate_tokens(self.delivered)
         return sum(i.tokens for i in self.items)
 
 
@@ -182,6 +188,16 @@ class WorldHandle:
         _require_eval_tenants([self.tenant_id, self.shadow_tenant_id])
         self._fact_by_db = {v: k for k, v in self.seeded.fact_ids.items()}
         self._turn_by_msg = {v: k for k, v in self.seeded.turn_message_ids.items()}
+
+    @cached_property
+    def primary_sources(self) -> dict[str, tuple[str, str]]:
+        """Index original evidence once per world. Never index labels or the shadow tenant."""
+        sources = {f.id: ("fact", f.text) for f in self.world.facts}
+        for conv in self.world.conversations:
+            for session in conv.sessions:
+                for turn in session.turns:
+                    sources[turn.id] = ("turn", _turn_text(turn.at, turn.role, turn.text))
+        return sources
 
     def fact_id(self, db_id: int) -> str | None:
         return self._fact_by_db.get(int(db_id))
@@ -682,7 +698,8 @@ class SearchMemoryToolSystem:
     segment. Before the call the product's own nightly retention
     (``segments.cleanup_stale_segments``) runs as of the question's date, so
     segments older than ``SEGMENT_RETENTION_DAYS`` before it are gone. The
-    answer model is handed the tool message an agent session builds from the
+    maintenance duration is recorded separately from the tool-call duration.
+    The answer model is handed the tool message an agent session builds from the
     result (``AgentSession.record_tool_call``: redacted, JSON, wrapped as
     untrusted content), unchanged. The token budget is ignored.
 
@@ -706,13 +723,16 @@ class SearchMemoryToolSystem:
         from robothor.engine.tools.handlers import memory as tool_memory
         from robothor.memory import segments
 
-        started = time.perf_counter()
         tenant = world_handle.tenant_id
         as_of = _question_date(case)
+        maintenance_ms = 0.0
         if as_of is not None:
+            maintenance_started = time.perf_counter()
             days = segments.SEGMENT_RETENTION_DAYS + max(0, (_utc_now() - as_of).days)
             with tenant_scope(tenant):
                 await asyncio.to_thread(segments.cleanup_stale_segments, days, tenant)
+            maintenance_ms = (time.perf_counter() - maintenance_started) * 1000
+        started = time.perf_counter()
         reader = getattr(world_handle.seeded, "reader_person_id", None)
         ctx = ToolContext(
             agent_id="memory-eval",
@@ -749,7 +769,24 @@ class SearchMemoryToolSystem:
             abstained=not items,
             retrieval_ms=(time.perf_counter() - started) * 1000,
             delivered=delivered,
+            maintenance_ms=maintenance_ms,
         )
+
+
+class NoMemorySystem:
+    """A closed-book control for either benchmark family."""
+
+    equal_budget = False
+    needs_ingest = False
+    name = "no_memory"
+
+    def from_benchmark(self, bench: Any, q: Any) -> ContextBundle:
+        return ContextBundle(self.name, (), None, False, True, 0.0)
+
+    async def retrieve(
+        self, case: Case, *, world_handle: WorldHandle, token_budget: int
+    ) -> ContextBundle:
+        return self.from_benchmark(None, None)
 
 
 class BenchmarkBoundSystem:
@@ -797,7 +834,18 @@ class BenchmarkBoundSystem:
     async def retrieve(
         self, case: Case, *, world_handle: WorldHandle, token_budget: int
     ) -> ContextBundle:
-        raise RuntimeError(f"{self.name} is built from the benchmark (from_benchmark)")
+        if not self.evidence_only:
+            raise RuntimeError("full_history requires an imported benchmark")
+        started = time.perf_counter()
+        want = dict.fromkeys(case.supporting_ids)
+        sources = world_handle.primary_sources
+        if want.keys() - sources.keys():
+            raise ValueError(f"missing primary world support for {case.id}")
+        items = []
+        for rank, key in enumerate(want, start=1):
+            kind, text = sources[key]
+            items.append(ContextItem(key, kind, text, estimate_tokens(text), rank))
+        return _bundle(self.name, tuple(items), None, False, started)
 
 
 # --------------------------------------------------------------------------- #
@@ -816,6 +864,7 @@ _REGISTRY: dict[str, Callable[[], MemorySystem]] = {
     "full_context": FullContextSystem,
     "full_context_unbounded": lambda: FullContextSystem(unbounded=True),
     "search_memory_tool": SearchMemoryToolSystem,
+    "no_memory": NoMemorySystem,
     "evidence_only": lambda: BenchmarkBoundSystem(evidence_only=True),
     "full_history": lambda: BenchmarkBoundSystem(evidence_only=False),
 }

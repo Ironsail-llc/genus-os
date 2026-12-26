@@ -740,6 +740,7 @@ def _bundle_to_row(bundle: ContextBundle, dates: dict[str, str]) -> dict[str, An
         "budget": bundle.budget,
         "equal_budget": bundle.equal_budget,
         "retrieval_ms": bundle.retrieval_ms,
+        "maintenance_ms": bundle.maintenance_ms,
         **({"delivered": bundle.delivered} if bundle.delivered is not None else {}),
     }
 
@@ -807,6 +808,7 @@ def bundle_from_row(row: dict[str, Any]) -> ContextBundle:
         equal_budget=bool(row.get("equal_budget", True)),
         abstained=not items,
         retrieval_ms=float(row.get("retrieval_ms") or 0.0),
+        maintenance_ms=float(row.get("maintenance_ms") or 0.0),
     )
 
 
@@ -823,6 +825,7 @@ class ChatResult:
     input_tokens: int
     output_tokens: int
     cost_usd: float | None = None
+    served_model: str = ""
 
 
 def _as_result(raw: Any, prompt: str) -> ChatResult:
@@ -848,6 +851,22 @@ def answer_prompt(
         text, key = bd.locomo_question_text(q)
         speakers = bench.histories[q.history_id].speakers
         return bd.locomo_answer_prompt(speakers, items, text, q), key, bd.LOCOMO_ANSWER_MAX_TOKENS
+    if bench.name == "longmemeval_v2":
+        from robothor.memory.eval_benchmarks_ext import longmemeval_v2_answer_prompt
+
+        return (
+            longmemeval_v2_answer_prompt(q.question, q.as_of, items),
+            None,
+            LONGMEMEVAL_ANSWER_MAX_TOKENS,
+        )
+    if bench.name == "ama_bench":
+        from robothor.memory.eval_benchmarks_ext import ama_bench_answer_prompt
+
+        return ama_bench_answer_prompt(q.question, items), None, LONGMEMEVAL_ANSWER_MAX_TOKENS
+    if bench.name == "nolima":
+        from robothor.memory.eval_benchmarks_ext import nolima_answer_prompt
+
+        return nolima_answer_prompt(q.question, items), None, LONGMEMEVAL_ANSWER_MAX_TOKENS
     return (
         bd.longmemeval_answer_prompt(q.question, q.as_of, items),
         None,
@@ -864,7 +883,7 @@ def answer_prompt_for(
     (``eval_answer.render_bundle``), so the benchmark reads recall the way
     every other answer surface does; the official template wraps it.
     """
-    if bench.name == "locomo":
+    if bench.name in ("locomo", "ama_bench", "nolima"):
         return answer_prompt(bench, q, _prompt_items(ctx))
     from robothor.memory import eval_answer
 
@@ -874,6 +893,14 @@ def answer_prompt_for(
         if delivered is not None
         else eval_answer.render_bundle(bundle_from_row(ctx), now=q.as_of)
     )
+    if bench.name == "longmemeval_v2":
+        from robothor.memory.eval_benchmarks_ext import longmemeval_v2_answer_prompt
+
+        return (
+            longmemeval_v2_answer_prompt(q.question, q.as_of, _prompt_items(ctx), history=history),
+            None,
+            LONGMEMEVAL_ANSWER_MAX_TOKENS,
+        )
     return (
         bd.longmemeval_answer_prompt(q.question, q.as_of, _prompt_items(ctx), history=history),
         None,
@@ -911,11 +938,20 @@ def _retrieval_order(s: Any, q: bd.BenchQuestion) -> tuple[bool, str]:
 
 
 def _answer_key(
-    ctx: dict[str, Any], bench: bd.Benchmark, q: bd.BenchQuestion, model: str, *, prompt: str
+    ctx: dict[str, Any],
+    bench: bd.Benchmark,
+    q: bd.BenchQuestion,
+    model: str,
+    *,
+    prompt: str,
+    endpoint_fingerprint: dict[str, Any] | None = None,
 ) -> str:
     """The answer cache key: the context, the answer model, the reader prompt
-    version and the exact prompt, so a changed rendering is answered again."""
+    version and the exact prompt, so a changed rendering or sampling config is
+    answered again."""
     digest = hashlib.sha256(prompt.encode()).hexdigest()[:16]
+    if endpoint_fingerprint:
+        return _key(ctx.get("key", ""), model, ANSWER_PROMPT_VERSION, digest, endpoint_fingerprint)
     return _key(ctx.get("key", ""), model, ANSWER_PROMPT_VERSION, digest)
 
 
@@ -1181,6 +1217,7 @@ async def run_benchmark(
     embed_batch: Callable[[list[str]], Awaitable[list[list[float]]]] | None = None,
     validate_judge: bool = True,
     extract_concurrency: int = 1,
+    endpoint_config: Any | None = None,
 ) -> dict[str, Any]:
     """Ingest each history once, ask every system every question on it, score."""
     (tenant,) = _require_eval_tenants([tenant_id])
@@ -1190,9 +1227,19 @@ async def run_benchmark(
     require_parity_supported(bench, names)
     built = make_systems(names)
     chosen = list(questions if questions is not None else bench.questions)
-    answer_model = answer_model or _default_local_model()
+    endpoint_fp = endpoint_config.to_fingerprint() if endpoint_config is not None else None
+    answer_model = answer_model or (
+        endpoint_config.model if endpoint_config is not None else _default_local_model()
+    )
     judge_model = judge_model or answer_model
-    answer_chat = chat or _default_chat(answer_model)
+    if chat is not None:
+        answer_chat = chat
+    elif endpoint_config is not None:
+        from robothor.memory.eval_hosted import make_endpoint_chat
+
+        answer_chat = make_endpoint_chat(endpoint_config)
+    else:
+        answer_chat = _default_chat(answer_model)
     judging_chat = judge_chat or chat or _default_chat(judge_model)
     ingest = ingest_fn or ingest_history
     clean = cleanup_fn or cleanup_bench
@@ -1217,21 +1264,21 @@ async def run_benchmark(
                 f"(each must be >= {VALIDATION_THRESHOLD:.0%}); {validation['failures'][:3]}"
             )
 
-    ledger = _Ledger(
-        progress_path,
-        {
-            "kind": "header",
-            "benchmark": bench.name,
-            "variant": bench.variant,
-            "sha256": bench.sha256,
-            "ingest_mode": ingest_mode,
-            "token_budget": token_budget,
-            "answer_model": answer_model,
-            "judge_model": judge_model,
-            "answer_prompt_version": ANSWER_PROMPT_VERSION,
-            "judge_version": BENCH_JUDGE_VERSION,
-        },
-    )
+    ledger_fp: dict[str, Any] = {
+        "kind": "header",
+        "benchmark": bench.name,
+        "variant": bench.variant,
+        "sha256": bench.sha256,
+        "ingest_mode": ingest_mode,
+        "token_budget": token_budget,
+        "answer_model": answer_model,
+        "judge_model": judge_model,
+        "answer_prompt_version": ANSWER_PROMPT_VERSION,
+        "judge_version": BENCH_JUDGE_VERSION,
+    }
+    if endpoint_fp is not None:
+        ledger_fp["endpoint_config"] = endpoint_fp
+    ledger = _Ledger(progress_path, ledger_fp)
     ledger.load()
 
     records: list[bd.BenchRecord] = []
@@ -1266,10 +1313,13 @@ async def run_benchmark(
         system: str, q: bd.BenchQuestion, ctx: dict[str, Any]
     ) -> bd.BenchRecord:
         prompt, cat5_key, max_tokens = answer_prompt_for(bench, q, ctx)
-        akey = _answer_key(ctx, bench, q, answer_model, prompt=prompt)
+        akey = _answer_key(
+            ctx, bench, q, answer_model, prompt=prompt, endpoint_fingerprint=endpoint_fp
+        )
         cached = cache.answers.get(akey) if cache.answers else None
         if cached is not None:
             answer, answer_ms = cached["answer"], float(cached["answer_ms"])
+            served_answer_model = str(cached.get("served_answer_model") or "")
         else:
             async with gate:
                 res, answer_ms = await _call(
@@ -1277,6 +1327,7 @@ async def run_benchmark(
                 )
             _use("answer", answer_model, res)
             answer = _clean_answer(res.text)
+            served_answer_model = res.served_model
             if cache.answers:
                 cache.answers.put(
                     akey,
@@ -1287,22 +1338,37 @@ async def run_benchmark(
                         "input_tokens": res.input_tokens,
                         "output_tokens": res.output_tokens,
                         "cost_usd": res.cost_usd,
+                        "served_answer_model": served_answer_model,
                     },
                 )
         judge_output, judge_ms = "", 0.0
         if bench.name == "locomo":
             pred = bd.locomo_cat5_answer(answer, cat5_key) if cat5_key else answer
             score = bd.locomo_score(q, pred)
+        elif bench.name == "ama_bench":
+            from robothor.memory.eval_benchmarks_ext import ama_bench_score
+
+            score = ama_bench_score(q, answer)
+        elif bench.name == "nolima":
+            from robothor.memory.eval_benchmarks_ext import nolima_score
+
+            score = nolima_score(q, answer)
         else:
             jkey = _key(akey, judge_model, BENCH_JUDGE_VERSION)
             jc = cache.judgements.get(jkey) if cache.judgements else None
             if jc is not None:
                 judge_output = jc["output"]
             else:
+                if bench.name == "longmemeval_v2":
+                    from robothor.memory.eval_benchmarks_ext import longmemeval_v2_judge_prompt
+
+                    jprompt = longmemeval_v2_judge_prompt(q, answer)
+                else:
+                    jprompt = bd.longmemeval_judge_prompt(q, answer)
                 async with gate:
                     jres, judge_ms = await _call(
                         judging_chat,
-                        bd.longmemeval_judge_prompt(q, answer),
+                        jprompt,
                         model=judge_model,
                         max_tokens=bd.LONGMEMEVAL_JUDGE_MAX_TOKENS,
                     )
@@ -1318,7 +1384,12 @@ async def run_benchmark(
                             "cost_usd": jres.cost_usd,
                         },
                     )
-            score = 1.0 if bd.longmemeval_label(judge_output) else 0.0
+            if bench.name == "longmemeval_v2":
+                from robothor.memory.eval_benchmarks_ext import longmemeval_v2_label
+
+                score = 1.0 if longmemeval_v2_label(judge_output) else 0.0
+            else:
+                score = 1.0 if bd.longmemeval_label(judge_output) else 0.0
         turns = answer_turn_evidence(q, ctx["items"])
         return bd.BenchRecord(
             system=system,
@@ -1328,6 +1399,7 @@ async def run_benchmark(
             score=score,
             tokens=_context_tokens(ctx),
             retrieval_ms=float(ctx.get("retrieval_ms") or 0.0),
+            maintenance_ms=float(ctx.get("maintenance_ms") or 0.0),
             answer_ms=answer_ms,
             judge_ms=judge_ms,
             answer=answer,
@@ -1336,6 +1408,7 @@ async def run_benchmark(
             answer_turn_recall=turns.recall,
             answer_turns_complete=turns.complete,
             reranker=str(ctx.get("reranker") or ""),
+            served_answer_model=served_answer_model,
         )
 
     def _error(system: str, q: bd.BenchQuestion, exc: Exception) -> bd.BenchRecord:
@@ -1508,6 +1581,7 @@ async def run_benchmark(
             "excluded_questions": len({e["question_id"] for e in excluded}),
             "progress_path": progress_path,
             "cache_dir": cache_dir,
+            **({"endpoint_config": endpoint_fp} if endpoint_fp is not None else {}),
         },
         "judge_validation": validation,
         "systems": summary,
@@ -1517,7 +1591,7 @@ async def run_benchmark(
         "timings": {"total_s": round(time.perf_counter() - started, 2)},
         "errors": errors,
         "excluded": excluded,
-        "records": [dataclasses.asdict(r) for r in records],
+        "records": [{**dataclasses.asdict(r), "split": split.get(r.question_id)} for r in records],
     }
 
 
@@ -1725,6 +1799,7 @@ def cell_mode(system: str, token_budget: int, ingest_mode: str) -> dict[str, Any
         "evidence_only": "not a retrieval: the question's evidence sessions, whole, in date "
         "order (the answering step's ceiling)",
         "full_history": "not a retrieval: the whole history in date order",
+        "no_memory": "the answer model receives an empty context",
         "keyword_only": "not a product path: Postgres full text over facts",
         "raw_verbatim": "not a product path: dense + keyword over raw turns",
         "full_context": "not a product path: the newest raw turns that fit the budget",
@@ -2075,7 +2150,7 @@ def _comparison_lines(report: dict[str, Any]) -> list[str]:
     ]
     for system, m in (report.get("systems") or {}).items():
         mode = (cells.get(system) or {}).get("mode", "harness-only")
-        retrieval = "no" if system in ("evidence_only", "full_history") else "yes"
+        retrieval = "no" if system in ("evidence_only", "full_history", "no_memory") else "yes"
         ov = m.get("overall") or {}
         lines.append(
             f"| this run | {system} ({mode}) | {p.get('answer_model')} | {p.get('judge_model')} | "

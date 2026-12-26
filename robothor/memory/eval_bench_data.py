@@ -38,7 +38,23 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-BENCHMARKS: tuple[str, ...] = ("longmemeval", "locomo")
+from robothor.memory.eval_benchmarks_ext import (
+    BENCHMARK_REGISTRY,
+    BenchmarkMeta,
+    list_benchmarks,
+    load_ama_bench,
+    load_longmemeval_v2,
+    load_nolima,
+)
+
+BENCHMARKS: tuple[str, ...] = tuple(BENCHMARK_REGISTRY.keys())
+
+__all__ = [
+    "BENCHMARKS",
+    "BENCHMARK_REGISTRY",
+    "BenchmarkMeta",
+    "list_benchmarks",
+]
 
 #: Seconds between consecutive turns of one session. The benchmarks date
 #: sessions, not turns; turns keep their order inside the session's minute
@@ -140,6 +156,10 @@ class BenchRecord:
     #: pair failed; fused order), ``unavailable`` (unscored rows),
     #: ``not_run``; empty in a record written before it was recorded.
     reranker: str = ""
+    #: Model identity reported by the answer provider; blank when unavailable.
+    served_answer_model: str = ""
+    #: Benchmark retention maintenance, excluded from retrieval_ms and product latency.
+    maintenance_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -331,6 +351,12 @@ def load_locomo(path: str | Path) -> Benchmark:
 def load_benchmark(name: str, path: str | Path) -> Benchmark:
     if name == "longmemeval":
         return load_longmemeval(path)
+    if name == "longmemeval_v2":
+        return load_longmemeval_v2(path)
+    if name == "ama_bench":
+        return load_ama_bench(path)
+    if name == "nolima":
+        return load_nolima(path)
     if name == "locomo":
         return load_locomo(path)
     raise ValueError(f"unknown benchmark {name!r} (supported: {', '.join(BENCHMARKS)})")
@@ -829,6 +855,7 @@ def _block(recs: Sequence[BenchRecord]) -> dict[str, Any]:
         "median_tokens": _percentile([float(r.tokens) for r in recs], 50) if n else 0.0,
         "retrieval_p50_ms": _percentile([r.retrieval_ms for r in recs], 50) if n else 0.0,
         "retrieval_p95_ms": _percentile([r.retrieval_ms for r in recs], 95) if n else 0.0,
+        "maintenance_p95_ms": _percentile([r.maintenance_ms for r in recs], 95) if n else 0.0,
         "answer_p50_ms": _percentile([r.answer_ms for r in recs], 50) if n else 0.0,
         "answer_p95_ms": _percentile([r.answer_ms for r in recs], 95) if n else 0.0,
     }
@@ -850,8 +877,13 @@ def summarise_bench(records: Sequence[BenchRecord], *, benchmark: str) -> dict[s
             for t in sorted({r.question_type for r in recs})
         }
         abst = [r for r in recs if r.abstention]
+        metric = (
+            BENCHMARK_REGISTRY[benchmark].scoring_mode
+            if benchmark in BENCHMARK_REGISTRY
+            else ("token_f1" if benchmark == "locomo" else "judge_accuracy")
+        )
         out[system] = {
-            "metric": "token_f1" if benchmark == "locomo" else "judge_accuracy",
+            "metric": metric,
             "overall": _block(recs),
             "by_type": by_type,
             "task_averaged": (
