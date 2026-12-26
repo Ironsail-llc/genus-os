@@ -11,8 +11,11 @@ Query parameters:
 |---|---|
 | `limit` | Page size, 1–100; default 50 |
 | `cursor` | `next_cursor` from the preceding page |
-| `target_id` | Events whose target or replacement has this ID |
-| `action` | Exact action such as `correct`, `forget`, or `propose_procedure` |
+| `target_id` | Opaque ID of an event target or its replacement |
+| `action` | `correct`, `forget`, `remember_rejected`, `propose_procedure` or `propose_procedure_rejected` |
+
+An unknown event code appears as `unknown`. Filters accept only the listed
+actions and opaque target IDs. Other values return HTTP 422.
 
 The response has `events`, `count`, and `next_cursor`. Events are ordered by
 descending audit ID. Pass `next_cursor` back until it is `null`; keyset

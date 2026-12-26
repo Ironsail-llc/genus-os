@@ -25,7 +25,9 @@ router = APIRouter(prefix="/api/audit", tags=["audit"])
 
 MAX_LIMIT = 100
 DEFAULT_LIMIT = 50
-_ACTION = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_ACTIONS = frozenset(
+    {"correct", "forget", "remember_rejected", "propose_procedure", "propose_procedure_rejected"}
+)
 _OPAQUE = r"(?:[0-9]{1,20}|[a-fA-F0-9]{12,64}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})"
 _TARGET = re.compile(rf"(?:(?:mem|proc|fact|segment|window)[:-])?{_OPAQUE}")
 _ACTOR = re.compile(rf"(?:(?:user|person|agent):)?{_OPAQUE}")
@@ -143,9 +145,9 @@ def list_memory_audit(
     tenant_id = str(request.state.auth.tenant_id)
     page = positive_int(limit, field="limit", maximum=MAX_LIMIT)
     after = positive_int(cursor, field="cursor") if cursor is not None else None
-    if target_id is not None and (not target_id or len(target_id) > 256):
-        raise HTTPException(status_code=422, detail="target_id must be 1–256 characters")
-    if action is not None and not _ACTION.fullmatch(action):
+    if target_id is not None and _target(target_id) is None:
+        raise HTTPException(status_code=422, detail="invalid target_id")
+    if action is not None and action not in _ACTIONS:
         raise HTTPException(status_code=422, detail="invalid action")
 
     rows = _fetch_page(
@@ -164,7 +166,7 @@ def list_memory_audit(
             "id": int(row["id"]),
             "target_id": _target(row.get("target_id")),
             "replacement_id": _target(row.get("replacement_id")),
-            "action": row["action"] if _ACTION.fullmatch(str(row["action"])) else "unknown",
+            "action": row["action"] if row.get("action") in _ACTIONS else "unknown",
             "payload": _safe_payload(row.get("payload")),
             "recorded_at": row["recorded_at"].isoformat()
             if hasattr(row["recorded_at"], "isoformat")
