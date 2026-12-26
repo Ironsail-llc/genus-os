@@ -79,7 +79,13 @@ def install_context(messages: list[dict[str, Any]], record: dict[str, Any]) -> N
             pass
     messages[0] = {
         **messages[0],
-        "content": prefix + MARKER + INSTRUCTION + json.dumps(record, ensure_ascii=False) + suffix,
+        "content": (
+            prefix
+            + MARKER
+            + INSTRUCTION
+            + json.dumps(record, ensure_ascii=False, sort_keys=True)
+            + suffix
+        ),
     }
 
 
