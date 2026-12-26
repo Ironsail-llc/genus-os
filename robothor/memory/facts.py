@@ -1353,6 +1353,11 @@ def _is_near_duplicate(
     return _near_duplicate_index(toks, kept_tokens, threshold) is not None
 
 
+def _has_record_code(tokens: frozenset[str]) -> bool:
+    # _norm_tokens emits lowercase ASCII letters and digits only.
+    return any(not word.isalpha() and not word.isdigit() for word in tokens)
+
+
 def _near_duplicate_index(
     toks: frozenset[str], kept_tokens: list[frozenset[str]], threshold: float = 0.75
 ) -> int | None:
@@ -1362,7 +1367,14 @@ def _near_duplicate_index(
             continue
         union = len(toks | kt)
         jac = len(toks & kt) / union if union else 0.0
-        if jac >= threshold or toks <= kt or kt <= toks:
+        if toks <= kt or kt <= toks:
+            return i
+        if jac >= threshold:
+            # A template can account for nearly all the words in two rules.
+            # When each names a different code, neither is a restatement.
+            # Check the differences so a common site code cannot hide this.
+            if _has_record_code(toks - kt) and _has_record_code(kt - toks):
+                continue
             return i
     return None
 
