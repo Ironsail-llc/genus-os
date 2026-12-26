@@ -98,3 +98,17 @@ A benchmark pass covers only the supplied cases. Validate resource use on
 complete trajectories, including background work and failures, before a
 release decision. Keep long-term user outcomes and deployment approval
 separate.
+
+## Check the reader before comparing retrieval
+
+For a synthetic development check, use `memory-eval --world --answers`
+with `--systems no_memory,evidence_only`. These two controls can run together
+without seeding the database. The first passes an empty context. The second
+passes the supporting facts and turns with their dates. It excludes the
+reference answer. Neither control observes the retrieval budget, so exclude
+both from comparisons between systems with the same budget.
+
+Run `search_memory_tool` separately to see the tool message that reaches the
+answer model. Start a new progress file if earlier results came from
+reconstructed database rows. These development checks do not replace the
+independent review of saved evidence.
