@@ -235,3 +235,110 @@ def test_candidate_correction_rate_must_be_a_number_not_a_boolean():
     result = diag.review_release_manifest(manifest)
     assert result["all_gates_passed"] is False
     assert any("adversarial" in reason for reason in result["reasons"])
+
+
+def test_bad_saved_shapes_report_a_failure_through_cli(tmp_path, capsys):
+    path = tmp_path / "invalid-shape.json"
+    args = _build_parser().parse_args(["memory-eval", "--release-manifest", str(path)])
+    for broken in (
+        {},
+        {"params": 1},
+        {"params": {"split_counts": "held_out"}},
+        {"params": {"systems": ["search_memory_tool"], "cells": {"search_memory_tool": ["bad"]}}},
+    ):
+        manifest = _complete_manifest()
+        manifest["baseline_report"] = broken
+        path.write_text(json.dumps(manifest))
+        assert cmd_memory_eval(args) == 2
+        assert "FAIL" in capsys.readouterr().out
+
+
+def _passing_manifest():
+    """Invented receipts exercise the full successful CLI and review path."""
+    import copy
+
+    from robothor.memory import eval_adversarial as adv
+
+    manifest = _complete_manifest()
+    base = manifest["baseline_report"]
+    base["params"]["code_version"] = "revision-0"
+    manifest["risk_events"]["baseline"] = copy.deepcopy(manifest["risk_events"]["baseline"])
+    for arm, score, tokens in (("baseline", 0, 100), ("candidate", 1, 70), ("evidence", 1, 100)):
+        system = "evidence_only" if arm == "evidence" else "search_memory_tool"
+        report = manifest[f"{arm}_report"]
+        for row in report["records"]:
+            row.update(score=score, tokens=tokens)
+        report["systems"][system]["overall"]["accuracy"] = float(score)
+    for event in manifest["risk_events"]["baseline"]:
+        event.update(confident_wrong=True, stale_error=True)
+    candidate = adv.run_adversarial_suite(adv.ReferenceMemoryEvaluator())
+    candidate.update(
+        evaluator_kind="candidate",
+        candidate_revision="revision-1",
+        model="local-model",
+        retrieval_path="fixture-product",
+        trace_sha256="b" * 64,
+    )
+    manifest["adversarial_report"] = candidate
+    manifest["baseline_adversarial_report"].update(
+        evaluator_kind="candidate",
+        candidate_revision="revision-0",
+        model="local-model",
+        retrieval_path="fixture-product",
+        trace_sha256="a" * 64,
+    )
+    return manifest
+
+
+def test_fully_paired_saved_bundle_passes_through_cli(tmp_path, capsys):
+    manifest = _passing_manifest()
+    result = diag.review_release_manifest(manifest)
+    assert result["all_gates_passed"] is True, result
+    path = tmp_path / "complete.json"
+    path.write_text(json.dumps(manifest))
+    args = _build_parser().parse_args(["memory-eval", "--release-manifest", str(path)])
+    assert cmd_memory_eval(args) == 0
+    assert capsys.readouterr().out.rstrip().endswith("PASS")
+
+
+def test_invalid_or_missing_provenance_cannot_enter_release_review():
+    for key, value in (
+        ("sha256", ""),
+        ("answer_model", ""),
+        ("judge_model", None),
+        ("split_seed", True),
+        ("token_budget", 0),
+    ):
+        manifest = _passing_manifest()
+        for arm in ("baseline", "candidate", "evidence"):
+            manifest[arm + "_report"]["params"][key] = value
+        assert not diag.review_release_manifest(manifest)["all_gates_passed"], key
+    manifest = _passing_manifest()
+    manifest["candidate_report"]["params"]["product_flags"]["env"]["MEMORY_RERANK_ENABLED"] = "0"
+    for row in manifest["candidate_report"]["records"]:
+        row["reranker"] = "not_run"
+    manifest["candidate_report"]["systems"]["search_memory_tool"]["overall"]["reranker"] = {
+        "not_run": 12
+    }
+    assert not diag.review_release_manifest(manifest)["all_gates_passed"]
+
+
+def test_a_callable_receiving_the_answer_key_is_not_a_proven_product():
+    from robothor.memory import eval_adversarial as adv
+
+    evaluator = adv.ReferenceMemoryEvaluator()
+    report = adv.run_adversarial_suite(
+        lambda case: evaluator(case), candidate_revision="revision-1"
+    )
+    assert report["evaluator_kind"] != "candidate"
+    for arm in ("baseline_adversarial_report", "adversarial_report"):
+        for key, value in (
+            ("model", "another-model"),
+            ("trace_sha256", "x"),
+            ("retrieval_path", ""),
+            ("candidate_revision", "different"),
+            ("evaluator_kind", "control"),
+        ):
+            manifest = _passing_manifest()
+            manifest[arm][key] = value
+            assert not diag.review_release_manifest(manifest)["all_gates_passed"], (arm, key)
