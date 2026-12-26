@@ -55,6 +55,14 @@ SANDBOX_DENIED_ERROR_TYPE = "sandbox_denied"
 #: counting refusals as failures paged "exec degraded all day" (2026-09-14).
 GUARDRAIL_BLOCKED_ERROR_TYPE = "guardrail_blocked"
 
+#: Refusal gates that mean "a control worked as designed on this run", not
+#: "this tool is broken". A call bounced by one of these is a *correct* refusal,
+#: so counting it toward tool-degradation pages the operator about a tool that
+#: is working fine. ``runtime`` is deliberately absent: a missing credential,
+#: socket, binary or path IS degradation and must still surface. Gate
+#: definitions live in robothor/engine/refusal.py.
+REFUSAL_GATES_NOT_DEGRADATION = ("role", "flag", "allowlist", "policy")
+
 #: systemd unit the engine runs as, without the ``.service`` suffix. A
 #: constant, not a setting: an operator who renames the unit has already had to
 #: edit the unit file the installer wrote, and declaring an env var would add a

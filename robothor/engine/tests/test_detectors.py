@@ -421,6 +421,83 @@ class TestCheckToolDegradationExcludesSandboxDenials:
         assert flagged[0]["tool_name"] == "write_file"
 
 
+
+class TestCheckToolDegradationExcludesCorrectRefusals:
+    """A refusal by a control working as designed is not a broken tool.
+
+    Measured 2026-12-11 12:03 ET: ``agent_tool_events`` carried
+    ``tool=read_file agent=main outcome=denied
+    error_type=allowlist.per_task_whitelist`` — a forked run reaching for a
+    tool its parent run had not granted it
+    (``robothor/engine/tools/dispatch.py`` "Per-task tool whitelist (Rip 1)").
+    ``check_tool_degradation`` counted those rows as failures and fired
+    "Tool degradation: read_file" for a tool that had answered correctly in
+    under 6 ms every single time.
+
+    ``tool_call_log.py:98`` writes every refusal as ``<gate>.<gate_name>``, so
+    the gate is the discriminator already sitting in the row. Every gate except
+    ``runtime`` means a control worked as designed; ``runtime`` (a missing
+    credential, socket, binary or path) IS degradation and stays counted.
+    """
+
+    @staticmethod
+    def _flat(params):
+        return [
+            p
+            for el in params
+            for p in (list(el) if isinstance(el, (list, tuple, set, frozenset)) else [el])
+        ]
+
+    def test_the_sql_excludes_refusal_gates_and_uncertain_outcomes(self) -> None:
+        sink: list = []
+        with patch("robothor.db.connection.get_connection", return_value=_FakeConn([], sink)):
+            detectors.check_tool_degradation()
+
+        sql, params = sink[0]
+        flat = self._flat(params)
+        assert "split_part" in sql, (
+            "the SQL must exclude refusals by gate prefix, not only by exact "
+            "error_type: a refusal lands as '<gate>.<name>', so an exact match "
+            "on the gate alone would never fire"
+        )
+        assert "allowlist" in flat and "policy" in flat, (
+            "the allowlist and policy gates must be bound as parameters, per "
+            "this codebase's parameterized-query convention"
+        )
+        assert "uncertain_outcome" in flat, (
+            "an uncertain outcome is not evidence the tool is broken"
+        )
+        assert "runtime" not in flat, (
+            "the runtime gate must STAY counted — a missing credential, socket, "
+            "binary or path is real degradation and the operator needs to see it"
+        )
+
+    def test_a_tool_whose_only_failures_are_whitelist_denials_is_not_flagged(self) -> None:
+        """What the fixed SQL returns for read_file once the whitelist denials
+        drop out of both COUNT(*) and the failure SUM: the successful calls
+        still produce a row, but with failures=0 neither the volume rule nor
+        the rate rule can fire."""
+        sink: list = []
+        rows = [{"tool_name": "read_file", "total": 12, "failures": 0}]
+        with patch("robothor.db.connection.get_connection", return_value=_FakeConn(rows, sink)):
+            flagged = detectors.check_tool_degradation()
+
+        assert flagged == [], (
+            "read_file serving 12 calls with 0 real failures is not degraded, "
+            "however many correct refusals it refused"
+        )
+
+    def test_a_tool_with_real_failures_alongside_refusals_still_flags(self) -> None:
+        """The fence must not swallow a genuine outage: 9 real failures still
+        clear min_failures=5 even while the gate filter is in the SQL."""
+        sink: list = []
+        rows = [{"tool_name": "gws_gmail_send", "total": 11, "failures": 9}]
+        with patch("robothor.db.connection.get_connection", return_value=_FakeConn(rows, sink)):
+            flagged = detectors.check_tool_degradation()
+
+        assert [f["tool_name"] for f in flagged] == ["gws_gmail_send"]
+
+
 def _the_outage_query(sink: list) -> tuple:
     """The recorded statement that reads ``agent_tool_events``."""
     matches = [entry for entry in sink if "FROM agent_tool_events" in entry[0]]
