@@ -160,6 +160,8 @@ class BenchRecord:
     served_answer_model: str = ""
     #: Benchmark retention maintenance, excluded from retrieval_ms and product latency.
     maintenance_ms: float = 0.0
+    #: Judge identity returned by the provider or retained in the judgement cache.
+    served_judge_model: str = ""
 
 
 @dataclass(frozen=True)

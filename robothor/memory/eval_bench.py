@@ -984,6 +984,7 @@ async def validate_longmemeval_judge(
     right = right_ok = wrong = wrong_ok = 0
     failures: list[str] = []
     spent = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+    served: set[str] = set()
     for p in planted:
         res, _ms = await _call(
             chat,
@@ -991,6 +992,7 @@ async def validate_longmemeval_judge(
             model=model,
             max_tokens=bd.LONGMEMEVAL_JUDGE_MAX_TOKENS,
         )
+        served.add(res.served_model)
         spent["calls"] += 1
         spent["input_tokens"] += res.input_tokens
         spent["output_tokens"] += res.output_tokens
@@ -1011,6 +1013,7 @@ async def validate_longmemeval_judge(
     wr = wrong_ok / wrong if wrong else 0.0
     return {
         "judge_model": model,
+        "served_judge_model": next(iter(served)) if len(served) == 1 else "",
         "n_right": right,
         "n_wrong": wrong,
         "right_marked_right": rr,
@@ -1253,9 +1256,14 @@ async def run_benchmark(
     started = time.perf_counter()
     validation: dict[str, Any] | None = None
     if validate_judge and bench.name == "longmemeval":
+        # Restrict both positive examples and candidate wrong answers before sampling.
+        development = [q for q in bench.questions if split[q.id] == "dev"]
+        if not development:
+            raise EvalPreconditionError("judge calibration requires development questions")
         validation = await validate_longmemeval_judge(
-            bench.questions, chat=judging_chat, model=judge_model
+            development, chat=judging_chat, model=judge_model
         )
+        validation["development_ids"] = sorted(q.id for q in development)
         if not validation["passed"]:
             raise EvalPreconditionError(
                 f"judge {judge_model} failed validation: "
@@ -1342,6 +1350,7 @@ async def run_benchmark(
                     },
                 )
         judge_output, judge_ms = "", 0.0
+        served_judge_model = ""
         if bench.name == "locomo":
             pred = bd.locomo_cat5_answer(answer, cat5_key) if cat5_key else answer
             score = bd.locomo_score(q, pred)
@@ -1354,10 +1363,11 @@ async def run_benchmark(
 
             score = nolima_score(q, answer)
         else:
-            jkey = _key(akey, judge_model, BENCH_JUDGE_VERSION)
+            jkey = _key(akey, answer, judge_model, BENCH_JUDGE_VERSION)
             jc = cache.judgements.get(jkey) if cache.judgements else None
             if jc is not None:
                 judge_output = jc["output"]
+                served_judge_model = str(jc.get("served_judge_model") or "")
             else:
                 if bench.name == "longmemeval_v2":
                     from robothor.memory.eval_benchmarks_ext import longmemeval_v2_judge_prompt
@@ -1374,11 +1384,13 @@ async def run_benchmark(
                     )
                 _use("judge", judge_model, jres)
                 judge_output = jres.text
+                served_judge_model = jres.served_model
                 if cache.judgements:
                     cache.judgements.put(
                         jkey,
                         {
                             "output": judge_output,
+                            "served_judge_model": served_judge_model,
                             "input_tokens": jres.input_tokens,
                             "output_tokens": jres.output_tokens,
                             "cost_usd": jres.cost_usd,
@@ -1409,6 +1421,7 @@ async def run_benchmark(
             answer_turns_complete=turns.complete,
             reranker=str(ctx.get("reranker") or ""),
             served_answer_model=served_answer_model,
+            served_judge_model=served_judge_model,
         )
 
     def _error(system: str, q: bd.BenchQuestion, exc: Exception) -> bd.BenchRecord:
@@ -2010,7 +2023,9 @@ def estimate_run(
                     c["answer_output_tokens"] += answer_out
                 if not judged:
                     continue
-                jkey = _key(akey, judge_model, BENCH_JUDGE_VERSION) if akey else ""
+                jkey = (
+                    _key(akey, cached["answer"], judge_model, BENCH_JUDGE_VERSION) if cached else ""
+                )
                 if jkey and cache.judgements and cache.judgements.get(jkey) is not None:
                     c["cached_judgements"] += 1
                     continue

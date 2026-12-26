@@ -770,8 +770,26 @@ def verify_benchmark_report(
     if report.get("errors") or report.get("excluded") or params.get("excluded_questions"):
         reasons.append("errored or excluded questions cannot enter release review")
     judge = report.get("judge_validation") or {}
-    if not isinstance(judge, dict) or judge.get("passed") is not True:
+    from robothor.memory.eval_bench import VALIDATION_THRESHOLD
+
+    judge = judge if isinstance(judge, dict) else {}
+    development = _case_ids(judge.get("development_ids"))
+    if (
+        judge.get("passed") is not True
+        or judge.get("judge_model") != params.get("judge_model")
+        or any(type(judge.get(k)) is not int or judge[k] < 1 for k in ("n_right", "n_wrong"))
+        or any(
+            type(judge.get(k)) not in (int, float) or not VALIDATION_THRESHOLD <= judge[k] <= 1
+            for k in ("right_marked_right", "wrong_marked_wrong")
+        )
+    ):
         reasons.append("judge validation is missing or failed")
+    if not development or development.intersection(qid for _, qid in pairs):
+        reasons.append("judge calibration must use a separate development partition")
+    if not _nonempty(judge.get("served_judge_model")) or any(
+        r.get("served_judge_model") != judge["served_judge_model"] for r in primary_rows
+    ):
+        reasons.append("served judge model is unrecorded or differs from calibration")
     if not isinstance(primary, str) or any(
         not isinstance(r, dict) or r.get("system") not in systems for r in rows
     ):
@@ -821,6 +839,8 @@ def verify_benchmark_report(
         reasons.append("per-question context token counts are missing")
     return {
         "valid": not reasons,
+        "calibration_ids": sorted(development or ()),
+        "served_judge_model": judge.get("served_judge_model"),
         "configured_reranker": configured,
         "served_reranker": dict(sorted(served.items())),
         "served_answer_models": sorted({str(r.get("served_answer_model")) for r in primary_rows}),
@@ -931,6 +951,13 @@ def review_release_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     dev_ids = _case_ids(manifest.get("dev_case_ids"))
     if not dev_ids or dev_ids.intersection(case_ids):
         reasons.append("disjoint development case IDs are missing")
+    if any(set(check["calibration_ids"]) != dev_ids for check in checks.values()):
+        reasons.append("judge calibration differs from the declared development cohort")
+    if any(
+        check["served_judge_model"] != checks["baseline"]["served_judge_model"]
+        for check in checks.values()
+    ):
+        reasons.append("served judge model differs across arms")
     frozen_ids = _case_ids(manifest.get("frozen_held_out_case_ids"))
     if frozen_ids != case_ids:
         reasons.append("frozen held-out case IDs differ from reports")

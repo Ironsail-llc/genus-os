@@ -425,6 +425,9 @@ class TestValidationSpend:
             (
                 *bench.questions,
                 bd.BenchQuestion("x1", "h0", "single-session-user", "Pet?", "a cat"),
+                # Provide rivals within development even after the stratified split.
+                bd.BenchQuestion("x3", "h0", "single-session-user", "Sport?", "curling"),
+                bd.BenchQuestion("x4", "h0", "single-session-user", "Job?", "plumber"),
                 bd.BenchQuestion("x2_abs", "h0", "multi-session", "Dog?", "Not mentioned."),
             ),
         )
