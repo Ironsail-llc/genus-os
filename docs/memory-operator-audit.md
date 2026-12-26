@@ -25,6 +25,10 @@ email, and phone shapes in visible text are redacted; control characters are
 escaped. The full audit payload remains in the tenant-scoped database table.
 
 This route reads `memory_orchestrator_audit` from migration 205. It repeats
-the verified tenant in the SQL predicate, and the table also has tenant RLS.
-The `explain` memory operation remains the scoped way to inspect a particular
-claim's evidence and lineage.
+the verified tenant in the SQL predicate. With the application role, the
+database connection must carry an explicit tenant. An unbound or empty
+tenant cannot select or append audit history. Run the bridge with tenant
+scoping enabled and verify the acting tenant before investigating an empty
+page. No audit entries are created by viewing a page. Only governed writes
+produce events, so an installation without a writer starts with an empty
+history.

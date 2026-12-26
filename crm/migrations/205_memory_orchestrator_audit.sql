@@ -20,9 +20,7 @@ ALTER TABLE memory_orchestrator_audit ENABLE ROW LEVEL SECURITY;
 ALTER TABLE memory_orchestrator_audit FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON memory_orchestrator_audit;
 CREATE POLICY tenant_isolation ON memory_orchestrator_audit
-    USING (current_setting('app.tenant_id', true) IS NULL OR current_setting('app.tenant_id', true) = ''
-           OR tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (current_setting('app.tenant_id', true) IS NULL OR current_setting('app.tenant_id', true) = ''
-           OR tenant_id = current_setting('app.tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 
--- Rollback: DROP TABLE memory_orchestrator_audit;
+-- Rollback requires an approved data-retention decision for audit history.
