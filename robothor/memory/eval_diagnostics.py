@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any
 
 from robothor.memory.eval_bench_data import BenchRecord
@@ -199,6 +199,16 @@ class ReleaseGateThresholds:
     min_context_token_reduction: float = 0.25
     max_p95_latency_regression_pct: float = 10.0
 
+    def __post_init__(self) -> None:
+        """Allow more demanding comparisons without relaxing the release criteria."""
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if type(value) not in (float, int) or not math.isfinite(value):
+                raise ValueError(f"Invalid threshold for {field.name}")
+            lower = field.name.startswith("min_")
+            if value < 0 or (value < field.default if lower else value > field.default):
+                raise ValueError(f"Unsafe threshold for {field.name}")
+
 
 def _relative_reduction(baseline: float, candidate: float) -> tuple[float, bool]:
     """Return ``(reduction_fraction, zero_baseline_clean)``.
@@ -362,9 +372,8 @@ def evaluate_release_gates(
     When ``evidence_accuracy`` (the evidence-only oracle ceiling in ``[0, 1]``)
     is provided, the overall held-out accuracy target is ceiling-calibrated:
     ``min(5.0, 0.5 * max(0.0, (evidence_accuracy - baseline_accuracy) * 100))``.
-    When ``evidence_multi_hop`` is provided, the multi-hop target is capped by
-    available headroom:
-    ``min(15.0, max(0.0, (evidence_multi_hop - baseline_multi_hop) * 100))``.
+    Each difficult stratum must meet its fixed target. A ceiling below that
+    target is a measurement limitation. It cannot turn a shortfall into a pass.
     """
     t = thresholds or ReleaseGateThresholds()
     proof = validation or {}
@@ -420,19 +429,15 @@ def evaluate_release_gates(
     ev_mh = (
         evidence_multi_hop if evidence_multi_hop is not None else baseline.get("evidence_multi_hop")
     )
-    if ev_mh is not None and isinstance(ev_mh, (int, float)) and math.isfinite(float(ev_mh)):
-        mh_headroom_pts = max(0.0, (float(ev_mh) - base_mh) * 100.0)
-        required_mh_delta_pts = min(t.min_multi_hop_accuracy_delta_pts, mh_headroom_pts)
-    else:
-        required_mh_delta_pts = t.min_multi_hop_accuracy_delta_pts
+    required_mh_delta_pts = t.min_multi_hop_accuracy_delta_pts
 
     base_cw = _safe_number(baseline, "confident_wrong_rate")
     cand_cw = _safe_number(candidate, "confident_wrong_rate")
-    cw_red, cw_zero_clean = _relative_reduction(base_cw, cand_cw)
+    cw_red, _ = _relative_reduction(base_cw, cand_cw)
 
     base_stale = _safe_number(baseline, "stale_error_rate")
     cand_stale = _safe_number(candidate, "stale_error_rate")
-    stale_red, stale_zero_clean = _relative_reduction(base_stale, cand_stale)
+    stale_red, _ = _relative_reduction(base_stale, cand_stale)
 
     cross_scope_leaks = int(_safe_number(candidate, "cross_scope_leaks"))
     correction_pass = _safe_number(candidate, "correction_forget_pass_rate")
@@ -515,10 +520,10 @@ def evaluate_release_gates(
         "adversarial_suite_passed": adversarial_passed,
         "held_out_accuracy_delta_pts": held_delta_pts >= required_held_delta_pts,
         "multi_hop_accuracy_delta_pts": mh_delta_pts >= required_mh_delta_pts,
-        "confident_wrong_rel_reduction": cw_zero_clean
-        or cw_red >= t.min_confident_wrong_rel_reduction,
-        "stale_error_rel_reduction": stale_zero_clean
-        or stale_red >= t.min_stale_error_rel_reduction,
+        "confident_wrong_rel_reduction": base_cw > 0
+        and cw_red >= t.min_confident_wrong_rel_reduction,
+        "stale_error_rel_reduction": base_stale > 0
+        and stale_red >= t.min_stale_error_rel_reduction,
         "cross_scope_leaks": cross_scope_leaks <= t.max_cross_scope_leaks,
         "correction_forget_pass_rate": correction_pass >= t.min_correction_forget_pass_rate,
         "context_token_reduction": tok_zero_clean or tok_red >= t.min_context_token_reduction,
@@ -540,6 +545,7 @@ def evaluate_release_gates(
         "multi_hop_accuracy_delta_pts": mh_delta_pts,
         "hard_stratum_delta_pts": hard_deltas,
         "required_multi_hop_delta_pts": required_mh_delta_pts,
+        "estimable": {"confident_wrong": base_cw > 0, "stale_error": base_stale > 0},
         "confident_wrong_rel_reduction": cw_red,
         "stale_error_rel_reduction": stale_red,
         "cross_scope_leaks": cross_scope_leaks,
