@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -151,6 +154,31 @@ def test_source_replaced_with_symlink_is_revoked_on_read(tmp_path: Path) -> None
     source.unlink()
     source.symlink_to(tmp_path / "structural-memory.json")
     assert provider.find("retry", tenant_id="tenant-a", visible_scopes=[]) == []
+
+
+def test_nonregular_source_is_rejected_without_waiting_for_a_writer(tmp_path: Path) -> None:
+    manifest = _manifest(tmp_path)
+    source = tmp_path / "src/service.txt"
+    source.unlink()
+    os.mkfifo(source)
+
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; from robothor.memory.structural_manifest import "
+            "StructuralManifestProvider; import sys; "
+            "StructuralManifestProvider.from_file(Path(sys.argv[1]), source_root=Path(sys.argv[2]))",
+            str(manifest),
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=1.0,
+        check=False,
+    )
+    assert process.returncode != 0
+    assert "not a regular file" in process.stderr
 
 
 @pytest.mark.parametrize("kind", ["codebase_fact", "invariant", "failure_mode"])
