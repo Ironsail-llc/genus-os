@@ -9,6 +9,7 @@ from :mod:`robothor.memory.eval_stats`.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any
@@ -272,6 +273,26 @@ def _case_ids(value: Any) -> set[str] | None:
     return out if len(out) == len(ids) else None
 
 
+def _nonempty(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _digest(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _backend_receipt(report: Any) -> bool:
+    """Require traceability. The capture owner must independently verify raw traces."""
+    return (
+        isinstance(report, dict)
+        and report.get("evaluator_kind") == "candidate"
+        and _nonempty(report.get("candidate_revision"))
+        and _nonempty(report.get("model"))
+        and _nonempty(report.get("retrieval_path"))
+        and _digest(report.get("trace_sha256"))
+    )
+
+
 def _valid_adversarial_report(report: Any) -> bool:
     from robothor.memory.eval_adversarial import ADVERSARIAL_SCENARIOS
 
@@ -475,7 +496,7 @@ def evaluate_release_gates(
     adversarial_passed = (
         isinstance(adversarial_report, dict)
         and _valid_adversarial_report(adversarial_report)
-        and adversarial_report.get("evaluator_kind") == "candidate"
+        and _backend_receipt(adversarial_report)
         and isinstance(candidate_revision, str)
         and bool(candidate_revision.strip())
         and candidate_revision == adversarial_report.get("candidate_revision")
@@ -637,7 +658,9 @@ def verify_benchmark_report(
     examines per-question outcomes and never uses summary counters alone.
     Historical reports lacking served model or reranker telemetry fail closed.
     """
-    params = report.get("params") if isinstance(report, Mapping) else None
+    if not isinstance(report, Mapping):
+        report = {}
+    params = report.get("params")
     params = params if isinstance(params, dict) else {}
     rows = report.get("records") if isinstance(report, Mapping) else None
     rows = rows if isinstance(rows, list) else []
@@ -662,6 +685,16 @@ def verify_benchmark_report(
         or params.get("benchmark") != "longmemeval"
     ):
         reasons.append("only the commercial-safe judged benchmark is eligible for release review")
+    if (
+        not _digest(params.get("sha256"))
+        or not all(
+            _nonempty(params.get(k)) for k in ("answer_model", "judge_model", "code_version")
+        )
+        or type(params.get("split_seed")) is not int
+        or type(params.get("token_budget")) is not int
+        or params["token_budget"] <= 0
+    ):
+        reasons.append("invalid source digest, model, code version, seed or token budget")
     if len(systems) != 1:
         reasons.append("release report must contain exactly one system")
     if not isinstance(primary, str) or not primary:
@@ -672,19 +705,23 @@ def verify_benchmark_report(
     elif (
         primary != "search_memory_tool"
         or not isinstance(params.get("cells"), dict)
-        or (params["cells"].get(primary) or {}).get("mode") != "product-parity"
+        or not isinstance(params["cells"].get(primary), dict)
+        or params["cells"][primary].get("mode") != "product-parity"
     ):
         reasons.append("primary system is not the product-parity search_memory_tool cell")
-    split = params.get("split_counts") or {}
+    split = params.get("split_counts")
+    split = split if isinstance(split, dict) else {}
     count = params.get("questions")
     if (
-        not isinstance(count, int)
+        type(count) is not int
         or count <= 0
+        or type(split.get("held_out")) is not int
+        or type(split.get("dev")) is not int
         or split.get("held_out") != count
         or split.get("dev") != 0
     ):
         reasons.append("run must contain only the frozen held-out split")
-    if not isinstance(count, int) or not rows or len(rows) != count * len(systems):
+    if type(count) is not int or not rows or len(rows) != count * len(systems):
         reasons.append("record count differs from selected questions and systems")
     if any(not isinstance(row, dict) or row.get("split") != "held_out" for row in rows):
         reasons.append("per-question split is missing or not held_out")
@@ -732,7 +769,7 @@ def verify_benchmark_report(
     summary = summaries.get(primary or "") or {}
     summary = summary.get("overall") if isinstance(summary, dict) else {}
     summary = summary if isinstance(summary, dict) else {}
-    if summary.get("n") != len(primary_rows):
+    if type(summary.get("n")) is not int or summary.get("n") != len(primary_rows):
         reasons.append("summary count differs from primary rows")
     if summary.get("reranker") != served:
         reasons.append("summary reranker counts differ from served rows")
@@ -740,8 +777,10 @@ def verify_benchmark_report(
         type(r.get("score")) in (int, float) and r["score"] in (0, 1) for r in primary_rows
     ):
         observed = sum(float(r["score"]) for r in primary_rows) / len(primary_rows)
-        if not isinstance(summary.get("accuracy"), int | float) or not math.isclose(
-            observed, float(summary["accuracy"]), abs_tol=1e-9
+        if (
+            type(summary.get("accuracy")) not in (int, float)
+            or not 0 <= summary["accuracy"] <= 1
+            or not math.isclose(observed, float(summary["accuracy"]), abs_tol=1e-9)
         ):
             reasons.append("summary accuracy differs from primary rows")
     else:
@@ -776,7 +815,12 @@ def review_release_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         ids = [set(checks[name]["case_ids"]) for name in ("baseline", "candidate", "evidence")]
         if not ids[0] or ids[0] != ids[1] or ids[0] != ids[2]:
             reasons.append("baseline, candidate and evidence reports are not paired")
-        params = [reports[name]["params"] for name in ("baseline", "candidate", "evidence")]
+        params = [
+            report["params"] if isinstance(report.get("params"), dict) else {}
+            for report in (reports["baseline"], reports["candidate"], reports["evidence"])
+        ]
+        if checks["baseline"]["configured_reranker"] != checks["candidate"]["configured_reranker"]:
+            reasons.append("product reranker configuration differs across arms")
         reasons.extend(
             f"held-out report {key} differs across arms"
             for key in ("sha256", "answer_model", "judge_model", "token_budget", "split_seed")
@@ -788,7 +832,7 @@ def review_release_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         if served_models[0] != served_models[1] or served_models[0] != served_models[2]:
             reasons.append("actual served answer model differs across held-out arms")
         revision = manifest.get("candidate_revision")
-        candidate_code = reports["candidate"]["params"].get("code_version")
+        candidate_code = params[1].get("code_version")
         if not isinstance(revision, str) or not revision or revision != candidate_code:
             reasons.append("candidate revision differs from saved report code version")
     if reasons:
@@ -828,6 +872,18 @@ def review_release_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
                     reasons.append(f"{arm} risk flags missing for {case_id}")
                 if not _positive_finite(event.get("end_to_end_ms")) or not event.get("source_ref"):
                     reasons.append(f"{arm} measured latency or source missing for {case_id}")
+    for name, key in (
+        ("baseline", "baseline_adversarial_report"),
+        ("candidate", "adversarial_report"),
+    ):
+        backend = manifest.get(key)
+        if (
+            not isinstance(backend, dict)
+            or not _backend_receipt(backend)
+            or backend["candidate_revision"] != reports[name]["params"]["code_version"]
+            or [backend["model"]] != checks[name]["served_answer_models"]
+        ):
+            reasons.append(f"{name} adversarial backend receipt is missing or inconsistent")
     adversarial = manifest.get("adversarial_report")
     if not isinstance(adversarial, dict):
         reasons.append("candidate adversarial suite evidence is missing")

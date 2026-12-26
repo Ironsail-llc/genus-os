@@ -145,6 +145,11 @@ def _complete_manifest():
         "evidence_ceiling_validated": True,
         "candidate_revision": "revision-1",
         "baseline_adversarial_report": {
+            "evaluator_kind": "candidate",
+            "candidate_revision": "revision-1",
+            "model": "local-model",
+            "retrieval_path": "fixture-backend",
+            "trace_sha256": "a" * 64,
             "suite_id": "memory-adversarial-v1",
             "correction_forget_pass_rate": 0.75,
             "cases": [
@@ -157,6 +162,10 @@ def _complete_manifest():
             ],
         },
         "adversarial_report": {
+            "evaluator_kind": "candidate",
+            "model": "local-model",
+            "retrieval_path": "fixture-backend",
+            "trace_sha256": "b" * 64,
             "candidate_revision": "revision-1",
             "correction_forget_pass_rate": 1.0,
         },

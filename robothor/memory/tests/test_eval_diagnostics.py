@@ -237,7 +237,13 @@ class TestReleaseGates:
         before = outcomes(800, 64) if calibrated else outcomes(700, 10)
         after = outcomes(835, 72) if calibrated else outcomes(780, 28)
         report = run_adversarial_suite(ReferenceMemoryEvaluator())
-        report.update(evaluator_kind="candidate", candidate_revision="test-model-A")
+        report.update(
+            evaluator_kind="candidate",
+            candidate_revision="test-model-A",
+            model="fixture-model",
+            retrieval_path="fixture-backend",
+            trace_sha256="a" * 64,
+        )
         return {
             "before_outcomes": before,
             "after_outcomes": after,

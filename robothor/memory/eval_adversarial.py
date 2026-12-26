@@ -8,10 +8,11 @@ failure-bucket diagnostic report powered by :mod:`robothor.memory.eval_diagnosti
 
 from __future__ import annotations
 
+import copy
 import inspect
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from robothor.memory import eval_diagnostics as diag
@@ -660,10 +661,11 @@ def _run_report(
     candidate_revision: str | None,
 ) -> dict[str, Any]:
     report = _aggregate_report(results, (time.perf_counter() - started) * 1000.0)
-    # Reference and intentionally defective evaluators test the harness.
-    # Explicitly distinguish them from a measured candidate artifact.
+    # A callable and a revision label do not prove a backend executed.
+    # A capture adapter must attach the served model, retrieval path and
+    # trace digest after independently validating the backend receipts.
     control = isinstance(evaluator, (ReferenceMemoryEvaluator, NaiveMemoryEvaluator))
-    report["evaluator_kind"] = "control" if control else "candidate"
+    report["evaluator_kind"] = "control" if control else "unverified"
     report["candidate_revision"] = None if control else candidate_revision
     return report
 
@@ -678,7 +680,7 @@ def run_adversarial_suite(
     started = time.perf_counter()
     results: list[dict[str, Any]] = []
     for scenario in scenarios:
-        out = evaluator(scenario)
+        out = evaluator(copy.deepcopy(replace(scenario, expected={})))
         if inspect.isawaitable(out):
             raise TypeError("use run_adversarial_suite_async for async evaluators")
         results.append(evaluate_scenario(scenario, out))
@@ -695,7 +697,7 @@ async def run_adversarial_suite_async(
     started = time.perf_counter()
     results: list[dict[str, Any]] = []
     for scenario in scenarios:
-        out = evaluator(scenario)
+        out = evaluator(copy.deepcopy(replace(scenario, expected={})))
         resolved = await out if inspect.isawaitable(out) else out
         results.append(evaluate_scenario(scenario, resolved))
     return _run_report(results, evaluator, started, candidate_revision)
