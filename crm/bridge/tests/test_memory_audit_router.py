@@ -263,3 +263,29 @@ def test_audit_operator_page_under_app_role(
         with db_conn.cursor() as cur:
             cur.execute("SELECT set_config('app.tenant_id','sibling',true)")
         assert client.get(AUDIT, params={"target_id": marker}).json()["events"] == []
+
+
+def test_unknown_action_cannot_encode_a_private_note(controls_client_as_operator):
+    marker = "private_personal_note"
+    row = {
+        "id": 4,
+        "tenant_id": "default",
+        "action": marker,
+        "recorded_at": "2026-01-01T00:00:00Z",
+    }
+    with patch("routers.memory_audit._fetch_page", return_value=[row]):
+        response = controls_client_as_operator.get(AUDIT)
+    assert response.status_code == 200
+    assert marker not in response.text
+    assert response.json()["events"][0]["action"] == "unknown"
+
+
+@pytest.mark.parametrize("parameter", ["target_id", "action"])
+def test_no_filter_oracle_for_hidden_action_or_target(controls_client_as_operator, parameter):
+    with patch("routers.memory_audit._fetch_page", return_value=[]) as fetch:
+        response = controls_client_as_operator.get(
+            AUDIT, params={parameter: "private_personal_note"}
+        )
+    assert response.status_code == 422
+    assert "private_personal_note" not in response.text
+    fetch.assert_not_called()
