@@ -333,3 +333,168 @@ def test_a_catalog_no_cache_override_stops_every_anthropic_marker():
     with patch("robothor.engine.model_registry.supports_cache_control", return_value=False):
         kwargs = _build(ANTHROPIC_DIRECT, _messages(_system_at(9, 41), _history(40), "next?"))
     assert "cache_control" not in _dump(kwargs)
+
+
+# ─── Self-hosted OpenAI-compatible endpoints & determinism ────────────────
+
+
+def _endpoint_payload(*, supports_developer_role: bool) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "local-gw",
+            "base_url": "https://gateway.example.com/v1",
+            "protocol": "openai",
+            "locality": "self_hosted_cloud",
+            "models": ["chat-model"],
+            "supports_developer_role": supports_developer_role,
+            "supports_thinking": True,
+            "reasoning_dialect": "openai",
+        }
+    ]
+
+
+@pytest.mark.parametrize("supports_developer_role", [True, False])
+def test_openai_endpoint_system_prompt_byte_identical_across_turn1_and_turn2(
+    monkeypatch, supports_developer_role: bool
+):
+    """Turn 1 across runs and Turn 1 -> Turn 2 share a byte-identical messages[0]."""
+    from robothor.engine.endpoints import reset_endpoints_cache
+    from robothor.engine.task_context import install_context, make_context
+
+    monkeypatch.setenv(
+        "ROBOTHOR_INFERENCE_ENDPOINTS",
+        json.dumps(_endpoint_payload(supports_developer_role=supports_developer_role)),
+    )
+    reset_endpoints_cache()
+    try:
+        model = "endpoint/local-gw/chat-model"
+        expected_engine_role = "developer" if supports_developer_role else "user"
+
+        run1_t1_msgs = _messages(_system_at(9, 41), [], "hello from run 1")
+        install_context(run1_t1_msgs, make_context("hello from run 1", [], run_id="run-1"))
+
+        run2_t1_msgs = _messages(_system_at(9, 42), [], "hello from run 2")
+        install_context(run2_t1_msgs, make_context("hello from run 2", [], run_id="run-2"))
+
+        run1_t2_history = [
+            {"role": "user", "content": "hello from run 1"},
+            {"role": "assistant", "content": "hi there"},
+        ]
+        run1_t2_msgs = _messages(_system_at(9, 42), run1_t2_history, "follow up question")
+        install_context(
+            run1_t2_msgs, make_context("follow up question", run1_t2_history, run_id="run-1")
+        )
+
+        # Also check Turn 1 with a pre-existing engine_context turn (e.g. warmup/mode preamble)
+        run3_t1_msgs = [
+            {"role": "system", "content": _system_at(9, 43)},
+            {"role": "developer", "content": "Warmup context for run 3."},
+            {"role": "user", "content": "hello from run 3"},
+        ]
+        install_context(run3_t1_msgs, make_context("hello from run 3", [], run_id="run-3"))
+
+        kw_r1_t1 = LLMClient._build_llm_kwargs(model, run1_t1_msgs, TOOLS, 1000, 0.3)
+        kw_r2_t1 = LLMClient._build_llm_kwargs(model, run2_t1_msgs, TOOLS, 1000, 0.3)
+        kw_r1_t2 = LLMClient._build_llm_kwargs(model, run1_t2_msgs, TOOLS, 1000, 0.3)
+        kw_r3_t1 = LLMClient._build_llm_kwargs(model, run3_t1_msgs, TOOLS, 1000, 0.3)
+
+        sys_r1_t1 = kw_r1_t1["messages"][0]
+        assert isinstance(sys_r1_t1["content"], str)
+        assert GUARDRAIL in sys_r1_t1["content"]
+        assert "Current time:" not in sys_r1_t1["content"]
+        assert "CURRENT TASK CONTEXT" not in sys_r1_t1["content"]
+        assert "run-1" not in sys_r1_t1["content"]
+        assert "cache_control" not in _dump(kw_r1_t1)
+
+        # Exact byte identity of messages[0] across Turn 1 runs, Turn 2, and warmup turns.
+        assert json.dumps(sys_r1_t1) == json.dumps(kw_r2_t1["messages"][0])
+        assert json.dumps(sys_r1_t1) == json.dumps(kw_r1_t2["messages"][0])
+        assert json.dumps(sys_r1_t1) == json.dumps(kw_r3_t1["messages"][0])
+
+        # Volatile engine context sits immediately before the latest user message.
+        for kw, expected_user in [
+            (kw_r1_t1, "hello from run 1"),
+            (kw_r2_t1, "hello from run 2"),
+            (kw_r1_t2, "follow up question"),
+            (kw_r3_t1, "hello from run 3"),
+        ]:
+            msgs = kw["messages"]
+            assert msgs[-1] == {"role": "user", "content": expected_user}
+            assert msgs[-2]["role"] == expected_engine_role
+            assert str(msgs[-2]["content"]).startswith("[engine] ")
+            assert "Current time:" in str(msgs[-2]["content"])
+            assert "CURRENT TASK CONTEXT" in str(msgs[-2]["content"])
+
+        # Shared prefix ratio across a 40-message conversation stays >= 90%.
+        shared, total = shared_prefix_tokens(model)
+        assert shared / total >= 0.9
+    finally:
+        reset_endpoints_cache()
+
+
+def test_task_context_wire_serialization_is_key_order_independent():
+    """Reordered keys in the task_context dict produce byte-identical wire messages."""
+    from robothor.engine import cache_layout
+    from robothor.engine.task_context import install_context
+
+    history = [
+        {"role": "user", "content": "earlier question"},
+        {"role": "assistant", "content": "earlier answer"},
+    ]
+    rec_a = {
+        "version": 1,
+        "request": "check status",
+        "mode": "execute",
+        "plan_id": "",
+        "run_id": "run-42",
+        "steering": [],
+        "recent_context": history,
+    }
+    rec_b = {
+        "steering": [],
+        "run_id": "run-42",
+        "recent_context": history,
+        "plan_id": "",
+        "mode": "execute",
+        "request": "check status",
+        "version": 1,
+    }
+
+    msgs_a = _messages(_system_at(9, 41), history, "check status")
+    msgs_b = _messages(_system_at(9, 41), history, "check status")
+    install_context(msgs_a, rec_a)
+    install_context(msgs_b, rec_b)
+
+    wire_a = cache_layout.move_time_to_engine_turn(msgs_a)
+    wire_b = cache_layout.move_time_to_engine_turn(msgs_b)
+    assert wire_a == wire_b
+
+    # Also verify with compaction active (where recent_context stays in the wire copy).
+    compacted_a = [
+        {"role": "system", "content": _system_at(9, 41)},
+        {"role": "system", "content": "[RETAINED CONTEXT]\n- Checked status"},
+        {"role": "user", "content": "check status"},
+    ]
+    compacted_b = copy.deepcopy(compacted_a)
+    install_context(compacted_a, rec_a)
+    install_context(compacted_b, rec_b)
+    assert cache_layout.move_time_to_engine_turn(compacted_a) == (
+        cache_layout.move_time_to_engine_turn(compacted_b)
+    )
+
+
+def test_tool_registry_goal_tools_order_is_deterministic_across_hash_seeds():
+    """Auto-appended GOAL_TOOLS must appear in sorted order regardless of set iteration."""
+    from robothor.engine.models import AgentConfig
+    from robothor.engine.tools import registry as registry_mod
+
+    reg = registry_mod.ToolRegistry()
+    cfg = AgentConfig(id="worker", name="Worker", tools_allowed=["read_file"])
+
+    # Simulate an arbitrary frozenset iteration order by patching GOAL_TOOLS with a
+    # reverse-sorted tuple; the registry must still emit tools in deterministic sorted order.
+    reversed_goals = ("update_goal", "get_goal", "create_goal")
+    with patch.object(registry_mod, "GOAL_TOOLS", reversed_goals):
+        names = reg._get_filtered_names(cfg)
+    goal_slice = [n for n in names if n in set(reversed_goals)]
+    assert goal_slice == sorted(reversed_goals)

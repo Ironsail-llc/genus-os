@@ -1,3 +1,9 @@
+## [1.158.1](https://github.com/Ironsail-llc/genus-os/compare/v1.158.0...v1.158.1) (2026-12-26)
+
+### Bug Fixes
+
+* **engine:** keep endpoint prompt prefix deterministic (GEN-1471) ([#1068](https://github.com/Ironsail-llc/genus-os/issues/1068)) ([cb21faf](https://github.com/Ironsail-llc/genus-os/commit/cb21fafb29a420f122511cb4177a9529bc269643))
+
 ## [1.158.0](https://github.com/Ironsail-llc/genus-os/compare/v1.157.1...v1.158.0) (2026-12-24)
 
 ### Features
