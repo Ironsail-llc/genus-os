@@ -199,7 +199,9 @@ class EndpointConfig:
         if self.api_base is not None:
             fp["api_base_sha256"] = hashlib.sha256(self.api_base.encode()).hexdigest()
         if self.extra_body:
-            canonical = json.dumps(self.extra_body, sort_keys=True, separators=(",", ":"), default=str)
+            canonical = json.dumps(
+                self.extra_body, sort_keys=True, separators=(",", ":"), default=str
+            )
             fp["extra_body_sha256"] = hashlib.sha256(canonical.encode()).hexdigest()
         return {k: v for k, v in fp.items() if v is not None}
 

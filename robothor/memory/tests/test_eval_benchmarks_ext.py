@@ -24,10 +24,15 @@ class TestBenchmarkRegistry:
 
         parser = _build_parser()
         for name in bd.BENCHMARKS:
-            args = parser.parse_args([
-                "memory-eval", "--benchmark", name,
-                "--benchmark-path", "synthetic.json",
-            ])
+            args = parser.parse_args(
+                [
+                    "memory-eval",
+                    "--benchmark",
+                    name,
+                    "--benchmark-path",
+                    "synthetic.json",
+                ]
+            )
             assert args.benchmark == name
 
     def test_all_five_benchmarks_are_registered_cleanly(self):
@@ -310,10 +315,12 @@ class TestOpenAICompatibleEndpointConfig:
 
     def test_extra_body_fingerprint_is_distinct_without_serializing_contents(self):
         first = eh.EndpointConfig(
-            model="openai/pinned-eval-model", extra_body={"custom": {"secret": "token-one"}},
+            model="openai/pinned-eval-model",
+            extra_body={"custom": {"secret": "token-one"}},
         )
         second = eh.EndpointConfig(
-            model="openai/pinned-eval-model", extra_body={"custom": {"secret": "token-two"}},
+            model="openai/pinned-eval-model",
+            extra_body={"custom": {"secret": "token-two"}},
         )
         assert first.to_fingerprint() != second.to_fingerprint()
         assert "token-one" not in json.dumps(first.to_fingerprint())
