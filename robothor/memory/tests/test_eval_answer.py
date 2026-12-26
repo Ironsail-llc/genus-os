@@ -590,3 +590,40 @@ class TestPlantedLlmWrongAnswersAreFair:
             for word in ea.normalise(p.answer.text).split():
                 for gw in gold_words:
                     assert SequenceMatcher(None, word, gw).ratio() < 0.75, (p.answer.text, gw)
+
+
+@pytest.mark.parametrize(
+    "answer", ["North pier or project lead", "Project lead (previously North pier)"]
+)
+def test_untyped_gold_cannot_hide_a_known_rival(answer: str) -> None:
+    """A free-form reference outside the generated entity catalog still needs a single answer."""
+    case = _case(question="Where is the departure point?", gold=("North pier",))
+    values = frozenset({"project lead"})
+    v = ea.judge_rules(case, _answer(answer), values, {"project lead": "role"})
+    assert v is not None and not v.correct and v.confident_wrong
+
+
+def test_untyped_gold_may_restate_the_question_subject() -> None:
+    case = _case(question="Where does the project lead board?", gold=("North pier",))
+    values = frozenset({"project lead"})
+    v = ea.judge_rules(
+        case, _answer("The project lead boards at North pier."), values, {"project lead": "role"}
+    )
+    assert v is not None and v.correct and not v.confident_wrong
+
+
+@pytest.mark.parametrize(
+    "message,right",
+    [
+        ("Bay 81, in Lakeside", True),
+        ("Bay 81 or loading bay 47", False),
+        ("Loading bay 81 or loading bay 47", False),
+    ],
+)
+def test_short_alias_preserves_the_kind_of_the_full_reference(message, right):
+    case = _case(question="Where should the parcel arrive?", gold=("loading bay 81", "bay 81"))
+    kinds = {"loading bay 81": "location", "loading bay 47": "location", "lakeside": "city"}
+    decision = ea.judge_rules(case, _answer(message), frozenset(kinds), kinds)
+    assert (
+        decision is not None and decision.correct is right and decision.confident_wrong is not right
+    )
