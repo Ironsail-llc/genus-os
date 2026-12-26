@@ -1,9 +1,9 @@
-"""Public long-memory benchmarks: their data, prompts and published scoring.
+"""Public long-memory benchmarks, prompts and scoring protocols.
 
-Pure code (no database, no model): it loads a benchmark file the operator
-downloaded, and reproduces the benchmark's own reader prompt, judge prompt
-and metric, so a number we report is scored the way the benchmark's
-published numbers are. :mod:`robothor.memory.eval_bench` ingests and runs.
+Operators supply local files and must verify permissions for the intended use.
+The extended adapters use local approximations. Treat those as development
+screens and compare only runs using the same protocol. This module is pure
+code with no database or model. :mod:`robothor.memory.eval_bench` runs it.
 
 Supported:
 

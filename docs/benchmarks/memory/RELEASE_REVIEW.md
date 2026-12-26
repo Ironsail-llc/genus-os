@@ -112,3 +112,20 @@ Run `search_memory_tool` separately to see the tool message that reaches the
 answer model. Start a new progress file if earlier results came from
 reconstructed database rows. These development checks do not replace the
 independent review of saved evidence.
+
+### Extended adapter comparisons
+
+Use only local files authorized for the intended experiment. The
+`longmemeval_v2`, `ama_bench`, and `nolima` adapters use local approximations
+of prompts and scoring. Match suite ID, scoring protocol, input digest, budget,
+reader and judge when comparing runs. Keep these scores separate from upstream
+leaderboards. The first uses a judge calibrated with development questions
+before scoring. The second reports trajectory F1 with explicit abstentions,
+strict short answers and partial token credit for longer answers. The third
+checks a response against a phrase or registered alias. Neither string scorer
+can verify semantic entailment. Review ambiguous cases independently.
+
+An endpoint configuration pins reader and default judge routing, including
+calibration. Set a separate judge explicitly for independent evaluation.
+A named credential must be present. Changing the route or sampling settings
+requires a new progress ledger. Dry-run totals exclude judge calibration.

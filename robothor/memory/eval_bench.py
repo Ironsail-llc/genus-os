@@ -3,7 +3,7 @@
     load (eval_bench_data)  ->  for each history: ingest into an eval tenant
     through the product's write path  ->  every system retrieves for every
     question on it  ->  answer with the benchmark's reader prompt  ->  score
-    with the benchmark's own judge or metric  ->  clean the tenant.
+    with the selected scoring protocol  ->  clean the tenant.
 
 Ingestion is the product's, at the benchmark's clock:
 
@@ -62,6 +62,8 @@ DEFAULT_TOKEN_BUDGET = 1000
 ANSWER_PROMPT_VERSION = 2
 #: Bumped when judging changes.
 BENCH_JUDGE_VERSION = 1
+_LOCAL_ADAPTERS = frozenset({"longmemeval_v2", "ama_bench", "nolima"})
+_LOCAL_PROTOCOL = "local_approximation_v2"
 LONGMEMEVAL_ANSWER_MAX_TOKENS = 512
 VALIDATION_THRESHOLD = 0.9
 
@@ -975,8 +977,33 @@ def _clean_answer(text: str) -> str:
     return strip_think_blocks(text or "").strip()
 
 
+def _judge_prompt(name: str, question: bd.BenchQuestion, response: str) -> str:
+    if name == "longmemeval_v2":
+        from robothor.memory.eval_benchmarks_ext import longmemeval_v2_judge_prompt
+
+        return longmemeval_v2_judge_prompt(question, response)
+    return bd.longmemeval_judge_prompt(question, response)
+
+
+def _judge_label(name: str, response: str) -> bool:
+    if name == "longmemeval_v2":
+        from robothor.memory.eval_benchmarks_ext import longmemeval_v2_label
+
+        return longmemeval_v2_label(response)
+    return bd.longmemeval_label(response)
+
+
+def _judge_version(name: str) -> int | str:
+    return _LOCAL_PROTOCOL if name in _LOCAL_ADAPTERS else BENCH_JUDGE_VERSION
+
+
 async def validate_longmemeval_judge(
-    questions: Sequence[bd.BenchQuestion], *, chat: Chat, model: str, seed: int = 1
+    questions: Sequence[bd.BenchQuestion],
+    *,
+    chat: Chat,
+    model: str,
+    seed: int = 1,
+    benchmark: str = "longmemeval",
 ) -> dict[str, Any]:
     """The judge on planted right and wrong responses, before any question runs."""
     planted = bd.longmemeval_planted(questions, seed=seed)
@@ -988,7 +1015,7 @@ async def validate_longmemeval_judge(
     for p in planted:
         res, _ms = await _call(
             chat,
-            bd.longmemeval_judge_prompt(p.question, p.response),
+            _judge_prompt(benchmark, p.question, p.response),
             model=model,
             max_tokens=bd.LONGMEMEVAL_JUDGE_MAX_TOKENS,
         )
@@ -997,7 +1024,7 @@ async def validate_longmemeval_judge(
         spent["input_tokens"] += res.input_tokens
         spent["output_tokens"] += res.output_tokens
         spent["cost_usd"] += res.cost_usd or 0.0
-        ok = bd.longmemeval_label(res.text) == p.expect_yes
+        ok = _judge_label(benchmark, res.text) == p.expect_yes
         agg = by_kind.setdefault(p.kind, {"n": 0, "ok": 0})
         agg["n"] += 1
         agg["ok"] += int(ok)
@@ -1263,13 +1290,14 @@ async def run_benchmark(
 
     started = time.perf_counter()
     validation: dict[str, Any] | None = None
-    if validate_judge and bench.name == "longmemeval":
+    metric = bd.BENCHMARK_REGISTRY[bench.name].scoring_mode
+    if validate_judge and metric == "judge_accuracy":
         # Restrict both positive examples and candidate wrong answers before sampling.
         development = [q for q in bench.questions if split[q.id] == "dev"]
         if not development:
             raise EvalPreconditionError("judge calibration requires development questions")
         validation = await validate_longmemeval_judge(
-            development, chat=judging_chat, model=judge_model
+            development, chat=judging_chat, model=judge_model, benchmark=bench.name
         )
         validation["development_ids"] = sorted(q.id for q in development)
         if not validation["passed"]:
@@ -1290,7 +1318,7 @@ async def run_benchmark(
         "answer_model": answer_model,
         "judge_model": judge_model,
         "answer_prompt_version": ANSWER_PROMPT_VERSION,
-        "judge_version": BENCH_JUDGE_VERSION,
+        "judge_version": _judge_version(bench.name),
     }
     if endpoint_fp is not None:
         ledger_fp["endpoint_config"] = endpoint_fp
@@ -1371,18 +1399,13 @@ async def run_benchmark(
 
             score = nolima_score(q, answer)
         else:
-            jkey = _key(akey, answer, judge_model, BENCH_JUDGE_VERSION)
+            jkey = _key(akey, answer, judge_model, _judge_version(bench.name))
             jc = cache.judgements.get(jkey) if cache.judgements else None
             if jc is not None:
                 judge_output = jc["output"]
                 served_judge_model = str(jc.get("served_judge_model") or "")
             else:
-                if bench.name == "longmemeval_v2":
-                    from robothor.memory.eval_benchmarks_ext import longmemeval_v2_judge_prompt
-
-                    jprompt = longmemeval_v2_judge_prompt(q, answer)
-                else:
-                    jprompt = bd.longmemeval_judge_prompt(q, answer)
+                jprompt = _judge_prompt(bench.name, q, answer)
                 async with gate:
                     jres, judge_ms = await _call(
                         judging_chat,
@@ -1404,12 +1427,7 @@ async def run_benchmark(
                             "cost_usd": jres.cost_usd,
                         },
                     )
-            if bench.name == "longmemeval_v2":
-                from robothor.memory.eval_benchmarks_ext import longmemeval_v2_label
-
-                score = 1.0 if longmemeval_v2_label(judge_output) else 0.0
-            else:
-                score = 1.0 if bd.longmemeval_label(judge_output) else 0.0
+            score = float(_judge_label(bench.name, judge_output))
         turns = answer_turn_evidence(q, ctx["items"])
         return bd.BenchRecord(
             system=system,
@@ -1571,7 +1589,9 @@ async def run_benchmark(
     for q in chosen:
         counts[q.question_type] = counts.get(q.question_type, 0) + 1
     return {
-        "suite_id": f"memory-bench-{bench.name}-v1",
+        "suite_id": f"memory-bench-{bench.name}-local-v2"
+        if bench.name in _LOCAL_ADAPTERS
+        else f"memory-bench-{bench.name}-v1",
         "params": {
             "benchmark": bench.name,
             "variant": bench.variant,
@@ -1588,7 +1608,8 @@ async def run_benchmark(
             "official_judge": bd.LONGMEMEVAL_OFFICIAL_JUDGE
             if bench.name == "longmemeval"
             else None,
-            "metric": "judge_accuracy" if bench.name == "longmemeval" else "token_f1",
+            "metric": metric,
+            **({"scoring_protocol": _LOCAL_PROTOCOL} if bench.name in _LOCAL_ADAPTERS else {}),
             "cells": {n: cell_mode(n, token_budget, ingest_mode) for n in names},
             "product_flags": product_flags(),
             "code_version": code_version(),
@@ -1981,7 +2002,7 @@ def estimate_run(
     def _cost(model: str, tin: int, tout: int) -> float:
         return cost_usd(model, tin, tout) if is_hosted(model) else 0.0
 
-    judged = bench.name == "longmemeval"
+    judged = bd.BENCHMARK_REGISTRY[bench.name].scoring_mode == "judge_accuracy"
     prices = {m.removeprefix("openai/"): list(_price(m)) for m in [*answer_models, judge_model]}
     cells: list[dict[str, Any]] = []
     for model in answer_models:
@@ -2032,13 +2053,15 @@ def estimate_run(
                 if not judged:
                     continue
                 jkey = (
-                    _key(akey, cached["answer"], judge_model, BENCH_JUDGE_VERSION) if cached else ""
+                    _key(akey, cached["answer"], judge_model, _judge_version(bench.name))
+                    if cached
+                    else ""
                 )
                 if jkey and cache.judgements and cache.judgements.get(jkey) is not None:
                     c["cached_judgements"] += 1
                     continue
                 response = cached["answer"] if cached else "x" * (4 * ANSWER_OUTPUT_ASSUMED)
-                c["judge_input_tokens"] += estimate_tokens(bd.longmemeval_judge_prompt(q, response))
+                c["judge_input_tokens"] += estimate_tokens(_judge_prompt(bench.name, q, response))
                 c["judge_output_tokens"] += JUDGE_OUTPUT_ASSUMED
             c["answer_cost_usd"] = _cost(model, c["answer_input_tokens"], c["answer_output_tokens"])
             c["judge_cost_usd"] = _cost(
@@ -2196,7 +2219,14 @@ def _complete(b: dict[str, Any]) -> str:
 
 def format_bench_markdown(report: dict[str, Any]) -> str:
     p = report.get("params", {})
-    metric = "mean token F1" if p.get("benchmark") == "locomo" else "judge accuracy"
+    metric = {
+        "token_f1": "mean token F1",
+        "trajectory_f1": "mean trajectory F1",
+        "non_lexical_recall": "non-lexical recall",
+        "judge_accuracy": "judge accuracy",
+    }.get(
+        p.get("metric", ""), "mean token F1" if p.get("benchmark") == "locomo" else "judge accuracy"
+    )
     lines = [f"# Memory eval: {p.get('benchmark')} ({p.get('variant')})", ""]
     degraded = _degraded_line(report)
     if degraded:
@@ -2323,14 +2353,22 @@ def format_bench_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"| {k} | {u['calls']} | {u['input_tokens']:.0f} | {u['output_tokens']:.0f} | ${u['cost_usd']:.4f} |"
             )
-    lines += [
-        "",
-        "**Comparability.** Published results on this benchmark name their own answer and judge "
-        "models; this run's are named above. A local judge stands in for the official hosted judge "
-        f"(`{p.get('official_judge') or 'none: the metric is deterministic'}`) only when the judge "
-        "named above is not that model. Full context, subset size and context budget are stated "
-        "beside every number; compare only rows with the same answer model and judge.",
-    ]
+    if p.get("benchmark") in _LOCAL_ADAPTERS:
+        lines += [
+            "",
+            "**Local approximation.** Use only for matched development comparisons with "
+            "identical inputs, scoring protocol, model and budget. Official leaderboard "
+            "comparisons require the upstream protocol.",
+        ]
+    else:
+        lines += [
+            "",
+            "**Comparability.** Published results on this benchmark name their own answer and judge "
+            "models; this run's are named above. A local judge stands in for the official hosted judge "
+            f"(`{p.get('official_judge') or 'none: the metric is deterministic'}`) only when the judge "
+            "named above is not that model. Full context, subset size and context budget are stated "
+            "beside every number; compare only rows with the same answer model and judge.",
+        ]
     if p.get("benchmark") == "longmemeval":
         lines += _comparison_lines(report)
     if report.get("excluded"):

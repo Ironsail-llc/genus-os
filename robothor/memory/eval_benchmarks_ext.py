@@ -1,5 +1,8 @@
 """Extended memory benchmark adapters, registry, and experiment matrices.
 
+These local approximations support development experiments. They do not
+implement official leaderboard protocols. Callers supply authorized data.
+
 Extends :mod:`robothor.memory.eval_bench_data` with:
 - Benchmark metadata registry (``BENCHMARK_REGISTRY``, ``list_benchmarks``).
 - Pure loaders, reader prompts, and scoring adapters for:
@@ -16,7 +19,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import string
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -170,43 +172,49 @@ def _parse_any_timestamp(value: str | None, fallback: datetime) -> datetime:
     return fallback
 
 
-def _normalize_text(text: str) -> str:
-    lowered = text.lower().translate(str.maketrans("", "", string.punctuation))
-    return " ".join(lowered.split())
-
-
-def _token_f1(prediction: str, ground_truth: str) -> float:
-    pred = _normalize_text(prediction).split()
-    gold = _normalize_text(ground_truth).split()
-    if not pred or not gold:
-        return 0.0
-    common = Counter(pred) & Counter(gold)
-    same = sum(common.values())
-    if same == 0:
-        return 0.0
-    precision = same / len(pred)
-    recall = same / len(gold)
-    return (2 * precision * recall) / (precision + recall)
-
-
 def _looks_like_abstention(text: str) -> bool:
-    low = text.lower()
-    markers = (
-        "not mentioned",
-        "no information",
-        "cannot determine",
-        "can't determine",
-        "cannot tell",
-        "don't know",
-        "do not know",
-        "not discussed",
-        "not provided",
-        "unanswerable",
-        "not in the trajectory",
-        "not in the context",
-        "unknown",
+    # Decline to reward a hedge followed by a guess, or a word in a claim.
+    value = " ".join(text.casefold().split()).rstrip(".!")
+    return (
+        re.fullmatch(
+            r"(?:(?:it|the answer|this) (?:is|was) )?"
+            r"(?:not (?:mentioned|discussed|provided)|unknown|unanswerable|no information)"
+            r"(?: in the (?:trajectory|context|history))?"
+            r"|(?:i )?(?:cannot determine|can't determine|cannot tell|don't know|do not know)"
+            r"|not in the (?:trajectory|context)",
+            value,
+        )
+        is not None
     )
-    return any(m in low for m in markers)
+
+
+def _answer_tokens(text: str) -> list[str]:
+    """Retain distinctions such as -5 vs 5, 1.2 vs 12, and A-1 vs A1."""
+    return re.findall(r"[+-]?\w+(?:[./:-]\w+)*|[^\s\w]", text.casefold().strip().rstrip(".!"))
+
+
+def _answer_match(prediction: str, gold: str, *, partial: bool = False) -> float:
+    pred, ref = _answer_tokens(prediction), _answer_tokens(gold)
+    if not ref or not pred:
+        return 0.0
+    if pred == ref:
+        return 1.0
+    # Short answers need an unambiguous response. Accept a simple lead-in.
+    for prefix in (["the", "answer", "is"], ["it", "is"], ["answer", ":"]):
+        if pred == prefix + ref:
+            return 1.0
+    if len(ref) == 1 or any(
+        token in {"not", "never", "no", "or", "but", "instead", "/", ";", ","} and token not in ref
+        for token in pred
+    ):
+        return 0.0
+    # Allow natural lead-ins to a phrase but no trailing speculative answer.
+    if pred[-len(ref) :] == ref:
+        return 1.0
+    if not partial:
+        return 0.0
+    shared = sum((Counter(pred) & Counter(ref)).values())
+    return 2 * shared / (len(pred) + len(ref))
 
 
 # --------------------------------------------------------------------------- #
@@ -340,7 +348,10 @@ def longmemeval_v2_judge_prompt(q: BenchQuestion, response: str) -> str:
 
 def longmemeval_v2_label(judge_output: str) -> bool:
     """Parse yes/no label from a LongMemEval-V2 judge response."""
-    return "yes" in _THINK_RE.sub("", judge_output or "").strip().lower()
+    return (
+        re.fullmatch(r"yes[.!]?", _THINK_RE.sub("", judge_output or "").strip().casefold())
+        is not None
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -451,16 +462,10 @@ def ama_bench_answer_prompt(question: str, items: Sequence[PromptItem]) -> str:
 
 
 def ama_bench_score(q: BenchQuestion, prediction: str) -> float:
-    """Deterministic scorer for AMA-Bench answers (abstention, substring, or token F1)."""
+    """Local trajectory screen with partial token F1 for multi-token answers."""
     if q.abstention:
         return 1.0 if _looks_like_abstention(prediction) else 0.0
-    norm_pred = _normalize_text(prediction)
-    norm_gold = _normalize_text(q.answer)
-    if not norm_gold:
-        return 0.0
-    if norm_gold in norm_pred:
-        return 1.0
-    return _token_f1(prediction, q.answer)
+    return _answer_match(prediction, q.answer, partial=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -552,13 +557,7 @@ def nolima_score(q: BenchQuestion, prediction: str) -> float:
     """Deterministic scorer checking gold answer or any registered alias."""
     if q.abstention:
         return 1.0 if _looks_like_abstention(prediction) else 0.0
-    norm_pred = _normalize_text(prediction)
-    candidates = [part.strip() for part in q.answer.split("||") if part.strip()]
-    for cand in candidates:
-        norm_cand = _normalize_text(cand)
-        if norm_cand and norm_cand in norm_pred:
-            return 1.0
-    return 0.0
+    return max((_answer_match(prediction, cand) for cand in q.answer.split("||")), default=0.0)
 
 
 # --------------------------------------------------------------------------- #
