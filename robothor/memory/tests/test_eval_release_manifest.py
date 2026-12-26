@@ -342,3 +342,19 @@ def test_a_callable_receiving_the_answer_key_is_not_a_proven_product():
             manifest = _passing_manifest()
             manifest[arm][key] = value
             assert not diag.review_release_manifest(manifest)["all_gates_passed"], (arm, key)
+
+
+def test_callback_cannot_read_gold_or_mutate_scored_context():
+    from robothor.memory import eval_adversarial as adv
+
+    scenario = adv.ADVERSARIAL_SCENARIOS[0]
+    initial = dict(scenario.query_context)
+    observed = []
+
+    def inspect(case):
+        observed.append((case.expected, case.query_context is scenario.query_context))
+        return adv.AdversarialResponse(answer="")
+
+    adv.run_adversarial_suite(inspect, scenarios=(scenario,))
+    assert observed == [({}, False)]
+    assert dict(scenario.query_context) == initial
