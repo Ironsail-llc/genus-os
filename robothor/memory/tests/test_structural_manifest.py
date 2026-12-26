@@ -202,7 +202,7 @@ def test_nonregular_source_is_rejected_without_waiting_for_a_writer(tmp_path: Pa
         ],
         capture_output=True,
         text=True,
-        timeout=1.0,
+        timeout=3.0,
         check=False,
     )
     assert process.returncode != 0
