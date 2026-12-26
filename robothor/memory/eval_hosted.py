@@ -185,8 +185,10 @@ class EndpointConfig:
     def to_fingerprint(self) -> dict[str, Any]:
         """Credential-free dict safe for cache keys, progress headers, and reports."""
         fp: dict[str, Any] = {
+            # Earlier runs could route the judge elsewhere and override sampling.
+            "transport_version": 2,
             "model": self.model,
-            "temperature": self.temperature,
+            "temperature": None if is_reasoning(self.model) else self.temperature,
             "top_p": self.top_p,
             "top_k": self.top_k,
             "min_p": self.min_p,
@@ -271,9 +273,17 @@ async def hosted_chat(
     )
     if base:
         kwargs["api_base"] = base
-    key: str | None = (
-        process_env_get(api_key_env, None) if api_key_env else api_key_for_model(model)
-    )
+    key: str | None
+    if api_key_env is not None:
+        key = process_env_get(api_key_env, None) if api_key_env.strip() else None
+        if not key or not key.strip():
+            raise ValueError("Configured benchmark credential is unavailable")
+    elif api_base is not None:
+        # An explicitly supplied base has no authority to receive a provider
+        # pool key or a credential resolved from the ambient SDK environment.
+        key = "anonymous"
+    else:
+        key = api_key_for_model(model)
     if key is not None:
         kwargs["api_key"] = key
     gate = _gate_for_loop()
@@ -291,7 +301,8 @@ async def hosted_chat(
             # still raises at once.
             if (
                 key is not None
-                and not api_key_env
+                and api_key_env is None
+                and api_base is None
                 and _retire_if_credential_failure(model, key, exc)
             ):
                 raise
@@ -324,10 +335,12 @@ def make_endpoint_chat(config: EndpointConfig) -> Callable[..., Awaitable[Any]]:
         think: bool = False,
         **extra: Any,
     ) -> Any:
+        if model is not None and model != config.model:
+            raise ValueError("benchmark model differs from the pinned endpoint")
         return await hosted_chat(
             messages,
-            model=model or config.model,
-            temperature=config.temperature if temperature is None else temperature,
+            model=config.model,
+            temperature=config.temperature,
             max_tokens=config.max_tokens if config.max_tokens is not None else max_tokens,
             think=think,
             api_base=config.api_base,

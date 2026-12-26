@@ -1243,7 +1243,15 @@ async def run_benchmark(
         answer_chat = make_endpoint_chat(endpoint_config)
     else:
         answer_chat = _default_chat(answer_model)
-    judging_chat = judge_chat or chat or _default_chat(judge_model)
+    if endpoint_config is not None and answer_model != endpoint_config.model:
+        raise ValueError("answer model differs from the pinned endpoint")
+    if judge_chat is not None:
+        judging_chat = judge_chat
+    elif endpoint_config is not None and judge_model == answer_model:
+        # Calibration and scoring must use the same pinned transport.
+        judging_chat = answer_chat
+    else:
+        judging_chat = chat or _default_chat(judge_model)
     ingest = ingest_fn or ingest_history
     clean = cleanup_fn or cleanup_bench
     cache = BenchCache(cache_dir)
