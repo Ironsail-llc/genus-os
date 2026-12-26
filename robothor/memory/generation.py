@@ -274,6 +274,12 @@ def reset_generation_diagnostics() -> None:
     global last_served_model
     last_served_model = None
     served_model_counts.clear()
+    _warned_invalid_reasoning_efforts.clear()
+
+
+#: Accepted values for ``ROBOTHOR_MEMORY_GENERATION_REASONING_EFFORT``.
+VALID_REASONING_EFFORTS: frozenset[str] = frozenset({"none", "minimal", "low", "medium", "high"})
+_warned_invalid_reasoning_efforts: set[str] = set()
 
 
 # Consecutive remote→local fallbacks (reset on any remote success). A
@@ -358,19 +364,34 @@ def _api_key_env() -> str:
     return str(settings.providers.memory_generation_api_key_env or "").strip()
 
 
+def _validate_reasoning_effort(raw: str | None) -> str | None:
+    """Normalize and validate ``reasoning_effort``, warning once on typos."""
+    cleaned = str(raw or "").strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_REASONING_EFFORTS:
+        if cleaned not in _warned_invalid_reasoning_efforts:
+            _warned_invalid_reasoning_efforts.add(cleaned)
+            logger.warning(
+                "Ignoring invalid reasoning_effort %r; allowed values: %s",
+                cleaned,
+                ", ".join(sorted(VALID_REASONING_EFFORTS)),
+            )
+        return None
+    return cleaned
+
+
 def _configured_reasoning_effort() -> str | None:
     settings = _settings()
     if settings is None:
         return None
-    raw = str(settings.providers.memory_generation_reasoning_effort or "").strip().lower()
-    return raw or None
+    return _validate_reasoning_effort(settings.providers.memory_generation_reasoning_effort)
 
 
 def _resolve_reasoning_effort(reasoning_effort: str | None) -> str | None:
     """Resolve effective reasoning_effort: explicit call override > setting."""
     if reasoning_effort is not None:
-        cleaned = str(reasoning_effort).strip().lower()
-        return cleaned or None
+        return _validate_reasoning_effort(reasoning_effort)
     return _configured_reasoning_effort()
 
 

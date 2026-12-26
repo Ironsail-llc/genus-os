@@ -1796,7 +1796,9 @@ another source: an assistant turn, a guest's turn, a relayed span. A fact is
   "anything but", "hardly", and "not" in German, French, Italian, Spanish,
   Russian and Chinese. "Gave up" and "stopped" are compared by the negation
   check, not as words. A reply particle opening it ("No, I stopped that in
-  spring") is not a negation. Clauses split at commas and "but".
+  spring") is not a negation. Clauses split at commas, "but", and " - ";
+  first-person "and I" / "and we" clauses also scope negation per sub-clause
+  while carrying any leading report or condition across the conjunction.
 
 Otherwise the fact takes the lowest label the evidence points to. It is
 `external` when a cited turn is a guest's, its quote lies in a span, a cited

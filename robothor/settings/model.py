@@ -776,7 +776,7 @@ class ProviderSettings(SettingsGroup):
     memory_generation_reasoning_effort: str = declare(
         "",
         "ROBOTHOR_MEMORY_GENERATION_REASONING_EFFORT",
-        "Optional reasoning effort ('low', 'medium', 'high') sent on "
+        "Optional reasoning effort ('none', 'minimal', 'low', 'medium', 'high') sent on "
         "OpenAI-compatible memory generation requests. When set, omits "
         "chat_template_kwargs.enable_thinking=False and adds thinking "
         "headroom so always-thinking endpoints do not truncate JSON.",
