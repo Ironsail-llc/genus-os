@@ -90,6 +90,49 @@ async def test_the_tool_is_called_as_an_agent_calls_it(tool):
 
 
 @pytest.mark.asyncio
+async def test_retention_maintenance_is_accounted_separately_from_tool_latency(tool, monkeypatch):
+    from robothor.engine.tools.handlers import memory as tool_memory
+    from robothor.memory import segments
+
+    clock = [0.0]
+
+    def _cleanup(days, tenant_id=None):
+        clock[0] += 0.100
+        return 2
+
+    async def _handler(args, ctx, *, record_access=True):
+        clock[0] += 0.020
+        return json.loads(json.dumps(_TOOL_RESULT))
+
+    monkeypatch.setattr(segments, "cleanup_stale_segments", _cleanup)
+    monkeypatch.setitem(tool_memory.HANDLERS, "search_memory", _handler)
+    monkeypatch.setattr(es.time, "perf_counter", lambda: clock[0])
+    (q,) = _bench(1).questions
+    bundle = await es.SearchMemoryToolSystem().retrieve(
+        q, world_handle=_handle(), token_budget=1000
+    )
+    assert bundle.maintenance_ms == pytest.approx(100.0)
+    assert bundle.retrieval_ms == pytest.approx(20.0)
+    row = eb._bundle_to_row(bundle, {})
+    assert row["maintenance_ms"] == pytest.approx(100.0)
+    assert row["retrieval_ms"] == pytest.approx(20.0)
+    report = await eb.run_benchmark(
+        _bench(1),
+        systems=["search_memory_tool"],
+        ingest_fn=_fake_ingest([]),
+        cleanup_fn=lambda _t: {},
+        chat=_FakeChat(),
+        validate_judge=False,
+    )
+    record = report["records"][0]
+    assert record["maintenance_ms"] == pytest.approx(100.0)
+    assert record["retrieval_ms"] == pytest.approx(20.0)
+    assert report["systems"]["search_memory_tool"]["overall"][
+        "maintenance_p95_ms"
+    ] == pytest.approx(100.0)
+
+
+@pytest.mark.asyncio
 async def test_the_answer_model_reads_exactly_the_tool_message(tool):
     report = await eb.run_benchmark(
         _bench(1),
@@ -109,6 +152,23 @@ async def test_the_answer_model_reads_exactly_the_tool_message(tool):
     assert delivered in answer_prompt
     assert "### Session" not in answer_prompt
     assert report["records"][0]["tokens"] == es.estimate_tokens(delivered)
+    assert report["records"][0]["split"] in {"dev", "held_out"}
+
+
+@pytest.mark.asyncio
+async def test_report_records_model_actually_returned_by_provider(tool):
+    async def chat(_messages, **_kwargs):
+        return eb.ChatResult("cello", 10, 2, served_model="served-model-id")
+
+    report = await eb.run_benchmark(
+        _bench(1),
+        systems=["search_memory_tool"],
+        ingest_fn=_fake_ingest([]),
+        cleanup_fn=lambda _t: {},
+        chat=chat,
+        validate_judge=False,
+    )
+    assert report["records"][0]["served_answer_model"] == "served-model-id"
 
 
 def test_every_cell_says_whether_it_is_product_parity():
@@ -177,3 +237,5 @@ async def test_parity_retrieves_after_every_harness_cell_of_its_history(tool, mo
         es.unregister_system("plain_first")
     # Retention deletes old segments, so it must not reach the harness cells.
     assert order == ["plain_first", "search_memory_tool"]
+
+

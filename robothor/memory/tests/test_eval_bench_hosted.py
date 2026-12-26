@@ -27,6 +27,7 @@ SECRET = "sk-test-DO-NOT-LEAK-0123456789"
 
 def _response(text: str, prompt_tokens: int = 100, completion_tokens: int = 5) -> Any:
     return SimpleNamespace(
+        model="served-model-id",
         choices=[SimpleNamespace(message=SimpleNamespace(content=text), finish_reason="stop")],
         usage=SimpleNamespace(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens),
     )
@@ -87,6 +88,7 @@ class TestHostedClient:
         assert call["api_key"] == SECRET == key_pool.api_key_for_model(call["model"])
         key_pool.reset_shared_pools()
         assert res.text == "yes" and res.input_tokens == 100 and res.output_tokens == 5
+        assert res.served_model == "served-model-id"
         # gpt-4o-2024-08-06: 100 * 2.50/1M + 5 * 10.00/1M
         assert res.cost_usd == pytest.approx(100 * 2.5e-6 + 5 * 10e-6)
 

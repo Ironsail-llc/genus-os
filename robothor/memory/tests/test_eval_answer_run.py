@@ -229,6 +229,21 @@ class _RunnerFakes:
 
 class TestRunner(_RunnerFakes):
     @pytest.mark.asyncio
+    async def test_world_controls_never_seed_or_delete_data(self, fakes):
+        calls, fake_answer = fakes
+        report = await ea.run_answers(
+            1,
+            "small",
+            "dev",
+            systems=["evidence_only"],
+            limit_per_stratum=1,
+            answer_fn=fake_answer,
+        )
+        assert calls == {"seed": 0, "cleanup": 0}
+        assert not report["errors"] and report["records"]
+        assert report["timings"]["embedding_cache"] is None
+
+    @pytest.mark.asyncio
     async def test_every_stratum_scored_for_every_system_with_tokens_and_latency(self, fakes):
         calls, fake_answer = fakes
         report = await ea.run_answers(
