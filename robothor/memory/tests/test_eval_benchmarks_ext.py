@@ -19,6 +19,17 @@ from robothor.memory.tests.test_eval_bench import _bench, _EchoSystem, _fake_ing
 
 
 class TestBenchmarkRegistry:
+    def test_cli_accepts_every_registered_benchmark(self):
+        from robothor.cli import _build_parser
+
+        parser = _build_parser()
+        for name in bd.BENCHMARKS:
+            args = parser.parse_args([
+                "memory-eval", "--benchmark", name,
+                "--benchmark-path", "synthetic.json",
+            ])
+            assert args.benchmark == name
+
     def test_all_five_benchmarks_are_registered_cleanly(self):
         suites = bd.list_benchmarks()
         assert suites == ("longmemeval", "longmemeval_v2", "ama_bench", "nolima", "locomo")
