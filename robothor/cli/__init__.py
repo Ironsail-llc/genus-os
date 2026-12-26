@@ -808,7 +808,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default="docs/benchmarks/memory/suite.yaml",
         help="Path to the eval suite YAML",
     )
-    memeval_parser.add_argument(
+    saved_memory = memeval_parser.add_mutually_exclusive_group()
+    saved_memory.add_argument(
+        "--failure-report",
+        default=None,
+        help="Classify failures in saved benchmark records without database or model calls",
+    )
+    saved_memory.add_argument(
         "--release-manifest",
         default=None,
         help="Review a saved held-out evidence bundle without a database or model calls",

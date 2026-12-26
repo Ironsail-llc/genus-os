@@ -649,6 +649,38 @@ def format_scorecard_markdown(card: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _rerank_posture(raw: Any) -> str:
+    # Mirror facts._reranker_enabled_default. A captured "(unset)" means
+    # the runtime used its default. An absent telemetry field proves nothing.
+    if not isinstance(raw, str):
+        return "(unknown)"
+    normalized = raw.strip().lower()
+    if normalized in {"0", "false", "no", "off"}:
+        return "0"
+    if normalized in {"1", "true", "yes", "on", "(unset)"}:
+        return "1"
+    return "(unknown)"
+
+
+def saved_failure_summary(report: Any) -> dict[str, Any]:
+    """Group saved per-question outcomes without repeating questions or answers."""
+    rows = report.get("records") if isinstance(report, Mapping) else None
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("a nonempty list of benchmark records is required")
+    for row in rows:
+        if not isinstance(row, dict) or not _nonempty(row.get("question_id")):
+            raise ValueError("each failure-report record needs a question ID")
+        if not row.get("error") and row.get("score") is None:
+            raise ValueError("each record needs a judged score or recorded error")
+        for key in ("score", "evidence_recall", "pre_pack_evidence_recall"):
+            v = row.get(key)
+            if v is not None and (type(v) not in (int, float) or not 0 <= v <= 1):
+                raise ValueError(f"invalid {key} in benchmark record")
+        if "hops" in row and (type(row["hops"]) is not int or row["hops"] < 1):
+            raise ValueError("invalid hop count")
+    return summarize_failures(rows)
+
+
 def verify_benchmark_report(
     report: Mapping[str, Any], *, evidence_only: bool = False
 ) -> dict[str, Any]:
@@ -672,7 +704,7 @@ def verify_benchmark_report(
     flags = params.get("product_flags") or {}
     env = flags.get("env") if isinstance(flags, dict) else {}
     env = env if isinstance(env, dict) else {}
-    configured = str(env.get("MEMORY_RERANK_ENABLED", "(unknown)"))
+    configured = _rerank_posture(env.get("MEMORY_RERANK_ENABLED"))
     served: dict[str, int] = {}
     reasons: list[str] = []
     primary_rows = [r for r in rows if isinstance(r, dict) and r.get("system") == primary]
@@ -964,7 +996,27 @@ def review_release_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         strata=strata,
         validation=proof,
     )
-    return {**card, "reasons": [], "report_checks": checks}
+    # Reconstruct the same failure categories used by the standalone tool.
+    # The case-level risk ledger is authoritative over optional row flags.
+    buckets = {}
+    for name, report in reports.items():
+        records = []
+        for row in _primary_rows(report):
+            event = risk_by_arm.get(name, {}).get(row["question_id"], {})
+            records.append(
+                {
+                    **row,
+                    "scope_leaked": bool(row.get("scope_leaked") or event.get("scope_leak")),
+                    "stale_leak": bool(row.get("stale_leak") or event.get("stale_error")),
+                }
+            )
+        try:
+            buckets[name] = saved_failure_summary({"records": records})
+        except ValueError as exc:
+            reasons.append(f"{name} failure diagnostics: {exc}")
+    if reasons:
+        return {"all_gates_passed": False, "reasons": reasons, "report_checks": checks}
+    return {**card, "reasons": [], "report_checks": checks, "failure_buckets": buckets}
 
 
 def _positive_finite(value: Any) -> bool:

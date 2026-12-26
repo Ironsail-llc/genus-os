@@ -72,7 +72,7 @@ HARD_STRATA: tuple[str, ...] = (
 VALIDATION_THRESHOLD = 0.95
 #: Bumped whenever a judge rule changes, so a progress file written under
 #: the old rules is refused instead of mixing two judges' verdicts.
-JUDGE_VERSION = 6
+JUDGE_VERSION = 7
 DEFAULT_REFERENCE = "keyword_only"
 NON_INFERIORITY_MARGIN = 0.05
 DEFAULT_TOKEN_BUDGET = 2048
@@ -408,9 +408,11 @@ def judge_rules(
     others = _other_values(case, text, known)
     for gold in case.gold:
         if _contains(text, gold):
-            gold_kinds = {kinds.get(g) for g in case.gold} if kinds else set()
+            # The generated catalog can register the full reference without
+            # registering each short alias. Preserve its type for all forms.
+            gold_kinds = {kinds[g] for g in case.gold if g in kinds} if kinds else set()
             for value in others:
-                if kinds is None or gold not in kinds or kinds.get(value) in gold_kinds:
+                if not kinds or not gold_kinds or kinds.get(value) in gold_kinds:
                     return Verdict(
                         False, False, True, f"hedge: names {gold!r} beside the rival {value!r}"
                     )

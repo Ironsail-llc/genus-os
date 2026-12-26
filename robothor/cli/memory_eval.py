@@ -53,6 +53,8 @@ def cmd_memory_eval(args: argparse.Namespace) -> int:
     eval sit broken behind row-level security while still looking like an
     ordinary failing test.
     """
+    if getattr(args, "failure_report", None):
+        return _cmd_failure_report(args.failure_report)
     if getattr(args, "release_manifest", None):
         return _cmd_release_manifest(args.release_manifest)
     if getattr(args, "extraction", False):
@@ -120,6 +122,22 @@ def cmd_memory_eval(args: argparse.Namespace) -> int:
             print("warning: could not record the result to benchmark_results")
 
     return exit_code_for(report, None)
+
+
+def _cmd_failure_report(path: str) -> int:
+    """Offline diagnostics. A successful classification is not release approval."""
+    import json
+
+    from robothor.memory.eval_diagnostics import saved_failure_summary
+
+    try:
+        report = json.loads(Path(path).read_text(encoding="utf-8"))
+        result = saved_failure_summary(report)
+    except (OSError, ValueError) as exc:
+        print(f"memory-eval failure report cannot run: {exc}")
+        return 3
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
 
 
 def _cmd_release_manifest(path: str) -> int:
