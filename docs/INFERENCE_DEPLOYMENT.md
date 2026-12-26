@@ -292,6 +292,16 @@ your cloud GPU pool and declare it as a `self_hosted_cloud` endpoint with
 `api_key_env: TOKEN_GATEWAY_API_KEY`. Genus OS handles spare key rotation via
 `KeyPool` (`TOKEN_GATEWAY_API_KEY`, `TOKEN_GATEWAY_API_KEY_2`, ...).
 
+### Local inference pressure advice
+
+When the inference profile is explicitly `local`, a credentialed OpenAI-compatible
+endpoint declared with `locality: local` receives `X-Inference-Local-Only: true`.
+Cloud and hybrid routes keep their existing fallback behavior. A local gateway
+may return `X-Inference-Pressure` (`unknown`, `normal`, `elevated`, or `high`)
+and `X-Inference-Served-Model`; the latter must match the completed response's
+model. Genus OS keeps a validated category for up to 30 seconds in the current
+agent session only. The hint is not persisted or inherited by child runs.
+
 ## Benchmarking and Thermal Validation
 
 Use `scripts/bench_inference.py` to validate throughput, prefix-cache speedup,

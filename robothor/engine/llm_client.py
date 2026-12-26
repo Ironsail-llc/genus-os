@@ -388,6 +388,17 @@ async def _releasing_stream(stream: Any, cm: Any) -> Any:
         await cm.__aexit__(None, None, None)
 
 
+class _SlotStream:
+    """Keep response metadata while a local stream holds its inference slot."""
+
+    def __init__(self, stream: Any, cm: Any) -> None:
+        self._iterator = _releasing_stream(stream, cm)
+        self._response_headers = getattr(stream, "_response_headers", None)
+
+    def __aiter__(self) -> Any:
+        return self._iterator
+
+
 def _resolve_gate_lane(lane: Any = None) -> Any:
     """Resolve the ``local_gate.Lane`` from an explicit override or current execution lane."""
     from robothor.llm.local_gate import Lane
@@ -428,7 +439,7 @@ async def _gated_acompletion(model: str, kwargs: dict[str, Any]) -> Any:
     except BaseException:
         await cm.__aexit__(None, None, None)
         raise
-    return _releasing_stream(stream, cm)
+    return _SlotStream(stream, cm)
 
 
 @asynccontextmanager
@@ -2055,6 +2066,7 @@ class LLMClient:
         on_stream_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> Any:
         """Dispatch to streaming or non-streaming LLM call."""
+        session.clear_inference_pressure()
         # Batch-shaped runs (cron/workflow) get the higher non-interactive
         # per-model timeout; interactive triggers keep the default.
         timeout_override: float | None = None
@@ -2095,6 +2107,7 @@ class LLMClient:
                         temperature=temperature,
                         on_stream_event=on_stream_event,
                         timeout_override=timeout_override,
+                        session=session,
                     )
                 else:
                     response = await self._call_llm(
@@ -2104,6 +2117,7 @@ class LLMClient:
                         broken_models=broken_models,
                         temperature=temperature,
                         timeout_override=timeout_override,
+                        session=session,
                     )
                 if response is not None:
                     return response
@@ -2819,6 +2833,7 @@ class LLMClient:
         temperature: float | None = None,
         timeout_override: float | None = None,
         ignore_breaker: bool = False,
+        session: AgentSession | None = None,
     ) -> Any:
         """Call LLM with model fallback. Returns litellm response or None.
 
@@ -2937,6 +2952,16 @@ class LLMClient:
                         )
                     breaker.record_success(model)
                     _record_execution_mode(model)
+                    if session is not None:
+                        from robothor.engine.inference_pressure import served_pressure
+
+                        category = served_pressure(
+                            model,
+                            getattr(result, "_served_model", None),
+                            getattr(result, "_response_headers", None),
+                        )
+                        if category is not None:
+                            session.note_inference_pressure(category, model=model)
                     return result
                 except asyncio.CancelledError as ce:
                     # A run-deadline cancel, a stall kill or an operator — not
@@ -3055,6 +3080,7 @@ class LLMClient:
         temperature: float | None = None,
         on_stream_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         timeout_override: float | None = None,
+        session: AgentSession | None = None,
     ) -> Any:
         """Call LLM with streaming. Returns reconstructed ModelResponse.
 
@@ -3220,6 +3246,21 @@ class LLMClient:
                     # reach the breaker, so it can open and never clear.
                     get_model_breaker().record_success(model)
                     _record_execution_mode(model)
+                    stream_finished = any(
+                        getattr(choice, "finish_reason", None)
+                        for chunk in chunks
+                        for choice in getattr(chunk, "choices", [])
+                    )
+                    if session is not None and stream_finished:
+                        from robothor.engine.inference_pressure import served_pressure
+
+                        category = served_pressure(
+                            model,
+                            getattr(rebuilt, "_served_model", None),
+                            getattr(stream, "_response_headers", None),
+                        )
+                        if category is not None:
+                            session.note_inference_pressure(category, model=model)
                     return rebuilt
                 except (DurableStopError, RuntimeDeadlineError):
                     raise  # A committed stop or deadline never advances to another model.

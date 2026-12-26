@@ -671,6 +671,7 @@ def tag_endpoint_response(response: Any, model: str) -> Any:
         response["model"] = model
     else:
         with contextlib.suppress(Exception):
+            response._served_model = getattr(response, "model", None)
             response.model = model
     return response
 
@@ -901,6 +902,19 @@ def apply_endpoint_kwargs(
                 "which is not configured or has no available keys"
             )
         kwargs["api_key"] = key
+
+    # The local-only request is a caller constraint, never a default for a
+    # hybrid or cloud endpoint where commercial fallback is permitted.
+    if (
+        spec.protocol is EndpointProtocol.OPENAI
+        and spec.locality is Locality.LOCAL
+        and spec.base_url
+        and spec.api_key_env
+        and inference_profile() is InferenceProfile.LOCAL
+    ):
+        headers = dict(kwargs.get("extra_headers") or {})
+        headers["X-Inference-Local-Only"] = "true"
+        kwargs["extra_headers"] = headers
 
     defaults = spec.model_defaults.get(upstream) or {}
     mode_defaults = defaults.get("thinking_off" if reduced else "thinking")

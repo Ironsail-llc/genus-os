@@ -333,10 +333,27 @@ class AgentSession:
         # Where the steers this run absorbs are recorded for its channel.
         self.steers_taken: list[str] | None = None
         self.late_extensions: int = 0
+        # Advisory from this run's last successfully served local turn only.
+        # Never copied to SpawnContext, a child run, or the run ledger.
+        self._inference_pressure: tuple[str, str, float] | None = None
 
     @property
     def run_id(self) -> str:
         return self.run.id
+
+    def note_inference_pressure(self, category: str, *, model: str) -> None:
+        """Hold a bounded local resource hint for this run, without persistence."""
+        if category in ("unknown", "normal", "elevated", "high") and model:
+            self._inference_pressure = (category, model, time.monotonic() + 30.0)
+
+    def clear_inference_pressure(self) -> None:
+        """Begin a new LLM turn without carrying a previous turn's hint."""
+        self._inference_pressure = None
+
+    def fresh_inference_pressure(self) -> str | None:
+        """Return the last coarse hint only while its monotonic lease is live."""
+        sample = self._inference_pressure
+        return sample[0] if sample is not None and time.monotonic() < sample[2] else None
 
     # ── Rip 9: interrupt / steer APIs ──────────────────────────────
     # Used by external callers (Telegram bot, future web UI) to
