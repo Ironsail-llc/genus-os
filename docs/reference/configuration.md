@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-559 settings in 18 groups.
+560 settings in 18 groups.
 
 ## autonomy
 
@@ -278,6 +278,7 @@ Cloud model routing, budgets and the failure controls around them.
 | `ROBOTHOR_MEMORY_GENERATION_BASE_URL` | str | _(empty)_ | no | no | unreleased | Optional custom OpenAI-compatible base URL for memory generation (for example http://127.0.0.1:8000/v1 for local vLLM/SGLang/llama-server or https://tokens.example.com/v1 for a self-hosted cloud GPU gateway). When set with provider unset or 'openai_compat', memory generation dispatches to {base_url}/chat/completions. |
 | `ROBOTHOR_MEMORY_GENERATION_MIN_INTERVAL_S` | float | `1.5` | no | no | legacy | Minimum interval in seconds between remote memory generation calls to smooth nightly batches under provider rate limits (0 disables). |
 | `ROBOTHOR_MEMORY_GENERATION_PROVIDER` | str | `ollama` | no | no | legacy | Provider for memory generation (fact extraction, episode summaries, insight discovery, consolidation): 'ollama' (local default), 'openrouter', 'litellm', or 'openai_compat' (custom OpenAI-compatible endpoint configured via ROBOTHOR_MEMORY_GENERATION_BASE_URL). |
+| `ROBOTHOR_MEMORY_GENERATION_REASONING_EFFORT` | str | _(empty)_ | no | no | unreleased | Optional reasoning effort ('low', 'medium', 'high') sent on OpenAI-compatible memory generation requests. When set, omits chat_template_kwargs.enable_thinking=False and adds thinking headroom so always-thinking endpoints do not truncate JSON. |
 | `ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL` | str | _(empty)_ | no | no | legacy | Model identifier sent to the remote or OpenAI-compatible memory generation provider. Empty uses the provider default (or ROBOTHOR_GENERATION_MODEL for openai_compat). |
 | `ROBOTHOR_MODEL_BREAKER_ALERT_DEDUP` | int | `21600` | `robothor-engine` | no | legacy | Seconds between repeat alerts for the same tripped model. |
 | `ROBOTHOR_MODEL_BREAKER_COOLDOWN` | int | `600` | `robothor-engine` | no | legacy | Seconds an opened model breaker stays open before a trial request. |

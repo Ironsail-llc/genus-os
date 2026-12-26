@@ -701,6 +701,9 @@ How to write each fact:
   a fact about "the user" ("The user prefers dark roast coffee."), with
   about_user true. It needs no other named entity. Write a relative date in the
   sentence as the absolute date it means ("on 2023-05-19", not "yesterday").
+  Write fact_text in the same language as the turn it comes from (do not
+  translate non-English turns), and keep the speaker's own wording where
+  possible (for example, keep "cannot stand" rather than paraphrasing).
 - speaker: who said it, "user" or "assistant". A suggestion, recommendation or
   claim made by the assistant is the assistant's, even when it is about the
   user; never present it as something the user said. A user turn labelled with
@@ -1002,7 +1005,11 @@ _PARTICLE = re.compile(
     r"^\s*(no|nope|nah|yes|yeah|yep|ok|okay|sure|well)\s*[,.!]+\s*", re.IGNORECASE
 )
 _SENTENCE = re.compile(r"[^.!?;\n]+[.!?;\n]?")
-_CLAUSE_SPLIT = re.compile(r",\s+|(?<!\banything)\s+but\s+|\s+-\s+", re.IGNORECASE)
+_CLAUSE_SPLIT = re.compile(
+    r",\s+|(?<!\banything)\s+but\s+|\s+-\s+"
+    r"|\s+and\s+(?=(?:i|i['’]m|i['’]ve|i['’]d|i['’]ll|we|we['’]re|we['’]ve|we['’]d|we['’]ll)\b)",
+    re.IGNORECASE,
+)
 
 
 def _negated(text: str) -> bool:
@@ -1381,11 +1388,18 @@ def _common_keys() -> frozenset[str]:
     return frozenset(_stem(w)[:5] for w in _COMMON_WORDS)
 
 
-#: A phrase counting back or on in years or months: a year the fact gives
-#: ("in 2024" for "two years ago") is then the model's sum, not a new claim.
+#: A phrase counting back or on in years or months, or naming a month or
+#: season without a year: a year the fact gives ("in 2024" for "two years ago",
+#: "in September 2026" for "in September", "in May 2026" for "last month") is
+#: then the model's sum, not a new claim.
 _RELATIVE_YEAR = re.compile(
     r"\b(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|few|couple(\s+of)?)\s+"
-    r"(years?|months?)\s+(ago|back)\b|\b(last|this|next)\s+year\b",
+    r"(years?|months?)\s+(ago|back)\b"
+    r"|\b(last|this|next)\s+(year|month|spring|summer|autumn|fall|winter)\b"
+    r"|\b(in|by|during|since|until|from|for)\s+(the\s+)?"
+    r"(january|february|march|april|may|june|july|august|september|october|november|december"
+    r"|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
+    r"|spring|summer|autumn|fall|winter)\b",
     re.IGNORECASE,
 )
 

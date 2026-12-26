@@ -166,6 +166,7 @@ REMOTE_MODEL_ENV = "ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL"
 BASE_URL_ENV = "ROBOTHOR_MEMORY_GENERATION_BASE_URL"
 API_KEY_ENV = "ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV"
 MIN_INTERVAL_ENV = "ROBOTHOR_MEMORY_GENERATION_MIN_INTERVAL_S"
+REASONING_EFFORT_ENV = "ROBOTHOR_MEMORY_GENERATION_REASONING_EFFORT"
 DEFAULT_REMOTE_MODEL = "openrouter/xiaomi/mimo-v2.5"
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 REMOTE_TIMEOUT_S = 60.0
@@ -240,6 +241,40 @@ ANSWER_OVER_BUDGET_MARKER = "MEMORY_GENERATION_ANSWER_OVER_BUDGET"
 
 # Module counter: number of remote-generation calls that fell back to local.
 remote_fallback_count: int = 0
+
+# Lightweight served-model diagnostics: tracks actual ``data.get("model")``
+# returned by remote endpoints (or ``ollama:<model>`` on local execution) so
+# callers and benchmarks can distinguish served remote responses from fallback.
+last_served_model: str | None = None
+served_model_counts: dict[str, int] = {}
+
+
+def _record_served_model(model_name: str | None) -> None:
+    """Record the model identifier that actually served a completed call."""
+    global last_served_model
+    cleaned = str(model_name or "").strip()
+    if not cleaned:
+        return
+    last_served_model = cleaned
+    served_model_counts[cleaned] = served_model_counts.get(cleaned, 0) + 1
+
+
+def get_last_served_model() -> str | None:
+    """Return the most recently recorded served model identifier, if any."""
+    return last_served_model
+
+
+def get_served_model_counts() -> dict[str, int]:
+    """Return a snapshot of per-served-model completion counts."""
+    return dict(served_model_counts)
+
+
+def reset_generation_diagnostics() -> None:
+    """Clear served-model diagnostic counters (for tests and isolated runs)."""
+    global last_served_model
+    last_served_model = None
+    served_model_counts.clear()
+
 
 # Consecutive remote→local fallbacks (reset on any remote success). A
 # sustained streak means the GPU offload the remote path exists for is
@@ -321,6 +356,22 @@ def _api_key_env() -> str:
     if settings is None:
         return ""
     return str(settings.providers.memory_generation_api_key_env or "").strip()
+
+
+def _configured_reasoning_effort() -> str | None:
+    settings = _settings()
+    if settings is None:
+        return None
+    raw = str(settings.providers.memory_generation_reasoning_effort or "").strip().lower()
+    return raw or None
+
+
+def _resolve_reasoning_effort(reasoning_effort: str | None) -> str | None:
+    """Resolve effective reasoning_effort: explicit call override > setting."""
+    if reasoning_effort is not None:
+        cleaned = str(reasoning_effort).strip().lower()
+        return cleaned or None
+    return _configured_reasoning_effort()
 
 
 def _chat_completions_url(base_url: str) -> str:
@@ -630,7 +681,12 @@ async def _note_fallback(error: Exception) -> None:
     )
 
 
-async def _local_leg(call: Awaitable[str], remote_error: Exception | None) -> str:
+async def _local_leg(
+    call: Awaitable[str],
+    remote_error: Exception | None,
+    *,
+    local_model: str | None = None,
+) -> str:
     """Await the local Ollama leg, paging when it fails too.
 
     A remote failure alone is survivable — local absorbs it. When local
@@ -670,6 +726,7 @@ async def _local_leg(call: Awaitable[str], remote_error: Exception | None) -> st
         )
         raise
     _release_latch(GENERATION_DOWN_ALERT_KEY)
+    _record_served_model(f"ollama:{local_model or ollama.GENERATION_MODEL}")
     return result
 
 
@@ -727,6 +784,7 @@ async def _openai_compat_chat(
     max_tokens: int,
     format: Any | None,  # noqa: A002 — parity with ollama.chat
     think: bool = True,
+    reasoning_effort: str | None = None,
 ) -> str:
     """One OpenAI-compatible chat-completions call (local server or self-hosted gateway)."""
     from robothor.engine.endpoints import local_profile_allows_url
@@ -737,13 +795,18 @@ async def _openai_compat_chat(
             "Refusing non-local memory generation endpoint under ROBOTHOR_INFERENCE_PROFILE=local"
         )
     model = _openai_compat_model()
+    effort = _resolve_reasoning_effort(reasoning_effort)
+    use_thinking_budget = think or (effort is not None)
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "temperature": temperature,
-        "max_tokens": max_tokens + (REMOTE_THINKING_OVERHEAD if think else REMOTE_NOTHINK_MARGIN),
+        "max_tokens": max_tokens
+        + (REMOTE_THINKING_OVERHEAD if use_thinking_budget else REMOTE_NOTHINK_MARGIN),
     }
-    if not think:
+    if effort is not None:
+        payload["reasoning_effort"] = effort
+    elif not think:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
     response_format, wrapped_array = _build_response_format(
         format, wrap_non_object=True, strict=False
@@ -780,6 +843,7 @@ async def _openai_compat_chat(
         data = resp.json()
 
     text = content_from_response(data, model=model, max_tokens=max_tokens)
+    _record_served_model(str(data.get("model") or model))
     if wrapped_array:
         return _unwrap_array_envelope(text)
     return text
@@ -857,7 +921,9 @@ async def _openrouter_chat(
 
     # The caller's own budget, not the inflated one we asked the remote for:
     # that is the number whoever reads the truncation warning has to change.
-    return content_from_response(data, model=payload["model"], max_tokens=max_tokens)
+    text = content_from_response(data, model=payload["model"], max_tokens=max_tokens)
+    _record_served_model(str(data.get("model") or payload["model"]))
+    return text
 
 
 #: Token budget for one fact extraction. Was a bare 1024 at facts.py:268, which
@@ -1011,6 +1077,7 @@ async def _openai_compat_chat_with_retry(
     max_tokens: int,
     format: Any | None,  # noqa: A002 — parity with ollama.chat
     think: bool = True,
+    reasoning_effort: str | None = None,
 ) -> str:
     """_openai_compat_chat with pacing and retry-on-back-pressure."""
     return await _retry_http_chat(
@@ -1020,6 +1087,7 @@ async def _openai_compat_chat_with_retry(
             max_tokens=max_tokens,
             format=format,
             think=think,
+            reasoning_effort=reasoning_effort,
         )
     )
 
@@ -1094,6 +1162,7 @@ async def _litellm_chat(
         ]
     }
     text = content_from_response(payload, model=model, max_tokens=max_tokens)
+    _record_served_model(str(getattr(response, "model", None) or model))
     if wrapped_array:
         return _unwrap_array_envelope(text)
     return text
@@ -1173,6 +1242,7 @@ async def chat(
     model: str | None = None,
     think: bool = True,
     format: Any | None = None,  # noqa: A002 — parity with ollama.chat
+    reasoning_effort: str | None = None,
 ) -> str:
     """Chat completion for memory generation. Same contract as ollama.chat.
 
@@ -1184,14 +1254,16 @@ async def chat(
     remote_error: Exception | None = None
     remote_chat = _select_remote_chat()
     if remote_chat is not None:
+        remote_kwargs: dict[str, Any] = {
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "format": format,
+            "think": think,
+        }
+        if remote_chat is _openai_compat_chat_with_retry:
+            remote_kwargs["reasoning_effort"] = reasoning_effort
         try:
-            result = await remote_chat(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                format=format,
-                think=think,
-            )
+            result = await remote_chat(messages, **remote_kwargs)
         except Exception as e:
             remote_error = e
             await _note_fallback(e)
@@ -1208,6 +1280,7 @@ async def chat(
             format=format,
         ),
         remote_error,
+        local_model=model,
     )
 
 
@@ -1219,6 +1292,7 @@ async def generate(
     model: str | None = None,
     think: bool = True,
     format: Any | None = None,  # noqa: A002 — parity with ollama.generate
+    reasoning_effort: str | None = None,
 ) -> str:
     """Prompt-style generation for memory. Same contract as ollama.generate."""
     remote_error: Exception | None = None
@@ -1228,14 +1302,16 @@ async def generate(
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
+        remote_kwargs: dict[str, Any] = {
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "format": format,
+            "think": think,
+        }
+        if remote_chat is _openai_compat_chat_with_retry:
+            remote_kwargs["reasoning_effort"] = reasoning_effort
         try:
-            result = await remote_chat(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                format=format,
-                think=think,
-            )
+            result = await remote_chat(messages, **remote_kwargs)
         except Exception as e:
             remote_error = e
             await _note_fallback(e)
@@ -1253,4 +1329,5 @@ async def generate(
             format=format,
         ),
         remote_error,
+        local_model=model,
     )

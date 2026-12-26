@@ -54,8 +54,12 @@ def test_relative_month_and_season_resolved_year_stays_user_stated() -> None:
     ]
     for user_text, fact_text in cases:
         window = [
-            ConversationTurn(ref=1, role="user", text=user_text, at=datetime(2026, 6, 1, tzinfo=UTC)),
-            ConversationTurn(ref=2, role="assistant", text="Good luck!", at=datetime(2026, 6, 1, tzinfo=UTC)),
+            ConversationTurn(
+                ref=1, role="user", text=user_text, at=datetime(2026, 6, 1, tzinfo=UTC)
+            ),
+            ConversationTurn(
+                ref=2, role="assistant", text="Good luck!", at=datetime(2026, 6, 1, tzinfo=UTC)
+            ),
         ]
         parsed = parse_conversation_response(_user_fact(fact_text), window)
         assert len(parsed) == 1
@@ -64,8 +68,15 @@ def test_relative_month_and_season_resolved_year_stays_user_stated() -> None:
 
 def test_year_introduced_by_other_source_is_still_rejected() -> None:
     window = [
-        ConversationTurn(ref=1, role="assistant", text="Did you move in September 2024?", at=datetime(2026, 6, 1, tzinfo=UTC)),
-        ConversationTurn(ref=2, role="user", text="We moved in September.", at=datetime(2026, 6, 1, tzinfo=UTC)),
+        ConversationTurn(
+            ref=1,
+            role="assistant",
+            text="Did you move in September 2024?",
+            at=datetime(2026, 6, 1, tzinfo=UTC),
+        ),
+        ConversationTurn(
+            ref=2, role="user", text="We moved in September.", at=datetime(2026, 6, 1, tzinfo=UTC)
+        ),
     ]
     parsed = parse_conversation_response(
         _user_fact("The user moved in September 2024.", turns=[2]), window
@@ -96,7 +107,12 @@ def test_first_person_and_clause_does_not_bleed_negation() -> None:
 
 def test_prompt_preserves_speaker_language_and_wording() -> None:
     window = [
-        ConversationTurn(ref=1, role="user", text="Bonjour, je préfère le thé vert.", at=datetime(2026, 6, 1, tzinfo=UTC)),
+        ConversationTurn(
+            ref=1,
+            role="user",
+            text="Bonjour, je préfère le thé vert.",
+            at=datetime(2026, 6, 1, tzinfo=UTC),
+        ),
     ]
     prompt = build_conversation_prompt(window)
     assert "same language" in prompt.lower()
