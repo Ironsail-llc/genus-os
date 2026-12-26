@@ -266,3 +266,27 @@ def test_a_separate_plan_cannot_date_a_recollection() -> None:
         "The user got married in summer 2026.",
         at,
     )
+
+
+def test_extracting_just_one_preference_when_the_verb_is_shared() -> None:
+    at = datetime(2026, 6, 1, tzinfo=UTC)
+    text = "I don't drink coffee and I drink green tea."
+    assert _stated(text, "The user doesn't drink coffee.", at)
+    assert _stated(text, "The user drinks green tea.", at)
+    assert not _stated(text, "The user drinks coffee.", at)
+    assert not _stated(text, "The user doesn't drink green tea.", at)
+    assert not _stated(text, "The user drinks.", at)
+
+
+def test_forward_seasons_roll_over_after_their_end() -> None:
+    at = datetime(2026, 10, 1, tzinfo=UTC)
+    for season, year in (("spring", 2027), ("summer", 2027), ("autumn", 2026), ("fall", 2026)):
+        text = f"I'm going to sign up for the city 10k in the {season}."
+        fact = f"The user plans to sign up for the city 10k in {season}"
+        assert _stated(text, f"{fact} {year}.", at)
+        assert not _stated(text, f"{fact} {2027 if year == 2026 else 2026}.", at)
+    text = "I'm going to sign up for the city 10k in the winter."
+    for year in (2026, 2027):
+        assert not _stated(
+            text, f"The user plans to sign up for the city 10k in winter {year}.", at
+        )
