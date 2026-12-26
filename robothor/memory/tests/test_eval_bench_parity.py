@@ -256,3 +256,65 @@ async def test_product_parity_reader_passes_the_real_run_identity_check(tool, re
         assert ctx.identity.role not in ("owner", "admin")
     else:
         assert bound is None and ctx.identity is None and not ctx.user_id
+
+
+@pytest.mark.asyncio
+async def test_judge_calibration_never_uses_reserved_questions(tool, monkeypatch, tmp_path):
+    """Invented questions exercise the real run -> cache -> review boundary."""
+    from dataclasses import replace
+
+    from robothor.memory import eval_diagnostics as diag
+
+    monkeypatch.setenv("MEMORY_RERANK_ENABLED", "0")
+    fixture = _bench(12)
+    bench = replace(
+        fixture,
+        sha256="a" * 64,
+        questions=tuple(
+            replace(q, question=f"Question {i:03}", answer=f"instrument {i:03}")
+            for i, q in enumerate(fixture.questions)
+        ),
+    )
+    labels = eb.dev_split(bench.questions, seed=eb.DEFAULT_SPLIT_SEED)
+    reserved = [q for q in bench.questions if labels[q.id] == "held_out"]
+    dev = sorted(q.id for q in bench.questions if labels[q.id] == "dev")
+    fake = _FakeChat()
+    calibration: list[str] = []
+    original = eb.bd.longmemeval_planted
+
+    def recording(questions, **kwargs):
+        calibration.extend(q.id for q in questions)
+        return original(questions, **kwargs)
+
+    monkeypatch.setattr(eb.bd, "longmemeval_planted", recording)
+
+    async def chat(messages, *, model, **_kwargs):
+        return eb.ChatResult(await fake(messages), 10, 2, served_model=f"served-{model}")
+
+    for _ in range(2):
+        calibration.clear()
+        report = await eb.run_benchmark(
+            bench,
+            questions=reserved,
+            systems=["search_memory_tool"],
+            ingest_fn=_fake_ingest([]),
+            cleanup_fn=lambda _t: {},
+            chat=chat,
+            cache_dir=tmp_path,
+            answer_model="reader",
+            judge_model="judge",
+        )
+        assert sorted(calibration) == dev
+        assert report["judge_validation"]["development_ids"] == dev
+        assert report["judge_validation"]["served_judge_model"] == "served-judge"
+        assert all(r["served_judge_model"] == "served-judge" for r in report["records"])
+        check = diag.verify_benchmark_report(report)
+        assert check["valid"], check
+
+
+@pytest.mark.asyncio
+async def test_empty_development_partition_fails_before_judging():
+    chat = _FakeChat()
+    with pytest.raises(eb.EvalPreconditionError, match="development"):
+        await eb.run_benchmark(_bench(1), systems=["search_memory_tool"], chat=chat)
+    assert chat.calls == []

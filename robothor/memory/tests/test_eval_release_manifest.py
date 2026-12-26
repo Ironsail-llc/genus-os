@@ -22,6 +22,7 @@ def _report(*, rerank="scored", split="held_out", served_model="local-model"):
             "answer_ms": 20,
             "reranker": rerank,
             "served_answer_model": served_model,
+            "served_judge_model": "actual-judge",
             "split": split,
         }
         for i in range(12)
@@ -45,7 +46,16 @@ def _report(*, rerank="scored", split="held_out", served_model="local-model"):
             "cells": {"search_memory_tool": {"mode": "product-parity"}},
             "product_flags": {"env": {"MEMORY_RERANK_ENABLED": "1"}},
         },
-        "judge_validation": {"passed": True},
+        "judge_validation": {
+            "passed": True,
+            "judge_model": "judge",
+            "served_judge_model": "actual-judge",
+            "development_ids": ["dev-q1"],
+            "n_right": 1,
+            "n_wrong": 1,
+            "right_marked_right": 1.0,
+            "wrong_marked_wrong": 1.0,
+        },
         "systems": {
             "search_memory_tool": {"overall": {"n": 12, "accuracy": 0.5, "reranker": {rerank: 12}}}
         },
@@ -423,3 +433,36 @@ def test_saved_failure_runner_needs_no_model_or_database(tmp_path, capsys):
         source.write_text(json.dumps(invalid))
         assert cmd_memory_eval(args) == 3
         capsys.readouterr()
+
+
+def test_judge_calibration_has_measured_outcomes_and_independent_ids():
+    for patch in (
+        {"development_ids": []},
+        {"development_ids": ["q1"]},
+        {"development_ids": ["dev-q1", "dev-q1"]},
+        {"development_ids": [None]},
+        {"judge_model": "different"},
+        {"served_judge_model": "different"},
+        {"n_wrong": 0},
+        {"n_right": True},
+        {"right_marked_right": 0.89},
+        {"wrong_marked_wrong": float("nan")},
+    ):
+        report = _report()
+        report["judge_validation"].update(patch)
+        assert not diag.verify_benchmark_report(report)["valid"], patch
+    report = _report()
+    report["records"][-1].pop("served_judge_model")
+    assert not diag.verify_benchmark_report(report)["valid"]
+
+
+def test_manifest_requires_the_same_calibration_cohort_and_backend():
+    for key, value in (("development_ids", ["dev-q2"]), ("served_judge_model", "other-judge")):
+        bundle = _passing_manifest()
+        report = bundle["candidate_report"]
+        report["judge_validation"][key] = value
+        if key == "served_judge_model":
+            for row in report["records"]:
+                row[key] = value
+        assert diag.verify_benchmark_report(report)["valid"]
+        assert not diag.review_release_manifest(bundle)["all_gates_passed"]
