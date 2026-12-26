@@ -1777,9 +1777,12 @@ another source: an assistant turn, a guest's turn, a relayed span. A fact is
   or "rex" from "Is your dog called Rex?", "adhd", "prep" and "keto" all
   disqualify. An inferred year must agree with the date of the cited
   owner turn. For example, "last month" in January 2026 supports December
-  2025. For plans, a named month can supply the next occurrence and a
-  named season can supply the current year. A bare season in a recollection
-  supplies no year. Dates supplied by a different speaker stay untrusted.
+  2025. For plans, a named month can supply the next occurrence.
+  The English season rule assumes the Northern Hemisphere. Spring ends in
+  May, summer in August and autumn in November. A season that has ended
+  rolls into next year. Winter crosses New Year and supplies no inferred
+  year. A bare season in a recollection also supplies no year. Dates given
+  by a different speaker stay untrusted.
 - when a guest's turn or a relayed span is anywhere in the window or its
   context, the check is strict. Every specific word of the fact (any word
   outside a list of the model's paraphrase words) must be in the cited own

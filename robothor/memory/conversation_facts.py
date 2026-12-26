@@ -1409,6 +1409,9 @@ _RELATIVE_PERIOD = re.compile(
     re.IGNORECASE,
 )
 _MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+#: English plans use northern meteorological seasons. Winter crosses the
+#: calendar boundary, so its name alone never establishes a unique year.
+_SEASON_END = {"spr": 5, "sum": 8, "aut": 11, "fal": 11}
 _MONTH_SEASON_WORD = (
     r"january|february|march|april|may|june|july|august|september|october|november|december"
     r"|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
@@ -1425,7 +1428,7 @@ def _resolved_date_keys(fact_text: str, anchors: tuple[tuple[str, date], ...]) -
     """Match an inferred year to the owner's own dated phrase.
 
     A bare month or season in a recollection cannot date an event. For an
-    explicit plan, allow the upcoming named month or a same-year season.
+    explicit plan, allow the current or upcoming month or season.
     """
     allowed: set[tuple[str, int]] = set()
     for text, at in anchors:
@@ -1453,8 +1456,9 @@ def _resolved_date_keys(fact_text: str, anchors: tuple[tuple[str, date], ...]) -
                 if not _PLAN.search(clause.text, 0, period.start()):
                     continue
                 tag = period[1][:3].casefold()
-                rollover = tag in _MONTHS and _MONTHS.index(tag) + 1 < at.month
-                allowed.add((tag, at.year + int(rollover)))
+                end = _MONTHS.index(tag) + 1 if tag in _MONTHS else _SEASON_END.get(tag)
+                if end is not None:
+                    allowed.add((tag, at.year + int(at.month > end)))
     resolved: set[str] = set()
     for period, yr in _FACT_PERIOD.findall(fact_text.casefold()):
         if (period[:3], int(yr)) in allowed and fact_text.count(yr) == 1:
@@ -1703,12 +1707,16 @@ def _same_polarity(fact: str, clauses: list[_Clause]) -> bool:
     if not all(evidence.values()):
         return _negated(fact) == bool(evidence[True])
     pieces = re.split(r"\s+and\s+", fact, flags=re.IGNORECASE)
+    # A single fact can name just one of the two preferences. A verb
+    # shared by both cannot establish either one on its own.
+    matched = False
     for negative, words in evidence.items():
         distinctive = words - evidence[not negative]
         matches = [piece for piece in pieces if distinctive & _content(piece)]
-        if not matches or any(_negated(piece) != negative for piece in matches):
+        if any(_negated(piece) != negative for piece in matches):
             return False
-    return True
+        matched |= bool(matches)
+    return matched
 
 
 def _asserted(
