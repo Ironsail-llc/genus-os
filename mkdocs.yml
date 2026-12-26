@@ -119,6 +119,7 @@ exclude_docs: |
   !/runbooks/INTERACTIVE_REQUEST_PERFORMANCE.md
   !/architecture.md
   !/memory-system.md
+  !/benchmarks/memory/RELEASE_REVIEW.md
   !/knowledge-base.md
   !/event-bus.md
   !/PLATFORM_INSTANCE.md
@@ -188,6 +189,7 @@ nav:
   - Architecture:
       - Overview: architecture.md
       - Memory System: memory-system.md
+      - Memory evaluation review: benchmarks/memory/RELEASE_REVIEW.md
       - Knowledge Base: knowledge-base.md
       - Event Bus: event-bus.md
       - Platform vs Instance: PLATFORM_INSTANCE.md
