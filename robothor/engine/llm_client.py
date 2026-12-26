@@ -399,6 +399,20 @@ class _SlotStream:
         return self._iterator
 
 
+def _note_served_pressure(
+    session: AgentSession | None, model: str, served_model: str | None, headers: Any
+) -> None:
+    """An advisory can never turn a completed model response into a failed turn."""
+    if session is None:
+        return
+    with contextlib.suppress(Exception):
+        from robothor.engine.inference_pressure import served_pressure
+
+        category = served_pressure(model, served_model, headers)
+        if category is not None:
+            session.note_inference_pressure(category, model=model)
+
+
 def _resolve_gate_lane(lane: Any = None) -> Any:
     """Resolve the ``local_gate.Lane`` from an explicit override or current execution lane."""
     from robothor.llm.local_gate import Lane
@@ -2952,16 +2966,12 @@ class LLMClient:
                         )
                     breaker.record_success(model)
                     _record_execution_mode(model)
-                    if session is not None:
-                        from robothor.engine.inference_pressure import served_pressure
-
-                        category = served_pressure(
-                            model,
-                            getattr(result, "_served_model", None),
-                            getattr(result, "_response_headers", None),
-                        )
-                        if category is not None:
-                            session.note_inference_pressure(category, model=model)
+                    _note_served_pressure(
+                        session,
+                        model,
+                        getattr(result, "_served_model", None),
+                        getattr(result, "_response_headers", None),
+                    )
                     return result
                 except asyncio.CancelledError as ce:
                     # A run-deadline cancel, a stall kill or an operator — not
@@ -3251,16 +3261,13 @@ class LLMClient:
                         for chunk in chunks
                         for choice in getattr(chunk, "choices", [])
                     )
-                    if session is not None and stream_finished:
-                        from robothor.engine.inference_pressure import served_pressure
-
-                        category = served_pressure(
+                    if stream_finished:
+                        _note_served_pressure(
+                            session,
                             model,
                             getattr(rebuilt, "_served_model", None),
                             getattr(stream, "_response_headers", None),
                         )
-                        if category is not None:
-                            session.note_inference_pressure(category, model=model)
                     return rebuilt
                 except (DurableStopError, RuntimeDeadlineError):
                     raise  # A committed stop or deadline never advances to another model.
