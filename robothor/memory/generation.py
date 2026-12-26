@@ -166,7 +166,7 @@ REMOTE_MODEL_ENV = "ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL"
 BASE_URL_ENV = "ROBOTHOR_MEMORY_GENERATION_BASE_URL"
 API_KEY_ENV = "ROBOTHOR_MEMORY_GENERATION_API_KEY_ENV"
 MIN_INTERVAL_ENV = "ROBOTHOR_MEMORY_GENERATION_MIN_INTERVAL_S"
-DEFAULT_REMOTE_MODEL = "openrouter/xiaomi/mimo-v2.5"
+DEFAULT_REMOTE_MODEL = "openrouter/xiaomi/mimo-v2.6-flash"
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 REMOTE_TIMEOUT_S = 60.0
 
@@ -352,10 +352,22 @@ def _raw_remote_model() -> str:
     return str(settings.providers.memory_generation_remote_model or "").strip()
 
 
+# Slugs OpenRouter has retired from its catalog. A removed slug answers 404,
+# which this module classifies as a deterministic 4xx and fails fast, so every
+# memory generation silently lands on local Ollama. The production override
+# (ROBOTHOR_MEMORY_GENERATION_REMOTE_MODEL, set in the instance env file) sits
+# on an immutable root mount and cannot be edited from the running host, so the
+# substitution belongs here where it ships with the code. Only a slug that is
+# confirmed gone appears below; a live slug is never rewritten.
+RETIRED_MODEL_SUCCESSORS = {
+    "xiaomi/mimo-v2.5": "xiaomi/mimo-v2.6-flash",  # retired 2026-11 (404 "model not found")
+}
+
+
 def _remote_model() -> str:
     """Remote model id for the raw OpenRouter API (litellm prefix stripped)."""
-    model = _raw_remote_model() or DEFAULT_REMOTE_MODEL
-    return model.removeprefix("openrouter/")
+    model = (_raw_remote_model() or DEFAULT_REMOTE_MODEL).removeprefix("openrouter/")
+    return RETIRED_MODEL_SUCCESSORS.get(model, model)
 
 
 def _openai_compat_model() -> str:

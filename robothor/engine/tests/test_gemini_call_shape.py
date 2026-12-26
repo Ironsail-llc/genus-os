@@ -13,7 +13,7 @@ Three defects kept a Vertex Gemini primary from ever answering:
    ended on the model turn and Gemini refused it ("Requests ending with a model
    turn are not supported"). The Anthropic leg already rewrote those turns as
    user turns; Gemini needs the same.
-3. The planner (500 tokens) and verifier (300) caps were spent entirely on
+3. The planner (2048 tokens) and verifier (300) caps were spent entirely on
    reasoning by reasoning models, returning truncated or empty JSON — and an
    empty verdict once failed a correct answer and forced a second full turn.
 """
@@ -182,7 +182,7 @@ async def test_verifier_sizes_its_call_for_the_model(captured, model, expected):
 
 @pytest.mark.parametrize(
     ("model", "cap"),
-    [(OPENAI_MODEL, 500 + REASONING_ANSWER_HEADROOM), ("openai/gpt-4o", 500)],
+    [(OPENAI_MODEL, 2048 + REASONING_ANSWER_HEADROOM), ("openai/gpt-4o", 2048)],
 )
 async def test_planner_sizes_its_call_for_the_model(captured, model, cap):
     from robothor.engine.planner import generate_plan

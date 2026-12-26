@@ -162,3 +162,37 @@ def test_the_ticket_rule_covers_a_watched_organisations_repositories():
     assert cfg.requires_ticket("Acme/widgets")  # watched through its organisation
     assert not cfg.requires_ticket("acme/secret")  # excluded: only reviewed on request
     assert not cfg.requires_ticket("other/tools")
+
+
+def test_review_backend_loads_from_env(monkeypatch):
+    from robothor.pr_review.config import ReviewerConfig, load_config
+    from robothor.settings import reset_settings
+
+    assert ReviewerConfig().review_backend == ""
+    monkeypatch.setenv("ROBOTHOR_PR_REVIEW_BACKEND", "AGY")
+    monkeypatch.setenv("ROBOTHOR_PR_REVIEW_MODEL", "gemini-4-neon-high")
+    reset_settings()
+    try:
+        cfg = load_config()
+        assert cfg.review_backend == "agy"
+        assert cfg.review_model == "gemini-4-neon-high"
+    finally:
+        monkeypatch.delenv("ROBOTHOR_PR_REVIEW_BACKEND")
+        monkeypatch.delenv("ROBOTHOR_PR_REVIEW_MODEL")
+        reset_settings()
+
+
+def test_default_claude_alias_is_dropped_when_reviews_run_on_agy(monkeypatch):
+    # The default `opus` is a Claude Code alias; a review backend that is not
+    # Claude Code uses its own default unless a model was configured.
+    from robothor.pr_review.config import load_config
+    from robothor.settings import reset_settings
+
+    monkeypatch.delenv("ROBOTHOR_PR_REVIEW_MODEL", raising=False)
+    monkeypatch.setenv("ROBOTHOR_PR_REVIEW_BACKEND", "agy")
+    reset_settings()
+    try:
+        assert load_config().review_model == ""
+    finally:
+        monkeypatch.delenv("ROBOTHOR_PR_REVIEW_BACKEND")
+        reset_settings()

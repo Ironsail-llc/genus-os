@@ -102,6 +102,7 @@ def _scope(ctx: ToolContext) -> str | None:
 async def _start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     if ctx.is_benchmark:
         return _benchmark_refusal("claude_code_start")
+    from robothor.engine.coding.codex_runner import normalize_backend
     from robothor.engine.coding.jobs import Acceptance, get_manager
     from robothor.engine.coding.worktree import WorktreeError
 
@@ -146,6 +147,11 @@ async def _start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             raise ValueError
     except (TypeError, ValueError):
         return {"error": "round_timeout_s must be seconds from 60 to 7200"}
+    backend = str(args.get("backend") or "").strip().lower() or None
+    try:
+        normalize_backend(backend)
+    except ValueError as exc:
+        return {"error": str(exc)}
 
     try:
         job = await get_manager().start(
@@ -156,6 +162,7 @@ async def _start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             acceptance=Acceptance.from_dict(raw_acceptance),
             mode=mode,
             model=(str(args["model"]).strip() or None) if args.get("model") else None,
+            backend=backend,
             max_budget_usd=budget,
             max_rounds=rounds,
             base_ref=str(args.get("base_ref") or "HEAD"),

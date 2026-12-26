@@ -232,3 +232,44 @@ async def test_start_without_repo_roots_names_the_setting(git_repo, manager, mon
         {"task": "t", "repo_path": str(git_repo), "acceptance": {"verify_command": VERIFY}}, _ctx()
     )
     assert "ROBOTHOR_CODING_REPO_ROOTS" in out["error"]
+
+
+async def test_start_passes_a_backend_through_and_rejects_an_unknown_one(
+    git_repo, manager, monkeypatch
+):
+    start = claude_code.HANDLERS["claude_code_start"]
+    seen: dict[str, object] = {}
+    real_start = manager.start
+
+    async def spy(**kw):
+        seen.update(kw)
+        return await real_start(**kw)
+
+    monkeypatch.setattr(manager, "start", spy)
+    out = await start(
+        {
+            "task": "t",
+            "repo_path": str(git_repo),
+            "acceptance": {"verify_command": VERIFY},
+            "backend": "Claude",
+        },
+        _ctx(),
+    )
+    assert "error" not in out, out
+    # Let the job finish before asserting, so a failure never leaves it running.
+    waited = await claude_code.HANDLERS["claude_code_wait"](
+        {"job_id": out["job_id"], "timeout_s": 20}, _ctx()
+    )
+    assert waited["status"] == "done", waited
+    assert seen.get("backend") == "claude"
+
+    out = await start(
+        {
+            "task": "t",
+            "repo_path": str(git_repo),
+            "acceptance": {"verify_command": VERIFY},
+            "backend": "unknown-cli",
+        },
+        _ctx(),
+    )
+    assert "backend" in out["error"]

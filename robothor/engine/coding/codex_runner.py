@@ -55,6 +55,7 @@ __all__ = [
     "CodexStreamParser",
     "build_codex_argv",
     "codex_cli_version",
+    "normalize_backend",
     "resolve_backend",
     "resolve_codex_binary",
     "run_codex",
@@ -62,7 +63,10 @@ __all__ = [
 ]
 
 #: Supported coding-job CLI backends.
-BACKENDS: tuple[str, ...] = ("claude_code", "codex")
+BACKENDS: tuple[str, ...] = ("claude_code", "codex", "agy")
+
+#: Short names accepted wherever a backend is named.
+_BACKEND_ALIASES: dict[str, str] = {"claude": "claude_code"}
 
 #: Claude Code CLI model aliases that are invalid for Codex CLI.
 CLAUDE_MODEL_ALIASES: frozenset[str] = frozenset({"opus", "sonnet", "haiku"})
@@ -78,26 +82,47 @@ def strip_codex_prefix(model: str | None) -> str | None:
     return cleaned or None
 
 
-def resolve_backend(*, model: str | None = None, configured: str | None = None) -> str:
-    """Pick ``claude_code`` or ``codex`` from the model prefix and configured backend.
+def normalize_backend(value: str | None) -> str | None:
+    """``value`` as a member of :data:`BACKENDS`, None when empty; ValueError otherwise."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return None
+    raw = _BACKEND_ALIASES.get(raw, raw)
+    if raw not in BACKENDS:
+        raise ValueError(f"unknown coding backend {value!r}; expected one of {', '.join(BACKENDS)}")
+    return raw
 
-    A ``codex/<model>`` prefix always selects the Codex CLI backend so an
-    instance can run Codex for one workflow (such as PR review) without
-    changing other coding jobs. Otherwise ``ROBOTHOR_CODING_BACKEND`` wins.
+
+def resolve_backend(
+    *,
+    model: str | None = None,
+    configured: str | None = None,
+    backend: str | None = None,
+) -> str:
+    """Pick ``claude_code``, ``codex`` or ``agy`` for one job.
+
+    Precedence, first match wins:
+
+    1. ``backend``: the job's own explicit choice (``claude`` is accepted for
+       ``claude_code``).
+    2. The model's name: a ``codex/<model>`` prefix selects the Codex CLI and a
+       ``gemini-*`` model the Antigravity CLI, so an instance can run one
+       workflow (such as PR review) on another CLI without changing the rest.
+    3. ``ROBOTHOR_CODING_BACKEND`` (or ``configured``); empty is ``claude_code``.
     """
-    if str(model or "").strip().startswith("codex/"):
+    explicit = normalize_backend(backend)
+    if explicit:
+        return explicit
+    name = str(model or "").strip().lower()
+    if name.startswith("codex/"):
         return "codex"
+    if name.startswith("gemini-"):
+        return "agy"
     if configured is None:
         from robothor.settings import get_settings
 
-        raw = str(get_settings().coding.backend or "").strip().lower()
-    else:
-        raw = str(configured).strip().lower()
-    if not raw:
-        return "claude_code"
-    if raw not in BACKENDS:
-        raise ValueError(f"unknown coding backend {raw!r}; expected one of {', '.join(BACKENDS)}")
-    return raw
+        configured = str(get_settings().coding.backend or "")
+    return normalize_backend(configured) or "claude_code"
 
 
 def resolve_codex_binary() -> str:

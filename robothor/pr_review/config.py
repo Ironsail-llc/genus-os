@@ -85,6 +85,9 @@ class ReviewerConfig:
     status_file: str = ""
     agent_id: str = "pr-reviewer"
     clone_root: str = ""
+    #: The review job's CLI backend; empty lets the job resolve it from the
+    #: model and ROBOTHOR_CODING_BACKEND.
+    review_backend: str = ""
     review_model: str = "opus"
     review_budget_usd: float = 25.0
     review_effort: str = "high"
@@ -173,8 +176,22 @@ class ReviewerConfig:
         return Path(root).expanduser() / owner / name
 
 
+def _backend_or_none(review_backend: str) -> str | None:
+    """The backend a review job with no model would run on; None when misnamed.
+
+    A misnamed backend is not refused here: the job start rejects it with a
+    message naming the valid values, where the operator sees it.
+    """
+    from robothor.engine.coding.codex_runner import resolve_backend
+
+    try:
+        return resolve_backend(model=None, backend=review_backend or None)
+    except ValueError:
+        return None
+
+
 def load_config() -> ReviewerConfig:
-    from robothor.engine.coding.codex_runner import CLAUDE_MODEL_ALIASES, resolve_backend
+    from robothor.engine.coding.codex_runner import CLAUDE_MODEL_ALIASES
     from robothor.settings import get_settings, provenance
 
     settings = get_settings()
@@ -186,13 +203,15 @@ def load_config() -> ReviewerConfig:
     repos, per_repo, global_prefixes = parse_repo_specs(s.repos, s.ticket_prefixes)
     effort = s.review_effort.strip().lower()
     review_model = s.review_model.strip()
+    review_backend = s.review_backend.strip().lower()
     if (
         review_model.lower() in CLAUDE_MODEL_ALIASES
         and not provenance.is_configured("pr_review.review_model")
-        and resolve_backend(model=None) == "codex"
+        and _backend_or_none(review_backend) not in (None, "claude_code")
     ):
-        # The default `"opus"` is a Claude Code alias; leave unset under Codex
-        # so Codex uses its own default unless the operator configured a model.
+        # The default `"opus"` is a Claude Code alias; leave it unset under
+        # another CLI so that CLI uses its own default unless the operator
+        # configured a model.
         review_model = ""
     return ReviewerConfig(
         repos=repos,
@@ -217,6 +236,7 @@ def load_config() -> ReviewerConfig:
         status_file=status_file,
         agent_id=s.agent_id.strip() or "pr-reviewer",
         clone_root=clone_root,
+        review_backend=review_backend,
         review_model=review_model,
         review_budget_usd=float(s.review_budget_usd),
         review_effort=effort,
