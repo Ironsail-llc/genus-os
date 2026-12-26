@@ -2,6 +2,19 @@
 
 The memory system is Genus OS's core — a multi-store architecture where facts are extracted, deduplicated, scored, clustered into episodes, abstracted into procedures, and organized into a knowledge graph. Memory decays, strengthens, gets superseded, consolidates, and — when agents act on it unsuccessfully — self-invalidates.
 
+## Validate curated structural knowledge
+
+An operator can place a reviewed structural manifest at
+`<ROBOTHOR_WORKSPACE>/brain/workflows/.structural-manifest.json` and run
+`python -m scripts.validate_structural_memory`. Each record cites one or two
+files under `repos/<repository>/` by SHA-256. The command checks the current
+file bytes and reports only record counts and stale IDs; it exits nonzero for
+missing, invalid or stale manifests. It reads local files only and does not
+enable agent recall, write memory, or call a model. Operators must review
+whether each summary follows from its sources: a hash confirms bytes, not
+meaning. See `docs/memory/STRUCTURAL_MANIFEST.md` in the repository for the
+schema and bounds.
+
 ## Stores
 
 | Store | Purpose |

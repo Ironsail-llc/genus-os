@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from robothor.memory.structural import compute_source_hash
 from scripts import validate_structural_memory
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _fixture(root: Path) -> tuple[Path, Path]:
@@ -62,3 +65,18 @@ def test_missing_manifest_is_an_error(tmp_path: Path, monkeypatch, capsys) -> No
     monkeypatch.setattr(validate_structural_memory, "operator_workspace", lambda: tmp_path)
     assert validate_structural_memory.main() == 1
     assert json.loads(capsys.readouterr().out)["error"] == "structural manifest not installed"
+
+
+def test_operator_validator_rejects_nonrepository_and_hidden_sources(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    _source, manifest = _fixture(tmp_path)
+    monkeypatch.setattr(validate_structural_memory, "operator_workspace", lambda: tmp_path)
+    raw = json.loads(manifest.read_text())
+    for forbidden in ("brain/workflows/note.txt", "repos/example/.env"):
+        raw["records"][0]["sources"][0]["path"] = forbidden
+        manifest.write_text(json.dumps(raw))
+        assert validate_structural_memory.main() == 1
+        report = json.loads(capsys.readouterr().out)
+        assert report["error"] == "structural manifest invalid"
+        assert "Synthetic service owns" not in json.dumps(report)
