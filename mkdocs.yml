@@ -120,6 +120,7 @@ exclude_docs: |
   !/architecture.md
   !/memory-system.md
   !/benchmarks/memory/RELEASE_REVIEW.md
+  !/memory-operator-audit.md
   !/knowledge-base.md
   !/event-bus.md
   !/PLATFORM_INSTANCE.md
@@ -190,6 +191,7 @@ nav:
       - Overview: architecture.md
       - Memory System: memory-system.md
       - Memory evaluation review: benchmarks/memory/RELEASE_REVIEW.md
+      - Governed Memory Audit: memory-operator-audit.md
       - Knowledge Base: knowledge-base.md
       - Event Bus: event-bus.md
       - Platform vs Instance: PLATFORM_INSTANCE.md

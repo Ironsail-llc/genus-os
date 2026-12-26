@@ -18,17 +18,23 @@ The response has `events`, `count`, and `next_cursor`. Events are ordered by
 descending audit ID. Pass `next_cursor` back until it is `null`; keyset
 pagination avoids duplicates when new events arrive during review.
 
-Each event includes its action, target and replacement IDs, timestamp, and a
-small allowlist of metadata such as actor, reason, and procedure name. Claim
-text, raw procedure steps, and unknown payload keys are withheld. Credential,
-email, and phone shapes in visible text are redacted; control characters are
-escaped. The full audit payload remains in the tenant-scoped database table.
+Each event includes its action, opaque target and replacement IDs when
+available, recording time and a small set of typed metadata. The projection
+allows recognized reason, authority and visibility codes, opaque principal
+IDs, timestamps, cascade status and support counts. It omits free-form
+reasons, source references, procedure names, steps and claim text. The full
+audit payload remains in the tenant-scoped database table.
 
-This route reads `memory_orchestrator_audit` from migration 205. It repeats
-the verified tenant in the SQL predicate. With the application role, the
-database connection must carry an explicit tenant. An unbound or empty
-tenant cannot select or append audit history. Run the bridge with tenant
-scoping enabled and verify the acting tenant before investigating an empty
-page. No audit entries are created by viewing a page. Only governed writes
-produce events, so an installation without a writer starts with an empty
-history.
+The route reads `memory_orchestrator_audit` from migration 205. It checks
+the session tenant against the database tenant in the same query. Run with
+the application role. With tenant scoping enabled, the checkout supplies
+the acting tenant. A single-tenant installation with checkout scoping off
+must set `ROBOTHOR_TENANT_ID` or `ROBOTHOR_DEFAULT_TENANT`. Only a matching
+process tenant can bind a transaction. A mismatch is forbidden. An empty
+database tenant cannot select or append events under the application role.
+Check these bindings before investigating an empty page.
+
+Viewing a page creates no audit records. Only governed writes produce events,
+so an installation without a writer starts with an empty history. Preserve
+this table on application rollback. Removing audit history requires a separate
+retention decision.

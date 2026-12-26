@@ -65,7 +65,7 @@ def test_child_tenant_owner_reads_only_acting_tenant(controls_client_as_other_te
     assert fetch.call_args.kwargs["tenant_id"] == "acme-corp"
 
 
-def test_sql_keeps_tenant_and_keyset_filters_even_with_target_id():
+def test_sql_keeps_tenant_and_keyset_filters_even_with_target_id(monkeypatch):
     from unittest.mock import MagicMock
 
     from routers import memory_audit
@@ -73,6 +73,7 @@ def test_sql_keeps_tenant_and_keyset_filters_even_with_target_id():
     conn = MagicMock()
     conn.__enter__.return_value = conn
     cur = conn.cursor.return_value
+    monkeypatch.setenv("ROBOTHOR_TENANT_ID", "acme-corp")
     cur.fetchall.return_value = []
     with patch.object(memory_audit, "get_connection", return_value=conn):
         rows = memory_audit._fetch_page(
@@ -140,9 +141,10 @@ def test_invalid_page_is_rejected_for_an_authenticated_operator(controls_client_
 def test_page_reads_use_only_the_host_or_checked_out_tenant(monkeypatch, checkout):
     from unittest.mock import MagicMock
 
+    from routers import memory_audit
+
     from robothor.db.connection import tenant_scope
     from robothor.memory import rls_binding
-    from routers import memory_audit
 
     monkeypatch.setattr(rls_binding, "_rls_enabled", lambda: checkout)
     monkeypatch.setattr(rls_binding, "process_tenant", lambda: "parent" if checkout else "reader")
@@ -166,8 +168,9 @@ def test_foreign_host_tenant_cannot_be_overridden_by_a_query(monkeypatch):
     from unittest.mock import MagicMock
 
     from fastapi import HTTPException
-    from robothor.memory import rls_binding
     from routers import memory_audit
+
+    from robothor.memory import rls_binding
 
     monkeypatch.setattr(rls_binding, "_rls_enabled", lambda: False)
     monkeypatch.setattr(rls_binding, "process_tenant", lambda: "owner")
@@ -194,9 +197,8 @@ def test_audit_projection_excludes_unstructured_values_even_under_known_keys(
         "target_id": "proc:12",
         "replacement_id": claim,
         "action": "remember_rejected",
-        "payload": {
-            key: claim
-            for key in (
+        "payload": dict.fromkeys(
+            (
                 "actor_id",
                 "agent_id",
                 "reason",
@@ -206,8 +208,9 @@ def test_audit_projection_excludes_unstructured_values_even_under_known_keys(
                 "supporting_count",
                 "at",
                 "requested_authority",
-            )
-        },
+            ),
+            claim,
+        ),
         "recorded_at": "2026-01-03T00:00:00Z",
     }
     row["payload"].update(cascade=True, effective_at="2026-01-02T10:00:00+00:00")

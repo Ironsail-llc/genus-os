@@ -10,14 +10,14 @@ never appear here. ``explain`` is the scoped path for a particular claim.
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from psycopg2.extras import RealDictCursor
 
 from robothor.db.connection import get_connection
-from robothor.sanitize import sanitize_log
-from robothor.secrets.redaction import redact, redact_personal_data
+from robothor.memory.rls_binding import bind_memory_evidence_tenant
 from routers._operator import require_tenant_audit_reader
 from routers._params import positive_int
 
@@ -26,40 +26,72 @@ router = APIRouter(prefix="/api/audit", tags=["audit"])
 MAX_LIMIT = 100
 DEFAULT_LIMIT = 50
 _ACTION = re.compile(r"[a-z][a-z0-9_]{0,63}")
-_PAYLOAD_FIELDS = frozenset(
-    {
-        "actor_id",
-        "agent_id",
-        "reason",
-        "procedure_name",
-        "source_ref",
-        "requested_authority",
-        "visibility",
-        "supporting_count",
-        "cascade",
-        "at",
-        "effective_at",
-        "forgotten_at",
-    }
-)
+_OPAQUE = r"(?:[0-9]{1,20}|[a-fA-F0-9]{12,64}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})"
+_TARGET = re.compile(rf"(?:(?:mem|proc|fact|segment|window)[:-])?{_OPAQUE}")
+_ACTOR = re.compile(rf"(?:(?:user|person|agent):)?{_OPAQUE}")
+_CODES = {
+    "reason": frozenset(
+        {
+            "fixed",
+            "expired",
+            "explicit_correction",
+            "explicit_forget",
+            "untrusted_authority_escalation",
+            "untrusted_persistent_instruction",
+        }
+    ),
+    "visibility": frozenset(
+        {
+            "private_person",
+            "private_agent",
+            "workspace",
+            "organization",
+            "cross_product",
+        }
+    ),
+    "requested_authority": frozenset(
+        {
+            "AUTHORITATIVE_RECORD",
+            "EXPLICIT_CORRECTION",
+            "VERIFIED_FACT",
+            "PROCEDURAL_VALIDATED",
+            "ASSISTANT_INFERENCE",
+            "UNTRUSTED_EXTERNAL",
+        }
+    ),
+}
 
 
-def _safe_text(value: Any) -> str:
-    return sanitize_log(redact_personal_data(redact(str(value))))[:500]
+def _target(value: Any) -> str | None:
+    return value if isinstance(value, str) and _TARGET.fullmatch(value) else None
 
 
 def _safe_payload(value: Any) -> dict[str, Any]:
+    """Validate both names and values. A reason or a procedure name can itself be a claim."""
     if not isinstance(value, dict):
         return {}
     out: dict[str, Any] = {}
-    for key in _PAYLOAD_FIELDS:
+    for key, allowed in _CODES.items():
         item = value.get(key)
-        if item is None:
-            continue
-        if isinstance(item, bool | int | float):
+        if isinstance(item, str) and item in allowed:
             out[key] = item
-        elif isinstance(item, str):
-            out[key] = _safe_text(item)
+    for key in ("actor_id", "agent_id"):
+        item = value.get(key)
+        if isinstance(item, str) and _ACTOR.fullmatch(item):
+            out[key] = item
+    if isinstance(value.get("cascade"), bool):
+        out["cascade"] = value["cascade"]
+    count = value.get("supporting_count")
+    if type(count) is int and 0 <= count <= 2**31 - 1:
+        out["supporting_count"] = count
+    for key in ("at", "effective_at", "forgotten_at"):
+        raw = value.get(key)
+        if not isinstance(raw, str) or len(raw) > 64:
+            continue
+        try:
+            out[key] = datetime.fromisoformat(raw).isoformat()
+        except ValueError:
+            continue
     return out
 
 
@@ -74,6 +106,7 @@ def _fetch_page(
     sql = (
         "SELECT id, tenant_id, target_id, replacement_id, action, payload, recorded_at "
         "FROM memory_orchestrator_audit WHERE tenant_id = %s"
+        " AND tenant_id = NULLIF(current_setting('app.tenant_id', true), '')"
     )
     params: list[Any] = [tenant_id]
     if target_id is not None:
@@ -89,6 +122,10 @@ def _fetch_page(
     params.append(limit + 1)
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
+        try:
+            bind_memory_evidence_tenant(cur, tenant_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail="tenant unavailable") from exc
         cur.execute(sql, params)
         return [dict(row) for row in cur.fetchall()]
 
@@ -125,11 +162,9 @@ def list_memory_audit(
     events = [
         {
             "id": int(row["id"]),
-            "target_id": _safe_text(row["target_id"]) if row.get("target_id") else None,
-            "replacement_id": _safe_text(row["replacement_id"])
-            if row.get("replacement_id")
-            else None,
-            "action": _safe_text(row["action"]),
+            "target_id": _target(row.get("target_id")),
+            "replacement_id": _target(row.get("replacement_id")),
+            "action": row["action"] if _ACTION.fullmatch(str(row["action"])) else "unknown",
             "payload": _safe_payload(row.get("payload")),
             "recorded_at": row["recorded_at"].isoformat()
             if hasattr(row["recorded_at"], "isoformat")
