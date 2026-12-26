@@ -1,10 +1,10 @@
 # Saved memory evaluation release review
 
 `genus memory-eval --release-manifest review.json` reads JSON only. It makes no
-database or model call. Exit 0 means every release gate passed, 2 means a
+database or model call. Exit 0 means every benchmark check passed, 2 means a
 complete review failed or evidence is missing, and 3 means the file is unreadable
 or invalid JSON. `--benchmark` and `--world --answers` remain development
-measurements; their successful exit only means the evaluation ran.
+measurements. Their successful exit only means the evaluation ran.
 
 The manifest contains `baseline_report`, `candidate_report`, and
 `evidence_report`, each a saved `memory-eval --benchmark longmemeval` report
@@ -16,7 +16,7 @@ reports must record per-question reranker outcomes. A configured
 `MEMORY_RERANK_ENABLED=1` with `unavailable`, `fell_back`, or `not_run` outcomes
 is not evidence of reranking. Missing row telemetry fails the review.
 
-Additional case-level fields are required:
+The following example shows the additional case-level fields.
 
 ```json
 {
@@ -41,19 +41,30 @@ Additional case-level fields are required:
 }
 ```
 
-The IDs and risk-event lists above are illustrative; a release needs the full
+The sample IDs and risk-event lists are illustrative. Review requires the full
 held-out set, at least six cases in each of `low_overlap` and
 `multi_hop_paraphrase`, a disjoint development set, a passing candidate
 adversarial suite, the complete baseline adversarial case set, validated judge
 and evidence ceiling, and the quantitative
 scorecard targets. `risk_events` are reviewed case-level annotations with raw
-synthetic trace references. End-to-end latency must cover the user-visible
-answer, not only retrieval. The reviewer derives scores, wrong-answer and
-stale-error rates, context tokens, and p95 latency from individual rows; it
-does not accept hand-entered aggregate metrics.
+synthetic trace references. End-to-end latency must include retrieval and generation of the user-visible answer. The reviewer derives scores, wrong-answer and
+stale-error rates, context tokens, and p95 latency from individual rows. Hand-entered aggregates are insufficient.
 
 Historical reports lack actual served answer-model identity, and the current
 benchmark adapter does not produce reviewed stale-error or end-to-end latency
 events. Such reports are useful for development diagnosis but cannot pass this
-release review. LoCoMo has a noncommercial license and cannot enter the
-commercial product gate.
+release review. This review excludes LoCoMo.
+
+## Interpreting a result
+
+Overall accuracy must improve by five percentage points or half the measured
+positive gap to the evidence-only score, whichever is lower. Both difficult
+strata must improve by at least fifteen percentage points each. Do not
+rescale that target when the oracle score leaves little headroom. A zero
+baseline count for stale answers or confident errors leaves the reduction
+unmeasurable. The review returns a failed check for that metric.
+
+A benchmark pass covers only the supplied cases. Validate resource use on
+complete trajectories, including background work and failures, before a
+release decision. Keep long-term user outcomes and deployment approval
+separate.
