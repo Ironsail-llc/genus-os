@@ -99,6 +99,34 @@ def test_refuses_source_symlink_even_when_target_stays_inside_root(tmp_path: Pat
         StructuralManifestProvider.from_file(manifest, source_root=tmp_path)
 
 
+def test_refuses_manifest_symlink_even_when_target_stays_inside_root(tmp_path: Path) -> None:
+    manifest = _manifest(tmp_path)
+    target = tmp_path / "reviewed.json"
+    manifest.rename(target)
+    manifest.symlink_to(target)
+    with pytest.raises(ValueError, match="symlink"):
+        StructuralManifestProvider.from_file(manifest, source_root=tmp_path)
+
+
+def test_operator_source_tree_excludes_known_secret_file(tmp_path: Path) -> None:
+    manifest = _manifest(tmp_path, source="repos/example/credentials.json")
+    with pytest.raises(ValueError, match="protected secret"):
+        StructuralManifestProvider.from_file(manifest, source_root=tmp_path, source_prefix="repos")
+
+
+def test_role_name_cannot_substitute_for_exact_person_scope(tmp_path: Path) -> None:
+    manifest = _manifest(tmp_path, scope="person:synthetic-user")
+    provider = StructuralManifestProvider.from_file(manifest, source_root=tmp_path)
+    assert (
+        provider.find("retry", tenant_id="tenant-a", visible_scopes=["owner", "person:other-user"])
+        == []
+    )
+    assert (
+        len(provider.find("retry", tenant_id="tenant-a", visible_scopes=["person:synthetic-user"]))
+        == 1
+    )
+
+
 def test_expiration_and_manifest_deletion_revoke_evidence(tmp_path: Path) -> None:
     manifest = _manifest(tmp_path, scope="shared")
     raw = json.loads(manifest.read_text())
