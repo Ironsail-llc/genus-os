@@ -37,7 +37,7 @@ def test_grant_never_entitles_private_history(kind):
     scope = ScopeContext(
         tenant_id=source.tenant_id,
         allowed_visibilities=frozenset({source.visibility}),
-        verified_grants=frozenset({"cross_product:test-tenant"}),
+        verified_grants=frozenset({"cross_product:test-tenant", "share:e1"}),
     )
     assert not scope.authorize(source)
 

@@ -186,3 +186,16 @@ def test_unverified_object_provider_cannot_skip_the_scoped_plugin_receipt():
 def test_runtime_scope_requires_exact_immutable_grants_and_tiers(field, value):
     malformed = replace(_scope(), **{field: value})
     assert not malformed.authorize(_record())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["denied_grant_revoked", "unknown", True, None])
+async def test_explicit_grants_still_need_live_verification(status):
+    async def search(_query, _scope, _limit):
+        return {"reauth_status": status, "items": [_record()]}
+
+    provider = adapt_plugin_provider(
+        "catalog", {"scoped_search": search, "invalidate": lambda *args: True}
+    )
+    assert provider is not None
+    assert await provider.search("desk", _scope()) == []
