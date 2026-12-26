@@ -161,24 +161,63 @@ async def _signing_key(ctx: DoctorContext) -> Result:
     return ok(f"resolved from the {source}")
 
 
+def _bridge_runs_elsewhere(ctx: DoctorContext) -> bool:
+    """Is the bridge another workload, reached at an off-host ``BRIDGE_URL``?
+
+    A split deployment projects ``GENUS_BRIDGE_SSO_SECRET`` only into the
+    bridge and dashboard and gives the engine a ``BRIDGE_URL`` pointing at the
+    bridge's in-cluster Service name. The engine never performs an SSO
+    exchange, so its doctor must not demand the secret or report sign-in
+    broken. The bridge binds a non-loopback address in that layout (the chart
+    sets ``ROBOTHOR_BRIDGE_HOST=0.0.0.0``); a process configured to bind the
+    bridge still checks its own secret locally.
+    """
+    from urllib.parse import urlparse
+
+    from robothor.auth.runtime import is_loopback_host
+    from robothor.services.registry import get_service_url_override
+
+    bridge_url = get_service_url_override("bridge") or ""
+    host = (urlparse(bridge_url).hostname or "").strip()
+    if not host or is_loopback_host(host):
+        return False
+    bridge_host = str(ctx.settings.auth.bridge_host or "127.0.0.1")
+    return is_loopback_host(bridge_host)
+
+
 async def _bridge_sso(ctx: DoctorContext) -> Result:
     """``GENUS_BRIDGE_SSO_SECRET`` is set wherever authentication is enforced.
 
     Without it the bridge refuses every ``/api/auth/sso`` exchange, so nobody
     can sign in -- while the process is up and ``/ready`` was, for eight days,
     green. Skipped on a loopback development bridge that performs no exchange:
-    demanding it there would fail a check nothing can pass.
-    """
+    demanding it there would fail a check nothing can pass. Also skipped on a
+    process that is not the bridge when the bridge runs off-host: the engine
+    never reads this secret on a split deployment, and asking it for one it
+    does not hold reported nobody-can-sign-in where sign-in worked. The
+    bridge's own ``/ready`` carries the ``sso_secret`` check where it runs.
 
-    def _probe() -> tuple[bool, str]:
-        from robothor.auth.runtime import auth_required
+    Local resolution is deliberately not attempted in that case: an engine
+    whose vault is unreadable would otherwise fail on a credential it never
+    uses.
+    """
+    from robothor.auth.runtime import auth_required
+
+    if not auth_required():
+        return skip("this bridge does not enforce authentication (loopback development mode)")
+    if _bridge_runs_elsewhere(ctx):
+        return skip(
+            "the bridge runs off-host (BRIDGE_URL is not a loopback address), so "
+            "GENUS_BRIDGE_SSO_SECRET is required where the bridge runs, not in this "
+            "process — the bridge's /ready reports its sso_secret check"
+        )
+
+    def _probe() -> str:
         from robothor.secrets import secret_source
 
-        return auth_required(), secret_source("GENUS_BRIDGE_SSO_SECRET")
+        return secret_source("GENUS_BRIDGE_SSO_SECRET")
 
-    required, source = await ctx.run_blocking(_probe)
-    if not required:
-        return skip("this bridge does not enforce authentication (loopback development mode)")
+    source = await ctx.run_blocking(_probe)
     if source in {"env", "vault"}:
         return ok(f"resolved from the {source}")
     if source == "unavailable":
