@@ -18,7 +18,7 @@ import json
 import logging
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -101,6 +101,12 @@ class EndpointSpec:
     #: Request defaults per upstream model id, per mode (``thinking`` /
     #: ``thinking_off``). See :func:`apply_endpoint_kwargs`.
     model_defaults: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
+    model_max_input_tokens: dict[str, int] = field(default_factory=dict)
+
+    def for_model(self, upstream: str) -> EndpointSpec:
+        """Apply the exact model's window without changing the cached endpoint."""
+        window = self.model_max_input_tokens.get(upstream, self.max_input_tokens)
+        return self if window == self.max_input_tokens else replace(self, max_input_tokens=window)
 
 
 #: The engine's own sampling temperature, used when neither the agent manifest
@@ -346,6 +352,22 @@ def _infer_locality(
     return Locality.SELF_HOSTED_CLOUD
 
 
+def _parse_model_windows(raw: Any, ep_id: str) -> dict[str, int]:
+    """Ignore malformed overrides so the endpoint default still applies."""
+    windows: dict[str, int] = {}
+    if raw is None:
+        return windows
+    if not isinstance(raw, dict):
+        logger.warning("Endpoint %s needs a mapping for model_max_input_tokens", ep_id)
+        return windows
+    for name, tokens in raw.items():
+        if not isinstance(name, str) or not name.strip() or type(tokens) is not int or tokens <= 0:
+            logger.warning("Ignoring invalid model_max_input_tokens entry on endpoint %s", ep_id)
+            continue
+        windows[name.strip()] = tokens
+    return windows
+
+
 def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | None:
     ep_id = str(raw.get("id") or fallback_id).strip()
     if not ep_id:
@@ -453,6 +475,7 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
         supports_developer_role=supports_developer_role,
         supports_images=bool(raw.get("supports_images", False)),
         max_input_tokens=max_in,
+        model_max_input_tokens=_parse_model_windows(raw.get("model_max_input_tokens"), ep_id),
         max_output_tokens=max_out,
         default_output_tokens=default_out,
         ttft_hint_ms=ttft_hint_ms,
@@ -552,7 +575,7 @@ def resolve_endpoint(model: str) -> tuple[EndpointSpec, str] | None:
     spec = get_endpoints().get(ep_id)
     if spec is None:
         return None
-    return spec, upstream
+    return spec.for_model(upstream), upstream
 
 
 def is_local_endpoint_model(model: str) -> bool:
@@ -651,8 +674,8 @@ def endpoint_model_limits() -> dict[str, ModelLimits]:
     """Every ``endpoint/<id>/<model>`` declared in configured endpoint specs."""
     out: dict[str, ModelLimits] = {}
     for spec in get_endpoints().values():
-        limits = endpoint_to_model_limits(spec)
         for upstream in spec.models:
+            limits = endpoint_to_model_limits(spec.for_model(upstream))
             out[f"{ENDPOINT_PREFIX}{spec.id}/{upstream}"] = limits
     return out
 

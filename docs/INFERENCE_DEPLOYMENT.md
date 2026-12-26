@@ -109,6 +109,26 @@ When dispatching `endpoint/<id>/<model>`:
   runaway USD breakers, hourly cost caps, and per-agent `max_cost_usd`
   budgets account for spend accurately.
 
+### Per-model context windows (`model_max_input_tokens`)
+
+When an endpoint serves models with different context windows, set
+`max_input_tokens` to a conservative default. Use `model_max_input_tokens`
+for the models with larger or smaller windows. For example, these fields on
+an endpoint give the primary model more room while keeping the fallback at
+32,768 tokens.
+
+```yaml
+models: [team/long, fallback]
+max_input_tokens: 32768
+model_max_input_tokens:
+  team/long: 524288
+```
+
+Keys match the full upstream model name, including any slashes. Values must
+be positive integers. Missing or invalid entries inherit the endpoint default.
+The engine uses the selected window for fitting context and for Ollama's
+`num_ctx`. Output budgets and the absolute compaction threshold are independent.
+
 ### Per-Model Request Defaults (`model_defaults`)
 
 One endpoint often serves several models that each want different sampling.
