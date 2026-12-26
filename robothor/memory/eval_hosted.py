@@ -25,8 +25,11 @@ provider reports for each call.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -165,11 +168,24 @@ class EndpointConfig:
     max_tokens: int | None = None
     extra_body: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.api_base is None:
+            return
+        parsed = urlsplit(self.api_base)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("api_base must be an endpoint URL without embedded credentials")
+
     def to_fingerprint(self) -> dict[str, Any]:
         """Credential-free dict safe for cache keys, progress headers, and reports."""
         fp: dict[str, Any] = {
             "model": self.model,
-            "api_base": self.api_base,
             "temperature": self.temperature,
             "top_p": self.top_p,
             "top_k": self.top_k,
@@ -180,8 +196,11 @@ class EndpointConfig:
             "reasoning_effort": self.reasoning_effort,
             "max_tokens": self.max_tokens,
         }
+        if self.api_base is not None:
+            fp["api_base_sha256"] = hashlib.sha256(self.api_base.encode()).hexdigest()
         if self.extra_body:
-            fp["extra_body"] = dict(self.extra_body)
+            canonical = json.dumps(self.extra_body, sort_keys=True, separators=(",", ":"), default=str)
+            fp["extra_body_sha256"] = hashlib.sha256(canonical.encode()).hexdigest()
         return {k: v for k, v in fp.items() if v is not None}
 
 
