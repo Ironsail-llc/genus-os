@@ -1003,6 +1003,10 @@ _PARTICLE = re.compile(
 )
 _SENTENCE = re.compile(r"[^.!?;\n]+[.!?;\n]?")
 _CLAUSE_SPLIT = re.compile(r",\s+|(?<!\banything)\s+but\s+|\s+-\s+", re.IGNORECASE)
+#: First-person ``and I`` / ``and we`` split used to scope negation to the
+#: sub-clause it belongs to while carrying any leading reported-speech or
+#: irrealis frame across the conjunction.
+_CONJUNCTION_SPLIT = re.compile(r"\s+and\s+(?=(?:i|we)\b)", re.IGNORECASE)
 
 
 def _negated(text: str) -> bool:
@@ -1014,6 +1018,8 @@ class _Clause:
     text: str
     question: bool  # its sentence ends in "?"
     reported: bool  # its sentence gives someone else's account
+    irrealis: bool = False  # carries a wish, doubt, or condition frame
+    group: int = 0  # shared by sub-clauses split on first-person "and"
 
 
 def _clauses(text: str) -> list[_Clause]:
@@ -1022,15 +1028,27 @@ def _clauses(text: str) -> list[_Clause]:
     from a report just before it ("Bob says a lot of things. He is vegan")."""
     out: list[_Clause] = []
     reporting = False  # the previous sentence ended in a report
+    group_id = 0
     for m in _SENTENCE.finditer(text):
         sentence = m.group(0)
         question = sentence.rstrip().endswith("?")
         carried = reporting and _THIRD_PERSON_SUBJECT.match(sentence) is not None
         parts = [part for part in _CLAUSE_SPLIT.split(sentence) if part.strip()]
-        flags = [carried or _REPORTED_SPEECH.search(part) is not None for part in parts]
-        out.extend(_Clause(part, question, flag) for part, flag in zip(parts, flags, strict=True))
+        end_reported = False
+        for part in parts:
+            group_id += 1
+            sub_parts = [s for s in _CONJUNCTION_SPLIT.split(part) if s.strip()]
+            sub_reported = carried
+            sub_irrealis = False
+            for sub in sub_parts:
+                if _REPORTED_SPEECH.search(sub) is not None:
+                    sub_reported = True
+                if _IRREALIS.search(_NOT_HEDGES.sub(" ", sub)) is not None:
+                    sub_irrealis = True
+                out.append(_Clause(sub, question, sub_reported, sub_irrealis, group_id))
+            end_reported = sub_reported
         if sentence.strip():
-            reporting = bool(flags) and (flags[-1] or carried)
+            reporting = bool(parts) and (end_reported or carried)
     return out
 
 
@@ -1381,13 +1399,74 @@ def _common_keys() -> frozenset[str]:
     return frozenset(_stem(w)[:5] for w in _COMMON_WORDS)
 
 
-#: A phrase counting back or on in years or months: a year the fact gives
-#: ("in 2024" for "two years ago") is then the model's sum, not a new claim.
-_RELATIVE_YEAR = re.compile(
-    r"\b(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|few|couple(\s+of)?)\s+"
-    r"(years?|months?)\s+(ago|back)\b|\b(last|this|next)\s+year\b",
+#: A computed year is admissible only when the owner's cited turn supplies
+#: the anchor and the calendar expression together.
+_PERIOD_COUNTS = {**_NUMBER_WORDS, "a": "1", "an": "1", "one": "1", "couple": "2"}
+_RELATIVE_PERIOD = re.compile(
+    r"\b(last|this|next)\s+(year|month)\b"
+    r"|\b(\d{1,4}|a|an|one|two|three|four|five|six|seven|eight|nine|ten|couple(?: of)?)\s+"
+    r"(years?|months?)\s+(?:ago|back)\b",
     re.IGNORECASE,
 )
+_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+#: English plans use northern meteorological seasons. Winter crosses the
+#: calendar boundary, so its name alone never establishes a unique year.
+_SEASON_END = {"spr": 5, "sum": 8, "aut": 11, "fal": 11}
+_MONTH_SEASON_WORD = (
+    r"january|february|march|april|may|june|july|august|september|october|november|december"
+    r"|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
+    r"|spring|summer|autumn|fall|winter"
+)
+_NAMED_PERIOD = re.compile(
+    rf"\b(?:in|by|during|for)\s+(?:the\s+)?({_MONTH_SEASON_WORD})\b", re.IGNORECASE
+)
+_PLAN = re.compile(r"\b(?:plan(?:ning)?|intend|going to|will)\b|['’]ll\b", re.IGNORECASE)
+_FACT_PERIOD = re.compile(rf"\b(in|{_MONTH_SEASON_WORD})\.?\s+((?:19|20)\d{{2}})\b", re.IGNORECASE)
+
+
+def _resolved_date_keys(fact_text: str, anchors: tuple[tuple[str, date], ...]) -> set[str]:
+    """Match an inferred year to the owner's own dated phrase.
+
+    A bare month or season in a recollection cannot date an event. For an
+    explicit plan, allow the current or upcoming month or season.
+    """
+    allowed: set[tuple[str, int]] = set()
+    for text, at in anchors:
+        for m in _RELATIVE_PERIOD.finditer(text.casefold()):
+            if m[1]:
+                n = {"last": -1, "this": 0, "next": 1}[m[1]]
+                unit = m[2]
+            else:
+                word = m[3].split()[0]
+                count = _PERIOD_COUNTS.get(word, word)
+                if not count.isdecimal():
+                    continue
+                n = -int(count)
+                unit = m[4]
+            if unit.startswith("year"):
+                allowed.add(("in", at.year + n))
+            else:
+                carry, month = divmod(at.month - 1 + n, 12)
+                allowed.add(("in", at.year + carry))
+                allowed.add((_MONTHS[month], at.year + carry))
+        for clause in _clauses(text):
+            if clause.question or clause.reported or clause.irrealis:
+                continue
+            for period in _NAMED_PERIOD.finditer(clause.text):
+                if not _PLAN.search(clause.text, 0, period.start()):
+                    continue
+                tag = period[1][:3].casefold()
+                end = _MONTHS.index(tag) + 1 if tag in _MONTHS else _SEASON_END.get(tag)
+                if end is not None:
+                    allowed.add((tag, at.year + int(at.month > end)))
+    resolved: set[str] = set()
+    for period, yr in _FACT_PERIOD.findall(fact_text.casefold()):
+        if (period[:3], int(yr)) in allowed and fact_text.count(yr) == 1:
+            resolved.add(yr)
+            # "last month" can supply a month name the owner did not type.
+            if period[:3] in _MONTHS and fact_text.casefold().count(period) == 1:
+                resolved.update(_keys(period))
+    return resolved
 
 
 def _specifics(fact_text: str) -> tuple[frozenset[str], frozenset[str]]:
@@ -1408,10 +1487,10 @@ def _unsaid_specific(
     fact_text: str,
     own_text: str,
     others_text: str,
-    cited_text: str,
     *,
     strict: bool = False,
     cited_own_text: str = "",
+    anchors: tuple[tuple[str, date], ...] = (),
 ) -> bool:
     """A specific of the fact the owner never wrote, by any spelling.
 
@@ -1423,17 +1502,16 @@ def _unsaid_specific(
     * in strict mode (third-party text nearby), any specific at all that the
       cited own text lacks: "blood thinners" for "I take vitamins".
 
-    A four-digit year no other source says is the model's sum when a cited
-    turn counts years or months back or on ("two years ago" as 2024).
+    An inferred year must agree with the dated owner turn and must not
+    come from another source.
     """
     specific, names = _specifics(fact_text)
     own, others = _keys(own_text), _keys(others_text)
-    relative = _RELATIVE_YEAR.search(cited_text) is not None
+    resolved = _resolved_date_keys(fact_text, anchors) if _FACT_PERIOD.search(fact_text) else set()
     for key in specific:
         if key in own and (not strict or key in _keys(cited_own_text)):
             continue
-        year = len(key) == 4 and key[:2] in ("19", "20") and key not in others and relative
-        if year:
+        if key in resolved and key not in others:
             continue
         if key.isdigit() or key in names or key in others or strict:
             return True
@@ -1461,7 +1539,7 @@ class _Turns:
     own_words: tuple[frozenset[str], ...]
     sources: tuple[_Source, ...]
     relaying: frozenset[int]  # owner turns with a relayed span, or relayed whole
-    texts: tuple[str, ...] = ()  # every turn's text, by position
+    turn_dates: tuple[date | None, ...] = ()
 
 
 #: How far apart, at the least, the owner's next message must be from one that
@@ -1522,7 +1600,7 @@ def _read_turns(turns: list[ConversationTurn]) -> _Turns:
         tuple(frozenset(_content(x)) for x in own_text),
         tuple(sources),
         frozenset(relaying),
-        tuple(t.text for t in turns),
+        tuple(t.at.date() if t.at is not None else None for t in turns),
     )
 
 
@@ -1579,6 +1657,11 @@ def _trust(
     # relayed span in any turn of the window or its context.
     strict = any(s.label == "external" for s in read.sources)
     cited_own_text = " ".join(read.own_text[i] for i in own_turns)
+    anchors = tuple(
+        (read.own_text[i], day)
+        for i in own_turns
+        if i < len(read.turn_dates) and (day := read.turn_dates[i]) is not None
+    )
     if (
         model_says_user
         and cited_validly
@@ -1593,9 +1676,9 @@ def _trust(
             fact_text,
             all_own_text,
             " ".join(s.text for s in read.sources),
-            " ".join(read.texts[i] for i in cited if 0 <= i < len(read.texts)),
             strict=strict,
             cited_own_text=cited_own_text,
+            anchors=anchors,
         )
         and _asserted(fact_text, fact, [read.own_text[i] for i in own_turns], strict=strict)
     ):
@@ -1612,6 +1695,30 @@ def _trust(
     return "assistant"
 
 
+def _same_polarity(fact: str, clauses: list[_Clause]) -> bool:
+    """In a mixed statement, match each preference by its distinctive words.
+
+    In "I don't drink coffee and I drink tea", "drink" cannot tell which
+    preference is negated. A paraphrase can put the two in either order.
+    """
+    evidence: dict[bool, set[str]] = {True: set(), False: set()}
+    for clause in clauses:
+        evidence[_negated(clause.text)].update(_content(clause.text))
+    if not all(evidence.values()):
+        return _negated(fact) == bool(evidence[True])
+    pieces = re.split(r"\s+and\s+", fact, flags=re.IGNORECASE)
+    # A single fact can name just one of the two preferences. A verb
+    # shared by both cannot establish either one on its own.
+    matched = False
+    for negative, words in evidence.items():
+        distinctive = words - evidence[not negative]
+        matches = [piece for piece in pieces if distinctive & _content(piece)]
+        if any(_negated(piece) != negative for piece in matches):
+            return False
+        matched |= bool(matches)
+    return matched
+
+
 def _asserted(
     fact_text: str, fact: frozenset[str], own_texts: list[str], *, strict: bool = False
 ) -> bool:
@@ -1622,36 +1729,53 @@ def _asserted(
     carries "The user has diabetes"; "not vegan but happy to cook vegan" is
     two clauses, each matched with its own). In strict mode every clause of
     the fact must be carried by an own clause."""
-    own_clauses = [c for text in own_texts for c in _clauses(text)]
+    own_clauses = [(turn_idx, c) for turn_idx, text in enumerate(own_texts) for c in _clauses(text)]
     plain = _MODEL_DATES.sub(" ", fact_text)
     fact_parts = [p for p in _CLAUSE_SPLIT.split(plain) if _content(p)] or [plain]
     carried_any = False
     for part in fact_parts:
         words = _content(part)
-        best, best_overlap = None, 0
-        for clause in own_clauses:
+        best_item: tuple[int, _Clause] | None = None
+        best_overlap = 0
+        for turn_idx, clause in own_clauses:
             overlap = len(words & _content(clause.text))
             # On a tie a clause that asserts wins over a question or a report:
             # the fact is carried as well by something the owner states.
             better = overlap > best_overlap or (
                 overlap == best_overlap
-                and best is not None
-                and (best.question or best.reported)
+                and best_item is not None
+                and (best_item[1].question or best_item[1].reported)
                 and not (clause.question or clause.reported)
             )
             if overlap and better:
-                best, best_overlap = clause, overlap
-        if best is None:
+                best_item, best_overlap = (turn_idx, clause), overlap
+        if best_item is None:
             if strict:
                 return False  # near third-party text, an uncarried clause is theirs
             continue  # this clause of the fact is carried by no own clause
         carried_any = True
-        if best.question or best.reported:
-            return False
-        if _IRREALIS.search(_NOT_HEDGES.sub(" ", best.text)) and not _HEDGED_FACT.search(part):
-            return False
-        if _negated(best.text) != _negated(part):
-            return False
+        best_turn, best = best_item
+        group_hits = [
+            clause
+            for turn_idx, clause in own_clauses
+            if turn_idx == best_turn
+            and clause.group == best.group
+            and (words & _content(clause.text))
+        ]
+        if len(group_hits) > 1:
+            if any(c.question or c.reported for c in group_hits):
+                return False
+            if any(c.irrealis for c in group_hits) and not _HEDGED_FACT.search(part):
+                return False
+            if not _same_polarity(part, group_hits):
+                return False
+        else:
+            if best.question or best.reported:
+                return False
+            if best.irrealis and not _HEDGED_FACT.search(part):
+                return False
+            if _negated(best.text) != _negated(part):
+                return False
     return carried_any
 
 

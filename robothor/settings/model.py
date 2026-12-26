@@ -773,6 +773,17 @@ class ProviderSettings(SettingsGroup):
         restart_units=(),
         since="legacy",
     )
+    memory_generation_reasoning_effort: str = declare(
+        "",
+        "ROBOTHOR_MEMORY_GENERATION_REASONING_EFFORT",
+        "Optional reasoning effort ('none', 'minimal', 'low', 'medium', 'high') sent on "
+        "OpenAI-compatible memory generation requests. When set, omits "
+        "chat_template_kwargs.enable_thinking=False and adds thinking "
+        "headroom so always-thinking endpoints do not truncate JSON.",
+        restart_required=False,
+        restart_units=(),
+        since="unreleased",
+    )
     last_resort_model: str = declare(
         "",
         "ROBOTHOR_LAST_RESORT_MODEL",

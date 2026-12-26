@@ -1775,8 +1775,14 @@ another source: an assistant turn, a guest's turn, a relayed span. A fact is
   number by its digits whatever its spelling ("three", "3", "third", "3rd",
   "500mg"). There is no length floor, and the fact's first word counts: "Rex"
   or "rex" from "Is your dog called Rex?", "adhd", "prep" and "keto" all
-  disqualify. A four-digit year no other source says is the model's sum when
-  the cited turn counts years or months ("two years ago" as 2024);
+  disqualify. An inferred year must agree with the date of the cited
+  owner turn. For example, "last month" in January 2026 supports December
+  2025. For plans, a named month can supply the next occurrence.
+  The English season rule assumes the Northern Hemisphere. Spring ends in
+  May, summer in August and autumn in November. A season that has ended
+  rolls into next year. Winter crosses New Year and supplies no inferred
+  year. A bare season in a recollection also supplies no year. Dates given
+  by a different speaker stay untrusted.
 - when a guest's turn or a relayed span is anywhere in the window or its
   context, the check is strict. Every specific word of the fact (any word
   outside a list of the model's paraphrase words) must be in the cited own
@@ -1796,7 +1802,11 @@ another source: an assistant turn, a guest's turn, a relayed span. A fact is
   "anything but", "hardly", and "not" in German, French, Italian, Spanish,
   Russian and Chinese. "Gave up" and "stopped" are compared by the negation
   check, not as words. A reply particle opening it ("No, I stopped that in
-  spring") is not a negation. Clauses split at commas and "but".
+  spring") is not a negation. Clauses split at commas, "but", and " - ";
+  first-person "and I" / "and we" clauses also scope negation per sub-clause
+  while carrying any leading report or condition across the conjunction.
+  When two preferences are combined, the negation must stay with the
+  preference it describes, even if the order changes.
 
 Otherwise the fact takes the lowest label the evidence points to. It is
 `external` when a cited turn is a guest's, its quote lies in a span, a cited
