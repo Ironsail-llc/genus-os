@@ -42,8 +42,9 @@ summary and one or two SHA-256 source citations. A synthetic example is:
 }
 ```
 
-The validator refuses absolute paths, traversal, symlinks, hidden and known
-secret paths, and citations outside `repos/`. It reads at most 256 KiB per
+The validator refuses absolute paths, traversal, symlinks, nonregular files
+such as named pipes, hidden and known secret paths, and citations outside
+`repos/`. It reads at most 256 KiB per
 source file and 1 MiB for the manifest, with at most 64 records. An expired,
 changed or missing citation marks its record stale. Output never includes
 summaries or source bytes.

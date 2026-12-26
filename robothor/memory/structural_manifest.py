@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -56,8 +57,17 @@ def _read_under_root(root: Path, relative: str, *, limit: int) -> bytes:
             next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = next_fd
-        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+        mode = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False).st_mode
+        if stat.S_ISLNK(mode):
+            raise ValueError("source path contains a symlink")
+        if not stat.S_ISREG(mode):
+            raise ValueError("source path is not a regular file")
+        # The entry can change between stat and open. O_NONBLOCK keeps a
+        # replacement FIFO from hanging, and fstat rechecks the opened inode.
+        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         with os.fdopen(file_fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("source path is not a regular file")
             data = stream.read(limit + 1)
         if len(data) > limit:
             raise ValueError("source path exceeds the bounded read size")
