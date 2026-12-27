@@ -13,9 +13,15 @@ deletes the entry once the run has finished. So:
   dead-lettered for being early;
 * an engine that stops keeps its backlog in Redis, and the next start drains
   it from where it was. An event whose run had not started runs then; one whose
-  run had started (and may already have acted: sent a message) is closed with a
-  warning, never started again. The claim is a marker set the moment the run
-  starts, so under HA a new leader cannot start a run another replica holds.
+  run had started is handed to the workflow engine's resume
+  (``WorkflowEngine.resume_interrupted``): the same run carries on from the
+  first step that had not completed, in the event's place (a later event of
+  the same workflow, or of the same key, still waits for it), and is never
+  started again from the beginning. The claim is a marker set the moment the
+  run starts, naming the run, so under HA a new leader cannot start a run
+  another replica holds, and resumes it only once that replica is gone. A
+  marker an older engine wrote names no run: that event is closed with a
+  warning, as before.
 
 A workflow whose trigger is ``concurrent`` has up to
 :data:`MAX_CONCURRENT_RUNS` runs in flight, started in arrival order; any
@@ -128,6 +134,8 @@ TYPE_FIELD = "_backlog_event_type"
 ARRIVED_FIELD = "_backlog_arrived_at"
 # Which event it is (``Waiting.source``), for one that was put aside.
 SOURCE_FIELD = "_backlog_source"
+# Set in memory (never written) on an entry whose run had started: the run to resume.
+RESUME_FIELD = "_backlog_resume_run"
 
 # Retry bookkeeping an older engine put on a requeued copy; not part of the event.
 _INTERNAL_FIELDS = frozenset(
@@ -216,13 +224,19 @@ def _overlap(wf: Any) -> tuple[bool, str]:
 
 
 def _finished(
-    runs: set[asyncio.Task[None]], slots: asyncio.Semaphore
+    runs: set[asyncio.Task[None]], slots: asyncio.Semaphore, stopping: Callable[[], bool]
 ) -> Callable[[asyncio.Task[None]], None]:
-    """The done callback of one backlog run: forget it and free its slot."""
+    """The done callback of one backlog run: forget it and free its slot.
+
+    A run cancelled by an engine stop keeps its slot: the next event must not
+    start ahead of the run the stop left to resume. One cancelled while the
+    engine runs (an operator stop) frees it.
+    """
 
     def done(task: asyncio.Task[None]) -> None:
         runs.discard(task)
-        slots.release()
+        if not (task.cancelled() and stopping()):
+            slots.release()
 
     return done
 
@@ -288,7 +302,7 @@ class WorkflowBacklog:
         """The hash of entries whose run has started: entry id -> who started it, and when."""
         return self.key(workflow_id) + ":started"
 
-    async def _claim(self, workflow_id: str, msg_id: str) -> bool:
+    async def _claim(self, workflow_id: str, msg_id: str, run_id: str = "") -> bool:
         """Mark the entry's run as started. False: another engine did, or has run
         the entry and removed it with its marker. Atomic.
 
@@ -296,7 +310,7 @@ class WorkflowBacklog:
         one counts, or nobody would ever run the event.
         """
         started = self.started_key(workflow_id)
-        token = json.dumps({"by": self._owner, "at": round(time.time(), 3)})
+        token = json.dumps({"by": self._owner, "at": round(time.time(), 3), "run": run_id})
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.hsetnx(started, msg_id, token)
             pipe.hget(started, msg_id)
@@ -599,6 +613,10 @@ class WorkflowBacklog:
         self._caught_up.clear()
         self._stopping = False
 
+    def _engine_stopping(self) -> bool:
+        """Whether this backlog or its workflow engine is stopping."""
+        return self._stopping or getattr(self._engine(), "stopped", False) is True
+
     def _start(self, workflow_id: str) -> None:
         wake = self._wake.setdefault(workflow_id, asyncio.Event())
         wake.set()
@@ -692,9 +710,13 @@ class WorkflowBacklog:
                 started = await self._redis.hget(self.started_key(workflow_id), msg_id)
                 if started is not None:
                     # Its run started before (a stop or crash cut it off, or the
-                    # replica that led then still runs it): never start it again.
-                    await self._close(workflow_id, msg_id, fields, _text(started))
-                    continue
+                    # replica that led then still runs it): never start it
+                    # again; resume it, in its place.
+                    run_id = _started_run(_text(started))
+                    if not run_id:
+                        await self._close(workflow_id, msg_id, fields, _text(started))
+                        continue
+                    fields[RESUME_FIELD] = run_id
             except Exception as e:
                 logger.warning(
                     "Workflow %s backlog unreadable, retrying in %ds: %s",
@@ -737,6 +759,15 @@ class WorkflowBacklog:
                 release_breaker_probe,
             )
 
+            if RESUME_FIELD in fields:
+                # A run already admitted once: no breaker, no first-call slot.
+                inflight.add(msg_id)
+                task = asyncio.create_task(
+                    self._run(wf, msg_id, fields, None), name=f"workflow-backlog-run:{workflow_id}"
+                )
+                runs.add(task)
+                task.add_done_callback(_finished(runs, slots, self._engine_stopping))
+                continue
             if check_workflow_breaker(
                 f"workflow:{workflow_id}",
                 tenant_id=self.tenant_id,
@@ -767,7 +798,7 @@ class WorkflowBacklog:
                 self._run(wf, msg_id, fields, stamp), name=f"workflow-backlog-run:{workflow_id}"
             )
             runs.add(task)
-            task.add_done_callback(_finished(runs, slots))
+            task.add_done_callback(_finished(runs, slots, self._engine_stopping))
 
     def _queue_by_key(self, wf: Any, msg_id: str, fields: dict[str, str]) -> None:
         """Queue an entry of a keyed workflow behind the earlier entries of its key."""
@@ -808,6 +839,12 @@ class WorkflowBacklog:
         try:
             while queue and not self._stopping and _overlap(wf) == overlap:
                 msg_id, fields = queue[0]
+                if RESUME_FIELD in fields:
+                    await self._run(wf, msg_id, fields, None)
+                    queue.popleft()
+                    admitted.release()
+                    wf = self._in_force(wf)
+                    continue
                 stopped = False
                 while check_workflow_breaker(
                     scope, tenant_id=self.tenant_id, record_stop=not stopped
@@ -886,11 +923,15 @@ class WorkflowBacklog:
         await self._execute(wf, stream, event_type, dict(envelope), None, source=source)
 
     async def _run(self, wf: Any, msg_id: str, fields: dict[str, str], stamp: float | None) -> None:
+        resume = fields.pop(RESUME_FIELD, "")
         stream = fields.pop(STREAM_FIELD, "")
         event_type = fields.pop(TYPE_FIELD, fields.get("type", ""))
-        if not await self._execute(wf, stream, event_type, fields, stamp, msg_id=msg_id):
-            # Not this run's to remove: another replica started the event's run and
-            # removes the entry, or the drainer reads it again.
+        if resume:
+            done = await self._resume(wf, msg_id, fields, resume)
+        else:
+            done = await self._execute(wf, stream, event_type, fields, stamp, msg_id=msg_id)
+        if not done:
+            # Another replica started the run, or an edit changed its overlap.
             self._inflight.get(wf.id, set()).discard(msg_id)
             return
         for attempt in range(DELETE_ATTEMPTS):
@@ -915,6 +956,30 @@ class WorkflowBacklog:
         with contextlib.suppress(Exception):
             await self._refresh(wf.id)
 
+    async def _resume(self, wf: Any, msg_id: str, fields: dict[str, str], run_id: str) -> bool:
+        """Resume the entry's interrupted run and wait for it. False: another engine removed it.
+
+        True means the entry is done with (the run resumed and ended, or had
+        already ended), and is removed. A run nobody can resume (an older
+        engine's) is closed with a warning, as before.
+        """
+        engine = self._engine()
+        while True:
+            outcome = await engine.resume_interrupted(run_id)
+            if outcome.outcome not in ("error", "live"):
+                break
+            # The database could not be asked, or the run's owner still looks
+            # alive (it runs it, or under HA it died inside the owner grace):
+            # the event keeps its place and waits, and so do later events of
+            # its workflow or key, unless the owner has removed the entry.
+            await asyncio.sleep(ERROR_RETRY_SECONDS)
+            with contextlib.suppress(Exception):
+                if not await self._redis.xrange(self.key(wf.id), min=msg_id, max=msg_id):
+                    return False
+        if outcome.outcome == "unknown":
+            await self._close(wf.id, msg_id, fields, f"run {run_id}, not resumable")
+        return True
+
     async def _execute(
         self,
         wf: Any,
@@ -935,13 +1000,16 @@ class WorkflowBacklog:
         engine = self._engine()
         overlap = _overlap(wf)
         claim: dict[str, bool] = {}
+        # Named up front so the claim can name it: a stop or crash mid-run
+        # then leaves the run to resume (_resume), not to close.
+        run_id = str(uuid.uuid4())
 
         async def on_start() -> bool:
             if _overlap(self._in_force(wf)) != overlap:
                 claim["error"] = True  # not started: the loop above hands the entry back
                 return False
             try:
-                claim["won"] = await self._claim(wf.id, msg_id or "")
+                claim["won"] = await self._claim(wf.id, msg_id or "", run_id)
             except Exception as e:
                 # Unclaimed is unstarted: try again shortly rather than run unclaimed.
                 logger.warning("Workflow %s: could not claim a backlog entry: %s", wf.id, e)
@@ -968,6 +1036,7 @@ class WorkflowBacklog:
                     user_role="service",
                     rate_slot=stamp,
                     on_start=on_start if msg_id is not None else None,
+                    run_id=run_id if msg_id is not None else None,
                 )
                 if claim.get("won") is False and not claim.get("error"):
                     engine.release_first_step(wf, stamp)
@@ -996,6 +1065,15 @@ class WorkflowBacklog:
                 "Workflow %s failed (hook %s:%s): %s", wf.id, stream, event_type, e, exc_info=True
             )
         return True
+
+
+def _started_run(marker: str) -> str:
+    """The run a started marker names; "" for an older engine's marker."""
+    try:
+        data = json.loads(marker)
+    except (TypeError, ValueError):
+        return ""
+    return str(data.get("run") or "") if isinstance(data, dict) else ""
 
 
 def backlog_stats(
