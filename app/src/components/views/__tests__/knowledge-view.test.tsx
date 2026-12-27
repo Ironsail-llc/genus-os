@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { KnowledgeView } from "../knowledge-view";
@@ -83,6 +83,37 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Knowledge", () => {
+  it("cannot restore the first document's history over the second document", async () => {
+    list = [taught, { ...taught, id: "taught-2", title: "Second guide" }];
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    const history = await screen.findByRole("button", { name: "History" });
+    let finish!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    fireEvent.click(history);
+    fireEvent.click(screen.getByRole("button", { name: /second guide/i }));
+    expect(await screen.findByDisplayValue("Second guide")).toBeInTheDocument();
+    await act(async () => finish({
+      ok: true,
+      json: async () => ({ versions: [{ ...taught, version: 1, body: "First document only." }] }),
+    } as Response));
+    expect(screen.queryByText("First document only.")).toBeNull();
+    expect(screen.queryByRole("button", { name: /restore version 1/i })).toBeNull();
+  });
+
+  it("cannot overwrite a new draft with a late document response", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    const first = await screen.findByRole("button", { name: /opening checklist/i });
+    let finish!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    fireEvent.click(first);
+    fireEvent.click(screen.getByRole("button", { name: "New document" }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Keep this title" } });
+    await act(async () => finish({ ok: true, json: async () => ({ item: taught }) } as Response));
+    expect(screen.getByLabelText("Title")).toHaveValue("Keep this title");
+  });
+
+
   it("shows the staff name on both the list and history while keeping the ID off the page", async () => {
     render(<KnowledgeView role="admin" visible />);
     const entry = await screen.findByRole("button", { name: /opening checklist/i });
