@@ -1869,8 +1869,13 @@ def _dnc_refusal(
             run_id,
         )
 
+    from robothor.db.connection import tenant_scope
+
     try:
-        blocked = _dnc_lookup(addresses, tenant)
+        # Bind both connection checkouts, including the existing retry, to
+        # the same tool actor used for the recipient query.
+        with tenant_scope(tenant):
+            blocked = _dnc_lookup(addresses, tenant)
     except (UndefinedColumn, UndefinedTable) as exc:
         # Deploy beat `robothor migrate`. Pre-113 nobody can have been flagged,
         # so there is no opt-out to honour and refusing would only manufacture

@@ -112,11 +112,11 @@ Every send is checked against the tenant's do-not-contact list, and
 time, because the email channel has no configured fallback address. See
 [Email](../channels/email.md).
 
-When an agent uses the workspace mail tools to send or reply, the CRM
-records the activity and looks up recipients in the acting tenant. A tool
-call without tenant context skips that activity record. If an activity is
-missing, check the provider receipt before retrying. A CRM write failure
-does not cancel a successful send.
+When an agent uses workspace mail to send or reply, it checks recipient
+preferences and records CRM activity in the acting tenant. A tool call
+without tenant context skips that activity record. If activity is missing,
+check the provider receipt. A CRM write failure can follow a successful
+send. Never resend while the outcome is uncertain.
 
 ## Asking a question on each surface
 
