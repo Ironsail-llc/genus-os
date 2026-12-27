@@ -16,6 +16,10 @@ Run summary spans and completion events include successful-call coverage:
 `prompt_usage_missing_calls`, `completion_usage_observed_calls`, and
 `cache_read_observed_calls`/`cache_read_missing_calls`. Numeric run totals
 serve as budget counters. They can include estimates or omit missing calls.
+The persisted cache-read counter retains the measured subtotal even if
+another call lacks cache detail. Its database default is zero, so this
+counter alone cannot prove a measured zero or establish cache coverage.
+Cache creation is recorded independently of cache reads.
 The run cache hit ratio is available only if every successful call has a
 measured prompt and cache read count, each pair is consistent and the
 prompt total is positive. The denominator comes from the same calls as the
