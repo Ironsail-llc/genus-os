@@ -2725,12 +2725,23 @@ transfer.
 - Call `scope.authorize(item)` before disclosing an item and recheck validity at
   the requested time. Authorize shared changes separately using
   `scope.authorize_mutation(item)`.
-- Cross-product access requires both a boundary grant and an item-specific
-  `share:<projection-id>` grant. Even with both, only a current verified fact
-  or a promoted procedure can cross. Each source host must authorize the
-  exact recipient and provide a minimal projection without private history.
+- Give a recipient both `cross_product_grant(source_tenant)` and
+  `share_grant(source_tenant, projection_id)`. Use
+  `cross_product_grant(source_tenant, org_scope=organization)` for a boundary
+  restricted to one organization within that tenant. The host must verify
+  the actual recipient, current revision and identifiers on every read.
+  These helpers only encode the resulting grants. They never infer consent.
+  Components use percent encoding to keep opaque IDs distinct. Bare item
+  IDs and organization-only boundary grants are rejected. Only a current
+  verified fact or a promoted procedure can cross. Each host must provide
+  a minimal projection without private history.
 - Use `adapt_plugin_provider` with a mapping containing `scoped_search` and
   `invalidate`. For every search, resolve access again and return a mapping
   containing `reauth_status` set to `verified` and a list of typed `items`.
-  The consumer authorizes each row again. A failed check yields no such rows.
+  The consumer authorizes each row again, excludes expired and superseded
+  items at the scope time and enforces the requested result limit after
+  validation. A nonpositive limit skips the provider. A failed check yields
+  no such rows. Count `memory_provider_content_filtered` events to monitor
+  the conservative content filter. Even benign rows that mention sensitive
+  prompt terminology can trigger it. Logs exclude the row, source and reader.
   Return the boolean `True` only when invalidation succeeded.

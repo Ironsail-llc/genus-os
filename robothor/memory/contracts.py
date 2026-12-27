@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import copy
 import inspect
+import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from urllib.parse import quote
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.memory.graph_schema import Origin, normalize_origin
@@ -149,6 +151,26 @@ def trust_class_from_origin(origin: str | None) -> TrustClass:
 def _identifier(value: object) -> bool:
     """A missing or malformed identifier is never an authenticated principal."""
     return isinstance(value, str) and bool(value) and value.strip() == value and value.isprintable()
+
+
+def _grant_part(value: str) -> str:
+    """Encode opaque host identifiers without confusing data with separators."""
+    if not _identifier(value):
+        raise ValueError("A nonempty, printable identifier is required")
+    return quote(value, safe="")
+
+
+def share_grant(tenant_id: str, item_id: str) -> str:
+    """Key for an explicit host-authorized projection, scoped to its origin."""
+    return f"memory:share:{_grant_part(tenant_id)}:{_grant_part(item_id)}"
+
+
+def cross_product_grant(tenant_id: str, *, org_scope: str | None = None) -> str:
+    """Boundary key for a tenant, or one named organization within it."""
+    tenant = _grant_part(tenant_id)
+    if org_scope is None:
+        return f"memory:cross_product:tenant:{tenant}"
+    return f"memory:cross_product:org:{tenant}:{_grant_part(org_scope)}"
 
 
 def _ensure_utc(dt: datetime | None) -> datetime | None:
@@ -366,7 +388,7 @@ class ScopeContext:
             # never opt other items into a share. The trusted resolver binds
             # this exact projection ID and rereads its grant on every request.
             if (
-                f"share:{item.id}" not in self.verified_grants
+                share_grant(item.tenant_id, item.id) not in self.verified_grants
                 or not item.is_current(self.effective_now())
                 or item.conflicts
                 or item.trust_class in (TrustClass.EXTERNAL_UNTRUSTED, TrustClass.DERIVED_SUMMARY)
@@ -380,8 +402,10 @@ class ScopeContext:
                     return False
             else:
                 return False
-            return f"cross_product:{item.tenant_id}" in self.verified_grants or (
-                bool(item.org_scope) and f"cross_product:{item.org_scope}" in self.verified_grants
+            return cross_product_grant(item.tenant_id) in self.verified_grants or (
+                item.org_scope is not None
+                and cross_product_grant(item.tenant_id, org_scope=item.org_scope)
+                in self.verified_grants
             )
 
         # Every non-cross-product tier enforces strict tenant isolation.
@@ -594,7 +618,7 @@ def verified_provider_item(
         item = copy.deepcopy(row)
         if (
             not scope.authorize(item)
-            or item.forgotten
+            or not item.is_current(scope.effective_now())
             or not item.eligible_for_recall()
             or not isinstance(item.text, str)
             or not item.text.strip()
@@ -606,10 +630,12 @@ def verified_provider_item(
                 for value in (item.score, item.confidence)
             )
             or not 0 <= item.confidence <= 1
-            or is_prompt_injection(item.text)
-            or is_prompt_injection(item.source_ref)
-            or is_prompt_injection(item.id)
         ):
+            return None
+        if any(is_prompt_injection(value) for value in (item.text, item.source_ref, item.id)):
+            # Preserve the conservative screen. Count only otherwise authorized
+            # rows and never log content, identity or the source reference.
+            logging.getLogger(__name__).info("memory_provider_content_filtered")
             return None
         item.metadata["provider"] = provider_name
         return item
@@ -638,6 +664,8 @@ class PluginScopedProviderAdapter:
         *,
         limit: int = 10,
     ) -> Sequence[EvidenceItem]:
+        if type(limit) is not int or limit <= 0:
+            return []
         raw = self._search_fn(query, scope, limit)
         response = await raw if inspect.isawaitable(raw) else raw
         if not isinstance(response, Mapping) or response.get("reauth_status") != "verified":
@@ -646,10 +674,12 @@ class PluginScopedProviderAdapter:
         if not isinstance(rows, (list, tuple)):
             return []
         out: list[EvidenceItem] = []
-        for row in rows[: max(20, max(0, limit) * 8)]:
+        for row in rows[: max(20, limit * 8)]:
             verified = verified_provider_item(row, scope, self._name)
             if verified is not None:
                 out.append(verified)
+                if len(out) == limit:
+                    break
         return out
 
     @property
@@ -686,7 +716,7 @@ def adapt_plugin_provider(name: str, spec: Any) -> ScopedMemoryProvider | None:
     # A registry entry must carry a live verification receipt on every read.
     if not _identifier(name):
         return None
-    if isinstance(spec, dict):
+    if isinstance(spec, Mapping):
         scoped_fn = spec.get("scoped_search")
         invalidate_fn = spec.get("invalidate")
         if callable(scoped_fn) and callable(invalidate_fn):
@@ -734,6 +764,8 @@ __all__ = [
     "VisibilityTier",
     "adapt_plugin_provider",
     "authority_from_origin",
+    "cross_product_grant",
     "layer_for_kind",
+    "share_grant",
     "trust_class_from_origin",
 ]
