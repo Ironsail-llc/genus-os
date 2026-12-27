@@ -62,7 +62,6 @@ DEFAULT_TOKEN_BUDGET = 1000
 ANSWER_PROMPT_VERSION = 2
 #: Bumped when judging changes.
 BENCH_JUDGE_VERSION = 1
-_LOCAL_ADAPTERS = frozenset({"longmemeval_v2", "ama_bench", "nolima"})
 _LOCAL_VERSIONS = {"longmemeval_v2": 2, "ama_bench": 3, "nolima": 3}
 LONGMEMEVAL_ANSWER_MAX_TOKENS = 512
 VALIDATION_THRESHOLD = 0.9
@@ -1592,7 +1591,7 @@ async def run_benchmark(
         counts[q.question_type] = counts.get(q.question_type, 0) + 1
     return {
         "suite_id": f"memory-bench-{bench.name}-local-v{_LOCAL_VERSIONS[bench.name]}"
-        if bench.name in _LOCAL_ADAPTERS
+        if bench.name in _LOCAL_VERSIONS
         else f"memory-bench-{bench.name}-v1",
         "params": {
             "benchmark": bench.name,
@@ -1613,7 +1612,7 @@ async def run_benchmark(
             "metric": metric,
             **(
                 {"scoring_protocol": _judge_version(bench.name)}
-                if bench.name in _LOCAL_ADAPTERS
+                if bench.name in _LOCAL_VERSIONS
                 else {}
             ),
             "cells": {n: cell_mode(n, token_budget, ingest_mode) for n in names},
@@ -2359,7 +2358,7 @@ def format_bench_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"| {k} | {u['calls']} | {u['input_tokens']:.0f} | {u['output_tokens']:.0f} | ${u['cost_usd']:.4f} |"
             )
-    if p.get("benchmark") in _LOCAL_ADAPTERS:
+    if p.get("benchmark") in _LOCAL_VERSIONS:
         lines += [
             "",
             f"**Local approximation.** Protocol `{p.get('scoring_protocol') or 'unrecorded'}`. "
