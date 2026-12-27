@@ -232,3 +232,49 @@ async def test_stream_provider_estimate_survives_rebuilt_usage():
     assert step.input_tokens == 1200
     assert step.input_tokens_estimated is True
     assert step.cache_read_tokens == 300
+
+
+@pytest.mark.parametrize(("prompt", "cached"), [(0, 0), (15, 20)])
+def test_undefined_or_impossible_cache_fraction_is_not_a_measured_ratio(prompt, cached):
+    session = AgentSession("example-agent")
+    session.record_llm_call(
+        "example-model", input_tokens=prompt, output_tokens=5, cache_read_tokens=cached
+    )
+    attrs, event = run_token_telemetry(session.run)
+    assert event["cache_hit_ratio"] is None
+    assert "gen_ai.usage.cache_hit_ratio" not in attrs
+    client = client_call_attributes(response(prompt=prompt, cached=cached), "example-model")
+    assert "gen_ai.usage.cache_hit_ratio" not in client
+
+
+def test_bad_pair_is_not_hidden_by_a_later_uncached_prompt():
+    session = AgentSession("example-agent")
+    session.record_llm_call("example-model", input_tokens=15, cache_read_tokens=20)
+    session.record_llm_call("example-model", input_tokens=100, cache_read_tokens=0)
+    attrs, event = run_token_telemetry(session.run)
+    assert event["cache_hit_ratio"] is None
+    assert "gen_ai.usage.cache_hit_ratio" not in attrs
+
+
+def test_run_ratio_uses_the_measured_pair_instead_of_an_outdated_budget_counter():
+    session = AgentSession("example-agent")
+    session.record_llm_call("example-model", input_tokens=10, cache_read_tokens=4)
+    session.run.input_tokens = 0
+    session.run.cache_read_tokens = 0
+    attrs, event = run_token_telemetry(session.run)
+    assert event["cache_hit_ratio"] == attrs["gen_ai.usage.cache_hit_ratio"] == 0.4
+
+
+def test_only_failed_attempts_have_no_successful_cache_ratio():
+    session = AgentSession("example-agent")
+    record_attempt_steps(session, [LLMAttempt("example-model", "empty", 2, input_tokens=21)])
+    attrs, event = run_token_telemetry(session.run)
+    assert event["cache_hit_ratio"] is None
+    assert "gen_ai.usage.cache_hit_ratio" not in attrs
+
+
+def test_conflicting_reported_hit_counts_have_unknown_coverage():
+    result = response(prompt=100, cached=10)
+    result.usage.cache_read_input_tokens = 90
+    assert describe_completion(result).cached_tokens is None
+    assert "gen_ai.usage.cache_hit_ratio" not in client_call_attributes(result, "default")
