@@ -47,6 +47,9 @@ from robothor.engine.schedule_overrides import (
 from robothor.engine.schedule_overrides import (
     _build_worker_config as _build_worker_config,
 )
+from robothor.engine.schedule_overrides import (
+    build_cron_payload,
+)
 from robothor.engine.schedule_reconcile import (
     CRON_ERROR_TEMPLATES,
     KIND_AGENT,
@@ -1222,12 +1225,7 @@ class CronScheduler:
 
     def _build_payload(self, config: AgentConfig) -> str:
         """Build the cron payload message from agent config."""
-        now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
-        return (
-            f"Current time: {now}\n\n"
-            f"You are {config.name} ({config.id}). "
-            f"Execute your scheduled tasks as described in your instructions."
-        )
+        return build_cron_payload(config)
 
     async def _tick_user_cronjobs(self) -> None:
         """Fire due user-authored cron jobs and workspace schedules (``room_schedule``).

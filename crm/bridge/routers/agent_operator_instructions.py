@@ -26,6 +26,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 
 from robothor.engine.manifest_store import ManifestError
+from robothor.engine.operator_files import REPAIR_PREFIX
 from robothor.engine.operator_instructions import OperatorTextRequest  # noqa: TC001 - FastAPI
 from robothor.engine.text_history import safe_stamp
 from routers import agent_manifests as manifests
@@ -51,6 +52,9 @@ async def get_operator_instructions(agent_id: str, request: Request) -> dict[str
     require_tenant_admin(request)
     path = manifests._engine_path(manifests._safe_id(agent_id), _ACTION)
     result: dict[str, Any] = await manifests._forward(request, "GET", path)
+    if result.get("readable") is False:
+        # The page has no text to compare. Direct repair is an engine control operation.
+        return {**result, "read_stamp": ""}
     return result
 
 
@@ -62,13 +66,17 @@ async def put_operator_instructions(
     else saved since the page read them."""
     operator = require_tenant_admin(request)
     agent_id = manifests._safe_id(agent_id)
+    if body.read_stamp.startswith(REPAIR_PREFIX):
+        raise HTTPException(status_code=422, detail="Cannot save unreadable instructions here.")
     restored = _stamp(body.restored_from) if body.restored_from is not None else None
     details: dict[str, Any] = {"chars": len(body.text), "restored_from": restored}
-    payload = {
+    payload: dict[str, Any] = {
         "text": body.text,
         "read_stamp": body.read_stamp,
         "actor": operator.removeprefix("operator:"),
     }
+    if restored is not None:
+        payload["restored_from"] = restored
     path = manifests._engine_path(agent_id, _ACTION)
     result = await manifests._forward_write(
         request, EVENT, agent_id, "PUT", path, payload, **details

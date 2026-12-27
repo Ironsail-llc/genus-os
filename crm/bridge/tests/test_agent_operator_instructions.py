@@ -152,6 +152,66 @@ def test_a_restore_names_the_version_it_restored(client, workspace, fake_engine)
     assert audit.call_args.kwargs["restored_from"] == stamp
 
 
+@pytest.mark.parametrize("restore", [False, True])
+def test_a_page_cannot_write_over_instructions_it_never_read(
+    client, workspace, fake_engine, restore
+):
+    assert _save(client, "Original.").status_code == 200
+    stamp = client.get(f"{URL}/history").json()["history"][0]["stamp"]
+    unreadable = b"\xff\xfe"
+    _fragment(workspace).write_bytes(unreadable)
+    read = client.get(URL).json()
+    assert read["readable"] is False and read["text"] == ""
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        response = _save(client, "Original.", **({"restored_from": stamp} if restore else {}))
+    assert response.status_code == 422
+    assert "read" in response.json()["detail"]
+    assert _fragment(workspace).read_bytes() == unreadable
+    audit.assert_not_called()
+
+
+def test_a_direct_engine_repair_stamp_cannot_be_used_in_the_browser(client, workspace, fake_engine):
+    from hashlib import sha256
+
+    assert _save(client, "Original.").status_code == 200
+    raw = b"\xffcopy"
+    _fragment(workspace).write_bytes(raw)
+    repair = "repair-" + sha256(raw).hexdigest()
+    assert client.get(URL).json()["read_stamp"] == ""
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        result = client.put(URL, json={"text": "Lost.", "read_stamp": repair})
+    assert result.status_code == 422
+    assert _fragment(workspace).read_bytes() == raw
+    audit.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_restore_verifies_the_selected_version_before_save_or_audit(
+    client, workspace, fake_engine, missing
+):
+    assert _save(client, "Original.").status_code == 200
+    assert _save(client, "Current.").status_code == 200
+    before = client.get(f"{URL}/history").json()["history"]
+    stamp = "20000101T010101.000000Z" if missing else before[1]["stamp"]
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        response = _save(client, "Unrelated.", restored_from=stamp)
+    assert response.status_code == (404 if missing else 422), response.text
+    audit.assert_not_called()
+    assert _fragment(workspace).read_text() == "Current."
+    assert client.get(f"{URL}/history").json()["history"] == before
+
+
+def test_restore_compares_the_text_as_read_back_from_disk(client, workspace, fake_engine):
+    assert _save(client, "First.\nSecond.").status_code == 200
+    assert _save(client, "Current.").status_code == 200
+    stamp = client.get(f"{URL}/history").json()["history"][1]["stamp"]
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        response = _save(client, "First.\r\nSecond.", restored_from=stamp)
+    assert response.status_code == 200, response.text
+    assert audit.call_args.kwargs["restored_from"] == stamp
+    assert _fragment(workspace).read_text() == "First.\nSecond."
+
+
 @pytest.mark.parametrize("restored", [False, True])
 def test_a_save_does_not_overwrite_what_somebody_saved_meanwhile(
     client, workspace, fake_engine, restored
@@ -198,3 +258,33 @@ def test_a_hostile_stamp_never_reaches_the_engine(client, workspace, fake_engine
 
     assert response.status_code == 422
     assert fake_engine.forwarded == []
+
+
+@pytest.mark.parametrize("problem", ["invalid", "missing-stamp", "collision", "digest"])
+def test_a_broken_pending_revision_is_not_an_edit_conflict(
+    client, workspace, fake_engine, caplog, problem
+):
+    assert _save(client, "In use.").status_code == 200
+    previous = client.get(f"{URL}/history").json()["history"]
+    path = _fragment(workspace).parent / ".history"
+    first = path / (previous[0]["stamp"] + ".json")
+    row = json.loads(first.read_text())
+    if problem == "missing-stamp":
+        del row["stamp"]
+    if problem == "digest":
+        row["read_stamp"] = "invalid"
+    damage = "{invalid" if problem == "invalid" else json.dumps(row)
+    pending = path / ".publishing.json"
+    pending.write_text(damage)
+    read = client.get(URL).json()
+    assert read["text"] == "In use."
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        refused = _save(client, "Changed.")
+    assert refused.status_code == 423, refused.text
+    assert "review" in refused.json()["detail"].lower()
+    assert str(path) not in refused.text
+    assert client.get(f"{URL}/history").json()["history"] == previous
+    assert "needs review" in caplog.text and "In use." not in caplog.text
+    assert _fragment(workspace).read_text() == "In use."
+    assert pending.read_text() == damage
+    audit.assert_not_called()

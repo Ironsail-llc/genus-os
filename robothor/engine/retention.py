@@ -151,6 +151,19 @@ RETENTION_POLICY: OrderedDict[str, dict[str, Any]] = OrderedDict(
 # Safety measure against SQL injection via misconfigured policy.
 _ALLOWED_TABLES = frozenset(RETENTION_POLICY.keys())
 
+# Before these run details inherited their parent tenant, each maintenance
+# sweep covered the whole appliance. Keep that coverage only for those rows.
+# Evidence has no independent expiry. It leaves with its parent run.
+_RUN_DETAIL_TABLES = frozenset(
+    {
+        "agent_run_steps",
+        "agent_tool_events",
+        "agent_run_checkpoints",
+        "agent_guardrail_events",
+        "workflow_run_steps",
+    }
+)
+
 
 def _cleanup_table(
     table: str,
@@ -182,7 +195,7 @@ def _cleanup_table(
     if action == "delete" and set_clause:
         raise ValueError("set_clause is only valid with action='update'")
 
-    from robothor.db.connection import get_connection
+    from robothor.db.connection import get_connection, read_every_tenant_in_transaction
 
     where = f"{timestamp_col} < NOW() - make_interval(days => {int(days)})"
     if extra_where:
@@ -197,6 +210,9 @@ def _cleanup_table(
     total = 0
     with get_connection() as conn:
         while True:
+            if table in _RUN_DETAIL_TABLES:
+                # Each commit ends the transaction-local widening.
+                read_every_tenant_in_transaction(conn)
             cur = conn.cursor()
             cur.execute(statement, (batch_size,))
             batch_affected = cur.rowcount

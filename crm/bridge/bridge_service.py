@@ -43,6 +43,7 @@ from middleware import BridgeMiddleware
 from routers.a2a import router as a2a_router
 from routers.agent_manifests import router as agent_manifests_router
 from routers.agent_operator_instructions import router as agent_operator_instructions_router
+from routers.agent_skills import router as agent_skills_router
 from routers.agent_tools import router as agent_tools_router
 from routers.agents import router as agents_router
 from routers.approvals import router as approvals_router
@@ -77,6 +78,7 @@ from routers.secrets import router as secrets_router
 from routers.settings import router as settings_router
 from routers.setup import router as setup_router
 from routers.system_health import router as system_health_router
+from routers.team_knowledge import router as team_knowledge_router
 from routers.telemetry import router as telemetry_router
 from routers.tenants import router as tenants_router
 from routers.users import router as users_router
@@ -216,6 +218,7 @@ app.include_router(memory_router)
 # is operator-only, where the subsystem proxy above is agent-reachable under
 # ``_memory_admin_scope``.
 app.include_router(memory_facts_router)
+app.include_router(team_knowledge_router)
 app.include_router(routines_router)
 app.include_router(notifications_router)
 app.include_router(tenants_router)
@@ -229,6 +232,7 @@ app.include_router(installed_agents_router)
 # both have to tell the engine to reconcile afterwards.
 app.include_router(agent_manifests_router)
 app.include_router(agent_operator_instructions_router)
+app.include_router(agent_skills_router)
 app.include_router(audit_router)
 app.include_router(controls_router)
 # The guardrail CHANGE LOG, on the same prefix as Controls but with its own

@@ -1,0 +1,378 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { KnowledgeView } from "../knowledge-view";
+
+const taught = {
+  id: "taught-1",
+  title: "Opening checklist",
+  kind: "taught",
+  excerpt: "Check the queue",
+  body: "Check the queue before opening.",
+  staff_only: true,
+  version: 2,
+  updated_at: "2026-01-02T12:00:00Z",
+  updated_by: "human-1",
+  updated_by_name: "Alice",
+  source: "knowledge_page",
+  removed: false,
+};
+const external = {
+  id: "external-1",
+  title: "Vendor guide",
+  kind: "external",
+  excerpt: "Reference guide",
+  version: 1,
+  updated_at: null,
+  updated_by: null as string | null,
+  source: "external_article",
+  removed: false,
+  source_url: "https://example.com/documents?collection=team-1",
+};
+
+const fetchMock = vi.fn();
+const calls: Array<{ url: string; method: string; body: Record<string, unknown> | null }> = [];
+let list = [taught, external];
+let mutationStatus = 200;
+let conflictDetail = "Changed meanwhile";
+let current = taught;
+let malformedMutation = false;
+let paged = false;
+let releasePage: (() => void) | null = null;
+
+beforeEach(() => {
+  calls.length = 0;
+  list = [taught, external];
+  mutationStatus = 200;
+  conflictDetail = "Changed meanwhile";
+  current = taught;
+  malformedMutation = false;
+  paged = false;
+  releasePage = null;
+  fetchMock.mockReset();
+  fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    const body = init?.body ? JSON.parse(String(init.body)) : null;
+    calls.push({ url, method, body });
+    const reply = (status: number, value: unknown) =>
+      ({ ok: status >= 200 && status < 300, status, json: async () => value }) as Response;
+    if (method !== "GET") {
+      if (mutationStatus >= 400) return reply(mutationStatus, { detail: conflictDetail });
+      return reply(mutationStatus, { item: malformedMutation ? { id: taught.id, version: 3 } :
+        { ...current, ...body, version: 3 } });
+    }
+    if (url.includes("/history")) {
+      return reply(200, {
+        versions: [
+          { ...taught, version: 2, reason: "Updated" },
+          { ...taught, version: 1, body: "Old checklist", reason: "Created" },
+        ],
+      });
+    }
+    if (url.endsWith("/taught-1")) return reply(200, { item: current });
+    if (url.endsWith("/taught-2")) return reply(200, { item: { ...taught, id: "taught-2", title: "Second guide" } });
+    if (url.includes("/api/knowledge")) {
+      if (paged && url.includes("cursor=50")) {
+        await new Promise<void>((resolve) => { releasePage = resolve; });
+        return reply(200, { items: [{ ...taught, id: "taught-last", title: "Last guide" }], next_cursor: null });
+      }
+      return reply(200, { items: list, next_cursor: paged ? "50" : null });
+    }
+    throw new Error(`unexpected ${url}`);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+});
+afterEach(() => vi.unstubAllGlobals());
+
+describe("Knowledge", () => {
+  it("keeps conflicting records visible for review without offering a write", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        items: list,
+        next_cursor: null,
+        warnings: [
+          { id: taught.id, reason: "ambiguous" },
+          { id: "document-without-history", reason: "untracked" },
+        ],
+      }),
+    });
+    render(<KnowledgeView role="admin" />);
+    const warning = await screen.findByRole("alert");
+    expect(warning).toHaveTextContent("document-without-history");
+    expect(warning).toHaveTextContent(/missing history/i);
+    expect(warning).toHaveTextContent(/different versions/i);
+    fireEvent.click(screen.getByRole("button", { name: /opening checklist/i }));
+    expect(await screen.findByLabelText("Body")).toHaveValue(taught.body);
+    expect(screen.getByLabelText("Body")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Remove document" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    expect(await screen.findByRole("button", { name: "Restore version 1" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "New document" }));
+    expect(screen.getByLabelText("Body")).toBeEnabled();
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
+  });
+
+  it("labels an external article by its kind, independent of provider names", async () => {
+    list = [taught, { ...external, updated_by: "external-editor", source: "another_connector" }];
+    render(<KnowledgeView role="owner" />);
+    expect(await screen.findByRole("link", { name: /vendor guide/i })).toHaveTextContent("External article");
+  });
+
+  it("cannot restore the first document's history over the second document", async () => {
+    list = [taught, { ...taught, id: "taught-2", title: "Second guide" }];
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    const history = await screen.findByRole("button", { name: "History" });
+    let finish!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    fireEvent.click(history);
+    fireEvent.click(screen.getByRole("button", { name: /second guide/i }));
+    expect(await screen.findByDisplayValue("Second guide")).toBeInTheDocument();
+    await act(async () => finish({
+      ok: true,
+      json: async () => ({ versions: [{ ...taught, version: 1, body: "First document only." }] }),
+    } as Response));
+    expect(screen.queryByText("First document only.")).toBeNull();
+    expect(screen.queryByRole("button", { name: /restore version 1/i })).toBeNull();
+  });
+
+  it("cannot overwrite a new draft with a late document response", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    const first = await screen.findByRole("button", { name: /opening checklist/i });
+    let finish!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    fireEvent.click(first);
+    fireEvent.click(screen.getByRole("button", { name: "New document" }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Keep this title" } });
+    await act(async () => finish({ ok: true, json: async () => ({ item: taught }) } as Response));
+    expect(screen.getByLabelText("Title")).toHaveValue("Keep this title");
+  });
+
+
+  it("shows the staff name on both the list and history while keeping the ID off the page", async () => {
+    render(<KnowledgeView role="admin" visible />);
+    const entry = await screen.findByRole("button", { name: /opening checklist/i });
+    expect(entry).toHaveTextContent("Alice");
+    fireEvent.click(entry);
+    fireEvent.click(await screen.findByRole("button", { name: "History" }));
+    const history = await screen.findByLabelText("Document history");
+    expect(history).toHaveTextContent("Alice");
+    expect(document.body).not.toHaveTextContent("human-1");
+  });
+
+  it("does not read when hidden, loading, or a non-operator role", async () => {
+    const { rerender } = render(<KnowledgeView role="member" visible />);
+    expect(screen.queryByText("Opening checklist")).toBeNull();
+    rerender(<KnowledgeView role={undefined} roleLoading visible />);
+    rerender(<KnowledgeView role="owner" visible={false} />);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("explains a direct knowledge link to a member without making a request", () => {
+    render(<KnowledgeView role="member" visible />);
+    expect(screen.getByText("Knowledge is an operator screen")).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("lists taught documents and external links without opening external details", async () => {
+    render(<KnowledgeView role="admin" visible />);
+    expect(await screen.findByText("Opening checklist")).toBeInTheDocument();
+    const link = screen.getByRole("link", { name: /vendor guide/i });
+    expect(link).toHaveAttribute("href", "https://example.com/documents?collection=team-1");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    expect(screen.queryByRole("button", { name: /edit vendor guide/i })).toBeNull();
+    expect(calls.every((call) => !call.url.includes("external-1"))).toBe(true);
+    expect(screen.getByText(/Knowledge page/)).toBeInTheDocument();
+  });
+
+  it("searches the team collection and can show removed documents", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    await screen.findByText("Opening checklist");
+    fireEvent.change(screen.getByRole("searchbox", { name: /search knowledge/i }), {
+      target: { value: "queue" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^search$/i }));
+    await waitFor(() => expect(calls.some((call) => call.url.includes("q=queue"))).toBe(true));
+    fireEvent.click(screen.getByRole("checkbox", { name: /show removed/i }));
+    await waitFor(() =>
+      expect(calls.some((call) => call.url.includes("include_removed=true"))).toBe(true),
+    );
+  });
+
+  it("creates a staff-only taught document using bounded fields", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    await screen.findByText("Opening checklist");
+    fireEvent.click(screen.getByRole("button", { name: /new document/i }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Shift notes" } });
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Check the queue." } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "New process" } });
+    const audience = screen.getByRole("checkbox", { name: /staff only/i });
+    expect(audience).toHaveAccessibleDescription(/agents can still retrieve/i);
+    fireEvent.click(audience);
+    fireEvent.click(screen.getByRole("button", { name: /^create$/i }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        url: "/api/bridge/api/knowledge",
+        method: "POST",
+        body: {
+          title: "Shift notes",
+          body: "Check the queue.",
+          reason: "New process",
+          staff_only: true,
+        },
+      }),
+    );
+  });
+
+  it("edits and removes with the server version, keeping a stale draft on 409", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    expect(await screen.findByDisplayValue("Check the queue before opening.")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "New detail" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Correction" } });
+    mutationStatus = 409;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(await screen.findByText(/Changed meanwhile\. Review the current version/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Body")).toHaveValue("New detail");
+    expect(calls.find((call) => call.method === "PUT")?.body).toEqual({
+      title: taught.title,
+      body: "New detail",
+      staff_only: true,
+      reason: "Correction",
+      expected_version: 2,
+    });
+    mutationStatus = 200;
+    fireEvent.click(screen.getByRole("button", { name: /use current version/i }));
+    fireEvent.click(screen.getByRole("button", { name: /remove document/i }));
+    fireEvent.change(screen.getByLabelText("Removal reason"), { target: { value: "Obsolete" } });
+    fireEvent.click(screen.getByRole("button", { name: /^confirm remove$/i }));
+    await waitFor(() =>
+      expect(calls.some((call) =>
+        call.method === "DELETE" &&
+        call.body?.expected_version === 2 &&
+        call.body?.reason === "Obsolete"
+      )).toBe(true),
+    );
+  });
+
+  it("shows history and restores an older nonremoved version with concurrency guard", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue("Check the queue before opening.");
+    fireEvent.click(screen.getByRole("button", { name: /history/i }));
+    expect(await screen.findByText("Old checklist")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /restore version 2/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /restore version 1/i }));
+    await waitFor(() =>
+      expect(calls.some((call) =>
+        call.url.endsWith("/taught-1/restore") &&
+        call.method === "POST" &&
+        call.body?.version === 1 &&
+        call.body?.expected_version === 2
+      )).toBe(true),
+    );
+  });
+
+  it("accepts a created item with its full canonical body and source", async () => {
+    mutationStatus = 201;
+    render(<KnowledgeView role="owner" visible />);
+    await screen.findByText("Opening checklist");
+    fireEvent.click(screen.getByRole("button", { name: /new document/i }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Shift notes" } });
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Keep this body." } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "New process" } });
+    fireEvent.click(screen.getByRole("button", { name: /^create$/i }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Document saved.");
+    expect(screen.getByLabelText("Body")).toHaveValue("Keep this body.");
+  });
+
+  it("keeps one sentence ending when a conflict already has punctuation", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue("Check the queue before opening.");
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "My correction" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Fix" } });
+    current = { ...taught, version: 3 };
+    mutationStatus = 409;
+    conflictDetail = "Changed since reading.";
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(await screen.findByText("Changed since reading. Review the current version before saving again.")).toBeInTheDocument();
+  });
+
+  it("never rebases a draft on a different document after a conflict", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue("Check the queue before opening.");
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "My correction" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Fix" } });
+    current = { ...taught, id: "different", version: 3, body: "A different guide" };
+    mutationStatus = 409;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(await screen.findByText(/current version could not be loaded/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Body")).toHaveValue("My correction");
+    expect(screen.queryByText("A different guide")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /edit against latest version/i })).not.toBeInTheDocument();
+  });
+
+  it("shows the latest text on a conflict and requires a deliberate rebase", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue("Check the queue before opening.");
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "My correction" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Fix" } });
+    current = { ...taught, version: 3, body: "Another staff member's correction." };
+    mutationStatus = 409;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(await screen.findByText("Another staff member's correction.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Body")).toHaveValue("My correction");
+    expect(screen.getByRole("button", { name: /^save$/i })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: /edit against latest version/i }));
+    mutationStatus = 200;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => expect(calls.filter((call) => call.method === "PUT").at(-1)?.body).toMatchObject({
+      body: "My correction", expected_version: 3,
+    }));
+  });
+
+  it("holds further writes if a success response has no full item", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue("Check the queue before opening.");
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Unconfirmed edit" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Fix" } });
+    malformedMutation = true;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/may have saved/i);
+    expect(screen.getByLabelText("Body")).toHaveValue("Unconfirmed edit");
+    expect(screen.getByRole("button", { name: /^save$/i })).toBeDisabled();
+  });
+
+  it("loads more than 50 rows once while the next page is pending", async () => {
+    paged = true;
+    list = Array.from({ length: 50 }, (_, n) => ({ ...taught, id: `taught-${n}`, title: `Guide ${n}` }));
+    render(<KnowledgeView role="owner" visible />);
+    expect(await screen.findByText("Guide 49")).toBeInTheDocument();
+    const more = screen.getByRole("button", { name: /load more/i });
+    fireEvent.click(more);
+    expect(more).toBeDisabled();
+    fireEvent.click(more);
+    releasePage?.();
+    expect(await screen.findByText("Last guide")).toBeInTheDocument();
+    expect(calls.filter((call) => call.url.includes("cursor=50"))).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /load more/i })).toBeNull();
+  });
+
+  it("keeps an unsaved draft until the operator explicitly discards it", async () => {
+    list = [taught, { ...taught, id: "taught-2", title: "Second guide" }];
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue("Check the queue before opening.");
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Unsaved work" } });
+    fireEvent.click(screen.getByRole("button", { name: /second guide/i }));
+    expect(screen.getByLabelText("Body")).toHaveValue("Unsaved work");
+    expect(screen.getByText(/You have an unsaved draft/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /discard draft and open/i }));
+    expect(await screen.findByDisplayValue("Second guide")).toBeInTheDocument();
+  });
+});
