@@ -188,3 +188,49 @@ def test_a_plain_fragment_matching_the_step_is_not_a_source_identifier():
     step = "[step-seven] Observation: The repair returned READY at 09:10."
     for forged in ("trajectory-1#7a#not-a-position", "trajectory-1#7a#1#2"):
         assert bench.evidence_recall(_question(step), [{"id": forged, "text": step}]) == 0.0
+
+
+def test_step_controls_deliver_the_same_sanitized_source_as_storage(tmp_path):
+    import json
+
+    from robothor.memory.eval_systems import BenchmarkBoundSystem
+
+    credential = "sk-" + "A" * 24
+    observation = f"API_KEY={credential} The build status returned READY after the second attempt."
+    path = tmp_path / "trajectory.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "trajectory_id": "task#1",
+                    "steps": [
+                        {"role": "user", "step_id": "0", "content": "Please check the build."},
+                        {"role": "assistant", "step_id": "1", "content": observation},
+                    ],
+                    "qa": [
+                        {
+                            "question": "What was the result?",
+                            "answer": "READY",
+                            "evidence_steps": ["1"],
+                        }
+                    ],
+                }
+            ]
+        )
+    )
+    corpus = data.load_benchmark("ama_bench", path)
+    question = corpus.questions[0]
+    assert credential in question.evidence_turns[0]
+    for only in (True, False):
+        bundle = BenchmarkBoundSystem(evidence_only=only).from_benchmark(corpus, question)
+        items = bench._bundle_to_row(bundle, {})["items"]
+        assert bench.evidence_recall(question, items) == 1.0
+        assert credential not in json.dumps(items)
+        assert any(redact(observation) in item["text"] for item in items)
+        assert (
+            bench.evidence_recall(
+                question,
+                [{**item, "text": item["text"].replace("READY", "STOPPED")} for item in items],
+            )
+            == 0.0
+        )
