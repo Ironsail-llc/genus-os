@@ -43,7 +43,9 @@ class ScopedConnection:
             elif "GROUP BY action" in sql:
                 self._all = [("observed", 2)] if self.scope == "all" else []
             else:
-                self._one = (dt.datetime(2026, 1, 2, tzinfo=dt.UTC) if self.scope == "all" else None,)
+                self._one = (
+                    dt.datetime(2026, 1, 2, tzinfo=dt.UTC) if self.scope == "all" else None,
+                )
         elif "FROM agent_run_evidence" in sql:
             self._one = (dt.datetime(2026, 1, 2, tzinfo=dt.UTC), 2 if self.scope == "all" else 0)
         elif "FROM agent_reviews" in sql:
@@ -93,8 +95,11 @@ def test_soak_counts_all_guardrail_events_but_not_other_tenants_runs(monkeypatch
     assert "observed" in out and "would BLOCK on enforce" in out
     assert "(no guardrail events" not in out
     assert "(1/1)" in out
-    sources = [("events" if "FROM agent_guardrail_events" in sql else "runs", scope)
-               for sql, scope in conn.queries if "FROM agent_guardrail_events" in sql or "FROM agent_runs" in sql]
+    sources = [
+        ("events" if "FROM agent_guardrail_events" in sql else "runs", scope)
+        for sql, scope in conn.queries
+        if "FROM agent_guardrail_events" in sql or "FROM agent_runs" in sql
+    ]
     assert sources == [("events", "all"), ("runs", "tenant")]
 
 
@@ -111,8 +116,11 @@ def test_flag_evidence_rewidens_each_source_and_rescopes_run_probes(monkeypatch)
         assert result.rows_7d in ({"observed": 2}, {"rows": 2})
         assert result.last_probe is not None
 
-    evidence_scopes = [scope for sql, scope in conn.queries
-                       if "FROM agent_guardrail_events" in sql or "FROM agent_run_evidence" in sql]
+    evidence_scopes = [
+        scope
+        for sql, scope in conn.queries
+        if "FROM agent_guardrail_events" in sql or "FROM agent_run_evidence" in sql
+    ]
     probe_scopes = [scope for sql, scope in conn.queries if "FROM agent_runs" in sql]
     assert evidence_scopes == ["all", "all", "all", "all", "all"]
     assert probe_scopes == ["tenant", "tenant", "tenant"]
@@ -126,6 +134,8 @@ def test_non_guardrail_evidence_keeps_existing_tenant_scope(monkeypatch):
     conn = ScopedConnection()
     widened = []
     monkeypatch.setattr(db, "read_every_tenant_in_transaction", lambda c: widened.append(True))
-    audit._fetch_one_evidence(conn, "ROBOTHOR_JUDGE_ENABLED", EVIDENCE_SOURCES["ROBOTHOR_JUDGE_ENABLED"])
+    audit._fetch_one_evidence(
+        conn, "ROBOTHOR_JUDGE_ENABLED", EVIDENCE_SOURCES["ROBOTHOR_JUDGE_ENABLED"]
+    )
     assert widened == []
     assert all(scope == "tenant" for _, scope in conn.queries)

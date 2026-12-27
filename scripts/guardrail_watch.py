@@ -1013,7 +1013,7 @@ def _run_db_dependent_checks(db_free_slos: list[Slo] | None = None) -> None:
     down, not up yet at boot, ...), main() must still have already produced
     the drift-check output before this ever ran.
     """
-    from robothor.db.connection import get_connection
+    from robothor.db.connection import get_connection, read_every_tenant_in_transaction
 
     # First, so the digest row covering the whole run is attempted before any
     # other query can abort the section.
@@ -1022,6 +1022,7 @@ def _run_db_dependent_checks(db_free_slos: list[Slo] | None = None) -> None:
     with get_connection() as conn:
         cur = conn.cursor()
         print(f"=== guardrail events, last {WINDOW_HOURS}h ===")
+        read_every_tenant_in_transaction(conn)
         cur.execute(
             """
             SELECT guardrail_name, action, mode, COUNT(*)
@@ -1039,6 +1040,9 @@ def _run_db_dependent_checks(db_free_slos: list[Slo] | None = None) -> None:
             flag = "  <-- would BLOCK on enforce" if action == "observed" else ""
             print(f"  {name:24} {action:10} {mode or '-':8} {n}{flag}")
 
+        # The process tenant still owns run outcomes; end only the event read's
+        # transaction-local widening before the next query.
+        conn.rollback()
         print(f"\n=== run outcomes, last {WINDOW_HOURS}h ===")
         cur.execute(
             """
