@@ -31,11 +31,15 @@ const fetchMock = vi.fn();
 const calls: Array<{ url: string; method: string; body: Record<string, unknown> | null }> = [];
 let list = [taught, external];
 let mutationStatus = 200;
+let current = taught;
+let malformedMutation = false;
 
 beforeEach(() => {
   calls.length = 0;
   list = [taught, external];
   mutationStatus = 200;
+  current = taught;
+  malformedMutation = false;
   fetchMock.mockReset();
   fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
@@ -44,8 +48,9 @@ beforeEach(() => {
     const reply = (status: number, value: unknown) =>
       ({ ok: status >= 200 && status < 300, status, json: async () => value }) as Response;
     if (method !== "GET") {
-      if (mutationStatus !== 200) return reply(mutationStatus, { detail: "Changed meanwhile" });
-      return reply(200, { item: { ...taught, ...body, version: 3 } });
+      if (mutationStatus >= 400) return reply(mutationStatus, { detail: "Changed meanwhile" });
+      return reply(mutationStatus, { item: malformedMutation ? { id: taught.id, version: 3 } :
+        { ...current, ...body, version: 3 } });
     }
     if (url.includes("/history")) {
       return reply(200, {
@@ -55,7 +60,7 @@ beforeEach(() => {
         ],
       });
     }
-    if (url.endsWith("/taught-1")) return reply(200, { item: taught });
+    if (url.endsWith("/taught-1")) return reply(200, { item: current });
     if (url.includes("/api/knowledge")) return reply(200, { items: list, next_cursor: null });
     throw new Error(`unexpected ${url}`);
   });
@@ -164,5 +169,51 @@ describe("Knowledge", () => {
         call.body?.expected_version === 2
       )).toBe(true),
     );
+  });
+
+  it("accepts a created item with its full canonical body and source", async () => {
+    mutationStatus = 201;
+    render(<KnowledgeView role="owner" visible />);
+    await screen.findByText("Opening checklist");
+    fireEvent.click(screen.getByRole("button", { name: /new document/i }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Shift notes" } });
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Keep this body." } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "New process" } });
+    fireEvent.click(screen.getByRole("button", { name: /^create$/i }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Document saved.");
+    expect(screen.getByLabelText("Body")).toHaveValue("Keep this body.");
+  });
+
+  it("shows the latest text on a conflict and requires a deliberate rebase", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue("Check the queue before opening.");
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "My correction" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Fix" } });
+    current = { ...taught, version: 3, body: "Another staff member's correction." };
+    mutationStatus = 409;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(await screen.findByText("Another staff member's correction.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Body")).toHaveValue("My correction");
+    expect(screen.getByRole("button", { name: /^save$/i })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: /edit against latest version/i }));
+    mutationStatus = 200;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => expect(calls.filter((call) => call.method === "PUT").at(-1)?.body).toMatchObject({
+      body: "My correction", expected_version: 3,
+    }));
+  });
+
+  it("holds further writes if a success response has no full item", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue("Check the queue before opening.");
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Unconfirmed edit" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Fix" } });
+    malformedMutation = true;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/may have saved/i);
+    expect(screen.getByLabelText("Body")).toHaveValue("Unconfirmed edit");
+    expect(screen.getByRole("button", { name: /^save$/i })).toBeDisabled();
   });
 });
