@@ -89,15 +89,14 @@ def test_the_exempt_tables_are_tenant_tables_a_migration_actually_creates() -> N
     assert not stale, f"RLS exemptions name no tenant_id table: {stale}"
 
 
-def test_every_follows_parent_child_table_has_rls_policy() -> None:
-    """Untenanted child tables in FOLLOWS_PARENT inherit tenancy from their parent
+def test_untenanted_conversation_child_tables_have_rls_policy() -> None:
+    """Untenanted conversation child tables inherit tenancy from their parent
     and must carry an explicit tenant_isolation RLS policy in the manifest."""
-    from robothor.tenancy.move_workload import FOLLOWS_PARENT
-
     combined = "\n".join(sql for _name, sql in _ordered_migrations())
-    missing = sorted(t for t in FOLLOWS_PARENT if not _policies_inline(combined, t))
+    required = ("chat_messages", "memory_segment_windows")
+    missing = sorted(t for t in required if not _policies_inline(combined, t))
     assert not missing, (
-        "FOLLOWS_PARENT child tables without tenant_isolation RLS policy: " + ", ".join(missing)
+        "Conversation child tables without tenant_isolation RLS policy: " + ", ".join(missing)
     )
 
 

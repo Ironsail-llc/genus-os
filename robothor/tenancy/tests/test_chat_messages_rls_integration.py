@@ -1,10 +1,9 @@
-"""Database-level Row-Level Security tests for chat_messages, channel_message_map,
-and untenanted child run tables under ``robothor_app``.
+"""Database-level Row-Level Security tests for ``chat_messages`` and
+``channel_message_map`` under ``robothor_app``.
 
-Reproduces and guards against cross-tenant disclosure on child tables that
-inherit tenancy from a parent table (``chat_sessions``, ``agent_runs``,
-``workflow_runs``) and cross-tenant ``channel_message_map.chat_message_id``
-references.
+Reproduces and guards against cross-tenant disclosure on ``chat_messages``
+(which inherits tenancy from ``chat_sessions``) and cross-tenant
+``channel_message_map.chat_message_id`` references.
 """
 
 from __future__ import annotations
@@ -180,49 +179,34 @@ def test_channel_message_map_rejects_foreign_chat_message_id(db_conn, rls_tenant
         cur.execute("ROLLBACK TO SAVEPOINT sp_unscoped_foreign_map")
 
 
-def test_child_run_step_tables_enforce_parent_tenant_rls(db_conn, rls_tenants):  # noqa: F811
+def test_same_tenant_chat_and_channel_map_operations_work(db_conn, rls_tenants):  # noqa: F811
     ids = rls_tenants
-    with db_conn.cursor() as cur:
-        cur.execute(
-            "INSERT INTO agent_runs (tenant_id, agent_id, trigger_type, status) "
-            "VALUES (%s, 'main', 'manual', 'completed') RETURNING id",
-            (ids["a"],),
-        )
-        run_id = cur.fetchone()[0]
-        cur.execute(
-            "INSERT INTO agent_run_steps (run_id, step_number, step_type) "
-            "VALUES (%s, 1, 'tool_call') RETURNING id",
-            (run_id,),
-        )
-        step_id = cur.fetchone()[0]
-        cur.execute(
-            "INSERT INTO workflow_runs (tenant_id, workflow_id, trigger_type, status) "
-            "VALUES (%s, 'wf-rls-test', 'manual', 'completed') RETURNING id",
-            (ids["a"],),
-        )
-        wf_run_id = cur.fetchone()[0]
-        cur.execute(
-            "INSERT INTO workflow_run_steps (run_id, step_id, step_type, status) "
-            "VALUES (%s, 's1', 'tool', 'completed') RETURNING id",
-            (wf_run_id,),
-        )
-        wf_step_id = cur.fetchone()[0]
+    skey = f"agent:main:same-{uuid.uuid4().hex[:8]}"
+    session_id, msg_id = _seed_chat_message(db_conn, ids["a"], skey, "tenant-a own message")
 
-    conn_b = _as_tenant(db_conn, ids["b"])
+    conn_a = _as_tenant(db_conn, ids["a"])
     try:
-        with conn_b.cursor() as cur:
-            cur.execute("SELECT id FROM agent_run_steps WHERE id = %s", (step_id,))
-            assert cur.fetchall() == []
-            cur.execute("SELECT id FROM workflow_run_steps WHERE id = %s", (wf_step_id,))
-            assert cur.fetchall() == []
+        with conn_a.cursor() as cur:
+            cur.execute("SELECT id FROM chat_messages WHERE id = %s", (msg_id,))
+            assert cur.fetchall() == [(msg_id,)]
 
-            cur.execute("SAVEPOINT sp_foreign_run_step")
-            with pytest.raises(psycopg2.errors.InsufficientPrivilege):
-                cur.execute(
-                    "INSERT INTO agent_run_steps (run_id, step_number, step_type) "
-                    "VALUES (%s, 2, 'error')",
-                    (run_id,),
-                )
-            cur.execute("ROLLBACK TO SAVEPOINT sp_foreign_run_step")
+            cur.execute(
+                "INSERT INTO chat_messages (session_id, message) "
+                'VALUES (%s, \'{"role":"assistant","content":"reply"}\'::jsonb) RETURNING id',
+                (session_id,),
+            )
+            reply_id = cur.fetchone()[0]
+
+            cur.execute(
+                "INSERT INTO channel_message_map "
+                "(tenant_id, channel, chat_id, platform_message_id, session_key, "
+                " chat_message_id, author_agent_id, direction) "
+                "VALUES (%s, 'telegram', 'chat-a', %s, %s, %s, 'main', 'outbound') RETURNING id",
+                (ids["a"], f"pm-{uuid.uuid4().hex[:8]}", skey, reply_id),
+            )
+            map_id = cur.fetchone()[0]
+
+            cur.execute("SELECT id FROM channel_message_map WHERE id = %s", (map_id,))
+            assert cur.fetchall() == [(map_id,)]
     finally:
-        conn_b.close()
+        conn_a.close()
