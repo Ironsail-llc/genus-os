@@ -168,6 +168,48 @@ class TextHistory:
         moment = now()
         return self._keep(owner, {**new, "at": moment.isoformat()}, moment)
 
+    def replace_with_undo(
+        self, owner: str, current: Version, new: Version, write: Callable[[], None]
+    ) -> None:
+        """Require durable snapshots before a shared skill can change.
+
+        The caller holds ``saving`` for both reads and writes. If publication
+        fails, leave the old snapshot and discard the attempted revision.
+        """
+
+        def snapshot(version: Version, moment: datetime) -> Path:
+            stamp = stamp_of(moment)
+            record = {
+                **version,
+                "stamp": stamp,
+                "at": version["at"] or moment.isoformat(),
+                "read_stamp": read_stamp(version["text"]),
+            }
+            path = self._path(owner, f"{stamp}.json")
+            store.write_atomically(path, json.dumps(record), exclusive=True)
+            return path
+
+        moment = now()
+        if not current["stamp"]:
+            snapshot(current, moment - timedelta(microseconds=1))
+        pending = snapshot(new, moment)
+        try:
+            write()
+        except Exception:
+            pending.unlink(missing_ok=True)
+            raise
+        try:
+            self._prune(owner, pending.parent)
+        except (OSError, ManifestError) as error:
+            logger.warning(
+                "Could not prune old %s versions (%s)", self._label, type(error).__name__
+            )
+
+    def _prune(self, owner: str, directory: Path) -> None:
+        for stale in islice(self._stamps(owner), DEPTH, None):
+            for suffix in (".json", ".md"):
+                (directory / f"{stale}{suffix}").unlink(missing_ok=True)
+
     def _keep(self, owner: str, version: Version, moment: datetime) -> Version:
         """Best-effort: losing a version is a smaller harm than refusing the save
         somebody asked for."""
@@ -176,9 +218,7 @@ class TextHistory:
             path = self._path(owner, f"{version['stamp']}.json")
             kept = {**version, "read_stamp": read_stamp(version["text"])}
             store.write_atomically(path, json.dumps(kept))
-            for stale in islice(self._stamps(owner), DEPTH, None):
-                for suffix in (".json", ".md"):
-                    (path.parent / f"{stale}{suffix}").unlink(missing_ok=True)
+            self._prune(owner, path.parent)
         except (OSError, ManifestError) as error:
             # The TYPE only: an OSError's text carries the workspace path (rule 2).
             logger.warning(
