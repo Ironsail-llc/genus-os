@@ -152,6 +152,33 @@ def test_a_restore_names_the_version_it_restored(client, workspace, fake_engine)
     assert audit.call_args.kwargs["restored_from"] == stamp
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_restore_verifies_the_selected_version_before_save_or_audit(
+    client, workspace, fake_engine, missing
+):
+    assert _save(client, "Original.").status_code == 200
+    assert _save(client, "Current.").status_code == 200
+    before = client.get(f"{URL}/history").json()["history"]
+    stamp = "20000101T010101.000000Z" if missing else before[1]["stamp"]
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        response = _save(client, "Unrelated.", restored_from=stamp)
+    assert response.status_code == (404 if missing else 422), response.text
+    audit.assert_not_called()
+    assert _fragment(workspace).read_text() == "Current."
+    assert client.get(f"{URL}/history").json()["history"] == before
+
+
+def test_restore_compares_the_text_as_read_back_from_disk(client, workspace, fake_engine):
+    assert _save(client, "First.\nSecond.").status_code == 200
+    assert _save(client, "Current.").status_code == 200
+    stamp = client.get(f"{URL}/history").json()["history"][1]["stamp"]
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        response = _save(client, "First.\r\nSecond.", restored_from=stamp)
+    assert response.status_code == 200, response.text
+    assert audit.call_args.kwargs["restored_from"] == stamp
+    assert _fragment(workspace).read_text() == "First.\nSecond."
+
+
 @pytest.mark.parametrize("restored", [False, True])
 def test_a_save_does_not_overwrite_what_somebody_saved_meanwhile(
     client, workspace, fake_engine, restored
