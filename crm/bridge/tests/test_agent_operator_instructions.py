@@ -258,3 +258,33 @@ def test_a_hostile_stamp_never_reaches_the_engine(client, workspace, fake_engine
 
     assert response.status_code == 422
     assert fake_engine.forwarded == []
+
+
+@pytest.mark.parametrize("problem", ["invalid", "missing-stamp", "collision", "digest"])
+def test_a_broken_pending_revision_is_not_an_edit_conflict(
+    client, workspace, fake_engine, caplog, problem
+):
+    assert _save(client, "In use.").status_code == 200
+    previous = client.get(f"{URL}/history").json()["history"]
+    path = _fragment(workspace).parent / ".history"
+    first = path / (previous[0]["stamp"] + ".json")
+    row = json.loads(first.read_text())
+    if problem == "missing-stamp":
+        del row["stamp"]
+    if problem == "digest":
+        row["read_stamp"] = "invalid"
+    damage = "{invalid" if problem == "invalid" else json.dumps(row)
+    pending = path / ".publishing.json"
+    pending.write_text(damage)
+    read = client.get(URL).json()
+    assert read["text"] == "In use."
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        refused = _save(client, "Changed.")
+    assert refused.status_code == 423, refused.text
+    assert "review" in refused.json()["detail"].lower()
+    assert str(path) not in refused.text
+    assert client.get(f"{URL}/history").json()["history"] == previous
+    assert "needs review" in caplog.text and "In use." not in caplog.text
+    assert _fragment(workspace).read_text() == "In use."
+    assert pending.read_text() == damage
+    audit.assert_not_called()

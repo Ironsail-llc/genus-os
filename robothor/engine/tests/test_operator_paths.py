@@ -243,6 +243,8 @@ REFUSED = {
         "touch /workspace/brain/agents/example-agent.d",  # as a sandbox sees it
     ],
     "the engine's own code for them": [
+        '{python} -c "from robothor.engine import operator_files"',
+        '{python} -c "import robothor.engine.published_text"',
         '{python} -c "from robothor.engine.operator_instructions import write_operator; '
         "write_operator('example-agent', 'x', 'alice')\"",
         '{python} -c "from robothor.engine import operator_instructions as o; '
@@ -765,3 +767,12 @@ def test_the_paths_are_followed_off_the_event_loop(place, snippet, on_the_loop):
         use()
         assert on_the_loop, "the paths were not looked up"
         assert not any(on_the_loop)
+
+
+@pytest.mark.parametrize("module", ["operator_files", "published_text"])
+def test_the_instruction_store_is_private_to_engine_code(module, tmp_path):
+    from robothor.engine.operator_paths import code_refusal, command_refusal
+
+    snippet = f"import robothor.engine.{module}"
+    assert code_refusal(snippet, cwd=str(tmp_path)) is not None
+    assert command_refusal(f'python -c "{snippet}"', cwd=str(tmp_path)) is not None
