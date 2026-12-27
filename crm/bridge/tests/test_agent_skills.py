@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
@@ -425,6 +426,40 @@ def test_an_applied_skill_retains_its_editor_and_undo_when_metadata_and_rollback
     assert _put(page, current["read_stamp"], undo).status_code == 200
     assert skills.get_skill_content("route-requests") == ORIGINAL
     assert skills.read_skill_meta("route-requests")["revision"] == 3
+
+
+@pytest.mark.parametrize("problem", ["invalid", "missing-stamp", "collision", "digest"])
+def test_damaged_pending_skill_revision_keeps_readable_content_and_refuses_save(
+    page, workspace, problem
+):
+    first = _read(page)
+    saved = _put(page, first["read_stamp"])
+    assert saved.status_code == 200
+    previous = _read(page, DOC + "/history")["history"]
+    path = workspace / "route-requests" / ".history"
+    latest = path / (previous[0]["stamp"] + ".json")
+    row = json.loads(latest.read_text())
+    if problem == "missing-stamp":
+        del row["stamp"]
+    elif problem == "digest":
+        row["read_stamp"] = "invalid"
+    damage = "{invalid" if problem == "invalid" else json.dumps(row)
+    pending = path / ".publishing.json"
+    pending.write_text(damage)
+
+    read = page.get(DOC)
+    assert read.status_code == 200, read.text
+    assert read.json()["text"] == CHANGE["text"]
+    history = page.get(DOC + "/history")
+    assert history.status_code == 200, history.text
+    assert history.json()["history"] == previous
+    refused = _put(page, saved.json()["read_stamp"], CHANGE | {"text": "Next guidance."})
+    assert refused.status_code == 423, refused.text
+    assert "review" in refused.json()["detail"].lower()
+    assert str(path) not in refused.text
+    assert "Next guidance." not in refused.text
+    assert skills.get_skill_content("route-requests") == CHANGE["text"]
+    assert pending.read_text() == damage
 
 
 def test_a_denial_cannot_create_a_history_directory(page, workspace):
