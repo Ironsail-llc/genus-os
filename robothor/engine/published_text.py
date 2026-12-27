@@ -57,7 +57,13 @@ class PublishedTextHistory(history.TextHistory):
             finally:
                 os.close(fd)
 
-    def reconcile(self, owner: str, active: str | None) -> None:
+    def reconcile(
+        self,
+        owner: str,
+        active: str | None,
+        *,
+        recover: Callable[[str, Version], None] | None = None,
+    ) -> None:
         """Call under editing after reading the current file and before choosing a version."""
         pending = self._path(owner, _PENDING)
         try:
@@ -82,6 +88,8 @@ class PublishedTextHistory(history.TextHistory):
         if active != row["text"]:
             pending.unlink()
             return
+        if recover is not None:
+            recover(owner, row)
         pending.replace(saved)
         try:
             for stale in self._stamps(owner)[history.DEPTH :]:

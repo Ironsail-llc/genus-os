@@ -17,8 +17,8 @@ from robothor.engine import manifest_store as store
 from robothor.engine import operator_access, skills
 from robothor.engine.config import load_agent_config
 from robothor.engine.manifest_store import ManifestError
+from robothor.engine.published_text import PublishedTextHistory
 from robothor.engine.text_history import (
-    TextHistory,
     as_read_back,
     file_time,
     read_stamp,
@@ -71,7 +71,7 @@ def _history_path(name: str, filename: str) -> Path:
     return _local(name, ".history/" + filename if filename else ".history")
 
 
-HISTORY = TextHistory("skill", _history_path, lambda said: {})
+HISTORY = PublishedTextHistory("skill", _history_path, lambda said: {})
 
 
 @dataclass(frozen=True)
@@ -193,9 +193,21 @@ def catalog(agent_id: str) -> dict[str, Any]:
     return {"id": agent_id, "skills": [entry.summary() for entry in _available(agent_id).values()]}
 
 
+def _recover(entry: Entry) -> None:
+    HISTORY.reconcile(
+        entry.name, entry.definition.content, recover=skills.confirm_instance_revision
+    )
+
+
 def read(agent_id: str, name: str) -> dict[str, Any]:
-    with HISTORY.saving:
-        return _entry(agent_id, name).detail()
+    entry = _entry(agent_id, name)
+    if entry.source != "instance":
+        return entry.detail()
+    with HISTORY.editing(name) as locked:
+        entry = _editable(agent_id, name)
+        if locked:
+            _recover(entry)
+        return entry.detail()
 
 
 def _editable(agent_id: str, name: str) -> Entry:
@@ -206,15 +218,20 @@ def _editable(agent_id: str, name: str) -> Entry:
 
 
 def history(agent_id: str, name: str) -> dict[str, Any]:
-    with HISTORY.saving:
-        _editable(agent_id, name)
+    _editable(agent_id, name)
+    with HISTORY.editing(name) as locked:
+        if locked:
+            _recover(_editable(agent_id, name))
         rows = list(HISTORY.versions(name))
     return {"history": operator_access.named(rows)}
 
 
 def save(agent_id: str, name: str, change: SkillWrite) -> dict[str, Any]:
-    with HISTORY.saving:
+    # Never create directories for an unassigned or managed skill.
+    _editable(agent_id, name)
+    with HISTORY.editing(name, create=True):
         entry = _editable(agent_id, name)
+        _recover(entry)
         original = entry.original
         if change.read_stamp != entry.stamp():
             raise ManifestError(409, "This skill has changed. Read it again before saving.")
@@ -230,10 +247,14 @@ def save(agent_id: str, name: str, change: SkillWrite) -> dict[str, Any]:
         if not current or current["text"] != entry.definition.content:
             current = HISTORY.version(entry.definition.content, {"at": file_time(entry.path)})
         new = HISTORY.version(text, change.model_dump())
-        HISTORY.replace_with_undo(
+        meta = skills.read_skill_meta(name, base=skills.instance_skills_dir()) or {}
+        new["prior_revision"] = int(meta.get("revision", 1))
+        new["prior_hash"] = skills._content_hash(entry.definition.content)
+        HISTORY.publish(
             name,
             current,
             new,
             lambda: skills.replace_instance_body(name, original, text, change.actor, change.reason),
+            lambda: _editable(agent_id, name).definition.content,
         )
         return _entry(agent_id, name).detail()

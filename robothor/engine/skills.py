@@ -1036,6 +1036,54 @@ def write_skill_file(
     return path
 
 
+def _next_revision(
+    meta: dict[str, Any], prior_hash: str, text: str, actor: str, reason: str, when: str
+) -> dict[str, Any]:
+    version = int(meta.get("revision", 1))
+    previous = {k: v for k, v in meta.items() if k not in RUNTIME_STATE_KEYS}
+    revisions = [
+        *previous.get("revision_history", []),
+        {
+            "revision": version,
+            "date": when,
+            "actor": actor,
+            "content_hash": prior_hash,
+            "reason": reason,
+        },
+    ]
+    return {
+        **previous,
+        "content_hash": _content_hash(text),
+        "revision": version + 1,
+        "last_revised_by": actor,
+        "last_revised_at": when,
+        "revision_history": revisions,
+    }
+
+
+def confirm_instance_revision(name: str, row: dict[str, Any]) -> None:
+    """Repair a metadata write interrupted after the new skill body reached disk."""
+    from robothor.engine.manifest_store import ManifestError
+
+    meta = read_skill_meta(name, base=instance_skills_dir())
+    if not meta or not is_instance_skill_meta(meta):
+        raise ManifestError(403, "This is not an editable instance skill.")
+    prior = row.get("prior_revision")
+    revision = int(meta.get("revision", 1))
+    if (
+        isinstance(prior, int)
+        and revision == prior + 1
+        and meta.get("content_hash") == _content_hash(row["text"])
+    ):
+        return
+    if revision != prior or not row.get("prior_hash"):
+        raise ManifestError(409, "The interrupted skill edit needs review.")
+    edited = _next_revision(
+        meta, row["prior_hash"], row["text"], row["actor"], row["reason"], row["at"]
+    )
+    write_skill_meta(name, edited)
+
+
 def replace_instance_body(name: str, original: str, text: str, actor: str, reason: str) -> None:
     """Replace only the body of an operator-verified instance skill.
 
@@ -1052,27 +1100,14 @@ def replace_instance_body(name: str, original: str, text: str, actor: str, reaso
     parsed = _SKILL_DOCUMENT.match(original)
     if not parsed or original != path.read_text(encoding="utf-8"):
         raise ManifestError(409, "This skill changed. Reopen it before saving.")
-    version = int(meta.get("revision", 1))
-    when = datetime.now(UTC).isoformat()
-    previous = {k: v for k, v in meta.items() if k not in RUNTIME_STATE_KEYS}
-    revisions = [
-        *previous.get("revision_history", []),
-        {
-            "revision": version,
-            "date": when,
-            "actor": actor,
-            "content_hash": _content_hash(parsed.group(2).strip()),
-            "reason": reason,
-        },
-    ]
-    edited = {
-        **previous,
-        "content_hash": _content_hash(text),
-        "revision": version + 1,
-        "last_revised_by": actor,
-        "last_revised_at": when,
-        "revision_history": revisions,
-    }
+    edited = _next_revision(
+        meta,
+        _content_hash(parsed.group(2).strip()),
+        text,
+        actor,
+        reason,
+        datetime.now(UTC).isoformat(),
+    )
     content = original[: parsed.start(2)] + text + "\n"
     write_atomically(path, content)
     try:
