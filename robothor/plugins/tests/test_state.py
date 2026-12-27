@@ -391,3 +391,83 @@ def test_conditional_writes_are_scoped_to_each_plugin_tenant_kind_and_key(pg):
         assert peer.compare_and_swap(kind, key, {}, {"stage": "separate"})
         assert peer.get(kind, key) == {"stage": "separate"}
         assert state.get("work", "item") == {"stage": "original"}
+
+
+@pytest.mark.parametrize("expected", [None, [], True])
+def test_conditional_delete_needs_an_object_before_sql(expected):
+    connect, cur = _recording_connect()
+    with pytest.raises(TypeError):
+        _state(connect).compare_and_delete("work", "item", expected)
+    cur.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(("kind", "key"), [("", "item"), ("work", " ")])
+def test_conditional_delete_needs_both_names(kind, key):
+    connect, cur = _recording_connect()
+    with pytest.raises(ValueError):
+        _state(connect).compare_and_delete(kind, key, {})
+    cur.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_conditional_delete_is_one_scoped_statement(removed):
+    connect, cur = _recording_connect(rowcount=int(removed))
+    assert _state(connect).compare_and_delete("work", "item", {"revision": 2}) is removed
+    cur.execute.assert_called_once()
+    sql, params = cur.execute.call_args.args
+    assert sql.startswith("DELETE FROM plugin_state")
+    assert all(arg in params for arg in ("test-tenant", "acme", "work", "item"))
+
+
+@pytest.mark.integration
+def test_conditional_delete_leaves_expired_missing_and_other_scopes_alone(pg):
+    db, _, make = pg
+    state = make()
+    value = {"revision": 1, "meta": {"ready": True}}
+    assert not state.compare_and_delete("work", "item", value)
+    state.put("work", "item", value)
+    for peer, kind, key in (
+        (make(plugin="other"), "work", "item"),
+        (make(tenant_id="elsewhere"), "work", "item"),
+        (state, "other", "item"),
+        (state, "work", "next"),
+    ):
+        assert not peer.compare_and_delete(kind, key, value)
+        peer.put(kind, key, value)
+        assert peer.compare_and_delete(kind, key, value)
+        assert state.get("work", "item") == value
+    assert not state.compare_and_delete("work", "item", {"revision": 1})
+    assert state.compare_and_swap("work", "item", value, {"revision": 2})
+    assert not state.compare_and_delete("work", "item", value)
+    assert state.get("work", "item") == {"revision": 2}
+    _expire(db, "item")
+    assert not state.compare_and_delete("work", "item", {"revision": 2})
+    with db.cursor() as cur:
+        cur.execute("SELECT count(*) FROM plugin_state WHERE key = 'item'")
+        assert cur.fetchone()[0] == 1
+
+
+@pytest.mark.integration
+def test_conditional_delete_and_update_cannot_both_win(pg):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    _, _, make = pg
+    state = make()
+    old = {"revision": 1}
+    new = {"revision": 2}
+    state.put("work", "item", old)
+    start = Barrier(2, timeout=10)
+
+    def change(remove):
+        worker = make()
+        start.wait()
+        if remove:
+            return worker.compare_and_delete("work", "item", old)
+        return worker.compare_and_swap("work", "item", old, new)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        removed, updated = pool.map(change, (True, False))
+    assert removed != updated
+    assert state.get("work", "item") == (None if removed else new)
+    assert not state.compare_and_delete("work", "item", old)
