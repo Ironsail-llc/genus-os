@@ -208,10 +208,11 @@ def estimate_missing_usage(rebuilt: Any, chunks: list[Any], messages: list[dict[
 def _cached_tokens(usage: Any) -> int | None:
     """Cache-read prompt tokens: OpenAI-style details, or Anthropic-style usage."""
     details = getattr(usage, "prompt_tokens_details", None)
-    cached = _int_or_none(getattr(details, "cached_tokens", None))
-    if cached is None:
-        cached = _int_or_none(getattr(usage, "cache_read_input_tokens", None))
-    return cached
+    detail = getattr(details, "cached_tokens", None)
+    direct = getattr(usage, "cache_read_input_tokens", None)
+    if detail is not None and direct is not None and _int_or_none(detail) != _int_or_none(direct):
+        return None
+    return _int_or_none(detail if detail is not None else direct)
 
 
 @dataclass(frozen=True)
