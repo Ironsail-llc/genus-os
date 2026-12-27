@@ -129,6 +129,17 @@ describe("StandingInstructions", () => {
     expect(within(previous).getByRole("button", { name: /compare/i })).toBeEnabled();
   });
 
+  it("shows the current version as saved for later while a pinned release ignores it", async () => {
+    await renderStanding({ [`GET ${BASE}`]: { body: { ...CURRENT, pinned: true } } });
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const latest = await screen.findByTestId(`standing-instructions-version-${HISTORY.history[0].stamp}`);
+    expect(latest).toHaveTextContent("saved for later");
+    expect(latest).not.toHaveTextContent("in use");
+    expect(within(latest).queryByRole("button")).not.toBeInTheDocument();
+    const previous = screen.getByTestId(`standing-instructions-version-${OLDER.stamp}`);
+    expect(within(previous).getByRole("button", { name: /compare/i })).toBeEnabled();
+  });
+
   it("loads the text, counts it against the limit and says when it applies", async () => {
     await renderStanding();
     expect(screen.getByTestId("standing-instructions-count")).toHaveTextContent(
