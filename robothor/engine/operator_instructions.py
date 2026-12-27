@@ -28,9 +28,9 @@ from pydantic import BaseModel
 from robothor.engine import manifest_store as store
 from robothor.engine import operator_access
 from robothor.engine.manifest_store import ManifestError
+from robothor.engine.published_text import PublishedTextHistory
 from robothor.engine.text_history import (
     DEPTH,
-    TextHistory,
     as_read_back,
     file_time,
     read_stamp,
@@ -103,7 +103,7 @@ def _history_path(agent_id: str, name: str) -> Path:
 
 
 #: ``nothing_yet`` marks the empty text that stands for before the first save.
-HISTORY = TextHistory(
+HISTORY = PublishedTextHistory(
     "standing instructions",
     _history_path,
     lambda said: {"nothing_yet": said.get("nothing_yet") is True},
@@ -146,6 +146,7 @@ def _in_force(agent_id: str) -> dict[str, Any]:
     exists = path.is_file()
     # Bytes that are not text become replacement characters, not an error.
     text = path.read_text(encoding="utf-8", errors="replace") if exists else ""
+    HISTORY.reconcile(agent_id, text)
     newest = HISTORY.newest(agent_id)
     if newest and newest["text"] == text:
         return newest
@@ -160,7 +161,7 @@ def operator_history(agent_id: object) -> list[dict[str, Any]]:
     """
     agent_id = store.safe_id(agent_id)
     try:
-        with HISTORY.saving:
+        with HISTORY.editing(agent_id):
             now, versions = _in_force(agent_id), list(HISTORY.versions(agent_id))
     except (ManifestError, OSError):
         return []
@@ -200,25 +201,30 @@ def write_operator(
         )
     text = as_read_back(text)
     path = operator_path(agent_id)
-    with HISTORY.saving:
-        actual, readable, reason_unreadable = read_operator_state(agent_id)
-        if written_from is not None and not readable:
-            raise ManifestError(422, f"Cannot save unreadable instructions. {reason_unreadable}")
-        current = _in_force(agent_id)
-        refuse_if_changed(
-            actual,
-            written_from,
-            "these standing instructions changed since they were read, so nothing was "
-            "saved: read them again (read_agent_instructions) before you change them",
-        )
-        if restored_from is not None and HISTORY.read(agent_id, restored_from)["text"] != text:
-            raise ManifestError(422, "These instructions do not match the selected version.")
-        HISTORY.replace(
-            agent_id,
-            current,
-            HISTORY.version(text, {"actor": actor, "reason": reason}),
-            lambda: store.write_atomically(path, text),
-        )
+    try:
+        with HISTORY.editing(agent_id, create=True):
+            actual, readable, reason_unreadable = read_operator_state(agent_id)
+            if written_from is not None and not readable:
+                raise ManifestError(
+                    422, f"Cannot save unreadable instructions. {reason_unreadable}"
+                )
+            current = _in_force(agent_id)
+            refuse_if_changed(
+                actual,
+                written_from,
+                "these standing instructions changed since they were read, so nothing was "
+                "saved: read them again (read_agent_instructions) before you change them",
+            )
+            if restored_from is not None and HISTORY.read(agent_id, restored_from)["text"] != text:
+                raise ManifestError(422, "These instructions do not match the selected version.")
+            HISTORY.publish(
+                agent_id,
+                current,
+                HISTORY.version(text, {"actor": actor, "reason": reason}),
+                lambda: store.write_atomically(path, text),
+            )
+    except OSError as error:
+        raise store._unwritable(error) from error
     return {
         "id": agent_id,
         "text": text,
