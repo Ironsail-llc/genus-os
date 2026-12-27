@@ -62,7 +62,7 @@ _WORKFLOWS = re.compile(
     rf"""{_ALONE}brain(?:/+|['"][\s,/()+]{{1,10}}['"]/?)workflows(?![\w.-])""", re.IGNORECASE
 )
 #: The engine's own code for them, which takes any name for who saved.
-_CODE = r"(?:operator_instructions|workflow_edits|workflow_texts|text_history)\b"
+_CODE = r"(?:operator_instructions|operator_files|published_text|workflow_edits|workflow_texts|text_history)\b"
 _STORE = re.compile(rf"\w\.{_CODE}|\bimport\b[\w\s,()]{{0,200}}?\b{_CODE}")
 
 #: Commands that change the shell and no file.

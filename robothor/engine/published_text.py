@@ -23,6 +23,16 @@ logger = logging.getLogger(__name__)
 _PENDING = ".publishing.json"
 
 
+class HistoryRecoveryError(ManifestError):
+    """An unsafe history state cannot be resolved by refreshing an editor."""
+
+    def __init__(self, label: str) -> None:
+        logger.warning("A %s revision needs review before another edit", label)
+        super().__init__(
+            423, "This edit needs review. Ask a workspace administrator to check the saved history."
+        )
+
+
 class PublishedTextHistory(history.TextHistory):
     """Reserve the undo and the new revision before publishing a file.
 
@@ -55,20 +65,23 @@ class PublishedTextHistory(history.TextHistory):
         except FileNotFoundError:
             return
         except ValueError as exc:
-            raise ManifestError(409, "The interrupted edit needs review.") from exc
+            raise HistoryRecoveryError(self._label) from exc
         if (
             not isinstance(row, dict)
             or not isinstance(row.get("text"), str)
             or row.get("read_stamp") != history.read_stamp(row["text"])
         ):
-            raise ManifestError(409, "The interrupted edit needs review.")
+            raise HistoryRecoveryError(self._label)
+        try:
+            stamp = history.safe_stamp(row.get("stamp"))
+        except ManifestError as error:
+            raise HistoryRecoveryError(self._label) from error
+        saved = self._path(owner, f"{stamp}.json")
+        if saved.exists():
+            raise HistoryRecoveryError(self._label)
         if active != row["text"]:
             pending.unlink()
             return
-        stamp = history.safe_stamp(row.get("stamp"))
-        saved = self._path(owner, f"{stamp}.json")
-        if saved.exists():
-            raise ManifestError(409, "The saved version already exists.")
         pending.replace(saved)
         try:
             for stale in self._stamps(owner)[history.DEPTH :]:
@@ -108,7 +121,7 @@ class PublishedTextHistory(history.TextHistory):
                 last = datetime.strptime(stamps[0], "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=UTC)
                 moment = last + timedelta(microseconds=2)
             except (ValueError, OverflowError) as exc:
-                raise ManifestError(409, "The newest saved version needs review.") from exc
+                raise HistoryRecoveryError(self._label) from exc
         if not current["stamp"]:
             snapshot(current, moment - timedelta(microseconds=1), pending=False)
         snapshot(new, moment, pending=True)

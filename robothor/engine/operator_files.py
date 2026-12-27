@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from robothor.engine import manifest_store as store
 from robothor.engine.manifest_store import ManifestError
-from robothor.engine.published_text import PublishedTextHistory
+from robothor.engine.published_text import HistoryRecoveryError, PublishedTextHistory
 from robothor.engine.text_history import as_read_back, file_time, read_stamp, refuse_if_changed
 
 if TYPE_CHECKING:
@@ -117,7 +117,13 @@ class InstructionFile:
     def current(self, agent_id: str, *, locked: bool, backup: bool = False) -> dict[str, Any]:
         """Include outside changes. Never credit broken bytes to a pending writer."""
         if locked:
-            HISTORY.reconcile(agent_id, self.text if self.invalid is None else None)
+            try:
+                HISTORY.reconcile(agent_id, self.text if self.invalid is None else None)
+            except HistoryRecoveryError:
+                # A damaged pending record blocks writes but does not invalidate
+                # the active file or the previous, already published versions.
+                if backup:
+                    raise
         newest = HISTORY.newest(agent_id)
         if (
             self.invalid is None
