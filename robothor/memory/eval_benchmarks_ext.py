@@ -284,6 +284,8 @@ def load_longmemeval_v2(path: str | Path) -> Benchmark:
 
     for idx, entry in enumerate(data):
         qid = str(entry.get("question_id") or entry.get("id") or f"v2-{idx}")
+        if qid in histories:
+            raise ValueError(f"duplicate history ID {qid!r}")
         raw_sessions: list[tuple[str, datetime, list[dict[str, Any]]]] = []
         if "sessions" in entry and isinstance(entry["sessions"], list):
             for s_idx, sess in enumerate(entry["sessions"]):
@@ -306,6 +308,8 @@ def load_longmemeval_v2(path: str | Path) -> Benchmark:
                 at = _parse_any_timestamp(str(date_s), base_clock + timedelta(days=s_idx))
                 raw_sessions.append((str(sid), at, list(turns)))
 
+        if len({sid for sid, _, _ in raw_sessions}) != len(raw_sessions):
+            raise ValueError(f"duplicate session ID in history {qid!r}")
         raw_sessions.sort(key=lambda item: item[1])
         sessions: list[BenchSession] = []
         answer_turns: list[str] = []
@@ -436,11 +440,14 @@ def load_ama_bench(path: str | Path) -> Benchmark:
     file = Path(path)
     data = json.loads(file.read_text(encoding="utf-8"))
     histories: dict[str, BenchHistory] = {}
+    question_ids: set[str] = set()
     questions: list[BenchQuestion] = []
     base_clock = datetime(2026, 1, 1, tzinfo=UTC)
 
     for idx, entry in enumerate(data):
         tid = str(entry.get("trajectory_id") or entry.get("episode_id") or f"traj-{idx}")
+        if tid in histories:
+            raise ValueError(f"duplicate history ID {tid!r}")
         steps = list(entry.get("steps") or entry.get("events") or [])
         sessions: list[BenchSession] = []
         step_text_by_id: dict[str, str] = {}
@@ -475,6 +482,11 @@ def load_ama_bench(path: str | Path) -> Benchmark:
         qa_items = entry.get("qa") or entry.get("questions") or []
         for q_idx, qa in enumerate(qa_items):
             qid = f"{tid}:{qa.get('question_id') or qa.get('id') or q_idx}"
+            # The cache key includes the rendered question ID. Check the
+            # final string even when delimiters occur inside the source IDs.
+            if qid in question_ids:
+                raise ValueError(f"duplicate question ID {qid!r}")
+            question_ids.add(qid)
             qtype = str(qa.get("question_type") or qa.get("category") or "causal-trace")
             abstention = bool(qa.get("abstention")) or qtype == "abstention" or "_abs" in qid
             ev_steps = [str(x) for x in (qa.get("evidence_steps") or ())]
@@ -561,6 +573,8 @@ def load_nolima(path: str | Path) -> Benchmark:
 
     for idx, entry in enumerate(data):
         qid = str(entry.get("id") or entry.get("question_id") or f"nolima-{idx}")
+        if qid in histories:
+            raise ValueError(f"duplicate history ID {qid!r}")
         haystack = entry.get("haystack") or entry.get("context") or []
         if isinstance(haystack, str):
             chunks = [haystack]
