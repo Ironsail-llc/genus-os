@@ -1554,13 +1554,17 @@ def _keyword_rows(
     ``websearch_to_tsquery`` never raises on user text. Scored by
     ``ts_rank_cd`` with normalisation 1|32: divided by 1 + log(document
     length), then mapped into 0..1 by rank / (rank + 1).
+
+    Equal scores need a stable order before LIMIT and rank fusion. Prefer
+    the higher insertion ID on a tie. This never overrides a stronger score
+    and is independent of the heap layout. Validity filters apply first.
     """
     sql = f"""
         SELECT {_FACT_COLUMNS},
                ts_rank_cd(tsv, websearch_to_tsquery('english', %s), 33) as keyword_score
         FROM memory_facts
         WHERE tsv @@ websearch_to_tsquery('english', %s) AND tenant_id = %s {filters}
-        ORDER BY keyword_score DESC
+        ORDER BY keyword_score DESC, id DESC
         LIMIT %s
         """
     for text in (query, _or_query(query)):
@@ -1604,9 +1608,11 @@ def _fact_legs(
             )
             # relaxed_order iterative scan may return rows slightly out of
             # distance order; the leg's RRF rank must be its similarity order.
+            # Keep the index-compatible SQL distance order. Resolve exact
+            # ties inside the fetched set before assigning reciprocal ranks.
             vector_rows = sorted(
                 (dict(r) for r in cur.fetchall()),
-                key=lambda r: -float(r.get("similarity") or 0.0),
+                key=lambda r: (-float(r.get("similarity") or 0.0), -int(r["id"])),
             )
         keyword_rows = _keyword_rows(cur, query, tenant, filters, filter_params, fetch_limit)
     return {

@@ -31,10 +31,11 @@ backend that names trace metrics by span kind, such as Datadog, the operations
 are `server.request` (`agent_run`), `client.request` (`llm_call`) and
 `Internal` (`tool_call`, `run_summary`), with the span name as the resource.
 
-Per `llm_call` span (GenAI conventions):
+Per `llm_call` span (GenAI conventions — see [Cache usage telemetry](CACHE_USAGE_TELEMETRY.md) for coverage and estimation rules):
 - `gen_ai.system` (anthropic / openai / google / …)
 - `gen_ai.request.model`
-- `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`
+- `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read_input_tokens`, `gen_ai.usage.cache_hit_ratio` (emitted only when provider-measured)
+- `llm.prompt_tokens_estimated` (emitted when the prompt count is an estimate)
 - `gen_ai.response.finish_reasons`
 
 Resource attributes: `service.name=robothor-engine`, `agent.id`, `run.id` (the
@@ -93,7 +94,7 @@ out, never printed as `-`:
 | Event | Logger | Level | Fields |
 |---|---|---|---|
 | `tool_call` | `robothor.engine.tool_calls` | INFO when `outcome=ok`, WARNING otherwise | `tool`, `agent` (or `workflow` for a workflow step), `run_id`, `outcome` (`ok`, `error`, `refused`, `denied`, `timeout`, `cancelled`), `error_type`, `duration_ms`, `reason`, `tenant_id`, `trace_id` |
-| `llm_call` | `robothor.engine.llm_calls` | INFO on `outcome=success`, WARNING otherwise | `agent`, `run_id`, `model`, `outcome`, `error_type` (on a failure), `input_tokens`, `output_tokens`, `cached_tokens`, `finish_reason`, `latency_ms`, `streamed`, `attempt` (1-based, within one dispatch), `fallback` (0 for the first model in the chain), `estimated=true` when the provider reported no usage and the input count is the engine's estimate, `tenant_id`, `trace_id` |
+| `llm_call` | `robothor.engine.llm_calls` | INFO on `outcome=success`, WARNING otherwise | `agent`, `run_id`, `model`, `outcome`, `error_type` (on a failure), `input_tokens`, `output_tokens`, `cached_tokens` (each omitted when unknown), `finish_reason`, `latency_ms`, `streamed`, `attempt` (1-based, within one dispatch), `fallback` (0 for the first model in the chain), `estimated=true` when the provider reported no usage and the input count is the engine's estimate, `tenant_id`, `trace_id` ([Cache usage telemetry](CACHE_USAGE_TELEMETRY.md)) |
 | `run_end` | `robothor.engine.runs` | INFO when `outcome=completed`, WARNING otherwise | `agent`, `run_id`, `trigger`, `outcome` (`completed`, `error`, `cap`, `timeout`, `cancelled`), `duration_ms`, `iterations`, `input_tokens`, `output_tokens`, `total_tokens`, `tenant_id`, `trace_id` |
 | `workflow_step_failed` | `robothor.engine.workflow` | WARNING | `workflow`, `run_id`, `step`, `step_type`, `tool`, `duration_ms`, `reason`, `tenant_id` |
 | `alert` | `robothor.engine.alerts` | ERROR (INFO for benchmark traffic) | `kind`, `severity`, `subject`, `alert_id`, `tenant_id`, `trace_id` — see `docs/runbooks/PAGING.md` (repository only) |
