@@ -71,9 +71,10 @@ async def test_the_orchestrator_generation_check_passes(ollama_url: str) -> None
 
 async def test_embeddings_are_1024_dimensional_and_deterministic(ollama_url: str) -> None:
     """`infra/migrations/001_init.sql` declares `embedding vector(1024)`."""
-    from robothor.llm.ollama import get_embedding_async
+    from robothor.llm.ollama import get_embedding_async, reset_embedding_cache
 
     first = await get_embedding_async("the project uses pgvector")
+    reset_embedding_cache()
     second = await get_embedding_async("the project uses pgvector")
     other = await get_embedding_async("something else entirely")
 
