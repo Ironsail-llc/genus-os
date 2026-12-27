@@ -1,3 +1,9 @@
+## [1.161.0](https://github.com/Ironsail-llc/genus-os/compare/v1.160.0...v1.161.0) (2026-12-27)
+
+### Features
+
+* **app:** batch staff knowledge, skills, RLS and CAS (GEN-1469) ([#1090](https://github.com/Ironsail-llc/genus-os/issues/1090)) ([087c708](https://github.com/Ironsail-llc/genus-os/commit/087c708e435c9e2682d4acc2e3fce85fd213137b)), closes [#1085](https://github.com/Ironsail-llc/genus-os/issues/1085) [#1086](https://github.com/Ironsail-llc/genus-os/issues/1086) [#1087](https://github.com/Ironsail-llc/genus-os/issues/1087) [#1088](https://github.com/Ironsail-llc/genus-os/issues/1088) [#1089](https://github.com/Ironsail-llc/genus-os/issues/1089)
+
 ## [1.160.0](https://github.com/Ironsail-llc/genus-os/compare/v1.159.0...v1.160.0) (2026-12-27)
 
 ### Features
