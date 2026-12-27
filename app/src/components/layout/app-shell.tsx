@@ -193,6 +193,13 @@ const MemoryView = withSurfaceBoundary(
     { ssr: false, loading: ViewLoading },
   ),
 );
+const KnowledgeView = withSurfaceBoundary(
+  "Knowledge",
+  dynamic(
+    () => import("@/components/views/knowledge-view").then((m) => m.KnowledgeView),
+    { ssr: false, loading: ViewLoading },
+  ),
+);
 const AuditView = withSurfaceBoundary(
   "Audit",
   dynamic(
@@ -551,6 +558,10 @@ function AppShellBody() {
                 />,
               )}
               {mount("marketplace", <MarketplaceView visible={view === "marketplace"} />)}
+              {mount(
+                "knowledge",
+                <KnowledgeView visible={view === "knowledge"} role={role} roleLoading={roleLoading} />,
+              )}
               {mount("org", <CommandCentreView visible={view === "org"} />)}
               {mount("fleet", <FleetView visible={view === "fleet"} />)}
               {mount(
