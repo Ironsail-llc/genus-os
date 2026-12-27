@@ -2519,11 +2519,9 @@ def _handle_gws_tool(
         message_id_header = last_headers.get("Message-ID", "")
 
         # Extract subject (auto-prefix Re: if needed)
-        original_subject = last_headers.get("Subject", "")
-        if original_subject.lower().startswith("re:"):
-            subject = original_subject
-        else:
-            subject = f"Re: {original_subject}"
+        subject = last_headers.get("Subject", "")
+        if not subject.lower().startswith("re:"):
+            subject = f"Re: {subject}"
 
         # Collect all recipients from entire thread (reply-all)
         all_addresses: set[str] = set()
