@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,6 +13,8 @@ from robothor.memory import eval_bench as eb
 from robothor.memory import eval_bench_data as data
 from robothor.memory import eval_benchmarks_ext as ext
 from robothor.memory import eval_hosted as eh
+from robothor.memory import eval_systems as es
+from robothor.memory import eval_diagnostics as ed
 from robothor.memory.tests.test_eval_bench import _bench
 
 JUDGE = "openai/gpt-4o-2024-08-06"
@@ -174,6 +177,14 @@ async def test_pinned_sampling_reaches_client_through_run_benchmark(monkeypatch,
         ("missing PORT env var", "a wrong secret; missing PORT env var", False),
         ("missing PORT env var", "It may be a missing PORT env var.", False),
         ("missing PORT env var", "I cannot tell, but maybe a missing PORT env var.", False),
+        (
+            "missing PORT env var",
+            "The deploy failed because of an invalid token and a missing PORT env var.",
+            False,
+        ),
+        ("missing PORT env var", "It wasn't a missing PORT env var.", False),
+        ("missing PORT env var", "It isn’t a missing PORT env var.", False),
+        ("missing PORT env var", "I can't confirm it was a missing PORT env var.", False),
     ],
 )
 def test_declarative_answers_and_alternatives(score, gold, response, accepted):
@@ -201,3 +212,123 @@ def test_complete_abstention_without_an_alternative(score, response, accepted):
 def test_reader_asks_for_a_single_answer_or_exact_abstention(prompt):
     value = prompt("Which value?", ())
     assert "only the answer" in value and '"Not mentioned"' in value
+
+
+@pytest.mark.parametrize("suite", ["ama_bench", "nolima"])
+def test_evidence_ceiling_excludes_unrelated_context_and_reports_a_retrieval_miss(tmp_path, suite):
+    if suite == "ama_bench":
+        source = [
+            {
+                "trajectory_id": "run-a",
+                "steps": [
+                    {"step_id": "s1", "content": "A long unrelated observation."},
+                    {"step_id": "s2", "observation": "The port was 8080."},
+                    {"step_id": "s3", "content": "Another unrelated observation."},
+                ],
+                "qa": [
+                    {
+                        "question_id": "q1",
+                        "question": "Which port?",
+                        "answer": "8080",
+                        "evidence_steps": ["s2"],
+                    }
+                ],
+            }
+        ]
+    else:
+        source = [
+            {
+                "id": "case-a",
+                "haystack": ["Unrelated start.", "The port was 8080.", "Unrelated end."],
+                "needle": "The port was 8080.",
+                "question": "Which port?",
+                "answer": "8080",
+            }
+        ]
+    path = tmp_path / "fixture.json"
+    path.write_text(json.dumps(source))
+    bench = data.load_benchmark(suite, path)
+    question = bench.questions[0]
+    evidence = es.BenchmarkBoundSystem(evidence_only=True).from_benchmark(bench, question)
+    full = es.BenchmarkBoundSystem(evidence_only=False).from_benchmark(bench, question)
+    assert len(evidence.items) == 1
+    assert len(full.items) == 3
+    assert evidence.items[0].id != full.items[0].id
+    missing = [{"id": full.items[0].id, "text": full.items[0].text}]
+    assert eb.evidence_recall(question, missing) == 0.0
+    assert (
+        ed.classify_failure(
+            {
+                "score": 0,
+                "question_type": "exact_lookup",
+                "evidence_recall": 0.0,
+                "answer_turns_complete": False,
+            }
+        )
+        == "retrieval_miss"
+    )
+
+
+def test_trajectory_question_ids_are_scoped_and_numeric_gold_is_preserved(tmp_path):
+    path = tmp_path / "trajectories.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "trajectory_id": tid,
+                    "steps": [{"step_id": "s1", "content": "Answer is 0."}],
+                    "qa": [
+                        {
+                            "question_id": "q1",
+                            "question": "How many?",
+                            "answer": 0,
+                            "evidence_steps": ["s1"],
+                        }
+                    ],
+                }
+                for tid in ("one", "two")
+            ]
+        )
+    )
+    bench = data.load_benchmark("ama_bench", path)
+    assert [q.id for q in bench.questions] == ["one:q1", "two:q1"]
+    assert [q.answer for q in bench.questions] == ["0", "0"]
+
+
+@pytest.mark.parametrize("suite", ["ama_bench", "nolima"])
+def test_missing_evidence_labels_fail_before_scoring(tmp_path, suite):
+    source = (
+        [
+            {
+                "trajectory_id": "run-a",
+                "steps": [{"step_id": "s1", "content": "Answer."}],
+                "qa": [{"question": "What?", "answer": "Answer"}],
+            }
+        ]
+        if suite == "ama_bench"
+        else [{"id": "case-a", "haystack": ["Answer."], "question": "What?", "answer": "Answer"}]
+    )
+    path = tmp_path / "unlabelled.json"
+    path.write_text(json.dumps(source))
+    with pytest.raises(ValueError, match="evidence|needle"):
+        data.load_benchmark(suite, path)
+
+
+def test_malformed_present_date_is_not_replaced_by_file_order(tmp_path):
+    path = tmp_path / "v2.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "question": "Current instruction?",
+                    "answer": False,
+                    "sessions": [
+                        {"date": "2026/04/03", "turns": [{"content": "new"}]},
+                        {"date": "2026-03-01", "turns": [{"content": "old"}]},
+                    ],
+                }
+            ]
+        )
+    )
+    with pytest.raises(ValueError, match="date|timestamp"):
+        data.load_benchmark("longmemeval_v2", path)
