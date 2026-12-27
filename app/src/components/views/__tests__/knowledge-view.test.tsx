@@ -83,6 +83,40 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Knowledge", () => {
+  it("keeps conflicting records visible for review without offering a write", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        items: list,
+        next_cursor: null,
+        warnings: [
+          { id: taught.id, reason: "ambiguous" },
+          { id: "document-without-history", reason: "untracked" },
+        ],
+      }),
+    });
+    render(<KnowledgeView role="admin" />);
+    const warning = await screen.findByRole("alert");
+    expect(warning).toHaveTextContent("document-without-history");
+    expect(warning).toHaveTextContent(/missing history/i);
+    expect(warning).toHaveTextContent(/different versions/i);
+    fireEvent.click(screen.getByRole("button", { name: /opening checklist/i }));
+    expect(await screen.findByLabelText("Body")).toHaveValue(taught.body);
+    expect(screen.getByLabelText("Body")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Remove document" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    expect(await screen.findByRole("button", { name: "Restore version 1" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "New document" }));
+    expect(screen.getByLabelText("Body")).toBeEnabled();
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
+  });
+
+  it("labels an external article by its kind, independent of provider names", async () => {
+    list = [taught, { ...external, updated_by: "external-editor", source: "another_connector" }];
+    render(<KnowledgeView role="owner" />);
+    expect(await screen.findByRole("link", { name: /vendor guide/i })).toHaveTextContent("External article");
+  });
+
   it("cannot restore the first document's history over the second document", async () => {
     list = [taught, { ...taught, id: "taught-2", title: "Second guide" }];
     render(<KnowledgeView role="owner" visible />);
