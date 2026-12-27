@@ -161,6 +161,43 @@ def test_stale_write_is_not_retried_or_presented_as_success(
     assert provider.call_count == 1
 
 
+def test_created_entry_is_returned_and_audited_once(
+    engine, provider, controls_client_as_admin, monkeypatch
+):
+    engine()
+    entry = {"id": "entry-1", **TEXT, "version": 1, "removed": False}
+    provider.side_effect = None
+    provider.return_value = {"status": 201, "body": {"item": entry}}
+    log = Mock()
+    monkeypatch.setattr("routers._audit.log_event", log)
+    response = controls_client_as_admin.post(URL, json=TEXT | WHY)
+    assert response.status_code == 201
+    assert response.json() == {"item": entry}
+    assert response.headers["cache-control"] == "no-store"
+    assert provider.call_count == 1
+    events = [call for call in log.call_args_list if call.args[0] == "helm.knowledge.create"]
+    assert len(events) == 1
+    assert events[0].kwargs["status"] == "ok"
+    assert events[0].kwargs["details"]["entry_id"] == entry["id"]
+    assert TEXT["body"] not in json.dumps(events[0].kwargs)
+
+
+def test_tenant_refusal_is_distinct_from_an_outage(
+    engine, provider, controls_client_as_admin, monkeypatch
+):
+    engine()
+    provider.side_effect = None
+    provider.return_value = {"status": 403, "body": {"detail": TEXT["body"]}}
+    log = Mock()
+    monkeypatch.setattr("routers._audit.log_event", log)
+    response = controls_client_as_admin.post(URL, json=TEXT | WHY)
+    assert response.status_code == 403
+    assert TEXT["body"] not in response.text
+    assert provider.call_count == 1
+    events = [call for call in log.call_args_list if call.args[0] == "helm.knowledge.create"]
+    assert len(events) == 1 and events[0].kwargs["status"] == "denied"
+
+
 def test_unavailable_service_never_falls_back_to_personal_memory(
     engine, provider, controls_client_as_operator, monkeypatch
 ):
