@@ -63,7 +63,7 @@ ANSWER_PROMPT_VERSION = 2
 #: Bumped when judging changes.
 BENCH_JUDGE_VERSION = 1
 _LOCAL_ADAPTERS = frozenset({"longmemeval_v2", "ama_bench", "nolima"})
-_LOCAL_PROTOCOL = "local_approximation_v2"
+_LOCAL_VERSIONS = {"longmemeval_v2": 2, "ama_bench": 3, "nolima": 3}
 LONGMEMEVAL_ANSWER_MAX_TOKENS = 512
 VALIDATION_THRESHOLD = 0.9
 
@@ -994,9 +994,9 @@ def _judge_label(name: str, response: str) -> bool:
 
 
 def _judge_version(name: str) -> int | str:
-    if name in ("ama_bench", "nolima"):
-        return "local_approximation_v3"
-    return _LOCAL_PROTOCOL if name in _LOCAL_ADAPTERS else BENCH_JUDGE_VERSION
+    if name in _LOCAL_VERSIONS:
+        return f"local_approximation_v{_LOCAL_VERSIONS[name]}"
+    return BENCH_JUDGE_VERSION
 
 
 async def validate_longmemeval_judge(
@@ -1591,7 +1591,7 @@ async def run_benchmark(
     for q in chosen:
         counts[q.question_type] = counts.get(q.question_type, 0) + 1
     return {
-        "suite_id": f"memory-bench-{bench.name}-local-v2"
+        "suite_id": f"memory-bench-{bench.name}-local-v{_LOCAL_VERSIONS[bench.name]}"
         if bench.name in _LOCAL_ADAPTERS
         else f"memory-bench-{bench.name}-v1",
         "params": {
@@ -2362,7 +2362,8 @@ def format_bench_markdown(report: dict[str, Any]) -> str:
     if p.get("benchmark") in _LOCAL_ADAPTERS:
         lines += [
             "",
-            "**Local approximation.** Use only for matched development comparisons with "
+            f"**Local approximation.** Protocol `{p.get('scoring_protocol') or 'unrecorded'}`. "
+            "Use only for matched development comparisons with "
             "identical inputs, scoring protocol, model and budget. Official leaderboard "
             "comparisons require the upstream protocol.",
         ]
