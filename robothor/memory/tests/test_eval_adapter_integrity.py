@@ -332,3 +332,64 @@ def test_malformed_present_date_is_not_replaced_by_file_order(tmp_path):
     )
     with pytest.raises(ValueError, match="date|timestamp"):
         data.load_benchmark("longmemeval_v2", path)
+
+
+@pytest.mark.parametrize("suite", ["ama_bench", "nolima"])
+def test_abstention_control_keeps_history_needed_to_establish_absence(tmp_path, suite):
+    if suite == "ama_bench":
+        source = [
+            {
+                "trajectory_id": "run-a",
+                "steps": [{"step_id": "s1", "content": "No password is listed."}],
+                "qa": [
+                    {"question": "Which password?", "answer": "Not mentioned", "abstention": True}
+                ],
+            }
+        ]
+    else:
+        source = [
+            {
+                "id": "case-a",
+                "haystack": ["No password is listed."],
+                "question": "Which password?",
+                "answer": "Not mentioned",
+                "abstention": True,
+            }
+        ]
+    path = tmp_path / "absent.json"
+    path.write_text(json.dumps(source))
+    bench = data.load_benchmark(suite, path)
+    q = bench.questions[0]
+    full = es.BenchmarkBoundSystem(evidence_only=False).from_benchmark(bench, q)
+    evidence = es.BenchmarkBoundSystem(evidence_only=True).from_benchmark(bench, q)
+    assert full.items
+    assert evidence.items == full.items
+
+
+@pytest.mark.parametrize("suite", ["longmemeval_v2", "nolima"])
+def test_boolean_and_numeric_gold_survive_valid_loader(tmp_path, suite):
+    if suite == "longmemeval_v2":
+        source = [
+            {
+                "question": "Enabled?",
+                "answer": False,
+                "sessions": [
+                    {"date": "2026-03-01", "turns": [{"content": "Disabled", "has_answer": True}]}
+                ],
+            }
+        ]
+        expected = "False"
+    else:
+        source = [
+            {
+                "id": "case-a",
+                "haystack": ["Count is 0."],
+                "needle": "Count is 0.",
+                "question": "How many?",
+                "answer": 0,
+            }
+        ]
+        expected = "0"
+    path = tmp_path / "gold.json"
+    path.write_text(json.dumps(source))
+    assert data.load_benchmark(suite, path).questions[0].answer == expected
