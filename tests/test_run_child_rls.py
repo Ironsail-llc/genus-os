@@ -185,7 +185,10 @@ def test_retention_prunes_child_rows_in_every_tenant(db_conn, runs, app_role):
     with db_conn.cursor() as cur:
         cur.execute("UPDATE agent_run_steps SET created_at = now() - interval '31 days'")
     with app_role():
-        assert _cleanup_table("agent_run_steps", days=30, timestamp_col="created_at", batch_size=1) == 2
+        assert (
+            _cleanup_table("agent_run_steps", days=30, timestamp_col="created_at", batch_size=1)
+            == 2
+        )
 
 
 def test_cross_tenant_readback_writes_evidence_under_source_run(db_conn, runs, app_role):
