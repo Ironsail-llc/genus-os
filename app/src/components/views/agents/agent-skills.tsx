@@ -108,7 +108,7 @@ export function AgentSkills({ agentId }: { agentId: string }) {
         if (!validDetail(found) || found.name !== selected) throw new Error("The skill could not be read.");
         if (request.current === serial) {
           setDetail(found);
-          setText((draft) => retainDraft.current ? draft : found.text);
+          if (!retainDraft.current) setText(found.text);
           retainDraft.current = false;
           setWriteUncertain(false);
           setError(null);
@@ -128,7 +128,12 @@ export function AgentSkills({ agentId }: { agentId: string }) {
         if (!response.ok) throw new Error(await readBridgeReply(response));
         const found = await response.json() as { history?: SkillVersion[] };
         if (!Array.isArray(found.history)) throw new Error("The skill history could not be read.");
-        if (live) setHistory(found.history.map((version) => ({ ...version, chars: version.text.length })));
+        if (live) setHistory(found.history.map((version, index) => ({
+          ...version,
+          chars: version.text.length,
+          // A local file can be edited outside Genus. Only mark a matching snapshot.
+          in_force: index === 0 && version.text === detail?.text,
+        })));
       } catch (cause) {
         if (live) setError(cause instanceof Error ? cause.message : "The skill history could not be read.");
       }
@@ -175,18 +180,21 @@ export function AgentSkills({ agentId }: { agentId: string }) {
         const latest = await fetch(url);
         if (!latest.ok) throw new Error(await readBridgeReply(latest));
         const found: unknown = await latest.json();
-        if (!validDetail(found)) throw new Error("The current skill could not be read. Your draft is still here.");
+        if (!validDetail(found) || found.name !== selected) throw new Error("The current skill could not be read. Your draft is still here.");
         setNewer(found);
         return;
       }
       if (!response.ok) {
-        setError(await readBridgeReply(response));
+        const message = await readBridgeReply(response);
+        if (response.status === 408 || response.status >= 500) throw new Error(message);
+        setError(message);
         return;
       }
       const saved: unknown = await response.json();
-      if (!validDetail(saved)) {
-        setWriteUncertain(true);
-        retainDraft.current = true;
+      const expected = (restoredFrom?.text ?? text).trim().replace(/\r\n?/g, "\n");
+      if (!validDetail(saved) || saved.name !== selected || saved.source !== "instance" ||
+          !saved.editable || !saved.read_stamp || saved.read_stamp === detail.read_stamp ||
+          saved.text !== expected) {
         throw new Error("The save response could not be verified. Reload the skill before editing again.");
       }
       setDetail(saved);
@@ -243,13 +251,13 @@ export function AgentSkills({ agentId }: { agentId: string }) {
           ) : (
             <>
               <label className="text-xs font-medium text-foreground" htmlFor="agent-skill-text">Skill text</label>
-              <textarea id="agent-skill-text" data-testid="agent-skill-text" className="min-h-40 w-full rounded-md border border-input bg-card p-2 text-sm text-foreground" value={text} onChange={(event) => { setText(event.target.value); setNotice(null); }} />
+              <textarea id="agent-skill-text" data-testid="agent-skill-text" disabled={busy} className="min-h-40 w-full rounded-md border border-input bg-card p-2 text-sm text-foreground" value={text} onChange={(event) => { setText(event.target.value); setNotice(null); }} />
               <CharacterCount text={text} limit={MAX_TEXT} testId="agent-skill-count" />
               <label className="text-xs font-medium text-foreground" htmlFor="agent-skill-reason">Reason for change</label>
-              <input id="agent-skill-reason" data-testid="agent-skill-reason" className="w-full rounded-md border border-input bg-card px-2.5 py-2 text-sm text-foreground" maxLength={MAX_REASON} value={reason} onChange={(event) => setReason(event.target.value)} />
+              <input id="agent-skill-reason" data-testid="agent-skill-reason" disabled={busy} className="w-full rounded-md border border-input bg-card px-2.5 py-2 text-sm text-foreground" maxLength={MAX_REASON} value={reason} onChange={(event) => setReason(event.target.value)} />
               <div className="flex flex-wrap gap-2">
                 <Button size="xs" data-testid="agent-skill-save" disabled={!canSave} onClick={() => void save()}>{busy ? <Loader2 aria-hidden className="animate-spin" /> : null}Save</Button>
-                {text !== detail.text ? <Button variant="ghost" size="xs" onClick={() => setText(detail.text)}>Discard changes</Button> : null}
+                {text !== detail.text ? <Button variant="ghost" size="xs" disabled={busy} onClick={() => setText(detail.text)}>Discard changes</Button> : null}
                 {writeUncertain ? <Button variant="outline" size="xs" onClick={() => setReload((value) => value + 1)}>Reload current skill</Button> : null}
               </div>
               {newer ? (
