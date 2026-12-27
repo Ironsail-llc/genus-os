@@ -869,6 +869,7 @@ class BenchmarkBoundSystem:
             # Keep indexing independent of annotations. The answering
             # ceiling sees only labelled text. Absence needs the full history.
             from robothor.memory.eval_bench_data import exchange_turn_ids
+            from robothor.secrets.redaction import redact
 
             items: list[ContextItem] = []
             for session in sessions:
@@ -887,6 +888,10 @@ class BenchmarkBoundSystem:
                             if span not in body:
                                 continue
                             body = span
+                    if unit == "step":
+                        # Select the original labelled turn first. Both controls
+                        # must deliver and price the same sanitized text as storage.
+                        body = redact(body)
                     text = f"{turn.role.capitalize()}: {body}"
                     items.append(
                         ContextItem(
