@@ -114,7 +114,7 @@ def test_a_second_run_for_the_same_week_sends_nothing(run_dir, monkeypatch):
     assert sent == [["alice@example.com", "bob@example.com"]]
 
 
-def test_a_failed_send_is_sent_on_the_next_run(run_dir, monkeypatch):
+def test_a_failed_send_needs_a_not_sent_decision_before_retry(run_dir, monkeypatch):
     mod = _load()
     sent = []
     monkeypatch.setenv("DEVOPS_REPORT_RECIPIENTS", "alice@example.com")
@@ -125,6 +125,9 @@ def test_a_failed_send_is_sent_on_the_next_run(run_dir, monkeypatch):
     monkeypatch.setattr(mod, "_send_html", fail)
     assert mod.main(_args(run_dir)) == 1
     monkeypatch.setattr(mod, "_send_html", lambda to, s, h: sent.append(to) or {})
+    assert mod.main(_args(run_dir)) == 1
+    assert sent == []
+    assert mod.main(_args(run_dir, "--reconcile-send", "not-sent")) == 0
     assert mod.main(_args(run_dir)) == 0
     assert sent == [["alice@example.com"]]
 
@@ -147,9 +150,7 @@ def test_ambiguous_send_blocks_restart_until_operator_records_sent(run_dir, monk
     assert mod.main(_args(run_dir, "--reconcile-send", "sent")) == 0
     assert mod.main(_args(run_dir)) == 0
     assert calls == [["alice@example.com"]]
-    assert json.loads((run_dir / "2026-05-11" / "sent.json").read_text()) == [
-        "alice@example.com"
-    ]
+    assert json.loads((run_dir / "2026-05-11" / "sent.json").read_text()) == ["alice@example.com"]
 
 
 def test_operator_can_record_not_sent_before_retry(run_dir, monkeypatch):
@@ -167,6 +168,25 @@ def test_operator_can_record_not_sent_before_retry(run_dir, monkeypatch):
     assert mod.main(_args(run_dir, "--reconcile-send", "not-sent")) == 0
     assert mod.main(_args(run_dir)) == 0
     assert calls == [["alice@example.com"], ["alice@example.com"]]
+
+
+def test_receipt_write_failure_after_provider_acceptance_blocks_restart(run_dir, monkeypatch):
+    mod = _load()
+    calls = []
+    monkeypatch.setenv("DEVOPS_REPORT_RECIPIENTS", "alice@example.com")
+    monkeypatch.setattr(mod, "_send_html", lambda to, s, h: calls.append(to) or {})
+    write = mod._write_json
+
+    def fail_receipt(path, value):
+        if path.name == "sent.json":
+            raise OSError("receipt write interrupted")
+        write(path, value)
+
+    monkeypatch.setattr(mod, "_write_json", fail_receipt)
+    with pytest.raises(OSError, match="receipt write interrupted"):
+        mod.main(_args(run_dir))
+    assert mod.main(_args(run_dir)) == 1
+    assert calls == [["alice@example.com"]]
 
 
 def test_only_recipients_not_yet_sent_this_week_get_the_report(run_dir, monkeypatch):

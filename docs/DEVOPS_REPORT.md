@@ -28,6 +28,7 @@ with a private `/tmp`, so files there could not be inspected after a run.
 | `analyst.json` | the `devops-analyst` agent | Narrative only (contract below) |
 | `report.html`, `report.json`, `meta.json` | `scripts/devops_render_report.py` | Email body, rendered context, subject and plain summary |
 | `sent.json` | `scripts/devops_send_emails.py` | The addresses already sent this week's report |
+| `send-uncertain.json` | `scripts/devops_send_emails.py` | A send in progress or with an unknown provider outcome; blocks automatic replay |
 
 ## Settings
 
@@ -179,7 +180,14 @@ blocks the report.
   resolved. The recipients that were resolved still get the report. Each
   address is recorded in the week's `sent.json` once the send succeeds, and a
   later run for the same week (a workflow step run again after a restart) sends
-  only to addresses not recorded there. `--to` always sends and neither reads
+  only to addresses not recorded there. Before calling Gmail, the script writes
+  `send-uncertain.json`. If the process stops or the provider result is unclear,
+  the next run exits without sending. After checking provider delivery, an
+  operator runs `--reconcile-send sent` to record the listed recipients as sent,
+  or `--reconcile-send not-sent` to allow the next workflow attempt to send.
+  Do this only after the earlier process has stopped. Gmail's send endpoint
+  provides no idempotency key, so an ambiguous result cannot be retried safely
+  without that check. `--to` always sends and neither reads
   nor writes `sent.json`: a dry run to yourself does not count as the week's
   send, and `--to` is how to re-send the report on purpose.
 - **Telegram.** The shipped workflow does not post to Telegram: the
@@ -203,5 +211,6 @@ venv/bin/python scripts/devops_claude_usage.py      [--week-start D] [--runs-dir
 venv/bin/python scripts/devops_aggregate_people.py  [--week-start D] [--runs-dir P] [--team-file P]
 venv/bin/python scripts/devops_render_report.py     [--week-start D] [--runs-dir P]
 venv/bin/python scripts/devops_send_emails.py       [--week-start D] [--runs-dir P] [--to a@x,b@y]
+venv/bin/python scripts/devops_send_emails.py       --week-start D [--runs-dir P] --reconcile-send sent|not-sent
 venv/bin/python scripts/devops_send_telegram.py     [--week-start D] [--runs-dir P]
 ```

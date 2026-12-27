@@ -1954,9 +1954,7 @@ class TestApprovalSignalScope:
         self, engine_config
     ) -> None:
         class SignalTools(Tools):
-            async def execute(
-                self, name: str, args: dict[str, Any], **kw: Any
-            ) -> dict[str, Any]:
+            async def execute(self, name: str, args: dict[str, Any], **kw: Any) -> dict[str, Any]:
                 result = await super().execute(name, args, **kw)
                 if name == "first":
                     result["approval_rejected"] = {"note": "ordinary tool data"}
