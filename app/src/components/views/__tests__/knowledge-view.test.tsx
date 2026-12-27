@@ -12,7 +12,8 @@ const taught = {
   staff_only: true,
   version: 2,
   updated_at: "2026-01-02T12:00:00Z",
-  updated_by: "Alice",
+  updated_by: "human-1",
+  updated_by_name: "Alice",
   source: "knowledge_page",
   removed: false,
 };
@@ -82,6 +83,17 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Knowledge", () => {
+  it("shows the staff name on both the list and history while keeping the ID off the page", async () => {
+    render(<KnowledgeView role="admin" visible />);
+    const entry = await screen.findByRole("button", { name: /opening checklist/i });
+    expect(entry).toHaveTextContent("Alice");
+    fireEvent.click(entry);
+    fireEvent.click(await screen.findByRole("button", { name: "History" }));
+    const history = await screen.findByLabelText("Document history");
+    expect(history).toHaveTextContent("Alice");
+    expect(document.body).not.toHaveTextContent("human-1");
+  });
+
   it("does not read when hidden, loading, or a non-operator role", async () => {
     const { rerender } = render(<KnowledgeView role="member" visible />);
     expect(screen.queryByText("Opening checklist")).toBeNull();
@@ -181,6 +193,7 @@ describe("Knowledge", () => {
     await screen.findByDisplayValue("Check the queue before opening.");
     fireEvent.click(screen.getByRole("button", { name: /history/i }));
     expect(await screen.findByText("Old checklist")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /restore version 2/i })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /restore version 1/i }));
     await waitFor(() =>
       expect(calls.some((call) =>

@@ -242,3 +242,39 @@ def test_missing_receipt_is_never_a_confirmed_edit(
     events = [c for c in log.call_args_list if c.args[0] == "helm.knowledge.update"]
     assert len(events) == 1 and events[0].kwargs["status"] == "error"
     assert "private draft" not in response.text + str(events)
+
+
+@pytest.mark.parametrize(
+    ("path", "field"), [("", "items"), ("/entry-1", "item"), ("/entry-1/history", "versions")]
+)
+def test_render_names_for_staff_without_mutating_the_author_record(
+    engine, provider, controls_client_as_admin, monkeypatch, path, field
+):
+    engine()
+    original = {"id": "entry-1", "updated_by": "human-1", "version": 3, "source": "chat"}
+    external = {"id": "remote", "updated_by": "remote-editor", "kind": "external"}
+    provider.side_effect = None
+    provider.return_value = {
+        "status": 200,
+        "body": {
+            field: original
+            if field == "item"
+            else [original, external]
+            if field == "items"
+            else [original]
+        },
+    }
+
+    def names(rows):
+        assert rows == [{"actor": "human-1"}]
+        return [{"actor": "Alice"}]
+
+    monkeypatch.setattr("robothor.engine.operator_access.named", names)
+    response = controls_client_as_admin.get(URL + path)
+    assert response.status_code == 200
+    returned = response.json()[field]
+    entry = returned if field == "item" else returned[0]
+    assert entry["updated_by_name"] == "Alice" and entry["updated_by"] == "human-1"
+    assert "updated_by_name" not in original
+    if field == "items":
+        assert returned[1] == external
