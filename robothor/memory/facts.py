@@ -1608,9 +1608,11 @@ def _fact_legs(
             )
             # relaxed_order iterative scan may return rows slightly out of
             # distance order; the leg's RRF rank must be its similarity order.
+            # Keep the index-compatible SQL distance order. Resolve exact
+            # ties inside the fetched set before assigning reciprocal ranks.
             vector_rows = sorted(
                 (dict(r) for r in cur.fetchall()),
-                key=lambda r: -float(r.get("similarity") or 0.0),
+                key=lambda r: (-float(r.get("similarity") or 0.0), -int(r["id"])),
             )
         keyword_rows = _keyword_rows(cur, query, tenant, filters, filter_params, fetch_limit)
     return {
