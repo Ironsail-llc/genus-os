@@ -1,0 +1,215 @@
+"""Operator edits to the body of a skill in the live registry.
+
+The agent selects a view of the registry, not a private copy. A shared skill
+keeps the same history no matter which agent's page the operator opened.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from robothor.engine import manifest_store as store
+from robothor.engine import skills
+from robothor.engine.config import load_agent_config
+from robothor.engine.manifest_store import ManifestError
+from robothor.engine.text_history import (
+    TextHistory,
+    as_read_back,
+    file_time,
+    read_stamp,
+    safe_stamp,
+)
+from robothor.engine.tools.registry import get_registry
+from robothor.plugins.overview import workspace_assets
+from robothor.templates.safety import TemplateSecurityError, contained_path
+
+
+class SkillEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    read_stamp: str = Field(min_length=1, max_length=100)
+    reason: str = Field(min_length=1, max_length=200)
+    text: str | None = Field(default=None, min_length=1, max_length=skills._MAX_CONTENT_LEN)
+    restored_from: str | None = None
+
+    @model_validator(mode="after")
+    def one_change(self) -> Self:
+        if (self.text is None) == (self.restored_from is None):
+            raise ValueError("Provide either new text or one saved version.")
+        if self.restored_from is not None:
+            try:
+                safe_stamp(self.restored_from)
+            except ManifestError as exc:
+                raise ValueError("Invalid version stamp.") from exc
+        return self
+
+
+class SkillWrite(SkillEdit):
+    actor: str = Field(min_length=1)
+
+
+def safe_name(name: str) -> str:
+    if skills.validate_skill_name(name) or name.strip() != name:
+        raise ManifestError(422, "Invalid skill name.")
+    return name
+
+
+def _local(name: str, suffix: str) -> Path:
+    try:
+        return contained_path(
+            skills.instance_skills_dir(), f"{safe_name(name)}/{suffix}", label="skill"
+        )
+    except TemplateSecurityError as exc:
+        raise ManifestError(422, "Cannot access a linked skill file.") from exc
+
+
+def _history_path(name: str, filename: str) -> Path:
+    return _local(name, ".history/" + filename if filename else ".history")
+
+
+HISTORY = TextHistory("skill", _history_path, lambda said: {})
+
+
+@dataclass(frozen=True)
+class Entry:
+    definition: skills.SkillDefinition
+    source: str
+
+    @property
+    def name(self) -> str:
+        return self.definition.name
+
+    @property
+    def path(self) -> Path:
+        return Path(self.definition.path)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "description": self.definition.description,
+            "source": self.source,
+            "editable": self.source == "instance",
+            "shadows_bundled": skills.shadows_bundled(self.name),
+        }
+
+    def detail(self) -> dict[str, Any]:
+        return {
+            **self.summary(),
+            "text": self.definition.content,
+            "read_stamp": read_stamp(self.path.read_text(encoding="utf-8")),
+            "updated_at": file_time(self.path),
+        }
+
+
+def _source(definition: skills.SkillDefinition, files: set[str], uncertain: bool) -> str:
+    path = Path(definition.path)
+    name = definition.name
+    if path != skills.instance_skills_dir() / name / "SKILL.md":
+        return "bundled"
+    if (
+        path.is_relative_to(store.workspace())
+        and path.relative_to(store.workspace()).as_posix() in files
+    ):
+        return "plugin"
+    if (
+        not uncertain
+        and _local(name, "meta.json").is_file()
+        and skills.is_instance_skill_meta(
+            skills.read_skill_meta(name, base=skills.instance_skills_dir())
+        )
+    ):
+        return "instance"
+    return "managed"
+
+
+def _available(agent_id: str) -> dict[str, Entry]:
+    """Apply the same manifest defaults, tool grants and skill list as prompt assembly."""
+    agent_id, path = store.require_manifest(agent_id)
+    config = load_agent_config(agent_id, path.parent, workspace=store.workspace())
+    if config is None:
+        raise ManifestError(422, "This agent's configuration is unreadable.")
+    grants = frozenset(get_registry().get_tool_names(config))
+    if not grants.intersection(skills._SKILL_INVOCATION_TOOLS):
+        return {}
+    warnings: list[str] = []
+    assets = workspace_assets(store.workspace(), warnings)
+    files = {p for record in assets.values() for p in record["files"]}
+    allowed = skills.visible_skills(skills.load_skills(), config.skills)
+    result = {}
+    for name, definition in sorted(allowed.items()):
+        if skills.validate_skill_name(name) or not set(definition.tools_required).issubset(grants):
+            continue
+        try:
+            file = Path(definition.path)
+            if not any(
+                file == root / name / "SKILL.md"
+                and file.resolve() == contained_path(root, f"{name}/SKILL.md", label="skill")
+                for root in skills.skill_search_paths()
+            ):
+                continue
+            source = _source(definition, files, bool(warnings))
+            if not skills._skill_is_archived(name, datetime.now(UTC)):
+                result[name] = Entry(definition, source)
+        except (ManifestError, TemplateSecurityError, ValueError):
+            # A linked file must never lend its contents to another name.
+            continue
+    return result
+
+
+def _entry(agent_id: str, name: str) -> Entry:
+    safe_name(name)
+    entry = _available(agent_id).get(name)
+    if not entry:
+        raise ManifestError(404, "No such skill for this agent.")
+    return entry
+
+
+def catalog(agent_id: str) -> dict[str, Any]:
+    return {"id": agent_id, "skills": [entry.summary() for entry in _available(agent_id).values()]}
+
+
+def read(agent_id: str, name: str) -> dict[str, Any]:
+    return _entry(agent_id, name).detail()
+
+
+def _editable(agent_id: str, name: str) -> Entry:
+    entry = _entry(agent_id, name)
+    if entry.source != "instance":
+        raise ManifestError(403, "This skill is managed outside the editor.")
+    return entry
+
+
+def history(agent_id: str, name: str) -> dict[str, Any]:
+    _editable(agent_id, name)
+    return {"history": list(HISTORY.versions(name))}
+
+
+def save(agent_id: str, name: str, change: SkillWrite) -> dict[str, Any]:
+    with HISTORY.saving:
+        entry = _editable(agent_id, name)
+        original = entry.path.read_text(encoding="utf-8")
+        if change.read_stamp != read_stamp(original):
+            raise ManifestError(409, "This skill has changed. Read it again before saving.")
+        text = (
+            change.text
+            if change.text is not None
+            else HISTORY.read(name, change.restored_from)["text"]
+        )
+        text = as_read_back(text).strip()
+        if not text or len(text) > skills._MAX_CONTENT_LEN:
+            raise ManifestError(422, "Invalid skill text.")
+        current = HISTORY.newest(name)
+        if not current or current["text"] != entry.definition.content:
+            current = HISTORY.version(entry.definition.content, {"at": file_time(entry.path)})
+        new = HISTORY.version(text, change.model_dump())
+        HISTORY.replace(
+            name,
+            current,
+            new,
+            lambda: skills.replace_instance_body(name, original, text, change.actor, change.reason),
+        )
+        return read(agent_id, name)
