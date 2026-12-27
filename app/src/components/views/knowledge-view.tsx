@@ -105,6 +105,9 @@ export function KnowledgeView({
   const [notice, setNotice] = useState("");
   const [revision, setRevision] = useState(0);
   const listRequest = useRef(0);
+  // An earlier read can finish after the operator has switched documents or
+  // started a new draft. Its history must never offer a restore on another one.
+  const editorRequest = useRef(0);
   const dirty = creating ? Boolean(title || body || reason || staffOnly) : selected ?
     title !== selected.title || body !== selected.body || staffOnly !== selected.staff_only || Boolean(reason) : false;
 
@@ -140,6 +143,7 @@ export function KnowledgeView({
   }, [allowed, load, revision]);
 
   function startCreate() {
+    editorRequest.current++;
     setPendingOpen(null);
     setCreating(true);
     setSelected(null);
@@ -157,13 +161,15 @@ export function KnowledgeView({
 
   async function openItem(row: KnowledgeSummary) {
     if (row.kind !== "taught") return;
+    const request = ++editorRequest.current;
     setError("");
     setNotice("");
     try {
       const res = await fetch(`${BASE}/${encodeURIComponent(row.id)}`, { cache: "no-store" });
       if (!res.ok) throw new Error(await readBridgeReply(res));
       const item = ((await res.json()) as { item?: unknown }).item;
-      if (!fullItem(item)) throw new Error("The document did not load completely. Try again.");
+      if (request !== editorRequest.current) return;
+      if (!fullItem(item) || item.id !== row.id) throw new Error("The document did not load completely. Try again.");
       setSelected(item);
       setTitle(item.title);
       setBody(item.body);
@@ -176,7 +182,7 @@ export function KnowledgeView({
       setConflict(null);
       setUncertain(false);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Document is unavailable.");
+      if (request === editorRequest.current) setError(cause instanceof Error ? cause.message : "Document is unavailable.");
     }
   }
 
@@ -197,6 +203,7 @@ export function KnowledgeView({
   }
 
   async function mutate(method: "POST" | "PUT" | "DELETE", url: string, payload: object) {
+    editorRequest.current++;
     setBusy(true);
     setError("");
     setNotice("");
@@ -257,13 +264,15 @@ export function KnowledgeView({
 
   async function showHistory() {
     if (!selected) return;
+    const request = ++editorRequest.current;
     setError("");
     try {
       const res = await fetch(`${BASE}/${encodeURIComponent(selected.id)}/history`, { cache: "no-store" });
       if (!res.ok) throw new Error(await readBridgeReply(res));
-      setHistory(((await res.json()) as { versions: KnowledgeVersion[] }).versions);
+      const { versions } = (await res.json()) as { versions: KnowledgeVersion[] };
+      if (request === editorRequest.current) setHistory(versions);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "History is unavailable.");
+      if (request === editorRequest.current) setError(cause instanceof Error ? cause.message : "History is unavailable.");
     }
   }
 
@@ -283,10 +292,12 @@ export function KnowledgeView({
 
   async function reloadCurrent() {
     if (!selected) return;
+    const request = ++editorRequest.current;
     try {
       const res = await fetch(`${BASE}/${encodeURIComponent(selected.id)}`, { cache: "no-store" });
       const item = res.ok ? ((await res.json()) as { item?: unknown }).item : null;
-      if (!fullItem(item)) throw new Error("Current document unavailable.");
+      if (request !== editorRequest.current) return;
+      if (!fullItem(item) || item.id !== selected.id) throw new Error("Current document unavailable.");
       setSelected(item);
       setTitle(item.title);
       setBody(item.body);
@@ -298,7 +309,7 @@ export function KnowledgeView({
       setNotice("Current version loaded.");
       setRevision((value) => value + 1);
     } catch {
-      setError("The current document could not be loaded. Keep your draft and try again.");
+      if (request === editorRequest.current) setError("The current document could not be loaded. Keep your draft and try again.");
     }
   }
 
