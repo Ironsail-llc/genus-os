@@ -994,6 +994,8 @@ def _judge_label(name: str, response: str) -> bool:
 
 
 def _judge_version(name: str) -> int | str:
+    if name in ("ama_bench", "nolima"):
+        return "local_approximation_v3"
     return _LOCAL_PROTOCOL if name in _LOCAL_ADAPTERS else BENCH_JUDGE_VERSION
 
 
@@ -1609,7 +1611,11 @@ async def run_benchmark(
             if bench.name == "longmemeval"
             else None,
             "metric": metric,
-            **({"scoring_protocol": _LOCAL_PROTOCOL} if bench.name in _LOCAL_ADAPTERS else {}),
+            **(
+                {"scoring_protocol": _judge_version(bench.name)}
+                if bench.name in _LOCAL_ADAPTERS
+                else {}
+            ),
             "cells": {n: cell_mode(n, token_budget, ingest_mode) for n in names},
             "product_flags": product_flags(),
             "code_version": code_version(),

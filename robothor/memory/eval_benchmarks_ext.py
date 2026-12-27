@@ -177,9 +177,9 @@ def _looks_like_abstention(text: str) -> bool:
     value = " ".join(text.casefold().split()).rstrip(".!")
     return (
         re.fullmatch(
-            r"(?:(?:it|the answer|this) (?:is|was) )?"
+            r"(?:(?:it|this|the(?: (?!is |was |and |or |but |not |never )[a-z_][\w-]*){1,6}) (?:is|was) )?"
             r"(?:not (?:mentioned|discussed|provided)|unknown|unanswerable|no information)"
-            r"(?: in the (?:trajectory|context|history))?"
+            r"(?: in the (?:trajectory|context(?: passages)?|history))?"
             r"|(?:i )?(?:cannot determine|can't determine|cannot tell|don't know|do not know)"
             r"|not in the (?:trajectory|context)",
             value,
@@ -203,13 +203,54 @@ def _answer_match(prediction: str, gold: str, *, partial: bool = False) -> float
     for prefix in (["the", "answer", "is"], ["it", "is"], ["answer", ":"]):
         if pred == prefix + ref:
             return 1.0
-    if len(ref) == 1 or any(
-        token in {"not", "never", "no", "or", "but", "instead", "/", ";", ","} and token not in ref
-        for token in pred
-    ):
+    # Check the lead-in separately. A hedge or competing clause must not
+    # gain credit even if a later phrase repeats the expected value.
+    suffix = pred[-len(ref) :] == ref
+    lead = pred[: -len(ref)] if suffix else pred
+    ambiguous = {
+        "not",
+        "never",
+        "no",
+        "or",
+        "but",
+        "instead",
+        "maybe",
+        "possibly",
+        "perhaps",
+        "likely",
+        "probably",
+        "might",
+        "may",
+        "could",
+        "guess",
+        "unsure",
+        "cannot",
+        "either",
+        "nor",
+        "rather",
+        "?",
+        ";",
+        "/",
+    }
+    if any(word in ambiguous and (suffix or word not in ref) for word in lead):
         return 0.0
-    # Allow natural lead-ins to a phrase but no trailing speculative answer.
-    if pred[-len(ref) :] == ref:
+    if len(ref) == 1:
+        # Only an explicit, single-value declaration can introduce a lone
+        # token. In particular a number buried in a sentence is insufficient.
+        return float(
+            suffix
+            and re.fullmatch(
+                r"the(?: (?!is |was |and |from |to )[a-z_][\w-]*){1,6} "
+                r"(?:is|was)(?: set to)?",
+                " ".join(lead),
+            )
+            is not None
+        )
+    for i, token in enumerate(lead):
+        # A comma can introduce a causal explanation or competing answers.
+        if token == "," and (suffix or token not in ref) and lead[i + 1 : i + 2] != ["because"]:
+            return 0.0
+    if suffix:
         return 1.0
     if not partial:
         return 0.0
@@ -455,8 +496,8 @@ def ama_bench_answer_prompt(question: str, items: Sequence[PromptItem]) -> str:
     body = "\n\n".join(f"[{i.date or 'step'}] {i.text}" for i in items) or "(no trajectory)"
     return (
         "Below is an agent execution trajectory with actions and observations. "
-        "Answer the question concisely based strictly on the trajectory. If the "
-        "trajectory does not contain the answer, say it is not mentioned in the trajectory.\n\n"
+        "Return only the answer based strictly on the trajectory. If the "
+        'trajectory does not contain the answer, reply exactly "Not mentioned".\n\n'
         f"Trajectory:\n{body}\n\nQuestion: {question}\nAnswer:"
     )
 
@@ -548,7 +589,8 @@ def nolima_answer_prompt(question: str, items: Sequence[PromptItem]) -> str:
     context = "\n\n".join(i.text for i in items) or "(no context)"
     return (
         "Read the following context passages and answer the question using only "
-        "facts present in the context. If the answer is absent, say it is not mentioned.\n\n"
+        "facts present in the context. Return only the answer. "
+        'If the answer is absent, reply exactly "Not mentioned".\n\n'
         f"Context:\n{context}\n\nQuestion: {question}\nAnswer:"
     )
 
