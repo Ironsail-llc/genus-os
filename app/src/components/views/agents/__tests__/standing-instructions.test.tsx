@@ -119,6 +119,16 @@ function puts(): Call[] {
 }
 
 describe("StandingInstructions", () => {
+  it("marks the instructions in use and offers restore only for earlier versions", async () => {
+    await renderStanding();
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const latest = await screen.findByTestId(`standing-instructions-version-${HISTORY.history[0].stamp}`);
+    expect(latest).toHaveTextContent("in use");
+    expect(within(latest).queryByRole("button", { name: /compare/i })).not.toBeInTheDocument();
+    const previous = screen.getByTestId(`standing-instructions-version-${OLDER.stamp}`);
+    expect(within(previous).getByRole("button", { name: /compare/i })).toBeEnabled();
+  });
+
   it("loads the text, counts it against the limit and says when it applies", async () => {
     await renderStanding();
     expect(screen.getByTestId("standing-instructions-count")).toHaveTextContent(
