@@ -58,6 +58,7 @@ ADMIN_ROUTER_MODULES = (
     "routers.approvals",
     "routers.automations",
     "routers.runs",
+    "routers.team_knowledge",
     "routers.workflows",
     "routers.workflow_control",
     "routers.fleet",
@@ -229,6 +230,14 @@ ROUTE_CLASSES: dict[tuple[str, str], str] = {
     # The external n8n instance is watched by the appliance, not per tenant.
     ("GET", "/api/integrations/n8n/workflows"): R,
     ("GET", "/api/integrations/n8n/workflows/{workflow_id}/executions"): R,
+    # Team knowledge belongs to the acting tenant.
+    ("GET", "/api/knowledge"): T,
+    ("GET", "/api/knowledge/{entry_id}"): T,
+    ("GET", "/api/knowledge/{entry_id}/history"): T,
+    ("POST", "/api/knowledge"): T,
+    ("PUT", "/api/knowledge/{entry_id}"): T,
+    ("DELETE", "/api/knowledge/{entry_id}"): T,
+    ("POST", "/api/knowledge/{entry_id}/restore"): T,
     # ── not admin routes ──
     ("GET", "/health"): OPEN,
     ("GET", "/liveness"): OPEN,

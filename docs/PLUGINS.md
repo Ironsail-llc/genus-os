@@ -790,6 +790,53 @@ takeover, not an extension, and **the refusal is all-or-nothing**: a package
 declaring one reserved name loses every service it registered. A package
 reaching for `memory` has shown what it is willing to do.
 
+### Team knowledge
+
+An installed service named `team_knowledge_v1` can expose the team's
+documents to owners and admins in the agent's tenant. It is a synchronous
+callable. The engine calls it off the event loop, using the verified
+`tenant_id`, the human `actor`, one `action` and a `params` dictionary.
+A provider must reject a tenant it does not serve. Give the service the
+same backing store and version history as any existing teaching tool.
+
+| Action | Parameters | Successful response body |
+|---|---|---|
+| `list` | `q`, `include_removed`, `cursor`, `limit` | `items` and nullable `next_cursor` |
+| `read`, `history` | `id` | Full `item`, or `versions` newest first |
+| `create` | `title`, `body`, `staff_only`, `reason` | Saved `item` |
+| `update` | Create fields plus `id`, `expected_version` | Saved `item` |
+| `remove`, `restore` | `id`, `expected_version`, `reason`, plus `version` for restore | Saved `item` |
+
+A list may include `warnings` for the whole collection even when the results
+are filtered or paged. Each warning carries an `id` and a `reason`. Use
+`ambiguous` for conflicting records and `untracked` for a document without
+history. Keep affected entries available for inspection. The service must
+reject conflicting writes until the records have been reconciled.
+
+Return a dictionary with `status` and `body`. Use 200, or 201 for a new
+entry. For reads and successful writes, return a full `item`. The engine
+checks these fields before acknowledging a change.
+
+| Field | Value |
+| --- | --- |
+| `id` | Nonempty string, identical to the requested ID for an existing document |
+| `kind` | `taught` |
+| `version` | Integer from 1 through 9,007,199,254,740,991 |
+| `title` and `body` | Strings with the title and full text |
+| `staff_only` and `removed` | Booleans for audience and removal state |
+
+For attribution include `updated_by` (stable actor ID), `updated_at`
+(ISO 8601 timestamp) and `source` (`knowledge_page` or `chat`). The
+dashboard shows unknown values when a legacy record lacks attribution.
+History rows carry the version, title, body, both booleans, attribution
+and the editor's `reason`. List summaries include an `excerpt` in place
+of the full body. For entries maintained elsewhere return a list
+summary with `kind: external` and a `source_url`
+pointing to their own editor. Do not mirror personal conversation history
+or allow local writes to an external source. A conflicting version returns
+409. A refusal returns 403. A failed or incomplete receipt is never retried
+by the bridge. Check the current version before attempting another save.
+
 ## Reloading without a restart
 
 `systemctl reload robothor-engine` (SIGHUP) re-reads installed plugins in
