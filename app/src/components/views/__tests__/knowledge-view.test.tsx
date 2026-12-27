@@ -33,6 +33,8 @@ let list = [taught, external];
 let mutationStatus = 200;
 let current = taught;
 let malformedMutation = false;
+let paged = false;
+let releasePage: (() => void) | null = null;
 
 beforeEach(() => {
   calls.length = 0;
@@ -40,6 +42,8 @@ beforeEach(() => {
   mutationStatus = 200;
   current = taught;
   malformedMutation = false;
+  paged = false;
+  releasePage = null;
   fetchMock.mockReset();
   fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
@@ -61,7 +65,13 @@ beforeEach(() => {
       });
     }
     if (url.endsWith("/taught-1")) return reply(200, { item: current });
-    if (url.includes("/api/knowledge")) return reply(200, { items: list, next_cursor: null });
+    if (url.includes("/api/knowledge")) {
+      if (paged && url.includes("cursor=50")) {
+        await new Promise<void>((resolve) => { releasePage = resolve; });
+        return reply(200, { items: [{ ...taught, id: "taught-last", title: "Last guide" }], next_cursor: null });
+      }
+      return reply(200, { items: list, next_cursor: paged ? "50" : null });
+    }
     throw new Error(`unexpected ${url}`);
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -74,6 +84,12 @@ describe("Knowledge", () => {
     expect(screen.queryByText("Opening checklist")).toBeNull();
     rerender(<KnowledgeView role={undefined} roleLoading visible />);
     rerender(<KnowledgeView role="owner" visible={false} />);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("explains a direct knowledge link to a member without making a request", () => {
+    render(<KnowledgeView role="member" visible />);
+    expect(screen.getByText("Knowledge is an operator screen")).toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -132,7 +148,7 @@ describe("Knowledge", () => {
     fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Correction" } });
     mutationStatus = 409;
     fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
-    expect(await screen.findByText("Changed meanwhile")).toBeInTheDocument();
+    expect(await screen.findByText(/Changed meanwhile\. Review the current version/)).toBeInTheDocument();
     expect(screen.getByLabelText("Body")).toHaveValue("New detail");
     expect(calls.find((call) => call.method === "PUT")?.body).toEqual({
       title: taught.title,
@@ -142,6 +158,7 @@ describe("Knowledge", () => {
       expected_version: 2,
     });
     mutationStatus = 200;
+    fireEvent.click(screen.getByRole("button", { name: /use current version/i }));
     fireEvent.click(screen.getByRole("button", { name: /remove document/i }));
     fireEvent.change(screen.getByLabelText("Removal reason"), { target: { value: "Obsolete" } });
     fireEvent.click(screen.getByRole("button", { name: /^confirm remove$/i }));
@@ -215,5 +232,20 @@ describe("Knowledge", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/may have saved/i);
     expect(screen.getByLabelText("Body")).toHaveValue("Unconfirmed edit");
     expect(screen.getByRole("button", { name: /^save$/i })).toBeDisabled();
+  });
+
+  it("loads more than 50 rows once while the next page is pending", async () => {
+    paged = true;
+    list = Array.from({ length: 50 }, (_, n) => ({ ...taught, id: `taught-${n}`, title: `Guide ${n}` }));
+    render(<KnowledgeView role="owner" visible />);
+    expect(await screen.findByText("Guide 49")).toBeInTheDocument();
+    const more = screen.getByRole("button", { name: /load more/i });
+    fireEvent.click(more);
+    expect(more).toBeDisabled();
+    fireEvent.click(more);
+    releasePage?.();
+    expect(await screen.findByText("Last guide")).toBeInTheDocument();
+    expect(calls.filter((call) => call.url.includes("cursor=50"))).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /load more/i })).toBeNull();
   });
 });
