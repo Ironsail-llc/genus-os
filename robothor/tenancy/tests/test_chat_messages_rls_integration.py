@@ -61,7 +61,7 @@ def test_foreign_chat_message_is_invisible_and_unmodifiable_by_id(db_conn, rls_t
             assert cur.fetchall() == []
 
             cur.execute(
-                "UPDATE chat_messages SET message = '{\"role\":\"user\",\"content\":\"tampered\"}'::jsonb "
+                'UPDATE chat_messages SET message = \'{"role":"user","content":"tampered"}\'::jsonb '
                 "WHERE id = %s RETURNING id",
                 (msg_id,),
             )
@@ -74,7 +74,7 @@ def test_foreign_chat_message_is_invisible_and_unmodifiable_by_id(db_conn, rls_t
             with pytest.raises(psycopg2.errors.InsufficientPrivilege):
                 cur.execute(
                     "INSERT INTO chat_messages (session_id, message) "
-                    "VALUES (%s, '{\"role\":\"user\",\"content\":\"injected\"}'::jsonb)",
+                    'VALUES (%s, \'{"role":"user","content":"injected"}\'::jsonb)',
                     (session_id,),
                 )
             cur.execute("ROLLBACK TO SAVEPOINT sp_foreign_insert")
@@ -83,7 +83,8 @@ def test_foreign_chat_message_is_invisible_and_unmodifiable_by_id(db_conn, rls_t
 
 
 def test_session_tenant_move_revokes_former_tenants_chat_and_channel_map_access(
-    db_conn, rls_tenants  # noqa: F811
+    db_conn,
+    rls_tenants,  # noqa: F811
 ):
     ids = rls_tenants
     skey = f"agent:main:move-{uuid.uuid4().hex[:8]}"
@@ -130,7 +131,9 @@ def test_channel_message_map_rejects_foreign_chat_message_id(db_conn, rls_tenant
         with conn_b.cursor() as cur:
             # Creating a mapping pointing to Tenant A's chat_message_id must fail.
             cur.execute("SAVEPOINT sp_foreign_map_insert")
-            with pytest.raises((psycopg2.errors.InsufficientPrivilege, psycopg2.errors.CheckViolation)):
+            with pytest.raises(
+                (psycopg2.errors.InsufficientPrivilege, psycopg2.errors.CheckViolation)
+            ):
                 cur.execute(
                     "INSERT INTO channel_message_map "
                     "(tenant_id, channel, chat_id, platform_message_id, session_key, "
@@ -152,7 +155,9 @@ def test_channel_message_map_rejects_foreign_chat_message_id(db_conn, rls_tenant
 
             # Updating a same-tenant mapping to point at a foreign message must fail.
             cur.execute("SAVEPOINT sp_foreign_map_update")
-            with pytest.raises((psycopg2.errors.InsufficientPrivilege, psycopg2.errors.CheckViolation)):
+            with pytest.raises(
+                (psycopg2.errors.InsufficientPrivilege, psycopg2.errors.CheckViolation)
+            ):
                 cur.execute(
                     "UPDATE channel_message_map SET chat_message_id = %s WHERE id = %s",
                     (foreign_msg_id, own_map_id),
