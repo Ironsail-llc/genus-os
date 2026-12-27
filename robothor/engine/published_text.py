@@ -16,6 +16,7 @@ from robothor.engine.manifest_store import ManifestError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from pathlib import Path
 
     from robothor.engine.text_history import Version
 
@@ -31,6 +32,17 @@ class HistoryRecoveryError(ManifestError):
         super().__init__(
             423, "This edit needs review. Ask a workspace administrator to check the saved history."
         )
+
+
+@contextmanager
+def locked_directory(directory: Path) -> Iterator[None]:
+    """Hold one filesystem lock through a complete read, modify and write."""
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 class PublishedTextHistory(history.TextHistory):
@@ -50,12 +62,8 @@ class PublishedTextHistory(history.TextHistory):
             elif not directory.exists():
                 yield False
                 return
-            fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+            with locked_directory(directory):
                 yield True
-            finally:
-                os.close(fd)
 
     def reconcile(
         self,

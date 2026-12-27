@@ -6,10 +6,11 @@ keeps the same history no matter which agent's page the operator opened.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -17,7 +18,7 @@ from robothor.engine import manifest_store as store
 from robothor.engine import operator_access, skills
 from robothor.engine.config import load_agent_config
 from robothor.engine.manifest_store import ManifestError
-from robothor.engine.published_text import PublishedTextHistory
+from robothor.engine.published_text import PublishedTextHistory, locked_directory
 from robothor.engine.text_history import (
     as_read_back,
     file_time,
@@ -27,6 +28,9 @@ from robothor.engine.text_history import (
 from robothor.engine.tools.registry import get_registry
 from robothor.plugins.overview import workspace_assets
 from robothor.templates.safety import TemplateSecurityError, contained_path
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 class SkillEdit(BaseModel):
@@ -72,6 +76,31 @@ def _history_path(name: str, filename: str) -> Path:
 
 
 HISTORY = PublishedTextHistory("skill", _history_path, lambda said: {})
+
+
+@contextmanager
+def editing(name: str, *, create: bool = False) -> Iterator[bool]:
+    """Share the same lock with authoring tools even before a first staff edit.
+
+    The root is stable when a whole skill is archived. A lock on a revision
+    file or the skill directory would move out of the way during the rename.
+    """
+    root = skills.instance_skills_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    with locked_directory(root), HISTORY.editing(name, create=create) as stored:
+        yield stored
+
+
+@contextmanager
+def authoring(name: str) -> Iterator[None]:
+    """Finish a prior staff edit before another writer can replace its body."""
+    with editing(name) as stored:
+        if stored:
+            definition = skills._parse_skill_file(_local(name, "SKILL.md"))
+            if not definition or definition.name != name:
+                raise ManifestError(422, "The saved skill could not be read.")
+            HISTORY.reconcile(name, definition.content, recover=skills.confirm_instance_revision)
+        yield
 
 
 @dataclass(frozen=True)
@@ -203,7 +232,7 @@ def read(agent_id: str, name: str) -> dict[str, Any]:
     entry = _entry(agent_id, name)
     if entry.source != "instance":
         return entry.detail()
-    with HISTORY.editing(name) as locked:
+    with editing(name) as locked:
         entry = _editable(agent_id, name)
         if locked:
             _recover(entry)
@@ -219,7 +248,7 @@ def _editable(agent_id: str, name: str) -> Entry:
 
 def history(agent_id: str, name: str) -> dict[str, Any]:
     _editable(agent_id, name)
-    with HISTORY.editing(name) as locked:
+    with editing(name) as locked:
         if locked:
             _recover(_editable(agent_id, name))
         rows = list(HISTORY.versions(name))
@@ -229,7 +258,7 @@ def history(agent_id: str, name: str) -> dict[str, Any]:
 def save(agent_id: str, name: str, change: SkillWrite) -> dict[str, Any]:
     # Never create directories for an unassigned or managed skill.
     _editable(agent_id, name)
-    with HISTORY.editing(name, create=True):
+    with editing(name, create=True):
         entry = _editable(agent_id, name)
         _recover(entry)
         original = entry.original
