@@ -776,6 +776,33 @@ takeover, not an extension, and **the refusal is all-or-nothing**: a package
 declaring one reserved name loses every service it registered. A package
 reaching for `memory` has shown what it is willing to do.
 
+### Team knowledge
+
+An installed service named `team_knowledge_v1` can expose the team's
+documents to owners and admins in the agent's tenant. It is a synchronous
+callable. The engine calls it off the event loop, using the verified
+`tenant_id`, the human `actor`, one `action` and a `params` dictionary.
+A provider must reject a tenant it does not serve. Give the service the
+same backing store and version history as any existing teaching tool.
+
+| Action | Parameters | Successful response body |
+|---|---|---|
+| `list` | `q`, `include_removed`, `cursor`, `limit` | `items` and nullable `next_cursor` |
+| `read`, `history` | `id` | Full `item`, or `versions` newest first |
+| `create` | `title`, `body`, `staff_only`, `reason` | Saved `item` |
+| `update` | Create fields plus `id`, `expected_version` | Saved `item` |
+| `remove`, `restore` | `id`, `expected_version`, `reason`, plus `version` for restore | Saved `item` |
+
+Return a dictionary with `status` and `body`. Use 200, or 201 for a new
+entry. A saved item includes its original identifier, a positive integer
+version, title, full body, audience, removal state, actor and update time.
+Use `kind: taught` for entries the service edits. For entries maintained
+elsewhere return a list summary with `kind: external` and a `source_url`
+pointing to their own editor. Do not mirror personal conversation history
+or allow local writes to an external source. A conflicting version returns
+409. A refusal returns 403. A failed or incomplete receipt is never retried
+by the bridge. Check the current version before attempting another save.
+
 ## Reloading without a restart
 
 `systemctl reload robothor-engine` (SIGHUP) re-reads installed plugins in
