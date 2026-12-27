@@ -63,7 +63,7 @@ function safeLink(url: string | null | undefined): string | null {
 function fullItem(value: unknown): value is KnowledgeItem {
   if (!value || typeof value !== "object") return false;
   const item = value as Partial<KnowledgeItem>;
-  return typeof item.id === "string" && item.kind === "taught" &&
+  return typeof item.id === "string" && item.id.length > 0 && item.kind === "taught" &&
     typeof item.title === "string" && typeof item.body === "string" &&
     typeof item.version === "number" && Number.isSafeInteger(item.version) && item.version > 0 &&
     typeof item.removed === "boolean" && typeof item.staff_only === "boolean";
@@ -231,9 +231,11 @@ export function KnowledgeView({
         if (res.status === 409 && selected) {
           const latest = await fetch(`${BASE}/${encodeURIComponent(selected.id)}`, { cache: "no-store" });
           const found = latest.ok ? ((await latest.json()) as { item?: unknown }).item : null;
-          if (fullItem(found)) {
+          if (fullItem(found) && found.id === selected.id) {
             setConflict(found);
-            setError(`${message}. Review the current version before saving again.`);
+            const detail = message.trimEnd();
+            const end = /[.!?]$/.test(detail) ? "" : ".";
+            setError(`${detail}${end} Review the current version before saving again.`);
           } else {
             setUncertain(true);
             setError("This document changed, but the current version could not be loaded. Keep your draft and reload the page before another write.");
@@ -249,7 +251,7 @@ export function KnowledgeView({
         return;
       }
       const item = ((await res.json()) as { item?: unknown }).item;
-      if (!fullItem(item)) {
+      if (!fullItem(item) || (selected && item.id !== selected.id)) {
         setUncertain(true);
         setError("The change may have saved, but the full document was not returned. Keep your draft and reload before another write.");
         return;

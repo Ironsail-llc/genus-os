@@ -800,10 +800,24 @@ history. Keep affected entries available for inspection. The service must
 reject conflicting writes until the records have been reconciled.
 
 Return a dictionary with `status` and `body`. Use 200, or 201 for a new
-entry. A saved item includes its original identifier, a positive integer
-version, title, full body, audience, removal state, actor and update time.
-Use `kind: taught` for entries the service edits. For entries maintained
-elsewhere return a list summary with `kind: external` and a `source_url`
+entry. For reads and successful writes, return a full `item`. The engine
+checks these fields before acknowledging a change.
+
+| Field | Value |
+| --- | --- |
+| `id` | Nonempty string, identical to the requested ID for an existing document |
+| `kind` | `taught` |
+| `version` | Integer from 1 through 9,007,199,254,740,991 |
+| `title` and `body` | Strings with the title and full text |
+| `staff_only` and `removed` | Booleans for audience and removal state |
+
+For attribution include `updated_by` (stable actor ID), `updated_at`
+(ISO 8601 timestamp) and `source` (`knowledge_page` or `chat`). The
+dashboard shows unknown values when a legacy record lacks attribution.
+History rows carry the version, title, body, both booleans, attribution
+and the editor's `reason`. List summaries include an `excerpt` in place
+of the full body. For entries maintained elsewhere return a list
+summary with `kind: external` and a `source_url`
 pointing to their own editor. Do not mirror personal conversation history
 or allow local writes to an external source. A conflicting version returns
 409. A refusal returns 403. A failed or incomplete receipt is never retried

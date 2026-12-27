@@ -72,13 +72,31 @@ def _invoke(tenant: str, call: KnowledgeCall) -> JSONResponse:
             body = {"detail": "Access to this knowledge was denied."}
         if status not in {200, 201, 400, 403, 404, 409, 422, 503} or not isinstance(body, dict):
             raise ValueError("Invalid knowledge response")
-        if status in (200, 201) and call.action in {"create", "update", "remove", "restore"}:
+        if status in (200, 201) and call.action in {
+            "read",
+            "create",
+            "update",
+            "remove",
+            "restore",
+        }:
             item = body.get("item")
             if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
                 raise ValueError("Missing knowledge receipt")
             version = item.get("version")
-            if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            if (
+                not isinstance(version, int)
+                or isinstance(version, bool)
+                or not 1 <= version < 2**53
+            ):
                 raise ValueError("Invalid knowledge version")
+            if (
+                item.get("kind") != "taught"
+                or not isinstance(item.get("title"), str)
+                or not isinstance(item.get("body"), str)
+                or not isinstance(item.get("removed"), bool)
+                or not isinstance(item.get("staff_only"), bool)
+            ):
+                raise ValueError("Incomplete knowledge document")
             if call.action != "create" and item["id"] != call.params.get("id"):
                 raise ValueError("Wrong entry in knowledge receipt")
         if status in (200, 201):
