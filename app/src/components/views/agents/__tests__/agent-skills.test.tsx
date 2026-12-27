@@ -159,6 +159,27 @@ describe("AgentSkills", () => {
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
   });
 
+  it("recognizes a saved draft after an uncertain response", async () => {
+    let current = CURRENT;
+    respond({
+      [`GET ${BASE}/local-guide`]: () => ({ body: current }),
+      [`PUT ${BASE}/local-guide`]: (body) => {
+        current = { ...CURRENT, text: body?.text ?? "", read_stamp: "stamp-2" };
+        return { status: 504, body: { detail: "Timeout" } };
+      },
+    });
+    render(<AgentSkills agentId="example-agent" />);
+    fireEvent.click(await screen.findByText("local-guide"));
+    fireEvent.change(await screen.findByTestId("agent-skill-text"), { target: { value: "My draft." } });
+    fireEvent.change(screen.getByTestId("agent-skill-reason"), { target: { value: "Reviewed" } });
+    fireEvent.click(screen.getByTestId("agent-skill-save"));
+    fireEvent.click(await screen.findByText("Reload current skill"));
+    expect(await screen.findByTestId("agent-skill-saved")).toHaveTextContent(/current skill matches/i);
+    expect(screen.getByTestId("agent-skill-text")).toHaveValue("My draft.");
+    expect(screen.getByTestId("agent-skill-save")).toBeDisabled();
+    expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
+  });
+
   it("lists scoped skills and marks packaged sources read-only", async () => {
     respond();
     render(<AgentSkills agentId="example-agent" />);

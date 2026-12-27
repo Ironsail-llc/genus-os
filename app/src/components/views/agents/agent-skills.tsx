@@ -79,6 +79,7 @@ export function AgentSkills({ agentId }: { agentId: string }) {
   const [notice, setNotice] = useState<string | null>(null);
   const request = useRef(0);
   const retainDraft = useRef(false);
+  const uncertainWrite = useRef<{ stamp: string; before: string; expected: string } | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -107,8 +108,25 @@ export function AgentSkills({ agentId }: { agentId: string }) {
         const found: unknown = await response.json();
         if (!validDetail(found) || found.name !== selected) throw new Error("The skill could not be read.");
         if (request.current === serial) {
+          const attempted = retainDraft.current ? uncertainWrite.current : null;
+          if (attempted && (found.read_stamp !== attempted.stamp || found.text !== attempted.before)) {
+            uncertainWrite.current = null;
+            retainDraft.current = false;
+            setWriteUncertain(false);
+            setError(null);
+            if (found.text !== attempted.expected) {
+              setNewer(found);
+              return;
+            }
+            setDetail(found);
+            setText((draft) => draft === attempted.expected || draft === attempted.before ? found.text : draft);
+            setCompared(null);
+            setNotice("The current skill matches your requested change.");
+            return;
+          }
           setDetail(found);
           if (!retainDraft.current) setText(found.text);
+          uncertainWrite.current = null;
           retainDraft.current = false;
           setWriteUncertain(false);
           setError(null);
@@ -154,6 +172,7 @@ export function AgentSkills({ agentId }: { agentId: string }) {
     setNewer(null);
     setWriteUncertain(false);
     retainDraft.current = false;
+    uncertainWrite.current = null;
     setError(null);
     setNotice(null);
   }
@@ -198,6 +217,7 @@ export function AgentSkills({ agentId }: { agentId: string }) {
         throw new Error("The save response could not be verified. Reload the skill before editing again.");
       }
       setDetail(saved);
+      uncertainWrite.current = null;
       setText(saved.text);
       setReason("");
       setNewer(null);
@@ -206,6 +226,8 @@ export function AgentSkills({ agentId }: { agentId: string }) {
     } catch (cause) {
       setWriteUncertain(true);
       retainDraft.current = true;
+      uncertainWrite.current = { stamp: detail.read_stamp, before: detail.text,
+        expected: (restoredFrom?.text ?? text).trim().replace(/\r\n?/g, "\n") };
       setError(cause instanceof Error ? cause.message : "The skill could not be saved.");
     } finally {
       setBusy(false);
