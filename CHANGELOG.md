@@ -1,3 +1,22 @@
+## [1.160.0](https://github.com/Ironsail-llc/genus-os/compare/v1.159.0...v1.160.0) (2026-12-27)
+
+### Features
+
+* **memory:** review frozen evaluation evidence offline (GEN-1470) ([#1070](https://github.com/Ironsail-llc/genus-os/issues/1070)) ([88739cb](https://github.com/Ironsail-llc/genus-os/commit/88739cb4b8a854e6d439b07850250c7c0db46c09))
+
+### Bug Fixes
+
+* **engine:** batch tenant scope, tie-break and cache fixes (GEN-1469) ([#1084](https://github.com/Ironsail-llc/genus-os/issues/1084)) ([7c987fe](https://github.com/Ironsail-llc/genus-os/commit/7c987fe53961d3be9e97023346c0dfc673c11518)), closes [#1081](https://github.com/Ironsail-llc/genus-os/issues/1081) [#1083](https://github.com/Ironsail-llc/genus-os/issues/1083) [#1080](https://github.com/Ironsail-llc/genus-os/issues/1080)
+* **rls:** enforce RLS on chat_messages and channel map (GEN-1485) ([#1082](https://github.com/Ironsail-llc/genus-os/issues/1082)) ([a969f26](https://github.com/Ironsail-llc/genus-os/commit/a969f26d42764d721c4ebc07439dbeb54593f155))
+
+### Performance Improvements
+
+* **llm:** cache and coalesce repeated query embeddings (GEN-1484) ([#1071](https://github.com/Ironsail-llc/genus-os/issues/1071)) ([067b648](https://github.com/Ironsail-llc/genus-os/commit/067b648cdc9cac6d75c416bf8b200680dea99fc3))
+
+### Tests
+
+* **memory:** fix the UTC clock for drift evidence (GEN-1472) ([#1079](https://github.com/Ironsail-llc/genus-os/issues/1079)) ([e401a05](https://github.com/Ironsail-llc/genus-os/commit/e401a056557efb89d1bf81ecdc66a375efef832b))
+
 ## [1.159.0](https://github.com/Ironsail-llc/genus-os/compare/v1.158.1...v1.159.0) (2026-12-26)
 
 ### Features
