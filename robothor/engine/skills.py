@@ -35,6 +35,7 @@ _skills_cache: tuple[tuple[float, tuple[str, ...]], dict[str, SkillDefinition]] 
 
 _KEBAB_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,58}[a-z0-9])?$")
 _MAX_CONTENT_LEN = 10_000
+_SKILL_DOCUMENT = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -74,7 +75,7 @@ def _parse_skill_file(path: Path) -> SkillDefinition | None:
         return None
 
     # Parse YAML frontmatter (--- delimited)
-    match = re.match(r"^---\s*\n(.*?)\n---\s*\n?(.*)", text, re.DOTALL)
+    match = _SKILL_DOCUMENT.match(text)
     if not match:
         logger.debug("No YAML frontmatter in %s", path)
         return None
@@ -1028,6 +1029,54 @@ def write_skill_file(
     _skills_cache = None
 
     return path
+
+
+def replace_instance_body(name: str, original: str, text: str, actor: str, reason: str) -> None:
+    """Replace only the body of an operator-verified instance skill.
+
+    Keep the original frontmatter byte-for-byte, including fields unknown
+    to this engine. State (usage counters) has its own file and writer.
+    """
+    from robothor.engine.manifest_store import ManifestError, write_atomically
+
+    global _skills_cache
+    path = _skill_write_path(name)
+    meta = read_skill_meta(name, base=instance_skills_dir())
+    if not meta or not is_instance_skill_meta(meta):
+        raise ManifestError(403, "This is not an editable instance skill.")
+    parsed = _SKILL_DOCUMENT.match(original)
+    if not parsed or original != path.read_text(encoding="utf-8"):
+        raise ManifestError(409, "This skill changed. Reopen it before saving.")
+    version = int(meta.get("revision", 1))
+    when = datetime.now(UTC).isoformat()
+    previous = {k: v for k, v in meta.items() if k not in RUNTIME_STATE_KEYS}
+    revisions = [
+        *previous.get("revision_history", []),
+        {
+            "revision": version,
+            "date": when,
+            "actor": actor,
+            "content_hash": _content_hash(parsed.group(2).strip()),
+            "reason": reason,
+        },
+    ]
+    edited = {
+        **previous,
+        "content_hash": _content_hash(text),
+        "revision": version + 1,
+        "last_revised_by": actor,
+        "last_revised_at": when,
+        "revision_history": revisions,
+    }
+    content = original[: parsed.start(2)] + text + "\n"
+    write_atomically(path, content)
+    try:
+        write_skill_meta(name, edited)
+    except Exception:
+        write_atomically(path, original)
+        raise
+    finally:
+        _skills_cache = None
 
 
 def increment_usage(name: str, base: Path | None = None) -> None:

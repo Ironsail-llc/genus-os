@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 # module's globals, and a function-local import answered 422 to every caller.
 from fastapi import APIRouter, HTTPException, Request
 
-from robothor.engine import manifest_listing
+from robothor.engine import admin_skills, manifest_listing
 from robothor.engine import manifest_store as store
 from robothor.engine import manifest_validation as validation
 from robothor.engine import operator_instructions as standing
@@ -341,4 +341,5 @@ def register(app: FastAPI, scheduler: Any = None, runner: Any = None) -> None:
         return {"manifests": list(scan.manifests), "broken": _broken(scan)}
 
     standing.add_routes(router, scheduler)
+    admin_skills.add_routes(router, scheduler)
     app.include_router(router)
