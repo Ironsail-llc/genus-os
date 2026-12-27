@@ -182,7 +182,7 @@ def _cleanup_table(
     if action == "delete" and set_clause:
         raise ValueError("set_clause is only valid with action='update'")
 
-    from robothor.db.connection import get_connection
+    from robothor.db.connection import get_connection, read_every_tenant_in_transaction
 
     where = f"{timestamp_col} < NOW() - make_interval(days => {int(days)})"
     if extra_where:
@@ -197,6 +197,9 @@ def _cleanup_table(
     total = 0
     with get_connection() as conn:
         while True:
+            # A commit ends the transaction-local widening, so restore it for
+            # each batch. One engine must also prune rows of child tenants.
+            read_every_tenant_in_transaction(conn)
             cur = conn.cursor()
             cur.execute(statement, (batch_size,))
             batch_affected = cur.rowcount

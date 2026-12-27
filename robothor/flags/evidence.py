@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Literal
 
 import psycopg2
 
-from robothor.db.connection import get_connection
+from robothor.db.connection import get_connection, read_every_tenant_in_transaction
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -274,6 +274,7 @@ def verdict(name: str, mode: str) -> Verdict:
     """
     src = EVIDENCE_SOURCES[name]
     with get_connection() as conn, conn.cursor() as cur:
+        read_every_tenant_in_transaction(conn)
         cur.execute("SELECT to_regclass(%s)", (f"public.{src.table}",))
         (regclass,) = cur.fetchone()
         if regclass is None:

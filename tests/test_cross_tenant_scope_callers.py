@@ -46,6 +46,10 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     # Reached only through target_scope / run_handler / a dry run's read, each
     # behind cross_tenant.admit (pinned in EXPECTED_CROSS_TENANT).
     "robothor/engine/tools/cross_tenant.py::_scope": 1,
+    # Post-condition readback runs in the admitted target scope, while its
+    # evidence row belongs to the calling run. Dispatch records that run's
+    # source tenant before entering the target scope.
+    "robothor/engine/tools/verification.py::_record": 1,
     # The rollup reads each tenant it is GIVEN in that tenant's scope; its
     # engine caller (handlers/org.py) passes cross_tenant.reachable_tenants.
     "robothor/tenancy/rollup.py::tenant_rollup": 1,

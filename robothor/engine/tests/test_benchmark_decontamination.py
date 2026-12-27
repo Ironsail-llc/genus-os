@@ -857,6 +857,15 @@ class TestTheRlsWideningCallersArePinned:
         # runs, so the exclusion would silently pass every sandbox event.
         "robothor/engine/detectors.py::check_tool_outage",
         "robothor/engine/tracking.py::get_agent_stats",
+        # The daily sweep is appliance-wide, including child tenants without
+        # their own engine. Each batch reopens the transaction-local scope.
+        "robothor/engine/retention.py::_cleanup_table",
+        # The operator's flag verdict is an appliance-wide control view.
+        "robothor/flags/evidence.py::verdict",
+        # These bridge routes are root-only, including the stats helper used
+        # solely after the root audit scope check.
+        "crm/bridge/routers/audit.py::get_guardrail_events",
+        "crm/bridge/routers/audit.py::_get_guardrail_stats",
         # Operator-only (`genus tenant move-account`): moving an account changes
         # its rows' tenant, so the transaction must see the source tenant's rows
         # and write the target's. A connection bound to either tenant would see
@@ -882,7 +891,8 @@ class TestTheRlsWideningCallersArePinned:
 
         root = Path(__file__).resolve().parents[2]
         found: set[str] = set()
-        for path in sorted(root.rglob("*.py")):
+        bridge_routers = root.parent / "crm" / "bridge" / "routers"
+        for path in sorted((*root.rglob("*.py"), *bridge_routers.rglob("*.py"))):
             if "/tests/" in str(path) or path.name.startswith("test_"):
                 continue
             try:

@@ -408,11 +408,14 @@ connection already checked out.
     tenant, so a query bound to the owning tenant cannot see the fleet's own
     benchmark traffic at all — ``/costs`` reported ``benchmark_cost_usd =
     0.0`` and the decontamination rollout's observe rung went silent.
-    Widening the WHERE clause alone does not fix that: RLS filters the rows
-    before the predicate is reached. Use it only for a query already
-    restricted to rows no tenant owns in the ordinary sense, or for an
-    operator action that must span tenants by definition. Deliberately not
-    suppressed on error: a query that believes it can see every tenant and
+    The daily retention sweep widens each batch so child tenants without
+    their own engine still have expired rows pruned. The operator's flag
+    verdict and root-only guardrail audit readers widen for an appliance-wide
+    control view. Widening the WHERE clause alone does not fix that: RLS
+    filters the rows before the predicate is reached. Use it only for a query
+    already restricted to rows no tenant owns in the ordinary sense, or for
+    an operator action or maintenance sweep that must span tenants. Deliberately
+    not suppressed on error: a query that believes it can see every tenant and
     cannot returns a wrong number silently.
 
 ``with unbound_scope():`` — every connection CHECKED OUT inside the block.

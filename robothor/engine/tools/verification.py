@@ -37,6 +37,8 @@ import asyncio
 import json
 import logging
 from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -44,11 +46,24 @@ from robothor.engine.feature_flags import tool_verify_mode
 from robothor.engine.tools.constants import CALENDAR_CREATE_TOOLS, MAIL_SEND_TOOLS
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
     from robothor.engine.tools.dispatch import ToolContext
 
 logger = logging.getLogger(__name__)
+
+_source_evidence_tenant: ContextVar[str | None] = ContextVar("source_evidence_tenant", default=None)
+
+
+@contextmanager
+def source_evidence_scope(tenant_id: str) -> Iterator[None]:
+    """Keep a cross-tenant readback's evidence attached to the calling run."""
+    token = _source_evidence_tenant.set(tenant_id)
+    try:
+        yield
+    finally:
+        _source_evidence_tenant.reset(token)
+
 
 GUARDRAIL_NAME = "tool_postconditions"
 
@@ -169,14 +184,19 @@ async def _record(
     detail.setdefault("tool", tool_name)
     detail.setdefault("agent_id", ctx.agent_id)
     try:
-        await asyncio.to_thread(
-            _insert_evidence,
-            run_id=ctx.run_id,
-            kind=outcome.kind,
-            reference=outcome.reference or tool_name,
-            verified=outcome.verified,
-            detail=detail,
-        )
+        from robothor.db.connection import tenant_scope
+
+        source_tenant = _source_evidence_tenant.get()
+        scope = tenant_scope(source_tenant) if source_tenant is not None else nullcontext()
+        with scope:
+            await asyncio.to_thread(
+                _insert_evidence,
+                run_id=ctx.run_id,
+                kind=outcome.kind,
+                reference=outcome.reference or tool_name,
+                verified=outcome.verified,
+                detail=detail,
+            )
     except Exception as exc:  # noqa: BLE001
         logger.debug("tool verification: evidence write failed: %s", exc)
 

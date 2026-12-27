@@ -7,9 +7,8 @@ import uuid
 import psycopg2
 import pytest
 
-from tests.rls_app_role import app_role  # noqa: F401 - pytest fixture
-
 pytestmark = pytest.mark.integration
+pytest_plugins = ["tests.rls_app_role"]
 
 AGENT_CHILDREN = {
     "agent_run_steps": "step_number, step_type",
@@ -76,6 +75,35 @@ def test_app_role_reads_only_the_parent_runs_tenant(db_conn, runs):
         cur.execute("RESET ROLE")
 
 
+def test_every_run_child_forces_row_level_security(db_conn):
+    with db_conn.cursor() as cur:
+        for table in (*AGENT_CHILDREN, "workflow_run_steps"):
+            cur.execute(
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = %s",
+                (table,),
+            )
+            assert cur.fetchone() == (True, True), table
+
+
+def test_child_visibility_follows_a_parent_tenant_move(db_conn, runs):
+    names, ids, workflows = runs
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE agent_runs SET tenant_id = %s WHERE id = %s", (names["b"], ids["a"]))
+        cur.execute(
+            "UPDATE workflow_runs SET tenant_id = %s WHERE id = %s", (names["b"], workflows["a"])
+        )
+        cur.execute("SET ROLE robothor_app")
+        cur.execute("SELECT set_config('app.tenant_id', %s, true)", (names["a"],))
+        for table in (*AGENT_CHILDREN, "workflow_run_steps"):
+            cur.execute(f"SELECT count(*) FROM {table}")
+            assert cur.fetchone()[0] == 0, table
+        cur.execute("SELECT set_config('app.tenant_id', %s, true)", (names["b"],))
+        for table in (*AGENT_CHILDREN, "workflow_run_steps"):
+            cur.execute(f"SELECT count(*) FROM {table}")
+            assert cur.fetchone()[0] == 2, table
+        cur.execute("RESET ROLE")
+
+
 @pytest.mark.parametrize("table", [*AGENT_CHILDREN, "workflow_run_steps"])
 def test_app_role_cannot_insert_under_another_tenants_run(db_conn, runs, table):
     names, ids, workflows = runs
@@ -92,6 +120,23 @@ def test_app_role_cannot_insert_under_another_tenants_run(db_conn, runs, table):
                 (foreign_run,),
             )
         cur.execute("ROLLBACK TO SAVEPOINT foreign_child")
+        cur.execute("RESET ROLE")
+
+
+@pytest.mark.parametrize("table", [*AGENT_CHILDREN, "workflow_run_steps"])
+def test_app_role_cannot_move_or_delete_another_tenants_child(db_conn, runs, table):
+    names, ids, workflows = runs
+    own_run = workflows["a"] if table == "workflow_run_steps" else ids["a"]
+    foreign_run = workflows["b"] if table == "workflow_run_steps" else ids["b"]
+    with db_conn.cursor() as cur:
+        cur.execute("SET ROLE robothor_app")
+        cur.execute("SELECT set_config('app.tenant_id', %s, true)", (names["a"],))
+        cur.execute("SAVEPOINT foreign_child")
+        with pytest.raises(psycopg2.Error):
+            cur.execute(f"UPDATE {table} SET run_id = %s WHERE run_id = %s", (foreign_run, own_run))
+        cur.execute("ROLLBACK TO SAVEPOINT foreign_child")
+        cur.execute(f"DELETE FROM {table} WHERE run_id = %s", (foreign_run,))
+        assert cur.rowcount == 0, table
         cur.execute("RESET ROLE")
 
 
@@ -140,4 +185,33 @@ def test_retention_prunes_child_rows_in_every_tenant(db_conn, runs, app_role):
     with db_conn.cursor() as cur:
         cur.execute("UPDATE agent_run_steps SET created_at = now() - interval '31 days'")
     with app_role():
-        assert _cleanup_table("agent_run_steps", days=30, timestamp_col="created_at") == 2
+        assert _cleanup_table("agent_run_steps", days=30, timestamp_col="created_at", batch_size=1) == 2
+
+
+def test_cross_tenant_readback_writes_evidence_under_source_run(db_conn, runs, app_role):
+    import asyncio
+
+    from robothor.db.connection import tenant_scope
+    from robothor.engine.tools.dispatch import ToolContext
+    from robothor.engine.tools.verification import (
+        VerificationOutcome,
+        _record,
+        source_evidence_scope,
+    )
+
+    names, ids, _ = runs
+    ctx = ToolContext(agent_id="example-agent", run_id=ids["a"], tenant_id=names["b"])
+    with source_evidence_scope(names["a"]), tenant_scope(names["b"]):
+        asyncio.run(
+            _record(
+                ctx,
+                "example_tool",
+                VerificationOutcome(reference="example", verified=True, kind="test-evidence"),
+            )
+        )
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "SELECT count(*) FROM agent_run_evidence WHERE run_id = %s AND kind = 'test-evidence'",
+            (ids["a"],),
+        )
+        assert cur.fetchone()[0] == 1

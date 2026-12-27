@@ -252,15 +252,15 @@ def get_guardrail_events(
 ) -> dict[str, Any]:
     """Query guardrail events.
 
-    Root operator or root auditor, at home: ``agent_guardrail_events`` carries
-    no tenant, so there is no per-tenant slice of it to hand a child tenant's
-    admin — but it is an audit read, and the platform's auditor keeps it.
+    Root operator or root auditor, at home: events inherit their parent run's
+    tenant. The appliance-wide audit view is available only after the root gate.
     """
     require_root_audit_reader(request)
     try:
-        from robothor.db.connection import get_connection
+        from robothor.db.connection import get_connection, read_every_tenant_in_transaction
 
         with get_connection() as conn:
+            read_every_tenant_in_transaction(conn)
             cur = conn.cursor()
 
             query = (
@@ -316,8 +316,8 @@ def get_audit_stats(
 ) -> dict[str, Any]:
     """Aggregated audit statistics for the given time window.
 
-    The audit half is the caller's ``audit_scope``. The guardrail half has no
-    tenant column, so only an unrestricted (root, at home) reader is shown it.
+    The audit half is the caller's ``audit_scope``. The guardrail half is
+    widened only for an unrestricted (root, at home) reader.
     """
     require_tenant_audit_reader(request)
     tenants = audit_scope(request.state.auth)
@@ -340,11 +340,12 @@ def get_audit_stats(
 
 
 def _get_guardrail_stats(hours: int) -> dict[str, Any]:
-    """Get guardrail event statistics for the given time window."""
+    """Get appliance-wide guardrail statistics after the root audit gate."""
     try:
-        from robothor.db.connection import get_connection
+        from robothor.db.connection import get_connection, read_every_tenant_in_transaction
 
         with get_connection() as conn:
+            read_every_tenant_in_transaction(conn)
             cur = conn.cursor()
 
             cur.execute(
