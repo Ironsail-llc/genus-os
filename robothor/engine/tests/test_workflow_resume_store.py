@@ -241,6 +241,7 @@ def _marker(dsn: str, run_id: str) -> dict:
 
 def _drop(dsn: str, tenant: str) -> None:
     with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM agent_runs WHERE tenant_id=%s", (tenant,))
         cur.execute(
             "DELETE FROM workflow_run_steps WHERE run_id IN "
             "(SELECT id FROM workflow_runs WHERE tenant_id=%s)",
