@@ -205,7 +205,9 @@ describe("Knowledge", () => {
     fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Shift notes" } });
     fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Check the queue." } });
     fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "New process" } });
-    fireEvent.click(screen.getByRole("checkbox", { name: /staff only/i }));
+    const audience = screen.getByRole("checkbox", { name: /staff only/i });
+    expect(audience).toHaveAccessibleDescription(/agents can still retrieve/i);
+    fireEvent.click(audience);
     fireEvent.click(screen.getByRole("button", { name: /^create$/i }));
     await waitFor(() =>
       expect(calls).toContainEqual({
