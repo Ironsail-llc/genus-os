@@ -64,11 +64,13 @@ async def put_operator_instructions(
     agent_id = manifests._safe_id(agent_id)
     restored = _stamp(body.restored_from) if body.restored_from is not None else None
     details: dict[str, Any] = {"chars": len(body.text), "restored_from": restored}
-    payload = {
+    payload: dict[str, Any] = {
         "text": body.text,
         "read_stamp": body.read_stamp,
         "actor": operator.removeprefix("operator:"),
     }
+    if restored is not None:
+        payload["restored_from"] = restored
     path = manifests._engine_path(agent_id, _ACTION)
     result = await manifests._forward_write(
         request, EVENT, agent_id, "PUT", path, payload, **details

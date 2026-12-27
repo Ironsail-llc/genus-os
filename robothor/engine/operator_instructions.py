@@ -60,11 +60,9 @@ class OperatorTextRequest(BaseModel):
     restored_from: str | None = None
 
 
-class OperatorWriteRequest(BaseModel):
+class OperatorWriteRequest(OperatorTextRequest):
     """What the engine is sent: the same, and the operator the bridge names."""
 
-    text: str
-    read_stamp: str = ""
     actor: str = ""
 
 
@@ -179,7 +177,13 @@ def read_operator_version(agent_id: object, stamp: object) -> dict[str, Any]:
 
 
 def write_operator(
-    agent_id: object, text: str, actor: str, *, reason: str = "", written_from: str | None = None
+    agent_id: object,
+    text: str,
+    actor: str,
+    *,
+    reason: str = "",
+    written_from: str | None = None,
+    restored_from: str | None = None,
 ) -> dict[str, Any]:
     """Save the standing instructions, keeping what they replace.
 
@@ -204,6 +208,8 @@ def write_operator(
             "these standing instructions changed since they were read, so nothing was "
             "saved: read them again (read_agent_instructions) before you change them",
         )
+        if restored_from is not None and HISTORY.read(agent_id, restored_from)["text"] != text:
+            raise ManifestError(422, "These instructions do not match the selected version.")
         HISTORY.replace(
             agent_id,
             current,
@@ -242,13 +248,21 @@ def check_prompt_limit(agent_id: str, text: str) -> None:
 
 
 def save(
-    agent_id: object, text: str, actor: str, *, reason: str = "", written_from: str | None = None
+    agent_id: object,
+    text: str,
+    actor: str,
+    *,
+    reason: str = "",
+    written_from: str | None = None,
+    restored_from: str | None = None,
 ) -> dict[str, Any]:
     """:func:`write_operator` for an agent that exists and can still run with it."""
     agent_id, _ = store.require_manifest(agent_id)
     if len(text) <= OPERATOR_MAX_CHARS:
         check_prompt_limit(agent_id, text)
-    return write_operator(agent_id, text, actor, reason=reason, written_from=written_from)
+    return write_operator(
+        agent_id, text, actor, reason=reason, written_from=written_from, restored_from=restored_from
+    )
 
 
 def pinned(scheduler: Any, agent_id: str) -> bool:
@@ -270,7 +284,12 @@ def pinned(scheduler: Any, agent_id: str) -> bool:
 async def _save(agent_id: str, body: OperatorWriteRequest, scheduler: Any) -> dict[str, Any]:
     # Without a stamp it is refused too: the page would overwrite what it never read.
     saved = await asyncio.to_thread(
-        save, agent_id, body.text, body.actor, written_from=body.read_stamp
+        save,
+        agent_id,
+        body.text,
+        body.actor,
+        written_from=body.read_stamp,
+        restored_from=body.restored_from,
     )
     return {**saved, "pinned": pinned(scheduler, saved["id"])}
 
