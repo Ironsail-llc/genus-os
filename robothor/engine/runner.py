@@ -773,7 +773,7 @@ class AgentRunner(
                     return build_warmth_preamble(
                         agent_config,
                         self.config.workspace,
-                        self.config.tenant_id,
+                        resolved_tenant,
                         accessible_tenant_ids=_accessible_tenants,
                     )
 
@@ -1081,7 +1081,7 @@ class AgentRunner(
                                 created_by_agent="engine",
                                 priority="normal",
                                 tags=[agent_id, trigger_type.value, "auto"],
-                                tenant_id=self.config.tenant_id,
+                                tenant_id=resolved_tenant,
                                 # This run is the agent's work on it: starting
                                 # the agent again through task.assigned is not.
                                 publish_assigned=False,
@@ -1397,7 +1397,7 @@ class AgentRunner(
                 reason = abort_reason or f"Stall watchdog: no progress for {stall_timeout}s"
                 logger.warning("Agent %s killed: %s", _sanitize(agent_id), _sanitize(reason))
                 session.record_error(reason)
-                spawn_post_stall_autodream(agent_id, self.config.tenant_id)
+                spawn_post_stall_autodream(agent_id, resolved_tenant)
                 return self._finish_run(
                     session.timeout(reason=reason),
                     trace=trace,
