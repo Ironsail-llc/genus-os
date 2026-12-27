@@ -1,0 +1,85 @@
+"""Labelled trajectory evidence must come from the delivered source step."""
+
+from __future__ import annotations
+
+from robothor.memory import eval_bench as bench
+from robothor.memory import eval_bench_data as data
+from robothor.memory import eval_diagnostics as diagnostics
+from robothor.memory import segments
+from robothor.secrets.redaction import redact
+
+
+def _question(step: str) -> data.BenchQuestion:
+    return data.BenchQuestion(
+        "trajectory-1:q",
+        "trajectory-1",
+        "causal-trace",
+        "What happened?",
+        "ready",
+        evidence_sessions=("trajectory-1",),
+        evidence_turns=(step,),
+        evidence_unit="step",
+    )
+
+
+def _pieces(step: str, *, turn: str = "trajectory-1#7a") -> list[dict[str, str]]:
+    split = segments._split_long(segments.Turn(7, "assistant", redact(step)))
+    return [
+        {"id": f"{turn}#{n}", "text": f"Assistant: {piece.text}"} for n, piece in enumerate(split)
+    ]
+
+
+def test_long_step_requires_every_piece_of_the_same_source_turn() -> None:
+    step = "[step-seven] Observation: " + " ".join(f"sample{i:04d}" for i in range(950))
+    items = _pieces(step)
+    assert len(items) > 1
+    assert bench.evidence_recall(_question(step), items) == 1.0
+    assert bench.evidence_recall(_question(step), items[:-1]) == 0.0
+    other_turn = [items[0], {**items[1], "id": "trajectory-1#8a#1"}]
+    assert bench.evidence_recall(_question(step), other_turn) == 0.0
+    assert (
+        diagnostics.classify_failure(
+            {
+                "score": 0,
+                "question_type": "causal-trace",
+                "evidence_recall": 1.0,
+                "answer_turns_complete": True,
+            }
+        )
+        == "answer_error"
+    )
+
+
+def test_redacted_step_counts_only_with_label_and_substantive_source_text() -> None:
+    step = (
+        "[step-seven] Observation: API_KEY=sk-ABCDEFGHIJKLMNOPQRST "
+        "The build status returned READY at 09:10 from the staging host."
+    )
+    items = _pieces(step)
+    assert "sk-ABC" not in items[0]["text"]
+    assert bench.evidence_recall(_question(step), items) == 1.0
+    assert (
+        bench.evidence_recall(
+            _question(step),
+            [
+                {"id": "trajectory-2#7a", "text": items[0]["text"]},
+            ],
+        )
+        == 0.0
+    )
+    generic = "[step-seven] Observation: API_KEY=sk-ABCDEFGHIJKLMNOPQRST"
+    assert bench.evidence_recall(_question(generic), _pieces(generic)) == 0.0
+
+
+def test_short_step_still_requires_whole_labelled_text() -> None:
+    step = "[step-seven] Observation: The repair returned READY at 09:10."
+    assert bench.evidence_recall(_question(step), _pieces(step)) == 1.0
+    assert (
+        bench.evidence_recall(
+            _question(step),
+            [
+                {"id": "trajectory-1#7a", "text": "Assistant: [step-seven] Observation: READY"},
+            ],
+        )
+        == 0.0
+    )
