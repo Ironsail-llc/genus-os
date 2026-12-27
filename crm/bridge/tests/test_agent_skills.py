@@ -368,3 +368,67 @@ def test_staff_history_resolves_names_but_keeps_stable_actor_on_disk(page, works
     assert history[0]["actor"] == "Alice"
     kept = workspace / "route-requests" / ".history" / (history[0]["stamp"] + ".json")
     assert "human-1" in kept.read_text()
+
+
+def test_an_interrupted_skill_publication_cannot_offer_an_unapplied_version(page, monkeypatch):
+    from robothor.engine import operator_skills
+
+    request = operator_skills.SkillWrite(
+        actor="human-1", read_stamp=_read(page)["read_stamp"], **CHANGE
+    )
+
+    def stop(*args, **kwargs):
+        raise SystemExit
+
+    with monkeypatch.context() as crash:
+        crash.setattr(skills, "replace_instance_body", stop)
+        with pytest.raises(SystemExit):
+            operator_skills.save("demo-agent", "route-requests", request)
+
+    assert _read(page)["text"] == ORIGINAL
+    assert CHANGE["text"] not in str(_read(page, DOC + "/history"))
+    assert _put(page, request.read_stamp).status_code == 200
+
+
+def test_an_applied_skill_retains_its_editor_and_undo_when_metadata_and_rollback_fail(
+    page, monkeypatch
+):
+    from robothor.engine import manifest_store
+
+    stamp = _read(page)["read_stamp"]
+    write = manifest_store.write_atomically
+
+    def refuse_undo(path, text, **kwargs):
+        if path.name == "SKILL.md" and ORIGINAL in text:
+            raise OSError("read-only")
+        write(path, text, **kwargs)
+
+    def unavailable(*args, **kwargs):
+        raise OSError("read-only")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(skills, "write_skill_meta", unavailable)
+        outage.setattr(manifest_store, "write_atomically", refuse_undo)
+        assert _put(page, stamp).status_code == 503
+
+    current = _read(page)
+    assert current["text"] == CHANGE["text"]
+    assert skills.get_skill_content("route-requests") == CHANGE["text"]
+    history = _read(page, DOC + "/history")["history"]
+    assert [(row["text"], row["actor"]) for row in history] == [
+        (CHANGE["text"], "human-1"),
+        (ORIGINAL, ""),
+    ]
+    assert history == _read(page, DOC + "/history")["history"]
+    assert skills.read_skill_meta("route-requests")["revision"] == 2
+    undo = {"restored_from": history[1]["stamp"], "reason": "Restore the original."}
+    assert _put(page, current["read_stamp"], undo).status_code == 200
+    assert skills.get_skill_content("route-requests") == ORIGINAL
+    assert skills.read_skill_meta("route-requests")["revision"] == 3
+
+
+def test_a_denial_cannot_create_a_history_directory(page, workspace):
+    assert _put(page, "123", url=URL + "/unrelated").status_code == 404
+    assert not (workspace / "unrelated" / ".history").exists()
+    assert _put(page, "123", url=URL + "/installed-check").status_code == 403
+    assert not (workspace / "installed-check" / ".history").exists()
