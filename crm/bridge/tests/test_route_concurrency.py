@@ -67,6 +67,15 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         ("GET", "/api/memory/entity/{name}"),
         ("POST", "/api/memory/search"),
         ("POST", "/api/memory/store"),
+        # Each knowledge request awaits the tenant engine. Mutations hand
+        # the synchronous audit write to a worker thread.
+        ("GET", "/api/knowledge"),
+        ("GET", "/api/knowledge/{entry_id}"),
+        ("GET", "/api/knowledge/{entry_id}/history"),
+        ("POST", "/api/knowledge"),
+        ("PUT", "/api/knowledge/{entry_id}"),
+        ("DELETE", "/api/knowledge/{entry_id}"),
+        ("POST", "/api/knowledge/{entry_id}/restore"),
         # The provider routes await the engine over HTTP — that is the whole
         # of what they do, so the event loop is where they belong. The
         # blocking parts they still own (the psycopg2 vault write, the
