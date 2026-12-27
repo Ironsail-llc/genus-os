@@ -344,6 +344,10 @@ def _mount_subsystem_routers(
 
     register_admin_tools(app)
 
+    from robothor.engine.admin_knowledge import register as register_admin_knowledge
+
+    register_admin_knowledge(app)
+
     # Remote tools: a parent tenant's agent running a tool a plugin here
     # declared remote. The plugins, the registry and the dispatch live in THIS
     # process, so the bridge forwards the parent's call here.

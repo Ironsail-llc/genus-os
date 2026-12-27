@@ -77,6 +77,7 @@ from routers.secrets import router as secrets_router
 from routers.settings import router as settings_router
 from routers.setup import router as setup_router
 from routers.system_health import router as system_health_router
+from routers.team_knowledge import router as team_knowledge_router
 from routers.telemetry import router as telemetry_router
 from routers.tenants import router as tenants_router
 from routers.users import router as users_router
@@ -216,6 +217,7 @@ app.include_router(memory_router)
 # is operator-only, where the subsystem proxy above is agent-reachable under
 # ``_memory_admin_scope``.
 app.include_router(memory_facts_router)
+app.include_router(team_knowledge_router)
 app.include_router(routines_router)
 app.include_router(notifications_router)
 app.include_router(tenants_router)
