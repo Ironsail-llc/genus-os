@@ -67,6 +67,29 @@ def test_missing_manifest_is_an_error(tmp_path: Path, monkeypatch, capsys) -> No
     assert json.loads(capsys.readouterr().out)["error"] == "structural manifest not installed"
 
 
+def test_manifest_corrupted_after_load_does_not_report_a_clean_audit(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    _source, manifest = _fixture(tmp_path)
+    monkeypatch.setattr(validate_structural_memory, "operator_workspace", lambda: tmp_path)
+    real_load = validate_structural_memory.StructuralManifestProvider.from_file
+
+    def edit_after_load(*args, **kwargs):
+        provider = real_load(*args, **kwargs)
+        manifest.write_text("{malformed")
+        return provider
+
+    monkeypatch.setattr(
+        validate_structural_memory.StructuralManifestProvider,
+        "from_file",
+        edit_after_load,
+    )
+    assert validate_structural_memory.main() == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "structural manifest invalid", "type": "JSONDecodeError"
+    }
+
+
 def test_operator_validator_rejects_nonrepository_and_hidden_sources(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:

@@ -177,6 +177,17 @@ def test_two_current_records_for_same_subject_keep_their_own_scopes_and_versions
     assert first[0]["version"] == 1 and other[0]["version"] == 3
 
 
+def test_restored_cited_bytes_are_current_again_without_manifest_edit(tmp_path: Path) -> None:
+    manifest = _manifest(tmp_path)
+    source = tmp_path / "src" / "service.txt"
+    original = source.read_bytes()
+    provider = StructuralManifestProvider.from_file(manifest, source_root=tmp_path)
+    source.write_text("Changed source.\n")
+    assert provider.audit_sources()["stale_ids"] == ["service-retry-queue"]
+    source.write_bytes(original)
+    assert provider.audit_sources() == {"records": 1, "current": 1, "stale_ids": []}
+
+
 @pytest.mark.parametrize("edit", ["malformed", "deleted"])
 def test_operator_audit_fails_if_a_loaded_manifest_becomes_invalid(tmp_path: Path, edit: str) -> None:
     manifest = _manifest(tmp_path)
@@ -204,6 +215,33 @@ def test_workspace_symlink_alias_is_safe_but_descendant_symlink_is_not(tmp_path:
     source.symlink_to(actual / "src" / "reviewed.txt")
     with pytest.raises(ValueError, match="symlink"):
         StructuralManifestProvider.from_file(manifest, source_root=alias)
+
+
+def test_symlinked_parent_of_workspace_does_not_allow_linked_descendant_directory(
+    tmp_path: Path,
+) -> None:
+    actual_parent = tmp_path / "actual-parent"
+    actual_parent.mkdir()
+    parent_alias = tmp_path / "parent-alias"
+    parent_alias.symlink_to(actual_parent, target_is_directory=True)
+    workspace = parent_alias / "workspace"
+    workspace.mkdir()
+    manifest = _manifest(workspace)
+    provider = StructuralManifestProvider.from_file(manifest, source_root=workspace)
+    assert provider.audit_sources()["current"] == 1
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "detail.txt").write_text("not authorized\n")
+    (workspace / "src" / "linked").symlink_to(outside, target_is_directory=True)
+    raw = json.loads(manifest.read_text())
+    raw["records"][0]["sources"][0]["path"] = "src/linked/detail.txt"
+    raw["records"][0]["sources"][0]["sha256"] = compute_source_hash(
+        (outside / "detail.txt").read_bytes()
+    )
+    manifest.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="symlink"):
+        StructuralManifestProvider.from_file(manifest, source_root=workspace)
 
 
 def test_source_bytes_never_become_instructions_or_result_text(tmp_path: Path) -> None:
