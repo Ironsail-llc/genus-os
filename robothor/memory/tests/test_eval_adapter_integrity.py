@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,9 +12,9 @@ import pytest
 from robothor.memory import eval_bench as eb
 from robothor.memory import eval_bench_data as data
 from robothor.memory import eval_benchmarks_ext as ext
+from robothor.memory import eval_diagnostics as ed
 from robothor.memory import eval_hosted as eh
 from robothor.memory import eval_systems as es
-from robothor.memory import eval_diagnostics as ed
 from robothor.memory.tests.test_eval_bench import _bench
 
 JUDGE = "openai/gpt-4o-2024-08-06"

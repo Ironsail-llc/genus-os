@@ -125,13 +125,15 @@ strict short answers and partial token credit for longer answers. The third
 checks a response against a phrase or registered alias. Neither string scorer
 can verify semantic entailment. Review ambiguous cases independently.
 
-For the trajectory and phrase readers, `local_approximation_v3` asks for
+For the trajectory and phrase readers, `local_approximation_v4` asks for
 one answer or the exact response `Not mentioned`. It also accepts bounded
 single-value declarations and explicit absence statements. A causal lead-in
-can end in the answer phrase. Guesses, competing lists and alternatives are
-deliberately excluded. Free-form explanations may still be missed. Changing
-from v2 to v3 requires a fresh comparison and progress file. The calibrated
-expertise judge keeps its own v2 protocol.
+can end in the answer phrase. Guesses, negations, competing lists and alternatives
+are deliberately excluded. Free-form explanations may still be missed. The
+trajectory and phrase adapters label evidence at the step or chunk level and
+reject missing evidence labels for answerable questions. Changing from v3 to
+v4 requires a fresh comparison and progress file. The calibrated expertise
+judge keeps its own v3 protocol after stricter date and answer parsing.
 
 An endpoint configuration pins reader and default judge routing, including
 calibration. Set a separate judge explicitly for independent evaluation.

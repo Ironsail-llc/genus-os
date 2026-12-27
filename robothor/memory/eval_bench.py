@@ -62,7 +62,7 @@ DEFAULT_TOKEN_BUDGET = 1000
 ANSWER_PROMPT_VERSION = 2
 #: Bumped when judging changes.
 BENCH_JUDGE_VERSION = 1
-_LOCAL_VERSIONS = {"longmemeval_v2": 2, "ama_bench": 3, "nolima": 3}
+_LOCAL_VERSIONS = {"longmemeval_v2": 3, "ama_bench": 4, "nolima": 4}
 LONGMEMEVAL_ANSWER_MAX_TOKENS = 512
 VALIDATION_THRESHOLD = 0.9
 

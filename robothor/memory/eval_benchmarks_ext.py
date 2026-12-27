@@ -149,7 +149,7 @@ def _file_digest(path: Path) -> str:
 
 
 def _parse_any_timestamp(value: str | None, fallback: datetime) -> datetime:
-    if not value:
+    if value is None or not value.strip():
         return fallback
     cleaned = value.strip()
     try:
@@ -169,7 +169,7 @@ def _parse_any_timestamp(value: str | None, fallback: datetime) -> datetime:
             return datetime.strptime(cleaned, fmt).replace(tzinfo=UTC)
         except ValueError:
             continue
-    return fallback
+    raise ValueError(f"unreadable date or timestamp {value!r}")
 
 
 def _looks_like_abstention(text: str) -> bool:
@@ -190,7 +190,8 @@ def _looks_like_abstention(text: str) -> bool:
 
 def _answer_tokens(text: str) -> list[str]:
     """Retain distinctions such as -5 vs 5, 1.2 vs 12, and A-1 vs A1."""
-    return re.findall(r"[+-]?\w+(?:[./:-]\w+)*|[^\s\w]", text.casefold().strip().rstrip(".!"))
+    normalized = re.sub(r"\b(\w+)n['’]t\b", r"\1 not", text.casefold())
+    return re.findall(r"[+-]?\w+(?:[./:-]\w+)*|[^\s\w]", normalized.strip().rstrip(".!"))
 
 
 def _answer_match(prediction: str, gold: str, *, partial: bool = False) -> float:
@@ -227,6 +228,7 @@ def _answer_match(prediction: str, gold: str, *, partial: bool = False) -> float
         "cannot",
         "either",
         "nor",
+        "and",
         "rather",
         "?",
         ";",
@@ -327,7 +329,11 @@ def load_longmemeval_v2(path: str | Path) -> Benchmark:
                 history_id=qid,
                 question_type=str(entry.get("question_type") or "expertise-accumulation"),
                 question=str(entry["question"]),
-                answer=str(entry.get("answer") or entry.get("rubric") or ""),
+                answer=str(
+                    entry["answer"]
+                    if entry.get("answer") is not None
+                    else entry.get("rubric") or ""
+                ),
                 as_of=str(entry.get("question_date") or "") or None,
                 abstention=abstention,
                 evidence_sessions=tuple(str(x) for x in (entry.get("answer_session_ids") or ())),
@@ -436,8 +442,9 @@ def load_ama_bench(path: str | Path) -> Benchmark:
     for idx, entry in enumerate(data):
         tid = str(entry.get("trajectory_id") or entry.get("episode_id") or f"traj-{idx}")
         steps = list(entry.get("steps") or entry.get("events") or [])
-        turns: list[BenchTurn] = []
+        sessions: list[BenchSession] = []
         step_text_by_id: dict[str, str] = {}
+        step_session_by_id: dict[str, str] = {}
         start_at = (
             _parse_any_timestamp(
                 str(steps[0].get("timestamp") or steps[0].get("at") or ""),
@@ -454,29 +461,37 @@ def load_ama_bench(path: str | Path) -> Benchmark:
             role = str(step.get("role") or step.get("actor") or "assistant")
             norm_role = "user" if role == "user" else "assistant"
             text = _format_trajectory_step(step)
+            sid = f"{tid}:step-{s_idx}"
             if step.get("step_id"):
-                step_text_by_id[str(step["step_id"])] = text
-            turns.append(BenchTurn(norm_role, text, at))
+                step_id = str(step["step_id"])
+                if step_id in step_session_by_id:
+                    raise ValueError(f"duplicate evidence step {step_id!r}")
+                step_text_by_id[step_id] = text
+                step_session_by_id[step_id] = sid
+            sessions.append(BenchSession(sid, at, (BenchTurn(norm_role, text, at),)))
 
-        session_id = f"{tid}:trajectory"
-        histories[tid] = BenchHistory(tid, (BenchSession(session_id, start_at, tuple(turns)),))
+        histories[tid] = BenchHistory(tid, tuple(sessions))
 
         qa_items = entry.get("qa") or entry.get("questions") or []
         for q_idx, qa in enumerate(qa_items):
-            qid = str(qa.get("question_id") or qa.get("id") or f"{tid}:{q_idx}")
+            qid = f"{tid}:{qa.get('question_id') or qa.get('id') or q_idx}"
             qtype = str(qa.get("question_type") or qa.get("category") or "causal-trace")
             abstention = bool(qa.get("abstention")) or qtype == "abstention" or "_abs" in qid
             ev_steps = [str(x) for x in (qa.get("evidence_steps") or ())]
-            ev_turns = tuple(step_text_by_id[s] for s in ev_steps if s in step_text_by_id)
+            if not abstention and not ev_steps:
+                raise ValueError(f"missing evidence steps for {qid}")
+            if any(s not in step_session_by_id for s in ev_steps):
+                raise ValueError(f"unknown evidence step for {qid}")
+            ev_turns = tuple(step_text_by_id[s] for s in ev_steps)
             questions.append(
                 BenchQuestion(
                     id=qid,
                     history_id=tid,
                     question_type=qtype,
                     question=str(qa["question"]),
-                    answer=str(qa.get("answer") or ""),
+                    answer=str(qa["answer"]) if qa.get("answer") is not None else "",
                     abstention=abstention,
-                    evidence_sessions=(session_id,) if ev_steps else (),
+                    evidence_sessions=tuple(dict.fromkeys(step_session_by_id[s] for s in ev_steps)),
                     evidence_turns=ev_turns,
                 )
             )
@@ -549,18 +564,28 @@ def load_nolima(path: str | Path) -> Benchmark:
             chunks = [str(c) for c in haystack]
         needle = str(entry.get("needle") or "")
         at = base_clock + timedelta(days=idx)
-        turns = tuple(
-            BenchTurn("user", chunk, at + timedelta(seconds=TURN_SPACING_SECONDS * c_idx))
+        sessions = tuple(
+            BenchSession(
+                f"{qid}:chunk-{c_idx}",
+                at + timedelta(seconds=TURN_SPACING_SECONDS * c_idx),
+                (BenchTurn("user", chunk, at + timedelta(seconds=TURN_SPACING_SECONDS * c_idx)),),
+            )
             for c_idx, chunk in enumerate(chunks)
         )
-        sid = f"{qid}:haystack"
-        histories[qid] = BenchHistory(qid, (BenchSession(sid, at, turns),))
+        histories[qid] = BenchHistory(qid, sessions)
 
-        answer = str(entry.get("answer") or "")
+        answer = str(entry["answer"]) if entry.get("answer") is not None else ""
         aliases = [str(a) for a in (entry.get("aliases") or ()) if str(a).strip()]
         packed_answer = " || ".join([answer, *aliases]) if aliases else answer
         qtype = str(entry.get("category") or entry.get("hop_type") or "non-lexical-recall")
         abstention = bool(entry.get("abstention")) or "_abs" in qid
+        matching = [
+            session.id
+            for session, chunk in zip(sessions, chunks, strict=True)
+            if needle and needle in chunk
+        ]
+        if not abstention and len(matching) != 1:
+            raise ValueError(f"missing or ambiguous needle evidence for {qid}")
         questions.append(
             BenchQuestion(
                 id=qid,
@@ -569,7 +594,7 @@ def load_nolima(path: str | Path) -> Benchmark:
                 question=str(entry["question"]),
                 answer=packed_answer,
                 abstention=abstention,
-                evidence_sessions=(sid,) if needle else (),
+                evidence_sessions=tuple(matching),
                 evidence_turns=(needle,) if needle else (),
             )
         )
