@@ -1,0 +1,127 @@
+"""Current-run provider usage remains distinct from estimates and missing data."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from robothor.engine.llm_attempts import (
+    LLMAttempt,
+    describe_completion,
+    estimate_missing_usage,
+    record_attempt_steps,
+)
+from robothor.engine.run_finalizer import RunFinalizationMixin
+from robothor.engine.run_usage import client_call_attributes, run_token_telemetry
+from robothor.engine.session import AgentSession
+from robothor.engine.telemetry import TraceContext
+
+
+def response(*, prompt=None, output=None, cached=None, estimated=False):
+    detail = SimpleNamespace(cached_tokens=cached) if cached is not None else None
+    usage = SimpleNamespace(
+        prompt_tokens=prompt, completion_tokens=output,
+        prompt_tokens_details=detail,
+    )
+    return SimpleNamespace(
+        model="example-model", usage=usage,
+        choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
+            content="ok", tool_calls=None,
+        ))],
+        model_extra={"provider_metadata": {"usage_estimated": estimated}},
+    )
+
+
+def test_provider_estimate_and_missing_cache_survive_ordinary_and_stream_rebuild():
+    measured_zero = response(prompt=0, output=0, cached=0)
+    assert describe_completion(measured_zero).cached_tokens == 0
+    assert describe_completion(measured_zero).estimated is False
+    assert describe_completion(response(prompt=100, output=4)).cached_tokens is None
+    assert describe_completion(response(prompt=100, output=4, cached=0, estimated=True)).estimated
+
+    rebuilt = response(prompt=100, output=4, cached=0)
+    chunk = SimpleNamespace(usage=SimpleNamespace(
+        prompt_tokens=100, usage_estimated=True,
+    ))
+    assert estimate_missing_usage(rebuilt, [chunk], [{"role": "user", "content": "sample"}]) is rebuilt
+    assert describe_completion(rebuilt).estimated is True
+
+
+def test_session_keeps_missing_zero_and_failed_retry_separate():
+    session = AgentSession("example-agent")
+    missing = session.record_llm_call("example-model", input_tokens=None, output_tokens=None,
+                                      cache_read_tokens=None)
+    zero = session.record_llm_call("example-model", input_tokens=0, output_tokens=0,
+                                   cache_read_tokens=0)
+    estimated = session.record_llm_call("example-model", input_tokens=100,
+                                        input_tokens_estimated=True, output_tokens=4,
+                                        cache_read_tokens=20)
+    record_attempt_steps(session, [LLMAttempt("example-model", "empty", 12,
+                                              input_tokens=40, output_tokens=0,
+                                              cached_tokens=10)])
+    assert missing.cache_read_tokens is None and missing.input_tokens is None
+    assert zero.cache_read_tokens == 0 and zero.input_tokens == 0
+    assert estimated.input_tokens_estimated is True
+    assert session.run.input_tokens == 100 and session.run.cache_read_tokens == 20
+    assert session.run.steps[-1].error_message and session.run.steps[-1].cache_read_tokens == 10
+
+
+def test_run_and_client_spans_hide_ratio_on_partial_or_estimated_prompt():
+    session = AgentSession("example-agent")
+    session.record_llm_call("example-model", input_tokens=100, output_tokens=10, cache_read_tokens=0)
+    session.record_llm_call("example-model", input_tokens=80, input_tokens_estimated=True,
+                            output_tokens=5, cache_read_tokens=30)
+    session.record_llm_call("example-model", input_tokens=70, output_tokens=5,
+                            cache_read_tokens=None)
+    attrs, event = run_token_telemetry(session.run)
+    assert event["prompt_usage_observed_calls"] == 2
+    assert event["prompt_usage_estimated_calls"] == 1
+    assert event["cache_read_observed_calls"] == 2
+    assert event["cache_read_missing_calls"] == 1
+    assert event["input_tokens"] == 250  # budget lower bound includes the estimate
+    assert event["input_tokens_observed"] == 170
+    assert event["cache_hit_ratio"] is None
+    assert "gen_ai.usage.cache_hit_ratio" not in attrs
+    assert "gen_ai.usage.input_tokens" not in attrs
+    assert "gen_ai.usage.cache_read_input_tokens" not in attrs
+
+    estimate_attrs = client_call_attributes(response(prompt=80, output=5, cached=30,
+                                                       estimated=True), "fallback")
+    assert estimate_attrs["llm.prompt_tokens_estimated"] is True
+    assert "gen_ai.usage.input_tokens" not in estimate_attrs
+    assert "gen_ai.usage.cache_hit_ratio" not in estimate_attrs
+    assert estimate_attrs["gen_ai.usage.cache_read_input_tokens"] == 30
+
+
+def test_complete_measured_zero_reaches_matching_run_span_and_event():
+    session = AgentSession("example-agent")
+    session.record_llm_call("example-model", input_tokens=100, output_tokens=0,
+                            cache_read_tokens=0)
+    attrs, event = run_token_telemetry(session.run)
+    assert event["cache_hit_ratio"] == 0.0
+    assert attrs["gen_ai.usage.cache_read_input_tokens"] == 0
+    assert attrs["gen_ai.usage.cache_hit_ratio"] == 0.0
+    assert client_call_attributes(response(prompt=100, output=0, cached=0), "fallback")[
+        "gen_ai.usage.cache_hit_ratio"
+    ] == 0.0
+
+    trace = TraceContext(run_id=session.run.id, agent_id="example-agent")
+    trace.publish_metrics = MagicMock()
+    RunFinalizationMixin._publish_run_telemetry(trace, session.run)
+    span = next(item for item in trace.spans if item.name == "run_summary")
+    emitted = trace.publish_metrics.call_args.args[0]
+    assert span.attributes["gen_ai.usage.cache_hit_ratio"] == emitted["cache_hit_ratio"] == 0.0
+    assert emitted["cache_read_observed_calls"] == 1
+    assert emitted["cache_read_missing_calls"] == 0
+
+
+def test_redis_stream_omits_unknown_ratio_but_keeps_coverage():
+    trace = TraceContext(run_id="synthetic-run", agent_id="example-agent")
+    fields = trace._stream_fields({
+        "status": "completed", "cache_read_tokens": 0, "cache_hit_ratio": None,
+        "cache_read_observed_calls": 0, "cache_read_missing_calls": 1,
+        "prompt_usage_observed_calls": 1, "prompt_usage_estimated_calls": 0,
+    })
+    assert "cache_hit_ratio" not in fields
+    assert fields["cache_read_tokens"] == "0"
+    assert fields["cache_read_missing_calls"] == "1"
