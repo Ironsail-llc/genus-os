@@ -42,7 +42,7 @@ phases, in this order:
 | **Tool-call overhead** | For each gap between two model calls with tool calls in it: the gap minus the tools' own time. What the loop spends around a tool (admission, audit, guardrails, result shaping). | Derived from the run's steps. |
 | **DB statements** | Statements the engine sent to Postgres for the turn, including the background persist. | `pg_stat_statements`, before and after the turn. |
 | **Prompt tokens** | Size of the first model call: messages plus tool schemas. Most of a large prompt is usually tool schemas. | The first `llm_call` span's `gen_ai.usage.input_tokens`; the benchmark's estimate. |
-| **Cache hit ratio** | Share of input tokens the provider served from its prompt cache. | `gen_ai.usage.cache_hit_ratio` (with the cache read and creation token counts) on the run's `run_summary` span; `cache_hit_ratio` on the telemetry stream. Per-call `llm_call` spans do not carry it. |
+| **Cache hit ratio** | Share of input tokens the provider served from its prompt cache. | `gen_ai.usage.cache_hit_ratio` (with cache read and creation counts) on `run_summary` and `cache_hit_ratio` on the telemetry stream when every successful call reports measured prompt and cache counts; per-call `llm_call` spans also carry `gen_ai.usage.cache_read_input_tokens` and `gen_ai.usage.cache_hit_ratio` when the provider supplies exact counts ([Cache usage telemetry](CACHE_USAGE_TELEMETRY.md)). |
 
 Engine restart to `/ready` is measured separately: it is the cold-start time an
 operator waits after an upgrade, not part of any turn.
@@ -128,9 +128,9 @@ out, aborted or interrupted.
 | Span | Kind | Covers | Attributes worth reading |
 |---|---|---|---|
 | `agent_run` | SERVER | The whole run, from its `started_at` to its exit. **Its duration is the turn time.** A sub-agent's `agent_run` is a child of its parent run's span. | `run.status`, `run.trigger_type`; error status and the reason on a failed, timed-out, cancelled, aborted or interrupted run. |
-| `llm_call` | CLIENT | One model call, including its retries on the same model. | GenAI conventions: `gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.response.finish_reasons`. |
+| `llm_call` | CLIENT | One model call, including its retries on the same model. | GenAI conventions: `gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read_input_tokens`, `gen_ai.usage.cache_hit_ratio` (omitted when unmeasured or estimated), `llm.prompt_tokens_estimated` (when estimated), `gen_ai.response.finish_reasons`. |
 | `tool_call` | INTERNAL | One tool handler. | `tool` (the tool's name); error status when the handler raises. |
-| `run_summary` | INTERNAL | A marker at run end carrying the run's totals. | `run.status`; the run's model and token totals, including `gen_ai.usage.cache_hit_ratio` and the cache read and creation tokens. |
+| `run_summary` | INTERNAL | A marker at run end carrying the run's totals. | `run.status`; `run.usage_source` and call-coverage counters; the run's model and token totals, including `gen_ai.usage.cache_hit_ratio` when every successful call reports measured prompt and cache counts ([Cache usage telemetry](CACHE_USAGE_TELEMETRY.md)). |
 
 A backend that names operations by span kind (Datadog's OpenTelemetry mapping, for
 one) shows `server.request` for `agent_run`, `client.request` for `llm_call` and
@@ -250,10 +250,7 @@ see it working. A setting named here is a tunable from [Tuning](#tuning).
   breakpoints on the last tool and on the last user or tool message before the
   final two turns; OpenAI and Gemini get no cache markers and cache the stable
   prefix themselves. `docs/MODELS.md` has the per-route table.
-- **Measure:** the cache hit ratio (`gen_ai.usage.cache_hit_ratio` on the
-  `run_summary` span, `cache_hit_ratio` on the telemetry stream) and the run's
-  `cache_read_tokens`. The mock model has no cache, so this is measured against a
-  real provider on a test instance. Cost per turn and TTFT follow it.
+- **Measure:** the cache hit ratio (`gen_ai.usage.cache_hit_ratio` on `run_summary` and `cache_hit_ratio` on the telemetry stream when every successful call reports measured prompt and cache counts; omitted otherwise — see [Cache usage telemetry](CACHE_USAGE_TELEMETRY.md)) and the run's `cache_read_tokens`. The mock model has no cache, so this is measured against a real provider on a test instance. Cost per turn and TTFT follow it.
 
 ### Planning on chat turns
 

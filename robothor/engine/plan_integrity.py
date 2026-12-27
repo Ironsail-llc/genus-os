@@ -8,6 +8,7 @@ import json
 import time
 from typing import Any
 
+from robothor.engine.llm_attempts import describe_completion
 from robothor.engine.task_context import read_context
 
 FAILED = "[PLAN_FAILED]"
@@ -41,11 +42,13 @@ async def check_alignment(runner: Any, session: Any, models: list[str], text: st
                 tools=[],
                 temperature=0,
             )
-        usage = getattr(response, "usage", None)
+        measured = describe_completion(response)
         session.record_llm_call(
             model=getattr(response, "model", None) or models[0],
-            input_tokens=getattr(usage, "prompt_tokens", 0) or 0,
-            output_tokens=getattr(usage, "completion_tokens", 0) or 0,
+            input_tokens=measured.input_tokens,
+            output_tokens=measured.output_tokens,
+            cache_read_tokens=measured.cached_tokens,
+            input_tokens_estimated=measured.estimated,
             duration_ms=int((time.monotonic() - started) * 1000),
         )
         return bool(

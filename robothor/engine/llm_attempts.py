@@ -164,6 +164,7 @@ def describe_completion(result: Any) -> CompletionShape:
     content_present = bool(content.strip()) if isinstance(content, str) else content is not None
     usage = getattr(result, "usage", None)
     details = getattr(usage, "completion_tokens_details", None)
+    missing_provider_usage = getattr(result, "usage_missing", False) is True
     return CompletionShape(
         parsed=True,
         finish_reason=getattr(choice, "finish_reason", None),
@@ -171,9 +172,17 @@ def describe_completion(result: Any) -> CompletionShape:
         tool_calls_present=bool(getattr(message, "tool_calls", None)),
         reasoning_present=_reasoning_present(message),
         input_tokens=_int_or_none(getattr(usage, "prompt_tokens", None)),
-        output_tokens=_int_or_none(getattr(usage, "completion_tokens", None)),
-        reasoning_tokens=_int_or_none(getattr(details, "reasoning_tokens", None)),
-        cached_tokens=_cached_tokens(usage),
+        output_tokens=(
+            None
+            if missing_provider_usage
+            else _int_or_none(getattr(usage, "completion_tokens", None))
+        ),
+        reasoning_tokens=(
+            None
+            if missing_provider_usage
+            else _int_or_none(getattr(details, "reasoning_tokens", None))
+        ),
+        cached_tokens=None if missing_provider_usage else _cached_tokens(usage),
         estimated=usage_is_estimated(result),
     )
 
@@ -184,7 +193,9 @@ def estimate_missing_usage(rebuilt: Any, chunks: list[Any], messages: list[dict[
     A stream is asked for its usage, but a provider that does not report it
     leaves the rebuilt response with input 0 (and output counted from the
     text). The engine's own estimate replaces the zero, and the response is
-    marked so the ``event=llm_call`` line says ``estimated=true``. Never raises.
+    marked so the ``event=llm_call`` line says ``estimated=true`` and the
+    synthetic output and cache counts are not reported as provider-measured.
+    Never raises.
     """
     try:
         if rebuilt is None:
@@ -200,6 +211,7 @@ def estimate_missing_usage(rebuilt: Any, chunks: list[Any], messages: list[dict[
             usage.prompt_tokens = estimate_tokens(messages)
             usage.total_tokens = usage.prompt_tokens + (usage.completion_tokens or 0)
             setattr(rebuilt, "usage_estimated", True)  # noqa: B010 - not on litellm's type
+            setattr(rebuilt, "usage_missing", True)  # noqa: B010 - no chunk carried usage
     except Exception:  # noqa: BLE001 - accounting must never fail the call
         logger.debug("usage estimate failed", exc_info=True)
     return rebuilt

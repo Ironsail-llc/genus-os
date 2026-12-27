@@ -322,3 +322,61 @@ def test_cache_creation_reaches_summary_without_implying_a_cache_hit_rate():
     assert emitted["cache_creation_tokens"] == 25
     assert "gen_ai.usage.cache_hit_ratio" not in span.attributes
     assert emitted["cache_hit_ratio"] is None
+
+
+@pytest.mark.asyncio
+async def test_plan_alignment_check_preserves_cache_and_missing_usage():
+    from robothor.engine.plan_integrity import check_alignment
+
+    class _AlignRunner:
+        def __init__(self, reply):
+            self._reply = reply
+
+        async def _call_llm(self, *_args, **_kwargs):
+            return self._reply
+
+    aligned = response(prompt=100, output=10, cached=40)
+    aligned.choices[0].message.content = "ALIGNED"
+    session = AgentSession("example-agent")
+    session.record_llm_call(
+        "example-model", input_tokens=100, output_tokens=20, cache_read_tokens=60
+    )
+    assert await check_alignment(_AlignRunner(aligned), session, ["example-model"], "plan") is True
+
+    attrs, event = run_token_telemetry(session.run)
+    assert event["cache_read_observed_calls"] == 2
+    assert event["cache_read_missing_calls"] == 0
+    assert event["cache_hit_ratio"] == attrs["gen_ai.usage.cache_hit_ratio"] == 0.5
+
+    missing = response(prompt=None, output=None, cached=None)
+    missing.choices[0].message.content = "ALIGNED"
+    session_missing = AgentSession("example-agent")
+    assert (
+        await check_alignment(_AlignRunner(missing), session_missing, ["example-model"], "plan")
+        is True
+    )
+    step = session_missing.run.steps[-1]
+    assert step.input_tokens is None
+    assert step.output_tokens is None
+    assert step.cache_read_tokens is None
+
+
+@pytest.mark.asyncio
+async def test_stream_without_provider_usage_does_not_mark_output_or_cache_as_measured():
+    from robothor.engine.tests.test_streamed_usage import _chunk, _llm_step, _streamed
+
+    session, _sent = await _streamed(
+        "openai/gpt-6-luna", [_chunk("hel"), _chunk("lo", finish="stop")]
+    )
+    step = _llm_step(session)
+    assert step.input_tokens_estimated is True
+    assert step.output_tokens is None
+    assert step.cache_read_tokens is None
+
+    attrs, event = run_token_telemetry(session.run)
+    assert event["completion_usage_observed_calls"] == 0
+    assert event["completion_usage_missing_calls"] == 1
+    assert event["cache_read_observed_calls"] == 0
+    assert "gen_ai.usage.output_tokens" not in attrs
+    assert "gen_ai.usage.cache_read_input_tokens" not in attrs
+    assert "gen_ai.usage.cache_hit_ratio" not in attrs
