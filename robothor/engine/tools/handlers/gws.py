@@ -9,7 +9,7 @@ import re
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -286,13 +286,14 @@ def _resolve_person_by_email(email: str, *, tenant_id: str | None = None) -> str
     additional_emails so the operator and any other person who only has
     their address on the person row still resolves."""
     try:
-        from robothor.db.connection import get_connection, tenant_scope
+        from robothor.db.connection import get_connection
 
         addr = email.lower().strip()
         if not addr:
             return None
-        scope = tenant_scope(tenant_id) if tenant_id else nullcontext()
-        with scope, get_connection() as conn:
+        # The mail writer already bound the actor for the entire operation.
+        # Filter both lookup paths as well, including on privileged connections.
+        with get_connection() as conn:
             cur = conn.cursor()
             # 1. contact_identifiers — any channel where identifier matches.
             identifier_sql = """
