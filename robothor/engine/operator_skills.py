@@ -63,9 +63,10 @@ def safe_name(name: str) -> str:
 
 
 def _local(name: str, suffix: str) -> Path:
+    # The configured tree may be mounted through a link. No child may redirect a write.
     try:
         return contained_path(
-            skills.instance_skills_dir(), f"{safe_name(name)}/{suffix}", label="skill"
+            skills.instance_skills_dir().resolve(), f"{safe_name(name)}/{suffix}", label="skill"
         )
     except TemplateSecurityError as exc:
         raise ManifestError(422, "Cannot access a linked skill file.") from exc
@@ -87,7 +88,7 @@ def editing(name: str, *, create: bool = False) -> Iterator[bool]:
     """
     root = skills.instance_skills_dir()
     root.mkdir(parents=True, exist_ok=True)
-    with locked_directory(root), HISTORY.editing(name, create=create) as stored:
+    with locked_directory(root.resolve()), HISTORY.editing(name, create=create) as stored:
         yield stored
 
 
@@ -188,7 +189,8 @@ def _available(agent_id: str, selected: str | None = None) -> dict[str, Entry]:
             file = Path(definition.path)
             if not any(
                 file == root / name / "SKILL.md"
-                and file.resolve() == contained_path(root, f"{name}/SKILL.md", label="skill")
+                and file.resolve()
+                == contained_path(root.resolve(), f"{name}/SKILL.md", label="skill")
                 for root in skills.skill_search_paths()
             ):
                 continue
@@ -222,10 +224,18 @@ def catalog(agent_id: str) -> dict[str, Any]:
     return {"id": agent_id, "skills": [entry.summary() for entry in _available(agent_id).values()]}
 
 
-def _recover(entry: Entry) -> None:
-    HISTORY.reconcile(
-        entry.name, entry.definition.content, recover=skills.confirm_instance_revision
-    )
+def _recover(entry: Entry, *, readable: bool = False) -> None:
+    from robothor.engine.published_text import HistoryRecoveryError
+
+    try:
+        HISTORY.reconcile(
+            entry.name, entry.definition.content, recover=skills.confirm_instance_revision
+        )
+    except HistoryRecoveryError:
+        # An unsafe pending revision blocks writes, not the active skill or
+        # versions published before the damaged record appeared.
+        if not readable:
+            raise
 
 
 def read(agent_id: str, name: str) -> dict[str, Any]:
@@ -235,7 +245,7 @@ def read(agent_id: str, name: str) -> dict[str, Any]:
     with editing(name) as locked:
         entry = _editable(agent_id, name)
         if locked:
-            _recover(entry)
+            _recover(entry, readable=True)
         return entry.detail()
 
 
@@ -250,7 +260,7 @@ def history(agent_id: str, name: str) -> dict[str, Any]:
     _editable(agent_id, name)
     with editing(name) as locked:
         if locked:
-            _recover(_editable(agent_id, name))
+            _recover(_editable(agent_id, name), readable=True)
         rows = list(HISTORY.versions(name))
     return {"history": operator_access.named(rows)}
 

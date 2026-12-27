@@ -46,7 +46,7 @@ async def _forward(
     if isinstance(body, dict):
         if status == 200:
             return body
-        if status in {404, 409, 422, 503} and isinstance(body.get("detail"), str):
+        if status in {404, 409, 422, 423, 503} and isinstance(body.get("detail"), str):
             raise HTTPException(status, body["detail"])
     raise HTTPException(502, "The skill editor did not answer.")
 
