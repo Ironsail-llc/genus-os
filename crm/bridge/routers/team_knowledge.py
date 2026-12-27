@@ -55,7 +55,7 @@ async def _forward(request: Request, operator: str, action: str, **params: Any) 
     elif status in (401, 502) or not isinstance(body, dict):
         status, body = 502, {"detail": "The knowledge service did not answer."}
     if action in {"create", "update", "remove", "restore"}:
-        item = body.get("item") or {}
+        item = body["item"] if status in (200, 201) and isinstance(body.get("item"), dict) else {}
         await asyncio.to_thread(
             audited,
             request,
