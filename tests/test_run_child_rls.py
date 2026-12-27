@@ -179,16 +179,46 @@ def test_root_guardrail_endpoint_reads_events_from_every_tenant(db_conn, runs, a
     assert result["count"] == 2
 
 
-def test_retention_prunes_child_rows_in_every_tenant(db_conn, runs, app_role):
-    from robothor.engine.retention import _cleanup_table
+@pytest.mark.parametrize(
+    "table",
+    [
+        "agent_run_steps",
+        "agent_tool_events",
+        "agent_run_checkpoints",
+        "agent_guardrail_events",
+        "workflow_run_steps",
+    ],
+)
+def test_retention_prunes_child_rows_in_every_tenant(db_conn, runs, app_role, table):
+    from robothor.engine.retention import RETENTION_POLICY, _cleanup_table
 
+    policy = RETENTION_POLICY[table]
     with db_conn.cursor() as cur:
-        cur.execute("UPDATE agent_run_steps SET created_at = now() - interval '31 days'")
+        cur.execute(f"UPDATE {table} SET created_at = now() - interval '91 days'")
     with app_role():
-        assert (
-            _cleanup_table("agent_run_steps", days=30, timestamp_col="created_at", batch_size=1)
-            == 2
+        assert _cleanup_table(table, policy["days"], policy["timestamp_col"], batch_size=1) == 2
+
+
+def test_retention_preserves_tenant_scope_for_unrelated_tables(db_conn, runs, app_role):
+    from robothor.db.connection import tenant_scope
+    from robothor.engine.retention import RETENTION_POLICY, _cleanup_table
+
+    tenants, _, _ = runs
+    with db_conn.cursor() as cur:
+        for tenant in tenants.values():
+            cur.execute(
+                "INSERT INTO ingested_items (tenant_id, source_name, item_id, content_hash, "
+                "ingested_at) VALUES (%s, 'example', %s, 'sample', now() - interval '91 days')",
+                (tenant, tenant),
+            )
+    with tenant_scope(tenants["a"]), app_role():
+        assert _cleanup_table("ingested_items", **RETENTION_POLICY["ingested_items"]) == 1
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "SELECT tenant_id FROM ingested_items WHERE item_id IN (%s, %s)",
+            (tenants["a"], tenants["b"]),
         )
+        assert cur.fetchall() == [(tenants["b"],)]
 
 
 def test_cross_tenant_readback_writes_evidence_under_source_run(db_conn, runs, app_role):
