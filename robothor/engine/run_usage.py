@@ -21,14 +21,19 @@ def _successful_calls(run: AgentRun) -> list[RunStep]:
     ]
 
 
+def _observed_count(step: RunStep, field: str) -> int | None:
+    count = getattr(step, field)
+    if type(count) is not int or count < 0:
+        return None
+    if field == "input_tokens" and step.input_tokens_estimated is not False:
+        return None
+    return count
+
+
 def successful_call_coverage(run: AgentRun, field: str) -> tuple[int, int]:
     """Count observed successful calls, preserving reported zero."""
     calls = _successful_calls(run)
-    return sum(
-        getattr(step, field) is not None
-        and (field != "input_tokens" or not step.input_tokens_estimated)
-        for step in calls
-    ), len(calls)
+    return sum(_observed_count(step, field) is not None for step in calls), len(calls)
 
 
 def run_token_telemetry(run: AgentRun) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -80,19 +85,19 @@ def run_token_telemetry(run: AgentRun) -> tuple[dict[str, Any], dict[str, Any]]:
     ):
         observed, total = successful_call_coverage(run, field)
         estimated = (
-            sum(step.input_tokens is not None and step.input_tokens_estimated for step in calls)
+            sum(
+                type(step.input_tokens) is int
+                and step.input_tokens >= 0
+                and step.input_tokens_estimated is True
+                for step in calls
+            )
             if field == "input_tokens"
             else 0
         )
         missing = total - observed - estimated
-        measured = sum(
-            value
-            for step in calls
-            if (value := getattr(step, field)) is not None
-            and (field != "input_tokens" or not step.input_tokens_estimated)
-        )
+        measured = sum(_observed_count(step, field) or 0 for step in calls)
         value = getattr(run, field)
-        usage[field] = value  # The run's numeric budget lower bound.
+        usage[field] = value  # Includes estimates used for budgeting.
         usage[field + "_observed"] = measured
         usage[label + "_observed_calls"] = attrs["run." + label + "_observed_calls"] = observed
         usage[label + "_missing_calls"] = attrs["run." + label + "_missing_calls"] = missing
