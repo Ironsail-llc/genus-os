@@ -158,3 +158,30 @@ def test_provider_receipt_survives_crm_persistence_failure(monkeypatch):
     )
 
     assert result == {"id": "sent-1", "threadId": "thread-1"}
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_recipient_preference_retries_in_actor_scope_and_restores_caller(monkeypatch, available):
+    from psycopg2 import OperationalError
+
+    from robothor.crm import dal
+    from robothor.db.connection import tenant_scope
+
+    scopes = []
+
+    def lookup(addresses, tenant_id):
+        scopes.append((tenant_id, effective_tenant()))
+        if len(scopes) == 1 or not available:
+            raise OperationalError("transient read failure")
+        return set(addresses)
+
+    monkeypatch.setattr(dal, "do_not_contact_emails", lookup)
+    monkeypatch.setattr(gws, "_DNC_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(gws, "_dnc_mode", lambda: "enforce")
+    with tenant_scope(ROOT):
+        result = gws._dnc_refusal("gws_gmail_send", ADDRESS, tenant_id=CHILD)
+        assert effective_tenant() == ROOT
+
+    assert scopes == [(CHILD, CHILD), (CHILD, CHILD)]
+    assert result and result["guard"] == "do_not_contact"
+    assert (ADDRESS in result["error"]) is available
