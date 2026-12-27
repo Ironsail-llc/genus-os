@@ -562,3 +562,23 @@ def test_an_interrupted_write_recovers_only_the_revision_that_reached_the_prompt
     assert history == store.operator_history(AGENT)
     store.write_operator(AGENT, "After recovery.", "carol", written_from=store.read_stamp(active))
     assert store.operator_history(AGENT)[1] == history[0]
+
+
+def test_an_unconfirmed_save_cannot_claim_a_new_editor_or_a_restorable_version(
+    store, workspace, monkeypatch
+):
+    store.write_operator(AGENT, "In force.", "alice")
+    history = store.operator_history(AGENT)
+    path = store.operator_path(AGENT)
+    real = store.store.write_atomically
+
+    def omit_fragment(target, text, **kwargs):
+        if target != path:
+            real(target, text, **kwargs)
+
+    monkeypatch.setattr(store.store, "write_atomically", omit_fragment)
+    with pytest.raises(store.ManifestError) as refused:
+        store.write_operator(AGENT, "Not written.", "bob")
+    assert refused.value.status_code == 409
+    assert store.operator_history(AGENT) == history
+    assert store.read_operator(AGENT) == "In force."
