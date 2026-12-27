@@ -31,8 +31,16 @@ def test_same_tenant_cross_product_needs_boundary_and_item_grants() -> None:
         )
 
     assert not scope(frozenset({"procedure:read"})).authorize(item)
-    assert not scope(frozenset({"cross_product:tenant-a"})).authorize(item)
-    assert not scope(frozenset({"cross_product:tenant-a", "procedure:read"})).authorize(item)
+    assert not scope(frozenset({"memory:cross_product:tenant:tenant-a"})).authorize(item)
+    assert not scope(
+        frozenset({"memory:cross_product:tenant:tenant-a", "procedure:read"})
+    ).authorize(item)
     assert scope(
-        frozenset({"cross_product:tenant-a", "procedure:read", "share:shared-1"})
+        frozenset(
+            {
+                "memory:cross_product:tenant:tenant-a",
+                "procedure:read",
+                "memory:share:tenant-a:shared-1",
+            }
+        )
     ).authorize(item)

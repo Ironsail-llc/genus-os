@@ -37,7 +37,9 @@ def test_grant_never_entitles_private_history(kind):
     scope = ScopeContext(
         tenant_id=source.tenant_id,
         allowed_visibilities=frozenset({source.visibility}),
-        verified_grants=frozenset({"cross_product:test-tenant", "share:e1"}),
+        verified_grants=frozenset(
+            {"memory:cross_product:tenant:test-tenant", "memory:share:test-tenant:e1"}
+        ),
     )
     assert not scope.authorize(source)
 
@@ -49,7 +51,13 @@ def test_boundary_and_bulk_read_do_not_allow_a_second_unshared_item():
     scope = ScopeContext(
         tenant_id="receiving",
         allowed_visibilities=frozenset({source.visibility}),
-        verified_grants=frozenset({"cross_product:test-tenant", "product:read", "share:e1"}),
+        verified_grants=frozenset(
+            {
+                "memory:cross_product:tenant:test-tenant",
+                "product:read",
+                "memory:share:test-tenant:e1",
+            }
+        ),
     )
     assert scope.authorize(source)
     assert not scope.authorize(replace(source, id="e2"))
@@ -61,7 +69,9 @@ def test_product_sharing_needs_verified_current_facts_or_approved_procedures():
     scope = ScopeContext(
         tenant_id=source.tenant_id,
         allowed_visibilities=frozenset({source.visibility}),
-        verified_grants=frozenset({"cross_product:test-tenant", "share:e1"}),
+        verified_grants=frozenset(
+            {"memory:cross_product:tenant:test-tenant", "memory:share:test-tenant:e1"}
+        ),
     )
     procedure = replace(
         source,

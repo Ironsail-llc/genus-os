@@ -28,7 +28,11 @@ def _scope() -> ScopeContext:
         now=NOW,
         allowed_visibilities=frozenset(VisibilityTier),
         verified_grants=frozenset(
-            {"workspace:workspace-a", "cross_product:remote", "share:record-1"}
+            {
+                "workspace:workspace-a",
+                "memory:cross_product:tenant:remote",
+                "memory:share:remote:record-1",
+            }
         ),
     )
 
@@ -177,10 +181,16 @@ def test_unverified_object_provider_cannot_skip_the_scoped_plugin_receipt():
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("verified_grants", "share:record-12 cross_product:remote-other"),
-        ("verified_grants", {"share:record-1", "cross_product:remote"}),
+        (
+            "verified_grants",
+            "memory:share:remote:record-12 memory:cross_product:tenant:remote-other",
+        ),
+        ("verified_grants", {"memory:share:remote:record-1", "memory:cross_product:tenant:remote"}),
         ("allowed_visibilities", "cross_product"),
-        ("verified_grants", frozenset({"share:record-1", "cross_product:remote", 42})),
+        (
+            "verified_grants",
+            frozenset({"memory:share:remote:record-1", "memory:cross_product:tenant:remote", 42}),
+        ),
     ],
 )
 def test_runtime_scope_requires_exact_immutable_grants_and_tiers(field, value):
