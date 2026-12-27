@@ -427,9 +427,12 @@ export function KnowledgeView({
             <textarea id="knowledge-body" maxLength={BODY_MAX} value={body} onChange={(event) => setBody(event.target.value)}
               disabled={selected?.removed || needsReview} className="min-h-40 w-full rounded-md border border-input bg-card p-2 text-sm" />
             <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={staffOnly} onChange={(event) => setStaffOnly(event.target.checked)} disabled={selected?.removed || needsReview} />
+              <input type="checkbox" aria-describedby="knowledge-audience" checked={staffOnly} onChange={(event) => setStaffOnly(event.target.checked)} disabled={selected?.removed || needsReview} />
               Staff only
             </label>
+            <p id="knowledge-audience" className="text-xs text-muted-foreground">
+              Marks this document as internal guidance. Agents can still retrieve it in search.
+            </p>
             {!selected?.removed && <>
               <label className="block text-sm" htmlFor="knowledge-reason">Reason</label>
               <Input id="knowledge-reason" disabled={needsReview} maxLength={REASON_MAX} value={reason} onChange={(event) => setReason(event.target.value)} />
