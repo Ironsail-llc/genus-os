@@ -74,6 +74,11 @@ def _parse_skill_file(path: Path) -> SkillDefinition | None:
         logger.debug("Failed to read skill file %s: %s", path, e)
         return None
 
+    return parse_skill_document(path, text)
+
+
+def parse_skill_document(path: Path, text: str) -> SkillDefinition | None:
+    """Parse a single read, so the displayed text and edit stamp share one snapshot."""
     # Parse YAML frontmatter (--- delimited)
     match = _SKILL_DOCUMENT.match(text)
     if not match:

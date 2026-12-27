@@ -14,7 +14,7 @@ from typing import Any, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from robothor.engine import manifest_store as store
-from robothor.engine import skills
+from robothor.engine import operator_access, skills
 from robothor.engine.config import load_agent_config
 from robothor.engine.manifest_store import ManifestError
 from robothor.engine.text_history import (
@@ -78,6 +78,7 @@ HISTORY = TextHistory("skill", _history_path, lambda said: {})
 class Entry:
     definition: skills.SkillDefinition
     source: str
+    original: str
 
     @property
     def name(self) -> str:
@@ -96,11 +97,22 @@ class Entry:
             "shadows_bundled": skills.shadows_bundled(self.name),
         }
 
+    def stamp(self) -> str:
+        # The text alone repeats after an undo. A draft from that earlier
+        # revision must still be reviewed against the current version.
+        meta = (
+            skills.read_skill_meta(self.name, base=skills.instance_skills_dir())
+            if self.source == "instance"
+            else None
+        )
+        revision = (meta or {}).get("revision", 0)
+        return read_stamp(f"{revision}\n{self.original}")
+
     def detail(self) -> dict[str, Any]:
         return {
             **self.summary(),
             "text": self.definition.content,
-            "read_stamp": read_stamp(self.path.read_text(encoding="utf-8")),
+            "read_stamp": self.stamp(),
             "updated_at": file_time(self.path),
         }
 
@@ -126,7 +138,7 @@ def _source(definition: skills.SkillDefinition, files: set[str], uncertain: bool
     return "managed"
 
 
-def _available(agent_id: str) -> dict[str, Entry]:
+def _available(agent_id: str, selected: str | None = None) -> dict[str, Entry]:
     """Apply the same manifest defaults, tool grants and skill list as prompt assembly."""
     agent_id, path = store.require_manifest(agent_id)
     config = load_agent_config(agent_id, path.parent, workspace=store.workspace())
@@ -141,7 +153,7 @@ def _available(agent_id: str) -> dict[str, Entry]:
     allowed = skills.visible_skills(skills.load_skills(), config.skills)
     result = {}
     for name, definition in sorted(allowed.items()):
-        if skills.validate_skill_name(name) or not set(definition.tools_required).issubset(grants):
+        if (selected is not None and name != selected) or skills.validate_skill_name(name):
             continue
         try:
             file = Path(definition.path)
@@ -151,9 +163,18 @@ def _available(agent_id: str) -> dict[str, Entry]:
                 for root in skills.skill_search_paths()
             ):
                 continue
+            original = ""
+            if selected is not None:
+                original = file.read_text(encoding="utf-8")
+                fresh = skills.parse_skill_document(file, original)
+                if not fresh or fresh.name != name:
+                    continue
+                definition = fresh
+            if not set(definition.tools_required).issubset(grants):
+                continue
             source = _source(definition, files, bool(warnings))
             if not skills._skill_is_archived(name, datetime.now(UTC)):
-                result[name] = Entry(definition, source)
+                result[name] = Entry(definition, source, original)
         except (ManifestError, TemplateSecurityError, ValueError):
             # A linked file must never lend its contents to another name.
             continue
@@ -162,7 +183,7 @@ def _available(agent_id: str) -> dict[str, Entry]:
 
 def _entry(agent_id: str, name: str) -> Entry:
     safe_name(name)
-    entry = _available(agent_id).get(name)
+    entry = _available(agent_id, name).get(name)
     if not entry:
         raise ManifestError(404, "No such skill for this agent.")
     return entry
@@ -173,7 +194,8 @@ def catalog(agent_id: str) -> dict[str, Any]:
 
 
 def read(agent_id: str, name: str) -> dict[str, Any]:
-    return _entry(agent_id, name).detail()
+    with HISTORY.saving:
+        return _entry(agent_id, name).detail()
 
 
 def _editable(agent_id: str, name: str) -> Entry:
@@ -184,15 +206,17 @@ def _editable(agent_id: str, name: str) -> Entry:
 
 
 def history(agent_id: str, name: str) -> dict[str, Any]:
-    _editable(agent_id, name)
-    return {"history": list(HISTORY.versions(name))}
+    with HISTORY.saving:
+        _editable(agent_id, name)
+        rows = list(HISTORY.versions(name))
+    return {"history": operator_access.named(rows)}
 
 
 def save(agent_id: str, name: str, change: SkillWrite) -> dict[str, Any]:
     with HISTORY.saving:
         entry = _editable(agent_id, name)
-        original = entry.path.read_text(encoding="utf-8")
-        if change.read_stamp != read_stamp(original):
+        original = entry.original
+        if change.read_stamp != entry.stamp():
             raise ManifestError(409, "This skill has changed. Read it again before saving.")
         text = (
             change.text
@@ -206,10 +230,10 @@ def save(agent_id: str, name: str, change: SkillWrite) -> dict[str, Any]:
         if not current or current["text"] != entry.definition.content:
             current = HISTORY.version(entry.definition.content, {"at": file_time(entry.path)})
         new = HISTORY.version(text, change.model_dump())
-        HISTORY.replace(
+        HISTORY.replace_with_undo(
             name,
             current,
             new,
             lambda: skills.replace_instance_body(name, original, text, change.actor, change.reason),
         )
-        return read(agent_id, name)
+        return _entry(agent_id, name).detail()
