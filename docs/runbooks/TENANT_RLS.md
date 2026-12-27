@@ -35,6 +35,13 @@ That is why migration 082 exists.
 | `166_entity_recall_definer.sql` | `entity_facts_for_candidates(tenant, candidates, restricted, person)`, the warmup's case-blind entity recall as a `SECURITY DEFINER` function. Under the policy the planner cannot use `idx_facts_entities_lower` (neither `lower_entities()` nor `&&` is `LEAKPROOF`), so the inline lookup scanned the tenant's facts per candidate. The function runs as its owner, which must bypass RLS (the role that runs migrations); it returns only `tenant`'s rows and, in a scoped session, nothing for any other tenant; a restricted caller gets its own and unowned facts, or unowned facts alone with no linked person. `EXECUTE` goes to `robothor_app`, not `PUBLIC`. |
 | `206_run_child_tenant_rls.sql` | Gives six agent and workflow run detail tables `ENABLE` + `FORCE` RLS through their parent runs. Root-only guardrail readers widen their transaction after authorization; the daily retention sweep widens each batch so it can prune every tenant. Cross-tenant readback records evidence under the calling run's tenant. |
 
+Migration 206 does not rewrite data. A code-only rollback leaves these policies
+active: older readers can undercount guardrail events, and older retention code
+can miss child tenants. Keep the paired code in place until a reviewed forward
+migration reverses the six policies, or use the existing RLS rollback below as
+an emergency measure. The latter makes tenant policies permissive, so verify
+the database role and tenant boundary again before restoring RLS.
+
 `robothor/db/connection.py` binds `app.tenant_id` on each connection when
 `ROBOTHOR_RLS_ENABLED=1`. Off by default, so this is a no-op until you turn it on.
 
