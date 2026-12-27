@@ -86,8 +86,33 @@ def test_manifest_corrupted_after_load_does_not_report_a_clean_audit(
     )
     assert validate_structural_memory.main() == 1
     assert json.loads(capsys.readouterr().out) == {
-        "error": "structural manifest invalid", "type": "JSONDecodeError"
+        "error": "structural manifest invalid",
+        "type": "JSONDecodeError",
     }
+
+
+def test_operator_workspace_symlink_alias_keeps_repository_confinement(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    alias = tmp_path / "workspace-alias"
+    alias.symlink_to(actual, target_is_directory=True)
+    _source, manifest = _fixture(alias)
+    monkeypatch.setattr(validate_structural_memory, "operator_workspace", lambda: alias)
+    assert validate_structural_memory.main() == 0
+    assert json.loads(capsys.readouterr().out)["current"] == 1
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("not a repository source\n")
+    linked = actual / "repos" / "example" / "src" / "linked.txt"
+    linked.symlink_to(outside)
+    raw = json.loads(manifest.read_text())
+    raw["records"][0]["sources"][0]["path"] = "repos/example/src/linked.txt"
+    raw["records"][0]["sources"][0]["sha256"] = compute_source_hash(outside.read_bytes())
+    manifest.write_text(json.dumps(raw))
+    assert validate_structural_memory.main() == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "structural manifest invalid"
 
 
 def test_operator_validator_rejects_nonrepository_and_hidden_sources(

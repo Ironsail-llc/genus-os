@@ -20,7 +20,6 @@ from typing import Any
 
 from robothor.memory.structural import (
     SourceLink,
-    StructuralExpertiseStore,
     StructuralKind,
     StructuralRecord,
     StructuralStatus,
@@ -109,20 +108,23 @@ class StructuralManifestProvider:
         source_root: Path,
         source_prefix: str | None = None,
     ) -> None:
-        root = Path(source_root).absolute()
-        if root.is_symlink() or root.resolve(strict=True) != root or not root.is_dir():
-            raise ValueError("source root must be a real directory without symlinks")
+        configured_root = Path(source_root).absolute()
+        root = configured_root.resolve(strict=True)
+        if not root.is_dir():
+            raise ValueError("source root must resolve to a directory")
         manifest_path = Path(manifest).absolute()
         try:
-            relative = manifest_path.relative_to(root).as_posix()
+            relative = manifest_path.relative_to(configured_root).as_posix()
         except ValueError as exc:
-            raise ValueError("manifest must be inside the authorized repository root") from exc
+            try:
+                relative = manifest_path.relative_to(root).as_posix()
+            except ValueError:
+                raise ValueError("manifest must be inside the authorized repository root") from exc
         _relative_path(relative)
         self._root = root
         self._manifest_relative = relative
         self._source_prefix = source_prefix
         self._manifest_digest: str | None = None
-        self._store = StructuralExpertiseStore()
         self._records: dict[str, StructuralRecord] = {}
         self.reload()
 
@@ -145,7 +147,6 @@ class StructuralManifestProvider:
 
     def reload(self) -> None:
         """Atomically replace the view; bad or deleted edits revoke old claims."""
-        self._store = StructuralExpertiseStore()
         self._records = {}
         self._manifest_digest = None
         raw_bytes = self._read_manifest()
@@ -155,7 +156,6 @@ class StructuralManifestProvider:
         entries = data.get("records")
         if not isinstance(entries, list) or len(entries) > _MAX_RECORDS:
             raise ValueError("structural manifest records must be a list")
-        staged = StructuralExpertiseStore()
         records: dict[str, StructuralRecord] = {}
         for entry in entries:
             if not isinstance(entry, dict):
@@ -222,20 +222,22 @@ class StructuralManifestProvider:
                 created_at=observed,
                 updated_at=observed,
             )
-            records[rid] = staged.upsert(record)
-        self._store = staged
+            # The reviewed manifest already defines its records and versions.
+            # Subject equality does not imply that one scoped claim supersedes another.
+            records[rid] = record
         self._records = records
         self._manifest_digest = hashlib.sha256(raw_bytes).hexdigest()
 
-    def _refresh(self) -> None:
+    def _refresh(self, *, strict: bool = False) -> None:
         try:
             current = hashlib.sha256(self._read_manifest()).hexdigest()
             if current != self._manifest_digest:
                 self.reload()
         except (OSError, ValueError, json.JSONDecodeError):
-            self._store = StructuralExpertiseStore()
             self._records = {}
             self._manifest_digest = None
+            if strict:
+                raise
 
     def _verify(self, record: StructuralRecord) -> tuple[bool, list[str]]:
         changed: list[str] = []
@@ -259,6 +261,12 @@ class StructuralManifestProvider:
             record.status = StructuralStatus.STALE
             record.invalidation_reason = "source_changed"
             record.invalidated_at = datetime.now(UTC)
+        else:
+            # This manifest is the authority: a citation restored to its
+            # reviewed bytes is current again without requiring an edit.
+            record.status = StructuralStatus.ACTIVE
+            record.invalidation_reason = None
+            record.invalidated_at = None
         return record.status == StructuralStatus.ACTIVE, changed
 
     @staticmethod
@@ -333,7 +341,7 @@ class StructuralManifestProvider:
 
     def audit_sources(self) -> dict[str, Any]:
         """Validate every citation for an operator without returning file bytes."""
-        self._refresh()
+        self._refresh(strict=True)
         stale: list[str] = []
         for record_id, record in self._records.items():
             current, _changed = self._verify(record)

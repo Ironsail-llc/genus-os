@@ -42,6 +42,10 @@ summary and one or two SHA-256 source citations. A synthetic example is:
 }
 ```
 
+Record IDs must be unique. Several records may share a tenant, kind and
+subject; each keeps its own declared version, scope and citations. A source
+whose bytes return to the cited hash becomes current again on the next audit.
+
 The validator refuses absolute paths, traversal, symlinks, nonregular files
 such as named pipes, hidden and known secret paths, and citations outside
 `repos/`. It reads at most 256 KiB per
@@ -49,6 +53,12 @@ source file and 1 MiB for the manifest, with at most 64 records. An expired,
 changed or missing citation marks its record stale. Output never includes
 summaries or source bytes. Record IDs must be opaque identifiers without spaces
 or free text because stale IDs appear in the command output.
+
+The configured workspace may itself use a filesystem symlink or have a
+symlinked ancestor. The validator resolves that workspace once, then refuses
+symlinks in manifest and source paths beneath it. A manifest deleted or made
+malformed during an audit makes the command fail rather than report zero
+records as a clean result. Agent reads revoke their cached view on that edit.
 
 This release adds the **validation tool only**. Scoped agent retrieval and
 automatic ingestion require separate authorization and release review.

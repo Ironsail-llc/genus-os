@@ -161,7 +161,9 @@ def test_malformed_manifest_edit_clears_cached_claims(tmp_path: Path) -> None:
     assert provider.find("retry", tenant_id="tenant-a", visible_scopes=[]) == []
 
 
-def test_two_current_records_for_same_subject_keep_their_own_scopes_and_versions(tmp_path: Path) -> None:
+def test_two_current_records_for_same_subject_keep_their_own_scopes_and_versions(
+    tmp_path: Path,
+) -> None:
     manifest = _manifest(tmp_path)
     raw = json.loads(manifest.read_text())
     second = dict(raw["records"][0], id="second-invariant", scope="agent:reviewer", version=3)
@@ -177,6 +179,34 @@ def test_two_current_records_for_same_subject_keep_their_own_scopes_and_versions
     assert first[0]["version"] == 1 and other[0]["version"] == 3
 
 
+def test_same_scope_subject_records_validate_citations_independently(tmp_path: Path) -> None:
+    manifest = _manifest(tmp_path)
+    other_source = tmp_path / "src" / "secondary.txt"
+    other_source.write_text("Synthetic secondary invariant.\n")
+    raw = json.loads(manifest.read_text())
+    second = dict(raw["records"][0], id="secondary-invariant")
+    second["sources"] = [
+        {"path": "src/secondary.txt", "sha256": compute_source_hash(other_source.read_bytes())}
+    ]
+    raw["records"].append(second)
+    manifest.write_text(json.dumps(raw))
+    provider = StructuralManifestProvider.from_file(manifest, source_root=tmp_path)
+    assert [
+        row["id"]
+        for row in provider.find("retry", tenant_id="tenant-a", visible_scopes=["agent:coder"])
+    ] == ["service-retry-queue", "secondary-invariant"]
+    other_source.write_text("Changed secondary invariant.\n")
+    assert provider.audit_sources() == {
+        "records": 2,
+        "current": 1,
+        "stale_ids": ["secondary-invariant"],
+    }
+    assert [
+        row["id"]
+        for row in provider.find("retry", tenant_id="tenant-a", visible_scopes=["agent:coder"])
+    ] == ["service-retry-queue"]
+
+
 def test_restored_cited_bytes_are_current_again_without_manifest_edit(tmp_path: Path) -> None:
     manifest = _manifest(tmp_path)
     source = tmp_path / "src" / "service.txt"
@@ -189,7 +219,9 @@ def test_restored_cited_bytes_are_current_again_without_manifest_edit(tmp_path: 
 
 
 @pytest.mark.parametrize("edit", ["malformed", "deleted"])
-def test_operator_audit_fails_if_a_loaded_manifest_becomes_invalid(tmp_path: Path, edit: str) -> None:
+def test_operator_audit_fails_if_a_loaded_manifest_becomes_invalid(
+    tmp_path: Path, edit: str
+) -> None:
     manifest = _manifest(tmp_path)
     provider = StructuralManifestProvider.from_file(manifest, source_root=tmp_path)
     if edit == "malformed":
