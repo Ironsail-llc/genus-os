@@ -52,11 +52,26 @@ def _history_path(agent_id: str, name: str) -> Path:
     return _contained(f"{directory}/{name}" if name else directory)
 
 
+class InstructionHistory(PublishedTextHistory):
+    """A saved copy of invalid bytes cannot be restored as an empty text."""
+
+    def read(self, owner: str, stamp: object) -> dict[str, Any]:
+        row = super().read(owner, stamp)
+        if row.get("unreadable"):
+            raise ManifestError(
+                422, "This backup cannot be read as text. Choose a different version."
+            )
+        return row
+
+
 #: ``nothing_yet`` marks the empty text that stands for before the first save.
-HISTORY = PublishedTextHistory(
+HISTORY = InstructionHistory(
     "standing instructions",
     _history_path,
-    lambda said: {"nothing_yet": said.get("nothing_yet") is True},
+    lambda said: {
+        "nothing_yet": said.get("nothing_yet") is True,
+        **({"unreadable": True} if "original_bytes" in said else {}),
+    },
 )
 
 
@@ -104,7 +119,12 @@ class InstructionFile:
         if locked:
             HISTORY.reconcile(agent_id, self.text if self.invalid is None else None)
         newest = HISTORY.newest(agent_id)
-        if self.invalid is None and newest and newest["text"] == self.text:
+        if (
+            self.invalid is None
+            and newest
+            and not newest.get("unreadable")
+            and newest["text"] == self.text
+        ):
             return newest
         version = HISTORY.version(
             self.text, {"at": self.at, "nothing_yet": not (self.at or newest)}
