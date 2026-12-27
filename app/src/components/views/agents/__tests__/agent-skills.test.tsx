@@ -97,6 +97,44 @@ describe("AgentSkills", () => {
     expect(editor).toHaveValue("New guidance.");
   });
 
+  it.each(["timeout", "unreadable conflict"])("keeps a newer edit visible after uncertain %s and reload", async (failure) => {
+    let current = CURRENT;
+    let puts = 0;
+    let gets = 0;
+    respond({
+      [`GET ${BASE}/local-guide`]: () => {
+        gets += 1;
+        return failure === "unreadable conflict" && gets === 2
+          ? { status: 503, body: { detail: "Unavailable" } }
+          : { body: current };
+      },
+      [`PUT ${BASE}/local-guide`]: () => {
+        puts += 1;
+        if (puts === 1) {
+          current = { ...CURRENT, text: "Another operator's guidance.", read_stamp: "stamp-2" };
+          return failure === "timeout" ? { status: 504, body: { detail: "Timeout" } } : { status: 409, body: { detail: "Changed" } };
+        }
+        return { body: { ...current, text: "My draft.", read_stamp: "stamp-3" } };
+      },
+    });
+    render(<AgentSkills agentId="example-agent" />);
+    fireEvent.click(await screen.findByText("local-guide"));
+    const editor = await screen.findByTestId("agent-skill-text");
+    fireEvent.change(editor, { target: { value: "My draft." } });
+    fireEvent.change(screen.getByTestId("agent-skill-reason"), { target: { value: "Reviewed" } });
+    fireEvent.click(screen.getByTestId("agent-skill-save"));
+    await screen.findByText("Reload current skill");
+    fireEvent.click(screen.getByText("Reload current skill"));
+    expect(await screen.findByTestId("agent-skill-changed")).toHaveTextContent("Another operator's guidance.");
+    expect(editor).toHaveValue("My draft.");
+    expect(screen.getByTestId("agent-skill-save")).toBeDisabled();
+    expect(puts).toBe(1);
+    fireEvent.click(screen.getByText("Use latest version as the base for my draft"));
+    fireEvent.click(screen.getByTestId("agent-skill-save"));
+    await screen.findByTestId("agent-skill-saved");
+    expect(calls.filter((call) => call.method === "PUT")[1].body?.read_stamp).toBe("stamp-2");
+  });
+
   it("lists scoped skills and marks packaged sources read-only", async () => {
     respond();
     render(<AgentSkills agentId="example-agent" />);
