@@ -284,3 +284,87 @@ def test_signed_tenant_and_bridge_identity_are_both_required(
     assert controls_client_as_other_tenant_owner.get(URL).status_code == 403
     engine("acme-corp")
     assert _read(controls_client_as_other_tenant_owner)["text"] == ORIGINAL
+
+
+def test_restore_cannot_revive_a_stale_editor(page):
+    original = _read(page)
+    changed = _put(page, original["read_stamp"]).json()
+    prior = _read(page, DOC + "/history")["history"][-1]
+    restored = _put(
+        page,
+        changed["read_stamp"],
+        {"restored_from": prior["stamp"], "reason": "Restore prior handling."},
+    )
+    assert restored.json()["text"] == ORIGINAL
+    assert _put(page, original["read_stamp"]).status_code == 409
+
+
+def test_older_mtime_must_not_pair_old_text_with_a_new_read_stamp(page, workspace):
+    import os
+
+    # Another skill was copied from a machine with a fast clock. It keeps
+    # the catalog's highest mtime while the operator edits this one on disk.
+    other = workspace / "unrelated" / "SKILL.md"
+    future = other.stat().st_mtime + 600
+    os.utime(other, (future, future))
+    old = _read(page)
+    file = workspace / "route-requests" / "SKILL.md"
+    file.write_text(file.read_text().replace(ORIGINAL, "A newer decision on disk."))
+    current = _read(page)
+    assert current["read_stamp"] != old["read_stamp"]
+    assert current["text"] == "A newer decision on disk."
+    assert _put(page, current["read_stamp"]).status_code == 200
+    assert _read(page, DOC + "/history")["history"][-1]["text"] == current["text"]
+
+
+@pytest.mark.parametrize("which", [1, 2])
+def test_an_edit_cannot_destroy_the_only_copy_when_history_storage_fails(page, monkeypatch, which):
+    from robothor.engine import manifest_store
+
+    stamp = _read(page)["read_stamp"]
+    real = manifest_store.write_atomically
+    recorded = []
+
+    def broken(path, text, **kwargs):
+        if path.parent.name == ".history":
+            recorded.append(path)
+            if len(recorded) == which:
+                raise OSError("unavailable history")
+        return real(path, text, **kwargs)
+
+    monkeypatch.setattr(manifest_store, "write_atomically", broken)
+    assert _put(page, stamp).status_code == 503
+    assert _read(page)["text"] == ORIGINAL
+    assert skills.get_skill_content("route-requests") == ORIGINAL
+    assert skills.read_skill_meta("route-requests")["revision"] == 1
+    assert CHANGE["text"] not in str(_read(page, DOC + "/history"))
+
+
+def test_edit_recovers_after_failed_metadata_write(page, monkeypatch):
+    stamp = _read(page)["read_stamp"]
+
+    def unavailable(*args, **kwargs):
+        raise OSError("read-only")
+
+    with monkeypatch.context() as scope:
+        scope.setattr(skills, "write_skill_meta", unavailable)
+        assert _put(page, stamp).status_code == 503
+    assert _read(page)["text"] == ORIGINAL
+    assert CHANGE["text"] not in str(_read(page, DOC + "/history"))
+    assert _put(page, stamp).status_code == 200
+
+
+def test_staff_history_resolves_names_but_keeps_stable_actor_on_disk(page, workspace, monkeypatch):
+    change = _put(page, _read(page)["read_stamp"])
+    assert change.status_code == 200
+
+    def named(rows):
+        return [
+            {**row, "actor": "Alice" if row["actor"] == "human-1" else row["actor"]} for row in rows
+        ]
+
+    monkeypatch.setattr("robothor.engine.operator_access.named", named)
+    history = _read(page, DOC + "/history")["history"]
+    assert history[0]["actor"] == "Alice"
+    kept = workspace / "route-requests" / ".history" / (history[0]["stamp"] + ".json")
+    assert "human-1" in kept.read_text()
