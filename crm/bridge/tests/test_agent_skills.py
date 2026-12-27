@@ -127,6 +127,31 @@ def _put(page, stamp, change=None, url=DOC):
     return page.put(url, json={"read_stamp": stamp, **(CHANGE if change is None else change)})
 
 
+@pytest.mark.parametrize("root_is_alias", [True, False])
+def test_plugin_ownership_preserved_when_registry_and_ledger_use_different_roots(
+    page, workspace, tmp_path, monkeypatch, root_is_alias
+):
+    # An instance can configure an alias of the installed tree, or use a real
+    # directory that the workspace reaches through its brain link.
+    root = tmp_path / "custom"
+    if root_is_alias:
+        root.symlink_to(workspace, target_is_directory=True)
+    else:
+        workspace.rename(root)
+        workspace.symlink_to(root, target_is_directory=True)
+    monkeypatch.setattr(skills, "instance_skills_dir", lambda: root)
+    catalog = {s["name"]: s for s in _read(page, URL)["skills"]}
+    assert catalog["route-requests"]["editable"]
+    url = URL + "/installed-check"
+    initial = _read(page, url)
+    denied = _put(page, initial["read_stamp"], url=url)
+    assert denied.status_code == 403
+    assert catalog["installed-check"]["source"] == "plugin"
+    assert not initial["editable"]
+    assert _read(page, url)["text"] == ORIGINAL
+    assert not (root / "installed-check" / ".history").exists()
+
+
 def test_list_matches_runtime_visibility_and_plugin_ownership(page):
     catalog = _read(page, URL)
     assert catalog["id"] == "demo-agent" and catalog["pinned"] is False
