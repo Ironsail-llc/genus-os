@@ -408,8 +408,8 @@ connection already checked out.
     tenant, so a query bound to the owning tenant cannot see the fleet's own
     benchmark traffic at all — ``/costs`` reported ``benchmark_cost_usd =
     0.0`` and the decontamination rollout's observe rung went silent.
-    The daily retention sweep widens each batch so child tenants without
-    their own engine still have expired rows pruned. The operator's flag
+    The daily retention sweep widens only batches of expired run details so
+    tenants without their own engine still have those rows pruned. The operator's flag
     verdict and root-only guardrail audit readers widen for an appliance-wide
     control view. Widening the WHERE clause alone does not fix that: RLS
     filters the rows before the predicate is reached. Use it only for a query

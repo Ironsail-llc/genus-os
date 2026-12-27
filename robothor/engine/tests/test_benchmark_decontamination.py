@@ -857,8 +857,8 @@ class TestTheRlsWideningCallersArePinned:
         # runs, so the exclusion would silently pass every sandbox event.
         "robothor/engine/detectors.py::check_tool_outage",
         "robothor/engine/tracking.py::get_agent_stats",
-        # The daily sweep is appliance-wide, including child tenants without
-        # their own engine. Each batch reopens the transaction-local scope.
+        # Only the run detail sweep includes child tenants without an engine.
+        # Each of those batches reopens the transaction-local scope.
         "robothor/engine/retention.py::_cleanup_table",
         # The operator's flag verdict is an appliance-wide control view.
         "robothor/flags/evidence.py::verdict",
