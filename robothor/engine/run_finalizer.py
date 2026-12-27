@@ -318,20 +318,13 @@ class RunFinalizationMixin:
         if not _first_publish(getattr(run, "id", None)):
             return
         with contextlib.suppress(Exception):
-            from robothor.engine.telemetry import cache_hit_ratio, gen_ai_attributes
+            from robothor.engine.run_usage import run_token_telemetry
 
             trace.published = True
             status = str(run.status)
             failed = run.status in _ERROR_STATUSES
             reason = (run.error_message or status)[:_REASON_MAX] if failed else ""
-            hit_ratio = cache_hit_ratio(run.cache_read_tokens, run.input_tokens)
-            attrs = gen_ai_attributes(
-                model=run.model_used or "",
-                input_tokens=run.input_tokens,
-                output_tokens=run.output_tokens,
-                cache_read_tokens=run.cache_read_tokens,
-                cache_creation_tokens=run.cache_creation_tokens,
-            )
+            attrs, usage = run_token_telemetry(run)
             attrs["run.status"] = status
             if failed:
                 attrs["error.message"] = reason
@@ -341,17 +334,7 @@ class RunFinalizationMixin:
                     span.status_message = reason
             trace.end_run(status=status, trigger_type=str(run.trigger_type), error=reason)
 
-            trace.publish_metrics(
-                {
-                    "status": status,
-                    "duration_ms": run.duration_ms or 0,
-                    "input_tokens": run.input_tokens,
-                    "output_tokens": run.output_tokens,
-                    "cache_creation_tokens": run.cache_creation_tokens,
-                    "cache_read_tokens": run.cache_read_tokens,
-                    "cache_hit_ratio": hit_ratio,
-                }
-            )
+            trace.publish_metrics({"status": status, "duration_ms": run.duration_ms or 0, **usage})
 
     def _finish_run(
         self,
@@ -773,6 +756,14 @@ class RunFinalizationMixin:
             sync_final_run_cost(run)
         # Assess outcome for interactive runs before persisting
         self._assess_outcome(run)
+        from robothor.engine.run_usage import successful_call_coverage
+
+        cache_observed, cache_calls = successful_call_coverage(run, "cache_read_tokens")
+        cache_total = (
+            (run.cache_read_tokens if cache_observed == cache_calls else None)
+            if cache_calls
+            else run.cache_read_tokens or None
+        )
 
         try:
             update_run(
@@ -785,7 +776,7 @@ class RunFinalizationMixin:
                 input_tokens=run.input_tokens,
                 output_tokens=run.output_tokens,
                 cache_creation_tokens=run.cache_creation_tokens or None,
-                cache_read_tokens=run.cache_read_tokens or None,
+                cache_read_tokens=cache_total,
                 total_cost_usd=run.total_cost_usd,
                 output_text=run.output_text,
                 error_message=run.error_message,

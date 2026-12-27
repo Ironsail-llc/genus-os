@@ -640,6 +640,9 @@ class RunStep:
 
     model: str | None = None
     input_tokens: int | None = None
+    # Runtime provenance only; persisted historical rows require a separate
+    # schema change before they can be classified as measured or estimated.
+    input_tokens_estimated: bool = False
     output_tokens: int | None = None
     cache_creation_tokens: int | None = None
     cache_read_tokens: int | None = None
