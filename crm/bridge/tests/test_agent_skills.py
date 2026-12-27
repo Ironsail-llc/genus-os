@@ -63,6 +63,7 @@ def workspace(tmp_path, monkeypatch):
                     "id": agent,
                     "name": "Demo agent",
                     "description": "Route requests",
+                    "department": "operations",
                     "version": "2026-01-01",
                     "model": {"primary": "example/demo"},
                     "delivery": {"mode": "none"},
@@ -152,7 +153,7 @@ def test_list_matches_runtime_visibility_and_plugin_ownership(page):
     ):
         assert page.get(url).status_code == 404
         assert page.get(url + "/history").status_code == 404
-        assert _put(page, "123").status_code == 404
+        assert _put(page, "123", url=url).status_code == 404
 
 
 def test_edit_changes_the_next_view_and_history_restores_body_only(page, workspace, monkeypatch):
