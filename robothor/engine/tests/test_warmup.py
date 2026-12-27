@@ -300,6 +300,40 @@ class TestSchedulerWarmup:
         assert "SESSION HISTORY" not in payload
         assert "Execute your scheduled tasks" in payload
 
+    def test_build_payload_includes_local_timezone_and_utc(
+        self, engine_config, sample_agent_config
+    ) -> None:
+        """_build_payload formats the agent's local date/time alongside UTC."""
+        from robothor.engine.runner import AgentRunner
+        from robothor.engine.scheduler import CronScheduler
+
+        sample_agent_config.timezone = "America/New_York"
+        runner = AgentRunner(engine_config)
+        scheduler = CronScheduler(engine_config, runner)
+
+        payload = scheduler._build_payload(sample_agent_config)
+        first_line = payload.splitlines()[0]
+        assert first_line.startswith("Current time: ")
+        assert " AM " in first_line or " PM " in first_line
+        assert "EST (" in first_line or "EDT (" in first_line
+        assert " UTC)" in first_line
+
+    def test_build_payload_falls_back_to_utc_on_invalid_timezone(
+        self, engine_config, sample_agent_config
+    ) -> None:
+        """An invalid timezone string falls back cleanly to UTC without raising."""
+        from robothor.engine.runner import AgentRunner
+        from robothor.engine.scheduler import CronScheduler
+
+        sample_agent_config.timezone = "Not/A_Real_Zone"
+        runner = AgentRunner(engine_config)
+        scheduler = CronScheduler(engine_config, runner)
+
+        payload = scheduler._build_payload(sample_agent_config)
+        first_line = payload.splitlines()[0]
+        assert first_line.startswith("Current time: ")
+        assert first_line.endswith(" UTC")
+
 
 class TestBuildInteractivePreamble:
     """Tests for build_interactive_preamble with sender identity."""
