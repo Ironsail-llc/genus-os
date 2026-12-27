@@ -148,6 +148,30 @@ def test_root_operator_verdict_reads_events_from_every_tenant(db_conn, runs, app
     assert result.count_7d == 2
 
 
+def test_run_evidence_verdict_includes_both_tenants(db_conn, runs, app_role):
+    from robothor.flags.evidence import verdict
+
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE agent_run_evidence SET verified = true WHERE kind = 'tool'")
+    with app_role():
+        assert verdict("ROBOTHOR_TOOL_VERIFY_MODE", "enforce").count_7d == 2
+
+
+def test_tenant_scoped_flag_sources_do_not_gain_other_tenants_runs(db_conn, runs, app_role):
+    from robothor.db.connection import tenant_scope
+    from robothor.flags.evidence import verdict
+
+    tenants, ids, _ = runs
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE agent_runs SET agent_id = 'main', trigger_type = 'sub_agent', "
+            "trigger_detail = 'spawned_by:example' WHERE id IN (%s,%s)",
+            (ids["a"], ids["b"]),
+        )
+    with app_role(), tenant_scope(tenants["a"]):
+        assert verdict("ROBOTHOR_RIP_1_ENABLED", "true").count_7d == 1
+
+
 def test_root_guardrail_stats_reads_events_from_every_tenant(db_conn, runs, app_role):
     import sys
     from pathlib import Path
@@ -189,7 +213,14 @@ def test_root_guardrail_endpoint_reads_events_from_every_tenant(db_conn, runs, a
         "workflow_run_steps",
     ],
 )
-def test_retention_prunes_child_rows_in_every_tenant(db_conn, runs, app_role, table):
+def test_retention_prunes_child_rows_in_every_tenant(db_conn, runs, app_role, table, monkeypatch):
+    from robothor.db.connection import _apply_tenant_scope
+    from tests.rls_app_role import AppRoleConn
+
+    # This fixture keeps all seed data in one rollback transaction. Simulate
+    # the end of SET LOCAL so a missing second-batch widening really fails.
+    monkeypatch.setattr(AppRoleConn, "commit", lambda self: _apply_tenant_scope(self))
+
     from robothor.engine.retention import RETENTION_POLICY, _cleanup_table
 
     policy = RETENTION_POLICY[table]
