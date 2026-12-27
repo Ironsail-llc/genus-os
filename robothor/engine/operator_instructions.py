@@ -139,14 +139,15 @@ def updated_at(agent_id: object) -> str | None:
         return None
 
 
-def _in_force(agent_id: str) -> dict[str, Any]:
+def _in_force(agent_id: str, *, locked: bool = True) -> dict[str, Any]:
     """The text in force as a version: the newest kept one, or, where the file
     says something else, one with no stamp yet, the file's time and nobody's name."""
     path = operator_path(agent_id)
     exists = path.is_file()
     # Bytes that are not text become replacement characters, not an error.
     text = path.read_text(encoding="utf-8", errors="replace") if exists else ""
-    HISTORY.reconcile(agent_id, text)
+    if locked:
+        HISTORY.reconcile(agent_id, text)
     newest = HISTORY.newest(agent_id)
     if newest and newest["text"] == text:
         return newest
@@ -161,8 +162,8 @@ def operator_history(agent_id: object) -> list[dict[str, Any]]:
     """
     agent_id = store.safe_id(agent_id)
     try:
-        with HISTORY.editing(agent_id):
-            now, versions = _in_force(agent_id), list(HISTORY.versions(agent_id))
+        with HISTORY.editing(agent_id) as locked:
+            now, versions = _in_force(agent_id, locked=locked), list(HISTORY.versions(agent_id))
     except (ManifestError, OSError):
         return []
     if not (now["stamp"] or now["nothing_yet"]):
@@ -222,6 +223,7 @@ def write_operator(
                 current,
                 HISTORY.version(text, {"actor": actor, "reason": reason}),
                 lambda: store.write_atomically(path, text),
+                lambda: read_operator(agent_id),
             )
     except OSError as error:
         raise store._unwritable(error) from error

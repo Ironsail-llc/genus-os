@@ -31,19 +31,19 @@ class PublishedTextHistory(history.TextHistory):
     """
 
     @contextmanager
-    def editing(self, owner: str, *, create: bool = False) -> Iterator[None]:
+    def editing(self, owner: str, *, create: bool = False) -> Iterator[bool]:
         """Serialize recovery and publication across threads and engine processes."""
         with self.saving:
             directory = self._path(owner, "")
             if create:
                 directory.mkdir(parents=True, exist_ok=True)
             elif not directory.exists():
-                yield
+                yield False
                 return
             fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
-                yield
+                yield True
             finally:
                 os.close(fd)
 
@@ -80,7 +80,12 @@ class PublishedTextHistory(history.TextHistory):
             )
 
     def publish(
-        self, owner: str, current: Version, new: Version, write: Callable[[], None]
+        self,
+        owner: str,
+        current: Version,
+        new: Version,
+        write: Callable[[], None],
+        read: Callable[[], str],
     ) -> None:
         """Stage both snapshots. A failed file write leaves recovery to the next read."""
 
@@ -108,4 +113,9 @@ class PublishedTextHistory(history.TextHistory):
             snapshot(current, moment - timedelta(microseconds=1), pending=False)
         snapshot(new, moment, pending=True)
         write()
-        self.reconcile(owner, new["text"])
+        active = read()
+        self.reconcile(owner, active)
+        if active != new["text"]:
+            raise ManifestError(
+                409, "The saved text could not be confirmed. Reload before editing."
+            )
