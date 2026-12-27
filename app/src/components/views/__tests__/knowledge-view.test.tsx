@@ -13,6 +13,7 @@ const taught = {
   version: 2,
   updated_at: "2026-01-02T12:00:00Z",
   updated_by: "Alice",
+  source: "knowledge_page",
   removed: false,
 };
 const external = {
@@ -23,8 +24,9 @@ const external = {
   version: 1,
   updated_at: null,
   updated_by: null,
+  source: "external_article",
   removed: false,
-  source_url: "https://example.com/guide",
+  source_url: "https://example.com/documents?collection=team-1",
 };
 
 const fetchMock = vi.fn();
@@ -65,6 +67,7 @@ beforeEach(() => {
       });
     }
     if (url.endsWith("/taught-1")) return reply(200, { item: current });
+    if (url.endsWith("/taught-2")) return reply(200, { item: { ...taught, id: "taught-2", title: "Second guide" } });
     if (url.includes("/api/knowledge")) {
       if (paged && url.includes("cursor=50")) {
         await new Promise<void>((resolve) => { releasePage = resolve; });
@@ -97,10 +100,11 @@ describe("Knowledge", () => {
     render(<KnowledgeView role="admin" visible />);
     expect(await screen.findByText("Opening checklist")).toBeInTheDocument();
     const link = screen.getByRole("link", { name: /vendor guide/i });
-    expect(link).toHaveAttribute("href", "https://example.com/guide");
+    expect(link).toHaveAttribute("href", "https://example.com/documents?collection=team-1");
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
     expect(screen.queryByRole("button", { name: /edit vendor guide/i })).toBeNull();
     expect(calls.every((call) => !call.url.includes("external-1"))).toBe(true);
+    expect(screen.getByText(/Knowledge page/)).toBeInTheDocument();
   });
 
   it("searches the team collection and can show removed documents", async () => {
@@ -247,5 +251,18 @@ describe("Knowledge", () => {
     expect(await screen.findByText("Last guide")).toBeInTheDocument();
     expect(calls.filter((call) => call.url.includes("cursor=50"))).toHaveLength(1);
     expect(screen.queryByRole("button", { name: /load more/i })).toBeNull();
+  });
+
+  it("keeps an unsaved draft until the operator explicitly discards it", async () => {
+    list = [taught, { ...taught, id: "taught-2", title: "Second guide" }];
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue("Check the queue before opening.");
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Unsaved work" } });
+    fireEvent.click(screen.getByRole("button", { name: /second guide/i }));
+    expect(screen.getByLabelText("Body")).toHaveValue("Unsaved work");
+    expect(screen.getByText(/You have an unsaved draft/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /discard draft and open/i }));
+    expect(await screen.findByDisplayValue("Second guide")).toBeInTheDocument();
   });
 });
