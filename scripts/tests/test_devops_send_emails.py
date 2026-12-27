@@ -129,6 +129,46 @@ def test_a_failed_send_is_sent_on_the_next_run(run_dir, monkeypatch):
     assert sent == [["alice@example.com"]]
 
 
+def test_ambiguous_send_blocks_restart_until_operator_records_sent(run_dir, monkeypatch):
+    mod = _load()
+    calls = []
+    monkeypatch.setenv("DEVOPS_REPORT_RECIPIENTS", "alice@example.com")
+
+    def uncertain(to, s, h):
+        calls.append(to)
+        raise TimeoutError("provider response lost after acceptance")
+
+    monkeypatch.setattr(mod, "_send_html", uncertain)
+    assert mod.main(_args(run_dir)) == 1
+    assert mod.main(_args(run_dir)) == 1
+    assert calls == [["alice@example.com"]]
+    assert (run_dir / "2026-05-11" / "send-uncertain.json").exists()
+
+    assert mod.main(_args(run_dir, "--reconcile-send", "sent")) == 0
+    assert mod.main(_args(run_dir)) == 0
+    assert calls == [["alice@example.com"]]
+    assert json.loads((run_dir / "2026-05-11" / "sent.json").read_text()) == [
+        "alice@example.com"
+    ]
+
+
+def test_operator_can_record_not_sent_before_retry(run_dir, monkeypatch):
+    mod = _load()
+    calls = []
+    monkeypatch.setenv("DEVOPS_REPORT_RECIPIENTS", "alice@example.com")
+
+    def uncertain(to, s, h):
+        calls.append(to)
+        raise TimeoutError("provider response lost")
+
+    monkeypatch.setattr(mod, "_send_html", uncertain)
+    assert mod.main(_args(run_dir)) == 1
+    monkeypatch.setattr(mod, "_send_html", lambda to, s, h: calls.append(to) or {})
+    assert mod.main(_args(run_dir, "--reconcile-send", "not-sent")) == 0
+    assert mod.main(_args(run_dir)) == 0
+    assert calls == [["alice@example.com"], ["alice@example.com"]]
+
+
 def test_only_recipients_not_yet_sent_this_week_get_the_report(run_dir, monkeypatch):
     mod = _load()
     sent = []
