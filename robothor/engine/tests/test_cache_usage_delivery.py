@@ -289,3 +289,36 @@ def test_invalid_step_cache_counts_cannot_corrupt_the_run_summary(malformed):
     assert event["cache_read_missing_calls"] == 1
     assert event["cache_hit_ratio"] is None
     assert "gen_ai.usage.cache_hit_ratio" not in attrs
+
+
+def test_mixed_provider_run_keeps_observed_cache_lower_bound_in_storage(monkeypatch):
+    session = AgentSession("example-agent")
+    session.record_llm_call("example-model", input_tokens=100, cache_read_tokens=75)
+    session.record_llm_call("fallback", input_tokens=80, cache_read_tokens=None)
+    persist = MagicMock()
+    monkeypatch.setattr("robothor.engine.run_finalizer.update_run", persist)
+    monkeypatch.setattr("robothor.engine.run_finalizer.create_steps_batch", MagicMock())
+    finalizer = RunFinalizationMixin()
+    monkeypatch.setattr(finalizer, "_update_task_for_run", MagicMock())
+    finalizer._persist_run_sync(session.run)
+    attrs, event = run_token_telemetry(session.run)
+    assert (
+        persist.call_args.kwargs["cache_read_tokens"] == event["cache_read_tokens_observed"] == 75
+    )
+    assert event["cache_read_missing_calls"] == 1
+    assert "gen_ai.usage.cache_read_input_tokens" not in attrs
+    assert "gen_ai.usage.cache_hit_ratio" not in attrs
+
+
+def test_cache_creation_reaches_summary_without_implying_a_cache_hit_rate():
+    session = AgentSession("example-agent")
+    session.record_llm_call("example-model", input_tokens=100, cache_creation_tokens=25)
+    trace = TraceContext(run_id=session.run.id, agent_id="example-agent")
+    trace.publish_metrics = MagicMock()
+    RunFinalizationMixin._publish_run_telemetry(trace, session.run)
+    span = next(item for item in trace.spans if item.name == "run_summary")
+    emitted = trace.publish_metrics.call_args.args[0]
+    assert span.attributes["gen_ai.usage.cache_creation_input_tokens"] == 25
+    assert emitted["cache_creation_tokens"] == 25
+    assert "gen_ai.usage.cache_hit_ratio" not in span.attributes
+    assert emitted["cache_hit_ratio"] is None
