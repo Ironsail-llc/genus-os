@@ -116,9 +116,11 @@ async def test_local_scores_are_labelled_consistently(name):
     version = "local_approximation_v2" if name == "longmemeval_v2" else "local_approximation_v3"
     assert result["params"]["scoring_protocol"] == version
     assert eb._judge_version(name) == version
-    assert "local" in result["suite_id"]
+    major = "v2" if name == "longmemeval_v2" else "v3"
+    assert result["suite_id"] == f"memory-bench-{name}-local-{major}"
     rendered = eb.format_bench_markdown(result).lower()
     assert "local approximation" in rendered
+    assert version in rendered
     if name != "longmemeval_v2":
         assert "judge accuracy" not in rendered
 
