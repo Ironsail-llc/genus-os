@@ -451,6 +451,7 @@ def load_ama_bench(path: str | Path) -> Benchmark:
         steps = list(entry.get("steps") or entry.get("events") or [])
         turns: list[BenchTurn] = []
         step_text_by_id: dict[str, str] = {}
+        step_turn_by_id: dict[str, str] = {}
         start_at = (
             _parse_any_timestamp(
                 str(steps[0].get("timestamp") or steps[0].get("at") or ""),
@@ -472,6 +473,7 @@ def load_ama_bench(path: str | Path) -> Benchmark:
                 if step_id in step_text_by_id:
                     raise ValueError(f"duplicate evidence step {step_id!r}")
                 step_text_by_id[step_id] = text
+                step_turn_by_id[step_id] = f"{tid}#{s_idx}{norm_role[0]}"
             turns.append(BenchTurn(norm_role, text, at))
 
         # Match the source conversation. Independent single-turn sessions
@@ -498,7 +500,8 @@ def load_ama_bench(path: str | Path) -> Benchmark:
                 raise ValueError(f"missing evidence steps for {qid}")
             if any(s not in step_text_by_id for s in ev_steps):
                 raise ValueError(f"unknown evidence step for {qid}")
-            ev_turns = tuple(step_text_by_id[s] for s in dict.fromkeys(ev_steps))
+            unique_steps = tuple(dict.fromkeys(ev_steps))
+            ev_turns = tuple(step_text_by_id[s] for s in unique_steps)
             questions.append(
                 BenchQuestion(
                     id=qid,
@@ -510,6 +513,7 @@ def load_ama_bench(path: str | Path) -> Benchmark:
                     evidence_sessions=(tid,),
                     evidence_unit="step",
                     evidence_turns=ev_turns,
+                    evidence_turn_ids=tuple(step_turn_by_id[s] for s in unique_steps),
                 )
             )
 

@@ -133,9 +133,13 @@ are deliberately excluded. Free-form explanations may still be missed. The
 trajectory and phrase adapters store the original sequence as one conversation
 and index all message pages. A short step can share a segment with its neighbors.
 The evidence-only reader gets just the labeled steps or exact needle, including
-when the source is one long string. Evidence recall checks for complete labeled
-text within a delivered item after whitespace normalization. An unrelated hit
-in the same conversation earns no credit. Missing or ambiguous positive labels
+when the source is one long string. Trajectory evidence recall checks that all
+words of a labelled step reached the answer context from its exact source turn,
+even when the turn spans several overlapping windows. It compares the text after
+product redaction and rejects a label with only a generic redaction marker.
+An unrelated or echoed hit in the same conversation earns no credit. Older
+reports with whole-item step matching must be recaptured before comparison.
+Missing or ambiguous positive labels
 stop import. An abstention has no positive span, so its evidence control receives
 the full history. The `conversation_v2_exact_unit_absence_full_history`
 protocol distinguishes these contexts from older fragment imports.

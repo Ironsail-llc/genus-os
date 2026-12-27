@@ -5,8 +5,7 @@ from __future__ import annotations
 from robothor.memory import eval_bench as bench
 from robothor.memory import eval_bench_data as data
 from robothor.memory import eval_diagnostics as diagnostics
-from robothor.memory import segments
-from robothor.memory import turn_windows
+from robothor.memory import segments, turn_windows
 from robothor.secrets.redaction import redact
 
 
@@ -101,9 +100,33 @@ def test_actual_overlapping_windows_require_complete_labelled_turn() -> None:
     ]
     assert bench.evidence_recall(_question(step), items) == 1.0
     assert bench.evidence_recall(_question(step), items[:-1]) == 0.0
+    first = {**items[0], "id": "trajectory-1#6u"}
+    assert bench.evidence_recall(_question(step), [first, *items[1:]]) == 1.0
 
 
 def test_same_text_in_another_turn_is_not_the_labelled_source() -> None:
     step = "[step-seven] Observation: The repair returned READY at 09:10."
     echoed = [{"id": "trajectory-1#8a", "text": "Assistant: " + step}]
     assert bench.evidence_recall(_question(step), echoed) == 0.0
+    alleged_span = [
+        {
+            **echoed[0],
+            "meta": {
+                "start_turn_id": "trajectory-1#8a",
+                "end_turn_id": "trajectory-1#8a",
+            },
+        }
+    ]
+    assert bench.evidence_recall(_question(step), alleged_span) == 0.0
+    forged_id = [{**echoed[0], "id": "trajectory-1#7a", "meta": alleged_span[0]["meta"]}]
+    assert bench.evidence_recall(_question(step), forged_id) == 0.0
+    missing_end = [
+        {
+            **echoed[0],
+            "id": "trajectory-1#7a",
+            "meta": {
+                "start_turn_id": "trajectory-1#7a",
+            },
+        }
+    ]
+    assert bench.evidence_recall(_question(step), missing_end) == 0.0

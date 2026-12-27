@@ -110,6 +110,9 @@ class BenchQuestion:
     #: The text of every turn marked as holding the answer (LongMemEval
     #: ``has_answer``), in history order.
     evidence_turns: tuple[str, ...] = ()
+    #: Exact benchmark turn ids for labelled trajectory steps, parallel to
+    #: ``evidence_turns``. These prevent an echo in another turn from counting.
+    evidence_turn_ids: tuple[str, ...] = ()
     #: Local trajectory and phrase controls require the exact labelled
     #: evidence inside a conversation, not just a hit on its session ID.
     evidence_unit: str = "session"
@@ -147,8 +150,8 @@ class BenchRecord:
     answer: str = ""
     judge_output: str = ""
     error: str = ""
-    #: Share of the question's evidence sessions in the context sent; None
-    #: when there is none to find (an abstention question).
+    #: Share of the question's labelled source units in the context sent
+    #: (sessions, steps, or spans); None for abstention or absent labels.
     evidence_recall: float | None = None
     #: Share of the question's answer-bearing turns whose text reached the
     #: context sent; None when none are labelled (or an abstention question).

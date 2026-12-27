@@ -475,23 +475,45 @@ def recall_context(
             break
         rows = [r for r in rows if (r.get("kind"), r.get("id")) not in stale]
     seq: list[dict[str, Any]] = []
+    sourced: list[ContextItem] = []
     for item in items:
         window = windows.get(item.id) if item.kind == "turn" else None
+        if window is not None:
+            start = world_handle.turn_id(int(window.get("start_ref") or -1))
+            end = world_handle.turn_id(int(window.get("end_ref") or -1))
+            if start and end:
+                item = ContextItem(
+                    item.id,
+                    item.kind,
+                    item.text,
+                    item.tokens,
+                    item.rank,
+                    {**item.meta, "start_turn_id": start, "end_turn_id": end},
+                )
+        sourced.append(item)
         if window is not None and item.text == row_text(window):
             seq.append({**window, "_item": item})
+        elif window is not None:
+            seq.append({**window, "kind": "context", "truncated": True, "_item": item})
         else:
             seq.append({"kind": "context", "id": item.id, "_item": item})
     out: list[ContextItem] = []
     for joined in merge_neighbours(seq):
         item = joined["_item"]
         text = row_text(joined) if "window_ids" in joined else item.text
-        if text != item.text:
-            item = ContextItem(item.id, item.kind, text, estimate_tokens(text), item.rank)
+        meta = dict(item.meta)
+        if joined.get("kind") == "segment":
+            start = world_handle.turn_id(int(joined.get("start_ref") or -1))
+            end = world_handle.turn_id(int(joined.get("end_ref") or -1))
+            if start and end:
+                meta.update(start_turn_id=start, end_turn_id=end)
+        if text != item.text or meta != item.meta:
+            item = ContextItem(item.id, item.kind, text, estimate_tokens(text), item.rank, meta)
         out.append(item)
     # As recall.pack_rows: a join that would take a full context over its
     # budget is not made.
     if budget is not None and sum(i.tokens for i in out) > budget:
-        return items
+        return tuple(sourced)
     return tuple(out)
 
 
@@ -781,6 +803,11 @@ class SearchMemoryToolSystem:
             meta = {
                 k: row[k] for k in ("source_ref", "started_at", "ended_at", "source") if k in row
             }
+            if row.get("kind") == "segment":
+                start = world_handle.turn_id(int(row.get("start_ref") or -1))
+                end = world_handle.turn_id(int(row.get("end_ref") or -1))
+                if start and end:
+                    meta.update(start_turn_id=start, end_turn_id=end)
             items.append(
                 ContextItem(item_id or f"row:{n}", kind, text, estimate_tokens(text), n, meta)
             )

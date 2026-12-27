@@ -52,6 +52,7 @@ def test_two_windows_of_one_long_answer_are_two_items() -> None:
     assert [i.text for i in items] == [r["fact_text"] for r in rows]
     assert len({i.id for i in items}) == 2
     assert all(i.kind == "turn" for i in items)
+    assert all(i.meta["start_turn_id"] == "trn-0002" for i in items)
 
 
 def test_two_neighbours_the_context_holds_are_one_item() -> None:
@@ -72,6 +73,7 @@ def test_two_neighbours_the_context_holds_are_one_item() -> None:
 
     assert item.text == exchange
     assert item.id == "trn-0002#1"
+    assert item.meta == {"start_turn_id": "trn-0001", "end_turn_id": "trn-0002"}
 
 
 def test_a_window_cut_to_fit_is_not_joined() -> None:
@@ -82,3 +84,4 @@ def test_a_window_cut_to_fit_is_not_joined() -> None:
 
     assert len(items) == 2
     assert items[1].text.endswith(" [truncated]")
+    assert items[1].meta == {"start_turn_id": "trn-0002", "end_turn_id": "trn-0002"}

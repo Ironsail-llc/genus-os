@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import difflib
 import hashlib
 import json
 import logging
@@ -1097,15 +1098,26 @@ async def _retrieve_recorded(
 
 
 def evidence_recall(q: bd.BenchQuestion, items: Sequence[dict[str, Any]]) -> float | None:
-    """Share of ``q``'s evidence sessions that reached the context sent.
+    """Share of ``q``'s labelled evidence that reached the context sent.
 
-    An item's session is the part of its turn id before ``#`` (a segment
-    enters as the turn it starts with; segments never span sessions). None
-    for an abstention question or one with no evidence listed.
+    Session questions use the part of a turn id before ``#``. Labelled step
+    questions require the complete step text, allowing consecutive pieces
+    from the same turn after the product's redaction. None for abstention or
+    missing evidence labels.
     """
     if q.abstention or not q.evidence_sessions:
         return None
-    if q.evidence_unit in {"step", "span"}:
+    if q.evidence_unit == "step":
+        if not q.evidence_turns:
+            return None
+        if q.evidence_turn_ids and len(q.evidence_turn_ids) != len(q.evidence_turns):
+            raise ValueError("labelled step ids must match labelled step texts")
+        turn_ids: tuple[str | None, ...] = q.evidence_turn_ids or (None,) * len(q.evidence_turns)
+        return sum(
+            _step_delivered(q, unit, turn_id, items)
+            for unit, turn_id in zip(q.evidence_turns, turn_ids, strict=True)
+        ) / len(q.evidence_turns)
+    if q.evidence_unit == "span":
         # One segment can contain several labelled units, or start in
         # another turn. Its first message ID cannot prove delivery.
         if not q.evidence_turns:
@@ -1117,6 +1129,75 @@ def evidence_recall(q: bd.BenchQuestion, items: Sequence[dict[str, Any]]) -> flo
     present = {str(i.get("id", "")).rsplit("#", 1)[0] for i in items if "#" in str(i.get("id", ""))}
     want = set(q.evidence_sessions)
     return len(want & present) / len(want)
+
+
+def _step_delivered(
+    q: bd.BenchQuestion, unit: str, turn_id: str | None, items: Sequence[dict[str, Any]]
+) -> bool:
+    """Require all labelled words from the authorized source turn."""
+    from robothor.secrets.redaction import redact
+
+    expected = redact(unit)
+    if expected != unit:
+        # A label and a generic redaction marker cannot prove the observation.
+        surviving = re.sub(
+            r"^\[[^]]+\]|<redacted>|\b(?:Thought|Action|Observation):|\b\w+_KEY=",
+            " ",
+            expected,
+            flags=re.IGNORECASE,
+        )
+        if len(_WORDS.findall(surviving.lower())) < 4:
+            return False
+    prefix = f"{q.history_id}#"
+    by_turn: dict[str, list[str]] = {}
+    for item in items:
+        item_id = str(item.get("id") or "")
+        if not item_id.startswith(prefix):
+            continue
+        if turn_id is not None and not _item_covers_turn(item, turn_id):
+            continue
+        group = turn_id or prefix + item_id[len(prefix) :].split("#", 1)[0]
+        by_turn.setdefault(group, []).append(" ".join(str(item.get("text") or "").split()))
+    whole = " ".join(expected.split())
+    if any(whole in body for bodies in by_turn.values() for body in bodies):
+        return True
+    target = _WORDS.findall(expected.lower())
+    if len(target) < 4:
+        return False
+    for bodies in by_turn.values():
+        seen = [False] * len(target)
+        for body in bodies:
+            words = _WORDS.findall(body.lower())
+            for match in difflib.SequenceMatcher(
+                None, target, words, autojunk=False
+            ).get_matching_blocks():
+                if match.size >= 3:
+                    seen[match.a : match.a + match.size] = [True] * match.size
+        if all(seen):
+            return True
+    return False
+
+
+def _item_covers_turn(item: dict[str, Any], turn_id: str) -> bool:
+    item_id = str(item.get("id") or "")
+    meta = item.get("meta") or {}
+    if not isinstance(meta, dict):
+        return False
+    if not meta.get("start_turn_id") and not meta.get("end_turn_id"):
+        return item_id == turn_id or item_id.startswith(f"{turn_id}#")
+    if not meta.get("start_turn_id") or not meta.get("end_turn_id"):
+        return False
+    start = str(meta.get("start_turn_id") or "")
+    end = str(meta.get("end_turn_id") or "")
+    session, _, pos = turn_id.rpartition("#")
+    start_session, _, start_pos = start.rpartition("#")
+    end_session, _, end_pos = end.rpartition("#")
+    if not (session == start_session == end_session):
+        return False
+    try:
+        return int(start_pos[:-1]) <= int(pos[:-1]) <= int(end_pos[:-1])
+    except ValueError:
+        return False
 
 
 #: Word n-gram length for turn presence, and the share of a turn's n-grams

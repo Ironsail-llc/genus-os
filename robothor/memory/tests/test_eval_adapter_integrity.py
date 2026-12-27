@@ -477,6 +477,7 @@ def test_trajectory_name_cannot_create_an_abstention(tmp_path):
     )
     question = data.load_benchmark("ama_bench", path).questions[0]
     assert not question.abstention
+    assert question.evidence_turn_ids == ("task_abstract_01#0a",)
     assert ext.ama_bench_score(question, "47") == 1
 
 
