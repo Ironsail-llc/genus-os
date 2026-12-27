@@ -432,3 +432,100 @@ def test_a_denial_cannot_create_a_history_directory(page, workspace):
     assert not (workspace / "unrelated" / ".history").exists()
     assert _put(page, "123", url=URL + "/installed-check").status_code == 403
     assert not (workspace / "installed-check" / ".history").exists()
+
+
+@pytest.mark.parametrize("action", ["create_skill", "update_skill", "skill_archive"])
+def test_tool_writers_and_editor_share_the_entire_read_modify_write(workspace, monkeypatch, action):
+    import threading
+
+    from robothor.engine import manifest_store, operator_skills
+    from robothor.engine.tools.handlers import skills as handlers
+
+    name = "route-requests"
+    current = operator_skills.read("demo-agent", name)
+    revision = operator_skills.SkillWrite(
+        actor="human-1", read_stamp=current["read_stamp"], **CHANGE
+    )
+    writing = threading.Event()
+    release = threading.Event()
+    begun = threading.Event()
+    real = manifest_store.write_atomically
+
+    def blocked(path, text, **kwargs):
+        if path.name == "SKILL.md":
+            writing.set()
+            assert release.wait(10)
+        return real(path, text, **kwargs)
+
+    monkeypatch.setattr(manifest_store, "write_atomically", blocked)
+    args = {
+        "name": name,
+        "reason": "Updated route.",
+        "description": "Route.",
+        "content": "Next.",
+        "overwrite": True,
+    }
+
+    def tool():
+        begun.set()
+        return asyncio.run(handlers.HANDLERS[action](args, Mock(agent_id="author")))
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        saved = workers.submit(operator_skills.save, "demo-agent", name, revision)
+        try:
+            assert writing.wait(10)
+            other = workers.submit(tool)
+            assert begun.wait(10)
+            with pytest.raises(TimeoutError):
+                other.result(timeout=0.25)
+        finally:
+            release.set()
+        assert saved.result(timeout=10)["text"] == CHANGE["text"]
+        answer = other.result(timeout=10)
+    assert "error" not in answer, answer
+    if action == "update_skill":
+        assert skills.read_skill_meta(name)["revision"] == 3
+        assert skills.get_skill_content(name) == "Next."
+        assert operator_skills.history("demo-agent", name)["history"][0]["text"] == CHANGE["text"]
+    if action == "skill_archive":
+        assert not (workspace / name).exists()
+        assert CHANGE["text"] in (workspace / ".archive" / name / "SKILL.md").read_text()
+
+
+def test_tool_writing_first_leaves_a_stale_staff_edit_refused(workspace, monkeypatch):
+    import threading
+
+    from robothor.engine import operator_skills
+    from robothor.engine.manifest_store import ManifestError
+    from robothor.engine.tools.handlers.skills import _update_skill
+
+    name = "route-requests"
+    current = operator_skills.read("demo-agent", name)
+    revision = operator_skills.SkillWrite(
+        actor="human-1", read_stamp=current["read_stamp"], **CHANGE
+    )
+    writing, release = threading.Event(), threading.Event()
+    real = skills.write_skill_file
+
+    def blocked(*args, **kwargs):
+        writing.set()
+        assert release.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(skills, "write_skill_file", blocked)
+    request = {"name": name, "content": "Changed elsewhere.", "reason": "Different decision."}
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        other = workers.submit(asyncio.run, _update_skill(request, Mock(agent_id="author")))
+        try:
+            assert writing.wait(10)
+            saved = workers.submit(operator_skills.save, "demo-agent", name, revision)
+            with pytest.raises(TimeoutError):
+                saved.result(timeout=0.25)
+        finally:
+            release.set()
+        assert "error" not in other.result(timeout=10)
+        with pytest.raises(ManifestError) as conflict:
+            saved.result(timeout=10)
+        assert conflict.value.status_code == 409
+    assert skills.get_skill_content(name) == "Changed elsewhere."
+    assert skills.read_skill_meta(name)["revision"] == 2
