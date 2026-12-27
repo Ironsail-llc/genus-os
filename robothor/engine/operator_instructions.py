@@ -190,7 +190,7 @@ def write_operator(
     Clearing writes an empty file rather than deleting it, so the mtime the
     prompt cache reads moves and the next run drops the section. A save that says
     which text it was ``written_from`` (:func:`read_stamp`) is refused when a
-    reader is given another one now, the empty one for a file that is not text.
+    reader sees a different text or cannot read the file.
     """
     agent_id = store.safe_id(agent_id)
     if len(text) > OPERATOR_MAX_CHARS:
@@ -201,9 +201,12 @@ def write_operator(
     text = as_read_back(text)
     path = operator_path(agent_id)
     with HISTORY.saving:
+        actual, readable, reason_unreadable = read_operator_state(agent_id)
+        if written_from is not None and not readable:
+            raise ManifestError(422, f"Cannot save unreadable instructions. {reason_unreadable}")
         current = _in_force(agent_id)
         refuse_if_changed(
-            read_operator_state(agent_id)[0],
+            actual,
             written_from,
             "these standing instructions changed since they were read, so nothing was "
             "saved: read them again (read_agent_instructions) before you change them",
