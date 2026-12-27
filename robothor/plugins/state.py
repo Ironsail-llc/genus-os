@@ -154,6 +154,41 @@ class PluginState:
                 (*params, Json(value), ttl_seconds, ttl_seconds),
             )
 
+    def compare_and_swap(
+        self,
+        kind: str,
+        key: str,
+        expected: dict[str, Any] | None,
+        value: dict[str, Any],
+    ) -> bool:
+        """Replace one row only if its live JSON value still equals ``expected``.
+
+        ``None`` creates a row without expiry if absent or expired. A matching
+        update keeps the current expiry. On False, read again before deciding
+        whether to retry. This compares values, not revision numbers.
+        """
+        params = self._scope(kind, key)
+        if not isinstance(value, dict) or (expected is not None and not isinstance(expected, dict)):
+            raise TypeError("plugin state values must be JSON objects")
+        with self._connect() as conn, conn.cursor() as cur:
+            if expected is None:
+                cur.execute(
+                    "INSERT INTO plugin_state (tenant_id, plugin, kind, key, value) "
+                    "VALUES (%s, %s, %s, %s, %s) "
+                    "ON CONFLICT (tenant_id, plugin, kind, key) DO UPDATE SET "
+                    "value = EXCLUDED.value, expires_at = NULL, created_at = now(), updated_at = now() "
+                    "WHERE plugin_state.expires_at <= now()",
+                    (*params, Json(value)),
+                )
+            else:
+                cur.execute(
+                    "UPDATE plugin_state SET value = %s, updated_at = now() "
+                    "WHERE tenant_id = %s AND plugin = %s AND kind = %s AND key = %s "
+                    f"AND {_LIVE} AND value = %s::jsonb",
+                    (Json(value), *params, Json(expected)),
+                )
+            return int(cur.rowcount) == 1
+
     def delete(self, kind: str, key: str) -> bool:
         """Remove the row. ``True`` when a live row was removed."""
         params = self._scope(kind, key)
