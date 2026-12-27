@@ -595,3 +595,16 @@ async def test_reserved_dedupe_holds_when_the_head_has_its_own_duplicate(
     ids = [r["id"] for r in results]
     assert 703 not in ids, "a pick duplicating a head row must stay out"
     assert 702 in ids, "a unique pick must not be mistaken for a duplicate"
+
+
+@pytest.mark.asyncio
+async def test_tied_vector_rank_is_invariant_to_index_return_order(env: pytest.MonkeyPatch) -> None:
+    env.setenv("MEMORY_RANK_BLEND", "0")
+    rows = [
+        _row(5, "region holds temporary leases", similarity=0.75),
+        _row(1, "queue drained successfully", similarity=0.89),
+        _row(12, "audit captures a transfer receipt", similarity=0.75),
+    ]
+    for ordered in (rows, list(reversed(rows))):
+        results = await _search(_Cursor(vector=ordered, keyword=[]), use_reranker=False)
+        assert {r["id"]: r["leg_ranks"]["vector"] for r in results} == {1: 0, 12: 1, 5: 2}
