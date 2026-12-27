@@ -119,7 +119,9 @@ async def test_local_scores_are_labelled_consistently(name):
     version = "local_approximation_v3" if name == "longmemeval_v2" else "local_approximation_v4"
     assert result["params"]["scoring_protocol"] == version
     if name in ("ama_bench", "nolima"):
-        assert result["params"]["evidence_control_protocol"] == "labelled_unit_v1_absence_full_history"
+        assert (
+            result["params"]["evidence_control_protocol"] == "labelled_unit_v1_absence_full_history"
+        )
     assert eb._judge_version(name) == version
     major = "v3" if name == "longmemeval_v2" else "v4"
     assert result["suite_id"] == f"memory-bench-{name}-local-{major}"
