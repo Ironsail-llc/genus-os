@@ -7,6 +7,8 @@ import uuid
 import psycopg2
 import pytest
 
+from tests.rls_app_role import app_role  # noqa: F401 - pytest fixture
+
 pytestmark = pytest.mark.integration
 
 AGENT_CHILDREN = {
@@ -91,3 +93,51 @@ def test_app_role_cannot_insert_under_another_tenants_run(db_conn, runs, table):
             )
         cur.execute("ROLLBACK TO SAVEPOINT foreign_child")
         cur.execute("RESET ROLE")
+
+
+def test_root_operator_verdict_reads_events_from_every_tenant(db_conn, runs, app_role):
+    from robothor.flags.evidence import verdict
+
+    with app_role():
+        result = verdict("ROBOTHOR_RBAC_MODE", "enforce")
+    assert result.count_7d == 2
+
+
+def test_root_guardrail_stats_reads_events_from_every_tenant(db_conn, runs, app_role):
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "crm" / "bridge"))
+    from routers.audit import _get_guardrail_stats
+
+    with app_role():
+        result = _get_guardrail_stats(24)
+    assert result["total_events"] == 2
+
+
+def test_root_guardrail_endpoint_reads_events_from_every_tenant(db_conn, runs, app_role):
+    import sys
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from starlette.requests import Request
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "crm" / "bridge"))
+    from routers.audit import get_guardrail_events
+
+    request = Request({"type": "http", "method": "GET", "path": "/api/audit/guardrails"})
+    with patch("routers.audit.require_root_audit_reader", return_value="operator:alice"):
+        with app_role():
+            result = get_guardrail_events(
+                request, since=None, until=None, policy=None, action=None, limit=50
+            )
+    assert result["count"] == 2
+
+
+def test_retention_prunes_child_rows_in_every_tenant(db_conn, runs, app_role):
+    from robothor.engine.retention import _cleanup_table
+
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE agent_run_steps SET created_at = now() - interval '31 days'")
+    with app_role():
+        assert _cleanup_table("agent_run_steps", days=30, timestamp_col="created_at") == 2

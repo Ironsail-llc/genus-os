@@ -428,6 +428,31 @@ def test_verification_reads_back_in_the_target_tenant(env):
     assert "tenant" not in seen["args"]
 
 
+def test_cross_tenant_verification_records_evidence_under_the_source_run(env):
+    from robothor.engine.tools import verification
+
+    verification.reset_verification_budget()
+    scopes: list[str | None] = []
+
+    async def checker(args: dict[str, Any], result: Any, ctx: Any) -> Any:
+        assert ctx.tenant_id == CHILD_A
+        assert current_tenant_scope() == CHILD_A
+        return verification.VerificationOutcome(reference="new-id", verified=True)
+
+    with (
+        patch.object(verification, "tool_verify_mode", return_value="observe"),
+        patch.dict(verification.POST_CONDITION_CHECKS, {"create_task": checker}),
+        patch.object(
+            verification,
+            "_insert_evidence",
+            side_effect=lambda **kw: scopes.append(current_tenant_scope()),
+        ),
+    ):
+        _call("create_task", {"tenant": CHILD_A, "title": "Renew the lease"})
+
+    assert scopes == [PARENT]
+
+
 def test_verification_is_unchanged_without_a_tenant(env):
     seen: dict[str, Any] = {}
 
