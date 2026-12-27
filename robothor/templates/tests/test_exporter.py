@@ -87,21 +87,35 @@ class TestExportLayout:
         manifest = export_agent("test-agent", out=out, repo_root=tmp_repo).manifest
 
         carried = set(manifest.file_paths())
-        assert {"skills/triage/SKILL.md", "skills/triage/reference.md", "skills/triage/schema.json"} <= carried
+        assert {
+            "skills/triage/SKILL.md",
+            "skills/triage/reference.md",
+            "skills/triage/schema.json",
+        } <= carried
         assert not any(
             part in {".history", "meta.json", "state.json", ".publishing.json"}
-            for name in carried for part in name.split("/")
+            for name in carried
+            for part in name.split("/")
         )
         if archive:
             with tarfile.open(out, "r:gz") as bundle:
                 assert {member.name.removeprefix("test-agent/") for member in bundle} == (
                     carried | {BUNDLE_FILENAME}
                 )
+                contents = b"".join(bundle.extractfile(name).read() for name in bundle.getnames())
         else:
             verify_bundle_files(out, manifest)
             assert {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()} == (
                 carried | {BUNDLE_FILENAME}
             )
+            contents = b"".join(p.read_bytes() for p in out.rglob("*") if p.is_file())
+        for private in (
+            b"account-123",
+            b"private correction",
+            b"pending correction",
+            b"earlier private text",
+        ):
+            assert private not in contents
 
     def test_writes_a_bundle_whose_hashes_verify(self, tmp_repo, tmp_path):
         _install_agent(tmp_repo)
