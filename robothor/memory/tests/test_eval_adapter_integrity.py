@@ -113,7 +113,9 @@ async def test_local_scores_are_labelled_consistently(name):
     )
     assert result["params"]["metric"] == data.BENCHMARK_REGISTRY[name].scoring_mode
     assert result["params"]["metric"] == result["systems"]["no_memory"]["metric"]
-    assert result["params"]["scoring_protocol"] == "local_approximation_v2"
+    version = "local_approximation_v2" if name == "longmemeval_v2" else "local_approximation_v3"
+    assert result["params"]["scoring_protocol"] == version
+    assert eb._judge_version(name) == version
     assert "local" in result["suite_id"]
     rendered = eb.format_bench_markdown(result).lower()
     assert "local approximation" in rendered
@@ -147,3 +149,53 @@ async def test_pinned_sampling_reaches_client_through_run_benchmark(monkeypatch,
             assert "temperature" not in call.kwargs
         else:
             assert call.kwargs["temperature"] == temperature
+
+
+@pytest.mark.parametrize("score", [ext.ama_bench_score, ext.nolima_score])
+@pytest.mark.parametrize(
+    ("gold", "response", "accepted"),
+    [
+        ("8080", "The port was set to 8080.", True),
+        ("blue", "The selected color is blue.", True),
+        ("8080", "The port was 8000 or 8080.", False),
+        ("8080", "The port was not set to 8080.", False),
+        ("8080", "The port might be 8080.", False),
+        ("8080", "The port was set to 8080.1.", False),
+        ("8080", "The port was 8080 but is now 8000.", False),
+        (
+            "missing PORT env var",
+            "It failed with exit code 2, because of a missing PORT env var.",
+            True,
+        ),
+        ("missing PORT env var", "wrong secret, missing PORT env var", False),
+        ("missing PORT env var", "wrong secret / missing PORT env var", False),
+        ("missing PORT env var", "a wrong secret; missing PORT env var", False),
+        ("missing PORT env var", "It may be a missing PORT env var.", False),
+        ("missing PORT env var", "I cannot tell, but maybe a missing PORT env var.", False),
+    ],
+)
+def test_declarative_answers_and_alternatives(score, gold, response, accepted):
+    q = replace(_bench(1).questions[0], answer=gold)
+    assert score(q, response) == float(accepted)
+
+
+@pytest.mark.parametrize("score", [ext.ama_bench_score, ext.nolima_score])
+@pytest.mark.parametrize(
+    ("response", "accepted"),
+    [
+        ("The database password is not mentioned in the trajectory.", True),
+        ("It is not mentioned in the context passages.", True),
+        ("The value is not mentioned, but I think it is blue.", False),
+        ("The color is blue and the size is not mentioned.", False),
+        ("It is not mentioned in the context passages. Probably red.", False),
+    ],
+)
+def test_complete_abstention_without_an_alternative(score, response, accepted):
+    q = replace(_bench(1).questions[0], abstention=True)
+    assert score(q, response) == float(accepted)
+
+
+@pytest.mark.parametrize("prompt", [ext.ama_bench_answer_prompt, ext.nolima_answer_prompt])
+def test_reader_asks_for_a_single_answer_or_exact_abstention(prompt):
+    value = prompt("Which value?", ())
+    assert "only the answer" in value and '"Not mentioned"' in value
