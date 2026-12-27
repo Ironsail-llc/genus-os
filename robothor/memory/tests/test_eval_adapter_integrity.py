@@ -397,3 +397,58 @@ def test_boolean_and_numeric_gold_survive_valid_loader(tmp_path, suite):
     path = tmp_path / "gold.json"
     path.write_text(json.dumps(source))
     assert data.load_benchmark(suite, path).questions[0].answer == expected
+
+
+@pytest.mark.parametrize("suite", ["ama_bench", "nolima", "longmemeval_v2"])
+def test_duplicate_histories_cannot_replace_context_before_scoring(tmp_path, suite):
+    path = tmp_path / "duplicate.json"
+    record = {
+        "trajectory_id": "t",
+        "steps": [{"step_id": "s", "content": "Answer."}],
+        "qa": [{"question": "What?", "answer": "Answer", "evidence_steps": ["s"]}],
+        "question_id": "q",
+        "question": "What?",
+        "answer": "Answer",
+        "haystack": ["Answer."],
+        "needle": "Answer.",
+        "sessions": [{"turns": [{"content": "Answer.", "has_answer": True}]}],
+    }
+    path.write_text(json.dumps([record, record]))
+    with pytest.raises(ValueError, match="duplicate history"):
+        data.load_benchmark(suite, path)
+
+
+@pytest.mark.parametrize("other_tid,other_qid", [("t", "s:q"), ("t:s", "q")])
+def test_history_scoped_question_cache_keys_cannot_alias(tmp_path, other_tid, other_qid):
+    question = {"question": "What?", "answer": "Answer", "evidence_steps": ["s"]}
+    steps = [{"step_id": "s", "content": "Answer."}]
+    first = {"trajectory_id": "t", "steps": steps, "qa": [{**question, "id": "s:q"}]}
+    records = [first]
+    other = {**question, "id": other_qid}
+    if other_tid == "t":
+        first["qa"].append(other)
+    else:
+        records.append({"trajectory_id": other_tid, "steps": steps, "qa": [other]})
+    path = tmp_path / "questions.json"
+    path.write_text(json.dumps(records))
+    with pytest.raises(ValueError, match="duplicate question"):
+        data.load_benchmark("ama_bench", path)
+
+
+def test_repeated_session_id_cannot_broaden_an_evidence_control(tmp_path):
+    path = tmp_path / "sessions.json"
+    sessions = [{"id": "s", "turns": [{"content": text}]} for text in ("first", "unrelated")]
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "question": "What?",
+                    "answer": "first",
+                    "answer_session_ids": ["s"],
+                    "sessions": sessions,
+                }
+            ]
+        )
+    )
+    with pytest.raises(ValueError, match="duplicate session"):
+        data.load_benchmark("longmemeval_v2", path)
