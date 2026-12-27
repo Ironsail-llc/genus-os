@@ -90,7 +90,7 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
   const outside = Boolean(last && !last.actor && !last.nothing_yet);
 
   return (
-    <div className="flex flex-col gap-1" data-testid="standing-instructions">
+    <div id="agent-standing-instructions" className="flex flex-col gap-1" data-testid="standing-instructions">
       <label className={LABEL} htmlFor="standing-instructions-text">
         Standing instructions
       </label>
