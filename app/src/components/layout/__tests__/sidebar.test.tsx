@@ -71,6 +71,15 @@ describe("Sidebar", () => {
     expect(onNavigate).toHaveBeenCalledWith("memory", undefined);
   });
 
+  it("offers Knowledge to owners and admins but not members", () => {
+    const { rerender, props } = renderSidebar({ role: "owner" });
+    expect(screen.getByTestId("nav-knowledge")).toBeEnabled();
+    rerender(<Sidebar {...props} role="admin" />);
+    expect(screen.getByTestId("nav-knowledge")).toBeEnabled();
+    rerender(<Sidebar {...props} role="member" />);
+    expect(screen.queryByTestId("nav-knowledge")).toBeNull();
+  });
+
   /**
    * The gate is per item, not per group: taking Observe away from a member to
    * protect Memory would take Runs, Fleet and Health away with it.
