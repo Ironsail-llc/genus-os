@@ -170,6 +170,21 @@ def test_a_page_cannot_write_over_instructions_it_never_read(
     audit.assert_not_called()
 
 
+def test_a_direct_engine_repair_stamp_cannot_be_used_in_the_browser(client, workspace, fake_engine):
+    from hashlib import sha256
+
+    assert _save(client, "Original.").status_code == 200
+    raw = b"\xffcopy"
+    _fragment(workspace).write_bytes(raw)
+    repair = "repair-" + sha256(raw).hexdigest()
+    assert client.get(URL).json()["read_stamp"] == ""
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        result = client.put(URL, json={"text": "Lost.", "read_stamp": repair})
+    assert result.status_code == 422
+    assert _fragment(workspace).read_bytes() == raw
+    audit.assert_not_called()
+
+
 @pytest.mark.parametrize("missing", [False, True])
 def test_restore_verifies_the_selected_version_before_save_or_audit(
     client, workspace, fake_engine, missing
