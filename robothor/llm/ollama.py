@@ -24,11 +24,15 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
 import os
 import random
+import threading
+import time
+from collections import OrderedDict
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -997,22 +1001,109 @@ async def analyze_image(
         return content
 
 
-async def get_embedding_async(
-    text: str, model: str | None = None, max_retries: int = EMBED_MAX_ATTEMPTS
-) -> list[float]:
-    """Get embedding vector via Ollama (async version) with retry.
+#: Bounded in-process cache for validated embeddings. Keys store only SHA-256
+#: digests (never raw text/PII), entries expire after ``EMBED_CACHE_TTL_SECONDS``,
+#: and concurrent callers for an identical request coalesce onto one backend call.
+EMBED_CACHE_MAX_ENTRIES = 512
+EMBED_CACHE_TTL_SECONDS = 300.0
+_EmbedCacheKey = tuple[str, str, str, str, str, str, str, bytes]
 
-    Transport failures are retried with backoff up to ``max_retries``. A reply
-    whose vector is empty or not ``EMBEDDING_DIMENSIONS`` wide is retried once,
-    then raises :class:`InvalidEmbeddingError`.
-    """
-    model_name = model or _embedding_model()
+
+class _InflightEmbed:
+    """Singleflight task plus active waiter count on one event loop."""
+
+    __slots__ = ("task", "waiters")
+
+    def __init__(self, task: asyncio.Task[tuple[float, ...]]) -> None:
+        self.task = task
+        self.waiters = 0
+
+
+_embed_cache: OrderedDict[_EmbedCacheKey, tuple[float, tuple[float, ...]]] = OrderedDict()
+_embed_cache_lock = threading.Lock()
+_embed_inflight: dict[tuple[int, _EmbedCacheKey], _InflightEmbed] = {}
+_embed_cache_transport: object = None
+
+
+def reset_embedding_cache() -> None:
+    """Clear the in-process embedding cache (for tests and isolated runs)."""
+    global _embed_cache_transport
+    with _embed_cache_lock:
+        _embed_cache.clear()
+        _embed_cache_transport = _transport
+
+
+def _sync_embed_cache_transport() -> None:
+    global _embed_cache_transport
+    with _embed_cache_lock:
+        if _transport is not _embed_cache_transport:
+            _embed_cache.clear()
+            _embed_cache_transport = _transport
+
+
+def _embed_cache_key(text: str, model_name: str) -> _EmbedCacheKey:
+    primary_url, primary_space, fallback_url, fallback_space = _embedding_settings()
+    protocol = _embedding_protocol(primary_url)
+    endpoint = primary_url if protocol in ("litellm", "openai") and primary_url else _ollama_url()
+    profile = ""
+    try:
+        from robothor.engine.endpoints import inference_profile
+
+        profile = inference_profile().value
+    except Exception:
+        profile = ""
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    return (
+        protocol,
+        profile,
+        endpoint,
+        primary_space,
+        fallback_url,
+        fallback_space,
+        model_name,
+        digest,
+    )
+
+
+def _embed_cache_get(key: _EmbedCacheKey) -> tuple[float, ...] | None:
+    with _embed_cache_lock:
+        entry = _embed_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, vector = entry
+        if time.monotonic() >= expires_at:
+            _embed_cache.pop(key, None)
+            return None
+        _embed_cache.move_to_end(key)
+        return vector
+
+
+def _embed_cache_put(key: _EmbedCacheKey, vector: tuple[float, ...]) -> None:
+    if EMBED_CACHE_MAX_ENTRIES <= 0 or EMBED_CACHE_TTL_SECONDS <= 0:
+        return
+    with _embed_cache_lock:
+        _embed_cache[key] = (time.monotonic() + EMBED_CACHE_TTL_SECONDS, vector)
+        _embed_cache.move_to_end(key)
+        while len(_embed_cache) > EMBED_CACHE_MAX_ENTRIES:
+            _embed_cache.popitem(last=False)
+
+
+async def _fetch_validated_embedding(
+    text: str,
+    model_name: str,
+    max_retries: int,
+    cache_key: _EmbedCacheKey,
+    transport: object,
+) -> tuple[float, ...]:
     got = 0
     for shape_attempt in range(EMBED_SHAPE_ATTEMPTS):
         vector = await _embed_single_call(text, model_name, max_retries)
         problem = _vector_width_problem(vector)
         if problem is None:
-            return vector
+            frozen = tuple(vector)
+            if _transport is transport:
+                _embed_cache_put(cache_key, frozen)
+            return frozen
         got = problem
         if shape_attempt < EMBED_SHAPE_ATTEMPTS - 1:
             logger.warning(
@@ -1023,6 +1114,57 @@ async def get_embedding_async(
             )
             await asyncio.sleep(_embed_backoff_seconds(0))
     raise InvalidEmbeddingError(model_name, got)
+
+
+async def get_embedding_async(
+    text: str, model: str | None = None, max_retries: int = EMBED_MAX_ATTEMPTS
+) -> list[float]:
+    """Get embedding vector via Ollama (async version) with retry.
+
+    Transport failures are retried with backoff up to ``max_retries``. A reply
+    whose vector is empty or not ``EMBEDDING_DIMENSIONS`` wide is retried once,
+    then raises :class:`InvalidEmbeddingError`. Validated vectors are cached
+    in a bounded digest-keyed LRU+TTL cache and identical concurrent requests
+    coalesce onto a single in-flight call.
+    """
+    _sync_embed_cache_transport()
+    model_name = model or _embedding_model()
+    cache_key = _embed_cache_key(text, model_name)
+    cached = _embed_cache_get(cache_key)
+    if cached is not None:
+        return list(cached)
+
+    loop = asyncio.get_running_loop()
+    inflight_key = (id(loop), cache_key)
+    entry = _embed_inflight.get(inflight_key)
+    if entry is None or entry.task.done() or entry.waiters <= 0:
+        current_transport = _transport
+        task = loop.create_task(
+            _fetch_validated_embedding(text, model_name, max_retries, cache_key, current_transport)
+        )
+        entry = _InflightEmbed(task)
+        _embed_inflight[inflight_key] = entry
+
+        def _cleanup(
+            done_task: asyncio.Task[tuple[float, ...]],
+            _entry: _InflightEmbed = entry,
+        ) -> None:
+            if _embed_inflight.get(inflight_key) is _entry:
+                _embed_inflight.pop(inflight_key, None)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_cleanup)
+
+    entry.waiters += 1
+    try:
+        return list(await asyncio.shield(entry.task))
+    except asyncio.CancelledError:
+        if entry.waiters <= 1 and not entry.task.done():
+            entry.task.cancel()
+        raise
+    finally:
+        entry.waiters -= 1
 
 
 async def _embed_single_call(text: str, model_name: str, max_retries: int) -> list[float]:
