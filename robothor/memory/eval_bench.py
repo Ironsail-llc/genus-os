@@ -62,7 +62,8 @@ DEFAULT_TOKEN_BUDGET = 1000
 ANSWER_PROMPT_VERSION = 2
 #: Bumped when judging changes.
 BENCH_JUDGE_VERSION = 1
-_LOCAL_VERSIONS = {"longmemeval_v2": 3, "ama_bench": 4, "nolima": 4}
+_LOCAL_VERSIONS = {"longmemeval_v2": 3, "ama_bench": 5, "nolima": 5}
+_DOCUMENT_PROTOCOL = "conversation_v2_exact_unit_absence_full_history"
 LONGMEMEVAL_ANSWER_MAX_TOKENS = 512
 VALIDATION_THRESHOLD = 0.9
 
@@ -434,9 +435,14 @@ async def ingest_history(
                     ),
                 )
             result.seeded.chat_session_keys.append(key)
-            await segments.index_conversation(
-                key, tenant_id=tenant, embed_batch=_embed, retention_days=_RETENTION_DAYS
-            )
+            # The production indexer covers a bounded page of messages per
+            # run. Importing an entire session at once needs one pass per
+            # page, counting both sides of each stored exchange.
+            for _ in range(0, len(stamps), segments.SEGMENT_INDEX_MAX_TURNS):
+                if not await segments.index_conversation(
+                    key, tenant_id=tenant, embed_batch=_embed, retention_days=_RETENTION_DAYS
+                ):
+                    break
             if mode == "extract":
                 since = _db_now()
                 with (
@@ -1099,6 +1105,15 @@ def evidence_recall(q: bd.BenchQuestion, items: Sequence[dict[str, Any]]) -> flo
     """
     if q.abstention or not q.evidence_sessions:
         return None
+    if q.evidence_unit in {"step", "span"}:
+        # One segment can contain several labelled units, or start in
+        # another turn. Its first message ID cannot prove delivery.
+        if not q.evidence_turns:
+            return None
+        delivered = [" ".join(str(i.get("text", "")).split()) for i in items]
+        return sum(
+            any(" ".join(unit.split()) in body for body in delivered) for unit in q.evidence_turns
+        ) / len(q.evidence_turns)
     present = {str(i.get("id", "")).rsplit("#", 1)[0] for i in items if "#" in str(i.get("id", ""))}
     want = set(q.evidence_sessions)
     return len(want & present) / len(want)
@@ -1616,7 +1631,7 @@ async def run_benchmark(
                 else {}
             ),
             **(
-                {"evidence_control_protocol": "labelled_unit_v1_absence_full_history"}
+                {"evidence_control_protocol": _DOCUMENT_PROTOCOL}
                 if bench.name in ("ama_bench", "nolima")
                 else {}
             ),
@@ -1965,7 +1980,10 @@ def context_base(
     bench: bd.Benchmark, ingest_mode: str, token_budget: int, system: str, q: bd.BenchQuestion
 ) -> str:
     """What a context depends on, before the code version."""
-    return _key(bench.name, bench.variant, bench.sha256, ingest_mode, token_budget, system, q.id)
+    parts = (bench.name, bench.variant, bench.sha256, ingest_mode, token_budget, system, q.id)
+    if bench.name in ("ama_bench", "nolima"):
+        return _key(*parts, _DOCUMENT_PROTOCOL)
+    return _key(*parts)
 
 
 #: Dry-run assumptions where no measured value is cached yet.

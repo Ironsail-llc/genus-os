@@ -412,7 +412,7 @@ def longmemeval_v2_label(judge_output: str) -> bool:
 
 def _format_trajectory_step(step: dict[str, Any]) -> str:
     parts: list[str] = []
-    if step.get("step_id"):
+    if step.get("step_id") is not None:
         parts.append(f"[{step['step_id']}]")
     if step.get("thought"):
         parts.append(f"Thought: {step['thought']}")
@@ -449,9 +449,8 @@ def load_ama_bench(path: str | Path) -> Benchmark:
         if tid in histories:
             raise ValueError(f"duplicate history ID {tid!r}")
         steps = list(entry.get("steps") or entry.get("events") or [])
-        sessions: list[BenchSession] = []
+        turns: list[BenchTurn] = []
         step_text_by_id: dict[str, str] = {}
-        step_session_by_id: dict[str, str] = {}
         start_at = (
             _parse_any_timestamp(
                 str(steps[0].get("timestamp") or steps[0].get("at") or ""),
@@ -468,33 +467,38 @@ def load_ama_bench(path: str | Path) -> Benchmark:
             role = str(step.get("role") or step.get("actor") or "assistant")
             norm_role = "user" if role == "user" else "assistant"
             text = _format_trajectory_step(step)
-            sid = f"{tid}:step-{s_idx}"
-            if step.get("step_id"):
+            if step.get("step_id") is not None:
                 step_id = str(step["step_id"])
-                if step_id in step_session_by_id:
+                if step_id in step_text_by_id:
                     raise ValueError(f"duplicate evidence step {step_id!r}")
                 step_text_by_id[step_id] = text
-                step_session_by_id[step_id] = sid
-            sessions.append(BenchSession(sid, at, (BenchTurn(norm_role, text, at),)))
+            turns.append(BenchTurn(norm_role, text, at))
 
-        histories[tid] = BenchHistory(tid, tuple(sessions))
+        # Match the source conversation. Independent single-turn sessions
+        # would silently drop short fragments from the segment index.
+        histories[tid] = BenchHistory(tid, (BenchSession(tid, start_at, tuple(turns)),))
 
         qa_items = entry.get("qa") or entry.get("questions") or []
         for q_idx, qa in enumerate(qa_items):
-            qid = f"{tid}:{qa.get('question_id') or qa.get('id') or q_idx}"
+            local_id = qa.get("question_id")
+            if local_id is None:
+                local_id = qa.get("id")
+            qid = f"{tid}:{local_id if local_id is not None else q_idx}"
             # The cache key includes the rendered question ID. Check the
             # final string even when delimiters occur inside the source IDs.
             if qid in question_ids:
                 raise ValueError(f"duplicate question ID {qid!r}")
             question_ids.add(qid)
             qtype = str(qa.get("question_type") or qa.get("category") or "causal-trace")
-            abstention = bool(qa.get("abstention")) or qtype == "abstention" or "_abs" in qid
+            abstention = (
+                bool(qa.get("abstention")) or qtype == "abstention" or "_abs" in str(local_id or "")
+            )
             ev_steps = [str(x) for x in (qa.get("evidence_steps") or ())]
             if not abstention and not ev_steps:
                 raise ValueError(f"missing evidence steps for {qid}")
-            if any(s not in step_session_by_id for s in ev_steps):
+            if any(s not in step_text_by_id for s in ev_steps):
                 raise ValueError(f"unknown evidence step for {qid}")
-            ev_turns = tuple(step_text_by_id[s] for s in ev_steps)
+            ev_turns = tuple(step_text_by_id[s] for s in dict.fromkeys(ev_steps))
             questions.append(
                 BenchQuestion(
                     id=qid,
@@ -503,11 +507,8 @@ def load_ama_bench(path: str | Path) -> Benchmark:
                     question=str(qa["question"]),
                     answer=str(qa["answer"]) if qa.get("answer") is not None else "",
                     abstention=abstention,
-                    evidence_sessions=(
-                        tuple(session.id for session in sessions)
-                        if abstention
-                        else tuple(dict.fromkeys(step_session_by_id[s] for s in ev_steps))
-                    ),
+                    evidence_sessions=(tid,),
+                    evidence_unit="step",
                     evidence_turns=ev_turns,
                 )
             )
@@ -582,27 +583,20 @@ def load_nolima(path: str | Path) -> Benchmark:
             chunks = [str(c) for c in haystack]
         needle = str(entry.get("needle") or "")
         at = base_clock + timedelta(days=idx)
-        sessions = tuple(
-            BenchSession(
-                f"{qid}:chunk-{c_idx}",
-                at + timedelta(seconds=TURN_SPACING_SECONDS * c_idx),
-                (BenchTurn("user", chunk, at + timedelta(seconds=TURN_SPACING_SECONDS * c_idx)),),
-            )
+        turns = tuple(
+            BenchTurn("user", chunk, at + timedelta(seconds=TURN_SPACING_SECONDS * c_idx))
             for c_idx, chunk in enumerate(chunks)
         )
-        histories[qid] = BenchHistory(qid, sessions)
+        histories[qid] = BenchHistory(qid, (BenchSession(qid, at, turns),))
 
         answer = str(entry["answer"]) if entry.get("answer") is not None else ""
         aliases = [str(a) for a in (entry.get("aliases") or ()) if str(a).strip()]
         packed_answer = " || ".join([answer, *aliases]) if aliases else answer
         qtype = str(entry.get("category") or entry.get("hop_type") or "non-lexical-recall")
         abstention = bool(entry.get("abstention")) or "_abs" in qid
-        matching = [
-            session.id
-            for session, chunk in zip(sessions, chunks, strict=True)
-            if needle and needle in chunk
-        ]
-        if not abstention and len(matching) != 1:
+        if not abstention and (
+            not needle.strip() or sum(chunk.count(needle) for chunk in chunks) != 1
+        ):
             raise ValueError(f"missing or ambiguous needle evidence for {qid}")
         questions.append(
             BenchQuestion(
@@ -612,9 +606,8 @@ def load_nolima(path: str | Path) -> Benchmark:
                 question=str(entry["question"]),
                 answer=packed_answer,
                 abstention=abstention,
-                evidence_sessions=(
-                    tuple(session.id for session in sessions) if abstention else tuple(matching)
-                ),
+                evidence_sessions=(qid,),
+                evidence_unit="span",
                 evidence_turns=(needle,) if needle else (),
             )
         )

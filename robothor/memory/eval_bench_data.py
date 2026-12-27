@@ -110,6 +110,9 @@ class BenchQuestion:
     #: The text of every turn marked as holding the answer (LongMemEval
     #: ``has_answer``), in history order.
     evidence_turns: tuple[str, ...] = ()
+    #: Local trajectory and phrase controls require the exact labelled
+    #: evidence inside a conversation, not just a hit on its session ID.
+    evidence_unit: str = "session"
 
     @property
     def stratum(self) -> str:

@@ -837,6 +837,35 @@ class BenchmarkBoundSystem:
         fmt = session_date_format(bench.name)
         want = set(q.evidence_sessions)
         sessions = sorted(bench.histories[q.history_id].sessions, key=lambda s: s.at)
+        unit = getattr(q, "evidence_unit", "session")
+        if unit in {"step", "span"}:
+            # Keep indexing independent of annotations. The answering
+            # ceiling sees only labelled text. Absence needs the full history.
+            items: list[ContextItem] = []
+            for session in sessions:
+                for position, turn in enumerate(session.turns):
+                    body = turn.text
+                    if self.evidence_only and not q.abstention:
+                        if unit == "step":
+                            if body not in q.evidence_turns:
+                                continue
+                        else:
+                            span = q.evidence_turns[0]
+                            if span not in body:
+                                continue
+                            body = span
+                    text = f"{turn.role.capitalize()}: {body}"
+                    items.append(
+                        ContextItem(
+                            f"{session.id}#{position}{turn.role[0]}",
+                            "turn",
+                            text,
+                            estimate_tokens(text),
+                            len(items) + 1,
+                            {"date": fmt(turn.at), "session": session.id, "position": position},
+                        )
+                    )
+            return _bundle(self.name, tuple(items), None, False, started)
         items = []
         for n, session in enumerate(
             (s for s in sessions if not self.evidence_only or s.id in want), start=1

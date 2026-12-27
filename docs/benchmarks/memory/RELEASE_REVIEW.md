@@ -125,17 +125,21 @@ strict short answers and partial token credit for longer answers. The third
 checks a response against a phrase or registered alias. Neither string scorer
 can verify semantic entailment. Review ambiguous cases independently.
 
-For the trajectory and phrase readers, `local_approximation_v4` asks for
+For the trajectory and phrase readers, `local_approximation_v5` asks for
 one answer or the exact response `Not mentioned`. It also accepts bounded
 single-value declarations and explicit absence statements. A causal lead-in
 can end in the answer phrase. Guesses, negations, competing lists and alternatives
 are deliberately excluded. Free-form explanations may still be missed. The
-trajectory and phrase adapters label evidence at the step or chunk level and
-reject missing evidence labels for answerable questions. On abstention questions,
-the evidence-only control receives the full history so absence is checked against
-the available material; its result is labelled
-`labelled_unit_v1_absence_full_history`. Changing from v3 to
-v4 requires a fresh comparison and progress file. The calibrated expertise
+trajectory and phrase adapters store the original sequence as one conversation
+and index all message pages. A short step can share a segment with its neighbors.
+The evidence-only reader gets just the labeled steps or exact needle, including
+when the source is one long string. Evidence recall checks for complete labeled
+text within a delivered item after whitespace normalization. An unrelated hit
+in the same conversation earns no credit. Missing or ambiguous positive labels
+stop import. An abstention has no positive span, so its evidence control receives
+the full history. The `conversation_v2_exact_unit_absence_full_history`
+protocol distinguishes these contexts from older fragment imports.
+Use a fresh comparison and progress file when upgrading. The calibrated expertise
 judge keeps its own v3 protocol after stricter date and answer parsing.
 
 An endpoint configuration pins reader and default judge routing, including

@@ -190,10 +190,10 @@ class TestAMABenchAdapter:
         assert bench.name == "ama_bench"
         assert "traj-01" in bench.histories
         history = bench.histories["traj-01"]
-        assert len(history.sessions) == 3
-        assert all(len(session.turns) == 1 for session in history.sessions)
-        assert "run_deploy" in history.sessions[1].turns[0].text
-        assert "missing PORT env var" in history.sessions[1].turns[0].text
+        assert len(history.sessions) == 1
+        assert len(history.sessions[0].turns) == 3
+        assert "run_deploy" in history.sessions[0].turns[1].text
+        assert "missing PORT env var" in history.sessions[0].turns[1].text
 
         q1, q2 = bench.questions
         assert ext.ama_bench_score(q1, "It failed because of missing PORT env var.") == 1.0
@@ -203,7 +203,7 @@ class TestAMABenchAdapter:
 
         prompt = ext.ama_bench_answer_prompt(
             q1.question,
-            [bd.PromptItem("turn", history.sessions[1].turns[0].text, "2026-05-01T10:01:00Z")],
+            [bd.PromptItem("turn", history.sessions[0].turns[1].text, "2026-05-01T10:01:00Z")],
         )
         assert q1.question in prompt and "trajectory" in prompt.lower()
 
