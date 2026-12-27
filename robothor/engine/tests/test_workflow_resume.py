@@ -1917,3 +1917,34 @@ class TestAPlainRestartResumesAtOnce:
         await _resume_all(_engine(engine_config, ledger, tools, data))  # no clock advance
         assert ledger.runs[run_id]["status"] == "completed"
         assert (tools.count("first"), tools.count("slow"), tools.count("last")) == (1, 2, 1)
+
+
+class TestApprovalSignalScope:
+    @pytest.mark.asyncio
+    async def test_tool_output_named_approval_rejected_advances_the_resume_cursor(
+        self, engine_config
+    ) -> None:
+        ledger, tools = Ledger(), Tools()
+        data = _three_tools()
+        engine = _engine(engine_config, ledger, tools, data)
+        original = tools.execute
+
+        async def execute(name: str, args: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            result = await original(name, args, **kw)
+            if name == "first":
+                result["approval_rejected"] = {"note": "ordinary tool data"}
+            return result
+
+        engine.runner.registry.execute = AsyncMock(side_effect=execute)
+        cursor_at_first_write: list[str] = []
+        persist_step = engine._persist_step
+
+        def capture(run: WorkflowRun, result: Any) -> None:
+            persist_step(run, result)
+            if result.step_id == "s1":
+                cursor_at_first_write.append(run.context["_resume_cursor"])
+
+        engine._persist_step = capture  # type: ignore[method-assign]
+        run = await engine.execute(data["id"], trigger_type="cron")
+        assert run.status == RunStatus.COMPLETED
+        assert cursor_at_first_write == ["s2"]
