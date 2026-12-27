@@ -278,3 +278,14 @@ def test_conflicting_reported_hit_counts_have_unknown_coverage():
     result.usage.cache_read_input_tokens = 90
     assert describe_completion(result).cached_tokens is None
     assert "gen_ai.usage.cache_hit_ratio" not in client_call_attributes(result, "default")
+
+
+@pytest.mark.parametrize("malformed", [False, -1, "8"])
+def test_invalid_step_cache_counts_cannot_corrupt_the_run_summary(malformed):
+    session = AgentSession("example-agent")
+    step = session.record_llm_call("example-model", input_tokens=30, cache_read_tokens=2)
+    step.cache_read_tokens = malformed
+    attrs, event = run_token_telemetry(session.run)
+    assert event["cache_read_missing_calls"] == 1
+    assert event["cache_hit_ratio"] is None
+    assert "gen_ai.usage.cache_hit_ratio" not in attrs
