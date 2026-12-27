@@ -160,7 +160,8 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
         testId={ID}
         open={kept.historyOpen}
         onToggle={kept.toggleHistory}
-        versions={kept.history}
+        // The engine lists the active instructions first, even for an outside edit.
+        versions={kept.history?.map((version, index) => ({ ...version, in_force: index === 0 })) ?? null}
         title={savedBy}
         onCompare={(stamp) => void kept.compare(stamp)}
       >
