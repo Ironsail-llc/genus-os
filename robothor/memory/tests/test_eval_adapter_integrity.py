@@ -116,10 +116,10 @@ async def test_local_scores_are_labelled_consistently(name):
     )
     assert result["params"]["metric"] == data.BENCHMARK_REGISTRY[name].scoring_mode
     assert result["params"]["metric"] == result["systems"]["no_memory"]["metric"]
-    version = "local_approximation_v2" if name == "longmemeval_v2" else "local_approximation_v3"
+    version = "local_approximation_v3" if name == "longmemeval_v2" else "local_approximation_v4"
     assert result["params"]["scoring_protocol"] == version
     assert eb._judge_version(name) == version
-    major = "v2" if name == "longmemeval_v2" else "v3"
+    major = "v3" if name == "longmemeval_v2" else "v4"
     assert result["suite_id"] == f"memory-bench-{name}-local-{major}"
     rendered = eb.format_bench_markdown(result).lower()
     assert "local approximation" in rendered
