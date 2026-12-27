@@ -302,7 +302,7 @@ class RunFinalizationMixin:
         """Emit run-level cache-hit-rate + token metrics (PR 4, observe-only).
 
         Computes the run's cumulative cache_read/cache_creation/prompt tokens
-        and the derived cache_hit_ratio (cache_read / max(prompt_tokens, 1)),
+        and the cache hit ratio for complete, valid successful-call pairs,
         then:
         - emits them as GenAI semantic-convention attributes on a small
           ``run_summary`` span so they flow through the existing OTLP export

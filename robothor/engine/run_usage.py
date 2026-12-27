@@ -42,7 +42,7 @@ def run_token_telemetry(run: AgentRun) -> tuple[dict[str, Any], dict[str, Any]]:
     # Older aggregate-only callers have no steps to classify. Preserve their
     # existing totals while labeling this compatibility path explicitly. The
     # normal engine path records a step for every successful provider call.
-    if not calls:
+    if not calls and not any(step.step_type == StepType.LLM_CALL for step in run.steps):
         attrs.update(
             gen_ai_attributes(
                 model=run.model_used or "",
@@ -100,15 +100,23 @@ def run_token_telemetry(run: AgentRun) -> tuple[dict[str, Any], dict[str, Any]]:
             usage[label + "_estimated_calls"] = attrs["run." + label + "_estimated_calls"] = (
                 estimated
             )
-        if observed == total:
+        if total and observed == total:
             attrs["gen_ai.usage." + attribute] = measured
 
     if (
-        usage["prompt_usage_observed_calls"] == len(calls)
+        calls
+        and usage["input_tokens_observed"] > 0
+        and usage["prompt_usage_observed_calls"] == len(calls)
         and usage["cache_read_observed_calls"] == len(calls)
         and usage["prompt_usage_estimated_calls"] == 0
+        and all(
+            type(step.input_tokens) is int
+            and type(step.cache_read_tokens) is int
+            and 0 <= step.cache_read_tokens <= step.input_tokens
+            for step in calls
+        )
     ):
-        ratio = cache_hit_ratio(run.cache_read_tokens, run.input_tokens)
+        ratio = cache_hit_ratio(usage["cache_read_tokens_observed"], usage["input_tokens_observed"])
         usage["cache_hit_ratio"] = attrs["gen_ai.usage.cache_hit_ratio"] = ratio
     else:
         usage["cache_hit_ratio"] = None
@@ -136,6 +144,7 @@ def client_call_attributes(response: Any, fallback_model: str) -> dict[str, Any]
         if (
             not measured.estimated
             and measured.input_tokens is not None
+            and measured.input_tokens > 0
             and measured.cached_tokens <= measured.input_tokens
         ):
             attrs["gen_ai.usage.cache_hit_ratio"] = cache_hit_ratio(
