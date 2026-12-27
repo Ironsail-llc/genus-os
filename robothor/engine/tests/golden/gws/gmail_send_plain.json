@@ -26,6 +26,7 @@
             "threadId": "sent-2"
           },
           "subject": "Proposal",
+          "tenant_id": "tenant-a",
           "to": "Bob <bob@example.com>"
         }
       }
@@ -33,7 +34,7 @@
     "sql": [
       {
         "params": [
-          "tenant-default",
+          "tenant-a",
           "sent-2",
           "Proposal"
         ],
@@ -41,7 +42,7 @@
       },
       {
         "params": [
-          "tenant-default",
+          "tenant-a",
           "crm-thread-1",
           "sent-2",
           "Proposal",
@@ -52,7 +53,7 @@
       },
       {
         "params": [
-          "tenant-default",
+          "tenant-a",
           "crm-message-1",
           "to",
           "person-bob",
@@ -62,7 +63,7 @@
       },
       {
         "params": [
-          "tenant-default",
+          "tenant-a",
           "person-bob",
           "crm-message-1",
           "Proposal",
@@ -72,7 +73,7 @@
       },
       {
         "params": [
-          "tenant-default",
+          "tenant-a",
           "crm-message-1",
           "cc",
           null,

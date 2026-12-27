@@ -27,6 +27,7 @@
             "threadId": "thread-9"
           },
           "subject": "Re: Kickoff",
+          "tenant_id": "tenant-a",
           "to": "bob@example.com"
         }
       }
@@ -34,7 +35,7 @@
     "sql": [
       {
         "params": [
-          "tenant-default",
+          "tenant-a",
           "thread-9",
           "Re: Kickoff"
         ],
@@ -42,7 +43,7 @@
       },
       {
         "params": [
-          "tenant-default",
+          "tenant-a",
           "crm-thread-1",
           "sent-1",
           "Re: Kickoff",
@@ -53,7 +54,7 @@
       },
       {
         "params": [
-          "tenant-default",
+          "tenant-a",
           "crm-message-1",
           "to",
           "person-bob",
@@ -63,7 +64,7 @@
       },
       {
         "params": [
-          "tenant-default",
+          "tenant-a",
           "person-bob",
           "crm-message-1",
           "Re: Kickoff",
