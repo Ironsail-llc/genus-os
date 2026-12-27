@@ -886,13 +886,16 @@ class TestTheRlsWideningCallersArePinned:
 
     @classmethod
     def _callers(cls) -> set[str]:
-        """Every ``module::function`` in robothor/ that CALLS the helper."""
+        """Find direct calls in the engine, bridge routers and operator scripts."""
         import ast
 
         root = Path(__file__).resolve().parents[2]
         found: set[str] = set()
         bridge_routers = root.parent / "crm" / "bridge" / "routers"
-        for path in sorted((*root.rglob("*.py"), *bridge_routers.rglob("*.py"))):
+        scripts = root.parent / "scripts"
+        for path in sorted(
+            (*root.rglob("*.py"), *bridge_routers.rglob("*.py"), *scripts.rglob("*.py"))
+        ):
             if "/tests/" in str(path) or path.name.startswith("test_"):
                 continue
             try:
