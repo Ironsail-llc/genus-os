@@ -161,6 +161,51 @@ def test_malformed_manifest_edit_clears_cached_claims(tmp_path: Path) -> None:
     assert provider.find("retry", tenant_id="tenant-a", visible_scopes=[]) == []
 
 
+def test_two_current_records_for_same_subject_keep_their_own_scopes_and_versions(tmp_path: Path) -> None:
+    manifest = _manifest(tmp_path)
+    raw = json.loads(manifest.read_text())
+    second = dict(raw["records"][0], id="second-invariant", scope="agent:reviewer", version=3)
+    raw["records"].append(second)
+    manifest.write_text(json.dumps(raw))
+
+    provider = StructuralManifestProvider.from_file(manifest, source_root=tmp_path)
+    assert provider.audit_sources() == {"records": 2, "current": 2, "stale_ids": []}
+    first = provider.find("retry", tenant_id="tenant-a", visible_scopes=["agent:coder"])
+    other = provider.find("retry", tenant_id="tenant-a", visible_scopes=["agent:reviewer"])
+    assert [record["id"] for record in first] == ["service-retry-queue"]
+    assert [record["id"] for record in other] == ["second-invariant"]
+    assert first[0]["version"] == 1 and other[0]["version"] == 3
+
+
+@pytest.mark.parametrize("edit", ["malformed", "deleted"])
+def test_operator_audit_fails_if_a_loaded_manifest_becomes_invalid(tmp_path: Path, edit: str) -> None:
+    manifest = _manifest(tmp_path)
+    provider = StructuralManifestProvider.from_file(manifest, source_root=tmp_path)
+    if edit == "malformed":
+        manifest.write_text("{malformed")
+    else:
+        manifest.unlink()
+    with pytest.raises((OSError, ValueError)):
+        provider.audit_sources()
+    assert provider.find("retry", tenant_id="tenant-a", visible_scopes=["agent:coder"]) == []
+
+
+def test_workspace_symlink_alias_is_safe_but_descendant_symlink_is_not(tmp_path: Path) -> None:
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    alias = tmp_path / "operator-link"
+    alias.symlink_to(actual, target_is_directory=True)
+    manifest = _manifest(alias)
+    provider = StructuralManifestProvider.from_file(manifest, source_root=alias)
+    assert provider.audit_sources() == {"records": 1, "current": 1, "stale_ids": []}
+
+    source = actual / "src" / "service.txt"
+    source.rename(actual / "src" / "reviewed.txt")
+    source.symlink_to(actual / "src" / "reviewed.txt")
+    with pytest.raises(ValueError, match="symlink"):
+        StructuralManifestProvider.from_file(manifest, source_root=alias)
+
+
 def test_source_bytes_never_become_instructions_or_result_text(tmp_path: Path) -> None:
     manifest = _manifest(tmp_path, scope="shared")
     source = tmp_path / "src/service.txt"
