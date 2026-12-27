@@ -189,6 +189,19 @@ class PluginState:
                 )
             return int(cur.rowcount) == 1
 
+    def compare_and_delete(self, kind: str, key: str, expected: dict[str, Any]) -> bool:
+        """Remove a live row only when its JSON value still matches the caller's snapshot."""
+        params = self._scope(kind, key)
+        if not isinstance(expected, dict):
+            raise TypeError("plugin state values must be JSON objects")
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM plugin_state WHERE tenant_id = %s AND plugin = %s "
+                f"AND kind = %s AND key = %s AND {_LIVE} AND value = %s::jsonb",
+                (*params, Json(expected)),
+            )
+            return int(cur.rowcount) == 1
+
     def delete(self, kind: str, key: str) -> bool:
         """Remove the row. ``True`` when a live row was removed."""
         params = self._scope(kind, key)

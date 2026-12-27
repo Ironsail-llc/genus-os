@@ -174,6 +174,11 @@ reconsider the change. An update keeps the existing expiry. Passing
 missing or expired. This compares JSON values. Include a revision in the
 object if a change followed by an undo must also invalidate a stale read.
 
+Use `state.compare_and_delete(kind, key, expected)` to remove completed work.
+It returns `True` only when it removed a live row equal to `expected`.
+If another worker renewed the claim, the stale cleanup leaves it intact.
+Include a unique claim ID in the object so later claims can be distinguished.
+
 **`fleet_model_chain()` — never pin a model.** A plugin tool that calls a
 model must not name one. The operator chooses the fleet's models, and a
 pinned name goes stale the day they change them.
