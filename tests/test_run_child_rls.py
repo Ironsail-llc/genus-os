@@ -215,13 +215,12 @@ def test_root_guardrail_endpoint_reads_events_from_every_tenant(db_conn, runs, a
 )
 def test_retention_prunes_child_rows_in_every_tenant(db_conn, runs, app_role, table, monkeypatch):
     from robothor.db.connection import _apply_tenant_scope
+    from robothor.engine.retention import RETENTION_POLICY, _cleanup_table
     from tests.rls_app_role import AppRoleConn
 
     # This fixture keeps all seed data in one rollback transaction. Simulate
     # the end of SET LOCAL so a missing second-batch widening really fails.
     monkeypatch.setattr(AppRoleConn, "commit", lambda self: _apply_tenant_scope(self))
-
-    from robothor.engine.retention import RETENTION_POLICY, _cleanup_table
 
     policy = RETENTION_POLICY[table]
     with db_conn.cursor() as cur:

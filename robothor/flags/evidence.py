@@ -274,7 +274,10 @@ def verdict(name: str, mode: str) -> Verdict:
     """
     src = EVIDENCE_SOURCES[name]
     with get_connection() as conn, conn.cursor() as cur:
-        read_every_tenant_in_transaction(conn)
+        # Only these evidence sources gained parent-run isolation. Keep the
+        # existing tenant scope for flags backed by other tables.
+        if src.table in {"agent_guardrail_events", "agent_run_evidence"}:
+            read_every_tenant_in_transaction(conn)
         cur.execute("SELECT to_regclass(%s)", (f"public.{src.table}",))
         (regclass,) = cur.fetchone()
         if regclass is None:

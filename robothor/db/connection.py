@@ -409,9 +409,10 @@ connection already checked out.
     benchmark traffic at all — ``/costs`` reported ``benchmark_cost_usd =
     0.0`` and the decontamination rollout's observe rung went silent.
     The daily retention sweep widens only batches of expired run details so
-    tenants without their own engine still have those rows pruned. The operator's flag
-    verdict and root-only guardrail audit readers widen for an appliance-wide
-    control view. Widening the WHERE clause alone does not fix that: RLS
+    tenants without their own engine still have those rows pruned. Root-only
+    audit readers and operator reports keep their appliance-wide guardrail
+    view. Flag verdicts widen only for guardrail events and run evidence.
+    Other sources retain their existing scope. Widening the WHERE clause alone does not fix that: RLS
     filters the rows before the predicate is reached. Use it only for a query
     already restricted to rows no tenant owns in the ordinary sense, or for
     an operator action or maintenance sweep that must span tenants. Deliberately
