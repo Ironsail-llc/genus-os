@@ -862,6 +862,10 @@ class TestTheRlsWideningCallersArePinned:
         "robothor/engine/retention.py::_cleanup_table",
         # The operator's flag verdict is an appliance-wide control view.
         "robothor/flags/evidence.py::verdict",
+        # Operator reports span tenants for guardrail and verification evidence.
+        # Each report restores the caller's scope before reading run history.
+        "scripts/flag_audit.py::_fetch_one_evidence",
+        "scripts/guardrail_watch.py::_run_db_dependent_checks",
         # These bridge routes are root-only, including the stats helper used
         # solely after the root audit scope check.
         "crm/bridge/routers/audit.py::get_guardrail_events",

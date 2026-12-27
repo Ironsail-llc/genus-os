@@ -411,9 +411,11 @@ connection already checked out.
     The daily retention sweep widens only batches of expired run details so
     tenants without their own engine still have those rows pruned. Root-only
     audit readers and operator reports keep their appliance-wide guardrail
-    view. Flag verdicts widen only for guardrail events and run evidence.
-    Other sources retain their existing scope. Widening the WHERE clause alone does not fix that: RLS
-    filters the rows before the predicate is reached. Use it only for a query
+    view. Flag verdicts and audits widen only for guardrail events and run
+    evidence. The audit and soak report restore the process scope before
+    querying run probes and outcomes. All other sources retain their scope.
+    Changing the WHERE clause alone cannot widen a read because RLS filters
+    rows before the predicate is reached. Use this helper only for a query
     already restricted to rows no tenant owns in the ordinary sense, or for
     an operator action or maintenance sweep that must span tenants. Deliberately
     not suppressed on error: a query that believes it can see every tenant and
