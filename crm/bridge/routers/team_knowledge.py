@@ -50,7 +50,9 @@ async def _forward(request: Request, operator: str, action: str, **params: Any) 
         tenant=get_tenant_id(request),
         json={"action": action, "params": params, "actor": operator.removeprefix("operator:")},
     )
-    if status in (401, 403, 502) or not isinstance(body, dict):
+    if status == 403:
+        body = {"detail": "Access to this knowledge was denied."}
+    elif status in (401, 502) or not isinstance(body, dict):
         status, body = 502, {"detail": "The knowledge service did not answer."}
     if action in {"create", "update", "remove", "restore"}:
         item = body.get("item") or {}
@@ -59,7 +61,7 @@ async def _forward(request: Request, operator: str, action: str, **params: Any) 
             request,
             f"helm.knowledge.{action}",
             action=action,
-            status="ok" if status == 200 else "error",
+            status="ok" if status in (200, 201) else "denied" if status == 403 else "error",
             entry_id=item.get("id", params.get("id")),
             version=item.get("version"),
             restored_from=params.get("version"),

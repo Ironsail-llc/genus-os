@@ -36,7 +36,9 @@ def _invoke(tenant: str, call: KnowledgeCall) -> JSONResponse:
             tenant_id=tenant, actor=call.actor, action=call.action, params=call.params
         )
         status, body = result["status"], result["body"]
-        if status not in {200, 400, 404, 409, 422, 503} or not isinstance(body, dict):
+        if status == 403:
+            body = {"detail": "Access to this knowledge was denied."}
+        if status not in {200, 201, 400, 403, 404, 409, 422, 503} or not isinstance(body, dict):
             raise ValueError("Invalid knowledge response")
         return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
     except Exception as exc:
