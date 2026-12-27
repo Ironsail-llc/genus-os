@@ -260,7 +260,7 @@ class TraceContext:
 
     def _stream_fields(self, run_data: dict[str, Any]) -> dict[str, str]:
         """The ``robothor:events:telemetry`` entry for this run."""
-        return {
+        fields = {
             "type": "agent.run.completed",
             "agent_id": self.agent_id,
             "run_id": self.run_id,
@@ -272,8 +272,28 @@ class TraceContext:
             "output_tokens": str(run_data.get("output_tokens", 0)),
             "cache_creation_tokens": str(run_data.get("cache_creation_tokens", 0)),
             "cache_read_tokens": str(run_data.get("cache_read_tokens", 0)),
-            "cache_hit_ratio": str(run_data.get("cache_hit_ratio", 0)),
         }
+        # Unknown cache coverage must not appear as a measured zero ratio.
+        if "cache_hit_ratio" not in run_data:
+            # Older callers omitted the field entirely and expect the legacy
+            # stream default. The run finalizer sends an explicit None when
+            # call coverage is incomplete, which remains absent here.
+            fields["cache_hit_ratio"] = "0"
+        elif run_data["cache_hit_ratio"] is not None:
+            fields["cache_hit_ratio"] = str(run_data["cache_hit_ratio"])
+        for name in (
+            "usage_source",
+            "cache_read_observed_calls",
+            "cache_read_missing_calls",
+            "prompt_usage_observed_calls",
+            "prompt_usage_estimated_calls",
+            "prompt_usage_missing_calls",
+            "completion_usage_observed_calls",
+            "completion_usage_missing_calls",
+        ):
+            if name in run_data:
+                fields[name] = str(run_data[name])
+        return fields
 
     def _publish_sync(
         self, fields: dict[Any, Any], endpoint: str | None, run_data: dict[str, Any]

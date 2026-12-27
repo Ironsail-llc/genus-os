@@ -556,12 +556,14 @@ class AgentSession:
     def record_llm_call(
         self,
         model: str,
-        input_tokens: int = 0,
-        output_tokens: int = 0,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
         cache_creation_tokens: int = 0,
-        cache_read_tokens: int = 0,
+        cache_read_tokens: int | None = None,
         duration_ms: int = 0,
         assistant_message: dict[str, Any] | None = None,
+        *,
+        input_tokens_estimated: bool = False,
     ) -> RunStep:
         """Record an LLM API call step."""
         self._step_counter += 1
@@ -571,18 +573,19 @@ class AgentSession:
             step_type=StepType.LLM_CALL,
             model=model,
             input_tokens=input_tokens,
+            input_tokens_estimated=input_tokens_estimated,
             output_tokens=output_tokens,
             cache_creation_tokens=cache_creation_tokens or None,
-            cache_read_tokens=cache_read_tokens or None,
+            cache_read_tokens=cache_read_tokens,
             started_at=datetime.now(UTC),
             completed_at=datetime.now(UTC),
             duration_ms=duration_ms,
         )
         self.run.steps.append(step)
-        self.run.input_tokens += input_tokens
-        self.run.output_tokens += output_tokens
+        self.run.input_tokens += input_tokens or 0
+        self.run.output_tokens += output_tokens or 0
         self.run.cache_creation_tokens += cache_creation_tokens
-        self.run.cache_read_tokens += cache_read_tokens
+        self.run.cache_read_tokens += cache_read_tokens or 0
 
         # Track model used
         if model and model not in self.run.models_attempted:
@@ -619,8 +622,10 @@ class AgentSession:
         model: str,
         *,
         duration_ms: int = 0,
-        input_tokens: int = 0,
-        output_tokens: int = 0,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cache_read_tokens: int | None = None,
+        input_tokens_estimated: bool = False,
         error_message: str | None = None,
     ) -> RunStep:
         """Record one FAILED LLM attempt (DIAG 2026-09-13 §2.2).
@@ -640,7 +645,9 @@ class AgentSession:
             step_type=StepType.LLM_CALL,
             model=model,
             input_tokens=input_tokens,
+            input_tokens_estimated=input_tokens_estimated,
             output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens,
             started_at=datetime.now(UTC),
             completed_at=datetime.now(UTC),
             duration_ms=duration_ms,
