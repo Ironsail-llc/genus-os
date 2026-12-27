@@ -155,6 +155,7 @@ export function VersionHistory<Version extends KeptVersion>({
   open,
   onToggle,
   versions,
+  currentLabel = "in use",
   title,
   onCompare,
   children,
@@ -164,6 +165,8 @@ export function VersionHistory<Version extends KeptVersion>({
   onToggle: () => void;
   /** Newest first; null while they are read. */
   versions: Version[] | null;
+  /** A pinned agent can have current instructions that it does not read yet. */
+  currentLabel?: string;
   /** Who saved a version and when. */
   title: (version: Version) => string;
   onCompare: (stamp: string) => void;
@@ -203,7 +206,7 @@ export function VersionHistory<Version extends KeptVersion>({
                   <span className="min-w-0 text-foreground">
                     {title(version)}
                     <span className="text-muted-foreground">
-                      {` · ${NUMBER.format(version.chars)} characters${version.in_force ? " · in use" : ""}`}
+                      {` · ${NUMBER.format(version.chars)} characters${version.in_force ? ` · ${currentLabel}` : ""}`}
                     </span>
                     {version.reason ? (
                       <span className="block break-words text-muted-foreground">

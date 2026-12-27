@@ -757,6 +757,40 @@ class TestOperatorStandingInstructions:
         assert saved.status_code == 200, saved.text
         assert client.get(self.URL).json()["text"] == text
 
+    def test_repair_is_bound_to_the_exact_bytes_and_preserves_the_original(
+        self, client, seeded, workspace
+    ):
+        import base64
+        import json
+
+        self._save(client, "Original.")
+        path = self._fragment(workspace)
+        path.write_bytes(b"\xffCopy.")
+        opened = client.get(self.URL).json()
+        path.write_bytes(b"\xfeCopy.")
+        after = client.get(self.URL).json()
+        # Both look identical to a reader replacing invalid bytes with U+FFFD.
+        assert not opened["readable"] and not after["readable"]
+        assert opened["read_stamp"] != after["read_stamp"]
+        stale = {"text": "Wrong.", "actor": "alice", "read_stamp": opened["read_stamp"]}
+        assert client.put(self.URL, json=stale).status_code == 409
+        assert path.read_bytes() == b"\xfeCopy."
+        assert self._save(client, "Repaired.").status_code == 200
+        versions = client.get(f"{self.URL}/history").json()["history"]
+        old = versions[1]["stamp"]
+        stored = json.loads((path.parent / ".history" / f"{old}.json").read_text())
+        assert base64.b64decode(stored["original_bytes"]) == b"\xfeCopy."
+        assert "original_bytes" not in versions[1]
+        assert "original_bytes" not in client.get(f"{self.URL}/history/{old}").json()
+
+    def test_an_empty_file_read_does_not_authorise_a_later_repair(self, client, seeded, workspace):
+        saved = self._save(client, "").json()
+        path = self._fragment(workspace)
+        path.write_bytes(b"\xffUnreadable")
+        update = {"text": "Lost.", "actor": "alice", "read_stamp": saved["read_stamp"]}
+        assert client.put(self.URL, json=update).status_code == 422
+        assert path.read_bytes() == b"\xffUnreadable"
+
     def test_an_agent_nobody_corrected_has_no_last_change(self, client, seeded):
         assert client.get(self.URL).json()["last_change"] is None
 

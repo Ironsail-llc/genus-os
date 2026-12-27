@@ -180,6 +180,10 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         ("PUT", "/api/agent-manifests/{agent_id}/operator-instructions"),
         ("GET", "/api/agent-manifests/{agent_id}/operator-instructions/history"),
         ("GET", "/api/agent-manifests/{agent_id}/operator-instructions/history/{stamp}"),
+        ("GET", "/api/agent-manifests/{agent_id}/skills"),
+        ("GET", "/api/agent-manifests/{agent_id}/skills/{name}"),
+        ("GET", "/api/agent-manifests/{agent_id}/skills/{name}/history"),
+        ("PUT", "/api/agent-manifests/{agent_id}/skills/{name}"),
         # Pausing, running, rescheduling and editing a workflow: the engine does
         # it, and the audit row goes through asyncio.to_thread.
         ("GET", "/api/workflows/state"),

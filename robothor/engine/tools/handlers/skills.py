@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
+from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -266,8 +268,35 @@ async def _skill_view(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     }
 
 
+def _writer(change: Callable[..., dict[str, Any]]) -> Callable[..., Any]:
+    """Run a whole file transaction off the event loop with the editor's lock."""
+
+    def apply(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+        from robothor.engine.manifest_store import ManifestError
+        from robothor.engine.operator_skills import authoring
+        from robothor.engine.skills import validate_skill_name
+
+        name = (args.get("name") or "").strip()
+        if not name or validate_skill_name(name):
+            return change(args, ctx)  # Keep each tool's invalid-name response.
+        try:
+            with authoring(name):
+                return change(args, ctx)
+        except ManifestError as error:
+            return {"error": str(error.detail)}
+        except OSError:
+            return {"error": "Could not write the skill. Check the workspace and reload."}
+
+    @wraps(change)
+    async def write(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+        return await asyncio.to_thread(apply, args, ctx)
+
+    return write
+
+
 @_handler("create_skill")
-async def _create_skill(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+@_writer
+def _create_skill(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Create a new reusable skill from a procedure."""
     from robothor.engine.skills import (
         _MAX_CONTENT_LEN,
@@ -413,7 +442,8 @@ async def _create_skill(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
 
 
 @_handler("skill_archive")
-async def _skill_archive(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+@_writer
+def _skill_archive(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Move an agent-created skill to the instance's ``.archive/`` — reversible.
 
     The curator's only destructive action (Rip 5). Refuses pinned skills and
@@ -482,7 +512,8 @@ async def _skill_archive(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
 
 
 @_handler("update_skill")
-async def _update_skill(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+@_writer
+def _update_skill(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Update an existing skill with an improved version."""
     from robothor.engine.skills import (
         _MAX_CONTENT_LEN,

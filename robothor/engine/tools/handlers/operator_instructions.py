@@ -90,6 +90,7 @@ def _read(args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:
             "reason": row["reason"],
         }
         for row in versions
+        if not row.get("unreadable")
     ]
     last = listed[0] if listed else {"saved_by": None, "saved_at": None}
     answer = {
@@ -169,9 +170,17 @@ def _save(
     agent_id, _ = require_manifest(args.get("agent_id"))
     if instructions.pinned(None, agent_id):
         raise ManifestError(409, f"Nothing was saved. {_PINNED}")
+    _whole_text(agent_id)  # A receipt alone cannot authorize writing an unseen text.
     actor = operator_access.actor(ctx)
     read_stamp = str(args.get("read_stamp") or "")
-    instructions.save(agent_id, text, actor, reason=reason, written_from=read_stamp)
+    instructions.save(
+        agent_id,
+        text,
+        actor,
+        reason=reason,
+        written_from=read_stamp,
+        restored_from=str(restored_from) if restored_from is not None else None,
+    )
     details = {"agent_id": agent_id, "chars": len(text), "run_id": ctx.run_id}
     if restored_from is not None:
         details["restored_from"] = restored_from

@@ -43,6 +43,7 @@ from middleware import BridgeMiddleware
 from routers.a2a import router as a2a_router
 from routers.agent_manifests import router as agent_manifests_router
 from routers.agent_operator_instructions import router as agent_operator_instructions_router
+from routers.agent_skills import router as agent_skills_router
 from routers.agent_tools import router as agent_tools_router
 from routers.agents import router as agents_router
 from routers.approvals import router as approvals_router
@@ -231,6 +232,7 @@ app.include_router(installed_agents_router)
 # both have to tell the engine to reconcile afterwards.
 app.include_router(agent_manifests_router)
 app.include_router(agent_operator_instructions_router)
+app.include_router(agent_skills_router)
 app.include_router(audit_router)
 app.include_router(controls_router)
 # The guardrail CHANGE LOG, on the same prefix as Controls but with its own

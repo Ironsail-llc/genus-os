@@ -503,3 +503,82 @@ def test_the_prompt_limit_check_survives_an_instruction_file_that_is_not_text(st
     (workspace / "brain" / "EXAMPLE.md").write_bytes(b"\xff\xfe not text \x80")
 
     store.check_prompt_limit(AGENT, "Copy Bob on every reply.")
+
+
+@pytest.mark.parametrize("fail_at", [1, 2])
+def test_history_must_be_writable_before_changing_the_live_fragment(
+    store, workspace, monkeypatch, fail_at
+):
+    path = store.operator_path(AGENT)
+    path.parent.mkdir(parents=True)
+    path.write_text("Original local instructions.")
+    real = store.store.write_atomically
+    attempted = []
+
+    def write(target, text, **kwargs):
+        if target.parent == _history(workspace):
+            attempted.append(target)
+            if len(attempted) == fail_at:
+                raise OSError("private workspace path")
+        real(target, text, **kwargs)
+
+    monkeypatch.setattr(store.store, "write_atomically", write)
+    with pytest.raises(store.ManifestError) as refused:
+        store.write_operator(AGENT, "New text.", "alice")
+    assert refused.value.status_code == 422
+    assert "private" not in refused.value.detail
+    assert store.read_operator(AGENT) == "Original local instructions."
+    assert all(row["actor"] != "alice" for row in store.operator_history(AGENT))
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_an_interrupted_write_recovers_only_the_revision_that_reached_the_prompt(
+    store, workspace, monkeypatch, published
+):
+    store.write_operator(AGENT, "Previous.", "alice")
+    path = store.operator_path(AGENT)
+    real = store.store.write_atomically
+
+    def interrupt(target, text, **kwargs):
+        if target == path:
+            if published:
+                real(target, text, **kwargs)
+            raise SystemExit
+        real(target, text, **kwargs)
+
+    with monkeypatch.context() as crash:
+        crash.setattr(store.store, "write_atomically", interrupt)
+        with pytest.raises(SystemExit):
+            store.write_operator(AGENT, "Updated.", "bob", reason="Updated procedure.")
+    active = "Updated." if published else "Previous."
+    assert store.read_operator(AGENT) == active
+    history = store.operator_history(AGENT)
+    assert history[0]["actor"] == ("bob" if published else "alice")
+    assert bool(history[0]["stamp"])
+    assert store.read_operator_version(AGENT, history[0]["stamp"])["text"] == active
+    assert [entry["actor"] for entry in history] == (
+        ["bob", "alice", ""] if published else ["alice", ""]
+    )
+    assert history == store.operator_history(AGENT)
+    store.write_operator(AGENT, "After recovery.", "carol", written_from=store.read_stamp(active))
+    assert store.operator_history(AGENT)[1] == history[0]
+
+
+def test_an_unconfirmed_save_cannot_claim_a_new_editor_or_a_restorable_version(
+    store, workspace, monkeypatch
+):
+    store.write_operator(AGENT, "In force.", "alice")
+    history = store.operator_history(AGENT)
+    path = store.operator_path(AGENT)
+    real = store.store.write_atomically
+
+    def omit_fragment(target, text, **kwargs):
+        if target != path:
+            real(target, text, **kwargs)
+
+    monkeypatch.setattr(store.store, "write_atomically", omit_fragment)
+    with pytest.raises(store.ManifestError) as refused:
+        store.write_operator(AGENT, "Not written.", "bob")
+    assert refused.value.status_code == 409
+    assert store.operator_history(AGENT) == history
+    assert store.read_operator(AGENT) == "In force."

@@ -817,3 +817,34 @@ def test_only_the_main_agent_is_told_it_can(registry):
     assert line.available and set(line.tools) == OPERATOR_ACCESS_TOOLS
     assert "owner or admin" in line.note
     assert told(AGENT) == []
+
+
+def test_chat_cannot_use_a_direct_engine_repair_receipt(alice, audit):
+    from hashlib import sha256
+
+    _save(alice, "Original.")
+    path = operator_instructions.operator_path(AGENT)
+    original = b"\xffUnreadable"
+    path.write_bytes(original)
+    audit.clear()
+    answer = _use(
+        alice,
+        UPDATE,
+        text="Unseen.",
+        reason=WHY,
+        read_stamp="repair-" + sha256(original).hexdigest(),
+    )
+    assert "read" in answer["error"]
+    assert path.read_bytes() == original
+    assert audit == []
+
+
+def test_a_binary_backup_is_not_a_blank_restore(alice):
+    _save(alice, "Original.")
+    path = operator_instructions.operator_path(AGENT)
+    path.write_bytes(b"\xffUnreadable")
+    operator_instructions.write_operator(AGENT, "Repaired.", ALICE)
+    old = operator_instructions.operator_history(AGENT)[1]["stamp"]
+    refused = _back(alice, old)
+    assert "read" in refused["error"]
+    assert path.read_text() == "Repaired."

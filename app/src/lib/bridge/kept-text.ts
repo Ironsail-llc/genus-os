@@ -46,7 +46,7 @@ export interface TextChange<Doc> {
   /** The text it puts in force. */
   text: string;
   /** What the page says once it is. */
-  done: (doc: Doc) => string;
+  done: (doc: Doc, alreadySaved: boolean) => string;
 }
 
 /** What went wrong. `text` is the text that was refused, if one was. */
@@ -167,14 +167,14 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
 
   /** Whether the text is in force now. */
   async function change({ method, path = "", body, text, done }: TextChange<Doc>) {
-    const inForce = (doc: Doc) => {
+    const inForce = (doc: Doc, alreadySaved = false) => {
       changes.current += 1;
       update((now) => ({
         ...follow(now, doc, text),
         discarded: null,
         newer: null,
         compared: null,
-        notice: done(doc),
+        notice: done(doc, alreadySaved),
       }));
       return true;
     };
@@ -188,8 +188,8 @@ export function useKeptText<Doc extends KeptText, Version extends KeptVersion>(
       const now = res.status === 409 ? await fetch(url) : null;
       if (now?.ok) {
         const doc = withText((await now.json()) as Doc);
-        // The same text is in force: this was saved before, and only the answer was lost.
-        if (doc.text === text) return inForce(doc);
+        // A lost response and another editor saving the same text look alike here.
+        if (doc.text === text) return inForce(doc, true);
         update(() => ({ newer: doc }));
       } else if (res.ok) {
         return inForce(withText((await res.json()) as Doc, text));

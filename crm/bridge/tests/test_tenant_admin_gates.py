@@ -53,6 +53,7 @@ CHILD_B = "acme-child-b"
 ADMIN_ROUTER_MODULES = (
     "routers.agent_manifests",
     "routers.agent_operator_instructions",
+    "routers.agent_skills",
     "routers.installed_agents",
     "routers.channel_access",
     "routers.approvals",
@@ -123,6 +124,10 @@ ROUTE_CLASSES: dict[tuple[str, str], str] = {
     ("PUT", "/api/agent-manifests/{agent_id}/operator-instructions"): T,
     ("GET", "/api/agent-manifests/{agent_id}/operator-instructions/history"): T,
     ("GET", "/api/agent-manifests/{agent_id}/operator-instructions/history/{stamp}"): T,
+    ("GET", "/api/agent-manifests/{agent_id}/skills"): T,
+    ("GET", "/api/agent-manifests/{agent_id}/skills/{name}"): T,
+    ("GET", "/api/agent-manifests/{agent_id}/skills/{name}/history"): T,
+    ("PUT", "/api/agent-manifests/{agent_id}/skills/{name}"): T,
     # ── marketplace installs write the bridge host's own workspace ──
     ("GET", "/api/installed-agents"): R,
     ("POST", "/api/installed-agents/install"): R,
@@ -429,6 +434,9 @@ def _request_for(method: str, path: str) -> tuple[str, dict[str, Any], Any]:
         body = _sample(content["application/json"].get("schema") or {}, spec)
     elif method in {"POST", "PUT", "PATCH", "DELETE"}:
         body = {}
+    if (method, path) == ("PUT", "/api/agent-manifests/{agent_id}/skills/{name}"):
+        # A skill edit needs either text or a version stamp. Neither is required alone.
+        body["text"] = "Edit the example."
     return url, query, body
 
 

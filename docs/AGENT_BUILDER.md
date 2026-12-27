@@ -1522,7 +1522,9 @@ files:
 
 **What is included:** the manifest template, the instruction file, `setup.yaml`,
 `SKILL.md`, `programmatic.json`, and every skill named in the manifest's
-optional `requires.skills` (copied from `agents/skills/<name>/`).
+optional `requires.skills` (copied from `agents/skills/<name>/`). Skill content
+and assets travel; revision history, pending edits, `meta.json`, and runtime
+`state.json` stay on the exporting instance.
 
 **What is not:** memory, CRM rows, your instance config, your `.env`, and —
 unless you pass `--include-adapters` — adapter definitions. An adapter names a

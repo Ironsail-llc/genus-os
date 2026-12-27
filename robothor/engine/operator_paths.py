@@ -61,8 +61,12 @@ _ALONE = r"(?:^|[^\w./)\]-]|[^\w.-]/)(?:\.{1,2}/)*"
 _WORKFLOWS = re.compile(
     rf"""{_ALONE}brain(?:/+|['"][\s,/()+]{{1,10}}['"]/?)workflows(?![\w.-])""", re.IGNORECASE
 )
+#: A skill's private versions, including paths assembled in a snippet.
+_SKILL_HISTORY = re.compile(
+    r"""\bskills\b[^\r\n]{0,240}[/\\'" ]\.history(?![\w.-])""", re.IGNORECASE
+)
 #: The engine's own code for them, which takes any name for who saved.
-_CODE = r"(?:operator_instructions|workflow_edits|workflow_texts|text_history)\b"
+_CODE = r"(?:operator_instructions|operator_files|published_text|operator_skills|admin_skills|workflow_edits|workflow_texts|text_history)\b"
 _STORE = re.compile(rf"\w\.{_CODE}|\bimport\b[\w\s,()]{{0,200}}?\b{_CODE}")
 
 #: Commands that change the shell and no file.
@@ -99,7 +103,7 @@ def _refused() -> dict[str, Any]:
     return refusal(
         "Refused: this could change an agent's standing instructions "
         "(brain/agents/<id>.d/operator.md), what is set for a workflow (brain/workflows) or the "
-        "history of these, which no file tool and no command may do. To read them, use read_file "
+        "history of these or a skill, which no file tool and no command may do. To read them, use read_file "
         "or cat. To change other files, name only those.",
         gate="policy",
         name="operator_instructions",
@@ -121,10 +125,11 @@ class _Place(NamedTuple):
     parts: tuple[str, ...]
     names: tuple[str, ...]
     whole: bool = False
+    skill_tree: bool = False
 
 
 def _places() -> list[_Place]:
-    """Both directories as written, with links followed, and as a sandbox sees them."""
+    """Protected directories as written, with links followed and inside a sandbox."""
     from robothor.engine import manifest_store
     from robothor.engine.sandbox import SANDBOX_WORKDIR
 
@@ -134,6 +139,15 @@ def _places() -> list[_Place]:
         sandboxed = f"{SANDBOX_WORKDIR}/brain/{path.name}"
         spelled = dict.fromkeys((os.path.normpath(path), os.path.realpath(path), sandboxed))
         places += [_Place(Path(one.lower()).parts, names, whole) for one in spelled]
+    from robothor.engine.skills import instance_skills_dir
+
+    skills = instance_skills_dir()
+    for spelling in {
+        str(skills.absolute()),
+        os.path.realpath(skills),
+        f"{SANDBOX_WORKDIR}/brain/skills",
+    }:
+        places.append(_Place(Path(spelling.lower()).parts, (), skill_tree=True))
     return places
 
 
@@ -148,6 +162,17 @@ def _kind(path: str, places: Iterable[_Place]) -> str:
 def _kind_in(place: _Place, parts: tuple[str, ...]) -> str:
     root = place.parts
     if not all(map(fnmatchcase, root, parts)):
+        return ""
+    if place.skill_tree:
+        path = parts[len(root) :]
+        if path and path[0] == ".archive":
+            path = path[1:]
+        if len(path) <= 1:
+            # The skill root and each skill are ancestors of the protected
+            # history. Ordinary writes to individual skill assets still work.
+            return "above"
+        if any(fnmatchcase(".history", name) for name in path[1:]):
+            return "file"
         return ""
     if place.whole and len(parts) >= len(root):
         # `brain/*` is read or copied as `brain` is.
@@ -453,7 +478,9 @@ def _says(text: str, places: list[_Place], *, near: bool) -> bool:
     if (those := _set(places)) and (near or "brain" in text.lower()):
         one = "|".join(map(re.escape, those))
         name = name or re.search(rf"{_ALONE}(?:{one})(?![\w.(-])", text, re.IGNORECASE)
-    return bool(name or _WORKFLOWS.search(text) or _STORE.search(text))
+    return bool(
+        name or _WORKFLOWS.search(text) or _SKILL_HISTORY.search(text) or _STORE.search(text)
+    )
 
 
 def code_refusal(code: str, *, cwd: str | None = None) -> dict[str, Any] | None:
