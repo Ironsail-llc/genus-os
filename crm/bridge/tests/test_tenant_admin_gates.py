@@ -58,6 +58,7 @@ ADMIN_ROUTER_MODULES = (
     "routers.approvals",
     "routers.automations",
     "routers.runs",
+    "routers.team_knowledge",
     "routers.workflows",
     "routers.workflow_control",
     "routers.fleet",
@@ -122,6 +123,14 @@ ROUTE_CLASSES: dict[tuple[str, str], str] = {
     ("PUT", "/api/agent-manifests/{agent_id}/operator-instructions"): T,
     ("GET", "/api/agent-manifests/{agent_id}/operator-instructions/history"): T,
     ("GET", "/api/agent-manifests/{agent_id}/operator-instructions/history/{stamp}"): T,
+    # Team knowledge belongs to the acting tenant.
+    ("GET", "/api/knowledge"): T,
+    ("GET", "/api/knowledge/{entry_id}"): T,
+    ("GET", "/api/knowledge/{entry_id}/history"): T,
+    ("POST", "/api/knowledge"): T,
+    ("PUT", "/api/knowledge/{entry_id}"): T,
+    ("DELETE", "/api/knowledge/{entry_id}"): T,
+    ("POST", "/api/knowledge/{entry_id}/restore"): T,
     # ── marketplace installs write the bridge host's own workspace ──
     ("GET", "/api/installed-agents"): R,
     ("POST", "/api/installed-agents/install"): R,

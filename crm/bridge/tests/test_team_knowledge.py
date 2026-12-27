@@ -225,3 +225,20 @@ def test_engine_accepts_only_its_bridge_identity(engine, provider):
         )
         assert response.status_code in {401, 403}
     provider.assert_not_called()
+
+
+@pytest.mark.parametrize("item", [None, "private draft", {"id": "entry-1", "version": True}])
+def test_missing_receipt_is_never_a_confirmed_edit(
+    item, engine, provider, controls_client_as_admin, monkeypatch
+):
+    engine()
+    provider.side_effect = None
+    provider.return_value = {"status": 200, "body": {"item": item}}
+    log = Mock()
+    monkeypatch.setattr("routers._audit.log_event", log)
+    response = controls_client_as_admin.put(URL + "/entry-1", json=TEXT | WHY | CURRENT)
+    assert response.status_code == 503
+    assert provider.call_count == 1
+    events = [c for c in log.call_args_list if c.args[0] == "helm.knowledge.update"]
+    assert len(events) == 1 and events[0].kwargs["status"] == "error"
+    assert "private draft" not in response.text + str(events)
