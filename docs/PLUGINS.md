@@ -165,6 +165,20 @@ the instance's tenant; rows for other tenants need
 prefix is literal text, not a pattern. The calls are synchronous database
 queries: from an async handler, run them with `asyncio.to_thread`.
 
+When two workflows can write the same row, use
+`state.compare_and_swap(kind, key, expected, value)`. Pass the unmodified
+object from `get` as `expected` and build a separate object for `value`.
+It returns `True` if the write succeeded. On `False`, read again and
+reconsider the change. An update keeps the existing expiry. Passing
+`None` for `expected` creates a row without expiry only if the key is
+missing or expired. This compares JSON values. Include a revision in the
+object if a change followed by an undo must also invalidate a stale read.
+
+Use `state.compare_and_delete(kind, key, expected)` to remove completed work.
+It returns `True` only when it removed a live row equal to `expected`.
+If another worker renewed the claim, the stale cleanup leaves it intact.
+Include a unique claim ID in the object so later claims can be distinguished.
+
 **`fleet_model_chain()` — never pin a model.** A plugin tool that calls a
 model must not name one. The operator chooses the fleet's models, and a
 pinned name goes stale the day they change them.
