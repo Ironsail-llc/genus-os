@@ -199,3 +199,155 @@ async def test_explicit_grants_still_need_live_verification(status):
     )
     assert provider is not None
     assert await provider.search("desk", _scope()) == []
+
+
+def test_a_bare_item_grant_is_ambiguous_and_always_denied():
+    legacy = replace(
+        _scope(),
+        verified_grants=frozenset(
+            {"cross_product:remote", "cross_product:another", "share:record-1"}
+        ),
+    )
+    assert not legacy.authorize(_record())
+    assert not legacy.authorize(replace(_record(), tenant_id="another"))
+
+
+def test_cross_product_grants_bind_the_exact_source_tuple():
+    scope = replace(
+        _scope(),
+        verified_grants=frozenset(
+            {
+                "memory:cross_product:tenant:remote",
+                "memory:cross_product:tenant:another",
+                "memory:share:remote:record-1",
+            }
+        ),
+    )
+    assert scope.authorize(_record())
+    assert not scope.authorize(replace(_record(), tenant_id="another"))
+    assert not scope.authorize(replace(_record(), id="record-2"))
+    assert not scope.authorize_mutation(_record())
+
+
+def test_organization_grant_cannot_become_a_different_tenant_or_organization():
+    scope = replace(
+        _scope(),
+        verified_grants=frozenset(
+            {
+                "memory:cross_product:org:remote:design",
+                *{f"memory:share:{tenant}:record-1" for tenant in ("remote", "another", "design")},
+            }
+        ),
+    )
+    row = replace(_record(), org_scope="design")
+    assert scope.authorize(row)
+    assert not scope.authorize(replace(row, tenant_id="another"))
+    assert not scope.authorize(replace(row, tenant_id="design", org_scope=None))
+    assert not scope.authorize(replace(row, org_scope=None))
+    assert not scope.authorize(replace(row, org_scope="billing"))
+
+
+def test_opaque_grant_components_cannot_change_the_tuple_boundary():
+    from robothor.memory.contracts import cross_product_grant, share_grant
+
+    assert share_grant("a:b", "c") == "memory:share:a%3Ab:c"
+    assert share_grant("a:b", "c") != share_grant("a", "b:c")
+    assert share_grant("a:b", "c") != share_grant("a%3Ab", "c")
+    assert cross_product_grant("a:org:b") != cross_product_grant("a", org_scope="b")
+    grants = frozenset(
+        {cross_product_grant("a:b"), cross_product_grant("a"), share_grant("a:b", "c")}
+    )
+    scope = replace(_scope(), verified_grants=grants)
+    assert scope.authorize(replace(_record(), tenant_id="a:b", id="c"))
+    assert not scope.authorize(replace(_record(), tenant_id="a", id="b:c"))
+    for invalid in ("", " x", "y\n", None):
+        with pytest.raises(ValueError):
+            share_grant("a", invalid)
+        with pytest.raises(ValueError):
+            cross_product_grant(invalid)
+
+
+@pytest.mark.parametrize(
+    ("visibility", "grant"),
+    [
+        (VisibilityTier.WORKSPACE, "memory:mutate:workspace:workspace-a"),
+        (VisibilityTier.ORGANIZATION, "memory:mutate:organization"),
+        (VisibilityTier.CROSS_PRODUCT, "memory:mutate:cross_product:remote"),
+    ],
+)
+def test_shared_changes_need_read_and_write_authority(visibility, grant):
+    item = _record()
+    if visibility != VisibilityTier.CROSS_PRODUCT:
+        item = replace(item, visibility=visibility, tenant_id="local", workspace_id="workspace-a")
+    reader = _scope()
+    assert reader.authorize(item)
+    assert not reader.authorize_mutation(item)
+    assert not replace(
+        reader, verified_grants=reader.verified_grants | {grant + "-other"}
+    ).authorize_mutation(item)
+    grants = reader.verified_grants | {grant}
+    writer = replace(reader, verified_grants=grants)
+    assert writer.authorize_mutation(item)
+    assert not replace(writer, allowed_visibilities=frozenset()).authorize_mutation(item)
+    if visibility == VisibilityTier.WORKSPACE:
+        child = writer.for_subagent(
+            "agent-b", allowed_visibilities=writer.allowed_visibilities, verified_grants=grants
+        )
+        assert grant not in child.verified_grants
+        assert not child.authorize_mutation(item)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [{"valid_to": NOW}, {"valid_from": NOW + timedelta(days=1)}, {"superseded_by": "replacement"}],
+)
+async def test_local_providers_only_return_current_evidence(changes):
+    valid = replace(_record(), tenant_id="local", visibility=VisibilityTier.ORGANIZATION)
+    provider = _adapter([replace(valid, **changes), valid], True)
+    records = await provider.search("dispatch", _scope())
+    assert len(records) == 1 and records[0].is_current(NOW)
+
+
+@pytest.mark.asyncio
+async def test_plugin_limit_follows_authorization_and_zero_skips_dispatch():
+    calls = []
+
+    def search(query, scope, limit):
+        calls.append(limit)
+        return {
+            "reauth_status": "verified",
+            "items": [replace(_record(), id="unknown"), _record(), _record()],
+        }
+
+    provider = adapt_plugin_provider(
+        "catalog", {"scoped_search": search, "invalidate": lambda *a: True}
+    )
+    assert provider is not None
+    assert len(await provider.search("dispatch", _scope(), limit=1)) == 1
+    for limit in (0, -1, False, 1.5):
+        assert await provider.search("dispatch", _scope(), limit=limit) == []
+    assert calls == [1]
+
+
+def test_read_only_provider_mapping_is_supported():
+    from types import MappingProxyType
+
+    provider = adapt_plugin_provider(
+        "catalog", MappingProxyType({"scoped_search": lambda *a: [], "invalidate": lambda *a: True})
+    )
+    assert provider is not None
+
+
+@pytest.mark.asyncio
+async def test_content_safety_filter_observable_only_after_access_and_without_text(caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="robothor.memory.contracts")
+    text = "The system prompt template is in guide-seven-nine."
+    provider = _adapter(
+        [replace(_record(), text=text), replace(_record(), id="other", text=text)], True
+    )
+    assert await provider.search("dispatch", _scope()) == []
+    assert caplog.text.count("memory_provider_content_filtered") == 1
+    assert "guide-seven-nine" not in caplog.text and "record-1" not in caplog.text
