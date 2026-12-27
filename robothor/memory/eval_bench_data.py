@@ -81,6 +81,41 @@ class BenchSession:
     turns: tuple[BenchTurn, ...]
 
 
+def exchanges(
+    turns: Sequence[BenchTurn],
+) -> list[tuple[BenchTurn | None, BenchTurn | None]]:
+    """Turns as the (user, assistant) exchanges chat storage records.
+
+    A user turn and the assistant turn after it are one exchange; a turn with
+    no partner is an exchange with an empty other side.
+    """
+    out: list[tuple[BenchTurn | None, BenchTurn | None]] = []
+    i = 0
+    while i < len(turns):
+        t = turns[i]
+        if t.role == "user":
+            nxt = turns[i + 1] if i + 1 < len(turns) else None
+            if nxt is not None and nxt.role == "assistant":
+                out.append((t, nxt))
+                i += 2
+                continue
+            out.append((t, None))
+        else:
+            out.append((None, t))
+        i += 1
+    return out
+
+
+def exchange_turn_ids(session: BenchSession) -> tuple[str, ...]:
+    """Address each real turn by exchange number and speaker, as in storage."""
+    return tuple(
+        f"{session.id}#{position}{side}"
+        for position, (user, assistant) in enumerate(exchanges(session.turns))
+        for side, turn in (("u", user), ("a", assistant))
+        if turn is not None
+    )
+
+
 @dataclass(frozen=True)
 class BenchHistory:
     """One conversation history to ingest: every question on it shares it."""

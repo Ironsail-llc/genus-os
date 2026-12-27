@@ -125,7 +125,7 @@ strict short answers and partial token credit for longer answers. The third
 checks a response against a phrase or registered alias. Neither string scorer
 can verify semantic entailment. Review ambiguous cases independently.
 
-For the trajectory and phrase readers, `local_approximation_v5` asks for
+For the trajectory and phrase readers, `local_approximation_v6` asks for
 one answer or the exact response `Not mentioned`. It also accepts bounded
 single-value declarations and explicit absence statements. A causal lead-in
 can end in the answer phrase. Guesses, negations, competing lists and alternatives
@@ -139,9 +139,11 @@ even when the turn spans several overlapping windows. It compares the text after
 product redaction and rejects a label with only a generic redaction marker.
 An unrelated or echoed hit in the same conversation earns no credit. Older
 reports with whole-item step matching must be recaptured before comparison.
+Trajectory addressing uses the stored exchange number and speaker for both
+retrieved evidence and the direct control, including turns without a partner.
 Missing or ambiguous positive labels
 stop import. An abstention has no positive span, so its evidence control receives
-the full history. The `conversation_v2_exact_unit_absence_full_history`
+the full history. The `conversation_v3_exact_turn_absence_full_history`
 protocol distinguishes these contexts from older fragment imports.
 Use a fresh comparison and progress file when upgrading. The calibrated expertise
 judge keeps its own v3 protocol after stricter date and answer parsing.

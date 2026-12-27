@@ -868,13 +868,19 @@ class BenchmarkBoundSystem:
         if unit in {"step", "span"}:
             # Keep indexing independent of annotations. The answering
             # ceiling sees only labelled text. Absence needs the full history.
+            from robothor.memory.eval_bench_data import exchange_turn_ids
+
             items: list[ContextItem] = []
             for session in sessions:
+                turn_ids = exchange_turn_ids(session)
                 for position, turn in enumerate(session.turns):
                     body = turn.text
                     if self.evidence_only and not q.abstention:
                         if unit == "step":
                             if body not in q.evidence_turns:
+                                continue
+                            labelled = getattr(q, "evidence_turn_ids", ())
+                            if labelled and turn_ids[position] not in labelled:
                                 continue
                         else:
                             span = q.evidence_turns[0]
@@ -884,7 +890,7 @@ class BenchmarkBoundSystem:
                     text = f"{turn.role.capitalize()}: {body}"
                     items.append(
                         ContextItem(
-                            f"{session.id}#{position}{turn.role[0]}",
+                            turn_ids[position],
                             "turn",
                             text,
                             estimate_tokens(text),

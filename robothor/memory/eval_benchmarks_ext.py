@@ -435,6 +435,7 @@ def load_ama_bench(path: str | Path) -> Benchmark:
         BenchQuestion,
         BenchSession,
         BenchTurn,
+        exchange_turn_ids,
     )
 
     file = Path(path)
@@ -451,7 +452,7 @@ def load_ama_bench(path: str | Path) -> Benchmark:
         steps = list(entry.get("steps") or entry.get("events") or [])
         turns: list[BenchTurn] = []
         step_text_by_id: dict[str, str] = {}
-        step_turn_by_id: dict[str, str] = {}
+        step_index: dict[str, int] = {}
         start_at = (
             _parse_any_timestamp(
                 str(steps[0].get("timestamp") or steps[0].get("at") or ""),
@@ -473,12 +474,14 @@ def load_ama_bench(path: str | Path) -> Benchmark:
                 if step_id in step_text_by_id:
                     raise ValueError(f"duplicate evidence step {step_id!r}")
                 step_text_by_id[step_id] = text
-                step_turn_by_id[step_id] = f"{tid}#{s_idx}{norm_role[0]}"
+                step_index[step_id] = s_idx
             turns.append(BenchTurn(norm_role, text, at))
 
         # Match the source conversation. Independent single-turn sessions
         # would silently drop short fragments from the segment index.
-        histories[tid] = BenchHistory(tid, (BenchSession(tid, start_at, tuple(turns)),))
+        session = BenchSession(tid, start_at, tuple(turns))
+        histories[tid] = BenchHistory(tid, (session,))
+        turn_ids = exchange_turn_ids(session)
 
         qa_items = entry.get("qa") or entry.get("questions") or []
         for q_idx, qa in enumerate(qa_items):
@@ -513,7 +516,7 @@ def load_ama_bench(path: str | Path) -> Benchmark:
                     evidence_sessions=(tid,),
                     evidence_unit="step",
                     evidence_turns=ev_turns,
-                    evidence_turn_ids=tuple(step_turn_by_id[s] for s in unique_steps),
+                    evidence_turn_ids=tuple(turn_ids[step_index[s]] for s in unique_steps),
                 )
             )
 

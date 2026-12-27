@@ -63,8 +63,8 @@ DEFAULT_TOKEN_BUDGET = 1000
 ANSWER_PROMPT_VERSION = 2
 #: Bumped when judging changes.
 BENCH_JUDGE_VERSION = 1
-_LOCAL_VERSIONS = {"longmemeval_v2": 3, "ama_bench": 5, "nolima": 5}
-_DOCUMENT_PROTOCOL = "conversation_v2_exact_unit_absence_full_history"
+_LOCAL_VERSIONS = {"longmemeval_v2": 3, "ama_bench": 6, "nolima": 6}
+_DOCUMENT_PROTOCOL = "conversation_v3_exact_turn_absence_full_history"
 LONGMEMEVAL_ANSWER_MAX_TOKENS = 512
 VALIDATION_THRESHOLD = 0.9
 
@@ -137,29 +137,7 @@ class IngestResult:
     extraction_failed: int = 0
 
 
-def exchanges(
-    turns: Sequence[bd.BenchTurn],
-) -> list[tuple[bd.BenchTurn | None, bd.BenchTurn | None]]:
-    """Turns as the (user, assistant) exchanges chat storage records.
-
-    A user turn and the assistant turn after it are one exchange; a turn with
-    no partner is an exchange with an empty other side.
-    """
-    out: list[tuple[bd.BenchTurn | None, bd.BenchTurn | None]] = []
-    i = 0
-    while i < len(turns):
-        t = turns[i]
-        if t.role == "user":
-            nxt = turns[i + 1] if i + 1 < len(turns) else None
-            if nxt is not None and nxt.role == "assistant":
-                out.append((t, nxt))
-                i += 2
-                continue
-            out.append((t, None))
-        else:
-            out.append((None, t))
-        i += 1
-    return out
+exchanges = bd.exchanges
 
 
 #: Turns per extraction window in the extract ingest. The benchmark keeps its
@@ -1184,7 +1162,9 @@ def _item_covers_turn(item: dict[str, Any], turn_id: str) -> bool:
     if not isinstance(meta, dict):
         return False
     if not meta.get("start_turn_id") and not meta.get("end_turn_id"):
-        return item_id == turn_id or item_id.startswith(f"{turn_id}#")
+        return item_id == turn_id or bool(
+            re.fullmatch(re.escape(turn_id) + r"#(?:0|[1-9][0-9]*)", item_id)
+        )
     if not meta.get("start_turn_id") or not meta.get("end_turn_id"):
         return False
     start = str(meta.get("start_turn_id") or "")
@@ -1194,10 +1174,16 @@ def _item_covers_turn(item: dict[str, Any], turn_id: str) -> bool:
     end_session, _, end_pos = end.rpartition("#")
     if not (session == start_session == end_session):
         return False
-    try:
-        return int(start_pos[:-1]) <= int(pos[:-1]) <= int(end_pos[:-1])
-    except ValueError:
+    if not all(
+        re.fullmatch(r"(?:0|[1-9][0-9]{0,18})[ua]", value) for value in (start_pos, pos, end_pos)
+    ):
         return False
+
+    # Speaker order within an exchange is user before assistant.
+    def address(value: str) -> tuple[int, bool]:
+        return int(value[:-1]), value[-1] == "a"
+
+    return address(start_pos) <= address(pos) <= address(end_pos)
 
 
 #: Word n-gram length for turn presence, and the share of a turn's n-grams
