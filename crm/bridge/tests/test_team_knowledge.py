@@ -20,6 +20,7 @@ from robothor.engine_control import control_token
 URL = "/api/knowledge"
 ADMIN = "/api/admin/knowledge"
 TEXT = {"title": "Hours", "body": "Close at six.", "staff_only": True}
+ITEM = {"id": "entry-1", "kind": "taught", **TEXT, "version": 4, "removed": False}
 WHY = {"reason": "Winter hours"}
 CURRENT = {"expected_version": 3}
 WRITES = [
@@ -55,7 +56,7 @@ def provider(monkeypatch):
         elif action == "history":
             body = {"versions": [{"version": 1, **TEXT}]}
         else:
-            body = {"item": {"id": "entry-1", **TEXT, "version": 4}}
+            body = {"item": {**ITEM, "removed": action == "remove"}}
         return {"status": 200, "body": body}
 
     service = Mock(side_effect=handle)
@@ -165,7 +166,7 @@ def test_created_entry_is_returned_and_audited_once(
     engine, provider, controls_client_as_admin, monkeypatch
 ):
     engine()
-    entry = {"id": "entry-1", **TEXT, "version": 1, "removed": False}
+    entry = {**ITEM, "version": 1}
     provider.side_effect = None
     provider.return_value = {"status": 201, "body": {"item": entry}}
     log = Mock()
@@ -227,7 +228,22 @@ def test_engine_accepts_only_its_bridge_identity(engine, provider):
     provider.assert_not_called()
 
 
-@pytest.mark.parametrize("item", [None, "private draft", {"id": "entry-1", "version": True}])
+@pytest.mark.parametrize(
+    "item",
+    [
+        None,
+        "private draft",
+        {"id": "entry-1", "version": True},
+        {"id": "entry-1", **TEXT, "version": 4},
+        {**ITEM, "id": "different-entry"},
+        {**ITEM, "version": 2**53},
+        {**ITEM, "kind": "external"},
+        {**ITEM, "body": None},
+        {**ITEM, "title": 1},
+        {**ITEM, "staff_only": "false"},
+        {**ITEM, "removed": 0},
+    ],
+)
 def test_missing_receipt_is_never_a_confirmed_edit(
     item, engine, provider, controls_client_as_admin, monkeypatch
 ):
@@ -251,7 +267,7 @@ def test_render_names_for_staff_without_mutating_the_author_record(
     engine, provider, controls_client_as_admin, monkeypatch, path, field
 ):
     engine()
-    original = {"id": "entry-1", "updated_by": "human-1", "version": 3, "source": "chat"}
+    original = {**ITEM, "updated_by": "human-1", "version": 3, "source": "chat"}
     external = {"id": "remote", "updated_by": "remote-editor", "kind": "external"}
     provider.side_effect = None
     provider.return_value = {

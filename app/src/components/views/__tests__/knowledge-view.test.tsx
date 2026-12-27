@@ -34,6 +34,7 @@ const fetchMock = vi.fn();
 const calls: Array<{ url: string; method: string; body: Record<string, unknown> | null }> = [];
 let list = [taught, external];
 let mutationStatus = 200;
+let conflictDetail = "Changed meanwhile";
 let current = taught;
 let malformedMutation = false;
 let paged = false;
@@ -43,6 +44,7 @@ beforeEach(() => {
   calls.length = 0;
   list = [taught, external];
   mutationStatus = 200;
+  conflictDetail = "Changed meanwhile";
   current = taught;
   malformedMutation = false;
   paged = false;
@@ -55,7 +57,7 @@ beforeEach(() => {
     const reply = (status: number, value: unknown) =>
       ({ ok: status >= 200 && status < 300, status, json: async () => value }) as Response;
     if (method !== "GET") {
-      if (mutationStatus >= 400) return reply(mutationStatus, { detail: "Changed meanwhile" });
+      if (mutationStatus >= 400) return reply(mutationStatus, { detail: conflictDetail });
       return reply(mutationStatus, { item: malformedMutation ? { id: taught.id, version: 3 } :
         { ...current, ...body, version: 3 } });
     }
@@ -283,6 +285,34 @@ describe("Knowledge", () => {
     fireEvent.click(screen.getByRole("button", { name: /^create$/i }));
     expect(await screen.findByRole("status")).toHaveTextContent("Document saved.");
     expect(screen.getByLabelText("Body")).toHaveValue("Keep this body.");
+  });
+
+  it("keeps one sentence ending when a conflict already has punctuation", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue("Check the queue before opening.");
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "My correction" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Fix" } });
+    current = { ...taught, version: 3 };
+    mutationStatus = 409;
+    conflictDetail = "Changed since reading.";
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(await screen.findByText("Changed since reading. Review the current version before saving again.")).toBeInTheDocument();
+  });
+
+  it("never rebases a draft on a different document after a conflict", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue("Check the queue before opening.");
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "My correction" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Fix" } });
+    current = { ...taught, id: "different", version: 3, body: "A different guide" };
+    mutationStatus = 409;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(await screen.findByText(/current version could not be loaded/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Body")).toHaveValue("My correction");
+    expect(screen.queryByText("A different guide")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /edit against latest version/i })).not.toBeInTheDocument();
   });
 
   it("shows the latest text on a conflict and requires a deliberate rebase", async () => {
