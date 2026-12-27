@@ -9,7 +9,7 @@ import re
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -279,49 +279,52 @@ def _workspace_provider_name() -> str:
 # calendar_event + participants). Best-effort — failure does not propagate.
 
 
-def _resolve_person_by_email(email: str) -> str | None:
+def _resolve_person_by_email(email: str, *, tenant_id: str | None = None) -> str | None:
     """Look up person_id for an email address. Checks contact_identifiers
     across any channel (production data has operator emails on channel='api'
     and channel='email' mixed), and falls back to crm_people.email /
     additional_emails so the operator and any other person who only has
     their address on the person row still resolves."""
     try:
-        from robothor.db.connection import get_connection
+        from robothor.db.connection import get_connection, tenant_scope
 
         addr = email.lower().strip()
         if not addr:
             return None
-        with get_connection() as conn:
+        scope = tenant_scope(tenant_id) if tenant_id else nullcontext()
+        with scope, get_connection() as conn:
             cur = conn.cursor()
             # 1. contact_identifiers — any channel where identifier matches.
-            cur.execute(
-                """
+            identifier_sql = """
                 SELECT ci.person_id
                   FROM contact_identifiers ci
                   JOIN crm_people p ON p.id = ci.person_id
                  WHERE lower(ci.identifier) = %s
                    AND p.deleted_at IS NULL
-                 LIMIT 1
-                """,
-                (addr,),
-            )
+            """
+            identifier_params: list[str] = [addr]
+            if tenant_id:
+                identifier_sql += " AND ci.tenant_id = %s AND p.tenant_id = %s"
+                identifier_params.extend((tenant_id, tenant_id))
+            cur.execute(identifier_sql + " LIMIT 1", tuple(identifier_params))
             row = cur.fetchone()
             if row:
                 pid = row[0] if not isinstance(row, dict) else row.get("person_id")
                 if pid:
                     return str(pid)
             # 2. crm_people direct match (primary email + additional_emails JSONB).
-            cur.execute(
-                """
+            person_sql = """
                 SELECT id
                   FROM crm_people
                  WHERE deleted_at IS NULL
                    AND (lower(email) = %s
                         OR additional_emails::text ILIKE %s)
-                 LIMIT 1
-                """,
-                (addr, f'%"{addr}"%'),
-            )
+            """
+            person_params = [addr, f'%"{addr}"%']
+            if tenant_id:
+                person_sql += " AND tenant_id = %s"
+                person_params.append(tenant_id)
+            cur.execute(person_sql + " LIMIT 1", tuple(person_params))
             row = cur.fetchone()
             if row:
                 pid = row[0] if not isinstance(row, dict) else row.get("id")
@@ -345,8 +348,11 @@ def _record_sent_email(
     for a gmail send response. Called only on success (no 'error' key).
     """
     try:
-        from robothor.constants import DEFAULT_TENANT
-        from robothor.db.connection import get_connection
+        from robothor.db.connection import get_connection, tenant_scope
+
+        if not tenant_id:
+            logger.warning("gws email write-through skipped: tenant context missing")
+            return
 
         if not isinstance(result, dict) or "error" in result:
             return
@@ -354,14 +360,12 @@ def _record_sent_email(
         thread_id_ext = result.get("threadId") or gmail_id
         if not gmail_id or not thread_id_ext:
             return
-        tenant_id = tenant_id or DEFAULT_TENANT
-
         recipients = [addr for addr in _EMAIL_RE.findall(to or "") if addr]
         cc_recipients = [addr for addr in _EMAIL_RE.findall(cc or "") if addr]
         if not recipients and not cc_recipients:
             return
 
-        with get_connection() as conn:
+        with tenant_scope(tenant_id), get_connection() as conn:
             cur = conn.cursor()
 
             # 1. message_thread upsert.
@@ -414,7 +418,7 @@ def _record_sent_email(
             # 3. participants per role. Sender is the operator (ROBOTHOR_EMAIL).
             for role, addrs in (("to", recipients), ("cc", cc_recipients)):
                 for addr in addrs:
-                    pid = _resolve_person_by_email(addr)
+                    pid = _resolve_person_by_email(addr, tenant_id=tenant_id)
                     cur.execute(
                         """
                         INSERT INTO message_participant
@@ -2561,6 +2565,7 @@ def _handle_gws_tool(
             cc=", ".join(cc_addresses),
             subject=subject,
             body=body,
+            tenant_id=tenant_id,
         )
         return reply_result
 
@@ -2658,6 +2663,7 @@ def _handle_gws_tool(
             cc=cc,
             subject=subject,
             body=body,
+            tenant_id=tenant_id,
         )
         return result
 
