@@ -258,6 +258,34 @@ describe("StandingInstructions", () => {
     expect(screen.queryByTestId("standing-instructions-changed")).not.toBeInTheDocument();
   });
 
+  it("does not claim a restore when another editor already saved that text", async () => {
+    let reads = 0;
+    await renderStanding({
+      [`GET ${BASE}`]: () => ({
+        body: ++reads === 1 ? CURRENT : { ...CURRENT, text: OLDER.text, read_stamp: "updated" },
+      }),
+      [`PUT ${BASE}`]: { status: 409, body: { detail: "instructions changed" } },
+    });
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const row = await screen.findByTestId(`standing-instructions-version-${OLDER.stamp}`);
+    fireEvent.click(within(row).getByRole("button", { name: /compare/i }));
+    fireEvent.click(await screen.findByTestId("standing-instructions-restore"));
+    const notice = await screen.findByTestId("standing-instructions-saved");
+    expect(notice).toHaveTextContent("already saved");
+    expect(notice).not.toHaveTextContent("Restored");
+    expect(screen.getByTestId("standing-instructions-text")).toHaveValue(OLDER.text);
+    expect(puts()).toHaveLength(1);
+  });
+
+  it("disables restore when the current instructions are unreadable", async () => {
+    await renderStanding({ [`GET ${BASE}`]: { body: { ...CURRENT, readable: false } } });
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const row = await screen.findByTestId(`standing-instructions-version-${OLDER.stamp}`);
+    fireEvent.click(within(row).getByRole("button", { name: /compare/i }));
+    expect(await screen.findByTestId("standing-instructions-restore")).toBeDisabled();
+    expect(puts()).toHaveLength(0);
+  });
+
   it("does not restore over what somebody saved meanwhile either", async () => {
     await renderStanding(savedMeanwhile("Carol"));
     fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));

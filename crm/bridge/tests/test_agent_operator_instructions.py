@@ -152,6 +152,24 @@ def test_a_restore_names_the_version_it_restored(client, workspace, fake_engine)
     assert audit.call_args.kwargs["restored_from"] == stamp
 
 
+@pytest.mark.parametrize("restore", [False, True])
+def test_a_page_cannot_write_over_instructions_it_never_read(
+    client, workspace, fake_engine, restore
+):
+    assert _save(client, "Original.").status_code == 200
+    stamp = client.get(f"{URL}/history").json()["history"][0]["stamp"]
+    unreadable = b"\xff\xfe"
+    _fragment(workspace).write_bytes(unreadable)
+    read = client.get(URL).json()
+    assert read["readable"] is False and read["text"] == ""
+    with patch("routers.agent_operator_instructions.audited") as audit:
+        response = _save(client, "Original.", **({"restored_from": stamp} if restore else {}))
+    assert response.status_code == 422
+    assert "read" in response.json()["detail"]
+    assert _fragment(workspace).read_bytes() == unreadable
+    audit.assert_not_called()
+
+
 @pytest.mark.parametrize("missing", [False, True])
 def test_restore_verifies_the_selected_version_before_save_or_audit(
     client, workspace, fake_engine, missing
