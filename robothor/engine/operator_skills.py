@@ -147,15 +147,12 @@ class Entry:
         }
 
 
-def _source(definition: skills.SkillDefinition, files: set[str], uncertain: bool) -> str:
+def _source(definition: skills.SkillDefinition, files: set[Path], uncertain: bool) -> str:
     path = Path(definition.path)
     name = definition.name
     if path != skills.instance_skills_dir() / name / "SKILL.md":
         return "bundled"
-    if (
-        path.is_relative_to(store.workspace())
-        and path.relative_to(store.workspace()).as_posix() in files
-    ):
+    if path.resolve() in files:
         return "plugin"
     if (
         not uncertain
@@ -171,15 +168,23 @@ def _source(definition: skills.SkillDefinition, files: set[str], uncertain: bool
 def _available(agent_id: str, selected: str | None = None) -> dict[str, Entry]:
     """Apply the same manifest defaults, tool grants and skill list as prompt assembly."""
     agent_id, path = store.require_manifest(agent_id)
-    config = load_agent_config(agent_id, path.parent, workspace=store.workspace())
+    workspace = store.workspace()
+    config = load_agent_config(agent_id, path.parent, workspace=workspace)
     if config is None:
         raise ManifestError(422, "This agent's configuration is unreadable.")
     grants = frozenset(get_registry().get_tool_names(config))
     if not grants.intersection(skills._SKILL_INVOCATION_TOOLS):
         return {}
     warnings: list[str] = []
-    assets = workspace_assets(store.workspace(), warnings)
-    files = {p for record in assets.values() for p in record["files"]}
+    assets = workspace_assets(workspace, warnings)
+    # The ledger names a workspace destination. The registry can reach it
+    # through a configured alias. Both spellings denote the same managed file.
+    files = {
+        (workspace / p).resolve()
+        for record in assets.values()
+        for p in record["files"]
+        if Path(p).name == "SKILL.md"
+    }
     allowed = skills.visible_skills(skills.load_skills(), config.skills)
     result = {}
     for name, definition in sorted(allowed.items()):
