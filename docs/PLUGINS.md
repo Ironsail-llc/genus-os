@@ -793,6 +793,12 @@ same backing store and version history as any existing teaching tool.
 | `update` | Create fields plus `id`, `expected_version` | Saved `item` |
 | `remove`, `restore` | `id`, `expected_version`, `reason`, plus `version` for restore | Saved `item` |
 
+A list may include `warnings` for the whole collection even when the results
+are filtered or paged. Each warning carries an `id` and a `reason`. Use
+`ambiguous` for conflicting records and `untracked` for a document without
+history. Keep affected entries available for inspection. The service must
+reject conflicting writes until the records have been reconciled.
+
 Return a dictionary with `status` and `body`. Use 200, or 201 for a new
 entry. A saved item includes its original identifier, a positive integer
 version, title, full body, audience, removal state, actor and update time.

@@ -30,6 +30,17 @@ interface KnowledgeSummary {
   source?: string | null;
 }
 
+interface KnowledgeWarning {
+  id: string;
+  reason: "ambiguous" | "untracked";
+}
+
+function isKnowledgeWarning(value: unknown): value is KnowledgeWarning {
+  if (!value || typeof value !== "object") return false;
+  const warning = value as Partial<KnowledgeWarning>;
+  return typeof warning.id === "string" && (warning.reason === "ambiguous" || warning.reason === "untracked");
+}
+
 interface KnowledgeItem extends KnowledgeSummary {
   body: string;
   staff_only: boolean;
@@ -68,9 +79,9 @@ function author(row: KnowledgeSummary) {
   return row.updated_by_name || row.updated_by || "Unknown author";
 }
 
-function labelSource(value: string | null | undefined): string {
-  return value === "knowledge_page" ? "Knowledge page" : value === "chat" ? "Chat" :
-    value === "external_article" ? "External article" : "Unknown source";
+function labelSource({ kind, source }: KnowledgeSummary) {
+  if (kind === "external") return "External article";
+  return source === "knowledge_page" ? "Knowledge page" : source === "chat" ? "Chat" : "Unknown source";
 }
 
 export function KnowledgeView({
@@ -84,6 +95,7 @@ export function KnowledgeView({
 }) {
   const allowed = visible && !roleLoading && isOperatorRole(role);
   const [rows, setRows] = useState<KnowledgeSummary[]>([]);
+  const [warnings, setWarnings] = useState<KnowledgeWarning[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [queryDraft, setQueryDraft] = useState("");
   const [query, setQuery] = useState("");
@@ -120,11 +132,12 @@ export function KnowledgeView({
     try {
       const res = await fetch(`${BASE}?${params}`, { cache: "no-store" });
       if (!res.ok) throw new Error(await readBridgeReply(res));
-      const reply = (await res.json()) as { items: KnowledgeSummary[]; next_cursor: string | null };
+      const reply = (await res.json()) as { items: KnowledgeSummary[]; next_cursor: string | null; warnings?: unknown };
       if (request !== listRequest.current) return;
       if (!Array.isArray(reply.items) || !(reply.next_cursor === null || typeof reply.next_cursor === "string")) {
         throw new Error("The knowledge list did not answer correctly.");
       }
+      setWarnings(Array.isArray(reply.warnings) ? reply.warnings.filter(isKnowledgeWarning) : []);
       setRows((previous) => next ? [...previous, ...reply.items] : reply.items);
       setCursor(reply.next_cursor);
       setError("");
@@ -321,9 +334,11 @@ export function KnowledgeView({
       description="An owner or admin can edit team knowledge here. The service checks access again on every request." />
   </section>;
 
+  const needsReview = warnings.some(({ id }) => id === selected?.id);
+  const writeBlocked = busy || Boolean(conflict) || uncertain || needsReview;
   const canSave = title.trim().length > 0 && title.length <= TITLE_MAX &&
     body.trim().length > 0 && body.length <= BODY_MAX &&
-    reason.trim().length > 0 && reason.length <= REASON_MAX && !busy && !conflict && !uncertain;
+    reason.trim().length > 0 && reason.length <= REASON_MAX && !writeBlocked;
   const documentUrl = selected ? `${BASE}/${encodeURIComponent(selected.id)}` : BASE;
 
   return (
@@ -346,6 +361,17 @@ export function KnowledgeView({
         </Button>
       </div>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {warnings.length > 0 && (
+        <div role="alert" className="space-y-1 rounded-md border border-amber-500/50 bg-amber-500/5 p-3 text-sm">
+          <p className="font-medium">Some documents need review</p>
+          <p>Ask an operator to compare the saved history with the searchable copy. Other documents are unaffected.</p>
+          <ul className="list-inside list-disc break-words">
+            {warnings.map(({ id, reason }) => (
+              <li key={id}>{rows.find((row) => row.id === id)?.title || id} · {reason === "untracked" ? "Missing history" : "Different versions"}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {notice && <p role="status" className="text-sm text-success">{notice}</p>}
       {pendingOpen && <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/5 p-4 text-sm">
         <p>You have an unsaved draft. Opening another document will discard it.</p>
@@ -355,7 +381,7 @@ export function KnowledgeView({
         </div>
       </div>}
       {conflict && <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/5 p-4 text-sm" aria-label="Current version">
-        <p className="font-semibold">Current version {conflict.version} · {author(conflict)} · {labelDate(conflict.updated_at)} · {labelSource(conflict.source)}</p>
+        <p className="font-semibold">Current version {conflict.version} · {author(conflict)} · {labelDate(conflict.updated_at)} · {labelSource(conflict)}</p>
         <p className="whitespace-pre-wrap">{conflict.body}</p>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={() => adoptCurrent(false)}>Use current version</Button>
@@ -375,7 +401,7 @@ export function KnowledgeView({
                 <span className="font-medium">{row.title}</span>
                 <span className="block text-xs text-muted-foreground">{row.kind === "external" ? "External reference" : row.staff_only ? "Staff only" : "Team taught"}{row.removed ? " · Removed" : ""}</span>
                 {row.excerpt && <span className="block text-xs text-muted-foreground">{row.excerpt}</span>}
-                {row.updated_by && <span className="block text-xs text-muted-foreground">{author(row)} · {labelDate(row.updated_at)} · {labelSource(row.source)}</span>}
+                {row.updated_by && <span className="block text-xs text-muted-foreground">{author(row)} · {labelDate(row.updated_at)} · {labelSource(row)}</span>}
               </>
             );
             const link = row.kind === "external" ? safeLink(row.source_url) : null;
@@ -393,20 +419,20 @@ export function KnowledgeView({
         </div>
         {(creating || selected) && (
           <div className="space-y-3 rounded-md border border-border p-4" data-testid="knowledge-editor">
-            <h2 className="text-base font-semibold">{creating ? "New document" : selected?.removed ? "Removed document" : "Edit document"}</h2>
-            {selected && <p className="text-xs text-muted-foreground">Version {selected.version} · {author(selected)} · {labelDate(selected.updated_at)} · {labelSource(selected.source)}</p>}
+            <h2 className="text-base font-semibold">{creating ? "New document" : needsReview ? "Review document" : selected?.removed ? "Removed document" : "Edit document"}</h2>
+            {selected && <p className="text-xs text-muted-foreground">Version {selected.version} · {author(selected)} · {labelDate(selected.updated_at)} · {labelSource(selected)}</p>}
             <label className="block text-sm" htmlFor="knowledge-title">Title</label>
-            <Input id="knowledge-title" maxLength={TITLE_MAX} value={title} onChange={(event) => setTitle(event.target.value)} disabled={selected?.removed} />
+            <Input id="knowledge-title" maxLength={TITLE_MAX} value={title} onChange={(event) => setTitle(event.target.value)} disabled={selected?.removed || needsReview} />
             <label className="block text-sm" htmlFor="knowledge-body">Body</label>
             <textarea id="knowledge-body" maxLength={BODY_MAX} value={body} onChange={(event) => setBody(event.target.value)}
-              disabled={selected?.removed} className="min-h-40 w-full rounded-md border border-input bg-card p-2 text-sm" />
+              disabled={selected?.removed || needsReview} className="min-h-40 w-full rounded-md border border-input bg-card p-2 text-sm" />
             <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={staffOnly} onChange={(event) => setStaffOnly(event.target.checked)} disabled={selected?.removed} />
+              <input type="checkbox" checked={staffOnly} onChange={(event) => setStaffOnly(event.target.checked)} disabled={selected?.removed || needsReview} />
               Staff only
             </label>
             {!selected?.removed && <>
               <label className="block text-sm" htmlFor="knowledge-reason">Reason</label>
-              <Input id="knowledge-reason" maxLength={REASON_MAX} value={reason} onChange={(event) => setReason(event.target.value)} />
+              <Input id="knowledge-reason" disabled={needsReview} maxLength={REASON_MAX} value={reason} onChange={(event) => setReason(event.target.value)} />
               <Button size="sm" disabled={!canSave} onClick={() => void mutate(
                 creating ? "POST" : "PUT", documentUrl,
                 { title: title.trim(), body: body.trim(), staff_only: staffOnly, reason: reason.trim(),
@@ -415,23 +441,23 @@ export function KnowledgeView({
             </>}
             {selected && <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="outline" onClick={() => void showHistory()}>History</Button>
-              {!selected.removed && <Button size="sm" variant="outline" disabled={busy || Boolean(conflict) || uncertain} onClick={() => setRemoving(true)}>Remove document</Button>}
+              {!selected.removed && <Button size="sm" variant="outline" disabled={writeBlocked} onClick={() => setRemoving(true)}>Remove document</Button>}
             </div>}
             {removing && selected && <div className="space-y-2 rounded-md border border-border p-3">
               <label className="block text-sm" htmlFor="knowledge-removal-reason">Removal reason</label>
               <Input id="knowledge-removal-reason" maxLength={REASON_MAX} value={reason} onChange={(event) => setReason(event.target.value)} />
-              <Button size="sm" disabled={!reason.trim() || busy || Boolean(conflict) || uncertain} onClick={() => void mutate("DELETE", documentUrl,
+              <Button size="sm" disabled={!reason.trim() || writeBlocked} onClick={() => void mutate("DELETE", documentUrl,
                 { reason: reason.trim(), expected_version: selected.version })}>Confirm remove</Button>
               <Button size="sm" variant="outline" onClick={() => setRemoving(false)}>Cancel</Button>
             </div>}
             {history && <div className="space-y-2" aria-label="Document history">
               {history.map((version) => <div key={version.version} className="rounded-md border border-border p-2 text-sm">
-                <p>Version {version.version} · {author(version)} · {labelDate(version.updated_at)} · {labelSource(version.source)}</p>
+                <p>Version {version.version} · {author(version)} · {labelDate(version.updated_at)} · {labelSource(version)}</p>
                 <p>{version.reason}</p>
                 <p className="whitespace-pre-wrap">{version.body}</p>
                 <p>{version.staff_only ? "Staff only" : "Team taught"}{version.removed ? " · Removed" : ""}</p>
                 {!version.removed && version.version !== selected?.version && <Button size="xs" variant="outline" aria-label={`Restore version ${version.version}`}
-                  disabled={busy || Boolean(conflict) || uncertain} onClick={() => void mutate("POST", `${documentUrl}/restore`,
+                  disabled={writeBlocked} onClick={() => void mutate("POST", `${documentUrl}/restore`,
                     { version: version.version, expected_version: selected?.version, reason: "Restored an earlier version" })}>Restore</Button>}
               </div>)}
             </div>}

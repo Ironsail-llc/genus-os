@@ -24,7 +24,7 @@ const external = {
   excerpt: "Reference guide",
   version: 1,
   updated_at: null,
-  updated_by: null,
+  updated_by: null as string | null,
   source: "external_article",
   removed: false,
   source_url: "https://example.com/documents?collection=team-1",
