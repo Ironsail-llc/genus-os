@@ -491,7 +491,11 @@ def load_ama_bench(path: str | Path) -> Benchmark:
                     question=str(qa["question"]),
                     answer=str(qa["answer"]) if qa.get("answer") is not None else "",
                     abstention=abstention,
-                    evidence_sessions=tuple(dict.fromkeys(step_session_by_id[s] for s in ev_steps)),
+                    evidence_sessions=(
+                        tuple(session.id for session in sessions)
+                        if abstention
+                        else tuple(dict.fromkeys(step_session_by_id[s] for s in ev_steps))
+                    ),
                     evidence_turns=ev_turns,
                 )
             )
@@ -594,7 +598,9 @@ def load_nolima(path: str | Path) -> Benchmark:
                 question=str(entry["question"]),
                 answer=packed_answer,
                 abstention=abstention,
-                evidence_sessions=tuple(matching),
+                evidence_sessions=(
+                    tuple(session.id for session in sessions) if abstention else tuple(matching)
+                ),
                 evidence_turns=(needle,) if needle else (),
             )
         )

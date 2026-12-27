@@ -1615,6 +1615,11 @@ async def run_benchmark(
                 if bench.name in _LOCAL_VERSIONS
                 else {}
             ),
+            **(
+                {"evidence_control_protocol": "labelled_unit_v1_absence_full_history"}
+                if bench.name in ("ama_bench", "nolima")
+                else {}
+            ),
             "cells": {n: cell_mode(n, token_budget, ingest_mode) for n in names},
             "product_flags": product_flags(),
             "code_version": code_version(),

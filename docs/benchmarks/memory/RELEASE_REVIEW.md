@@ -131,7 +131,10 @@ single-value declarations and explicit absence statements. A causal lead-in
 can end in the answer phrase. Guesses, negations, competing lists and alternatives
 are deliberately excluded. Free-form explanations may still be missed. The
 trajectory and phrase adapters label evidence at the step or chunk level and
-reject missing evidence labels for answerable questions. Changing from v3 to
+reject missing evidence labels for answerable questions. On abstention questions,
+the evidence-only control receives the full history so absence is checked against
+the available material; its result is labelled
+`labelled_unit_v1_absence_full_history`. Changing from v3 to
 v4 requires a fresh comparison and progress file. The calibrated expertise
 judge keeps its own v3 protocol after stricter date and answer parsing.
 
