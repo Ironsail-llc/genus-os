@@ -293,3 +293,101 @@ def test_the_table_is_tenant_isolated(pg):
         assert cur.fetchone() is not None
         cur.execute("SELECT relforcerowsecurity FROM pg_class WHERE relname = 'plugin_state'")
         assert cur.fetchone()[0] is True
+
+
+@pytest.mark.parametrize(("expected", "value"), [([], {}), (True, {}), ({}, []), (None, None)])
+def test_conditional_update_needs_objects_before_sql(expected, value):
+    connect, cur = _recording_connect()
+    with pytest.raises(TypeError):
+        _state(connect).compare_and_swap("work", "item", expected, value)
+    cur.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(("kind", "key"), [("", "item"), ("work", " ")])
+def test_conditional_update_requires_both_names(kind, key):
+    connect, cur = _recording_connect()
+    with pytest.raises(ValueError):
+        _state(connect).compare_and_swap(kind, key, None, {})
+    cur.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("expected", [None, {}, {"nested": {"a": True}}])
+@pytest.mark.parametrize("changed", [False, True])
+def test_conditional_update_is_one_scoped_statement(expected, changed):
+    connect, cur = _recording_connect(rowcount=int(changed))
+    state = _state(connect)
+    assert state.compare_and_swap("work", "item", expected, {"state": "claimed"}) is changed
+    cur.execute.assert_called_once()
+    _, params = cur.execute.call_args.args
+    assert all(arg in params for arg in ("test-tenant", "acme", "work", "item"))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("expected", [None, {"stage": "open", "details": {"a": 1, "b": True}}])
+def test_competing_writers_cannot_claim_the_same_value(pg, expected):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    _, _, make = pg
+    state = make()
+    if expected is not None:
+        state.put("work", "item", {"details": {"b": True, "a": 1}, "stage": "open"})
+    start = Barrier(2, timeout=10)
+
+    def claim(worker):
+        store = make()
+        start.wait()
+        return store.compare_and_swap("work", "item", expected, {"worker": worker})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        won = list(pool.map(claim, ("first", "second")))
+    assert sorted(won) == [False, True]
+    winner = {"worker": "first" if won[0] else "second"}
+    assert state.get("work", "item") == winner
+    assert not state.compare_and_swap("work", "item", {}, {"other": True})
+    assert not state.compare_and_swap("work", "item", None, {})
+    assert state.get("work", "item") == winner
+    assert state.delete("work", "item")
+    assert not state.compare_and_swap("work", "item", winner, {"revived": True})
+    assert state.get("work", "item") is None
+
+
+@pytest.mark.integration
+def test_compare_and_swap_respects_expiry_and_preserves_a_live_ttl(pg):
+    db, _, make = pg
+    state = make()
+
+    def expiry():
+        with db.cursor() as cur:
+            cur.execute("SELECT expires_at FROM plugin_state WHERE key = 'item'")
+            return cur.fetchone()[0]
+
+    state.put("work", "item", {}, ttl_seconds=60)
+    deadline = expiry()
+    assert deadline is not None
+    assert state.compare_and_swap("work", "item", {}, {"done": True})
+    assert expiry() == deadline
+    _expire(db, "item")
+    assert not state.compare_and_swap("work", "item", {"done": True}, {})
+    assert state.get("work", "item") is None
+    assert state.compare_and_swap("work", "item", None, {"new": True})
+    assert expiry() is None
+    assert state.get("work", "item") == {"new": True}
+
+
+@pytest.mark.integration
+def test_conditional_writes_are_scoped_to_each_plugin_tenant_kind_and_key(pg):
+    _, _, make = pg
+    state = make()
+    assert state.compare_and_swap("work", "item", None, {"stage": "original"})
+    for peer, kind, key in (
+        (make(plugin="other"), "work", "item"),
+        (make(tenant_id="elsewhere"), "work", "item"),
+        (state, "other", "item"),
+        (state, "work", "next"),
+    ):
+        assert not peer.compare_and_swap(kind, key, {"stage": "original"}, {})
+        assert peer.compare_and_swap(kind, key, None, {})
+        assert peer.compare_and_swap(kind, key, {}, {"stage": "separate"})
+        assert peer.get(kind, key) == {"stage": "separate"}
+        assert state.get("work", "item") == {"stage": "original"}
