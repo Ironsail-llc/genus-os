@@ -1948,3 +1948,25 @@ class TestApprovalSignalScope:
         run = await engine.execute(data["id"], trigger_type="cron")
         assert run.status == RunStatus.COMPLETED
         assert cursor_at_first_write == ["s2"]
+
+    @pytest.mark.asyncio
+    async def test_restart_after_that_write_does_not_repeat_the_completed_tool(
+        self, engine_config
+    ) -> None:
+        class SignalTools(Tools):
+            async def execute(
+                self, name: str, args: dict[str, Any], **kw: Any
+            ) -> dict[str, Any]:
+                result = await super().execute(name, args, **kw)
+                if name == "first":
+                    result["approval_rejected"] = {"note": "ordinary tool data"}
+                return result
+
+        ledger, tools = Ledger(), SignalTools()
+        data = _three_tools()
+        run_id, _ = await _interrupt_in_s2(engine_config, ledger, tools, data, crash=True)
+        assert ledger.runs[run_id]["context"]["_resume_cursor"] == "s2"
+
+        await _resume_all(_engine(engine_config, ledger, tools, data))
+        assert ledger.runs[run_id]["status"] == "completed"
+        assert (tools.count("first"), tools.count("slow"), tools.count("last")) == (1, 2, 1)

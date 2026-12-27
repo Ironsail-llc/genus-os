@@ -1562,7 +1562,10 @@ class WorkflowEngine:
             failed = result.status == WorkflowStepStatus.FAILED
             ends_run = (
                 result.status in (WorkflowStepStatus.WAITING, WorkflowStepStatus.TIMEOUT)
-                or bool((result.tool_output or {}).get("approval_rejected"))
+                or (
+                    step.type == WorkflowStepType.APPROVAL
+                    and bool((result.tool_output or {}).get("approval_rejected"))
+                )
                 or (failed and step.on_failure == "abort")
             )
             if ends_run:
