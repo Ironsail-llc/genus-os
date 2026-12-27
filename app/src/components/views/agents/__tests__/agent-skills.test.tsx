@@ -135,6 +135,30 @@ describe("AgentSkills", () => {
     expect(calls.filter((call) => call.method === "PUT")[1].body?.read_stamp).toBe("stamp-2");
   });
 
+  it("recognizes an uncertain restore that landed when reloaded", async () => {
+    let current = CURRENT;
+    respond({
+      [`GET ${BASE}/local-guide`]: () => ({ body: current }),
+      [`PUT ${BASE}/local-guide`]: () => {
+        current = { ...CURRENT, text: "Earlier guidance.", read_stamp: "stamp-2" };
+        return { status: 504, body: { detail: "Timeout" } };
+      },
+    });
+    render(<AgentSkills agentId="example-agent" />);
+    fireEvent.click(await screen.findByText("local-guide"));
+    await screen.findByTestId("agent-skill-text");
+    fireEvent.click(screen.getByTestId("agent-skill-history-toggle"));
+    fireEvent.click(await screen.findByText("Compare"));
+    fireEvent.change(screen.getByTestId("agent-skill-reason"), { target: { value: "Revert after review" } });
+    fireEvent.click(screen.getByTestId("agent-skill-restore"));
+    fireEvent.click(await screen.findByText("Reload current skill"));
+    expect(await screen.findByTestId("agent-skill-saved")).toHaveTextContent(/current skill matches/i);
+    expect(screen.queryByTestId("agent-skill-changed")).not.toBeInTheDocument();
+    expect(screen.getByTestId("agent-skill-text")).toHaveValue("Earlier guidance.");
+    expect(screen.getByTestId("agent-skill-save")).toBeDisabled();
+    expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
+  });
+
   it("lists scoped skills and marks packaged sources read-only", async () => {
     respond();
     render(<AgentSkills agentId="example-agent" />);
