@@ -28,18 +28,27 @@ from pydantic import BaseModel
 from robothor.engine import manifest_store as store
 from robothor.engine import operator_access
 from robothor.engine.manifest_store import ManifestError
-from robothor.engine.published_text import PublishedTextHistory
+from robothor.engine.operator_files import (
+    HISTORY,
+    InstructionFile,
+)
+from robothor.engine.operator_files import (
+    LINKED as LINKED,
+)
+from robothor.engine.operator_files import (
+    operator_path as operator_path,
+)
+from robothor.engine.operator_files import (
+    operator_relpath as operator_relpath,
+)
 from robothor.engine.text_history import (
     DEPTH,
     as_read_back,
     file_time,
     read_stamp,
-    refuse_if_changed,
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from fastapi import APIRouter
 
 logger = logging.getLogger(__name__)
@@ -66,50 +75,6 @@ class OperatorWriteRequest(OperatorTextRequest):
     actor: str = ""
 
 
-# ─── Paths ───────────────────────────────────────────────────────────
-
-
-def operator_relpath(agent_id: str) -> str:
-    return f"brain/agents/{agent_id}.d/operator.md"
-
-
-#: Why a fragment cannot be read or saved where its path goes through a link.
-#: ``safety.workspace_path`` refuses any symbolic link on the way, as the
-#: instruction-file writes and plugin installs do; the sentence names no path.
-LINKED = (
-    "the path to this agent's standing instructions (brain/agents/<id>.d) goes "
-    "through a symbolic link, which the engine does not read or write through; "
-    "make it a real directory inside the workspace to use them"
-)
-
-
-def _contained(relative: str) -> Path:
-    """*relative* inside the workspace's ``brain/``, refused through any link."""
-    try:
-        return store.instruction_path(relative)
-    except ManifestError as error:
-        raise ManifestError(422, LINKED) from error
-
-
-def operator_path(agent_id: object) -> Path:
-    """The fragment, inside the workspace's ``brain/``, for a validated id."""
-    return _contained(operator_relpath(store.safe_id(agent_id)))
-
-
-def _history_path(agent_id: str, name: str) -> Path:
-    """The history directory, or one file in it, checked like the fragment."""
-    directory = f"brain/agents/{agent_id}.d/.history"
-    return _contained(f"{directory}/{name}" if name else directory)
-
-
-#: ``nothing_yet`` marks the empty text that stands for before the first save.
-HISTORY = PublishedTextHistory(
-    "standing instructions",
-    _history_path,
-    lambda said: {"nothing_yet": said.get("nothing_yet") is True},
-)
-
-
 # ─── Reading ─────────────────────────────────────────────────────────
 
 
@@ -118,17 +83,24 @@ def read_operator(agent_id: object) -> str:
     return path.read_text(encoding="utf-8") if path.is_file() else ""
 
 
-def read_operator_state(agent_id: object) -> tuple[str, bool, str]:
-    """``(text, readable, reason)``. A read never refuses, as
-    ``manifest_store.read_instructions`` never does: an unreadable fragment is
-    an empty one, with the reason for the panel to show."""
+def _read(agent_id: object) -> tuple[str, bool, str, str]:
+    """Only a readable text or an exact repair can supply a write receipt."""
     try:
-        return read_operator(agent_id), True, ""
+        active = InstructionFile.load(agent_id)
     except ManifestError as error:
-        return "", False, str(error.detail)
-    except (OSError, UnicodeDecodeError) as error:
+        return "", False, str(error.detail), ""
+    except OSError as error:
         logger.warning("Standing instructions unreadable: %s", type(error).__name__)
-        return "", False, "the file could not be read"
+        return "", False, "the file could not be read", ""
+    if active.invalid is not None:
+        return "", False, "the file could not be read", active.receipt()
+    return active.text, True, "", active.receipt()
+
+
+def read_operator_state(agent_id: object) -> tuple[str, bool, str]:
+    """The text, whether it is readable and the reason if it is not."""
+    text, readable, reason, _ = _read(agent_id)
+    return text, readable, reason
 
 
 def updated_at(agent_id: object) -> str | None:
@@ -139,22 +111,6 @@ def updated_at(agent_id: object) -> str | None:
         return None
 
 
-def _in_force(agent_id: str, *, locked: bool = True) -> dict[str, Any]:
-    """The text in force as a version: the newest kept one, or, where the file
-    says something else, one with no stamp yet, the file's time and nobody's name."""
-    path = operator_path(agent_id)
-    exists = path.is_file()
-    # Bytes that are not text become replacement characters, not an error.
-    text = path.read_text(encoding="utf-8", errors="replace") if exists else ""
-    if locked:
-        HISTORY.reconcile(agent_id, text)
-    newest = HISTORY.newest(agent_id)
-    if newest and newest["text"] == text:
-        return newest
-    at = file_time(path) if exists else ""
-    return HISTORY.version(text, {"at": at, "nothing_yet": not (exists or newest)})
-
-
 def operator_history(agent_id: object) -> list[dict[str, Any]]:
     """Every kept version, newest first: stamp, who saved it, when, why, its size.
 
@@ -163,7 +119,8 @@ def operator_history(agent_id: object) -> list[dict[str, Any]]:
     agent_id = store.safe_id(agent_id)
     try:
         with HISTORY.editing(agent_id) as locked:
-            now, versions = _in_force(agent_id, locked=locked), list(HISTORY.versions(agent_id))
+            now = InstructionFile.load(agent_id).current(agent_id, locked=locked)
+            versions = list(HISTORY.versions(agent_id))
     except (ManifestError, OSError):
         return []
     if not (now["stamp"] or now["nothing_yet"]):
@@ -192,7 +149,7 @@ def write_operator(
     Clearing writes an empty file rather than deleting it, so the mtime the
     prompt cache reads moves and the next run drops the section. A save that says
     which text it was ``written_from`` (:func:`read_stamp`) is refused when a
-    reader sees a different text or cannot read the file.
+    reader sees a different revision. A direct repair requires the exact bytes.
     """
     agent_id = store.safe_id(agent_id)
     if len(text) > OPERATOR_MAX_CHARS:
@@ -204,18 +161,9 @@ def write_operator(
     path = operator_path(agent_id)
     try:
         with HISTORY.editing(agent_id, create=True):
-            actual, readable, reason_unreadable = read_operator_state(agent_id)
-            if written_from is not None and not readable:
-                raise ManifestError(
-                    422, f"Cannot save unreadable instructions. {reason_unreadable}"
-                )
-            current = _in_force(agent_id)
-            refuse_if_changed(
-                actual,
-                written_from,
-                "these standing instructions changed since they were read, so nothing was "
-                "saved: read them again (read_agent_instructions) before you change them",
-            )
+            active = InstructionFile.load(agent_id)
+            active.verify(written_from)
+            current = active.current(agent_id, locked=True, backup=True)
             if restored_from is not None and HISTORY.read(agent_id, restored_from)["text"] != text:
                 raise ManifestError(422, "These instructions do not match the selected version.")
             HISTORY.publish(
@@ -307,13 +255,13 @@ async def _save(agent_id: str, body: OperatorWriteRequest, scheduler: Any) -> di
 
 async def _current(agent_id: str, scheduler: Any) -> dict[str, Any]:
     agent_id, _ = await asyncio.to_thread(store.require_manifest, agent_id)
-    text, readable, reason = await asyncio.to_thread(read_operator_state, agent_id)
+    text, readable, reason, receipt = await asyncio.to_thread(_read, agent_id)
     newest = (await asyncio.to_thread(operator_history, agent_id))[:1]
     last_change = next(iter(await asyncio.to_thread(operator_access.named, newest)), None)
     return {
         "id": agent_id,
         "text": text,
-        "read_stamp": read_stamp(text),
+        "read_stamp": receipt,
         "last_change": last_change,
         "updated_at": await asyncio.to_thread(updated_at, agent_id),
         "readable": readable,

@@ -47,7 +47,7 @@ class PublishedTextHistory(history.TextHistory):
             finally:
                 os.close(fd)
 
-    def reconcile(self, owner: str, active: str) -> None:
+    def reconcile(self, owner: str, active: str | None) -> None:
         """Call under editing after reading the current file and before choosing a version."""
         pending = self._path(owner, _PENDING)
         try:
