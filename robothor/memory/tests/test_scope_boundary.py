@@ -361,3 +361,29 @@ async def test_content_safety_filter_observable_only_after_access_and_without_te
     assert await provider.search("dispatch", _scope()) == []
     assert caplog.text.count("memory_provider_content_filtered") == 1
     assert "guide-seven-nine" not in caplog.text and "record-1" not in caplog.text
+
+
+@pytest.mark.parametrize("origin", ["tenant:west", "tenant%3Awest"])
+def test_mutation_grants_bind_unescaped_tenant_identity(origin):
+    from robothor.memory import contracts
+
+    item = replace(_record(), tenant_id=origin)
+    reads = frozenset(
+        {
+            contracts.cross_product_grant(origin),
+            contracts.share_grant(origin, item.id),
+        }
+    )
+    reader = replace(_scope(), verified_grants=reads)
+    assert reader.authorize(item)
+    assert not reader.authorize_mutation(item)
+    raw = f"memory:mutate:cross_product:{origin}"
+    assert not replace(reader, verified_grants=reads | {raw}).authorize_mutation(item)
+    mutation = contracts.cross_product_mutation_grant(origin)
+    assert replace(reader, verified_grants=reads | {mutation}).authorize_mutation(item)
+    assert not replace(reader, verified_grants=frozenset({mutation})).authorize_mutation(item)
+    assert contracts.cross_product_mutation_grant(
+        "tenant:west"
+    ) != contracts.cross_product_mutation_grant("tenant%3Awest")
+    with pytest.raises(ValueError):
+        contracts.cross_product_mutation_grant(" ")
