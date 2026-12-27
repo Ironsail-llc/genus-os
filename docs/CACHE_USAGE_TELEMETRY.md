@@ -15,8 +15,8 @@ Run summary spans and completion events include successful-call coverage:
 `prompt_usage_observed_calls`, `prompt_usage_estimated_calls`,
 `prompt_usage_missing_calls`, `completion_usage_observed_calls`, and
 `cache_read_observed_calls`/`cache_read_missing_calls`. Numeric run totals
-remain lower bounds for budget accounting and may include prompt estimates.
-The run cache hit ratio is available only if every successful call has an
+serve as budget counters. They can include estimates or omit missing calls.
+The run cache hit ratio is available only if every successful call has a
 measured prompt and cache read count, each pair is consistent and the
 prompt total is positive. The denominator comes from the same calls as the
 numerator. Conflicting cache fields are treated as missing. Failed retries have separate attempt
@@ -24,8 +24,8 @@ steps; they are excluded from successful-call coverage and run totals.
 
 Some legacy callers provide aggregate totals without call steps. Their
 `usage_source` is `aggregate_only`; the aggregate ratio is retained for
-legacy dashboards, including their zero-denominator convention. Its `*_observed` totals are unknown and observed-call coverage
-is zero. `usage_source=successful_steps` indicates current-run call-level
+legacy dashboards, including their zero-denominator convention. Their
+`*_observed` totals are unknown and observed-call coverage is zero. `usage_source=successful_steps` indicates current-run call-level
 coverage. Historical persisted steps do not carry the estimate marker in this
 change, so this classification is for live runs and is not a historical
 backfill.
