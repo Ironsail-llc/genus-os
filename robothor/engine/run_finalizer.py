@@ -759,10 +759,10 @@ class RunFinalizationMixin:
         from robothor.engine.run_usage import successful_call_coverage
 
         cache_observed, cache_calls = successful_call_coverage(run, "cache_read_tokens")
-        cache_total = (
-            (run.cache_read_tokens if cache_observed == cache_calls else None)
-            if cache_calls
-            else run.cache_read_tokens or None
+        # This legacy counter stores a lower bound. A missing call must not
+        # erase measured reads from other calls. Ratios use step coverage.
+        cache_total = run.cache_read_tokens or (
+            0 if cache_calls and cache_observed == cache_calls else None
         )
 
         try:

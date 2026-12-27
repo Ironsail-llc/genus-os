@@ -77,6 +77,10 @@ def run_token_telemetry(run: AgentRun) -> tuple[dict[str, Any], dict[str, Any]]:
         attrs["gen_ai.usage.cache_read_input_tokens"] = run.cache_read_tokens
         return attrs, usage
 
+    # Supplying creation alone to gen_ai_attributes also computes a hit
+    # ratio. Emit the counter independently until coverage is established.
+    if run.cache_creation_tokens:
+        attrs["gen_ai.usage.cache_creation_input_tokens"] = int(run.cache_creation_tokens)
     usage["usage_source"] = attrs["run.usage_source"] = "successful_steps"
     for field, label, attribute in (
         ("input_tokens", "prompt_usage", "input_tokens"),
