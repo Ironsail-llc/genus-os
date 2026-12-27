@@ -24,6 +24,7 @@ interface KnowledgeSummary {
   version: number;
   updated_at: string | null;
   updated_by: string | null;
+  updated_by_name?: string | null;
   removed: boolean;
   source_url?: string | null;
   source?: string | null;
@@ -61,6 +62,10 @@ function labelDate(value: string | null): string {
   if (!value) return "";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString();
+}
+
+function author(row: KnowledgeSummary) {
+  return row.updated_by_name || row.updated_by || "Unknown author";
 }
 
 function labelSource(value: string | null | undefined): string {
@@ -339,7 +344,7 @@ export function KnowledgeView({
         </div>
       </div>}
       {conflict && <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/5 p-4 text-sm" aria-label="Current version">
-        <p className="font-semibold">Current version {conflict.version} · {conflict.updated_by || "Unknown author"} · {labelDate(conflict.updated_at)} · {labelSource(conflict.source)}</p>
+        <p className="font-semibold">Current version {conflict.version} · {author(conflict)} · {labelDate(conflict.updated_at)} · {labelSource(conflict.source)}</p>
         <p className="whitespace-pre-wrap">{conflict.body}</p>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={() => adoptCurrent(false)}>Use current version</Button>
@@ -359,7 +364,7 @@ export function KnowledgeView({
                 <span className="font-medium">{row.title}</span>
                 <span className="block text-xs text-muted-foreground">{row.kind === "external" ? "External reference" : row.staff_only ? "Staff only" : "Team taught"}{row.removed ? " · Removed" : ""}</span>
                 {row.excerpt && <span className="block text-xs text-muted-foreground">{row.excerpt}</span>}
-                {row.updated_by && <span className="block text-xs text-muted-foreground">{row.updated_by} · {labelDate(row.updated_at)} · {labelSource(row.source)}</span>}
+                {row.updated_by && <span className="block text-xs text-muted-foreground">{author(row)} · {labelDate(row.updated_at)} · {labelSource(row.source)}</span>}
               </>
             );
             const link = row.kind === "external" ? safeLink(row.source_url) : null;
@@ -378,7 +383,7 @@ export function KnowledgeView({
         {(creating || selected) && (
           <div className="space-y-3 rounded-md border border-border p-4" data-testid="knowledge-editor">
             <h2 className="text-base font-semibold">{creating ? "New document" : selected?.removed ? "Removed document" : "Edit document"}</h2>
-            {selected && <p className="text-xs text-muted-foreground">Version {selected.version} · {selected.updated_by || "Unknown author"} · {labelDate(selected.updated_at)} · {labelSource(selected.source)}</p>}
+            {selected && <p className="text-xs text-muted-foreground">Version {selected.version} · {author(selected)} · {labelDate(selected.updated_at)} · {labelSource(selected.source)}</p>}
             <label className="block text-sm" htmlFor="knowledge-title">Title</label>
             <Input id="knowledge-title" maxLength={TITLE_MAX} value={title} onChange={(event) => setTitle(event.target.value)} disabled={selected?.removed} />
             <label className="block text-sm" htmlFor="knowledge-body">Body</label>
@@ -410,11 +415,11 @@ export function KnowledgeView({
             </div>}
             {history && <div className="space-y-2" aria-label="Document history">
               {history.map((version) => <div key={version.version} className="rounded-md border border-border p-2 text-sm">
-                <p>Version {version.version} · {version.updated_by || "Unknown"} · {labelDate(version.updated_at)} · {labelSource(version.source)}</p>
+                <p>Version {version.version} · {author(version)} · {labelDate(version.updated_at)} · {labelSource(version.source)}</p>
                 <p>{version.reason}</p>
                 <p className="whitespace-pre-wrap">{version.body}</p>
                 <p>{version.staff_only ? "Staff only" : "Team taught"}{version.removed ? " · Removed" : ""}</p>
-                {!version.removed && <Button size="xs" variant="outline" aria-label={`Restore version ${version.version}`}
+                {!version.removed && version.version !== selected?.version && <Button size="xs" variant="outline" aria-label={`Restore version ${version.version}`}
                   disabled={busy || Boolean(conflict) || uncertain} onClick={() => void mutate("POST", `${documentUrl}/restore`,
                     { version: version.version, expected_version: selected?.version, reason: "Restored an earlier version" })}>Restore</Button>}
               </div>)}

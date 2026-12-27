@@ -10,7 +10,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from robothor.engine import services
+from robothor.engine import operator_access, services
 from robothor.engine.admin_remote_tools import is_bridge
 from robothor.engine.auth import request_context
 
@@ -25,6 +25,38 @@ class KnowledgeCall(BaseModel):
     action: Literal["list", "read", "history", "create", "update", "remove", "restore"]
     actor: str = Field(min_length=1)
     params: dict[str, Any]
+
+
+def _show_authors(body: dict[str, Any]) -> dict[str, Any]:
+    """Resolve only staff records in the same way as standing instructions.
+
+    Enrich copies of the service response. Its history and the audit trail
+    keep the original stable identifiers.
+    """
+    field = next((key for key in ("item", "items", "versions") if key in body), None)
+    if field is None:
+        return body
+    entries = [body[field]] if field == "item" else body[field]
+    actors = list(
+        dict.fromkeys(
+            entry["updated_by"]
+            for entry in entries
+            if entry.get("kind") != "external"
+            and isinstance(entry.get("updated_by"), str)
+            and entry["updated_by"]
+        )
+    )
+    if not actors:
+        return body
+    named = operator_access.named([{"actor": actor} for actor in actors])
+    names = {actor: resolved["actor"] for actor, resolved in zip(actors, named, strict=True)}
+    rows = [
+        {**entry, "updated_by_name": names[entry["updated_by"]]}
+        if entry.get("kind") != "external" and entry.get("updated_by") in names
+        else entry
+        for entry in entries
+    ]
+    return {**body, field: rows[0] if field == "item" else rows}
 
 
 def _invoke(tenant: str, call: KnowledgeCall) -> JSONResponse:
@@ -49,6 +81,8 @@ def _invoke(tenant: str, call: KnowledgeCall) -> JSONResponse:
                 raise ValueError("Invalid knowledge version")
             if call.action != "create" and item["id"] != call.params.get("id"):
                 raise ValueError("Wrong entry in knowledge receipt")
+        if status in (200, 201):
+            body = _show_authors(body)
         return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
     except Exception as exc:
         # A provider exception can carry the document text.
