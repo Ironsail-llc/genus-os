@@ -173,6 +173,11 @@ def cross_product_grant(tenant_id: str, *, org_scope: str | None = None) -> str:
     return f"memory:cross_product:org:{tenant}:{_grant_part(org_scope)}"
 
 
+def cross_product_mutation_grant(tenant_id: str) -> str:
+    """Additional source-specific write grant. Read authorization remains required."""
+    return f"memory:mutate:cross_product:{_grant_part(tenant_id)}"
+
+
 def _ensure_utc(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
@@ -451,7 +456,7 @@ class ScopeContext:
         if item.visibility == VisibilityTier.ORGANIZATION:
             return "memory:mutate:organization" in self.verified_grants
         if item.visibility == VisibilityTier.CROSS_PRODUCT:
-            return f"memory:mutate:cross_product:{item.tenant_id}" in self.verified_grants
+            return cross_product_mutation_grant(item.tenant_id) in self.verified_grants
         return True
 
 
@@ -765,6 +770,7 @@ __all__ = [
     "adapt_plugin_provider",
     "authority_from_origin",
     "cross_product_grant",
+    "cross_product_mutation_grant",
     "layer_for_kind",
     "share_grant",
     "trust_class_from_origin",

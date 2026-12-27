@@ -2731,6 +2731,9 @@ transfer.
   restricted to one organization within that tenant. The host must verify
   the actual recipient, current revision and identifiers on every read.
   These helpers only encode the resulting grants. They never infer consent.
+  A shared write additionally requires `cross_product_mutation_grant(source_tenant)`.
+  Pass the original identifier to every helper, including IDs containing
+  colons or percent signs. Never reuse an encoded component as a tenant ID.
   Components use percent encoding to keep opaque IDs distinct. Bare item
   IDs and organization-only boundary grants are rejected. Only a current
   verified fact or a promoted procedure can cross. Each host must provide
