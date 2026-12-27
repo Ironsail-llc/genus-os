@@ -1,0 +1,285 @@
+"""Skill editing through real tenant routing, session checks, file history and runtime reads."""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
+
+import httpx
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+from routers import _engine_client
+from routers._operator import PLATFORM_TENANT
+
+from robothor.engine import skills
+from robothor.engine.config import EngineConfig
+from robothor.engine.health import create_health_app
+from robothor.engine.tools.handlers.skills import _skill_view
+from robothor.engine_control import control_token
+
+URL = "/api/agent-manifests/demo-agent/skills"
+DOC = URL + "/route-requests"
+ADMIN = "/api/admin/agent-manifests/demo-agent/skills"
+CHANGE = {"text": "Ask the account owner first.", "reason": "Correct the recipient."}
+ORIGINAL = "Ask the team first."
+
+
+def _skill(parent, name, **extras):
+    file = parent / name / "SKILL.md"
+    file.parent.mkdir(parents=True)
+    metadata = {"name": name, "description": "Route a request.", "custom": 17, **extras}
+    file.write_text(
+        "---\n# Preserve this comment.\n" + yaml.safe_dump(metadata) + "---\n\n" + ORIGINAL + "\n"
+    )
+    return file
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(tmp_path))
+    monkeypatch.delenv("ROBOTHOR_MANIFEST_DIR", raising=False)
+    monkeypatch.delenv("ROBOTHOR_INSTANCE_SKILLS_DIR", raising=False)
+    manifests = tmp_path / "docs" / "agents"
+    manifests.mkdir(parents=True)
+    local = tmp_path / "brain" / "skills"
+    allowed = [
+        "route-requests",
+        "standard-process",
+        "installed-check",
+        "needs-a-tool",
+        "manual-notes",
+    ]
+    for agent, tools, names in (
+        ("demo-agent", ["skill_view"], allowed),
+        ("other-agent", ["skill_view"], ["unrelated"]),
+        ("no-tool", ["read_file"], allowed),
+        ("no-skills", ["skill_view"], []),
+    ):
+        (manifests / f"{agent}.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "id": agent,
+                    "name": "Demo agent",
+                    "description": "Route requests",
+                    "version": "2026-01-01",
+                    "model": {"primary": "example/demo"},
+                    "delivery": {"mode": "none"},
+                    "tools_allowed": tools,
+                    "skills": names,
+                }
+            )
+        )
+    for name in ("route-requests", "installed-check", "unrelated"):
+        _skill(local, name)
+        skills.write_skill_meta(
+            name, skills.create_skill_meta(created_by="example-agent"), base=local
+        )
+    _skill(local, "manual-notes")
+    _skill(local, "needs-a-tool", tools_required=["exec"])
+    _skill(tmp_path / "agents" / "skills", "standard-process")
+    ledger = tmp_path / ".robothor" / "plugin-assets.yaml"
+    ledger.parent.mkdir()
+    ledger.write_text(
+        yaml.safe_dump(
+            {
+                "plugins": {
+                    "example-plugin": {
+                        "files": {"brain/skills/installed-check/SKILL.md": {"sha256": "old"}}
+                    }
+                }
+            }
+        )
+    )
+    return local
+
+
+@pytest.fixture
+def engine(workspace, monkeypatch, _controls_auth_key):
+    monkeypatch.delenv("GENUS_INSECURE_DEV_MODE", raising=False)
+
+    def connect(tenant=PLATFORM_TENANT):
+        app = create_health_app(EngineConfig(tenant_id=tenant), restore_sessions=False)
+        proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=app))
+        monkeypatch.setattr(_engine_client, "_shared_client", lambda: proxy)
+        return TestClient(app)
+
+    return connect
+
+
+@pytest.fixture
+def page(engine, controls_client_as_admin):
+    engine()
+    return controls_client_as_admin
+
+
+def _read(page, url=DOC):
+    response = page.get(url)
+    assert response.status_code == 200, response.text
+    assert "no-store" in response.headers.get("Cache-Control", "")
+    return response.json()
+
+
+def _put(page, stamp, change=None, url=DOC):
+    return page.put(url, json={"read_stamp": stamp, **(CHANGE if change is None else change)})
+
+
+def test_list_matches_runtime_visibility_and_plugin_ownership(page):
+    catalog = _read(page, URL)
+    assert catalog["id"] == "demo-agent" and catalog["pinned"] is False
+    rows = {row["name"]: row for row in catalog["skills"]}
+    assert set(rows) == {"route-requests", "standard-process", "installed-check", "manual-notes"}
+    assert rows["route-requests"]["source"] == "instance" and rows["route-requests"]["editable"]
+    assert all("text" not in row and "path" not in row for row in rows.values())
+    for name, source in [
+        ("standard-process", "bundled"),
+        ("installed-check", "plugin"),
+        ("manual-notes", "managed"),
+    ]:
+        assert rows[name]["source"] == source and not rows[name]["editable"]
+        url = URL + "/" + name
+        detail = _read(page, url)
+        assert detail["text"] == ORIGINAL
+        assert _put(page, detail["read_stamp"], url=url).status_code == 403
+    for agent in ("no-tool", "no-skills"):
+        assert _read(page, URL.replace("demo-agent", agent))["skills"] == []
+    for url in (
+        DOC.replace("demo-agent", "other-agent"),
+        URL + "/needs-a-tool",
+        URL + "/unrelated",
+        DOC.replace("demo-agent", "absent"),
+    ):
+        assert page.get(url).status_code == 404
+        assert page.get(url + "/history").status_code == 404
+        assert _put(page, "123").status_code == 404
+
+
+def test_edit_changes_the_next_view_and_history_restores_body_only(page, workspace, monkeypatch):
+    log = Mock()
+    monkeypatch.setattr("routers._audit.log_event", log)
+    file = workspace / "route-requests" / "SKILL.md"
+    before = file.read_text()
+    first = _read(page)
+    assert first["text"] == ORIGINAL
+    result = _put(page, first["read_stamp"])
+    assert result.status_code == 200, result.text
+    assert file.read_text() == before.replace(ORIGINAL, CHANGE["text"])
+    assert result.json()["text"] == CHANGE["text"]
+    assert result.json()["read_stamp"] != first["read_stamp"]
+    assert _put(page, first["read_stamp"]).status_code == 409
+    view = asyncio.run(_skill_view({"name": "route-requests"}, None))
+    assert view["content"] == CHANGE["text"]
+    assert skills.get_skill_content("unrelated") == ORIGINAL
+    assert skills.read_skill_meta("route-requests")["revision"] == 2
+    assert skills.read_skill_state("route-requests")["usage_count"] == 1
+    history = _read(page, DOC + "/history")["history"]
+    assert [h["text"] for h in history] == [CHANGE["text"], ORIGINAL]
+    assert history[0]["actor"] == "human-1" and history[0]["reason"] == CHANGE["reason"]
+    assert history[0]["at"] and history[1]["stamp"]
+    restore = {"restored_from": history[1]["stamp"], "reason": "Revert the change."}
+    assert _put(page, first["read_stamp"], restore).status_code == 409
+    restored = _put(page, result.json()["read_stamp"], restore)
+    assert restored.status_code == 200
+    assert restored.json()["text"] == ORIGINAL
+    assert skills.get_skill_content("route-requests") == ORIGINAL
+    assert len(_read(page, DOC + "/history")["history"]) == 3
+    assert skills.read_skill_state("route-requests")["usage_count"] == 1
+    events = [c for c in log.call_args_list if c.args[0] == "helm.agent_manifest.skill"]
+    assert len(events) == 2 and all(c.kwargs["actor"] == "human-1" for c in events)
+    assert all(token not in str(events) for token in (CHANGE["text"], CHANGE["reason"], ORIGINAL))
+
+
+def test_skill_save_refuses_forged_or_ambiguous_changes(page):
+    stamp = _read(page)["read_stamp"]
+    for extra in (
+        {"actor": "someone"},
+        {"tenant_id": "other"},
+        {"reason": " "},
+        {"reason": "x" * 201},
+        {"text": " "},
+        {"text": "x" * 10001},
+        {"restored_from": "../other"},
+    ):
+        assert _put(page, stamp, CHANGE | extra).status_code == 422
+    assert page.put(DOC, json=CHANGE).status_code == 422
+    assert _put(page, stamp, {"reason": "check"}).status_code == 422
+    assert _put(page, stamp, {"restored_from": "../other", "reason": "check"}).status_code == 422
+    assert (
+        _put(
+            page, stamp, {"restored_from": "20260101T000000.000000Z", "reason": "check"}
+        ).status_code
+        == 404
+    )
+    assert _read(page)["text"] == ORIGINAL
+
+
+def test_only_one_simultaneous_edit_can_win(page):
+    stamp = _read(page)["read_stamp"]
+
+    def save(i):
+        return _put(page, stamp, CHANGE | {"text": f"Route {i}."}).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(save, range(2))) == [200, 409]
+    assert len(_read(page, DOC + "/history")["history"]) == 2
+
+
+def test_existing_skill_changed_outside_the_page_is_not_overwritten(page, workspace):
+    stamp = _read(page)["read_stamp"]
+    file = workspace / "route-requests" / "SKILL.md"
+    file.write_text(file.read_text().replace(ORIGINAL, "Corrected separately."))
+    assert _put(page, stamp).status_code == 409
+    assert "Corrected separately." in file.read_text()
+
+
+def test_ownership_is_checked_again_on_save(page, workspace):
+    stamp = _read(page)["read_stamp"]
+    ledger = workspace.parents[1] / ".robothor" / "plugin-assets.yaml"
+    ledger.write_text("invalid: [")
+    assert _put(page, stamp).status_code == 403
+    assert _read(page)["text"] == ORIGINAL
+
+
+def test_linked_skill_or_history_cannot_escape_the_instance(page, workspace, tmp_path):
+    file = workspace / "route-requests" / "SKILL.md"
+    stamp = _read(page)["read_stamp"]
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (file.parent / ".history").symlink_to(outside, target_is_directory=True)
+    assert _put(page, stamp).status_code in (403, 422)
+    assert not list(outside.iterdir()) and ORIGINAL in file.read_text()
+    moved = outside / "SKILL.md"
+    file.rename(moved)
+    file.symlink_to(moved)
+    assert page.get(DOC).status_code in (403, 404, 422)
+    assert _put(page, stamp).status_code in (403, 404, 422)
+    assert ORIGINAL in moved.read_text()
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    ["controls_client_as_user", "controls_client_as_service", "controls_client_as_auditor"],
+)
+def test_human_operator_required_even_for_read(request, fixture, engine):
+    engine()
+    client = request.getfixturevalue(fixture)
+    for path in (URL, DOC, DOC + "/history"):
+        assert client.get(path).status_code == 403
+    assert _put(client, "123").status_code == 403
+
+
+def test_signed_tenant_and_bridge_identity_are_both_required(
+    engine, controls_client_as_other_tenant_owner
+):
+    direct = engine()
+    for service, tenant in (
+        ("another-service", PLATFORM_TENANT),
+        (_engine_client.SERVICE_ID, "other"),
+    ):
+        token = control_token(service, tenant, require_existing_key=False)
+        response = direct.get(ADMIN, headers={"Authorization": "Bearer " + token})
+        assert response.status_code in (401, 403)
+    assert controls_client_as_other_tenant_owner.get(URL).status_code == 403
+    engine("acme-corp")
+    assert _read(controls_client_as_other_tenant_owner)["text"] == ORIGINAL
