@@ -452,3 +452,66 @@ def test_repeated_session_id_cannot_broaden_an_evidence_control(tmp_path):
     )
     with pytest.raises(ValueError, match="duplicate session"):
         data.load_benchmark("longmemeval_v2", path)
+
+
+def test_trajectory_name_cannot_create_an_abstention(tmp_path):
+    path = tmp_path / "trajectory.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "trajectory_id": "task_abstract_01",
+                    "steps": [{"step_id": "s1", "content": "Value is 47."}],
+                    "qa": [
+                        {
+                            "question_id": "q1",
+                            "question": "Value?",
+                            "answer": 47,
+                            "evidence_steps": ["s1"],
+                        }
+                    ],
+                }
+            ]
+        )
+    )
+    question = data.load_benchmark("ama_bench", path).questions[0]
+    assert not question.abstention
+    assert ext.ama_bench_score(question, "47") == 1
+
+
+@pytest.mark.parametrize("delimiter", [" ", "\n\n"])
+def test_nolima_string_history_supplies_just_the_answer_span_to_the_control(tmp_path, delimiter):
+    path = tmp_path / "document.json"
+    needle = "The compass is inside the tin."
+    content = delimiter.join(["Ignore the noise.", needle, "Other unrelated details."])
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "task",
+                    "haystack": content,
+                    "question": "Where?",
+                    "needle": needle,
+                    "answer": "tin",
+                }
+            ]
+        )
+    )
+    benchmark = data.load_benchmark("nolima", path)
+    q = benchmark.questions[0]
+    evidence = es.BenchmarkBoundSystem(evidence_only=True).from_benchmark(benchmark, q)
+    assert [item.text for item in evidence.items] == ["User: " + needle]
+    same_session = [{"id": evidence.items[0].id, "text": "Ignore the noise."}]
+    assert eb.evidence_recall(q, same_session) == 0
+    covering = [{"id": "other#0u", "text": content}]
+    assert eb.evidence_recall(q, covering) == 1
+
+
+@pytest.mark.parametrize("suite", ["ama_bench", "nolima"])
+def test_labelled_adapter_context_keys_exclude_prior_fragment_ingest(tmp_path, suite):
+    bench = panel(suite)
+    question = bench.questions[0]
+    legacy = eb._key(
+        bench.name, bench.variant, bench.sha256, "segments", 300, "recall", question.id
+    )
+    assert eb.context_base(bench, "segments", 300, "recall", question) != legacy

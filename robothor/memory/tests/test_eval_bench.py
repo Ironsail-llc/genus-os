@@ -624,3 +624,75 @@ class TestCleanupAfterConflicts:
         assert "memory_conflict_decisions" in _rows_by_tenant_table(bench_tenant)
         eb.cleanup_bench(bench_tenant)
         assert _rows_by_tenant_table(bench_tenant) == {}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suite", ["ama_bench", "nolima"])
+async def test_short_labelled_units_are_indexed_in_one_conversation(bench_tenant, tmp_path, suite):
+    from robothor.db.connection import get_connection
+
+    needle = "The port was 8080."
+    path = tmp_path / "history.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "trajectory_id": "trace",
+                    "steps": [
+                        {"step_id": "s1", "role": "user", "content": "Check the configuration."},
+                        {"step_id": "s2", "role": "assistant", "observation": needle},
+                        {"step_id": "s3", "role": "user", "content": "Proceed."},
+                    ],
+                    "qa": [{"question": "Which port?", "answer": "8080", "evidence_steps": ["s2"]}],
+                    "id": "case-a",
+                    "question": "Which port?",
+                    "answer": "8080",
+                    "haystack": ["Initial context.", needle, "Other unrelated details."],
+                    "needle": needle,
+                }
+            ]
+        )
+    )
+    bench = bd.load_benchmark(suite, path)
+    history = next(iter(bench.histories.values()))
+    result = await eb.ingest_history(history, bench_tenant, embed_batch=fake_embed_batch)
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT text FROM memory_segments WHERE tenant_id = %s", (bench_tenant,))
+        rows = cur.fetchall()
+    assert any(needle in str(value) for row in rows for value in row)
+    assert result.sessions == 1 and result.turns == 3
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_long_trajectory_indexes_through_the_last_exchange(bench_tenant, tmp_path):
+    from robothor.db.connection import get_connection
+    from robothor.memory.segments import SEGMENT_INDEX_MAX_TURNS
+
+    path = tmp_path / "trajectory.json"
+    content = [f"Observation {i}." for i in range(SEGMENT_INDEX_MAX_TURNS + 6)]
+    needle = "Latest reference is YT738."
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "long-case",
+                    "question": "Reference?",
+                    "answer": "YT738",
+                    "haystack": [*content, needle],
+                    "needle": needle,
+                }
+            ]
+        )
+    )
+    bench = bd.load_benchmark("nolima", path)
+    result = await eb.ingest_history(
+        bench.histories["long-case"], bench_tenant, embed_batch=fake_embed_batch
+    )
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT text FROM memory_segments WHERE tenant_id = %s", (bench_tenant,))
+        segments = [row[0] for row in cur.fetchall()]
+    assert any(needle in text for text in segments)
+    assert any(content[0] in text for text in segments)
+    assert result.sessions == 1 and result.turns == len(content) + 1
