@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentSkills } from "../agent-skills";
@@ -41,6 +41,62 @@ function respond(routes: Record<string, Route> = {}) {
 afterEach(() => { calls.length = 0; vi.unstubAllGlobals(); });
 
 describe("AgentSkills", () => {
+  it("labels the active version and only offers older content for restore", async () => {
+    const now = { stamp: "active", at: CURRENT.updated_at, actor: "Sam", reason: "Updated", text: CURRENT.text };
+    respond({ [`GET ${BASE}/local-guide/history`]: { body: { history: [
+      now, { ...now, stamp: "before", text: "Previous instructions." },
+    ] } } });
+    render(<AgentSkills agentId="example-agent" />);
+    fireEvent.click(await screen.findByText("local-guide"));
+    fireEvent.click(await screen.findByTestId("agent-skill-history-toggle"));
+    expect(await screen.findByTestId("agent-skill-version-active")).toHaveTextContent("in use");
+    expect(screen.getAllByText("Compare")).toHaveLength(1);
+  });
+
+  it("keeps the text and reason stable while a save is in flight", async () => {
+    respond();
+    render(<AgentSkills agentId="example-agent" />);
+    fireEvent.click(await screen.findByText("local-guide"));
+    const editor = await screen.findByTestId("agent-skill-text");
+    const reason = screen.getByTestId("agent-skill-reason");
+    fireEvent.change(editor, { target: { value: "New guidance." } });
+    fireEvent.change(reason, { target: { value: "Reviewed" } });
+    const previousFetch = globalThis.fetch;
+    let finish!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url, init) => init?.method === "PUT"
+      ? new Promise<Response>((resolve) => { finish = resolve; })
+      : previousFetch(url, init)));
+    fireEvent.click(screen.getByTestId("agent-skill-save"));
+    expect(editor).toBeDisabled();
+    expect(reason).toBeDisabled();
+    finish(new Response(JSON.stringify({ ...CURRENT, text: "New guidance.", read_stamp: "stamp-2" })));
+    await screen.findByTestId("agent-skill-saved");
+    expect(editor).toBeEnabled();
+    expect(reason).toBeEnabled();
+  });
+
+  it.each([
+    { body: { ...CURRENT, name: "elsewhere", text: "New guidance.", read_stamp: "stamp-2" } },
+    { body: { ...CURRENT, read_stamp: "stamp-2" } },
+    { body: { ...CURRENT, text: "New guidance." } },
+    { status: 504, body: { detail: "Timeout" } },
+  ])("requires reconciliation for an uncertain save (%#)", async (response) => {
+    respond({ [`PUT ${BASE}/local-guide`]: response });
+    render(<AgentSkills agentId="example-agent" />);
+    fireEvent.click(await screen.findByText("local-guide"));
+    const editor = await screen.findByTestId("agent-skill-text");
+    fireEvent.change(editor, { target: { value: "New guidance." } });
+    fireEvent.change(screen.getByTestId("agent-skill-reason"), { target: { value: "Reviewed" } });
+    fireEvent.click(screen.getByTestId("agent-skill-save"));
+    await screen.findByText("Reload current skill");
+    expect(editor).toHaveValue("New guidance.");
+    expect(screen.getByTestId("agent-skill-save")).toBeDisabled();
+    expect(screen.queryByTestId("agent-skill-saved")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Reload current skill"));
+    await waitFor(() => expect(screen.getByTestId("agent-skill-save")).toBeEnabled());
+    expect(editor).toHaveValue("New guidance.");
+  });
+
   it("lists scoped skills and marks packaged sources read-only", async () => {
     respond();
     render(<AgentSkills agentId="example-agent" />);
