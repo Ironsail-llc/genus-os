@@ -130,3 +130,61 @@ def test_same_text_in_another_turn_is_not_the_labelled_source() -> None:
         }
     ]
     assert bench.evidence_recall(_question(step), missing_end) == 0.0
+
+
+def test_mixed_trajectory_steps_use_exact_stored_exchange_positions(tmp_path):
+    import json
+
+    from robothor.memory.eval_systems import BenchmarkBoundSystem
+
+    raw = [
+        {"role": role, "step_id": str(i), "content": f"Checkpoint {i}."}
+        for i, role in enumerate(("user", "assistant", "assistant", "user", "user", "assistant"))
+    ]
+    path = tmp_path / "trajectory.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "trajectory_id": "task#17",
+                    "steps": raw,
+                    "qa": [
+                        {
+                            "question": "Which?",
+                            "answer": "last",
+                            "evidence_steps": ["1", "2", "3", "5"],
+                        }
+                    ],
+                }
+            ]
+        )
+    )
+    corpus = data.load_benchmark("ama_bench", path)
+    question = corpus.questions[0]
+    expected = ("task#17#0a", "task#17#1a", "task#17#2u", "task#17#3a")
+    assert question.evidence_turn_ids == expected
+    oracle = BenchmarkBoundSystem(evidence_only=True).from_benchmark(corpus, question)
+    assert tuple(item.id for item in oracle.items) == expected
+    stored = [
+        {"id": tid, "text": text}
+        for tid, text in zip(expected, question.evidence_turns, strict=True)
+    ]
+    assert bench.evidence_recall(question, stored) == 1.0
+
+
+def test_a_user_echo_before_the_labelled_reply_is_not_the_source():
+    step = "[step-seven] Observation: The repair returned READY at 09:10."
+    for wrong_side in ("7u", "7z", "+7a", "007a", "-7a"):
+        other = f"trajectory-1#{wrong_side}"
+        row = {
+            "id": other,
+            "text": step,
+            "meta": {"start_turn_id": other, "end_turn_id": other},
+        }
+        assert bench.evidence_recall(_question(step), [row]) == 0.0
+
+
+def test_a_plain_fragment_matching_the_step_is_not_a_source_identifier():
+    step = "[step-seven] Observation: The repair returned READY at 09:10."
+    for forged in ("trajectory-1#7a#not-a-position", "trajectory-1#7a#1#2"):
+        assert bench.evidence_recall(_question(step), [{"id": forged, "text": step}]) == 0.0
