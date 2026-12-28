@@ -95,6 +95,8 @@ text is specific to the agent and survives plugin updates. The panel keeps a
 draft when another operator saves first, shows the newer text, and requires a
 review before saving from it. Skill text is limited to 10,000 characters, and
 each edit or restore needs a short reason.
+Switching skills or restoring over unsaved skill text asks before discarding
+the draft; cancelling keeps the text, reason and comparison in place.
 
 ## Manifests are the source of truth
 
