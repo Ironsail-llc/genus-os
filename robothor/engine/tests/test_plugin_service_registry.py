@@ -226,3 +226,48 @@ class TestToolContextCanActuallyReachAService:
 
         install({"answer": lambda: 42})
         assert ToolContext(agent_id="probe").get_service("nothing_provides_this") is None
+
+
+class TestTeamKnowledgeProvider:
+    """A failed provider must never silently switch the editor to a second store."""
+
+    def test_core_serves_a_clean_install_and_yields_to_the_installed_provider(self, install):
+        from robothor.engine.services import get_service
+        from robothor.knowledge.team import team_knowledge
+
+        install({})
+        assert get_service("team_knowledge_v1") is team_knowledge
+        provider = object()
+        install({"team_knowledge_v1": provider})
+        assert get_service("team_knowledge_v1") is provider
+
+    def test_service_load_failure_cannot_select_the_builtin(self, install, monkeypatch):
+        from robothor.engine.services import get_service
+        from robothor.plugins import loader
+
+        broken = _SvcEP({})
+
+        def unavailable():
+            raise RuntimeError("provider unavailable")
+
+        monkeypatch.setattr(broken, "load", unavailable)
+        monkeypatch.setattr(loader, "_discover", lambda: [broken])
+        reload_plugins()
+        assert get_service("team_knowledge_v1") is None
+
+    def test_unknown_service_inventory_is_not_an_empty_install(self, monkeypatch):
+        from robothor.engine.services import get_service
+        from robothor.plugins import loader
+
+        def intermittent(*, group):
+            if group == "genus.services":
+                raise RuntimeError("metadata unavailable")
+            return []
+
+        with monkeypatch.context() as patch:
+            patch.setattr(loader.metadata, "entry_points", intermittent)
+            reload_plugins()
+            loaded = loader.load_plugins(read_grants=False)
+            assert any(f.group == "genus.services" for f in loaded.failures)
+            assert get_service("team_knowledge_v1") is None
+        reload_plugins()
