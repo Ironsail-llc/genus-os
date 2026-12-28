@@ -1,3 +1,9 @@
+## [1.161.1](https://github.com/Ironsail-llc/genus-os/compare/v1.161.0...v1.161.1) (2026-12-28)
+
+### Bug Fixes
+
+* **core:** batch mail-tenant, staff-draft, and fresh-read fixes (GEN-1469) ([#1095](https://github.com/Ironsail-llc/genus-os/issues/1095)) ([28c2978](https://github.com/Ironsail-llc/genus-os/commit/28c2978fb62b19d691987a59795f7f872866661f)), closes [#1091](https://github.com/Ironsail-llc/genus-os/issues/1091) [#1092](https://github.com/Ironsail-llc/genus-os/issues/1092) [#1093](https://github.com/Ironsail-llc/genus-os/issues/1093) [#1094](https://github.com/Ironsail-llc/genus-os/issues/1094)
+
 ## [1.161.0](https://github.com/Ironsail-llc/genus-os/compare/v1.160.0...v1.161.0) (2026-12-27)
 
 ### Features
