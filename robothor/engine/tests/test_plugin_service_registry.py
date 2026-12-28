@@ -231,12 +231,20 @@ class TestToolContextCanActuallyReachAService:
 class TestTeamKnowledgeProvider:
     """A failed provider must never silently switch the editor to a second store."""
 
-    def test_core_serves_a_clean_install_and_yields_to_the_installed_provider(self, install):
+    def test_core_serves_a_clean_install_and_yields_to_the_installed_provider(
+        self, install, monkeypatch
+    ):
         from robothor.engine.services import get_service
         from robothor.knowledge.team import team_knowledge
+        from robothor.plugins import loader
 
-        install({})
+        monkeypatch.setattr(loader, "_discover", list)
+        reload_plugins()
         assert get_service("team_knowledge_v1") is team_knowledge
+        install({"unrelated": 1})
+        assert get_service("team_knowledge_v1") is team_knowledge
+        install({})  # an invalid package payload, unlike an empty inventory
+        assert get_service("team_knowledge_v1") is None
         provider = object()
         install({"team_knowledge_v1": provider})
         assert get_service("team_knowledge_v1") is provider
