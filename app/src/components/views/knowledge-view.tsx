@@ -490,7 +490,7 @@ export function KnowledgeView({
               Staff only
             </label>
             <p id="knowledge-audience" className="text-xs text-muted-foreground">
-              Marks this document as internal guidance. Agents can still retrieve it in search.
+              On the built-in service, staff-only documents stay out of general agent memory search. Leave it off for shared guidance.
             </p>
             {!selected?.removed && <>
               <label className="block text-sm" htmlFor="knowledge-reason">Reason</label>

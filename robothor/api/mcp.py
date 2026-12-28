@@ -95,7 +95,11 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         # Memory tools
         {
             "name": "search_memory",
-            "description": "Search memory for facts semantically related to a query.",
+            "description": (
+                "Search remembered facts and, when the built-in knowledge service is active, "
+                "current shared team guidance matching a query. Built-in staff-only "
+                "documents are excluded from general search."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {

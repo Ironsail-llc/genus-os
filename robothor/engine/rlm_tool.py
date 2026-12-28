@@ -117,7 +117,7 @@ def _make_search_memory_fn(*, tenant_id: str) -> Callable[..., str]:
     """Return a sync wrapper around ``search_facts``, bound to ``tenant_id``."""
 
     def search_memory(query: str, limit: int = 10) -> str:
-        """Search semantic memory. Returns JSON list of facts."""
+        """Search remembered facts and built-in shared guidance. Returns JSON results."""
         from robothor.memory.recall import row_text
 
         results = _search_memory_rows(query, limit, tenant_id=tenant_id)
@@ -391,8 +391,10 @@ def _build_custom_tools(workspace: str, *, tenant_id: str) -> dict[str, dict[str
         "search_memory": {
             "tool": _make_search_memory_fn(tenant_id=tenant_id),
             "description": (
-                "Search semantic memory for facts matching a query. "
-                "Returns JSON list of facts with category, confidence, similarity."
+                "Search remembered facts and, when the built-in knowledge service is active, "
+                "current shared team guidance matching a query. Built-in staff-only "
+                "documents are excluded from general search. "
+                "Returns JSON results with category, confidence, similarity."
             ),
         },
         "get_entity": {
