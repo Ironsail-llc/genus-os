@@ -289,6 +289,7 @@ def begin(
     digest = fingerprint(tool_name, arguments)
     target = effect_tools.target_of(tool_name, arguments)
     key = effect_tools.target_key(tool_name, target)
+    refresh = effect_tools.refreshes(tool_name, arguments)
     with (
         tenant_scope(context.tenant_id),
         get_connection() as conn,
@@ -296,7 +297,6 @@ def begin(
     ):
         _lock(cur, context)
         if tool_name not in NEVER_REPLAYED_TOOLS:
-            refresh = effect_tools.refreshes(tool_name, arguments)
             cur.execute(
                 """SELECT * FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
                    AND request_id=%s AND fingerprint=%s AND (state='confirmed'
